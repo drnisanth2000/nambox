@@ -21,14 +21,24 @@ export interface Store {
 
 const counters = new WeakMap<Store, Map<string, number>>();
 
-/** A readable id such as `proposal-7`. Counts per prefix, per store. */
+function taken(store: Store, id: string): boolean {
+  return store.records.has(id) || store.versions.has(id) || store.proposals.has(id)
+    || store.actionProposals.has(id) || store.audit.some((e) => e.id === id);
+}
+
+/** A readable id such as `proposal-7`. Counts per prefix, per store, and skips any id already in use. */
 export function newId(store: Store, prefix: string): string {
   let byPrefix = counters.get(store);
   if (!byPrefix) {
     byPrefix = new Map();
     counters.set(store, byPrefix);
   }
-  const next = (byPrefix.get(prefix) ?? 0) + 1;
-  byPrefix.set(prefix, next);
-  return `${prefix}-${next}`;
+  let n = byPrefix.get(prefix) ?? 0;
+  let id: string;
+  do {
+    n += 1;
+    id = `${prefix}-${n}`;
+  } while (taken(store, id));
+  byPrefix.set(prefix, n);
+  return id;
 }

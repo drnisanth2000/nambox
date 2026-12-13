@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { fixedClock } from '../clock';
 import { StandInApi } from './StandInApi';
+import { buildFixtures } from './fixtures';
+import { newId } from './store';
 
 async function makeApi() {
   return StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
@@ -17,10 +19,9 @@ describe('stand-in reads', () => {
 
   it('returns versions ordered by seq, the last equal to the current version', async () => {
     const api = await makeApi();
-    const versions = await api.getVersions('matter-1');
-    expect(versions.map((v) => v.seq)).toEqual([...versions.map((v) => v.seq)].sort((a, b) => a - b));
-    expect(versions.length).toBeGreaterThanOrEqual(1);
-    expect(versions[versions.length - 1]).toEqual((await api.getRecord('matter-1')).current);
+    const versions = await api.getVersions('matter-2');
+    expect(versions.map((v) => v.seq)).toEqual([1, 2]);
+    expect(versions[versions.length - 1]).toEqual((await api.getRecord('matter-2')).current);
   });
 
   it('queries untriaged inbox items', async () => {
@@ -97,7 +98,7 @@ describe('stand-in reads', () => {
 
   it('keeps every fixture string free of @ outside bracketed placeholders', async () => {
     const api = await makeApi();
-    const everything = JSON.stringify([
+    const everything = [
       await api.getAccount(),
       await api.getRegistry(),
       (await api.queryRecords({ kinds: ['matter'] })).rows,
@@ -105,8 +106,25 @@ describe('stand-in reads', () => {
       await api.listProposals(),
       await api.listActionProposals(),
       await api.getAudit(),
-    ]);
-    const stripped = everything.replace(/\[[^\]]*\]/g, '');
-    expect(stripped).not.toContain('@');
+    ];
+    const strings: string[] = [];
+    const walk = (v: unknown): void => {
+      if (typeof v === 'string') strings.push(v);
+      else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+    };
+    walk(everything);
+    expect(strings.length).toBeGreaterThan(100);
+    for (const s of strings) expect(s.replace(/\[[A-Z ]+\]/g, '')).not.toContain('@');
+  });
+
+  it('newId after fixtures returns an id not already in the store', async () => {
+    const store = await buildFixtures(new Date('2026-12-14T09:00:00Z'));
+    for (const prefix of ['proposal', 'action', 'matter', 'inbox']) {
+      const id = newId(store, prefix);
+      expect(store.proposals.has(id) || store.actionProposals.has(id) || store.records.has(id)).toBe(false);
+      expect(newId(store, prefix)).not.toBe(id);
+    }
+    expect(newId(store, 'proposal')).toBe('proposal-7');
   });
 });

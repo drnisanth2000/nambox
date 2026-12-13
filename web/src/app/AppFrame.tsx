@@ -1,0 +1,72 @@
+import { useEffect, useState } from 'react'
+import { Placeholder } from '../screens/Placeholder'
+import { Sidebar } from './Sidebar'
+import { Link, replaceRoute, useRoute } from './router'
+import { applyPreferences, loadPreferences, savePreferences, type UiPreferences } from './preferences'
+import css from './AppFrame.module.css'
+
+const NARROW = '(max-width: 899px)'
+const DARK = '(prefers-color-scheme: dark)'
+
+function matches(query: string): boolean {
+  return window.matchMedia?.(query).matches ?? false
+}
+
+function useNarrow(): boolean {
+  const [narrow, setNarrow] = useState(() => matches(NARROW))
+  useEffect(() => {
+    const mq = window.matchMedia?.(NARROW)
+    if (!mq) return
+    const on = () => setNarrow(mq.matches)
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [])
+  return narrow
+}
+
+function Screen({ route }: { route: string }) {
+  switch (route) {
+    case '/today':
+      return <Placeholder name="Today" />
+    case '/outbox':
+      return <Placeholder name="Outbox" />
+    case '/settings':
+      return <Placeholder name="Settings" />
+    default:
+      return (
+        <div>
+          <h1>Not found</h1>
+          <p>
+            <Link to="/today">Today</Link>
+          </p>
+        </div>
+      )
+  }
+}
+
+export function AppFrame() {
+  const route = useRoute()
+  const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(window.localStorage))
+  const narrow = useNarrow()
+
+  useEffect(() => {
+    if (route === '/') replaceRoute('/today')
+  }, [route])
+
+  function change(next: UiPreferences) {
+    setPreferences(next)
+    try {
+      savePreferences(window.localStorage, next)
+    } catch {
+      // Storage may be full or blocked; the choice still applies for this visit.
+    }
+    applyPreferences(next, document.documentElement, matches(DARK))
+  }
+
+  return (
+    <div className={css.frame}>
+      <Sidebar collapsed={preferences.sidebarCollapsed || narrow} preferences={preferences} onPreferences={change} />
+      <main className={css.main}>{route === '/' ? null : <Screen route={route} />}</main>
+    </div>
+  )
+}

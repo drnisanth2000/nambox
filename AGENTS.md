@@ -99,8 +99,10 @@ resolve it yourself.
 
 ## Workflow: board, branch, review
 
-1. Every piece of work is an issue on the **NamBox** GitHub Project board,
-   in a phase milestone, written with the *Task contract* template.
+1. Every piece of work is an issue on the **NamBox** GitHub Project board
+   (the owner's project "NamBox", linked to this repository), in a phase
+   milestone, written with the *Task contract* template. Columns: Backlog →
+   Ready → In progress → In review → Done. Move your card as you go.
 2. Size it (brief §I): Tiny, One session or Several sessions. Login,
    permissions, database, secrets and new dependencies are never Tiny.
 3. Branch from the latest `origin/main`, one branch per issue. `main` is

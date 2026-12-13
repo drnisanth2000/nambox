@@ -102,7 +102,10 @@ resolve it yourself.
 1. Every piece of work is an issue on the **NamBox** GitHub Project board
    (the owner's project "NamBox", linked to this repository), in a phase
    milestone, written with the *Task contract* template. Columns: Backlog →
-   Ready → In progress → In review → Done. Move your card as you go.
+   Ready → In progress → In review → Done. You do not need board access: link
+   the issue with `Closes #<issue>` in your pull request, and the board's
+   built-in automations add and move the card. Agents that run with the
+   owner's GitHub login may also move it by hand.
 2. Size it (brief §I): Tiny, One session or Several sessions. Login,
    permissions, database, secrets and new dependencies are never Tiny.
 3. Branch from the latest `origin/main`, one branch per issue. `main` is

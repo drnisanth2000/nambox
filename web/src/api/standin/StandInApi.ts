@@ -3,7 +3,9 @@ import type {
   Proposal, ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Version,
 } from '../contract';
 import { systemClock, type Clock } from '../clock';
-import { ApiError } from '../errors';
+import { API_METHODS } from '../contract';
+import { ApiError, NetworkError } from '../errors';
+import { actionHash } from '../hash';
 import { buildProposal } from './builder';
 import { buildFixtures } from './fixtures';
 import { runQuery } from './query';
@@ -26,8 +28,32 @@ export class StandInApi implements NamBoxApi {
   constructor(opts: StandInOptions & { store: Store }) {
     this.clock = opts.clock ?? systemClock;
     this.store = opts.store;
-    this.latencyMs = opts.latencyMs ?? 0; // Task 5 applies it
-    this.loseResponseAfterWrite = opts.loseResponseAfterWrite ?? (() => false); // Task 5 applies it
+    this.latencyMs = opts.latencyMs ?? 0;
+    this.loseResponseAfterWrite = opts.loseResponseAfterWrite ?? (() => false);
+    this.simulateNetwork();
+  }
+
+  /**
+   * Every public method waits latencyMs first. A write that finished and stored its outcome may then
+   * lose its response: the caller gets a NetworkError and retries with the same key.
+   */
+  private simulateNetwork(): void {
+    const writes = new Set<string>([
+      'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
+      'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
+    ]);
+    const self = this as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    for (const name of API_METHODS) {
+      const original = self[name]!.bind(this);
+      self[name] = async (...args: unknown[]) => {
+        if (this.latencyMs > 0) await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
+        const result = await original(...args);
+        if (writes.has(name) && this.loseResponseAfterWrite(name)) {
+          throw new NetworkError(`The response to ${name} was lost`);
+        }
+        return result;
+      };
+    }
   }
 
   static async create(opts: Omit<StandInOptions, 'store'> & { store?: Store } = {}): Promise<StandInApi> {
@@ -206,10 +232,18 @@ export class StandInApi implements NamBoxApi {
   }
 
   private audit(p: Proposal, outcome: 'conflicted' | 'expired', reason: string, recordIds: string[]): void {
+    this.record({
+      action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve', proposal_id: p.id,
+      record_ids: recordIds, outcome, reason,
+    });
+  }
+
+  /** The one place an audit event is built: the owner acts, nothing is linked unless given. */
+  private record(e: Pick<AuditEvent, 'action' | 'outcome'> & Partial<AuditEvent>): void {
     this.store.audit.push({
       id: newId(this.store, 'audit'), at: this.clock.now().toISOString(), actor: 'owner',
-      action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve', proposal_id: p.id,
-      action_proposal_id: null, record_ids: recordIds, outcome, content_hash: null, reason, receipt: null,
+      proposal_id: null, action_proposal_id: null, record_ids: [], content_hash: null, reason: null,
+      receipt: null, ...e,
     });
   }
 
@@ -265,9 +299,87 @@ export class StandInApi implements NamBoxApi {
       return structuredClone(version);
     });
   }
-  createActionProposal(_t: ActionType, _p: Record<string, unknown>, _r: string,
-    _about: string | null, _key: string): Promise<ActionProposal> { throw new Error('not yet'); }
-  approveAction(_id: string, _h: string, _key: string): Promise<ActionProposal> { throw new Error('not yet'); }
-  refuseAction(_id: string, _r: RefusalReason, _n: string, _key: string): Promise<ActionProposal> { throw new Error('not yet'); }
-  setKillSwitch(_on: boolean, _key: string): Promise<KillSwitchState> { throw new Error('not yet'); }
+
+  // PROVISIONAL: action methods (11.8): codes, audit shape and receipt are not settled
+  private actionOf(id: string): ActionProposal {
+    const a = this.store.actionProposals.get(id);
+    if (!a) throw new ApiError(404, 'not_found', `No action proposal ${id}`);
+    return a;
+  }
+
+  async createActionProposal(actionType: ActionType, params: Record<string, unknown>, rationale: string,
+    aboutRecordId: string | null, key: string): Promise<ActionProposal> {
+    return this.idempotent(key, async () => {
+      const now = this.clock.now();
+      const action: ActionProposal = {
+        id: newId(this.store, 'action'), action_type: actionType, params: structuredClone(params),
+        action_hash: await actionHash(actionType, params), state: 'pending', origin: 'owner',
+        on_behalf_of: null, rationale, expires_at: new Date(now.getTime() + 24 * 3600 * 1000).toISOString(),
+        about_record_id: aboutRecordId, created_at: now.toISOString(), decided_at: null, outcome: null,
+        receipt: null, owner_note: null,
+      };
+      this.store.actionProposals.set(action.id, action);
+      return structuredClone(action);
+    });
+  }
+
+  /** Check order: kill switch, state, expiry, shown hash. An approved action writes no version, ever. */
+  async approveAction(id: string, shownActionHash: string, key: string): Promise<ActionProposal> {
+    return this.idempotent(key, async () => {
+      const a = this.actionOf(id);
+      const about = { action: a.action_type, action_proposal_id: a.id,
+        record_ids: a.about_record_id ? [a.about_record_id] : [] };
+      // PROVISIONAL: 423 kill_switch
+      if (this.store.killSwitch.on) {
+        this.record({ ...about, outcome: 'refused', reason: 'kill_switch' });
+        throw new ApiError(423, 'kill_switch', 'The kill switch is on');
+      }
+      if (a.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+      if (new Date(a.expires_at).getTime() <= this.clock.now().getTime()) {
+        this.record({ ...about, outcome: 'expired', reason: 'proposal_expired' });
+        throw new ApiError(409, 'proposal_expired', `Action ${id} has expired`);
+      }
+      // PROVISIONAL: 422 hash_mismatch
+      if (a.action_hash !== shownActionHash) {
+        throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the action holds');
+      }
+      const at = this.clock.now().toISOString();
+      const failed = a.params.fail === true;
+      a.state = 'approved';
+      a.decided_at = at;
+      a.outcome = failed ? 'failed' : 'committed';
+      a.receipt = failed
+        ? { provider: 'stand-in', at, error: 'simulated failure' }
+        : { provider: 'stand-in', at };
+      this.record({ ...about, outcome: a.outcome, content_hash: a.action_hash, receipt: structuredClone(a.receipt) });
+      return structuredClone(a);
+    });
+  }
+
+  /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
+  async refuseAction(id: string, reason: RefusalReason, note: string, key: string): Promise<ActionProposal> {
+    return this.idempotent(key, async () => {
+      const a = this.actionOf(id);
+      if (a.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+      a.state = 'refused';
+      a.owner_note = note.trim() === '' ? null : note;
+      a.decided_at = this.clock.now().toISOString();
+      this.record({
+        action: a.action_type, action_proposal_id: a.id, outcome: 'refused', reason,
+        record_ids: a.about_record_id ? [a.about_record_id] : [],
+      });
+      return structuredClone(a);
+    });
+  }
+
+  // PROVISIONAL: kill-switch methods (178)
+  async setKillSwitch(on: boolean, key: string): Promise<KillSwitchState> {
+    return this.idempotent(key, async () => {
+      if (this.store.killSwitch.on !== on) {
+        this.store.killSwitch = { on, changed_at: this.clock.now().toISOString() };
+        this.record({ action: on ? 'kill_switch.on' : 'kill_switch.off', outcome: 'committed' });
+      }
+      return { ...this.store.killSwitch };
+    });
+  }
 }

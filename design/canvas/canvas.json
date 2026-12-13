@@ -1,0 +1,324 @@
+{
+  "v": 3,
+  "attachments": {},
+  "boards": {
+    "Artboard-snih.dc.html": {
+      "h": 600,
+      "handmade": true,
+      "page": "page-6y4u51",
+      "title": "Artboard 1",
+      "w": 800,
+      "x": 0,
+      "y": 0
+    },
+    "Today.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Today",
+      "w": 1360,
+      "x": 0,
+      "y": 0
+    },
+    "Inbox.dc.html": {
+      "expand": "fill",
+      "h": 1280,
+      "title": "Inbox — table",
+      "w": 1360,
+      "x": 1440,
+      "y": 0
+    },
+    "InboxBoard.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Inbox — board",
+      "w": 1360,
+      "x": 2880,
+      "y": 0
+    },
+    "Settings.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Settings",
+      "w": 1360,
+      "x": 4320,
+      "y": 0
+    },
+    "Record.dc.html": {
+      "expand": "fill",
+      "h": 1080,
+      "title": "Record page",
+      "w": 1360,
+      "x": 5760,
+      "y": 0
+    },
+    "Outbox.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Outbox",
+      "w": 1360,
+      "x": 7200,
+      "y": 0
+    },
+    "TodayDark.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Today — dark",
+      "w": 1360,
+      "x": 0,
+      "y": 1400
+    },
+    "InboxDark.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Inbox — dark",
+      "w": 1360,
+      "x": 1440,
+      "y": 1400
+    },
+    "InboxBoardDark.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Inbox board — dark",
+      "w": 1360,
+      "x": 2880,
+      "y": 1400
+    },
+    "SettingsDark.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "Settings — dark",
+      "w": 1360,
+      "x": 4320,
+      "y": 1400
+    },
+    "RecordDark.dc.html": {
+      "expand": "fill",
+      "h": 1080,
+      "title": "Record page — dark",
+      "w": 1360,
+      "x": 5760,
+      "y": 1400
+    },
+    "OutboxDark.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Outbox — dark",
+      "w": 1360,
+      "x": 7200,
+      "y": 1400
+    },
+    "LifeMap.dc.html": {
+      "expand": "fill",
+      "h": 1040,
+      "title": "Life map",
+      "w": 1360,
+      "x": 8640,
+      "y": 0
+    },
+    "LifeMapDark.dc.html": {
+      "expand": "fill",
+      "h": 1040,
+      "title": "Life map — dark",
+      "w": 1360,
+      "x": 8640,
+      "y": 1400
+    },
+    "AIPanel.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "AI panel · browser tool call",
+      "w": 1600,
+      "x": 0,
+      "y": 2800
+    },
+    "AIPanelDark.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "AI panel — dark",
+      "w": 1600,
+      "x": 1760,
+      "y": 2800
+    },
+    "TabletToday.dc.html": {
+      "h": 1120,
+      "title": "Tablet · 834",
+      "w": 834,
+      "x": 0,
+      "y": 4200,
+      "radius": 18
+    },
+    "PhoneToday.dc.html": {
+      "h": 844,
+      "title": "Phone · 390",
+      "w": 390,
+      "x": 954,
+      "y": 4200,
+      "radius": 28
+    },
+    "PhoneAI.dc.html": {
+      "h": 844,
+      "title": "Phone · AI sheet",
+      "w": 390,
+      "x": 1424,
+      "y": 4200,
+      "radius": 28
+    },
+    "ProposalReview.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Proposal — review",
+      "w": 1360,
+      "x": 0,
+      "y": 5700
+    },
+    "ActionReceipts.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Action receipts",
+      "w": 1360,
+      "x": 1440,
+      "y": 5700
+    },
+    "RefusedWrite.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Refused write · conflict",
+      "w": 1360,
+      "x": 2880,
+      "y": 5700
+    },
+    "SavedViewEditor.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Saved view · editor",
+      "w": 1360,
+      "x": 4320,
+      "y": 5700
+    },
+    "BulkImport.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "Bulk import · staging",
+      "w": 1360,
+      "x": 5760,
+      "y": 5700
+    },
+    "BrowserTab.dc.html": {
+      "expand": "fill",
+      "h": 1160,
+      "title": "Browser tab · action panel",
+      "w": 1600,
+      "x": 0,
+      "y": 7400
+    },
+    "WhatsAppTab.dc.html": {
+      "expand": "fill",
+      "h": 1160,
+      "title": "WhatsApp tab · action panel",
+      "w": 1600,
+      "x": 1760,
+      "y": 7400
+    },
+    "PhoneWhatsApp.dc.html": {
+      "h": 844,
+      "title": "Phone · WhatsApp shared to NamBox",
+      "w": 390,
+      "x": 3440,
+      "y": 7400,
+      "radius": 28
+    }
+  },
+  "createdOnFiles": {
+    "at": "2026-12-05T09:00:00Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "launch": {
+    "view": "canvas"
+  },
+  "notes": {
+    "n-screens": {
+      "kind": "title1",
+      "maxW": 10000,
+      "text": "NamBox — screens",
+      "x": 0,
+      "y": -300
+    },
+    "n-dark": {
+      "kind": "title1",
+      "maxW": 10000,
+      "text": "Dark mode",
+      "x": 0,
+      "y": 1140
+    },
+    "n-ai": {
+      "kind": "title1",
+      "maxW": 3200,
+      "text": "AI panel",
+      "x": 0,
+      "y": 2540
+    },
+    "n-adaptive": {
+      "kind": "title1",
+      "maxW": 3200,
+      "text": "Adaptive",
+      "x": 0,
+      "y": 3940
+    },
+    "n-weekzero": {
+      "kind": "title1",
+      "maxW": 6000,
+      "text": "Week zero — what section 11 now needs",
+      "x": 0,
+      "y": 5400
+    },
+    "n-browser": {
+      "kind": "title1",
+      "maxW": 6000,
+      "text": "Apps beside NamBox — browser tabs",
+      "x": 0,
+      "y": 7100
+    }
+  },
+  "order": [
+    "Today.dc.html",
+    "Inbox.dc.html",
+    "InboxBoard.dc.html",
+    "Settings.dc.html",
+    "Record.dc.html",
+    "Outbox.dc.html",
+    "LifeMap.dc.html",
+    "TodayDark.dc.html",
+    "InboxDark.dc.html",
+    "InboxBoardDark.dc.html",
+    "SettingsDark.dc.html",
+    "RecordDark.dc.html",
+    "OutboxDark.dc.html",
+    "LifeMapDark.dc.html",
+    "AIPanel.dc.html",
+    "AIPanelDark.dc.html",
+    "TabletToday.dc.html",
+    "PhoneToday.dc.html",
+    "PhoneAI.dc.html",
+    "ProposalReview.dc.html",
+    "ActionReceipts.dc.html",
+    "RefusedWrite.dc.html",
+    "SavedViewEditor.dc.html",
+    "BulkImport.dc.html",
+    "BrowserTab.dc.html",
+    "WhatsAppTab.dc.html",
+    "PhoneWhatsApp.dc.html",
+    "Artboard-snih.dc.html"
+  ],
+  "pages": [
+    {
+      "id": "page-1",
+      "name": "Page 1"
+    },
+    {
+      "id": "page-6y4u51",
+      "name": "Page 2"
+    }
+  ],
+  "title": "NamBox — UI mockups"
+}

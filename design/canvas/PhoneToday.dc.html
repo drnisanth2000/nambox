@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NamBox — Today on a phone</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap">
+<style>
+body{margin:0;background:#FFFFFF;font-family:Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:#1E63E9}a:hover{color:#1550C0}
+button{font-family:inherit}
+</style>
+</helmet>
+
+<div style="width: 390px; height: 844px; box-sizing: border-box; background: #EEF3FA; display: flex; flex-direction: column; overflow: hidden">
+
+  <div style="background: #FFFFFF; border-bottom: 1px solid #E8EEF7; padding: 14px 16px; display: flex; align-items: center; gap: 10px; flex: 0 0 auto">
+    <span style="width: 30px; height: 30px; border-radius: 9px; background: {{accent}}; display: flex; align-items: center; justify-content: center; flex: 0 0 auto">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10 12 4l8 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"></path><path d="M9 20v-6h6v6"></path></svg>
+    </span>
+    <button type="button" style="display: flex; align-items: center; gap: 6px; background: transparent; border: 0; font-size: 14px; font-weight: 500; color: #102A43; cursor: pointer; flex: 1; text-align: left">Clinic
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#8B9CB3" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
+    </button>
+    <button type="button" aria-label="Open the AI panel" style="width: 34px; height: 34px; border-radius: 10px; background: #E8F0FE; border: 0; display: flex; align-items: center; justify-content: center; cursor: pointer">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="{{accent}}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4.5 13.6 9l4.4 1.6-4.4 1.6L12 16.6 10.4 12 6 10.6 10.4 9z"></path><path d="M18 16.5l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7z"></path></svg>
+    </button>
+    <span style="width: 30px; height: 30px; border-radius: 50%; background: #D8E4F5; display: flex; align-items: center; justify-content: center; font-size: 11.5px; font-weight: 600; color: #2C4B75">NR</span>
+  </div>
+
+  <div style="flex: 1 1 auto; overflow: hidden; padding: 16px; display: flex; flex-direction: column; gap: 13px">
+
+    <div>
+      <div style="font-size: 10px; font-weight: 600; letter-spacing: 1.2px; color: #64748B">THE GATE</div>
+      <h1 style="margin: 4px 0 0; font-size: 24px; font-weight: 600; color: #102A43; letter-spacing: -0.4px">Today</h1>
+    </div>
+
+    <div style="display: flex; gap: 8px">
+      <div style="flex: 1; background: #FFFFFF; border-radius: 12px; padding: 9px 11px">
+        <div style="font-size: 19px; font-weight: 600; color: #102A43; line-height: 1.1">4</div>
+        <div style="font-size: 11.5px; color: #5B6B81; margin-top: 2px">Waiting</div>
+      </div>
+      <div style="flex: 1; background: #FFFFFF; border-radius: 12px; padding: 9px 11px">
+        <div style="font-size: 19px; font-weight: 600; color: #102A43; line-height: 1.1">18</div>
+        <div style="font-size: 11.5px; color: #5B6B81; margin-top: 2px">To triage</div>
+      </div>
+      <div style="flex: 1; background: #FFFFFF; border-radius: 12px; padding: 9px 11px">
+        <div style="font-size: 19px; font-weight: 600; color: #102A43; line-height: 1.1">3</div>
+        <div style="font-size: 11.5px; color: #5B6B81; margin-top: 2px">Due today</div>
+      </div>
+    </div>
+
+    <div style="background: #FFFFFF; border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 10px; align-items: center; text-align: center">
+      <span style="font-size: 11px; color: #44596F; background: #EEF3FA; border-radius: 999px; padding: 4px 11px">1 of 4 waiting</span>
+      <div style="display: flex; align-items: center; gap: 7px">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#5B7FB9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="m3 7 9 6 9-6"></path></svg>
+        <span style="font-size: 11.5px; font-weight: 500; letter-spacing: 0.5px; color: #5B6B81">REPLY DRAFT</span>
+      </div>
+      <div style="font-size: 18px; font-weight: 600; color: #102A43; line-height: 1.35">Reply to the lab about repeat bloods</div>
+      <p style="margin: 0; font-size: 13px; color: #5B6B81; line-height: 1.55">Rule matched, drafted from your template. Approving puts it in Drafts — it does not send.</p>
+      <div style="display: flex; flex-wrap: wrap; gap: 6px; justify-content: center">
+        <span style="font-size: 11px; color: #2C4B75; background: #EDF3FC; border-radius: 999px; padding: 4px 10px">No PII leaves</span>
+        <span style="font-size: 11px; color: #2C4B75; background: #EDF3FC; border-radius: 999px; padding: 4px 10px">Reversible</span>
+      </div>
+      <button type="button" style="width: 100%; background: {{accent}}; color: #FFFFFF; border: 0; border-radius: 999px; padding: 14px; font-size: 15px; font-weight: 500; cursor: pointer; margin-top: 2px">Approve</button>
+      <div style="display: flex; gap: 8px; width: 100%">
+        <button type="button" style="flex: 1; background: #FFFFFF; color: #16304F; border: 1px solid #DCE5F2; border-radius: 999px; padding: 12px; font-size: 13.5px; cursor: pointer">Edit</button>
+        <button type="button" style="flex: 1; background: #FFFFFF; color: #C62828; border: 1px solid #F2D6D6; border-radius: 999px; padding: 12px; font-size: 13.5px; cursor: pointer">Reject</button>
+      </div>
+    </div>
+
+    <div style="font-size: 11.5px; font-weight: 600; color: #5B6B81">Next in triage</div>
+    <div style="background: #FFFFFF; border-radius: 13px; overflow: hidden">
+      <div style="display: flex; align-items: center; gap: 9px; padding: 12px 13px; border-bottom: 1px solid #EDF1F8">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#8B9CB3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"></rect><path d="m3 7 9 6 9-6"></path></svg>
+        <span style="flex: 1; min-width: 0; font-size: 13.5px; color: #16304F; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Insurance renewal</span>
+        <span style="font-size: 11px; color: #7488A0">Admin</span>
+      </div>
+      <div style="display: flex; align-items: center; gap: 9px; padding: 12px 13px">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#8B9CB3" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8 8 0 1 1-4.2-7L21 3.5l-1.5 4.2a8 8 0 0 1 1.5 3.8z"></path></svg>
+        <span style="flex: 1; min-width: 0; font-size: 13.5px; color: #16304F; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">Supplier quote — chairs</span>
+        <span style="font-size: 11px; color: #8A5A00">Needs a kind</span>
+      </div>
+    </div>
+  </div>
+
+  <div style="flex: 0 0 auto; background: #FFFFFF; border-top: 1px solid #E8EEF7; padding: 8px 8px 14px; display: flex; align-items: center">
+    <button type="button" style="flex: 1; height: 50px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; background: transparent; border: 0; font-size: 10.5px; color: {{accent}}; cursor: pointer">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"></path></svg>Today</button>
+    <button type="button" style="flex: 1; height: 50px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; background: transparent; border: 0; font-size: 10.5px; color: #7488A0; cursor: pointer">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 13h4l1.5 3h5L16 13h4"></path><path d="M5 5h14l1 8v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5z"></path></svg>Inbox</button>
+    <button type="button" aria-label="Quick capture" style="flex: 0 0 auto; width: 50px; height: 50px; border-radius: 15px; background: {{accent}}; border: 0; display: flex; align-items: center; justify-content: center; cursor: pointer; margin: 0 6px">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
+    </button>
+    <button type="button" style="flex: 1; height: 50px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; background: transparent; border: 0; font-size: 10.5px; color: #7488A0; cursor: pointer">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5M21 3l-6.8 18-3.7-7.5L3 9.8z"></path></svg>Outbox</button>
+    <button type="button" style="flex: 1; height: 50px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; background: transparent; border: 0; font-size: 10.5px; color: #7488A0; cursor: pointer">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"></path></svg>More</button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#1E63E9","options":["#1E63E9","#0F766E","#7C3AED","#C2410C"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return { accent: this.props.accent ?? '#1E63E9' };
+  }
+}
+</script>
+</body>
+</html>

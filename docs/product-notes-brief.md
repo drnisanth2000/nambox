@@ -1,6 +1,8 @@
 # NamBox — brief for grilling
 
-Consolidated on 2026-12-05 from rounds 1–43. This tab is the live record. The full discussion, designs, use cases and sources stay in the history tab: History (rounds 1–43)
+> **The record, from 2026-12-13 (round 92).** This file began as an export of the Claude Doc "NamBox — product notes and decisions", which is now frozen. Every new decision and Updates log row is made here, through a pull request.
+
+Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The full discussion, designs, use cases and sources stay in [`product-notes-history.md`](product-notes-history.md) (rounds 1–43, frozen).
 
 ## How to use this brief
 
@@ -12,6 +14,10 @@ Consolidated on 2026-12-05 from rounds 1–43. This tab is the live record. The 
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-13 | 93 | Three owner decisions. (1) **Phases:** section 2's plan is confirmed as the build order — Phase 0 week zero, Phase 1 thin core (now including the Electron desktop shell with browser tabs, per round 82), Phase 2 read-only email, Phase 3 Creator studio, then later phases; this also settles conflict C2 as recommended. Each phase is a GitHub milestone. (2) **Kanban:** development runs on a GitHub Project board; requirements are broken into issues with a task-contract template, and later phases get their tickets from SOP phase 5 (to-tickets), not up front. (3) **Every pull request is reviewed by several AI reviewers** — CodeRabbit, Codex, Cursor Bugbot and Gemini Code Assist (Google's GitHub reviewer, standing in for Antigravity), with Grok Build run before a PR is opened. This replaces SOP rule 1 (one reviewer per job). Their comments are advice: the builder answers each one, and only the owner merges. `main` is protected: changes only through a pull request, no force-push, all review conversations resolved |
+| 2026-12-13 | 92 | The owner made the GitHub repository the record. The Claude Doc is frozen; brainstorming, specs and plans from the superpowers skills now live in `docs/` |
+| 2026-12-13 | 92 | Doc frozen. The owner made the GitHub repository nambox the record; further rounds are logged in its docs/product-notes-brief.md |
+| 2026-12-13 | 91 | Public GitHub repository nambox created on the owner's instruction: brief and history exported, 28 screen sources plus HTML and PNG renders, AGENTS.md as the one agent file with CLAUDE.md and GEMINI.md importing it, cloud-development rules. Open: whether this doc or the repository Markdown is the record from now on |
 | 2026-12-13 | 90 | TeleDrive dropped. Sidebar on all 23 desktop screens gets the NamBox name and logo back, a collapse button, the earlier full-width workspace picker, Search as a place, and shaded section labels. Proposed: Gemini as one async model provider (video, audio, long documents, cheap bulk drafting) on the paid tier only and never with patient material; MedGemma on the owner's server as a candidate local model for patient material, assistance only; Antigravity as a build-and-test tool on the public repository with synthetic data, not part of the product |
 | 2026-12-13 | 89 | Owner decided the sidebar order (places, Favourites, Boxes with Action and Knowledge, Agents, More; boxes replace Utilities), an adaptive multi-device app, and an always-uncluttered sidebar. Redrawn on all 23 desktop screens, light and dark: compact header with workspace and search, four places, apps as one icon row, Favourites, Boxes, collapsed Agents, More, and a one-line footer; Settings menu opens from the gear. Drew the phone form of WhatsApp: share from WhatsApp into a NamBox sheet, reply opened in WhatsApp with the draft. Proposed for media on TeleDrive: non-patient media only, encrypted before upload, a second copy elsewhere, a stub with checksum in the vault; TeleDrive's own maintenance is in doubt |
 | 2026-12-13 | 88 | Sidebar redrawn on all 21 desktop screens, light and dark: PACKS replaced by drag-reorderable APPS tabs (Hospital mail, WhatsApp, Telegram, Notion, Slack, Open an app), Today and Life map kept, status line shows Gmail by IMAP, boards heightened. Boxes versus Utilities, an Agents section and the open workspace menu were not applied because they are undecided. Proposed for Q51: a NamBox Telegram bot locked to the owner and run by Hermes, capturing text, voice, photos, links and a daily-note thread into the Inbox and giving briefs, reminders and nudges; approval stays in NamBox, no patient material through the bot because bot chats are not end-to-end encrypted, and personal Telegram chats stay in the tab |
@@ -377,7 +383,7 @@ Append-only, non-phi, and holding no object content. Three tables and one derive
 - **Year one:** mostly you, on your VPS, with your five priorities. Selling to others comes after, from the same code.
 - **Why switch from OneOS:** tags instead of folders, views, search by meaning, agents and SaaS are hard to add to OneOS; database versions replace the Git ceremony that took about 70% of OneOS build time.
 
-## 2. What we build first (awaiting your answer)
+## 2. What we build first (Decided 2026-12-13, round 93)
 
 Proposal (decision 137, with conflict C2 resolved as recommended):
 
@@ -390,6 +396,8 @@ Proposal (decision 137, with conflict C2 resolved as recommended):
 | next | Email step 2 (cleanup with Trash receipts, PDF autopilot), then Letters, Website, Finance and Wealth |
 
 Left out of the first release: packs system, Gantt, phone app, other users, letters, website, finance.
+
+**Confirmed by the owner, 2026-12-13 (round 93),** as the phase order, with one change from later rounds: the Electron desktop shell with built-in browser tabs (rounds 82–85) joins the thin core. Phases map to GitHub milestones: Phase 0 week zero, Phase 1 thin core, Phase 2 email, Phase 3 Creator studio, Later.
 
 ## 3. Conflicts found
 
@@ -822,7 +830,7 @@ The owner pasted a second opinion. All of it is accepted; the rules join decisio
 
 | # | Rule | Where |
 | --- | --- | --- |
-| 1 | One reviewer per job: CI for hard checks, CodeRabbit for line comments, a second model using Pocock's two-part checklist (spec, then quality). The superpowers review skill and the built-in /code-review are not used inside the SOP | Phase 7 |
+| 1 | ~~One reviewer per job~~ Replaced in round 93: CI for hard checks, then several AI reviewers on every pull request (CodeRabbit, Codex, Cursor Bugbot, Gemini Code Assist; Grok Build before opening). Their comments are advice; the builder answers each; the owner merges. Rule 9's blind second-model review still applies | Phase 7 |
 | 2 | Clear handovers: brainstorming explores options; grill-with-docs closes questions and updates the glossary and decision records; writing-plans makes the technical plan; to-tickets cuts it into end-to-end slices | Phases 4–5 |
 | 3 | /goal stops after 3 failed fix rounds, or 2 rounds with no progress, and the card goes to you | Phase 6 |
 | 4 | Never weaken a test to pass: no edited assertions, skipped tests, looser types or lint. A test that looks wrong is a stop condition. Review flags any change to tests | Phases 6–7 |
@@ -1940,3 +1948,7 @@ Only the paid API tier tied to a billed Cloud project is used, because the free 
 *MedGemma*, Google's open health model, could run on the owner's own server as the local model for patient material. Google states its output is not for direct clinical decisions, so it stays assistance the doctor checks.
 
 *Antigravity is a build tool, not a part of NamBox.* It is Google's agent-first development environment: its agents edit code, run the app and test it in a browser, and return plans, screenshots and recordings for review. It can help build and test the Electron and React screens. It works only on the public repository with synthetic data, under the same cloud-agent rules as any other builder, and never touches the vault.
+
+**Repository, 2026-12-13 (round 91).** On the owner's instruction NamBox now has a public GitHub repository, `nambox`, holding this brief (exported at rev 177), the History tab, all 28 canvas screen sources, and every screen rendered to plain HTML and PNG by `scripts/render_screens.py` so agents outside Claude Code can read them. `AGENTS.md` is the single instruction file; `CLAUDE.md` and `GEMINI.md` import it. The owner judged that no scrub is needed: every name on the screens is an invented label and no real data exists until deployment. Commits use the GitHub no-reply address.
+
+**Open:** which is the record from now on — this Claude Doc, with the repository as an export, or the repository's Markdown, with this doc frozen? Until answered, this doc stays the record and the repository copy is re-exported after each round.

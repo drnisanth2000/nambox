@@ -14,8 +14,22 @@ only after approval. The full product thinking is in
 
 ## State of the repository
 
-Design and decisions only. **No product code exists yet.** Do not start
-building until the owner says which slice comes first (brief §2 and §8).
+Design and decisions only. **No product code exists yet.** The build goes in
+phases (brief §2), each a GitHub milestone:
+
+| Milestone | Scope |
+|---|---|
+| Phase 0 — Week zero | design document, §11 contracts, telemetry, build plan, SOP skill |
+| Phase 1 — Thin core | login, Postgres with versions and audit, outbox and approvals, Today, kill switch, Electron shell with browser tabs |
+| Phase 2 — Email | read-only mail, rule sorting, suggested-action cards, drafts |
+| Phase 3 — Creator studio | idea bank, calendar board, scripts, two approval gates |
+| Later | email step 2, Letters, Website, Finance and Wealth |
+
+Work only on the current phase. Later phases get their tickets when they start
+(SOP phase 5), not before.
+
+**This repository is the record.** The Claude Doc it was exported from is
+frozen. Decisions, brainstorming, specs and plans are written here.
 
 ## Where things are
 
@@ -23,7 +37,9 @@ building until the owner says which slice comes first (brief §2 and §8).
 |---|---|
 | `docs/product-notes-brief.md` | The live brief: philosophy, decision register (§4), open questions (§5), week-zero specs (§11), screens (§12), updates log |
 | `docs/product-notes-history.md` | Rounds 1–43, frozen. Read only for background |
-| `docs/cloud-development.md` | How agents work on this repo in the cloud |
+| `docs/cloud-development.md` | How agents work on this repo in the cloud, and the AI reviewers |
+| `docs/superpowers/specs/` | Design documents from brainstorming (superpowers) |
+| `docs/superpowers/plans/` | Implementation plans (superpowers writing-plans) |
 | `design/canvas/*.dc.html` | Screen sources, one file per screen |
 | `design/canvas/canvas.json` | Where each screen sits on the canvas, and section titles |
 | `design/screens/` | Generated: plain HTML and PNG of every screen, with an index |
@@ -81,8 +97,43 @@ resolve it yourself.
   what agents read; tell the owner when you change a screen here so the
   canvas can be updated to match.
 
+## Workflow: board, branch, review
+
+1. Every piece of work is an issue on the **NamBox** GitHub Project board,
+   in a phase milestone, written with the *Task contract* template.
+2. Size it (brief §I): Tiny, One session or Several sessions. Login,
+   permissions, database, secrets and new dependencies are never Tiny.
+3. Branch from the latest `origin/main`, one branch per issue. `main` is
+   protected: pull request only, no force-push.
+4. Open a pull request that says `Closes #<issue>` and fills in the template.
+5. The AI reviewers comment on every push (see below). Answer **every**
+   comment: fix it, or reply why not. All conversations must be resolved
+   before merge.
+6. Only the owner merges.
+
+## Review guidelines
+
+Used by every AI reviewer (CodeRabbit, Codex, Cursor Bugbot, Gemini Code
+Assist, Grok Build). Flag, in this order:
+
+1. Real or realistic personal data, patient data, secrets, tokens, cookies or
+   real email addresses anywhere, including fixtures, logs and screenshots.
+2. Anything that sends, deletes, pays or posts without an approved proposal,
+   or an AI call in the request path of an approval.
+3. A database table without tenant scoping and row-level security (§11.5),
+   or a write that bypasses versions and the audit log (§11.1, §11.4).
+4. A weakened test: edited assertions, skipped tests, looser types or lint.
+5. A dependency, framework or service the brief does not name.
+6. Work outside the issue's task contract or the current phase.
+7. Machine ids or unreadable names in anything a person reads.
+
+Skip style nits a formatter would fix. Do not review generated files in
+`design/screens/`.
+
 ## Recording decisions
 
-A new owner decision goes into the brief: the register row in §4, and a new
-row at the top of the Updates log with the date and round number. Mark it
-Decided only if the owner said so in their own words.
+A new owner decision goes into `docs/product-notes-brief.md`: the register
+row in §4, and a new row at the top of the Updates log with the date and the
+next round number. Mark it Decided only if the owner said so in their own
+words. Grill the owner on Open and Proposed items after each brainstorming
+round, and record the answers here in the same pull request.

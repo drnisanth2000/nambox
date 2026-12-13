@@ -23,3 +23,22 @@ a browser profile or any credential.
   the repository.
 - Work that needs the owner's real apps, data or signed-in browser stays on
   the Mac (Remote Control), not in a cloud sandbox.
+
+## AI reviewers on every pull request
+
+Every pull request gets several independent reviews. Their comments are
+advice: the builder answers each one, and only the owner merges. Review rules
+for all of them are in `AGENTS.md` under "Review guidelines".
+
+| Reviewer | When it runs | Config in this repo | Owner sets up once |
+|---|---|---|---|
+| CodeRabbit | every push to a PR | `.coderabbit.yaml` | install the CodeRabbit GitHub app on `nambox` (free for public repos) |
+| Codex | when a PR opens; ask again with `@codex review` | reads `AGENTS.md` review guidelines | turn on code review for `nambox` in Codex settings |
+| Cursor Bugbot | every push to a PR | `.cursor/BUGBOT.md` | turn on Bugbot for `nambox` in the Cursor dashboard (paid plan) |
+| Gemini Code Assist | when a PR opens; ask again with `/gemini review` | `.gemini/config.yaml`, `.gemini/styleguide.md` | install the Gemini Code Assist GitHub app on `nambox` |
+| Grok Build | by the builder, before opening a PR | reads `AGENTS.md` | none; it has no GitHub app, so it runs locally |
+| Antigravity | as a builder that applies review comments, not as a PR bot | reads `GEMINI.md` → `AGENTS.md` | none |
+
+CI (`.github/workflows/checks.yml`) runs a secret scan and checks the
+generated screens match their sources. Once product code exists it also runs
+tests, types and lint, and those become required checks on `main`.

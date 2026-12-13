@@ -174,6 +174,23 @@ point (158) and is checked by a test that lists the interface.
 and `approveAction` sends the `action_hash` the screen drew. The stand-in
 refuses if they differ from what it holds.
 
+**Every write carries an `Idempotency-Key`** (§11.7). The rule covers
+`createProposal`, `createActionProposal`, `approveProposal`,
+`refuseProposal`, `editRecord`, `approveAction`, `refuseAction` and
+`setKillSwitch`.
+
+- **Who makes it:** the client, with `crypto.randomUUID()`, once per owner
+  gesture (one click of Approve, one submitted edit). A screen never makes
+  one.
+- **Retries:** a retry of the same operation reuses the same key. That holds
+  after a lost response, a timeout or a network failure. A new gesture gets
+  a new key.
+- **A repeated key** returns the first response, success or 409, without
+  doing the operation again.
+- **The interface:** each write method takes the key as a required
+  argument. A small helper in `api/` makes the key and retries with it, so a
+  key cannot be left out.
+
 ### The stand-in
 
 A plain TypeScript class implementing `NamBoxApi`, holding synthetic data
@@ -193,6 +210,9 @@ It behaves like the server will, to the extent the screens can see:
   audit event with a synthetic receipt and an outcome of `committed` or
   `failed`. A failed action stays `approved`.
 - **Refusal** writes no version and one audit event.
+- **Idempotency:** the stand-in keeps the first response for each key, and
+  a repeat returns it unchanged. A test retries each write method with the
+  same key and checks that nothing is written twice.
 - **Hashes** are SHA-256 (Web Crypto) over JSON with sorted keys. This is
   close to JCS but not the real thing, and the code says so; the server owns
   canonicalisation.
@@ -300,8 +320,10 @@ each the designer's call unless marked otherwise; the owner can overturn any.
 - **Outbox Hold and Scheduled.** The state machine has no hold, so the
   Phase 1 Outbox is read-only: Scheduled, Sent, Failed, each with exact
   bytes and receipt. Pulling an approved item before it leaves needs a state
-  the brief does not have; it is flagged, not built. "Hold everything" is
-  the kill switch.
+  the brief does not have; it is flagged, not built. The canvas's "Hold
+  everything" is not built either: the kill switch (178) blocks new
+  outside-action approvals and does not hold items already approved, and a
+  hold on approved items needs its own owner decision.
 - **Reply drafts are not used as Phase 1 fixtures.** Whether writing to a
   provider's Drafts folder is a content or an action proposal is unsettled
   (it sits beside 11.8's open Trash question) and belongs to Phase 2 email.

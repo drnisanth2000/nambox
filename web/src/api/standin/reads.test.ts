@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest';
+import { fixedClock } from '../clock';
+import { StandInApi } from './StandInApi';
+
+async function makeApi() {
+  return StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+}
+
+describe('stand-in reads', () => {
+  it('lists exactly the three live proposals and leaves out the expired one', async () => {
+    const api = await makeApi();
+    const proposals = await api.listProposals();
+    expect(proposals).toHaveLength(3);
+    expect(proposals.every((p) => p.state === 'pending')).toBe(true);
+    expect(proposals.every((p) => new Date(p.expires_at) > new Date('2026-12-14T09:00:00Z'))).toBe(true);
+  });
+
+  it('returns versions ordered by seq, the last equal to the current version', async () => {
+    const api = await makeApi();
+    const versions = await api.getVersions('matter-1');
+    expect(versions.map((v) => v.seq)).toEqual([...versions.map((v) => v.seq)].sort((a, b) => a - b));
+    expect(versions.length).toBeGreaterThanOrEqual(1);
+    expect(versions[versions.length - 1]).toEqual((await api.getRecord('matter-1')).current);
+  });
+
+  it('queries untriaged inbox items', async () => {
+    const api = await makeApi();
+    const page = await api.queryRecords({
+      kinds: ['inbox_item'],
+      where: { all: [{ facet: 'triage', op: 'is', value: 'untriaged' }] },
+    });
+    expect(page.rows).toHaveLength(3);
+  });
+
+  it('queries matters due today', async () => {
+    const api = await makeApi();
+    const page = await api.queryRecords({
+      kinds: ['matter'],
+      where: { all: [{ facet: 'due', op: 'on', value: '2026-12-14' }] },
+    });
+    expect(page.rows).toHaveLength(2);
+  });
+
+  it('sorts by select position, honours limit, and defaults to record id', async () => {
+    const api = await makeApi();
+    const bySelect = await api.queryRecords({
+      kinds: ['matter'],
+      sort: [{ facet: 'stage', dir: 'desc' }],
+      limit: 2,
+    });
+    expect(bySelect.rows).toHaveLength(2);
+    expect(bySelect.rows[0]?.current.fields.stage).toBe('signed');
+    const byId = await api.queryRecords({ kinds: ['matter'] });
+    expect(byId.rows.map((r) => r.id)).toEqual([...byId.rows.map((r) => r.id)].sort());
+  });
+
+  it('rejects a where on a phi facet and unsupported operators', async () => {
+    const api = await makeApi();
+    await expect(
+      api.queryRecords({
+        kinds: ['matter'],
+        where: { all: [{ facet: 'clinical_note', op: 'is_empty' }] },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'unsupported_query' });
+    await expect(
+      api.queryRecords({
+        kinds: ['matter'],
+        where: { all: [{ facet: 'title', op: 'contains' as 'is', value: 'x' }] },
+      }),
+    ).rejects.toMatchObject({ code: 'unsupported_query' });
+  });
+
+  it('rejects unknown ids with not_found', async () => {
+    const api = await makeApi();
+    await expect(api.getRecord('missing')).rejects.toMatchObject({ status: 404, code: 'not_found' });
+    await expect(api.getVersions('missing')).rejects.toMatchObject({ code: 'not_found' });
+    await expect(api.getVersion('matter-1', 'missing')).rejects.toMatchObject({ code: 'not_found' });
+  });
+
+  it('serves action proposals newest first and an audit newest first', async () => {
+    const api = await makeApi();
+    const actions = await api.listActionProposals();
+    expect(actions).toHaveLength(5);
+    const times = actions.map((a) => a.created_at);
+    expect(times).toEqual([...times].sort().reverse());
+    expect((await api.getKillSwitch()).on).toBe(false);
+    const audit = await api.getAudit();
+    expect(audit.map((a) => a.at)).toEqual([...audit.map((a) => a.at)].sort().reverse());
+  });
+
+  it('keeps every fixture string free of @ outside bracketed placeholders', async () => {
+    const api = await makeApi();
+    const everything = JSON.stringify([
+      await api.getAccount(),
+      await api.getRegistry(),
+      (await api.queryRecords({ kinds: ['matter'] })).rows,
+      (await api.queryRecords({ kinds: ['inbox_item'] })).rows,
+      await api.listProposals(),
+      await api.listActionProposals(),
+      await api.getAudit(),
+    ]);
+    const stripped = everything.replace(/\[[^\]]*\]/g, '');
+    expect(stripped).not.toContain('@');
+  });
+});

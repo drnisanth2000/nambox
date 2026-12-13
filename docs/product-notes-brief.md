@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-13 | 94 | The owner renamed the Cascade **Cascade Learning (CL)**, positioned as new research in harness engineering; the academic description stays a cost-aware cascade with rule distillation. The engines now carry plain labels — coding → ML → AI — and the summary line "rules for facts, learning for habits, AI for language" is added to the Cascade and to the routing examples. Name collision with Cascade-Correlation and Deep Cascade Learning recorded, with how to manage it. Also: NamBox moves to its own Claude Code project rooted at the repository folder |
 | 2026-12-13 | 93 | Three owner decisions. (1) **Phases:** section 2's plan is confirmed as the build order — Phase 0 week zero, Phase 1 thin core (now including the Electron desktop shell with browser tabs, per round 82), Phase 2 read-only email, Phase 3 Creator studio, then later phases; this also settles conflict C2 as recommended. Each phase is a GitHub milestone. (2) **Kanban:** development runs on a GitHub Project board; requirements are broken into issues with a task-contract template, and later phases get their tickets from SOP phase 5 (to-tickets), not up front. (3) **Every pull request is reviewed by several AI reviewers** — CodeRabbit, Codex, Cursor Bugbot and Gemini Code Assist (Google's GitHub reviewer, standing in for Antigravity), with Grok Build run before a PR is opened. This replaces SOP rule 1 (one reviewer per job). Their comments are advice: the builder answers each one, and only the owner merges. `main` is protected: changes only through a pull request, no force-push, all review conversations resolved |
 | 2026-12-13 | 92 | The owner made the GitHub repository the record. The Claude Doc is frozen; brainstorming, specs and plans from the superpowers skills now live in `docs/` |
 | 2026-12-13 | 92 | Doc frozen. The owner made the GitHub repository nambox the record; further rounds are logged in its docs/product-notes-brief.md |
@@ -94,19 +95,25 @@ NamBox gives every object a box, and every box a purpose.
 
 In, through, out. Nothing leaves without leaving something you can find again.
 
-### The Cascade: three engines, cheapest-right first
+### Cascade Learning (CL): three engines, cheapest-right first
 
 Most products say "AI-powered" and stop there. NamBox runs three technologies, and the craft is knowing which to reach for.
 
 | Engine | What it is | What it handles | What it costs |
 | --- | --- | --- | --- |
-| Rules | plain deterministic code | anything with one right answer — a bank statement is a bank statement | nothing to run, and exact every time |
-| Learning | a model trained on your own decisions | your patterns: who matters, what you always archive, what you never leave unanswered | almost nothing per item, and it sharpens with use |
-| AI | a large language model | the genuinely new — an unfamiliar contract, a reply in your voice | tokens, money and energy, so it is called last and not first |
+| Rules (coding) | plain deterministic code | anything with one right answer — a bank statement is a bank statement | nothing to run, and exact every time |
+| Learning (ML) | a machine-learning model trained on your own decisions | your patterns: who matters, what you always archive, what you never leave unanswered | almost nothing per item, and it sharpens with use |
+| AI (LLM) | a large language model | the genuinely new — an unfamiliar contract, a reply in your voice | tokens, money and energy, so it is called last and not first |
 
 Most of what reaches you is routine, and routine does not need a language model. By the time anything reaches the AI, the other two engines have already taken everything they could. That is what keeps NamBox fast, cheap to run, and lighter than a product that sends every message to a model.
 
+In one line: **coding → ML → AI. Rules for facts, learning for habits, AI for language.**
+
 **The name, decided 2026-12-08.** The architecture is called **the Cascade**: rules first, learning next, AI last, each engine handing on only what it cannot settle, and anything the AI settles becoming a rule so the cascade gets shorter every month. In technical and academic writing it is described as a *cost-aware cascade with rule distillation* — both established terms, which places the work in a vocabulary a reviewer already has and puts the novelty where it actually is: not in cascading, but in distilling a model's behaviour into human-readable rules the owner approves. **Three-Engine Cascade** may be used once on a technical page; everywhere else it is simply the Cascade.
+
+**Renamed 2026-12-13 (round 94): Cascade Learning (CL).** The owner renamed the architecture **Cascade Learning**, short form **CL**, and positions it as new research in **harness engineering** — the design of the runtime around a model (its tools, context, constraints and feedback loops) rather than the model itself. CL is a harness-level contribution: it decides *which* engine handles each object, and it learns by turning the AI's settled answers into rules. The academic description stays *a cost-aware cascade with rule distillation*. Use **Cascade Learning (CL)** on first mention and **CL** after; "the Cascade" in older rows of the Updates log means the same thing.
+
+*Name collision to manage.* "Cascade learning" already names older neural-network training methods — Cascade-Correlation (Fahlman and Lebiere, 1990) and Deep Cascade Learning (Marquez et al., 2018), which train a network layer by layer. Neither is about routing work between rules, ML and an LLM. Any paper or page using CL should say so in one sentence, and pair the name with *harness engineering* so searches and reviewers land in the right field.
 
 **Names considered and rejected.** "3D hybrid" reads as three-dimensional and suggests graphics. "Hybrid" and "best of all worlds" describe no mechanism and are what a vendor says when it cannot explain one. The word *cascade* is itself the explanation, which is why it was chosen.
 
@@ -124,7 +131,7 @@ So you do what you love, and NamBox handles what you do not.
 
 ### What routes what — the owner's three examples (2026-12-08)
 
-The routing question is settled by example rather than by rule, and these three are now the reference cases.
+The routing question is settled by example rather than by rule, and these three are now the reference cases. The line between them: **rules for facts, learning for habits, AI for language.**
 
 | What arrives | What you do with it | Engine | Why that one |
 | --- | --- | --- | --- |
@@ -294,7 +301,7 @@ Status: Proposed, 2026-12-08. The owner intends to publish the touch-rate result
 
 To be registered and dated before the first object is logged. After that nothing below changes except by a dated amendment published alongside it.
 
-**1. Title.** How far does AI use fall when an assistant distils its own decisions into rules? A twelve-month instrumented case study of a cost-aware cascade.
+**1. Title.** How far does AI use fall when an assistant distils its own decisions into rules? A twelve-month instrumented case study of Cascade Learning (CL), a cost-aware cascade, in harness engineering.
 
 **2. Study type.** Prospective, single-install, instrumented longitudinal case study with an internal randomised holdout.
 
@@ -1786,7 +1793,7 @@ Five screens were drawn on 2026-12-13, in a new canvas row headed "Week zero —
 
 **The owner's "Browser use" sketch, 2026-12-13 — read and Proposed, nothing drawn.** It shows Gmail and WhatsApp as tabs, each with a panel docked to its right. On Gmail the panel is labelled Action, grows out of the selected row like a tab, is resizable and draggable, and is driven by human, ML and AI. On WhatsApp the panel is labelled AI Box, and a bracketed run of messages is sent to #patient, #clinic and #PaMo. Work can be assigned to agents such as @contentmaster and @PA.
 
-What matches the doc: the panel growing out of its row is the row-to-panel link proposed in round 80; human over ML and AI is the Cascade with approval on top; and assigning to an @agent is decision 58, with the result returning as a proposal.
+What matches the doc: the panel growing out of its row is the row-to-panel link proposed in round 80; human over ML and AI is Cascade Learning (CL) with approval on top; and assigning to an @agent is decision 58, with the result returning as a proposal.
 
 What it changes or collides with:
 

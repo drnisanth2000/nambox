@@ -1,0 +1,18 @@
+name: Owner decision
+description: A question only the owner can answer
+labels: ["owner"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: Options and recommendation
+  - type: textarea
+    id: refs
+    attributes:
+      label: Brief references

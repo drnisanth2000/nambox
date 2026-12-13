@@ -1,0 +1,56 @@
+name: Task contract
+description: A piece of work an agent or person can pick up
+labels: ["type: feature"]
+body:
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome
+      description: What is true when this is done, in one or two sentences.
+    validations:
+      required: true
+  - type: dropdown
+    id: size
+    attributes:
+      label: Size
+      options: ["Tiny", "One session", "Several sessions"]
+    validations:
+      required: true
+  - type: textarea
+    id: in_scope
+    attributes:
+      label: In scope
+      description: Files, folders or areas this may change.
+    validations:
+      required: true
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Must not change
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance checks
+      description: Commands or steps that prove it works.
+    validations:
+      required: true
+  - type: textarea
+    id: depends
+    attributes:
+      label: Depends on
+      description: Issues that must merge first.
+  - type: textarea
+    id: stop
+    attributes:
+      label: Stop and ask the owner if
+      value: |
+        - a dependency, schema or security boundary must change
+        - anything destructive is needed
+        - the brief leaves the question Open
+  - type: textarea
+    id: refs
+    attributes:
+      label: Brief references
+      description: Sections or decision numbers in docs/product-notes-brief.md.

@@ -50,6 +50,7 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
   if ((q.sort?.length ?? 0) > 1) throw unsupported(q.sort?.[1]?.facet ?? '');
   const sort = q.sort?.[0];
   const sortDef = sort ? facetFor(registry, kind, sort.facet) : null;
+  if (sortDef?.sensitivity === 'phi') throw unsupported(sortDef.key);
 
   let out = rows.filter((r) => r.kind === kind
     && conditions.every((c) => matches(c, r.current.fields[c.facet])));

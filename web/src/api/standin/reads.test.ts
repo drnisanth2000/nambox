@@ -70,6 +70,13 @@ describe('stand-in reads', () => {
     ).rejects.toMatchObject({ code: 'unsupported_query' });
   });
 
+  it('sort on clinical_note is unsupported_query', async () => {
+    const api = await makeApi();
+    await expect(
+      api.queryRecords({ kinds: ['matter'], sort: [{ facet: 'clinical_note', dir: 'asc' }] }),
+    ).rejects.toMatchObject({ status: 422, code: 'unsupported_query', facet: 'clinical_note' });
+  });
+
   it('rejects unknown ids with not_found', async () => {
     const api = await makeApi();
     await expect(api.getRecord('missing')).rejects.toMatchObject({ status: 404, code: 'not_found' });

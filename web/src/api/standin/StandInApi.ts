@@ -134,6 +134,9 @@ export class StandInApi implements NamBoxApi {
 
   async createProposal(intent: ProposalIntent, key: string): Promise<Proposal> {
     return this.idempotent(key, async () => {
+      if (intent.origin === 'owner_edit') {
+        throw new ApiError(422, 'unknown_facet', 'Only an owner edit may use this origin', { facet: 'origin' });
+      }
       const proposal = await buildProposal(this.store, intent, this.clock.now());
       this.store.proposals.set(proposal.id, proposal);
       return structuredClone(proposal);
@@ -147,15 +150,21 @@ export class StandInApi implements NamBoxApi {
     const now = this.clock.now();
     if (p.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
     if (new Date(p.expires_at).getTime() <= now.getTime()) {
+      this.audit(p, 'expired', 'proposal_expired', p.items.map((i) => i.record_id));
       throw new ApiError(409, 'proposal_expired', `Proposal ${id} has expired`);
     }
     if (shown.length !== p.items.length || p.items.some((it, i) => it.content_hash !== shown[i])) {
       throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the proposal holds');
     }
+    const checked = new Set<string>();
     for (const item of p.items) {
       const rec = store.records.get(item.record_id);
+      if (checked.has(item.record_id)) {
+        throw this.stale(p, 'record_moved', `${item.record_id} appears twice`, item, true);
+      }
+      checked.add(item.record_id);
       if (item.base_version_id === null) {
-        if (rec) throw this.stale(p, 'already_created', `Record ${item.record_id} already exists`, item, false);
+        if (rec) throw this.stale(p, 'already_created', `Record ${item.record_id} already exists`, item, true);
         continue;
       }
       const base = store.versions.get(item.base_version_id);
@@ -196,6 +205,14 @@ export class StandInApi implements NamBoxApi {
     return out;
   }
 
+  private audit(p: Proposal, outcome: 'conflicted' | 'expired', reason: string, recordIds: string[]): void {
+    this.store.audit.push({
+      id: newId(this.store, 'audit'), at: this.clock.now().toISOString(), actor: 'owner',
+      action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve', proposal_id: p.id,
+      action_proposal_id: null, record_ids: recordIds, outcome, content_hash: null, reason, receipt: null,
+    });
+  }
+
   /** The 409 for a stale item. A moved base or record supersedes the proposal: it is never re-based. */
   private stale(p: Proposal, code: 'base_moved' | 'record_moved' | 'already_created', message: string,
     item: { record_id: string }, supersede: boolean): ApiError {
@@ -205,6 +222,7 @@ export class StandInApi implements NamBoxApi {
       p.state = 'superseded';
       p.decided_at = this.clock.now().toISOString();
     }
+    this.audit(p, 'conflicted', code, [item.record_id]);
     return new ApiError(409, code, message, {
       record_id: item.record_id,
       ...(cur ? { current: { current_version_id: cur.id, current_content_hash: cur.content_hash } } : {}),
@@ -221,12 +239,13 @@ export class StandInApi implements NamBoxApi {
       if (p.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
       const at = this.clock.now().toISOString();
       p.state = 'refused';
+      p.owner_note = note.trim() === '' ? null : note;
       p.decided_at = at;
       this.store.audit.push({
         id: newId(this.store, 'audit'), at, actor: 'owner', action: 'proposal.refuse', proposal_id: p.id,
         action_proposal_id: null, record_ids: p.items.map((i) => i.record_id), outcome: 'refused',
         content_hash: p.items.length === 1 ? p.items[0]?.content_hash ?? null : null,
-        reason: note.trim() === '' ? reason : `${reason}: ${note}`, receipt: null,
+        reason, receipt: null,
       });
       return structuredClone(p);
     });

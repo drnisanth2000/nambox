@@ -111,7 +111,7 @@ export async function buildFixtures(now: Date): Promise<Store> {
   function addProposal(p: Pick<Proposal, 'id' | 'origin' | 'rationale' | 'items'> & Partial<Proposal>) {
     const proposal: Proposal = {
       state: 'pending', on_behalf_of: null, expires_at: at(7 * DAY), created_at: at(-10 * MINUTE),
-      decided_at: null, ...p,
+      decided_at: null, owner_note: null, ...p,
     };
     store.proposals.set(proposal.id, proposal);
   }
@@ -153,7 +153,7 @@ export async function buildFixtures(now: Date): Promise<Store> {
       on_behalf_of: a.origin === 'agent' ? 'hermes.triage' : null, rationale: a.rationale,
       expires_at: at(created + DAY), about_record_id: a.about, created_at: at(created),
       decided_at: a.decided ? at(created + 5 * MINUTE) : null,
-      outcome: a.decided?.outcome ?? null, receipt: a.decided?.receipt ?? null,
+      outcome: a.decided?.outcome ?? null, receipt: a.decided?.receipt ?? null, owner_note: null,
     });
     if (a.decided) {
       const event: AuditEvent = {

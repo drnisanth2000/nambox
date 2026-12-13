@@ -14,7 +14,8 @@ export type ApiErrorCode =
   | 'unknown_facet'
   | 'hash_mismatch'
   | 'unsupported_query'
-  | 'kill_switch';
+  | 'kill_switch'
+  | 'duplicate_item'; // PROVISIONAL: 11.10 one item per record
 
 export interface ApiErrorExtra {
   facet?: string;

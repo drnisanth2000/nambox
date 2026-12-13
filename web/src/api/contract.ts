@@ -18,13 +18,15 @@ export interface Version { id: string; record_id: string; seq: number; parent_ve
 export interface RecordView { id: string; kind: string; current: Version }
 export type ProposalState = 'pending' | 'approved' | 'refused' | 'superseded' | 'expired';
 export type ProposalOrigin = 'rule' | 'agent' | 'import' | 'owner_edit' | 'revert';
+// `body` and `trashed` appear in `changes` as pseudo-facets when they change.
 export interface FacetChange { facet: string; old: unknown; new: unknown }
 export interface ProposalItem { record_id: string; kind: string; base_version_id: string | null;
   base_content_hash: string | null; fields: Fields; body: string; trashed: boolean;
   content_hash: string; changes: FacetChange[] }
 export interface Proposal { id: string; state: ProposalState; origin: ProposalOrigin;
   on_behalf_of: string | null; rationale: string; expires_at: string; created_at: string;
-  decided_at: string | null; items: ProposalItem[] }
+  decided_at: string | null; items: ProposalItem[];
+  owner_note: string | null } // PROVISIONAL: round 57, note kept on the proposal row
 export interface IntentItem { record_id: string | null; kind?: string; base_version_id: string | null;
   set?: Fields; unset?: string[]; body?: { op: 'replace'; text: string }; trashed?: boolean }
 export interface ProposalIntent { origin: ProposalOrigin; on_behalf_of?: string; rationale: string;
@@ -34,11 +36,12 @@ export interface ActionProposal { id: string; action_type: ActionType; params: R
   action_hash: string; state: ProposalState; origin: 'rule' | 'agent' | 'owner';
   on_behalf_of: string | null; rationale: string; expires_at: string; about_record_id: string | null;
   created_at: string; decided_at: string | null; outcome: 'committed' | 'failed' | null;
-  receipt: Record<string, unknown> | null }
+  receipt: Record<string, unknown> | null;
+  owner_note: string | null } // PROVISIONAL: round 57, note kept on the proposal row
 export type RefusalReason = 'not_wanted' | 'wrong' | 'not_now'; // PROVISIONAL: #14
 export interface AuditEvent { id: string; at: string; actor: string; action: string;
   proposal_id: string | null; action_proposal_id: string | null; record_ids: string[];
-  outcome: 'committed' | 'failed' | 'refused'; content_hash: string | null; reason: string | null;
+  outcome: 'committed' | 'failed' | 'refused' | 'conflicted' | 'expired'; content_hash: string | null; reason: string | null;
   receipt: Record<string, unknown> | null }
 export interface Condition { facet: string; op: 'is' | 'on' | 'before' | 'is_empty'; value?: unknown }
 export interface RecordQuery { kinds: [string]; where?: { all: Condition[] };

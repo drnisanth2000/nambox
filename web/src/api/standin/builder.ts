@@ -80,11 +80,19 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
 /** The five steps of 11.10, minus encryption: resolve, merge, validate, hash, set expiry. Stores nothing. */
 export async function buildProposal(store: Store, intent: ProposalIntent, now: Date): Promise<Proposal> {
   const items: ProposalItem[] = [];
-  for (const item of intent.items) items.push(await buildItem(store, item));
+  const seen = new Set<string>();
+  for (const item of intent.items) {
+    const built = await buildItem(store, item);
+    if (seen.has(built.record_id)) {
+      throw new ApiError(422, 'duplicate_item', `Two items for ${built.record_id}`, { record_id: built.record_id });
+    }
+    seen.add(built.record_id);
+    items.push(built);
+  }
   return {
     id: newId(store, 'proposal'), state: 'pending', origin: intent.origin,
     on_behalf_of: intent.on_behalf_of ?? null, rationale: intent.rationale,
     expires_at: new Date(now.getTime() + windowMs(intent.origin)).toISOString(),
-    created_at: now.toISOString(), decided_at: null, items,
+    created_at: now.toISOString(), decided_at: null, items, owner_note: null,
   };
 }

@@ -160,3 +160,79 @@ describe('content writes', () => {
     expect(b).toBe(a);
   });
 });
+
+describe('content writes, review fixes', () => {
+  it('two items for one record are refused at build', async () => {
+    const { api } = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const item = { record_id: 'matter-1', base_version_id: rec.current.id };
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ ...item, set: { stage: 'sent' } }, { ...item, set: { next_step: 'Call' } }],
+    }, 'k1'));
+    expect(err.code).toBe('duplicate_item');
+    expect(err.record_id).toBe('matter-1');
+  });
+
+  it('refuse keeps the note on the proposal, not in the audit reason', async () => {
+    const { api } = await makeApi();
+    const p = await api.refuseProposal('proposal-1', 'wrong', 'my own words', 'k1');
+    expect(p.owner_note).toBe('my own words');
+    const event = (await api.getAudit()).find((e) => e.proposal_id === 'proposal-1')!;
+    expect(event.reason).toBe('wrong');
+  });
+
+  it('a conflict writes one conflicted audit event and no version', async () => {
+    const { api } = await makeApi();
+    const rec = await api.getRecord('matter-3');
+    await api.editRecord('matter-3', rec.current.id, rec.current.content_hash, { set: { next_step: 'x' } }, 'k0');
+    const before = (await api.getAudit()).length;
+    const p = (await api.listProposals()).find((x) => x.id === 'proposal-1')!;
+    const err = await rejection(api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'k1'));
+    expect(err.code).toBe('record_moved');
+    const audit = await api.getAudit();
+    expect(audit).toHaveLength(before + 1);
+    const event = audit.find((e) => e.proposal_id === 'proposal-1')!;
+    expect(event).toMatchObject({ outcome: 'conflicted', reason: 'record_moved', record_ids: ['matter-3'] });
+    expect((await api.getRecord('matter-3')).current.seq).toBe(2);
+    expect((await api.refuseProposal('proposal-1', 'wrong', '', 'k2').catch((e) => e)).code).toBe('proposal_not_pending');
+  });
+
+  it('createProposal refuses origin owner_edit', async () => {
+    const { api } = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const err = await rejection(api.createProposal({
+      origin: 'owner_edit', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { stage: 'sent' } }],
+    }, 'k1'));
+    expect(err.facet).toBe('origin');
+  });
+
+  it('approved version carries exactly the shown content hash and fields', async () => {
+    const { api } = await makeApi();
+    const p = (await api.listProposals()).find((x) => x.id === 'proposal-2')!;
+    const [v] = await api.approveProposal(p.id, [p.items[0]!.content_hash], 'k1');
+    expect(v!.content_hash).toBe(p.items[0]!.content_hash);
+    expect(v!.fields).toEqual(p.items[0]!.fields);
+  });
+
+  it('same key twice on approveProposal returns the first result and writes once', async () => {
+    const { api } = await makeApi();
+    const p = (await api.listProposals()).find((x) => x.id === 'proposal-2')!;
+    const hashes = [p.items[0]!.content_hash];
+    const first = await api.approveProposal(p.id, hashes, 'same');
+    const second = await api.approveProposal(p.id, hashes, 'same');
+    expect(second).toEqual(first);
+    expect((await api.getRecord('matter-4')).current.seq).toBe(2);
+    expect((await api.getAudit()).filter((e) => e.proposal_id === p.id)).toHaveLength(1);
+  });
+
+  it('expired proposal stays pending after a refused approval', async () => {
+    const { api } = await makeApi();
+    const err = await rejection(api.approveProposal('proposal-4', [], 'k1'));
+    expect(err.code).toBe('proposal_expired');
+    expect((await api.getAudit()).find((e) => e.proposal_id === 'proposal-4')).toMatchObject({ outcome: 'expired' });
+    // Still pending, so a refusal is not rejected with proposal_not_pending.
+    expect((await api.refuseProposal('proposal-4', 'not_now', '', 'k2')).state).toBe('refused');
+  });
+});

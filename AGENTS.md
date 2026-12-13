@@ -44,6 +44,7 @@ frozen. Decisions, brainstorming, specs and plans are written here.
 | `design/canvas/canvas.json` | Where each screen sits on the canvas, and section titles |
 | `design/screens/` | Generated: plain HTML and PNG of every screen, with an index |
 | `scripts/render_screens.py` | Regenerates `design/screens/` from `design/canvas/` |
+| `design/tools/sidebar.py` | Redraws the shared left sidebar on all desktop screens |
 
 ## How to read a decision
 

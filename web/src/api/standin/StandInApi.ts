@@ -38,7 +38,7 @@ export class StandInApi implements NamBoxApi {
    * lose its response: the caller gets a NetworkError and retries with the same key.
    */
   private simulateNetwork(): void {
-    const writes = new Set<string>([
+    const writes = new Set<(typeof API_METHODS)[number]>([
       'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
       'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
     ]);

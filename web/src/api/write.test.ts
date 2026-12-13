@@ -16,16 +16,26 @@ describe('callWrite', () => {
       },
     });
     const a = await api.createActionProposal('email.send', { to: '[RECIPIENT]' }, 'Test', null, 'c1');
+    // The write must have happened before the response was lost.
+    await expect(api.approveAction(a.id, a.action_hash, 'direct')).rejects.toBeInstanceOf(NetworkError);
+    expect((await api.listActionProposals()).find((x) => x.id === a.id)!.state).toBe('approved');
+    expect((await api.getAudit()).filter((e) => e.action_proposal_id === a.id)).toHaveLength(1);
+    // A retry with the same key returns the first result and writes nothing more.
+    const first = await api.approveAction(a.id, a.action_hash, 'direct');
+    expect(first.outcome).toBe('committed');
+    expect((await api.getAudit()).filter((e) => e.action_proposal_id === a.id)).toHaveLength(1);
+    // And callWrite hands the same key to every attempt.
+    lose = true;
+    const b = await api.createActionProposal('email.send', { to: '[OTHER]' }, 'Test', null, 'c2');
     const keys: string[] = [];
     const done = await callWrite((key) => {
       keys.push(key);
-      return api.approveAction(a.id, a.action_hash, key);
+      return api.approveAction(b.id, b.action_hash, key);
     });
     expect(done.outcome).toBe('committed');
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
-    const events = (await api.getAudit()).filter((e) => e.action_proposal_id === a.id);
-    expect(events).toHaveLength(1);
+    expect((await api.getAudit()).filter((e) => e.action_proposal_id === b.id)).toHaveLength(1);
   });
 
   it('ApiError is not retried', async () => {

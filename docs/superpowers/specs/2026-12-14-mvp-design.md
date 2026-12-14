@@ -146,7 +146,13 @@ Three parts:
   was written.
 - **Tag changes by the owner are instant**: one click to add, remove or swap,
   no approval screen. They are still versioned and audited, and they teach
-  the rules (§4).
+  the rules (§4). The click follows the owner-edit pattern of decision 158:
+  in one transaction the owner's own click creates and commits an
+  `owner_edit` content proposal for the tag, and, for the matching Gmail
+  label, creates and approves an action proposal with its receipt. So
+  nothing reaches Gmail without the person (AGENTS rule 3) — the click is
+  the approval. While the kill switch is on, the tag still changes in NamBox
+  and the label change waits.
 - A view is a filter, not a lock. Sharing a workspace with another person is
   out of scope and needs its own rule before it exists.
 
@@ -211,6 +217,14 @@ server except one step:
      mail: age band, sex, symptoms and durations, relevant history, and the
      question ("probable diagnoses, standard treatment, draft a reply advising
      next steps"). The full original mail stays recorded in NamBox.
+   - **How the case question is built without an AI:** plain code fills age
+     band and sex where it can find them; the clinical sentences of the body
+     go in after Presidio has removed names and places and dates have been
+     made relative ("2 days ago"). Signatures, greetings, quoted threads and
+     anything outside the clinical sentences are dropped.
+   - **Fail closed:** if plain code cannot isolate clinical sentences, or the
+     strict leak check finds anything, nothing goes to OpenRouter; the mail
+     goes to the doctor marked "no AI help: could not be made anonymous".
 4. **Leak check (fails closed).** Before sending, plain code scans the
    outgoing request for every name and address in that request's codebook
    and for phone, email, PAN, GSTIN, Aadhaar and account-number patterns. A
@@ -280,8 +294,12 @@ Supporting rules:
   the Mac. Never Downloads or the Desktop.
 - **Plain-code parsing** writes a short summary (sender, document type,
   amount, dates, for example "Axis CC statement, Nov 2026, due 5 Dec") filed
-  with the record. Parsing runs on the Mac helper, reusing the owner's Agent
-  project readers where they fit; PDF passwords live only in the Mac
+  with the record. **Where parsing runs:** a PDF without a password is parsed
+  on the server by plain code before approval, so its summary is on the
+  approval card; this means the server reads the attachment bytes from Gmail
+  before approval (they are not kept after the receipt). A password-protected
+  PDF is parsed on the Mac helper after approval, reusing the owner's Agent
+  project readers where they fit, because PDF passwords live only in the Mac
   Keychain.
 - **On approval** the Mac helper saves the file, confirms it, and the receipt
   records the path. If the owner also chose "delete the mail from Gmail",
@@ -320,12 +338,26 @@ Supporting rules:
   grants in the first-run setup.
 - Pairing: the first-run setup pairs the Mac with the server once; the token
   is stored in the Keychain and can be revoked from Settings (62).
+- **Getting past Cloudflare's login:** the helper does not use the owner's
+  interactive Cloudflare login. It presents a **Cloudflare Access service
+  token** (a non-interactive credential Cloudflare issues for machines),
+  allowed only on the helper's own endpoints, and behind that its paired
+  device token. Both live in the Keychain; revoking either cuts the helper
+  off. The web client in the Mac app's window uses the owner's normal
+  Cloudflare login and passkey.
 
 ### 9. Hosting and security
 
 - **Docker compose project** on the Oracle server: NamBox server, Postgres 17,
-  `cloudflared`. Own network, own volumes, a fixed memory limit so the other
-  apps and NamBox cannot starve each other. Nothing listens on a public port.
+  Presidio (its own Python container, reachable only from the NamBox server),
+  `cloudflared`. Own network, own volumes, nothing on a public port.
+- **Memory budget** on 2 Arm cores and 12 GB shared with CloudPanel, MySQL,
+  Hermes, n8n and agentes.chat: NamBox server 1 GB, Postgres 1.5 GB, Presidio
+  1.5 GB, `cloudflared` 128 MB — a hard limit of about 4 GB for the whole
+  set, so neither side can starve the other. Presidio uses the medium spaCy
+  English model, not the large one, to stay inside its share. Every image
+  must be built for Arm64; the first hosting task checks that, and measures
+  the other apps' real use before setting the limits.
 - **Access:** Cloudflare Tunnel to a NamBox subdomain, with a Cloudflare
   Access login in front. Behind it, NamBox's own login with a passkey (Touch
   ID, Face ID), per brief §2.
@@ -391,6 +423,7 @@ Approving this document approves these packages for the server and Mac app
 | Electron and electron-builder | the Mac app, unsigned | MIT |
 | Testcontainers (dev only) | real Postgres in tests | MIT |
 | Presidio (analyzer and anonymizer), in its own container | finding names in free text (decision 135) | MIT |
+| pdfjs-dist | reading text from PDFs without a password on the server | Apache-2.0 |
 
 Any other package is proposed in its own pull request first.
 
@@ -482,9 +515,9 @@ builder review".
    (§11 rule table), never by the approval writing a record directly.
    "Unread left of the starting 400" counts mails not yet decided in
    NamBox, not Gmail's unread flag.
-6. **PDF summary timing.** The approval card shows file name, sender,
-   proposed folder and, when the PDF is not password-protected, a summary
-   parsed on the server by plain code. Password-protected PDFs are summarised
+6. **PDF summary timing** (see §7, "Where parsing runs"). The approval card
+   shows file name, sender, proposed folder and, when the PDF is not
+   password-protected, a summary parsed on the server by plain code. Password-protected PDFs are summarised
    on the Mac after approval. Attachment bytes pass from Gmail through the
    server to the Mac helper over the paired, encrypted channel, and are not
    kept on the server after the receipt.
@@ -497,6 +530,11 @@ builder review".
   open to change as needs move (decision 219). AGENTS.md is updated to match.
 
 ## Left to the builder
+
+- Extending the client contract (`web/src/api/contract.ts`), whose
+  `ActionType` today has four values, to the nine Gmail actions plus PDF
+  filing, file clean-up and the Agent hand-off; the stand-in and its tests
+  follow.
 
 - Exact table layouts, following §11.
 - The AI model on OpenRouter, chosen by test.

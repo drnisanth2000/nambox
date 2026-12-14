@@ -392,7 +392,9 @@ Append-only, non-phi, and holding no object content. Three tables and one derive
 - **Year one:** mostly you, on your VPS, with your five priorities. Selling to others comes after, from the same code.
 - **Why switch from OneOS:** tags instead of folders, views, search by meaning, agents and SaaS are hard to add to OneOS; database versions replace the Git ceremony that took about 70% of OneOS build time.
 
-## 2. What we build first (Decided 2026-12-13, round 93)
+## 2. What we build first (Decided 2026-12-13, round 93; replaced 2026-12-14, round 96)
+
+**Replaced in round 96 (219).** A "First release" milestone replaces Phases 1 and 2 below: Gmail read and send with approvals, workspaces by tag, the codebook and AI suggestions, PDF filing, a minimal unsigned Mac app without browser tabs, hosting on the owner's server. Design: docs/superpowers/specs/2026-12-14-mvp-design.md. The order stays open to change, in the owner's words: something will be deferred, something will come earlier. The table below is kept as the round 93 record.
 
 Proposal (decision 137, with conflict C2 resolved as recommended):
 
@@ -415,9 +417,9 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | # | Conflict | Where | Recommendation |
 | --- | --- | --- | --- |
 | C1 | **Where the truth lives:** Markdown files plus Git, or the database | 77, 79, 82, 85, 100 say files; 95, 137 and the data model say Postgres with versions | **Resolved: Postgres is the record; Markdown is the body format and an export projection.** Note bodies are stored as Markdown text in a column, so decision 100 stands untouched, and the read-only folder export of decision 82 stays — written on demand from the database rather than being the truth. Decision 79 keeps its ideas in database form: IDs never change, an encrypted area for sensitive data, attachments stored by fingerprint. Drop 77 and the file-as-truth part of 82. |
-| C2 | **What comes first** | 118 (Decided) puts Letters second; 137 puts Creator studio second; 75 puts cleanup first; 57 has Gantt at launch | Email, then Creator studio, then Letters, Website, Finance. First email release reads and suggests; cleanup and PDF autopilot are email step 2. Gantt comes with the first SaaS launch, not the first personal release |
+| C2 | **What comes first** | 118 (Decided) puts Letters second; 137 puts Creator studio second; 75 puts cleanup first; 57 has Gantt at launch | **Resolved in round 96 (219):** the First release (email read and send, PDF filing) comes first; Creator studio next; Letters, Website, Finance later; order open to change. Earlier recommendation: Email, then Creator studio, then Letters, Website, Finance. First email release reads and suggests; cleanup and PDF autopilot are email step 2. Gantt comes with the first SaaS launch, not the first personal release |
 | C3 | **Where year one runs** | 72 and 73 say your Mac; 74 (Decided) says the VPS | Year one is the server version for one user on the VPS; the Mac uses it in the browser. An all-on-one-Mac mode stays a later option for solo doctors |
-| C4 | **Which cloud AI** | 69 and 134 say OpenRouter; 132 says Vertex AI Gemini as the one provider | Start with OpenRouter (zero retention is already on) for ordinary text after hiding personal details; sensitive items only on our own models; add Vertex later only if needed |
+| C4 | **Which cloud AI** | 69 and 134 say OpenRouter; 132 says Vertex AI Gemini as the one provider | **Resolved for the first release in round 96 (199, 200):** OpenRouter with zero retention, through the codebook; patient mail only as a generic case question. Vertex stays a later option. Earlier recommendation: Start with OpenRouter (zero retention is already on) for ordinary text after hiding personal details; sensitive items only on our own models; add Vertex later only if needed |
 | C5 | **Is the Hermes email bridge still needed** | 124, 125, Q65 and Q79 assumed NamBox email was months away; 137 says 3–4 weeks | Skip bridge cleanup and moving OneOS to the VPS (closes Q65 and Q79). Hermes stays your personal assistant; bridge digest and drafts only if NamBox slips |
 | C6 | **Propose-only vs automatic small actions** | 138 guard 1 says every change is a proposal; the pipeline design lets tags and filing happen automatically; Q52 asks | Rules and trained models may tag, sort and file inside NamBox automatically (versioned, undoable, logged). Chat-AI output, anything that leaves, deletes or spends is always a proposal |
 | C7 | **Timeline** | old roadmap: daily use after about 3 months; round 32: 2–3 months; 137: 5–6 weeks | 137 replaces both for the first release; a product others can buy stays 12–18 months away; redraw the roadmap with the design doc |
@@ -696,32 +698,24 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 
 80 questions were raised over 43 rounds. 11 are answered and 9 more are settled if you accept the recommendations; the rest are sorted by when they matter. Full wording is in the History tab.
 
-**Answered or settled:** Q1–Q4 (channels), Q38 (by 131), Q48 (by 57), Q63 (by 73), Q66 (by 79), Q67 (by 119: NamBox only), Q68 (by 88), Q69 (by 99; Agent tool backup in a separate session). Settled if you accept the recommendations: Q9 and Q49 (by 71), Q47 (by C2), Q62 (by C4), Q65 and Q79 (by C5), Q52 (by C6), Q70 and Q72 (by 21/112/114).
+**Answered or settled:** round 96 settled Q17 (204), Q18, Q71 and Q73 (205), Q42 (202), Q64 (186), Q77 (181), Q80 (201) and decision 22 (203). Earlier: Q1–Q4 (channels), Q38 (by 131), Q48 (by 57), Q63 (by 73), Q66 (by 79), Q67 (by 119: NamBox only), Q68 (by 88), Q69 (by 99; Agent tool backup in a separate session). Settled if you accept the recommendations: Q9 and Q49 (by 71), Q47 (by C2), Q62 (by C4), Q65 and Q79 (by C5), Q52 (by C6), Q70 and Q72 (by 21/112/114).
 
 **A. Needed before the first release** (grill these first)
 
 | Q | Question |
 | --- | --- |
-| Q77 | Which mailboxes first (personal, college, clinic)? Do letters come mostly by email, on paper, or both? |
 | Q27 | Which social platforms first for Creator studio (Instagram, YouTube, LinkedIn, X)? |
 | Q37 | Which creator tools do you use today (voice, video, avatar, image)? Which two first? |
 | Q28 | May routine replies to comments go out automatically, or do you approve every reply? |
 | Q14 | Which actions are never automated, even after the AI proves accurate? |
-| Q17 | What does success look like in numbers (minutes saved a day, share sorted correctly)? |
-| Q64 | Which VPS do you have (provider, region, size)? Keep it, or buy one in India? |
 | Q78 | Is Hermes running today, and where? Which model does it use? |
 | Decision 23 | Is the job inbox allowed by your employer's IT policy? |
-| Q18 | How many hours a week can you review? |
-| Q73 | Monthly budget for coding agents and tools? |
-| Q71, Q74 | Claude Code only, or Claude Code plus Codex? Start agents through GitHub Agent HQ or the Claude Code GitHub Action? |
+| Q74 | Start agents through GitHub Agent HQ or the Claude Code GitHub Action? (Q71 answered in round 96: Claude Code plus Codex) |
 
 **B. Direction (answer before the repo goes public or anyone else uses it)**
 
 | Q | Question |
 | --- | --- |
-| Q80 | Is selling NamBox to others a real goal in the next one or two years? |
-| Q42 | NamBox's own licence: closed, or open source (AGPL like OneOS)? |
-| Decision 22 | Product name: pick 2–3 favourites to check |
 | Q8 | Do we keep a promise that all your data can be taken out as files? |
 | Q5, Q24 | One product or three? In one sentence, why would a customer switch to us? |
 | Q6, Q45, Q46 | First paying customer; pricing per user, workspace, pack or usage; outside packs or only ours? |
@@ -1503,7 +1497,7 @@ The enforcement is structural: the action-approval path has no access to the ver
 
 **Not revertible, by construction.** This is what invariant 2's exception is for: an external side effect has no revert. What exists afterwards is the receipt, plus a recovery action where the provider offers one — itself an action proposal, separately approved. Nothing in this design pretends a sent email can be unsent.
 
-Still open: whether moving something to Trash at the provider is an action proposal or a content proposal with a side effect. It is the first case where the two kinds touch, and it should be settled before the email slice rather than during it.
+Settled in round 96 (185, design doc §6): moving a mail to Trash at the provider, and deleting it forever, are action proposals with receipts; the local record then changes through an ordinary version carrying that action's audit event id. Earlier note: whether this was an action proposal or a content proposal with a side effect was the first case where the two kinds touch.
 
 ### 11.9 What an agent may see and do
 
@@ -1521,6 +1515,8 @@ Stripping happens server-side, while the prompt is assembled — not by instruct
 The reason this does not break writing is 11.3's composition rule. The agent proposes an intent over the facets it can see; the server reads the base version and merges that intent over it, carrying the untouched `fields_enc` and the encrypted body through unchanged. So the agent's proposal is a complete, correct, hashable snapshot without the agent ever having read the parts it may not see — and the Proposal Builder must preserve those parts verbatim, because a builder that re-derived them from the agent's partial view would silently blank every `phi` facet it could not see.
 
 This settles the sensitivity half of conflict C4. Which cloud model, and whether a cloud agent sees `sensitive` facets at all or only `normal`, is still open.
+
+**One exception, round 96 (200).** For patient mail, plain code may build a *generic case question* from a `phi` body — age band, sex, and the clinical sentences after Presidio has removed names and places and dates are made relative — and send only that to OpenRouter with zero retention. No `phi` value itself is sent; if the question cannot be built safely, nothing is sent (design doc §5).
 
 **What an agent may do**, exhaustively:
 

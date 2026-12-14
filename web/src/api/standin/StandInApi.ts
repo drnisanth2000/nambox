@@ -3,7 +3,7 @@ import type {
   Proposal, ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Version,
 } from '../contract';
 import { systemClock, type Clock } from '../clock';
-import { API_METHODS } from '../contract';
+import { API_METHODS, WRITE_METHODS } from '../contract';
 import { ApiError, NetworkError } from '../errors';
 import { actionHash, canonicalJson, sha256Hex } from '../hash';
 import { buildProposal } from './builder';
@@ -38,10 +38,7 @@ export class StandInApi implements NamBoxApi {
    * lose its response: the caller gets a NetworkError and retries with the same key.
    */
   private _simulateNetwork(): void {
-    const writes = new Set<(typeof API_METHODS)[number]>([
-      'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
-      'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
-    ]);
+    const writes = new Set<string>(WRITE_METHODS);
     const self = this as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
     for (const name of API_METHODS) {
       const original = self[name]!.bind(this);

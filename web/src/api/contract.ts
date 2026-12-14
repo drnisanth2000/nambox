@@ -59,6 +59,12 @@ export const API_METHODS = [
   'getAudit', 'getKillSwitch', 'setKillSwitch',
 ] as const;
 
+/** The methods that change something. A client refreshes what it shows after any of them succeeds. */
+export const WRITE_METHODS = [
+  'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
+  'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
+] as const satisfies readonly (typeof API_METHODS)[number][];
+
 export interface NamBoxApi {
   getAccount(): Promise<Account>; // PROVISIONAL: login design settles the source of the name
   getRegistry(): Promise<Registry>;

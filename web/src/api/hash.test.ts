@@ -32,3 +32,12 @@ describe('actionHash', () => {
     expect(a).not.toBe(b);
   });
 });
+
+describe('canonicalJson, __proto__ keys', () => {
+  it('keeps a parsed __proto__ key as data, so its value changes the hash', async () => {
+    const a = JSON.parse('{"__proto__":{"tag":"a"}}') as Record<string, unknown>;
+    const b = JSON.parse('{"__proto__":{"tag":"b"}}') as Record<string, unknown>;
+    expect(canonicalJson(a)).toBe('{"__proto__":{"tag":"a"}}');
+    expect(await actionHash('browser.open', a)).not.toBe(await actionHash('browser.open', b));
+  });
+});

@@ -9,7 +9,9 @@ export function canonicalJson(v: unknown): string {
 function sortKeys(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(sortKeys);
   if (v !== null && typeof v === 'object') {
-    const out: Record<string, unknown> = {};
+    // Null prototype: a parsed "__proto__" key stays an own property instead of
+    // changing the prototype, so it is serialised and hashed like any other key.
+    const out = Object.create(null) as Record<string, unknown>;
     for (const key of Object.keys(v).sort()) {
       out[key] = sortKeys((v as Record<string, unknown>)[key]);
     }

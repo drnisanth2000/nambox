@@ -148,4 +148,22 @@ describe('stand-in reads', () => {
     }
     expect(newId(store, 'proposal')).toBe('proposal-7');
   });
+  it('rejects an operator the facet type does not support, and keeps valid ones', async () => {
+    const api = await makeApi();
+    await expect(api.queryRecords({
+      kinds: ['matter'], where: { all: [{ facet: 'title', op: 'before', value: '0000' }] },
+    })).rejects.toMatchObject({ status: 422, code: 'unsupported_query' });
+    await expect(api.queryRecords({
+      kinds: ['matter'], where: { all: [{ facet: 'title', op: 'is', value: 'Lease counter-offer' }] },
+    })).resolves.toMatchObject({ rows: [{ id: 'matter-1' }] });
+  });
+
+  it('leaves trashed records out of queries but keeps them readable', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    await api.editRecord('matter-1', rec.current.id, rec.current.content_hash, { trashed: true }, 'trash-1');
+    const page = await api.queryRecords({ kinds: ['matter'] });
+    expect(page.rows.map((r) => r.id)).not.toContain('matter-1');
+    expect((await api.getRecord('matter-1')).current.trashed).toBe(true);
+  });
 });

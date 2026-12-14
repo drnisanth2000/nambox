@@ -256,3 +256,49 @@ describe('content writes, review fixes', () => {
     expect((await api.refuseProposal('proposal-4', 'not_now', '', 'k2')).state).toBe('refused');
   });
 });
+
+describe('content writes, PR 34 review', () => {
+  it('refuses removing a required facet and allows removing an optional one', async () => {
+    const { api } = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{ record_id: 'matter-1', base_version_id: rec.current.id, unset: ['title'] }],
+    }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('missing_required');
+    expect(err.facet).toBe('title');
+    const ok = await api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{ record_id: 'matter-1', base_version_id: rec.current.id, unset: ['next_step'] }],
+    }, 'k2');
+    expect(ok.items[0]!.fields.next_step).toBeUndefined();
+  });
+
+  it('refuses a create without a required facet', async () => {
+    const { api } = await makeApi();
+    const err = await rejection(api.createProposal({
+      origin: 'rule', rationale: 'x', items: [{ record_id: null, kind: 'matter', base_version_id: null, set: { stage: 'drafting' } }],
+    }, 'k1'));
+    expect(err.code).toBe('missing_required');
+  });
+
+  it('refuses items whose change differs in shape, and keeps a same-shape batch', async () => {
+    const { api } = await makeApi();
+    const one = await api.getRecord('matter-1');
+    const two = await api.getRecord('matter-2');
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x', items: [
+        { record_id: 'matter-1', base_version_id: one.current.id, set: { stage: 'sent' } },
+        { record_id: 'matter-2', base_version_id: two.current.id, set: { next_step: 'Call' } },
+      ],
+    }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('mixed_change_shapes');
+    const batch = await api.createProposal({
+      origin: 'rule', rationale: 'x', items: [
+        { record_id: 'matter-1', base_version_id: one.current.id, set: { stage: 'signed' } },
+        { record_id: 'matter-2', base_version_id: two.current.id, set: { stage: 'signed' } },
+      ],
+    }, 'k2');
+    expect(batch.items).toHaveLength(2);
+  });
+});

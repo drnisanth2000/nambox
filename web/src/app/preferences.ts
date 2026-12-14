@@ -22,7 +22,17 @@ function pick<T extends string>(value: unknown, allowed: readonly T[], fallback:
   return allowed.includes(value as T) ? (value as T) : fallback
 }
 
-export function loadPreferences(storage: Storage): UiPreferences {
+/** localStorage, or null when the browser blocks it: its getter can throw a SecurityError. */
+export function browserStorage(): Storage | null {
+  try {
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
+export function loadPreferences(storage: Storage | null): UiPreferences {
+  if (storage === null) return { ...DEFAULT_PREFERENCES }
   let parsed: unknown
   try {
     const raw = storage.getItem(STORAGE_KEY)

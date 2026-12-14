@@ -19,6 +19,20 @@ function checkFacet(store: Store, kind: string, key: string): void {
   if (!def) throw new ApiError(422, 'unknown_facet', `Unknown facet ${key}`, { facet: key });
 }
 
+function isEmpty(v: unknown): boolean {
+  return v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+}
+
+/** What makes items one decision (11.10): the same facets set and unset, the same body and trash change. */
+function changeShape(intent: IntentItem): string {
+  return canonicalJson({
+    set: Object.keys(intent.set ?? {}).sort(),
+    unset: [...(intent.unset ?? [])].sort(),
+    body: intent.body !== undefined,
+    trashed: intent.trashed ?? null,
+  });
+}
+
 async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem> {
   const set = intent.set ?? {};
   const unset = intent.unset ?? [];
@@ -56,6 +70,12 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
 
   const fields: Fields = { ...baseFields, ...structuredClone(set) };
   for (const key of unset) delete fields[key];
+  // PROVISIONAL: missing_required, 11.6 says a record cannot be saved without a required facet
+  for (const def of store.registry.facets) {
+    if (def.required && def.applies_to.includes(kind) && isEmpty(fields[def.key])) {
+      throw new ApiError(422, 'missing_required', `${def.label} is required`, { facet: def.key });
+    }
+  }
   const body = intent.body ? intent.body.text : baseBody;
   const trashed = intent.trashed ?? baseTrashed;
 
@@ -91,6 +111,11 @@ export async function buildProposal(store: Store, intent: ProposalIntent, now: D
     }
     seen.add(built.record_id);
     items.push(built);
+  }
+  // PROVISIONAL: mixed_change_shapes, 11.10 refuses unrelated edits batched together
+  const shape = changeShape(intent.items[0]!);
+  if (intent.items.some((item) => changeShape(item) !== shape)) {
+    throw new ApiError(422, 'mixed_change_shapes', 'Items in one proposal must make the same change');
   }
   return {
     id: newId(store, 'proposal'), state: 'pending', origin: intent.origin,

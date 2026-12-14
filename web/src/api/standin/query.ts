@@ -1,7 +1,22 @@
 import type { Condition, FacetDef, RecordQuery, RecordView, Registry } from '../contract';
 import { ApiError } from '../errors';
 
-const OPERATORS = new Set(['is', 'on', 'before', 'is_empty']);
+type Op = Condition['op'];
+
+/** The subset of 11.6's operator table this stand-in runs, by facet type. Anything else is a 422. */
+function operatorsFor(type: FacetDef['type']): ReadonlySet<Op> {
+  switch (type) {
+    case 'date':
+    case 'datetime':
+      return new Set<Op>(['on', 'before', 'is_empty']);
+    case 'long_text':
+    case 'multi_select':
+    case 'file':
+      return new Set<Op>(['is_empty']);
+    default:
+      return new Set<Op>(['is', 'is_empty']);
+  }
+}
 
 function unsupported(facet: string): ApiError {
   return new ApiError(422, 'unsupported_query', `Unsupported query on ${facet}`, { facet });
@@ -39,20 +54,22 @@ function compare(a: string | number, b: string | number): number {
   return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
 }
 
-/** Subset: is, on, before, is_empty; one sort facet; limit. No phi facet in `where`. */
+/** Subset: is, on, before, is_empty, checked per facet type; one sort facet; limit. No phi facet in `where`. */
 export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery): RecordView[] {
   const kind = q.kinds[0];
   const conditions = q.where?.all ?? [];
   for (const c of conditions) {
-    if (!OPERATORS.has(c.op)) throw unsupported(c.facet);
-    if (facetFor(registry, kind, c.facet).sensitivity === 'phi') throw unsupported(c.facet);
+    const def = facetFor(registry, kind, c.facet);
+    if (def.sensitivity === 'phi') throw unsupported(c.facet);
+    if (!operatorsFor(def.type).has(c.op)) throw unsupported(c.facet);
   }
   if ((q.sort?.length ?? 0) > 1) throw unsupported(q.sort?.[1]?.facet ?? '');
   const sort = q.sort?.[0];
   const sortDef = sort ? facetFor(registry, kind, sort.facet) : null;
   if (sortDef?.sensitivity === 'phi') throw unsupported(sortDef.key);
 
-  let out = rows.filter((r) => r.kind === kind
+  // Trashed records stay readable by id (history, restore) but never appear in a list (11.1).
+  let out = rows.filter((r) => r.kind === kind && !r.current.trashed
     && conditions.every((c) => matches(c, r.current.fields[c.facet])));
   out = [...out].sort((a, b) => {
     if (sort && sortDef) {

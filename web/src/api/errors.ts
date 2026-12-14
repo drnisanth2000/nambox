@@ -18,7 +18,9 @@ export type ApiErrorCode =
   | 'duplicate_item' // PROVISIONAL: 11.10 one item per record
   | 'empty_proposal' // PROVISIONAL: no items
   | 'origin_not_allowed' // PROVISIONAL: owner_edit origin refused in createProposal
-  | 'missing_kind'; // PROVISIONAL: create without a kind
+  | 'missing_kind' // PROVISIONAL: create without a kind
+  | 'missing_required' // PROVISIONAL: a required facet would be empty (11.6 required)
+  | 'mixed_change_shapes'; // PROVISIONAL: items differ in change shape (11.10, a proposal is one decision)
 
 export interface ApiErrorExtra {
   facet?: string;

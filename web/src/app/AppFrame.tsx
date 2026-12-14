@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Placeholder } from '../screens/Placeholder'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
-import { applyPreferences, loadPreferences, savePreferences, type UiPreferences } from './preferences'
+import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
 import css from './AppFrame.module.css'
 
 const NARROW = '(max-width: 899px)'
@@ -46,7 +46,7 @@ function Screen({ route }: { route: string }) {
 
 export function AppFrame() {
   const route = useRoute()
-  const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(window.localStorage))
+  const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(browserStorage()))
   const narrow = useNarrow()
   // Session only: below 900px the stored choice is never touched.
   const [expandedWhileNarrow, setExpandedWhileNarrow] = useState(false)
@@ -57,12 +57,25 @@ export function AppFrame() {
 
   const latest = useRef(preferences)
 
+  // Follow the OS light or dark switch while this visit's theme is system.
+  // Reads the live choice, so a choice that could not be saved still wins.
+  useEffect(() => {
+    const mq = window.matchMedia?.(DARK)
+    if (!mq) return
+    const on = () => {
+      if (latest.current.theme === 'system') applyPreferences(latest.current, document.documentElement, mq.matches)
+    }
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [])
+
   function change(update: (p: UiPreferences) => UiPreferences) {
     const next = update(latest.current)
     latest.current = next
     setPreferences(next)
     try {
-      savePreferences(window.localStorage, next)
+      const storage = browserStorage()
+      if (storage) savePreferences(storage, next)
     } catch {
       // Storage may be full or blocked; the choice still applies for this visit.
     }

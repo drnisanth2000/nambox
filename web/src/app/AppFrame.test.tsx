@@ -151,3 +151,47 @@ describe('AppFrame', () => {
     expect(window.localStorage.getItem('nambox.ui-preferences')).toContain('"sidebarCollapsed":false')
   })
 })
+
+describe('AppFrame, PR 34 review', () => {
+  it('still renders when the browser blocks localStorage', async () => {
+    const blocked = vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage is blocked', 'SecurityError')
+    })
+    try {
+      await renderAt('/today')
+      expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: 'Theme' }))
+      expect(document.documentElement.dataset.theme).toBe('light')
+    } finally {
+      blocked.mockRestore()
+    }
+  })
+
+  it('an OS theme change follows the live session choice, not the stored one', async () => {
+    let osDark = false
+    const listeners: Array<() => void> = []
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      get matches() { return query.includes('prefers-color-scheme') ? osDark : false },
+      media: query,
+      addEventListener: (_: string, fn: () => void) => { if (query.includes('prefers-color-scheme')) listeners.push(fn) },
+      removeEventListener: () => {},
+    }))
+    try {
+      await renderAt('/today')
+      // Stored theme is system; the OS turning dark applies dark.
+      osDark = true
+      act(() => listeners.forEach((fn) => fn()))
+      expect(document.documentElement.dataset.theme).toBe('dark')
+      // Choose light for this visit; the OS flipping again must not undo it.
+      fireEvent.click(screen.getByRole('button', { name: 'Theme' }))
+      expect(document.documentElement.dataset.theme).toBe('light')
+      osDark = false
+      act(() => listeners.forEach((fn) => fn()))
+      osDark = true
+      act(() => listeners.forEach((fn) => fn()))
+      expect(document.documentElement.dataset.theme).toBe('light')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})

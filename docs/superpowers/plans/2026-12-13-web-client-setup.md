@@ -262,7 +262,7 @@ export interface NamBoxApi {
     3. For a create, if the id already exists, it is `409 already_created`.
   - **The error** carries `record_id` and `current`.
   - **On success:** one new version per item, with `seq + 1` and `source: 'approval'`; the state becomes `approved`; one audit event with `outcome: 'committed'` and `record_ids`.
-- **Refuse.** No version. The state becomes `refused`, and one audit event with `outcome: 'refused'` and `reason` set to the reason code. The note goes into the event's `reason` only when it is not empty.
+- **Refuse.** No version. The state becomes `refused`, and one audit event with `outcome: 'refused'` and `reason` set to the reason code only. The owner's note never goes into the audit event; it is kept on the proposal row as `owner_note` (§11.4, round 57).
 - **`editRecord`.** Builds a proposal with origin `owner_edit` and approves it in one step, with the same guards. It returns the new version, with `source: 'owner_edit'`.
 - **Idempotency.** Every write method looks up `idempotencyKey` first. A seen key returns the stored result, or throws the stored `ApiError`, and does nothing. Store the outcome before returning it.
 

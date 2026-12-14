@@ -1,0 +1,2 @@
+.frame { display: flex; min-height: 100vh; background: var(--window); color: var(--text); }
+.main { flex: 1 1 560px; min-width: 0; padding: 28px 36px; }

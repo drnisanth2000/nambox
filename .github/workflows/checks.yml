@@ -26,3 +26,20 @@ jobs:
       - run: python3 scripts/render_screens.py --no-png
       - name: generated HTML is committed
         run: git diff --exit-code -- design/screens/html design/screens/README.md
+  web:
+    name: web client checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build

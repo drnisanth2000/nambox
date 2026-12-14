@@ -1,0 +1,142 @@
+// Icon paths copied from design/tools/sidebar.py (SV). Drawn inline, no icon library.
+import type { ReactNode } from 'react'
+
+export type IconName = 'collapse' | 'bldg' | 'updown' | 'sun' | 'inbox' | 'out' | 'map' | 'search' | 'star' | 'action' | 'knowledge' | 'people' | 'memory' | 'more' | 'gear' | 'moon' | 'power' | 'chev' | 'home' | 'half'
+
+const PATHS: Record<IconName, ReactNode> = {
+  collapse: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M9 4.5v15M15.5 10l-2 2 2 2" />
+    </>
+  ),
+  bldg: (
+    <>
+      <path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-5h6v5" />
+    </>
+  ),
+  updown: (
+    <>
+      <path d="m8 9 4-4 4 4M8 15l4 4 4-4" />
+    </>
+  ),
+  sun: (
+    <>
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4" />
+    </>
+  ),
+  inbox: (
+    <>
+      <path d="M4 13h4l1.5 3h5L16 13h4" />
+      <path d="M5 5h14l1 8v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-5z" />
+    </>
+  ),
+  out: (
+    <>
+      <path d="M21 3 10.5 13.5M21 3l-6.8 18-3.7-7.5L3 9.8z" />
+    </>
+  ),
+  map: (
+    <>
+      <path d="m9 4 6 2 5-2v14l-5 2-6-2-5 2V6z" />
+      <path d="M9 4v14m6-12v14" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="m16 16 4.5 4.5" />
+    </>
+  ),
+  star: (
+    <>
+      <path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.3L12 16l-4.9 2.6 1.1-5.3-4-3.7 5.4-.6z" />
+    </>
+  ),
+  action: (
+    <>
+      <rect x="4" y="4" width="16" height="16" rx="3" />
+      <path d="m8.5 12 2.5 2.5 4.5-5" />
+    </>
+  ),
+  knowledge: (
+    <>
+      <path d="M5 4h9a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z" />
+      <path d="M5 17a3 3 0 0 1 3-3h9" />
+    </>
+  ),
+  people: (
+    <>
+      <circle cx="9" cy="9" r="3.2" />
+      <path d="M3.5 19a5.5 5.5 0 0 1 11 0" />
+      <path d="M16 6.5a3 3 0 0 1 0 5.6M17.5 14.5a5 5 0 0 1 3 4.5" />
+    </>
+  ),
+  memory: (
+    <>
+      <path d="M12 7v5l3 2" />
+      <path d="M3.5 12a8.5 8.5 0 1 0 2.5-6" />
+      <path d="M3 4v4h4" />
+    </>
+  ),
+  more: (
+    <>
+      <circle cx="6" cy="12" r="1.3" />
+      <circle cx="12" cy="12" r="1.3" />
+      <circle cx="18" cy="12" r="1.3" />
+    </>
+  ),
+  gear: (
+    <>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1A1.6 1.6 0 0 0 7.5 19l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.6 1.6 0 0 0 3 13.6a2 2 0 1 1 0-4h.1A1.6 1.6 0 0 0 4.7 7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.6 1.6 0 0 0 10 3.1V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.6 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0 1.1 2.7H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1.3z" />
+    </>
+  ),
+  moon: (
+    <>
+      <path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z" />
+    </>
+  ),
+  power: (
+    <>
+      <path d="M12 4v8" />
+      <path d="M6.4 7.4a8 8 0 1 0 11.2 0" />
+    </>
+  ),
+  chev: (
+    <>
+      <path d="m6 9 6 6 6-6" />
+    </>
+  ),
+  home: (
+    <>
+      <path d="M4 10 12 4l8 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" />
+      <path d="M9 20v-6h6v6" />
+    </>
+  ),
+  half: (
+    <>
+      <circle cx="12" cy="12" r="8" />
+      <path d="M12 4v16" />
+    </>
+  ),
+}
+
+export function Icon({ name, size = 16, strokeWidth = 1.9 }: { name: IconName; size?: number; strokeWidth?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      {PATHS[name]}
+    </svg>
+  )
+}

@@ -365,6 +365,16 @@ describe('review fixes (CodeRabbit on #85)', () => {
     expect(r.outcome).toBe('failed');
   });
 
+  it('a delete approved first fails, and deletes nothing, when its filing is refused afterwards', async () => {
+    const api = await makeApi();
+    const file = await api.createActionProposal('pdf.file', filing, 'File it', 'mail-1', 'f');
+    const del = await api.createActionProposal('mail.delete_forever', { mail_id: 'mail-1', after_action_id: file.id }, 'Delete', 'mail-1', 'd');
+    expect((await api.approveAction(del.id, del.action_hash, 'ad')).outcome).toBeNull();
+    await api.refuseAction(file.id, 'wrong', '', 'rf');
+    const after = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === del.id)!;
+    expect(after.outcome).toBe('failed');
+  });
+
   it('refuses to wait for an action that does not exist', async () => {
     const api = await makeApi();
     const e = await rejection(api.createActionProposal('mail.trash', { mail_id: 'mail-1', after_action_id: 'action-none' }, 'T', null, 'k'));

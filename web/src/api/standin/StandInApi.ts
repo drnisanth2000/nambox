@@ -451,6 +451,7 @@ export class StandInApi implements NamBoxApi {
       a.receipt = { provider: 'stand-in', at, response: 'the action it waited for did not succeed' };
       this._record({ ...about, outcome: 'failed', content_hash: a.action_hash, receipt: structuredClone(a.receipt),
         reason: 'prerequisite did not succeed' });
+      this._runWaiting(a.id);
       return;
     }
     const failed = a.params.fail === true;
@@ -489,6 +490,7 @@ export class StandInApi implements NamBoxApi {
         action: a.action_type, action_proposal_id: a.id, outcome: 'refused', reason,
         record_ids: a.about_record_id ? [a.about_record_id] : [],
       });
+      this._runWaiting(a.id); // an approved action waiting on this one now fails; nothing is deleted
       return structuredClone(a);
     });
   }

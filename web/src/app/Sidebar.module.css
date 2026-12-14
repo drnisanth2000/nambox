@@ -38,7 +38,7 @@
 .header { display: flex; gap: 10px; align-items: center; padding: 0 4px 16px; }
 .logo {
   width: 34px; height: 34px; border-radius: 10px; flex: 0 0 auto;
-  background: var(--accent); color: #FFFFFF;
+  background: var(--accent); color: var(--on-accent);
   display: flex; align-items: center; justify-content: center;
 }
 .brand { flex: 1; min-width: 0; font-size: 14px; font-weight: 600; color: var(--sb-strong); line-height: 1.25; }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Placeholder } from '../screens/Placeholder'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
@@ -53,7 +53,11 @@ export function AppFrame() {
     if (route === '/') replaceRoute('/today')
   }, [route])
 
-  function change(next: UiPreferences) {
+  const latest = useRef(preferences)
+
+  function change(update: (p: UiPreferences) => UiPreferences) {
+    const next = update(latest.current)
+    latest.current = next
     setPreferences(next)
     try {
       savePreferences(window.localStorage, next)

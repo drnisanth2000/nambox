@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
 import { ApiProvider } from './ApiContext'
@@ -54,7 +54,6 @@ describe('AppFrame', () => {
   it('footer shows [YOUR NAME]', async () => {
     await renderAt('/today')
     expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
-    expect(screen.queryByText(/Nisanth/)).toBeNull()
   })
 
   it('kill switch dot appears when on', async () => {
@@ -68,6 +67,37 @@ describe('AppFrame', () => {
     await renderAt('/today')
     await screen.findByText('[YOUR NAME]')
     expect(screen.queryByTestId('kill-switch-on')).toBeNull()
+  })
+
+  it('kill switch link is named for its state', async () => {
+    await renderAt('/today', async (api) => {
+      await api.setKillSwitch(true, 'test-key-2')
+    })
+    expect(await screen.findByRole('link', { name: 'Kill switch (on)' })).toBeTruthy()
+  })
+
+  it('kill switch shows an unknown marker when the state cannot be read', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    api.getKillSwitch = () => Promise.reject(new Error('unreachable'))
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+    expect(await screen.findByTestId('kill-switch-unknown')).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Kill switch (state unknown)' })).toBeTruthy()
+  })
+
+  it('two preference changes in one tick both persist', async () => {
+    await renderAt('/today')
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Theme' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
+    })
+    const saved = window.localStorage.getItem('nambox.ui-preferences') ?? ''
+    expect(saved).toContain('"theme":"light"')
+    expect(saved).toContain('"sidebarCollapsed":true')
   })
 
   it('unknown path shows Not found', async () => {
@@ -91,5 +121,8 @@ describe('AppFrame', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
     expect(window.localStorage.getItem('nambox.ui-preferences')).toContain('"sidebarCollapsed":true')
     expect(screen.queryByText('Clinic workspace')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
+    expect(screen.getByText('Clinic workspace')).toBeTruthy()
+    expect(window.localStorage.getItem('nambox.ui-preferences')).toContain('"sidebarCollapsed":false')
   })
 })

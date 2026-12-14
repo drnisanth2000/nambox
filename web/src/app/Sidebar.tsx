@@ -60,11 +60,14 @@ export function Sidebar({
 }: {
   collapsed: boolean
   preferences: UiPreferences
-  onPreferences: (p: UiPreferences) => void
+  onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
 }) {
   const route = useRoute()
   const account = useApiData((api) => api.getAccount(), [])
   const kill = useApiData((api) => api.getKillSwitch(), [route])
+
+  const killLabel =
+    kill.status === 'error' ? 'Kill switch (state unknown)' : kill.data?.on ? 'Kill switch (on)' : 'Kill switch'
 
   return (
     <aside className={`${css.sidebar} ${collapsed ? css.collapsed : ''}`}>
@@ -81,9 +84,9 @@ export function Sidebar({
         )}
         <button
           type="button"
-          aria-label="Collapse the sidebar"
+          aria-label={collapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
           className={css.square}
-          onClick={() => onPreferences({ ...preferences, sidebarCollapsed: !preferences.sidebarCollapsed })}
+          onClick={() => onPreferences((p) => ({ ...p, sidebarCollapsed: !collapsed }))}
         >
           <Icon name="collapse" strokeWidth={1.8} />
         </button>
@@ -146,15 +149,16 @@ export function Sidebar({
           aria-label="Theme"
           title={`Theme: ${preferences.theme}`}
           className={css.square}
-          onClick={() => onPreferences({ ...preferences, theme: NEXT_THEME[preferences.theme] })}
+          onClick={() => onPreferences((p) => ({ ...p, theme: NEXT_THEME[p.theme] }))}
         >
           <Icon name={THEME_ICON[preferences.theme]} />
         </button>
         <Link to="/settings" aria-label="Settings" className={`${css.square} ${route === '/settings' ? css.active : ''}`}>
           <Icon name="gear" strokeWidth={1.8} />
         </Link>
-        <Link to="/settings" aria-label="Kill switch" className={`${css.square} ${css.power}`}>
+        <Link to="/settings" aria-label={killLabel} className={`${css.square} ${css.power}`}>
           <Icon name="power" />
+          {kill.status === 'error' ? <span className={css.killDot} data-testid="kill-switch-unknown" /> : null}
           {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}
         </Link>
       </div>

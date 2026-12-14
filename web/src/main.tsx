@@ -22,4 +22,6 @@ void StandInApi.create({ clock: systemClock }).then((api) => {
       <AppFrame />
     </ApiProvider>,
   )
+}).catch(() => {
+  root.textContent = 'NamBox could not start. Reload the page to try again.'
 })

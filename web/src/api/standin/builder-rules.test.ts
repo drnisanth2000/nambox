@@ -176,3 +176,28 @@ describe('imports', () => {
     expect((await api.listProposals({ include: 'all' })).length).toBe(before);
   });
 });
+
+describe('review follow-ups', () => {
+  it('a proposal against an old trashed version of a restored record is record_moved, not record_trashed', async () => {
+    const api = await makeApi();
+    const v2 = await trash(api, 'matter-1', 't1');
+    await api.editRecord('matter-1', v2.id, v2.content_hash, { trashed: false }, 'r1');
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: v2.id, set: { next_step: 'Call' } }],
+    }, 'p1'));
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('record_moved');
+    expect(err.current?.current_version_id).toBe('matter-1-v3');
+  });
+
+  it('unset of an inherited name such as constructor is unknown_facet', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: rec.current.id, unset: ['constructor'] }],
+    }, 'p1'));
+    expect(err.code).toBe('unknown_facet');
+  });
+});

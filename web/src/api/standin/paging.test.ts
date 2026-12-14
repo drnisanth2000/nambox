@@ -71,3 +71,31 @@ describe('keyset paging', () => {
     }
   });
 });
+
+describe('cursor and limit checks', () => {
+  it('a cursor is bound to its sort, direction and kind', async () => {
+    const api = await makeApi();
+    const sortDue = [{ facet: 'title', dir: 'asc' as const }];
+    const first = await api.queryRecords({ kinds: ['matter'], sort: sortDue, limit: 2 });
+    const cursor = first.next_cursor!;
+    const wrong: RecordQuery[] = [
+      { kinds: ['matter'], sort: [{ facet: 'title', dir: 'desc' }], cursor },
+      { kinds: ['matter'], sort: [{ facet: 'due', dir: 'asc' }], cursor },
+      { kinds: ['matter'], cursor },
+      { kinds: ['inbox_item'], sort: sortDue, cursor },
+    ];
+    for (const q of wrong) {
+      await expect(api.queryRecords(q)).rejects.toMatchObject({ status: 422, code: 'unsupported_query' });
+    }
+    await expect(api.queryRecords({ kinds: ['matter'], sort: sortDue, cursor })).resolves.toBeTruthy();
+  });
+
+  it('limit must be a positive integer', async () => {
+    const api = await makeApi();
+    for (const limit of [0, -1, 1.5, Number.NaN]) {
+      await expect(api.queryRecords({ kinds: ['matter'], limit })).rejects.toMatchObject({
+        status: 422, code: 'unsupported_query',
+      });
+    }
+  });
+});

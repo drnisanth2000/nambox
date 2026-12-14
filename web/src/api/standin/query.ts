@@ -54,15 +54,16 @@ function compare(a: string | number, b: string | number): number {
   return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
 }
 
-interface Position { k: string | number | null; id: string }
+/** The cursor is bound to the query it came from: kind, sort facet and direction. */
+interface Position { k: string | number | null; id: string; kind: string; s: string | null; d: string | null }
 
 function encodeCursor(p: Position): string {
   const bytes = new TextEncoder().encode(JSON.stringify(p));
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function decodeCursor(cursor: string, sortFacet: string): Position {
-  const bad = unsupported(sortFacet);
+function decodeCursor(cursor: string, expect: Pick<Position, 'kind' | 's' | 'd'>): Position {
+  const bad = unsupported(expect.s ?? '');
   try {
     if (!/^[A-Za-z0-9_-]+$/.test(cursor)) throw bad;
     const b64 = cursor.replace(/-/g, '+').replace(/_/g, '/');
@@ -72,7 +73,8 @@ function decodeCursor(cursor: string, sortFacet: string): Position {
     const keyOk = p !== null && typeof p === 'object'
       && (p.k === null || typeof p.k === 'string' || typeof p.k === 'number');
     if (!keyOk || typeof p.id !== 'string') throw bad;
-    return { k: p.k as Position['k'], id: p.id };
+    if (p.kind !== expect.kind || p.s !== expect.s || p.d !== expect.d) throw bad;
+    return { k: p.k as Position['k'], id: p.id, kind: p.kind, s: p.s, d: p.d };
   } catch {
     throw bad;
   }
@@ -105,12 +107,15 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
     return compare(a.id, b.id);
   };
 
+  const where = () => ({ kind, s: sort?.facet ?? null, d: sort?.dir ?? null });
+  if (q.limit !== undefined && !(Number.isInteger(q.limit) && q.limit > 0)) throw unsupported('limit');
+
   // Trashed records stay readable by id (history, restore) but never appear in a list (11.1).
   let out = rows.filter((r) => r.kind === kind && !r.current.trashed
     && conditions.every((c) => matches(c, r.current.fields[c.facet])));
   out = [...out].sort(order);
   if (q.cursor !== undefined && q.cursor !== null) {
-    const after = decodeCursor(q.cursor, sort?.facet ?? '');
+    const after = decodeCursor(q.cursor, where());
     const rank = (r: RecordView): number => {
       // Compare r with the cursor position: negative before it, positive after it.
       const k = keyOf(r);
@@ -125,5 +130,5 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
   if (q.limit === undefined || out.length <= q.limit) return { rows: out, next_cursor: null };
   const page = out.slice(0, q.limit);
   const last = page[page.length - 1];
-  return { rows: page, next_cursor: last ? encodeCursor({ k: keyOf(last), id: last.id }) : null };
+  return { rows: page, next_cursor: last ? encodeCursor({ k: keyOf(last), id: last.id, ...where() }) : null };
 }

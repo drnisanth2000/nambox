@@ -121,6 +121,12 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
     baseVersionId = base.id;
     baseHash = base.content_hash;
     currentVersionId = rec.current_version_id;
+    if (rec.current_version_id !== base.id) {
+      const cur = store.versions.get(rec.current_version_id)!;
+      throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+        record_id: rec.id, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
+      });
+    }
     // PROVISIONAL: record_trashed, a trashed record accepts only a pure restore
     const pureRestore = intent.trashed === false && Object.keys(set).length === 0
       && unset.length === 0 && intent.body === undefined;
@@ -130,7 +136,7 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   }
 
   for (const key of unset) {
-    if (key in set) {
+    if (Object.hasOwn(set, key)) {
       // PROVISIONAL: conflicting_change, one key both set and unset
       throw new ApiError(422, 'conflicting_change', 'A field cannot be set and cleared at once', { facet: key });
     }

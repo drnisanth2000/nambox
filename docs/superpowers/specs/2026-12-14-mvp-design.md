@@ -269,25 +269,38 @@ server except one step:
 
 Supporting rules:
 
-- **Holdout:** on a random 1 in 10 mails the AI suggestion is hidden until
-  the owner has decided; it is recorded silently and shown afterwards, before
-  anything acts. Assignment is random per mail and recorded.
+- **Study design: side by side** (owner, round 97; 228, 229). During the
+  study every mail gets two proposals: one from the AI and one from NamBox's
+  own rules and learning (owner rules, learned rules, pattern code). Rules
+  learn from day one; nothing is held back from learning.
+  - The two are shown in **random order** (left or right, recorded), with
+    neutral labels, so position does not nudge the owner.
+  - On a **random 1 in 10 mails both stay hidden** until the owner has
+    decided, then both are shown before anything acts. This measures each
+    source's accuracy free of anchoring. It replaces the earlier "hide the
+    AI on 1 in 10".
+  - For each mail one of four outcomes is recorded: both agreed with the
+    owner, only the rules did, only the AI did, or neither (the owner chose
+    something else).
+  - Read weekly, these give the learning curve (the rules' share rising from
+    day 1 to day 90) and the number of AI calls the rules could have
+    replaced, without switching the AI off.
 - **Clinical text on screen** is labelled "AI suggestion, not a medical
   opinion". A reply to a patient is never sent without approval. The record
   marks which parts the AI wrote and which the owner wrote.
 - **AI budgets** (222, 223): $50 a month for ordinary AI use, warning at
-  80%. The study's holdout has its own separate $50 a month, outside that
-  cap. When either budget is reached, NamBox asks the owner whether to spend
+  80%. During the study the AI is asked about every mail; those calls are
+  charged to a separate study budget of $50 a month, outside that cap. When either budget is reached, NamBox asks the owner whether to spend
   more and acts on the answer:
   - while the question waits, ordinary AI pauses (rules and the owner carry
-    on) and affected holdout calls pause too, each logged as "waiting for
-    the budget answer";
+    on) and affected study calls pause too, each logged as "waiting for the
+    budget answer";
   - if the owner declines, ordinary AI stays paused until the next month;
-    each holdout call skipped is a protocol deviation, reported as it
+    each study call skipped is a protocol deviation, reported as it
     happened and never back-filled;
   - an unanswered question stays on Today. At the start of a new month the
     budget resets, the question closes, and paused calls run in the order
-    they arrived. A holdout call still unsent when the study window ends is
+    they arrived. A study call still unsent when the study window ends is
     a protocol deviation, like a declined one.
   Both amounts are changeable in Settings. The procedure is part of the
   pre-registration's dated amendment of 2026-12-14.
@@ -455,8 +468,9 @@ Supporting rules:
 Recorded from the first mail, for both papers and for the success test:
 
 - per mail: which level decided (rule, learned rule, pattern, AI, owner),
-  the AI's answer, whether it was hidden (holdout), the owner's choice, time
-  to decision;
+  the AI's proposal, the rules' proposal, their display order, whether both
+  were hidden (the blind tenth), the owner's choice and which of the four
+  outcomes it was, time to decision;
 - per AI request: the exact outgoing payload, leak-check result, cost;
 - on synthetic test mails only: accuracy with real names against accuracy
   with codes (the codebook paper's core comparison);
@@ -474,7 +488,7 @@ builds it.
      behind the existing client contract, passkey login, hosting.
   2. **Mail:** in (IMAP, import, IDLE) and out (SMTP, IMAP changes, receipts).
   3. **Codebook and AI:** gate, encode, leak check, OpenRouter, validate,
-     decode, holdout, spend cap, recording.
+     decode, side-by-side study (random order, blind tenth), spend cap, recording.
   4. **Mac app and PDFs:** Electron shell, local helper, filing, clean-up,
      Agent hand-off, Downloads counter.
   Screens (Today, Inbox, Outbox, Proposal review, Rules, Settings, first-run
@@ -550,19 +564,15 @@ as Claude's calls and approved by the owner in round 97 (row 220);
 the two that only the owner can answer are under "Owner answers after the
 builder review".
 
-1. **Two holdouts, not one.** The pre-registered holdout (rounds 75–77)
-   keeps its agreed design: 10% of eligible shapes, picked by
-   `hash(shape_id, seed_version) mod 10`, keep going to the AI and are never
-   promoted, with no rule offers for them. Two things changed in the dated
-   amendment of 2026-12-14 (round 97): its length, now 1,000 holdout mails
-   or 6 months, whichever first (224, 225), and its budget procedure (222,
-   223). It measures
-   what graduation saves. The new **blind** (round 96, decision 206) is
-   separate: a random 1 in 10 mails, recorded per mail, hides the AI's
-   suggestion until the owner decides. It measures anchoring. Both are
-   recorded columns. The pre-registration gets a dated amendment ("blinding
-   is now possible for a random tenth of mails") and the owed `STATUS.md`
-   entry, both committed before the first telemetry row.
+1. **The study design.** First proposed as two holdouts (the
+   pre-registered 10% of shapes kept away from rules, plus hiding the AI on
+   1 in 10 mails). Replaced by the owner in round 97 with a side-by-side
+   design: every study mail gets an AI proposal and a rules proposal, rules
+   learn from day one, display order is random, and both are hidden on a
+   random 1 in 10 mails (228, 229; see §5). The study runs for 1,000 mails
+   or 6 months, whichever first (224, 225). The pre-registration carries this
+   as a dated amendment, and the owed `STATUS.md` entry is committed before
+   the first telemetry row.
 2. **Where the outgoing AI request is kept.** Telemetry stays content-free
    with `phi = false`, as the schema says. The exact outgoing request and the
    AI's answer are kept in a separate per-tenant table beside the mail

@@ -146,13 +146,18 @@ Three parts:
   was written.
 - **Tag changes by the owner are instant**: one click to add, remove or swap,
   no approval screen. They are still versioned and audited, and they teach
-  the rules (§4). The click follows the owner-edit pattern of decision 158:
-  in one transaction the owner's own click creates and commits an
-  `owner_edit` content proposal for the tag, and, for the matching Gmail
-  label, creates and approves an action proposal with its receipt. So
-  nothing reaches Gmail without the person (AGENTS rule 3) — the click is
-  the approval. While the kill switch is on, the tag still changes in NamBox
-  and the label change waits.
+  the rules (§4). The click follows the owner-edit pattern of decision 158,
+  in two separate steps:
+  1. The tag edit commits on its own: an `owner_edit` content proposal,
+     created and committed by the click. The kill switch never blocks it
+     (178).
+  2. The matching Gmail label change is created as an action proposal. With
+     the kill switch off, the same click approves it, so nothing reaches
+     Gmail without the person (AGENTS rule 3) — the click is the approval.
+     With the kill switch on, it stays **pending** in the action queue,
+     marked "waiting: kill switch". After the switch is turned off, the
+     owner approves it there, or refuses it. It is never approved
+     automatically when the switch flips back.
 - A view is a filter, not a lock. Sharing a workspace with another person is
   out of scope and needs its own rule before it exists.
 
@@ -258,8 +263,19 @@ Supporting rules:
   opinion". A reply to a patient is never sent without approval. The record
   marks which parts the AI wrote and which the owner wrote.
 - **Spend cap:** $10 a month for NamBox's AI, warning at 80%; at the cap the
-  AI pauses and NamBox carries on with rules and the owner. Changeable in
-  Settings.
+  AI pauses for ordinary traffic and NamBox carries on with rules and the
+  owner. Changeable in Settings.
+  - **The pre-registered holdout is exempt** from the $10 cap, because its
+    shapes must keep going to the AI for twelve months. It has its own hard
+    ceiling of another $10 a month; at roughly 10% of shapes it should cost a
+    small fraction of that.
+  - If the holdout's own ceiling is ever reached, holdout calls pause too.
+    Each skipped call is recorded as a **protocol deviation** in the study log,
+    with the date and the shape. The papers report deviations as they
+    happened; they are never back-filled.
+  - This procedure goes into the pre-registration's dated amendment (see
+    "Calls made after the builder review", point 1), before the first
+    telemetry row.
 - **Model choice** is the builder's, by a small test on synthetic mails; the
   AI section sits behind one interface so the model and provider can change.
 - No AI call ever sits in the path of an approval (AGENTS rule 3): AI only
@@ -273,8 +289,14 @@ Supporting rules:
   mail, and Gmail's response. Content changes to NamBox records stay content
   proposals (§11.3).
 - **Replies** go from the address the mail was sent to, using Gmail's
-  "send as" (set up by the owner). If that address is not available, the
-  reply goes from the personal address and the approval card warns about it.
+  "send as" (set up by the owner, decision 183). If that address is not
+  set up as a send-as in Gmail, NamBox **does not fall back on its own**:
+  - the reply card cannot be approved as it stands;
+  - it says the address is missing from Gmail's send-as list, and offers two
+    choices: set it up in Gmail and try again, or explicitly switch this one
+    reply to the personal address;
+  - switching changes the action and therefore its action hash, so the owner
+    approves the reply as it will really go out.
 - **Sending** uses SMTP to Gmail; the sent copy is confirmed in Gmail's Sent
   folder and attached to the receipt.
 - **Changing Gmail** (archive, labels, read state, drafts, Trash, delete
@@ -301,10 +323,17 @@ Supporting rules:
   PDF is parsed on the Mac helper after approval, reusing the owner's Agent
   project readers where they fit, because PDF passwords live only in the Mac
   Keychain.
-- **On approval** the Mac helper saves the file, confirms it, and the receipt
-  records the path. If the owner also chose "delete the mail from Gmail",
-  that is a second action proposal in the same card, approved together but
-  receipted separately.
+- **On approval** the Mac helper saves the file, confirms it (the written
+  file's hash matches the attachment's), and the receipt records the path.
+- **Deleting the mail waits for the filing.** If the owner also chose "delete
+  the mail from Gmail", that is a second action proposal in the same card,
+  approved together but receipted separately, and **it depends on the
+  filing**:
+  - the delete runs only after the filing receipt confirms the save;
+  - while the Mac is off, the delete waits with the filing;
+  - if filing fails, the delete never runs; the card comes back as
+    "filing failed — mail kept", and the attachment stays in Gmail for a
+    retry.
 - **While the Mac is off** approved filings wait in a queue and run within a
   minute or two of the Mac waking. The server never writes to the Mac; the
   Mac helper connects out to the server with a paired device token, takes
@@ -313,6 +342,19 @@ Supporting rules:
   example `2026-11-30_axis_statement.pdf`. The date is the document's own
   date (statement or invoice date) from the parsed summary, falling back to
   the mail's date.
+- **What a filing approval binds.** For a PDF without a password, the card
+  shows the full final path and the approval binds it. A password-protected
+  PDF can only be read after approval, so for it:
+  - the approval binds the **folder, the naming rule and the attachment's
+    hash**, not the exact name;
+  - the card shows the name the rule would give with the mail's date, marked
+    "date set after unlock";
+  - after unlocking, the Mac names the file by the same rule, using the
+    document's own date. The receipt records the final name, and the card
+    shows it once filed;
+  - the folder can never change after approval. If the parsed document
+    points to a different folder than the one approved, nothing is saved and
+    a new proposal is made.
 - **Clean-up rule:** each folder keeps one or two financial years (India's,
   April to March), counted from the date in the file name. **It only ever
   deletes files NamBox itself filed** (each tracked by its filing receipt);

@@ -428,7 +428,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-102 rows are decided by the owner, 100 are proposals awaiting your yes, and 1 is open. Rows cover all 220 decisions; merged duplicates share a row. Change a status with its dropdown.
+102 rows are decided by the owner, 101 are proposals awaiting your yes, and 1 is open. Rows cover all 221 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -633,7 +633,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 
 ### K. First release (MVP), grilled 2026-12-14
 
-Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217–219 are the owner's answers in round 96; rows 209–216 and 220 are Claude's calls awaiting the owner's yes.
+Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217–219 are the owner's answers in round 96; rows 209–216, 220 and 221 are Claude's calls awaiting the owner's yes.
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
@@ -670,7 +670,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 209 | Codebook rules: fresh meaningless codes per request, roles in a separate field, facts instead of text (amount bands, relative dates), quasi-identifiers dropped, a leak check that blocks the request on any hit, answers outside the fixed list discarded, every outgoing request logged, a decode mismatch proposes nothing | Proposed | Claude's call, round 96 |
 | 210 | Mail the gate is unsure about is treated as patient mail | Proposed | Claude's call, round 96 |
 | 211 | A view is a filter, not a lock: sharing a workspace with another person needs its own rule first. One mail in two workspaces is one record, never a copy | Proposed | Claude's call, round 96 |
-| 212 | Without send-as for an address, the reply goes from the personal address with a warning on the card. After the same tag fix twice, NamBox offers an "always" rule shown on a Rules screen | Proposed | Claude's call, round 96 |
+| 212 | Without send-as for an address, NamBox does not fall back on its own: the reply card cannot be approved until the owner sets up send-as in Gmail or explicitly switches that one reply to the personal address, which changes what is approved. After the same tag fix twice, NamBox offers an "always" rule shown on a Rules screen | Proposed | Claude's call, round 96; reworded after CodeRabbit's review to keep 183 intact |
 | 213 | Trash and delete-forever cards say whether the mail is recoverable; delete forever is never batched; every action keeps a receipt. Importing never marks mail read | Proposed | Claude's call, round 96 |
 | 214 | NamBox runs in its own Docker set beside CloudPanel with a fixed memory share; the Gmail password and AI key are encrypted, never given to Hermes or n8n; nightly encrypted backups to Oracle's free storage with a weekly restore test | Proposed | Claude's call, round 96 |
 | 215 | PDF passwords only in the Mac Keychain; clean-up follows India's financial year (April to March) as one approved list naming every file; the Agent project's page opens in the owner's browser with the PDF loaded; a passkey login behind Cloudflare's | Proposed | Claude's call, round 96 |
@@ -679,6 +679,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 218 | The PDF clean-up deletes only files NamBox itself filed; files already in a folder are never touched | Decided | Owner, round 96 |
 | 219 | A "First release" milestone replaces Phases 1 and 2. The order is not fixed: in the owner's words, needs and features keep changing, something will be deferred, something will come earlier, decided by where we move | Decided | Owner, round 96. Updates section 2 and round 93's phase order |
 | 220 | After the builder review: two holdouts (the pre-registered shape holdout unchanged, plus the per-mail blind of 206, with a dated amendment to the pre-registration); outgoing AI requests kept in their own per-tenant table, never in telemetry; Presidio (135) in its own container before the leak check; patient mail stored as phi and kept out of the papers' data; changes made in the Gmail app imported as versions; the owner's own tag clicks update Gmail labels at once; non-password PDFs summarised on the server for the approval card | Proposed | Claude's calls, round 96; details in the design's "Calls made after the builder review" |
+| 221 | After CodeRabbit's review of the design: (a) the owner's tag click commits the tag at once, while the Gmail label action stays pending under the kill switch until the owner approves it after; (b) the pre-registered holdout is exempt from the $10 AI cap, with its own $10 ceiling, and any call skipped beyond that is logged as a protocol deviation; (c) deleting a mail after filing runs only once the filing receipt confirms the save; (d) a locked PDF's approval binds folder, naming rule and attachment hash, and its final name is set after unlocking | Proposed | Claude's calls, round 96; details in the design doc sections 2, 5, 6 and 7 |
 
 ### J. Packs for later (after the first release)
 

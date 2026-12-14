@@ -201,3 +201,34 @@ describe('review follow-ups', () => {
     expect(err.code).toBe('unknown_facet');
   });
 });
+
+describe('outside review follow-ups', () => {
+  it('a whitespace-only required text is missing_required', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { title: '   ' } }],
+    }, 'k1'));
+    expect(err.code).toBe('missing_required');
+    expect(err.facet).toBe('title');
+  });
+
+  it('a record that moves while a proposal is being built is record_moved', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const slow = api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{
+        record_id: 'matter-1', base_version_id: rec.current.id,
+        body: { op: 'replace', text: 'x'.repeat(20_000_000) },
+      }],
+    }, 'slow');
+    const fast = api.editRecord('matter-1', rec.current.id, rec.current.content_hash,
+      { set: { next_step: 'Call' } }, 'fast');
+    await fast;
+    const err = await rejection(slow);
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('record_moved');
+    expect(err.current?.current_version_id).toBe('matter-1-v2');
+  });
+});

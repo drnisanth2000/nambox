@@ -99,3 +99,32 @@ describe('cursor and limit checks', () => {
     }
   });
 });
+
+describe('cursor review follow-ups', () => {
+  it('a cursor from a filtered query is refused unfiltered or with another filter', async () => {
+    const api = await makeApi();
+    const where = { all: [{ facet: 'stage', op: 'is' as const, value: 'drafting' }] };
+    const first = await api.queryRecords({ kinds: ['matter'], where, limit: 1 });
+    expect(first.next_cursor).not.toBeNull();
+    const cursor = first.next_cursor;
+    for (const w of [undefined, { all: [{ facet: 'stage', op: 'is' as const, value: 'sent' }] }]) {
+      await expect(api.queryRecords({ kinds: ['matter'], where: w, limit: 1, cursor })).rejects.toMatchObject({
+        status: 422, code: 'unsupported_query',
+      });
+    }
+    await expect(api.queryRecords({ kinds: ['matter'], where, limit: 1, cursor })).resolves.toBeTruthy();
+  });
+
+  it('a sort key of several hundred KB still round-trips through the cursor', async () => {
+    const api = await makeApi();
+    const big = 'a'.repeat(400_000);
+    const rec = await api.getRecord('matter-1');
+    await api.editRecord('matter-1', rec.current.id, rec.current.content_hash, { set: { next_step: big } }, 'big');
+    const q: RecordQuery = { kinds: ['matter'], sort: [{ facet: 'next_step', dir: 'desc' }], limit: 1 };
+    const first = await api.queryRecords(q);
+    expect(first.rows[0]!.id).toBe('matter-1'); // the big key sits in the first cursor
+    const { ids } = await everyPage(api, q);
+    expect(ids).toHaveLength(6);
+    expect(new Set(ids).size).toBe(6);
+  });
+});

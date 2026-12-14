@@ -1,5 +1,6 @@
 import type { Condition, FacetDef, QueryPage, RecordQuery, RecordView, Registry } from '../contract';
 import { ApiError } from '../errors';
+import { canonicalJson } from '../hash';
 
 type Op = Condition['op'];
 
@@ -55,14 +56,23 @@ function compare(a: string | number, b: string | number): number {
 }
 
 /** The cursor is bound to the query it came from: kind, sort facet and direction. */
-interface Position { k: string | number | null; id: string; kind: string; s: string | null; d: string | null }
+interface Position { k: string | number | null; id: string; kind: string; s: string | null; d: string | null; w: string }
+
+/** A cheap synchronous digest (FNV-1a); it only tells two filters apart, it protects nothing. */
+function digest(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
+  return (h >>> 0).toString(16);
+}
 
 function encodeCursor(p: Position): string {
   const bytes = new TextEncoder().encode(JSON.stringify(p));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-function decodeCursor(cursor: string, expect: Pick<Position, 'kind' | 's' | 'd'>): Position {
+function decodeCursor(cursor: string, expect: Pick<Position, 'kind' | 's' | 'd' | 'w'>): Position {
   const bad = unsupported(expect.s ?? '');
   try {
     if (!/^[A-Za-z0-9_-]+$/.test(cursor)) throw bad;
@@ -73,8 +83,8 @@ function decodeCursor(cursor: string, expect: Pick<Position, 'kind' | 's' | 'd'>
     const keyOk = p !== null && typeof p === 'object'
       && (p.k === null || typeof p.k === 'string' || typeof p.k === 'number');
     if (!keyOk || typeof p.id !== 'string') throw bad;
-    if (p.kind !== expect.kind || p.s !== expect.s || p.d !== expect.d) throw bad;
-    return { k: p.k as Position['k'], id: p.id, kind: p.kind, s: p.s, d: p.d };
+    if (p.kind !== expect.kind || p.s !== expect.s || p.d !== expect.d || p.w !== expect.w) throw bad;
+    return { k: p.k as Position['k'], id: p.id, kind: p.kind, s: p.s, d: p.d, w: p.w };
   } catch {
     throw bad;
   }
@@ -107,7 +117,8 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
     return compare(a.id, b.id);
   };
 
-  const where = () => ({ kind, s: sort?.facet ?? null, d: sort?.dir ?? null });
+  // A short digest of the filter, so a cursor cannot be replayed against another one.
+  const bound = () => ({ kind, s: sort?.facet ?? null, d: sort?.dir ?? null, w: digest(canonicalJson(q.where ?? null)) });
   if (q.limit !== undefined && !(Number.isInteger(q.limit) && q.limit > 0)) throw unsupported('limit');
 
   // Trashed records stay readable by id (history, restore) but never appear in a list (11.1).
@@ -115,7 +126,7 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
     && conditions.every((c) => matches(c, r.current.fields[c.facet])));
   out = [...out].sort(order);
   if (q.cursor !== undefined && q.cursor !== null) {
-    const after = decodeCursor(q.cursor, where());
+    const after = decodeCursor(q.cursor, bound());
     const rank = (r: RecordView): number => {
       // Compare r with the cursor position: negative before it, positive after it.
       const k = keyOf(r);
@@ -130,5 +141,5 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
   if (q.limit === undefined || out.length <= q.limit) return { rows: out, next_cursor: null };
   const page = out.slice(0, q.limit);
   const last = page[page.length - 1];
-  return { rows: page, next_cursor: last ? encodeCursor({ k: keyOf(last), id: last.id, ...where() }) : null };
+  return { rows: page, next_cursor: last ? encodeCursor({ k: keyOf(last), id: last.id, ...bound() }) : null };
 }

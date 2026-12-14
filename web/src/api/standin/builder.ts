@@ -71,7 +71,7 @@ function checkValue(store: Store, kind: string, key: string, value: unknown): vo
 }
 
 function isEmpty(v: unknown): boolean {
-  return v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+  return v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
 }
 
 /** What makes items one decision (11.10): the same facets set and unset, the same body and trash change. */
@@ -95,7 +95,6 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   let baseTrashed = false;
   let baseVersionId: string | null = null;
   let baseHash: string | null = null;
-  let currentVersionId: string | null = null;
 
   if (intent.record_id === null) {
     // PROVISIONAL: missing_kind, 11.8 names no code for a create without a kind
@@ -120,7 +119,6 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
     baseTrashed = base.trashed;
     baseVersionId = base.id;
     baseHash = base.content_hash;
-    currentVersionId = rec.current_version_id;
     if (rec.current_version_id !== base.id) {
       const cur = store.versions.get(rec.current_version_id)!;
       throw new ApiError(409, 'record_moved', 'This record has a newer version', {
@@ -165,13 +163,16 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   if (trashed !== baseTrashed) changes.push({ facet: 'trashed', old: baseTrashed, new: trashed });
 
   const hash = await contentHash({ record_id: recordId, kind, fields, body, trashed });
-  if (baseHash !== null && hash === baseHash) {
-    if (currentVersionId !== baseVersionId) {
-      const cur = store.versions.get(currentVersionId!)!;
+  if (baseVersionId !== null) {
+    // The hash was awaited: the record may have moved meanwhile.
+    const cur = store.versions.get(store.records.get(recordId)?.current_version_id ?? '');
+    if (cur && cur.id !== baseVersionId) {
       throw new ApiError(409, 'record_moved', 'This record has a newer version', {
         record_id: recordId, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
       });
     }
+  }
+  if (baseHash !== null && hash === baseHash) {
     throw new ApiError(422, 'no_change', 'Nothing would change', { record_id: recordId });
   }
   return {

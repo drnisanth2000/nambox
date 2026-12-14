@@ -145,7 +145,10 @@ the *Depends on* line is the rule.
 - **Must not change:** `web/`.
 - **Check:** in `server/`: `npm run typecheck && npm test` passes; a test
   calls `/health` and gets `200 {"ok":true}`; the CI `server` job is green.
-- **Packages:** `hono`, `zod`, `typescript`, `vitest`.
+- **Packages:** `hono`, `zod` (design's table); `typescript` and `vitest`,
+  the toolchain already approved for the web client (web client design,
+  decision 147 and its package list), reused on the server with no new
+  approval.
 
 ### A2. Database: tenants, versions, audit, row-level security
 - **Outcome:** migrations create the tenant, record, version and audit tables
@@ -179,11 +182,17 @@ the *Depends on* line is the rule.
 ### A4. The §11.7 API over HTTP, and the web client on it
 - **Outcome:** the server serves the §11.7 API and the built web client at one
   address (147). The web client has an `HttpApi` beside `StandInApi`; a build
-  setting picks one.
-- **Size:** One session. **Depends on:** A3.
-- **In scope:** `server/src/web/`, `web/src/api/http/`.
+  setting picks one. Every method A7 added has an HTTP route: A4 implements
+  first-run setup itself; each other route answers `501 not_built` until its
+  owning ticket implements it (rules C6, study C7, budgets C8, devices D2,
+  tag click B6, decode card C5).
+- **Size:** One session. **Depends on:** A3, A7.
+- **In scope:** `server/src/web/`, `server/src/setup/`, `web/src/api/http/`.
 - **Check:** the shared contract suite passes through `HttpApi` against a
-  running test server; `cd web && npm run build` still passes with the stand-in.
+  running test server, including first-run setup; every A7 method has a route
+  (a test lists them); `cd web && npm run build` still passes with the stand-in.
+- **Owning tickets:** C5, C6, C7, C8, D2 and B6 each replace their `501`
+  routes and pass their methods' contract tests through `HttpApi`.
 
 ### A5. Passkey login
 - **Outcome:** the owner signs in with a passkey (Touch ID, Face ID). Every
@@ -264,8 +273,8 @@ the owner.
 - **Check:** `npm test -- mail/live` passes: a mail added to the fake box
   appears within the test's time limit with IDLE off (polling) and on; a flag
   changed in the fake box becomes an `import` version with an audit event; a
-  label NamBox itself just added (B6) is recognised as its own echo and makes
-  no extra version.
+  label change marked in a test fixture as NamBox's own write is recognised as
+  its own echo and makes no extra version (B6 tests the real write and echo).
 - **In scope:** `server/src/mail/in/`.
 
 ### B3. Approved changes to Gmail
@@ -312,7 +321,9 @@ the owner.
   is never approved on its own later. Labels for workspace tags sync both ways.
 - **Size:** One session. **Depends on:** B3, B2.
 - **Check:** `npm test -- mail/tags` passes, covering kill switch on and off,
-  and a label added in Gmail becoming a tag.
+  and a label added in Gmail becoming a tag; the label NamBox writes after a
+  tag click comes back through B2's sync as an echo and makes no extra
+  version.
 - **In scope:** `server/src/mail/`, `server/src/records/` (the tag click).
 
 ---
@@ -582,17 +593,20 @@ files; the owner runs them on the server.
 - **Outcome:** the owner switches NamBox on with the real mailbox: first-run
   setup, import of the unread mail, first approvals.
 - **Size:** One session. **Depends on:** everything above that the owner wants
-  in the first day (at least A1–A6, B1–B4, C1–C8, E1–E3, E8, F1–F3). The
+  in the first day (at least A1–A6, B1–B4, C1–C8, D2–D4, E1–E3, E8, F1–F3). The
   study (C7, C8) is on from day one (row 228), so the starting unread pile
   enters it.
 - **Check:** the owner sees the starting count on Today, approves one archive
-  and sees it in Gmail, and one mail stays unread in Gmail until approved.
+  and sees it in Gmail, and one mail stays unread in Gmail until approved;
+  the Mac pairs during first-run setup; one PDF from mail is approved and
+  filed into its folder, and nothing new lands in Downloads. The folder
+  clean-up rule (D5) is not needed on day one: it only removes old files.
 
 ---
 
 ## Questions for the owner (asked one at a time)
 
-1. **Testing mail — decided (owner, 2026-12-14):** B-stream tests use a
+1. **Testing mail — decided (owner, 2026-12-14, row 230):** B-stream tests use a
    pretend mailbox written in the tests, with made-up mails. No new tool.
-2. **Issues — decided (owner, 2026-12-14):** created after this plan is
+2. **Issues — decided (owner, 2026-12-14, row 231):** created after this plan is
    approved, in the First release milestone, 42 in all.

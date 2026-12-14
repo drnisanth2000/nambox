@@ -284,7 +284,11 @@ Supporting rules:
     the budget answer";
   - if the owner declines, ordinary AI stays paused until the next month;
     each holdout call skipped is a protocol deviation, reported as it
-    happened and never back-filled.
+    happened and never back-filled;
+  - an unanswered question stays on Today. At the start of a new month the
+    budget resets, the question closes, and paused calls run in the order
+    they arrived. A holdout call still unsent when the study window ends is
+    a protocol deviation, like a declined one.
   Both amounts are changeable in Settings. The procedure is part of the
   pre-registration's dated amendment of 2026-12-14.
 - **Model choice** is the builder's, by a small test on synthetic mails; the
@@ -325,6 +329,9 @@ Supporting rules:
     that arrives meanwhile is not swept in.
   - The card says Trash keeps mail for 30 days. Each mail gets its own
     receipt, and the batch can be undone from NamBox while still in Trash.
+  - **Undo is its own outside action:** moving mail back out of Gmail Trash
+    is an action proposal that needs its own approval. The kill switch
+    blocks approving both the clean-up and its undo.
   - Senders the owner keeps unticking stop being suggested; a sender always
     binned gets an "always clean up" rule offered.
 - **Kill switch** (178) blocks approval of every action proposal; refusals and

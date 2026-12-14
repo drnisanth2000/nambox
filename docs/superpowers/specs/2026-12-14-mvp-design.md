@@ -105,7 +105,7 @@ Why now, in the owner's words and choices:
   registry, API, action proposals, builder) are the data contract. The web
   client already built (PR 34) copies §11.7 and is the client for this server.
 - Server: the owner's Oracle Cloud server (pay-as-you-go, India region, 2 Arm
-  cores, 12 GB memory) already runs the owner's website, Hermes, n8n and
+  cores, 12 GB memory or possibly as little as 5 GB) already runs the owner's website, Hermes, n8n and
   agentes.chat, managed with CloudPanel. NamBox must not disturb them.
 - Domains on Cloudflare.
 - Owner review time: 10+ hours a week. Builders: Claude and Codex; reviewers
@@ -244,11 +244,24 @@ server except one step:
    list, urgency, tone, spam or useful, and a confidence for each. For
    patient case questions and reply drafts, free text is allowed in a
    separate field.
-6. **Validate.** Any answer outside the allowed list is discarded. Output is
-   schema-checked (106).
+6. **Validate.** Output is schema-checked (106). An answer outside the
+   owner's lists (a new tag, a new folder) is **kept and shown** on the card
+   as "new suggestion, not in your list". The owner may accept it, which adds
+   it to the list, or ignore it. It never acts on its own: anything that
+   sends, deletes or files still needs approval (owner, round 97).
 7. **Decode.** Codes in the answer are turned back into names on the server.
-   A code that does not match the request's codebook means nothing is
-   proposed and the mail goes to the owner.
+   A code that does not match the request's codebook goes **to the owner**:
+   the card shows what was sent (in codes), what came back, and the code
+   that did not match. The owner either picks the name it should map to
+   or marks it as made up by the AI, and may send the mail to a different
+   model for a second try.
+   - "Recorded, so matching improves" means the decoder learns formats and
+     spellings (for example the AI writing `org 1` for `ORG_1`) and gets
+     better at spotting made-up codes. It **never** stores a lasting link
+     from a code to a real identity: codes stay fresh per request.
+   - A second try is a new request: it re-runs encoding and the leak check,
+     and its cost counts toward the AI budget (222). Each case is
+   logged for the codebook paper (owner, round 97).
 8. **Propose.** The suggestion joins the rules' and patterns' suggestions in
    the order of §4, and the owner decides.
 9. **Record.** For every mail: the exact outgoing request, the AI's answer,
@@ -256,26 +269,44 @@ server except one step:
 
 Supporting rules:
 
-- **Holdout:** on a random 1 in 10 mails the AI suggestion is hidden until
-  the owner has decided; it is recorded silently and shown afterwards, before
-  anything acts. Assignment is random per mail and recorded.
+- **Study design: side by side** (owner, round 97; 228, 229). During the
+  study every mail gets two proposals: one from the AI and one from NamBox's
+  own rules and learning (owner rules, learned rules, pattern code). Rules
+  learn from day one; nothing is held back from learning.
+  - The two are shown in **random order** (left or right, recorded), with
+    neutral labels, so position does not nudge the owner.
+  - On a **random 1 in 10 mails both stay hidden** until the owner has
+    decided, then both are shown before anything acts. This measures each
+    source's accuracy free of anchoring. It replaces the earlier "hide the
+    AI on 1 in 10".
+  - For each mail one of four outcomes is recorded: both agreed with the
+    owner, only the rules did, only the AI did, or neither (the owner chose
+    something else).
+  - Read weekly, these give the learning curve (the rules' share rising from
+    day 1 to day 90) and the number of AI calls the rules could have
+    replaced, without switching the AI off.
 - **Clinical text on screen** is labelled "AI suggestion, not a medical
   opinion". A reply to a patient is never sent without approval. The record
   marks which parts the AI wrote and which the owner wrote.
-- **Spend cap:** $10 a month for NamBox's AI, warning at 80%; at the cap the
-  AI pauses for ordinary traffic and NamBox carries on with rules and the
-  owner. Changeable in Settings.
-  - **The pre-registered holdout is exempt** from the $10 cap, because its
-    shapes must keep going to the AI for twelve months. It has its own hard
-    ceiling of another $10 a month; at roughly 10% of shapes it should cost a
-    small fraction of that.
-  - If the holdout's own ceiling is ever reached, holdout calls pause too.
-    Each skipped call is recorded as a **protocol deviation** in the study log,
-    with the date and the shape. The papers report deviations as they
-    happened; they are never back-filled.
-  - This procedure goes into the pre-registration's dated amendment (see
-    "Calls made after the builder review", point 1), before the first
-    telemetry row.
+- **AI budgets** (222, 223): $50 a month for ordinary AI use, warning at
+  80%. During the study the AI is asked about every mail; those calls are
+  charged to a separate study budget of $50 a month, outside that cap. When either budget is reached, NamBox asks the owner whether to spend
+  more and acts on the answer:
+  - **only the budget that reached its limit pauses.** The other keeps
+    running: a study budget at its limit never pauses ordinary AI, and an
+    ordinary budget at its limit never pauses study calls;
+  - while the question waits, the calls charged to that budget pause (rules
+    and the owner carry on); paused study calls are each logged as "waiting
+    for the budget answer";
+  - if the owner declines, that budget stays paused until the next month.
+    Each study call skipped is a protocol deviation, reported as it happened
+    and never back-filled;
+  - an unanswered question stays on Today. At the start of a new month the
+    budget resets, the question closes, and paused calls run in the order
+    they arrived. A study call still unsent when the study window ends is
+    a protocol deviation, like a declined one.
+  Both amounts are changeable in Settings. The procedure is part of the
+  pre-registration's dated amendment of 2026-12-14.
 - **Model choice** is the builder's, by a small test on synthetic mails; the
   AI section sits behind one interface so the model and provider can change.
 - No AI call ever sits in the path of an approval (AGENTS rule 3): AI only
@@ -306,6 +337,19 @@ Supporting rules:
   mail can be recovered. Delete forever is never batched: one mail, one
   approval. A deleted mail leaves a tombstone record and an audit event
   without its content.
+- **Clean-up list** (owner, round 97): one screen lists the mails NamBox
+  proposes to bin — spam, newsletters, promotions, old notifications — with
+  sender, subject, date and a tick box each, ticked by default.
+  - One approval moves every ticked mail to **Gmail Trash, never deletes
+    forever**. The approval binds exactly the list shown (its hash); mail
+    that arrives meanwhile is not swept in.
+  - The card says Trash keeps mail for 30 days. Each mail gets its own
+    receipt, and the batch can be undone from NamBox while still in Trash.
+  - **Undo is its own outside action:** moving mail back out of Gmail Trash
+    is an action proposal that needs its own approval. The kill switch
+    blocks approving both the clean-up and its undo.
+  - Senders the owner keeps unticking stop being suggested; a sender always
+    binned gets an "always clean up" rule offered.
 - **Kill switch** (178) blocks approval of every action proposal; refusals and
   the owner's own edits keep working.
 
@@ -334,6 +378,9 @@ Supporting rules:
   - if filing fails, the delete never runs; the card comes back as
     "filing failed — mail kept", and the attachment stays in Gmail for a
     retry.
+- **Unlocking stays on the Mac for the first release** (owner, round 97).
+  Unlocked PDFs are not sent to the server to be processed while the laptop
+  is closed; that, and PDF passwords on the server, are later steps (192).
 - **While the Mac is off** approved filings wait in a queue and run within a
   minute or two of the Mac waking. The server never writes to the Mac; the
   Mac helper connects out to the server with a paired device token, takes
@@ -393,13 +440,17 @@ Supporting rules:
 - **Docker compose project** on the Oracle server: NamBox server, Postgres 17,
   Presidio (its own Python container, reachable only from the NamBox server),
   `cloudflared`. Own network, own volumes, nothing on a public port.
-- **Memory budget** on 2 Arm cores and 12 GB shared with CloudPanel, MySQL,
-  Hermes, n8n and agentes.chat: NamBox server 1 GB, Postgres 1.5 GB, Presidio
-  1.5 GB, `cloudflared` 128 MB — a hard limit of about 4 GB for the whole
-  set, so neither side can starve the other. Presidio uses the medium spaCy
-  English model, not the large one, to stay inside its share. Every image
-  must be built for Arm64; the first hosting task checks that, and measures
-  the other apps' real use before setting the limits.
+- **Memory budget: as little as possible** (owner, round 97; the server may
+  have 12 GB or as little as 5 GB, shared with CloudPanel, MySQL, Hermes,
+  n8n and agentes.chat). Target about 2 GB for the whole set: NamBox server
+  512 MB, Postgres 512 MB, Presidio about 700 MB with the small spaCy English
+  model, `cloudflared` 64 MB. If memory is tight, Presidio starts on demand
+  only when a mail needs it, under two guards: **one instance at most**, and
+  **one queue** that mails wait in while it starts or works, so a burst of
+  new mail never launches several copies. It stops again after a quiet spell.
+  A cold start takes seconds; mails simply wait in the queue. Every image must be built for Arm64; the first
+  hosting task checks that and measures the server's real memory and the
+  other apps' use before setting the limits.
 - **Access:** Cloudflare Tunnel to a NamBox subdomain, with a Cloudflare
   Access login in front. Behind it, NamBox's own login with a passkey (Touch
   ID, Face ID), per brief §2.
@@ -420,8 +471,9 @@ Supporting rules:
 Recorded from the first mail, for both papers and for the success test:
 
 - per mail: which level decided (rule, learned rule, pattern, AI, owner),
-  the AI's answer, whether it was hidden (holdout), the owner's choice, time
-  to decision;
+  the AI's proposal, the rules' proposal, their display order, whether both
+  were hidden (the blind tenth), the owner's choice and which of the four
+  outcomes it was, time to decision;
 - per AI request: the exact outgoing payload, leak-check result, cost;
 - on synthetic test mails only: accuracy with real names against accuracy
   with codes (the codebook paper's core comparison);
@@ -439,7 +491,7 @@ builds it.
      behind the existing client contract, passkey login, hosting.
   2. **Mail:** in (IMAP, import, IDLE) and out (SMTP, IMAP changes, receipts).
   3. **Codebook and AI:** gate, encode, leak check, OpenRouter, validate,
-     decode, holdout, spend cap, recording.
+     decode, side-by-side study (random order, blind tenth), spend cap, recording.
   4. **Mac app and PDFs:** Electron shell, local helper, filing, clean-up,
      Agent hand-off, Downloads counter.
   Screens (Today, Inbox, Outbox, Proposal review, Rules, Settings, first-run
@@ -493,38 +545,37 @@ Any other package is proposed in its own pull request first.
   sending generic case questions, before anyone other than the owner uses
   NamBox.
 
-## Calls made in the grill (Claude's, the owner may overturn)
+## Calls made in the grill (approved by the owner in round 97)
 
-Listed in brief §4.K as Proposed. The main ones: unsure mail treated as
+Claude's calls from the grill, approved one by one by the owner in round 97 (brief §4.K rows 209–216), some with changes noted in the sections above. The main ones: unsure mail treated as
 patient mail; codes fresh per request; facts instead of text; leak check fails
-closed; reply takes the answered mail's tags; reply falls back to the personal
-address with a warning; learned rule offered after two identical
+closed; reply takes the answered mail's tags; no automatic fallback to the personal
+address without send-as (the owner chooses on the card); learned rule offered after two identical
 corrections; Trash and delete-forever cards say if recoverable and delete
 forever is never batched; Docker beside CloudPanel; encrypted secrets with
 the key in Oracle's vault; nightly backups with a weekly restore test;
 importing never marks mail read; India's financial year for clean-up;
 deletion lists name every file; PDF passwords only in the Keychain; the Agent
-page opens in the owner's browser; Cloudflare login plus a passkey; $10 AI
-cap; the Today unread counter and the Downloads count; Netlify and Supabase
+page opens in the owner's browser; Cloudflare login plus a passkey; AI budgets of $50 plus
+a separate $50 for the study (222, 223); the Today unread counter and the Downloads count; Netlify and Supabase
 not used.
 
 ## Calls made after the builder review
 
-A builder read this document cold and raised six points. These are settled
-as Claude's calls (Proposed in the brief) unless the owner overturns them;
+A builder read this document cold and raised six points. They were settled
+as Claude's calls and approved by the owner in round 97 (row 220);
 the two that only the owner can answer are under "Owner answers after the
 builder review".
 
-1. **Two holdouts, not one.** The pre-registered holdout (rounds 75–77)
-   stays exactly as agreed: 10% of eligible shapes, picked by
-   `hash(shape_id, seed_version) mod 10`, keep going to the AI for twelve
-   months and are never promoted, with no rule offers for them. It measures
-   what graduation saves. The new **blind** (round 96, decision 206) is
-   separate: a random 1 in 10 mails, recorded per mail, hides the AI's
-   suggestion until the owner decides. It measures anchoring. Both are
-   recorded columns. The pre-registration gets a dated amendment ("blinding
-   is now possible for a random tenth of mails") and the owed `STATUS.md`
-   entry, both committed before the first telemetry row.
+1. **The study design.** First proposed as two holdouts (the
+   pre-registered 10% of shapes kept away from rules, plus hiding the AI on
+   1 in 10 mails). Replaced by the owner in round 97 with a side-by-side
+   design: every study mail gets an AI proposal and a rules proposal, rules
+   learn from day one, display order is random, and both are hidden on a
+   random 1 in 10 mails (228, 229; see §5). The study runs for 1,000 mails
+   or 6 months, whichever first (224, 225). The pre-registration carries this
+   as a dated amendment, and the owed `STATUS.md` entry is committed before
+   the first telemetry row.
 2. **Where the outgoing AI request is kept.** Telemetry stays content-free
    with `phi = false`, as the schema says. The exact outgoing request and the
    AI's answer are kept in a separate per-tenant table beside the mail
@@ -577,6 +628,11 @@ builder review".
   `ActionType` today has four values, to the nine Gmail actions plus PDF
   filing, file clean-up and the Agent hand-off; the stand-in and its tests
   follow.
+- A **batch Trash** action type for the Clean-up list (226): its action hash
+  covers exactly the ticked mails, so newly arrived mail is never swept in;
+  one receipt per mail; and partial failure handled mail by mail. A mail
+  already moved or deleted in Gmail is recorded as "already gone" without
+  failing the rest.
 
 - Exact table layouts, following §11.
 - The AI model on OpenRouter, chosen by test.

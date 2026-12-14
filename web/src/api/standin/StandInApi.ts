@@ -298,6 +298,16 @@ export class StandInApi implements NamBoxApi {
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
     return this._idempotent(key, async () => {
+      const rec = this.store.records.get(id);
+      const base = this.store.versions.get(baseVersionId);
+      if (rec && base && base.record_id === id && rec.current_version_id !== baseVersionId) {
+        const cur = this.store.versions.get(rec.current_version_id)!;
+        // PROVISIONAL: audit action name record.edit, 11.4 does not list it
+        this._record({ action: 'record.edit', outcome: 'conflicted', reason: 'record_moved', record_ids: [id] });
+        throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+          record_id: id, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
+        });
+      }
       const proposal = await buildProposal(this.store, {
         origin: 'owner_edit', rationale: '', items: [{ ...intent, record_id: id, base_version_id: baseVersionId }],
       }, this.clock.now());

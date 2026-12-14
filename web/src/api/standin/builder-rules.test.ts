@@ -1,0 +1,162 @@
+import { describe, expect, it } from 'vitest';
+import { fixedClock } from '../clock';
+import { ApiError } from '../errors';
+import { StandInApi } from './StandInApi';
+
+async function makeApi() {
+  return StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+}
+
+async function rejection(p: Promise<unknown>): Promise<ApiError> {
+  try {
+    await p;
+  } catch (e) {
+    expect(e).toBeInstanceOf(ApiError);
+    return e as ApiError;
+  }
+  throw new Error('expected a rejection');
+}
+
+async function trash(api: StandInApi, id: string, key: string) {
+  const rec = await api.getRecord(id);
+  return api.editRecord(id, rec.current.id, rec.current.content_hash, { trashed: true }, key);
+}
+
+describe('a trashed base', () => {
+  it('refuses an edit after trash, by editRecord and by createProposal', async () => {
+    const api = await makeApi();
+    const trashed = await trash(api, 'matter-1', 't1');
+    const viaEdit = await rejection(api.editRecord('matter-1', trashed.id, trashed.content_hash,
+      { set: { next_step: 'Call' } }, 'e1'));
+    expect(viaEdit.status).toBe(422);
+    expect(viaEdit.code).toBe('record_trashed');
+    expect(viaEdit.record_id).toBe('matter-1');
+    const viaProposal = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: trashed.id, set: { next_step: 'Call' } }],
+    }, 'p1'));
+    expect(viaProposal.code).toBe('record_trashed');
+  });
+
+  it('accepts a pure restore', async () => {
+    const api = await makeApi();
+    const trashed = await trash(api, 'matter-1', 't1');
+    const restored = await api.editRecord('matter-1', trashed.id, trashed.content_hash, { trashed: false }, 'r1');
+    expect(restored.trashed).toBe(false);
+    expect(restored.seq).toBe(3);
+  });
+
+  it('refuses a restore that also changes a field, the body or clears one', async () => {
+    const api = await makeApi();
+    const trashed = await trash(api, 'matter-1', 't1');
+    const base = { record_id: 'matter-1', base_version_id: trashed.id, trashed: false };
+    for (const [i, extra] of [
+      { set: { next_step: 'Call' } }, { unset: ['next_step'] }, { body: { op: 'replace' as const, text: 'x' } },
+    ].entries()) {
+      const err = await rejection(api.createProposal({
+        origin: 'agent', rationale: 'x', items: [{ ...base, ...extra }],
+      }, `c${i}`));
+      expect(err.code).toBe('record_trashed');
+    }
+  });
+});
+
+describe('a stale save with no change', () => {
+  it('editRecord on an old version is 409 record_moved with current, and audits it', async () => {
+    const api = await makeApi();
+    const v1 = (await api.getVersions('matter-2'))[0]!;
+    const err = await rejection(api.editRecord('matter-2', v1.id, v1.content_hash,
+      { set: { title: v1.fields.title } }, 'k1'));
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('record_moved');
+    const now = (await api.getRecord('matter-2')).current;
+    expect(err.current).toEqual({ current_version_id: now.id, current_content_hash: now.content_hash });
+    expect(now.id).toBe('matter-2-v2');
+    const event = (await api.getAudit()).find((e) => e.action === 'record.edit' && e.record_ids.includes('matter-2'))!;
+    expect(event).toMatchObject({ outcome: 'conflicted', reason: 'record_moved' });
+  });
+
+  it('createProposal on an old version with no change is 409 record_moved, not no_change', async () => {
+    const api = await makeApi();
+    const v1 = (await api.getVersions('matter-2'))[0]!;
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-2', base_version_id: v1.id, set: { title: v1.fields.title } }],
+    }, 'k1'));
+    expect(err.code).toBe('record_moved');
+    expect(err.current?.current_version_id).toBe('matter-2-v2');
+  });
+
+  it('a no-op against the current version is still 422 no_change', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-2');
+    const err = await rejection(api.editRecord('matter-2', rec.current.id, rec.current.content_hash,
+      { set: { title: rec.current.fields.title } }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('no_change');
+  });
+});
+
+describe('values checked against the registry', () => {
+  async function setOn(api: StandInApi, set: Record<string, unknown>) {
+    const rec = await api.getRecord('matter-1');
+    return rejection(api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set }],
+    }, `k-${JSON.stringify(set)}`));
+  }
+
+  it('refuses a select value that is not an option', async () => {
+    const err = await setOn(await makeApi(), { stage: 'closed' });
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('invalid_value');
+    expect(err.facet).toBe('stage');
+  });
+
+  it('refuses a date that is badly shaped or not on the calendar', async () => {
+    const api = await makeApi();
+    expect((await setOn(api, { due: '14/12/2026' })).code).toBe('invalid_value');
+    expect((await setOn(api, { due: '2026-02-30' })).code).toBe('invalid_value');
+    expect((await setOn(api, { due: '2026-12-14T00:00:00Z' })).code).toBe('invalid_value');
+  });
+
+  it('refuses a value of the wrong type', async () => {
+    const api = await makeApi();
+    const err = await setOn(api, { title: 42 });
+    expect(err.code).toBe('invalid_value');
+    expect(err.facet).toBe('title');
+  });
+
+  it('accepts a good select and a good date', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const p = await api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { stage: 'signed', due: '2028-02-29' } }],
+    }, 'ok');
+    expect(p.items[0]!.fields).toMatchObject({ stage: 'signed', due: '2028-02-29' });
+  });
+
+  it('refuses a create whose kind is not in the registry', async () => {
+    const api = await makeApi();
+    const err = await rejection(api.createProposal({
+      origin: 'rule', rationale: 'x', items: [{ record_id: null, kind: 'spaceship', base_version_id: null, set: { title: 'x' } }],
+    }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('unknown_kind');
+    expect(err.kind).toBe('spaceship');
+  });
+});
+
+describe('set and unset the same key', () => {
+  it('is refused as conflicting_change', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { next_step: 'Call' }, unset: ['next_step'] }],
+    }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('conflicting_change');
+    expect(err.facet).toBe('next_step');
+  });
+});

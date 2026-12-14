@@ -79,7 +79,7 @@ export class StandInApi implements NamBoxApi {
 
   async queryRecords(q: RecordQuery): Promise<QueryPage> {
     const all = [...this.store.records.keys()].map((id) => this._view(id));
-    return { rows: runQuery(this.store.registry, all, q), next_cursor: null };
+    return runQuery(this.store.registry, all, q);
   }
 
   async getRecord(id: string): Promise<RecordView> {

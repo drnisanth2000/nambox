@@ -45,7 +45,9 @@ export interface AuditEvent { id: string; at: string; actor: string; action: str
   receipt: Record<string, unknown> | null }
 export interface Condition { facet: string; op: 'is' | 'on' | 'before' | 'is_empty'; value?: unknown }
 export interface RecordQuery { kinds: [string]; where?: { all: Condition[] };
-  sort?: { facet: string; dir: 'asc' | 'desc' }[]; select?: string[]; limit?: number }
+  sort?: { facet: string; dir: 'asc' | 'desc' }[]; select?: string[]; limit?: number;
+  /** Opaque. The `next_cursor` of the previous page; rows after it are returned (keyset, never an offset). */
+  cursor?: string | null }
 export interface QueryPage { rows: RecordView[]; next_cursor: string | null }
 export interface KillSwitchState { on: boolean; changed_at: string | null }
 export interface Account { display_name: string; initials: string }

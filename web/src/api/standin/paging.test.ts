@@ -1,0 +1,73 @@
+import { describe, expect, it } from 'vitest';
+import { fixedClock } from '../clock';
+import type { RecordQuery } from '../contract';
+import { StandInApi } from './StandInApi';
+
+async function makeApi() {
+  return StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+}
+
+async function everyPage(api: StandInApi, q: RecordQuery) {
+  const ids: string[] = [];
+  const cursors: (string | null)[] = [];
+  let cursor: string | null = null;
+  for (let guard = 0; guard < 20; guard++) {
+    const page = await api.queryRecords({ ...q, cursor });
+    ids.push(...page.rows.map((r) => r.id));
+    cursors.push(page.next_cursor);
+    if (page.next_cursor === null) break;
+    cursor = page.next_cursor;
+  }
+  return { ids, cursors };
+}
+
+describe('keyset paging', () => {
+  it('2 of 6 matters gives a cursor', async () => {
+    const api = await makeApi();
+    const page = await api.queryRecords({ kinds: ['matter'], limit: 2 });
+    expect(page.rows.map((r) => r.id)).toEqual(['matter-1', 'matter-2']);
+    expect(typeof page.next_cursor).toBe('string');
+    expect(page.next_cursor).toMatch(/^[A-Za-z0-9_-]+$/);
+  });
+
+  it('following cursors returns all 6 once, in order, then null', async () => {
+    const api = await makeApi();
+    const { ids, cursors } = await everyPage(api, { kinds: ['matter'], limit: 2 });
+    expect(ids).toEqual(['matter-1', 'matter-2', 'matter-3', 'matter-4', 'matter-5', 'matter-6']);
+    expect(cursors.map((c) => c === null)).toEqual([false, false, true]);
+  });
+
+  it('a list that fits in one page has no cursor', async () => {
+    const api = await makeApi();
+    expect((await api.queryRecords({ kinds: ['matter'], limit: 6 })).next_cursor).toBeNull();
+    expect((await api.queryRecords({ kinds: ['matter'] })).next_cursor).toBeNull();
+  });
+
+  it('works with a desc sort, and ties fall back to record id ascending', async () => {
+    const api = await makeApi();
+    const q: RecordQuery = { kinds: ['matter'], sort: [{ facet: 'due', dir: 'desc' }], limit: 2 };
+    const whole = (await api.queryRecords({ kinds: ['matter'], sort: q.sort })).rows.map((r) => r.id);
+    expect(whole.slice(0, 2)).toEqual(['matter-6', 'matter-4']);
+    const { ids } = await everyPage(api, q);
+    expect(ids).toEqual(whole);
+    expect(new Set(ids).size).toBe(6);
+  });
+
+  it('keeps its place when the list changes between pages', async () => {
+    const api = await makeApi();
+    const first = await api.queryRecords({ kinds: ['matter'], limit: 2 });
+    const rec = await api.getRecord('matter-1');
+    await api.editRecord('matter-1', rec.current.id, rec.current.content_hash, { trashed: true }, 't1');
+    const next = await api.queryRecords({ kinds: ['matter'], limit: 2, cursor: first.next_cursor });
+    expect(next.rows.map((r) => r.id)).toEqual(['matter-3', 'matter-4']);
+  });
+
+  it('a cursor that cannot be decoded is 422 unsupported_query', async () => {
+    const api = await makeApi();
+    for (const cursor of ['not a cursor', 'e30', 'eyJpZCI6NX0']) {
+      await expect(api.queryRecords({ kinds: ['matter'], cursor })).rejects.toMatchObject({
+        status: 422, code: 'unsupported_query',
+      });
+    }
+  });
+});

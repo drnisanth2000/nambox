@@ -1,4 +1,4 @@
-import type { Condition, FacetDef, RecordQuery, RecordView, Registry } from '../contract';
+import type { Condition, FacetDef, QueryPage, RecordQuery, RecordView, Registry } from '../contract';
 import { ApiError } from '../errors';
 
 type Op = Condition['op'];
@@ -54,8 +54,32 @@ function compare(a: string | number, b: string | number): number {
   return String(a) < String(b) ? -1 : String(a) > String(b) ? 1 : 0;
 }
 
-/** Subset: is, on, before, is_empty, checked per facet type; one sort facet; limit. No phi facet in `where`. */
-export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery): RecordView[] {
+interface Position { k: string | number | null; id: string }
+
+function encodeCursor(p: Position): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(p));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeCursor(cursor: string, sortFacet: string): Position {
+  const bad = unsupported(sortFacet);
+  try {
+    if (!/^[A-Za-z0-9_-]+$/.test(cursor)) throw bad;
+    const b64 = cursor.replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+    const p = parsed as Partial<Position> | null;
+    const keyOk = p !== null && typeof p === 'object'
+      && (p.k === null || typeof p.k === 'string' || typeof p.k === 'number');
+    if (!keyOk || typeof p.id !== 'string') throw bad;
+    return { k: p.k as Position['k'], id: p.id };
+  } catch {
+    throw bad;
+  }
+}
+
+/** Subset: is, on, before, is_empty, checked per facet type; one sort facet; limit; keyset cursor. No phi facet in `where`. */
+export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery): QueryPage {
   const kind = q.kinds[0];
   const conditions = q.where?.all ?? [];
   for (const c of conditions) {
@@ -68,15 +92,38 @@ export function runQuery(registry: Registry, rows: RecordView[], q: RecordQuery)
   const sortDef = sort ? facetFor(registry, kind, sort.facet) : null;
   if (sortDef?.sensitivity === 'phi') throw unsupported(sortDef.key);
 
+  const keyOf = (r: RecordView): string | number | null =>
+    sort && sortDef ? sortKey(sortDef, r.current.fields[sort.facet]) : null;
+  // Sort key in the query's direction, then record id ascending.
+  const order = (a: RecordView, b: RecordView): number => {
+    const ka = keyOf(a);
+    const kb = keyOf(b);
+    if (ka !== null && kb !== null) {
+      const d = compare(ka, kb);
+      if (d !== 0) return sort?.dir === 'desc' ? -d : d;
+    }
+    return compare(a.id, b.id);
+  };
+
   // Trashed records stay readable by id (history, restore) but never appear in a list (11.1).
   let out = rows.filter((r) => r.kind === kind && !r.current.trashed
     && conditions.every((c) => matches(c, r.current.fields[c.facet])));
-  out = [...out].sort((a, b) => {
-    if (sort && sortDef) {
-      const d = compare(sortKey(sortDef, a.current.fields[sort.facet]), sortKey(sortDef, b.current.fields[sort.facet]));
-      if (d !== 0) return sort.dir === 'desc' ? -d : d;
-    }
-    return compare(a.id, b.id);
-  });
-  return q.limit !== undefined ? out.slice(0, q.limit) : out;
+  out = [...out].sort(order);
+  if (q.cursor !== undefined && q.cursor !== null) {
+    const after = decodeCursor(q.cursor, sort?.facet ?? '');
+    const rank = (r: RecordView): number => {
+      // Compare r with the cursor position: negative before it, positive after it.
+      const k = keyOf(r);
+      if (k !== null && after.k !== null) {
+        const d = compare(k, after.k);
+        if (d !== 0) return sort?.dir === 'desc' ? -d : d;
+      }
+      return compare(r.id, after.id);
+    };
+    out = out.filter((r) => rank(r) > 0);
+  }
+  if (q.limit === undefined || out.length <= q.limit) return { rows: out, next_cursor: null };
+  const page = out.slice(0, q.limit);
+  const last = page[page.length - 1];
+  return { rows: page, next_cursor: last ? encodeCursor({ k: keyOf(last), id: last.id }) : null };
 }

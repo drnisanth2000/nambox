@@ -14,19 +14,20 @@ only after approval. The full product thinking is in
 
 ## State of the repository
 
-Design and decisions only. **No product code exists yet.** The build goes in
-phases (brief §2), each a GitHub milestone:
+The web client foundation exists in `web/` (typed client, stand-in, app
+frame). The build goes in milestones, each a GitHub milestone:
 
 | Milestone | Scope |
 |---|---|
 | Phase 0 — Week zero | design document, §11 contracts, telemetry, build plan, SOP skill |
-| Phase 1 — Thin core | login, Postgres with versions and audit, outbox and approvals, Today, kill switch, Electron shell with browser tabs |
-| Phase 2 — Email | read-only mail, rule sorting, suggested-action cards, drafts |
+| First release | Gmail read and send with approvals, workspaces by tag, the codebook and AI suggestions, PDF filing, a minimal unsigned Mac app, hosting on the owner's server (design: `docs/superpowers/specs/2026-12-14-mvp-design.md`) |
 | Phase 3 — Creator studio | idea bank, calendar board, scripts, two approval gates |
-| Later | email step 2, Letters, Website, Finance and Wealth |
+| Later | browser tabs in the Mac app, Letters, Website, Finance and Wealth |
 
-Work only on the current phase. Later phases get their tickets when they start
-(SOP phase 5), not before.
+"First release" replaced Phases 1 and 2 (owner, 2026-12-14, round 96). The
+order is not fixed: the owner moves work earlier or later as needs change.
+Work only on the current milestones. Later work gets its tickets when it
+starts (SOP phase 5), not before.
 
 **This repository is the record.** The Claude Doc it was exported from is
 frozen. Decisions, brainstorming, specs and plans are written here.
@@ -130,7 +131,7 @@ Assist, Grok Build). Flag, in this order:
    or a write that bypasses versions and the audit log (§11.1, §11.4).
 4. A weakened test: edited assertions, skipped tests, looser types or lint.
 5. A dependency, framework or service the brief does not name.
-6. Work outside the issue's task contract or the current phase.
+6. Work outside the issue's task contract or the current milestones.
 7. Machine ids or unreadable names in anything a person reads.
 
 Skip style nits a formatter would fix. Do not review generated files in

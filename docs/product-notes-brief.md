@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-14 | 96 | The MVP grill: 29 rounds with the owner, recorded as section 4.K. The first release is a cloud app that reads Gmail and, after approval, sends and changes it (all nine actions), plus a minimal unsigned Mac app that files PDFs; it replaces Phases 1 and 2 as a "First release" milestone (219), with the order kept open to change. Workspaces are views of one database filtered by tag (182). AI from day one through the owner's **codebook**: identities never leave the server, the AI sees roles and facts and answers fixed questions; patient mail goes only as a generic case question (198–200), overturning round 83's read-only IMAP and patient guard. OpenRouter with zero retention (settles C4 for now); the owner's Oracle server behind a Cloudflare tunnel; app password locked with its key in Oracle's vault, OAuth before selling (208). Selling to doctors is a goal; AGPL plus a paid licence and the NamBox trademark (202); the name stays NamBox (203). Success: 400 unread sorted in a week, no PDFs in Downloads, two papers. Design: docs/superpowers/specs/2026-12-14-mvp-design.md |
 | 2026-12-13 | 95 | The owner started the Phase 1 web client in parallel with Phase 0 (176), chose a typed client copying 11.7 answered by an in-browser stand-in that enforces the approval guards (177), and defined the kill switch: outside actions blocked, content approvals, edits and refusals still allowed, a plain audited toggle that will also pause agents (178). The client design reads the sidebar as settled by round 89 and the canvas Outbox's Waiting state as drift per round 82; the Phase 1 Outbox is read-only, since the state machine has no hold. Raised, not decided: which code a no-op caught at approval returns (#4), and refusal reason codes (#14) |
 | 2026-12-13 | 94 | The owner renamed the Cascade **Cascade Learning (CL)**, positioned as new research in harness engineering; the academic description stays a cost-aware cascade with rule distillation. The engines now carry plain labels — coding → ML → AI — and the summary line "rules for facts, learning for habits, AI for language" is added to the Cascade and to the routing examples. Name collision with Cascade-Correlation and Deep Cascade Learning recorded, with how to manage it. Also: NamBox moves to its own Claude Code project rooted at the repository folder |
 | 2026-12-13 | 93 | Three owner decisions. (1) **Phases:** section 2's plan is confirmed as the build order — Phase 0 week zero, Phase 1 thin core (now including the Electron desktop shell with browser tabs, per round 82), Phase 2 read-only email, Phase 3 Creator studio, then later phases; this also settles conflict C2 as recommended. Each phase is a GitHub milestone. (2) **Kanban:** development runs on a GitHub Project board; requirements are broken into issues with a task-contract template, and later phases get their tickets from SOP phase 5 (to-tickets), not up front. (3) **Every pull request is reviewed by several AI reviewers** — CodeRabbit, Codex, Cursor Bugbot and Gemini Code Assist (Google's GitHub reviewer, standing in for Antigravity), with Grok Build run before a PR is opened. This replaces SOP rule 1 (one reviewer per job). Their comments are advice: the builder answers each one, and only the owner merges. `main` is protected: changes only through a pull request, no force-push, all review conversations resolved |
@@ -425,7 +426,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-65 rows are decided by the owner, 91 are proposals awaiting your yes, and 2 are open. Rows cover all 175 decisions; merged duplicates share a row. Change a status with its dropdown.
+102 rows are decided by the owner, 100 are proposals awaiting your yes, and 1 is open. Rows cover all 220 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -434,7 +435,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 1 | Rebuild from scratch on a new stack instead of extending OneOS | Decided | OneOS keeps running until NamBox replaces it |
 | 2 | General multi-tenant, multi-user SaaS on a private server | Decided |  |
 | 11 | Rename away from OneOS | Decided | Name itself is decision 22 |
-| 22 | Product name | Open | NamBox (Nambison Box), named by the owner on 2026-12-08 in place of Gatehouse; domain and trademark still unchecked, so this row stays Open |
+| 22 | Product name | Decided | NamBox, named by the owner on 2026-12-08; confirmed in round 96 (203): "namma" = ours, mine. Trademark and domain check still to do |
 | 12 | Modular and plug-and-play: swap a module or outside service without rework | Decided |  |
 | 13 | Workspaces: personal, professional, company, client | Decided |  |
 | 14 | Agency account with client sub-accounts (GoHighLevel style) | Decided | Agency level in the database from day one |
@@ -508,7 +509,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
 | 4 | One inbox and one outbox, with categories, tags and labels | Decided |  |
-| 25 | Email read by IMAP (app password) or a forwarding rule; sent by SMTP from our own domain | Proposed | Avoids Google's paid security review |
+| 25 | Email read by IMAP (app password) or a forwarding rule; sent by SMTP from our own domain | Proposed | Avoids Google's paid security review. For the first release, superseded by 179 and 208: IMAP and SMTP to Gmail with a locked app password, OAuth before selling |
 | 133 | Email handled mostly without a chat AI: rules, small classifiers, parsers, OCR, patterns, templates, local search | Proposed | AI for new replies and odd documents only |
 | 24 | Personal WhatsApp and iPhone SMS by copy-paste or share, plus WhatsApp's chat export | Decided | No automation of WhatsApp Web |
 | 26 | Web capture through a small browser extension | Decided |  |
@@ -627,6 +628,55 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 111 | Dev kit plugin: build for our own repos first, publish free later | Proposed | After Q42 and Q75 |
 | 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Proposed | Round 46; MIT, v3.7; set up only after the build plan is approved; refines 66 and 107 |
 | 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Proposed | Round 49; refines 107–117; grill-with-docs replaces our planned adr-writer; router later ships in the dev kit (111); round 50 adds twelve rules; lock after one Tiny and one One-session task have run through it |
+
+### K. First release (MVP), grilled 2026-12-14
+
+Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217–219 are the owner's answers in round 96; rows 209–216 and 220 are Claude's calls awaiting the owner's yes.
+
+| # | Decision | Status | Note |
+| --- | --- | --- | --- |
+| 179 | First release: a cloud app that reads Gmail by IMAP and sends by SMTP, plus a minimal Mac app, unsigned (no Apple Developer account for now) | Decided | Owner, round 96. Merges Phase 1 with the read side of Phase 2 |
+| 180 | NamBox may change things inside Gmail, replying to the sender included; every change only after approval | Decided | Owner, round 96. Overturns round 83's read-only IMAP |
+| 181 | First mailbox: the owner's personal Gmail; company mail reaches it by forwarding | Decided | Owner, round 96 |
+| 182 | Everything lands in "All workspaces"; NamBox proposes workspace tags from the to and from addresses; one mail can carry several tags. A workspace is a view of one database filtered by tag; untagged or mixed mail shows in All; work done in a workspace is saved with its tag; a reply takes the tags of the mail it answers | Decided | Owner, round 96. Builds on 13 |
+| 183 | A reply goes from the address the mail was sent to (Gmail send-as is set up) | Decided | Owner, round 96 |
+| 184 | Fixing tags is instant — one click to add, remove, swap or add a second tag, no approval screen — and NamBox learns from the fixes | Decided | Owner, round 96 |
+| 185 | All nine mail actions are in the first release: reply, archive, add or remove a label, mark read or unread, save a Gmail draft, new mail, forward, move to Trash, delete forever — each only after approval | Decided | Owner, round 96 |
+| 186 | Hosting: the owner's Oracle Cloud server, pay-as-you-go, India region, shared with the owner's website, Hermes, n8n and agentes.chat; managed with CloudPanel; domains on Cloudflare | Decided | Owner, round 96 |
+| 187 | Access through a Cloudflare tunnel with Cloudflare's login in front | Decided | Owner, round 96 |
+| 188 | Records stored in Postgres on the owner's Oracle server; Supabase and Netlify not used for now | Decided | Owner, round 96. Consistent with 68 |
+| 189 | Day one: the ~400 unread mails are sorted first, plus everything new; older mail later, in steps (the mailbox holds 9.6 GB) | Decided | Owner, round 96 |
+| 190 | PDF filing is a main feature: NamBox proposes a Mac folder or a designated Google Drive folder by rule, never Downloads or the Desktop; plain-code parsing files a short summary in NamBox; the mail is deleted from Gmail if the owner says so; each folder keeps one or two financial years and older files are proposed for deletion | Decided | Owner, round 96 |
+| 191 | The Mac app does the filing; Google Drive through the Drive-for-desktop folder | Decided | Owner, round 96 |
+| 192 | Bank statements and invoices are handed to the owner's Agent project, which takes them to Zoho; NamBox starts it so no terminal command is needed. Overnight parsing on the server comes later; whether PDF passwords then live on the server is decided then | Decided | Owner, round 96. The Agent project needs a small change, a separate task with the owner's approval |
+| 193 | No browser tabs in the first Mac app; the app tabs are placeholders | Decided | Owner, round 96 |
+| 194 | Rules: a short first-run setup (workspaces and their addresses, main PDF folders and keep-years), then suggestions | Decided | Owner, round 96 |
+| 195 | No alerts; the owner opens NamBox when they choose | Decided | Owner, round 96 |
+| 196 | The owner's rule always wins: owner rule, then a learned rule the owner approved, then a suggestion; an override is remembered | Decided | Owner, round 96 |
+| 197 | AI from day one, so Cascade Learning has a day-one baseline; the AI's suggestion is recorded on every mail | Decided | Owner, round 96. Reverses the owner's earlier "no AI in the first version" in the same round |
+| 198 | The codebook: identities never leave the server; the AI sees only roles and facts (finance or academic, director or professor, urgency, tone, spam or useful) and answers questions from a fixed list; an email is never treated as an instruction for action or destructive work | Decided | Owner's invention and the product's headline feature, round 96. First paper |
+| 199 | AI through OpenRouter with zero data retention enforced | Decided | Owner, round 96. Settles C4 for the first release |
+| 200 | Patient mail goes to the AI too, as a generic case question with nothing that identifies the patient; the full mail stays recorded in NamBox. Purpose, in the owner's words: record the details, help plan diagnosis and treatment suggestions, and draft a reply so the patient's condition isn't affected. The AI only proposes; the final decision always lies with the doctor | Decided | Owner, round 96. Overturns round 83's patient guard. A check with a DPDP Act adviser is listed before anyone other than the owner uses NamBox |
+| 201 | Selling NamBox is a real goal; other doctors first | Decided | Owner, round 96 |
+| 202 | Licence: AGPL, plus a paid commercial licence, plus "NamBox" as the owner's trademark; outside contributors sign a contributor agreement | Decided | Owner, round 96 |
+| 203 | The name stays NamBox — "namma" means ours or mine, so "my box"; a life has several boxes | Decided | Owner, round 96, "for now". Settles 22 except the trademark and domain check |
+| 204 | Success in three months: the 400 unread sorted within a week, and no PDFs in Downloads; two papers, the codebook and Cascade Learning | Decided | Owner, round 96 |
+| 205 | The owner reviews 10 or more hours a week: four agents in parallel; budget option C — Claude and Codex build and review, a paid CodeRabbit seat, an OpenRouter top-up | Decided | Owner, round 96 |
+| 206 | Holdout: on a random 1 in 10 mails the AI suggestion is hidden until the owner has decided, recorded silently, shown before anything acts | Decided | Owner, round 96 |
+| 207 | The server is one program in sections (mail in, mail out, codebook and AI, rules and learning, records and approvals), in Docker beside its database and the tunnel | Decided | Owner chose A of three, round 96. Consistent with 18 |
+| 208 | Gmail login: an app password stored encrypted, its key in Oracle's key vault; the login part swappable; OAuth with Google's review before the first paying doctor | Decided | Owner chose A of four (Composio considered), round 96. Settles 25 for the first release |
+| 209 | Codebook rules: fresh meaningless codes per request, roles in a separate field, facts instead of text (amount bands, relative dates), quasi-identifiers dropped, a leak check that blocks the request on any hit, answers outside the fixed list discarded, every outgoing request logged, a decode mismatch proposes nothing | Proposed | Claude's call, round 96 |
+| 210 | Mail the gate is unsure about is treated as patient mail | Proposed | Claude's call, round 96 |
+| 211 | A view is a filter, not a lock: sharing a workspace with another person needs its own rule first. One mail in two workspaces is one record, never a copy | Proposed | Claude's call, round 96 |
+| 212 | Without send-as for an address, the reply goes from the personal address with a warning on the card. After the same tag fix twice, NamBox offers an "always" rule shown on a Rules screen | Proposed | Claude's call, round 96 |
+| 213 | Trash and delete-forever cards say whether the mail is recoverable; delete forever is never batched; every action keeps a receipt. Importing never marks mail read | Proposed | Claude's call, round 96 |
+| 214 | NamBox runs in its own Docker set beside CloudPanel with a fixed memory share; the Gmail password and AI key are encrypted, never given to Hermes or n8n; nightly encrypted backups to Oracle's free storage with a weekly restore test | Proposed | Claude's call, round 96 |
+| 215 | PDF passwords only in the Mac Keychain; clean-up follows India's financial year (April to March) as one approved list naming every file; the Agent project's page opens in the owner's browser with the PDF loaded; a passkey login behind Cloudflare's | Proposed | Claude's call, round 96 |
+| 216 | AI spend cap $10 a month, warning at 80%, AI pauses at the cap; Today shows the unread left of the starting 400; the Mac app counts new PDFs in Downloads each week, count only | Proposed | Claude's call, round 96 |
+| 217 | Filed PDFs are named `yyyy.mm.dd_content-name`, for example 2026.11.30_axis_statement, dated by the document's own date | Decided | Owner, round 96. ISO 8601 uses hyphens; the dotted form sorts the same and is the owner's existing convention |
+| 218 | The PDF clean-up deletes only files NamBox itself filed; files already in a folder are never touched | Decided | Owner, round 96 |
+| 219 | A "First release" milestone replaces Phases 1 and 2. The order is not fixed: in the owner's words, needs and features keep changing, something will be deferred, something will come earlier, decided by where we move | Decided | Owner, round 96. Updates section 2 and round 93's phase order |
+| 220 | After the builder review: two holdouts (the pre-registered shape holdout unchanged, plus the per-mail blind of 206, with a dated amendment to the pre-registration); outgoing AI requests kept in their own per-tenant table, never in telemetry; Presidio (135) in its own container before the leak check; patient mail stored as phi and kept out of the papers' data; changes made in the Gmail app imported as versions; the owner's own tag clicks update Gmail labels at once; non-password PDFs summarised on the server for the approval card | Proposed | Claude's calls, round 96; details in the design's "Calls made after the builder review" |
 
 ### J. Packs for later (after the first release)
 

@@ -211,8 +211,8 @@ E4 (Outbox) fits wherever an agent is free after B3.
 
 ## Stream B — Mail in and out
 
-All mail tests run against a fake IMAP/SMTP mailbox in the test, seeded with
-synthetic mails. A manual check against a real mailbox happens only in F4, by
+All mail tests run against a pretend IMAP/SMTP mailbox written in the tests
+(owner, 2026-12-14), seeded with synthetic mails. No new package. A manual check against a real mailbox happens only in F4, by
 the owner.
 
 ### B1. Mail import: unread first
@@ -518,8 +518,7 @@ files; the owner runs them on the server.
 
 ## Questions for the owner (asked one at a time)
 
-1. **Testing mail:** B-stream tests use a fake mailbox written in the tests
-   (no new package). OK, or would you rather add a ready-made test mail
-   server (GreenMail, a Docker image) — a new dev tool that needs your yes?
+1. **Testing mail — decided (owner, 2026-12-14):** B-stream tests use a
+   pretend mailbox written in the tests, with made-up mails. No new tool.
 2. **Issues now or after this plan is approved?** Recommended: after, so the
    tickets match the approved plan.

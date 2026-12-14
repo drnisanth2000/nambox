@@ -49,8 +49,9 @@ These repeat AGENTS.md and the spec; a reviewer checks each one.
   call sits in the path of an approval.
 - **Every table:** tenant id, row-level security, writes through versions and
   the audit log (§11.1, §11.4, §11.5).
-- **Packages:** only those in the spec's "Dependencies requested" table.
-  Anything else: stop and ask in the pull request.
+- **Packages:** only those in the spec's "Dependencies requested" table,
+  plus `typescript` and `vitest` on the server (row 232). Anything else: stop
+  and ask in the pull request.
 - **Provisional shapes** keep a `// PROVISIONAL:` comment naming the open item.
 - **Tests:** a weakened test is never the fix. Postgres tests run against a
   real Postgres (Testcontainers).
@@ -146,9 +147,7 @@ the *Depends on* line is the rule.
 - **Check:** in `server/`: `npm run typecheck && npm test` passes; a test
   calls `/health` and gets `200 {"ok":true}`; the CI `server` job is green.
 - **Packages:** `hono`, `zod` (design's table); `typescript` and `vitest`,
-  the toolchain already approved for the web client (web client design,
-  decision 147 and its package list), reused on the server with no new
-  approval.
+  approved by the owner for the server (row 232).
 
 ### A2. Database: tenants, versions, audit, row-level security
 - **Outcome:** migrations create the tenant, record, version and audit tables

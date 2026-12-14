@@ -121,7 +121,7 @@ the *Depends on* line is the rule.
 
 ### S2. Telemetry STATUS.md entry
 - **Outcome:** `STATUS.md` names telemetry's scope and the owner's
-  authorization (rounds 76–77, amended by 228–229), so the first telemetry
+  authorization (rounds 76–77, amended by 222–225 and 228–229), so the first telemetry
   row may be written.
 - **Size:** Tiny. **Depends on:** nothing.
 - **In scope:** `STATUS.md` only.
@@ -208,17 +208,31 @@ the *Depends on* line is the rule.
 - **Stop and ask:** security boundary; how the vault is read is confirmed
   with the owner in F2.
 
-### A7. Contract extension: the first release's actions
-- **Outcome:** the client contract's `ActionType` covers the nine Gmail
-  actions (reply, archive, label add/remove, mark read/unread, draft, new
-  mail, forward, Trash, delete forever), batch Trash and its undo, PDF filing,
-  file clean-up and the Agent hand-off, each with typed parameters. The
-  stand-in accepts them.
-- **Size:** One session. **Depends on:** nothing (web only).
-- **In scope:** `web/src/api/contract.ts`, `web/src/api/standin/`.
-- **Check:** `cd web && npm test` passes, with new tests: each type's
+### A7. Contract extension: actions, screen methods and routes
+- **Outcome:** one ticket settles every shape the parallel work will share,
+  so no two agents invent their own:
+  - `ActionType` covers the nine Gmail actions (reply, archive, label
+    add/remove, mark read/unread, draft, new mail, forward, Trash, delete
+    forever), batch Trash and its undo, PDF filing, file clean-up and the
+    Agent hand-off, each with typed parameters;
+  - new `NamBoxApi` methods and types, marked `// PROVISIONAL:` where the
+    brief has not settled them: rules (list, create, edit, switch off,
+    delete); the side-by-side study (both proposals, display order, the
+    blind-tenth flag); the decode-mismatch card (coded payload, the unmatched
+    code, map it, mark made up, try another model); budgets and the budget
+    question; first-run setup; paired devices and revoke; the tag click
+    (the `owner_edit` plus its label action proposal, from one call);
+  - the stand-in answers all of them with synthetic data;
+  - `router.tsx` and `Sidebar.tsx` get one route and placeholder per new
+    screen (Inbox, Approvals, Outbox, Clean-up, Rules, Settings, First-run
+    setup), so the E tickets each change only their own screen folder.
+- **Size:** Several sessions. **Depends on:** nothing (web only).
+- **In scope:** `web/src/api/contract.ts`, `web/src/api/standin/`,
+  `web/src/app/router.tsx`, `web/src/app/Sidebar.tsx`, placeholder screens.
+- **Check:** `cd web && npm test` passes, with new tests: each action type's
   parameters are checked; batch Trash's hash covers exactly the ticked mails;
-  delete forever refuses more than one mail.
+  delete forever refuses more than one mail; every new method has a stand-in
+  test; every new route renders its placeholder.
 
 ---
 
@@ -237,7 +251,9 @@ the owner.
 - **In scope:** `server/src/mail/in/`, `server/src/mail/login/`.
 - **Check:** `npm test -- mail/in` passes: 400 synthetic unread mails import
   as 400 records; after import the fake mailbox still shows them unread;
-  running import twice makes no duplicates; attachment bytes are not stored.
+  running import twice makes no duplicates, including after a folder move or
+  a UIDVALIDITY change (matched by Message-ID); attachment bytes are not
+  stored.
 - **Packages:** `imapflow`, `mailparser`.
 
 ### B2. Live mail and changes made in Gmail
@@ -247,7 +263,10 @@ the owner.
 - **Size:** One session. **Depends on:** B1.
 - **Check:** `npm test -- mail/live` passes: a mail added to the fake box
   appears within the test's time limit with IDLE off (polling) and on; a flag
-  changed in the fake box becomes an `import` version with an audit event.
+  changed in the fake box becomes an `import` version with an audit event; a
+  label NamBox itself just added (B6) is recognised as its own echo and makes
+  no extra version.
+- **In scope:** `server/src/mail/in/`.
 
 ### B3. Approved changes to Gmail
 - **Outcome:** approved action proposals for archive, labels, read state,
@@ -267,6 +286,7 @@ the owner.
   address (which changes the action hash). The sent copy is found in Sent and
   attached to the receipt. A reply takes the answered mail's tags.
 - **Size:** One session. **Depends on:** B3.
+- **In scope:** `server/src/mail/out/`.
 - **Packages:** `nodemailer`.
 - **Check:** `npm test -- mail/send` passes: missing send-as → approval
   refused; switch → new hash; the receipt links the Sent copy; the reply
@@ -281,7 +301,9 @@ the owner.
   list was shown is not moved; one failure does not stop the rest; undo needs
   its own approval; the kill switch blocks both; a sender always left ticked
   gets an "always clean up" rule offered; a sender the owner keeps unticking
-  stops being suggested.
+  stops being suggested; undo after a mail was purged from Gmail Trash
+  records "already gone" for that mail and carries on with the rest.
+- **In scope:** `server/src/mail/out/`, `server/src/rules/` (the offered rule).
 
 ### B6. Workspace tags and Gmail labels
 - **Outcome:** the owner's tag click commits the tag at once (`owner_edit`)
@@ -291,6 +313,7 @@ the owner.
 - **Size:** One session. **Depends on:** B3, B2.
 - **Check:** `npm test -- mail/tags` passes, covering kill switch on and off,
   and a label added in Gmail becoming a tag.
+- **In scope:** `server/src/mail/`, `server/src/records/` (the tag click).
 
 ---
 
@@ -305,7 +328,9 @@ synthetic patient mails written for tests (no real case, ever).
 - **In scope:** `server/src/ai/gate/`, test fixtures.
 - **Check:** `npm test -- ai/gate` passes on at least 60 synthetic mails
   (20 each kind); every patient fixture is caught (no patient mail classed as
-  ordinary), and every unsure fixture is treated as patient.
+  ordinary), and every unsure fixture is treated as patient. One click marks
+  a wrong guess either way (decision 210); a test shows the correction is
+  recorded and the same mail shape is gated the owner's way next time.
 
 ### C2. Presidio and the encoder
 - **Outcome:** a Presidio container with Indian ID detectors (PAN, GSTIN,
@@ -349,7 +374,9 @@ synthetic patient mails written for tests (no real case, ever).
 - **In scope:** `server/src/ai/ask/`, `server/src/ai/decode/`.
 - **Check:** `npm test -- ai/ask` passes against a fake OpenRouter: no
   zero-retention flag → nothing sent; malformed answer → no suggestion;
-  unknown code → owner card; second try re-runs the leak check. No test calls
+  unknown code → owner card; a second try uses fresh codes, re-runs the leak
+  check and goes through the budget (C8 adds the budget check; until then a
+  stub that the test can switch to "refuse"). No test calls
   the real OpenRouter.
 - **No lasting code map:** after a request ends, nothing stored maps a code
   to a real name. The decoder may remember spellings (`org 1` for `ORG_1`).
@@ -378,7 +405,9 @@ synthetic patient mails written for tests (no real case, ever).
   hidden share is 10% ± 2% and left/right is 50% ± 2%; a hidden mail shows
   nothing before the decision; telemetry rows hold no mail text; mail 1,001
   is not in the study; a mail arriving after 6 months is not in the study;
-  the day-30, day-60 and day-90 looks never end the study.
+  the day-30, day-60 and day-90 looks never end the study; patient (`phi`)
+  mail is not counted toward the 1,000 and writes no telemetry row
+  (decision 220).
   The share tests use a fixed random seed and a ±2% band, so they never fail
   by chance.
 
@@ -389,6 +418,7 @@ synthetic patient mails written for tests (no real case, ever).
   deviations; at month start paused calls run in arrival order. A second
   model try counts toward the budget. A study call still unsent when the
   study window ends is a protocol deviation, like a declined one.
+- **In scope:** `server/src/study/`.
 - **Size:** One session. **Depends on:** C7.
 - **Check:** `npm test -- study/budget` passes, covering each bullet above.
 
@@ -398,6 +428,7 @@ synthetic patient mails written for tests (no real case, ever).
   a short report. The builder picks the model; the report goes in
   `docs/superpowers/specs/`.
 - **Size:** One session. **Depends on:** C5.
+- **In scope:** `server/scripts/model-test/`, the report.
 - **Check:** `npm run model-test -- --dry-run` passes in CI (no network); the
   owner runs it for real with the OpenRouter key and reads the report.
 - **Stop and ask:** spending money on the real run.
@@ -421,6 +452,10 @@ synthetic patient mails written for tests (no real case, ever).
   Cloudflare Access service token live in the Keychain; the helper connects
   out to the server, takes approved jobs and reports back. Revoking either
   token cuts it off. The server never writes to the Mac.
+- **Keychain:** use macOS's built-in `security` command (no new package);
+  tests swap it for a fake. If that proves unworkable, stop and ask before
+  any other route.
+- **In scope:** `mac/src/helper/`, `server/src/devices/`.
 - **Size:** Several sessions. **Depends on:** D1, A5.
 - **Check:** `npm test -- pairing` (server) and `cd mac && npm test` pass: an
   unpaired helper gets nothing; a revoked token gets 401; a job is handed out
@@ -451,7 +486,12 @@ synthetic patient mails written for tests (no real case, ever).
 - **Check:** tests in `mac/` and `server/` pass: hash mismatch → failed
   receipt and no delete; Mac offline → job waits; folder mismatch after
   unlock → nothing saved, new proposal; an unlocked PDF is never uploaded to
-  the server (a test watches the helper's outgoing calls).
+  the server (a test watches the helper's outgoing calls); two PDFs that
+  would get the same name never overwrite each other or an existing file
+  (the second gets a `-2` suffix, shown on the receipt).
+- **Keychain:** PDF passwords are read with the same `security` command as
+  D2.
+- **In scope:** `mac/src/helper/`, `server/src/pdf/`.
 
 ### D5. Folder clean-up rule
 - **Outcome:** each folder keeps one or two Indian financial years (April to
@@ -461,6 +501,7 @@ synthetic patient mails written for tests (no real case, ever).
 - **Check:** `npm test -- pdf/cleanup` passes: a file NamBox did not file is
   never listed; 31 March and 1 April fall in different years; nothing is
   deleted without approval.
+- **In scope:** `server/src/pdf/`, `mac/src/helper/`.
 
 ### D6. Agent hand-off and Downloads counter
 - **Outcome:** for statements and invoices, an approved "Prepare the Zoho
@@ -470,6 +511,7 @@ synthetic patient mails written for tests (no real case, ever).
 - **Size:** One session. **Depends on:** D4.
 - **Check:** `cd mac && npm test` passes against a fake Agent page; the
   counter test proves it never opens or moves a file.
+- **In scope:** `mac/src/helper/`, `server/src/pdf/`.
 - **Note:** the matching change in the private Agent project is a separate
   task there, with the owner's approval. Nothing from it is copied here.
 
@@ -492,8 +534,10 @@ first when the owner wants to see them.
 | E7 | **Settings:** kill switch, budgets, paired devices, accent | A7 | budget amounts are validated |
 | E8 | **First-run setup:** workspaces and their addresses, PDF folders with years kept, Mac pairing | A7 | setup cannot finish without one workspace |
 
-Each is **One session**, in `web/src/screens/`. A screen that needs a server
-method not yet built uses the stand-in until it is.
+Each is **One session**. **In scope:** its own folder `web/src/screens/<Screen>/`
+only; the route already exists from A7. **Must not change:** `contract.ts`
+(a missing method goes back to a small contract pull request first). A screen
+that needs a server method not yet built uses the stand-in until it is.
 
 ---
 

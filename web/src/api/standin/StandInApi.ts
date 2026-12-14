@@ -46,7 +46,7 @@ export class StandInApi implements NamBoxApi {
         if (this.latencyMs > 0) await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
         const result = await original(...args);
         if (writes.has(name) && this.loseResponseAfterWrite(name)) {
-          throw new NetworkError(`The response to ${name} was lost`);
+          throw new NetworkError('The response was lost on the way');
         }
         return result;
       };
@@ -70,7 +70,7 @@ export class StandInApi implements NamBoxApi {
   private _view(id: string): RecordView {
     const rec = this.store.records.get(id);
     const current = rec && this.store.versions.get(rec.current_version_id);
-    if (!rec || !current) throw new ApiError(404, 'not_found', `No record ${id}`);
+    if (!rec || !current) throw new ApiError(404, 'not_found', 'No such record');
     return { id: rec.id, kind: rec.kind, current: structuredClone(current) };
   }
 
@@ -84,7 +84,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async getVersions(id: string): Promise<Version[]> {
-    if (!this.store.records.has(id)) throw new ApiError(404, 'not_found', `No record ${id}`);
+    if (!this.store.records.has(id)) throw new ApiError(404, 'not_found', 'No such record');
     return [...this.store.versions.values()]
       .filter((v) => v.record_id === id)
       .sort((a, b) => a.seq - b.seq)
@@ -94,7 +94,7 @@ export class StandInApi implements NamBoxApi {
   async getVersion(id: string, vid: string): Promise<Version> {
     const v = this.store.versions.get(vid);
     if (!this.store.records.has(id) || !v || v.record_id !== id) {
-      throw new ApiError(404, 'not_found', `No version ${vid} of ${id}`);
+      throw new ApiError(404, 'not_found', 'No such version of this record');
     }
     return structuredClone(v);
   }
@@ -155,7 +155,7 @@ export class StandInApi implements NamBoxApi {
 
   private _proposalOf(id: string): Proposal {
     const p = this.store.proposals.get(id);
-    if (!p) throw new ApiError(404, 'not_found', `No proposal ${id}`);
+    if (!p) throw new ApiError(404, 'not_found', 'No such proposal');
     return p;
   }
 
@@ -178,11 +178,11 @@ export class StandInApi implements NamBoxApi {
     const now = this.clock.now();
     if (p.state !== 'pending') {
       this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
-      throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
+      throw new ApiError(409, 'proposal_not_pending', 'This proposal was already decided');
     }
     if (new Date(p.expires_at).getTime() <= now.getTime()) {
       this._audit(p, 'expired', 'proposal_expired', p.items.map((i) => i.record_id));
-      throw new ApiError(409, 'proposal_expired', `Proposal ${id} has expired`);
+      throw new ApiError(409, 'proposal_expired', 'This proposal has expired');
     }
     if (shown.length !== p.items.length || p.items.some((it, i) => it.content_hash !== shown[i])) {
       throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the proposal holds');
@@ -191,19 +191,19 @@ export class StandInApi implements NamBoxApi {
     for (const item of p.items) {
       const rec = store.records.get(item.record_id);
       if (checked.has(item.record_id)) {
-        throw this._stale(p, 'record_moved', `${item.record_id} appears twice`, item, true);
+        throw this._stale(p, 'record_moved', 'A record appears twice in this proposal', item, true);
       }
       checked.add(item.record_id);
       if (item.base_version_id === null) {
-        if (rec) throw this._stale(p, 'already_created', `Record ${item.record_id} already exists`, item, true);
+        if (rec) throw this._stale(p, 'already_created', 'This record was already created', item, true);
         continue;
       }
       const base = store.versions.get(item.base_version_id);
       if (!base || base.content_hash !== item.base_content_hash) {
-        throw this._stale(p, 'base_moved', `The base of ${item.record_id} has changed`, item, true);
+        throw this._stale(p, 'base_moved', 'The version this was based on has changed', item, true);
       }
       if (!rec || rec.current_version_id !== item.base_version_id) {
-        throw this._stale(p, 'record_moved', `${item.record_id} has a newer version`, item, true);
+        throw this._stale(p, 'record_moved', 'This record has a newer version', item, true);
       }
     }
 
@@ -291,7 +291,7 @@ export class StandInApi implements NamBoxApi {
       const auditHash = await this._decisionHash(p);
       if (p.state !== 'pending') {
         this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
-        throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
+        throw new ApiError(409, 'proposal_not_pending', 'This proposal was already decided');
       }
       const at = this.clock.now().toISOString();
       p.state = 'refused';
@@ -334,7 +334,7 @@ export class StandInApi implements NamBoxApi {
   // PROVISIONAL: action methods (11.8): codes, audit shape and receipt are not settled
   private _actionOf(id: string): ActionProposal {
     const a = this.store.actionProposals.get(id);
-    if (!a) throw new ApiError(404, 'not_found', `No action proposal ${id}`);
+    if (!a) throw new ApiError(404, 'not_found', 'No such action');
     return a;
   }
 
@@ -367,11 +367,11 @@ export class StandInApi implements NamBoxApi {
       }
       if (a.state !== 'pending') {
         this._record({ ...about, outcome: 'conflicted', reason: 'proposal_not_pending' });
-        throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+        throw new ApiError(409, 'proposal_not_pending', 'This action was already decided');
       }
       if (new Date(a.expires_at).getTime() <= this.clock.now().getTime()) {
         this._record({ ...about, outcome: 'expired', reason: 'proposal_expired' });
-        throw new ApiError(409, 'proposal_expired', `Action ${id} has expired`);
+        throw new ApiError(409, 'proposal_expired', 'This action has expired');
       }
       // PROVISIONAL: 422 hash_mismatch
       if (a.action_hash !== shownActionHash) {
@@ -401,7 +401,7 @@ export class StandInApi implements NamBoxApi {
       if (a.state !== 'pending') {
         this._record({ action: a.action_type, action_proposal_id: a.id, outcome: 'conflicted',
           reason: 'proposal_not_pending', record_ids: a.about_record_id ? [a.about_record_id] : [] });
-        throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+        throw new ApiError(409, 'proposal_not_pending', 'This action was already decided');
       }
       a.state = 'refused';
       a.owner_note = note.trim() === '' ? null : note;

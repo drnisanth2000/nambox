@@ -19,12 +19,12 @@ function operatorsFor(type: FacetDef['type']): ReadonlySet<Op> {
 }
 
 function unsupported(facet: string): ApiError {
-  return new ApiError(422, 'unsupported_query', `Unsupported query on ${facet}`, { facet });
+  return new ApiError(422, 'unsupported_query', 'This query is not supported', { facet });
 }
 
 function facetFor(registry: Registry, kind: string, key: string): FacetDef {
   const def = registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
-  if (!def) throw new ApiError(422, 'unknown_facet', `Unknown facet ${key}`, { facet: key });
+  if (!def) throw new ApiError(422, 'unknown_facet', 'There is no such field', { facet: key });
   return def;
 }
 

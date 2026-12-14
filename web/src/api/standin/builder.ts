@@ -16,7 +16,7 @@ function windowMs(origin: ProposalOrigin): number {
 
 function checkFacet(store: Store, kind: string, key: string): void {
   const def = store.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
-  if (!def) throw new ApiError(422, 'unknown_facet', `Unknown facet ${key}`, { facet: key });
+  if (!def) throw new ApiError(422, 'unknown_facet', 'There is no such field', { facet: key });
 }
 
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -108,10 +108,10 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
     recordId = newId(store, kind);
   } else {
     const rec = store.records.get(intent.record_id);
-    if (!rec) throw new ApiError(404, 'not_found', `No record ${intent.record_id}`);
+    if (!rec) throw new ApiError(404, 'not_found', 'No such record');
     const base = intent.base_version_id ? store.versions.get(intent.base_version_id) : undefined;
     if (!base || base.record_id !== rec.id) {
-      throw new ApiError(404, 'not_found', `No version ${intent.base_version_id} of ${rec.id}`);
+      throw new ApiError(404, 'not_found', 'No such version of this record');
     }
     recordId = rec.id;
     kind = rec.kind;
@@ -183,7 +183,7 @@ export async function buildProposal(store: Store, intent: ProposalIntent, now: D
   for (const item of intent.items) {
     const built = await buildItem(store, item);
     if (seen.has(built.record_id)) {
-      throw new ApiError(422, 'duplicate_item', `Two items for ${built.record_id}`, { record_id: built.record_id });
+      throw new ApiError(422, 'duplicate_item', 'A proposal may change a record only once', { record_id: built.record_id });
     }
     seen.add(built.record_id);
     items.push(built);

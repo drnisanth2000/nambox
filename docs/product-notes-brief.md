@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-14 | 97 | The owner set the AI budgets — $50 a month for ordinary use and a separate $50 for the study's holdout (222) — and that NamBox asks before spending past either (223). The study length changes from twelve months to "3 months or 6 months or 1000 email study target" (224), read as 1,000 holdout mails or 6 months, whichever first, with a first look at 3 months (225, Proposed). Both are recorded as a dated amendment to the pre-registration, before any row was written. Also: `import` is no longer listed as a proposal origin (167) |
 | 2026-12-14 | 96 | The MVP grill: 29 rounds with the owner, recorded as section 4.K. The first release is a cloud app that reads Gmail and, after approval, sends and changes it (all nine actions), plus a minimal unsigned Mac app that files PDFs; it replaces Phases 1 and 2 as a "First release" milestone (219), with the order kept open to change. Workspaces are views of one database filtered by tag (182). AI from day one through the owner's **codebook**: identities never leave the server, the AI sees roles and facts and answers fixed questions; patient mail goes only as a generic case question (198–200), overturning round 83's read-only IMAP and patient guard. OpenRouter with zero retention (settles C4 for now); the owner's Oracle server behind a Cloudflare tunnel; app password locked with its key in Oracle's vault, OAuth before selling (208). Selling to doctors is a goal; AGPL plus a paid licence and the NamBox trademark (202); the name stays NamBox (203). Success: 400 unread sorted in a week, no PDFs in Downloads, two papers. Design: docs/superpowers/specs/2026-12-14-mvp-design.md |
 | 2026-12-13 | 95 | The owner started the Phase 1 web client in parallel with Phase 0 (176), chose a typed client copying 11.7 answered by an in-browser stand-in that enforces the approval guards (177), and defined the kill switch: outside actions blocked, content approvals, edits and refusals still allowed, a plain audited toggle that will also pause agents (178). The client design reads the sidebar as settled by round 89 and the canvas Outbox's Waiting state as drift per round 82; the Phase 1 Outbox is read-only, since the state machine has no hold. Raised, not decided: which code a no-op caught at approval returns (#4), and refusal reason codes (#14) |
 | 2026-12-13 | 94 | The owner renamed the Cascade **Cascade Learning (CL)**, positioned as new research in harness engineering; the academic description stays a cost-aware cascade with rule distillation. The engines now carry plain labels — coding → ML → AI — and the summary line "rules for facts, learning for habits, AI for language" is added to the Cascade and to the routing examples. Name collision with Cascade-Correlation and Deep Cascade Learning recorded, with how to manage it. Also: NamBox moves to its own Claude Code project rooted at the repository folder |
@@ -379,6 +380,11 @@ Append-only, non-phi, and holding no object content. Three tables and one derive
 
 **The holdout, agreed 2026-12-08.** The owner agreed to the ten per cent holdout, which closes exposure (d). Ten per cent of eligible shapes keep going to the LLM for the full twelve months and are never promoted, accepted knowingly as the price of a comparison that survives review. The share is fixed for the window: changing it part-way invalidates the arm comparison, so a change of mind means a new window, not a new percentage. It is recorded in the pre-registration and on every row through `seed_version`.
 
+**Amendment, 2026-12-14 (round 97), before any row was written.** Three changes, by the owner's decision:
+1. **Length.** In the owner's words: "3 months or 6 months or 1000 email study target", replacing twelve months (224). The working reading (225, Proposed): the study ends when 1,000 holdout mails have gone to the AI or 6 months have passed, whichever comes first, with a first look at 3 months. The share stays fixed at ten per cent for the whole window.
+2. **Budget.** Holdout calls have their own AI budget of $50 a month, separate from the $50 cap on ordinary AI use (222). When either limit is reached, NamBox asks the owner whether to spend more and does what the owner says (223). While the question waits, affected holdout calls pause and each one is logged, so nothing is skipped silently. A call skipped because the owner declined is a protocol deviation, reported as it happened.
+3. **Blinding.** Blinding is now possible for a random tenth of mails (206): the AI's suggestion is hidden until the owner decides. That blind is separate from the holdout and measures anchoring, not graduation.
+
 **Still owed before the first row is written.** A `STATUS.md` entry naming telemetry's scope and this authorization, written and committed in the repo rather than in this doc. That is the last thing standing between the schema and week zero.
 
 **What NamBox does not claim.** It is not a faster email client, not a notes app with AI bolted on, and not an autonomous agent. It is the box every channel empties into, and the record of what you decided.
@@ -428,7 +434,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-102 rows are decided by the owner, 101 are proposals awaiting your yes, and 1 is open. Rows cover all 221 decisions; merged duplicates share a row. Change a status with its dropdown.
+105 rows are decided by the owner, 102 are proposals awaiting your yes, and 1 is open. Rows cover all 225 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -633,7 +639,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 
 ### K. First release (MVP), grilled 2026-12-14
 
-Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217–219 are the owner's answers in round 96; rows 209–216, 220 and 221 are Claude's calls awaiting the owner's yes.
+Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217–219 are the owner's answers in round 96; rows 209–216, 220 and 221 are Claude's calls awaiting the owner's yes. Rows 222–224 (Decided) and 225 (Proposed) come from round 97.
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
@@ -674,12 +680,16 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 213 | Trash and delete-forever cards say whether the mail is recoverable; delete forever is never batched; every action keeps a receipt. Importing never marks mail read | Proposed | Claude's call, round 96 |
 | 214 | NamBox runs in its own Docker set beside CloudPanel with a fixed memory share; the Gmail password and AI key are encrypted, never given to Hermes or n8n; nightly encrypted backups to Oracle's free storage with a weekly restore test | Proposed | Claude's call, round 96 |
 | 215 | PDF passwords only in the Mac Keychain; clean-up follows India's financial year (April to March) as one approved list naming every file; the Agent project's page opens in the owner's browser with the PDF loaded; a passkey login behind Cloudflare's | Proposed | Claude's call, round 96 |
-| 216 | AI spend cap $10 a month, warning at 80%, AI pauses at the cap; Today shows the unread left of the starting 400; the Mac app counts new PDFs in Downloads each week, count only | Proposed | Claude's call, round 96 |
+| 216 | AI spend cap $10 a month, warning at 80%, AI pauses at the cap; Today shows the unread left of the starting 400; the Mac app counts new PDFs in Downloads each week, count only | Proposed | Claude's call, round 96. The $10 cap is superseded by 222 ($50) and 223 (ask the owner at the limit) |
 | 217 | Filed PDFs are named `yyyy-mm-dd_content-name` (ISO 8601 date with hyphens), for example 2026-11-30_axis_statement, dated by the document's own date | Decided | Owner, round 96 |
 | 218 | The PDF clean-up deletes only files NamBox itself filed; files already in a folder are never touched | Decided | Owner, round 96 |
 | 219 | A "First release" milestone replaces Phases 1 and 2. The order is not fixed: in the owner's words, needs and features keep changing, something will be deferred, something will come earlier, decided by where we move | Decided | Owner, round 96. Updates section 2 and round 93's phase order |
 | 220 | After the builder review: two holdouts (the pre-registered shape holdout unchanged, plus the per-mail blind of 206, with a dated amendment to the pre-registration); outgoing AI requests kept in their own per-tenant table, never in telemetry; Presidio (135) in its own container before the leak check; patient mail stored as phi and kept out of the papers' data; changes made in the Gmail app imported as versions; the owner's own tag clicks update Gmail labels at once; non-password PDFs summarised on the server for the approval card | Proposed | Claude's calls, round 96; details in the design's "Calls made after the builder review" |
-| 221 | After CodeRabbit's review of the design: (a) the owner's tag click commits the tag at once, while the Gmail label action stays pending under the kill switch until the owner approves it after; (b) the pre-registered holdout is exempt from the $10 AI cap, with its own $10 ceiling, and any call skipped beyond that is logged as a protocol deviation; (c) deleting a mail after filing runs only once the filing receipt confirms the save; (d) a locked PDF's approval binds folder, naming rule and attachment hash, and its final name is set after unlocking | Proposed | Claude's calls, round 96; details in the design doc sections 2, 5, 6 and 7 |
+| 221 | After CodeRabbit's review of the design: (a) the owner's tag click commits the tag at once, while the Gmail label action stays pending under the kill switch until the owner approves it after; (b) the pre-registered holdout is exempt from the $10 AI cap, with its own $10 ceiling, and any call skipped beyond that is logged as a protocol deviation; (c) deleting a mail after filing runs only once the filing receipt confirms the save; (d) a locked PDF's approval binds folder, naming rule and attachment hash, and its final name is set after unlocking | Proposed | Claude's calls, round 96. Part (b) is superseded by 222–225; details in the design doc sections 2, 5, 6 and 7 |
+| 222 | AI budgets: $50 a month for ordinary AI use; the study's holdout has its own separate $50 a month, outside that cap | Decided | Owner, round 97 |
+| 223 | When either AI budget is reached, NamBox asks the owner whether to spend more, and acts on the answer | Decided | Owner, round 97 |
+| 224 | Study length, in the owner's words: "3 months or 6 months or 1000 email study target", replacing the twelve months agreed in round 77 | Decided | Owner, round 97. Recorded as a dated amendment to the pre-registration |
+| 225 | Reading of 224: the study ends at 1,000 holdout mails or 6 months, whichever comes first, with a first look at 3 months; while a budget question waits, affected holdout calls pause and are logged | Proposed | Claude's reading, round 97 |
 
 ### J. Packs for later (after the first release)
 
@@ -1042,7 +1052,7 @@ It follows that `proposals` carries the same column split as `record_versions` �
 | `fields`, `body`, `attachments`, `trashed` | the proposed content, in the shape a version stores it |
 | `content_hash` | the hash of that content, computed at build time |
 | `state` | pending, approved, refused, superseded, expired |
-| `origin` | rule, Hermes, import, owner edit, revert |
+| `origin` | rule, Hermes, owner edit, revert. Never import: a bulk import is an import job with its own approval, not a proposal (167) |
 | `rationale` | why it was proposed, shown to the owner verbatim |
 | `created_at`, `decided_at`, `decided_by` | provenance |
 

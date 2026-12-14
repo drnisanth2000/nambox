@@ -262,20 +262,18 @@ Supporting rules:
 - **Clinical text on screen** is labelled "AI suggestion, not a medical
   opinion". A reply to a patient is never sent without approval. The record
   marks which parts the AI wrote and which the owner wrote.
-- **Spend cap:** $10 a month for NamBox's AI, warning at 80%; at the cap the
-  AI pauses for ordinary traffic and NamBox carries on with rules and the
-  owner. Changeable in Settings.
-  - **The pre-registered holdout is exempt** from the $10 cap, because its
-    shapes must keep going to the AI for twelve months. It has its own hard
-    ceiling of another $10 a month; at roughly 10% of shapes it should cost a
-    small fraction of that.
-  - If the holdout's own ceiling is ever reached, holdout calls pause too.
-    Each skipped call is recorded as a **protocol deviation** in the study log,
-    with the date and the shape. The papers report deviations as they
-    happened; they are never back-filled.
-  - This procedure goes into the pre-registration's dated amendment (see
-    "Calls made after the builder review", point 1), before the first
-    telemetry row.
+- **AI budgets** (222, 223): $50 a month for ordinary AI use, warning at
+  80%. The study's holdout has its own separate $50 a month, outside that
+  cap. When either budget is reached, NamBox asks the owner whether to spend
+  more and acts on the answer:
+  - while the question waits, ordinary AI pauses (rules and the owner carry
+    on) and affected holdout calls pause too, each logged as "waiting for
+    the budget answer";
+  - if the owner declines, ordinary AI stays paused until the next month;
+    each holdout call skipped is a protocol deviation, reported as it
+    happened and never back-filled.
+  Both amounts are changeable in Settings. The procedure is part of the
+  pre-registration's dated amendment of 2026-12-14.
 - **Model choice** is the builder's, by a small test on synthetic mails; the
   AI section sits behind one interface so the model and provider can change.
 - No AI call ever sits in the path of an approval (AGENTS rule 3): AI only
@@ -516,9 +514,12 @@ the two that only the owner can answer are under "Owner answers after the
 builder review".
 
 1. **Two holdouts, not one.** The pre-registered holdout (rounds 75–77)
-   stays exactly as agreed: 10% of eligible shapes, picked by
-   `hash(shape_id, seed_version) mod 10`, keep going to the AI for twelve
-   months and are never promoted, with no rule offers for them. It measures
+   keeps its agreed design: 10% of eligible shapes, picked by
+   `hash(shape_id, seed_version) mod 10`, keep going to the AI and are never
+   promoted, with no rule offers for them. Two things changed in the dated
+   amendment of 2026-12-14 (round 97): its length, now 1,000 holdout mails
+   or 6 months, whichever first (224, 225), and its budget procedure (222,
+   223). It measures
    what graduation saves. The new **blind** (round 96, decision 206) is
    separate: a random 1 in 10 mails, recorded per mail, hides the AI's
    suggestion until the owner decides. It measures anchoring. Both are

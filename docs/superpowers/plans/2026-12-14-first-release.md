@@ -49,8 +49,9 @@ These repeat AGENTS.md and the spec; a reviewer checks each one.
   call sits in the path of an approval.
 - **Every table:** tenant id, row-level security, writes through versions and
   the audit log (§11.1, §11.4, §11.5).
-- **Packages:** only those in the spec's "Dependencies requested" table.
-  Anything else: stop and ask in the pull request.
+- **Packages:** only those in the spec's "Dependencies requested" table,
+  plus `typescript` and `vitest` on the server (row 232). Anything else: stop
+  and ask in the pull request.
 - **Provisional shapes** keep a `// PROVISIONAL:` comment naming the open item.
 - **Tests:** a weakened test is never the fix. Postgres tests run against a
   real Postgres (Testcontainers).
@@ -93,8 +94,8 @@ These repeat AGENTS.md and the spec; a reviewer checks each one.
 | 1 | A1 server scaffold | A7 contract extension (web) | D1 Mac shell | S1 + S2 |
 | 2 | A2 database | C1 gate | C2 Presidio + encoder | F1 compose file |
 | 3 | A3 proposals | A6 secrets | C3 leak check | E1 Today |
-| 4 | A4 HTTP API | C4 patient case question | C6 rules | E2 Inbox |
-| 5 | A5 passkey login | B1 mail import | C5 OpenRouter | E3 approval cards |
+| 4 | A4 HTTP API | C4 patient case question | E3 approval cards | E2 Inbox |
+| 5 | A5 passkey login | B1 mail import | C5 OpenRouter | C6 rules |
 | 6 | D2 pairing | B2 live mail | C7 study | B3 Gmail changes |
 | 7 | D3 PDF proposals | B4 sending | C8 budgets | E4 Outbox |
 | 8 | D4 filing | B5 clean-up | C9 model test | B6 tag ↔ label |
@@ -145,7 +146,8 @@ the *Depends on* line is the rule.
 - **Must not change:** `web/`.
 - **Check:** in `server/`: `npm run typecheck && npm test` passes; a test
   calls `/health` and gets `200 {"ok":true}`; the CI `server` job is green.
-- **Packages:** `hono`, `zod`, `typescript`, `vitest`.
+- **Packages:** `hono`, `zod` (design's table); `typescript` and `vitest`,
+  approved by the owner for the server (row 232).
 
 ### A2. Database: tenants, versions, audit, row-level security
 - **Outcome:** migrations create the tenant, record, version and audit tables
@@ -179,11 +181,17 @@ the *Depends on* line is the rule.
 ### A4. The §11.7 API over HTTP, and the web client on it
 - **Outcome:** the server serves the §11.7 API and the built web client at one
   address (147). The web client has an `HttpApi` beside `StandInApi`; a build
-  setting picks one.
-- **Size:** One session. **Depends on:** A3.
-- **In scope:** `server/src/web/`, `web/src/api/http/`.
+  setting picks one. Every method A7 added has an HTTP route: A4 implements
+  first-run setup itself; each other route answers `501 not_built` until its
+  owning ticket implements it (rules C6, study C7, budgets C8, devices D2,
+  tag click B6, decode card C5).
+- **Size:** One session. **Depends on:** A3, A7.
+- **In scope:** `server/src/web/`, `server/src/setup/`, `web/src/api/http/`.
 - **Check:** the shared contract suite passes through `HttpApi` against a
-  running test server; `cd web && npm run build` still passes with the stand-in.
+  running test server, including first-run setup; every A7 method has a route
+  (a test lists them); `cd web && npm run build` still passes with the stand-in.
+- **Owning tickets:** C5, C6, C7, C8, D2 and B6 each replace their `501`
+  routes and pass their methods' contract tests through `HttpApi`.
 
 ### A5. Passkey login
 - **Outcome:** the owner signs in with a passkey (Touch ID, Face ID). Every
@@ -264,8 +272,8 @@ the owner.
 - **Check:** `npm test -- mail/live` passes: a mail added to the fake box
   appears within the test's time limit with IDLE off (polling) and on; a flag
   changed in the fake box becomes an `import` version with an audit event; a
-  label NamBox itself just added (B6) is recognised as its own echo and makes
-  no extra version.
+  label change marked in a test fixture as NamBox's own write is recognised as
+  its own echo and makes no extra version (B6 tests the real write and echo).
 - **In scope:** `server/src/mail/in/`.
 
 ### B3. Approved changes to Gmail
@@ -310,9 +318,11 @@ the owner.
   and creates the matching label change as an action proposal approved by the
   same click; with the kill switch on, it waits as "waiting: kill switch" and
   is never approved on its own later. Labels for workspace tags sync both ways.
-- **Size:** One session. **Depends on:** B3, B2.
+- **Size:** One session. **Depends on:** B3, B2, A4.
 - **Check:** `npm test -- mail/tags` passes, covering kill switch on and off,
-  and a label added in Gmail becoming a tag.
+  and a label added in Gmail becoming a tag; the label NamBox writes after a
+  tag click comes back through B2's sync as an echo and makes no extra
+  version.
 - **In scope:** `server/src/mail/`, `server/src/records/` (the tag click).
 
 ---
@@ -370,7 +380,7 @@ synthetic patient mails written for tests (no real case, ever).
   owner with what was sent and what came back; a second try is a new request.
   The exact request and answer are stored per tenant under RLS (encrypted for
   patient mail).
-- **Size:** Several sessions. **Depends on:** C3, A6.
+- **Size:** Several sessions. **Depends on:** C3, A6, A4.
 - **In scope:** `server/src/ai/ask/`, `server/src/ai/decode/`.
 - **Check:** `npm test -- ai/ask` passes against a fake OpenRouter: no
   zero-retention flag → nothing sent; malformed answer → no suggestion;
@@ -387,7 +397,7 @@ synthetic patient mails written for tests (no real case, ever).
   rule, suggestion). After the same correction twice, NamBox offers "Always
   …?"; yes makes a visible rule. An overridden suggestion is not offered again
   for that case. Each suggestion says where it came from.
-- **Size:** Several sessions. **Depends on:** A3.
+- **Size:** Several sessions. **Depends on:** A3, A4.
 - **In scope:** `server/src/rules/`.
 - **Check:** `npm test -- rules` passes: a suggestion never beats a rule; two
   identical corrections offer a rule, one does not; a switched-off rule stops
@@ -582,17 +592,20 @@ files; the owner runs them on the server.
 - **Outcome:** the owner switches NamBox on with the real mailbox: first-run
   setup, import of the unread mail, first approvals.
 - **Size:** One session. **Depends on:** everything above that the owner wants
-  in the first day (at least A1–A6, B1–B4, C1–C8, E1–E3, E8, F1–F3). The
+  in the first day (at least A1–A6, B1–B4, C1–C8, D2–D4, E1–E3, E8, F1–F3). The
   study (C7, C8) is on from day one (row 228), so the starting unread pile
   enters it.
 - **Check:** the owner sees the starting count on Today, approves one archive
-  and sees it in Gmail, and one mail stays unread in Gmail until approved.
+  and sees it in Gmail, and one mail stays unread in Gmail until approved;
+  the Mac pairs during first-run setup; one PDF from mail is approved and
+  filed into its folder, and nothing new lands in Downloads. The folder
+  clean-up rule (D5) is not needed on day one: it only removes old files.
 
 ---
 
 ## Questions for the owner (asked one at a time)
 
-1. **Testing mail — decided (owner, 2026-12-14):** B-stream tests use a
+1. **Testing mail — decided (owner, 2026-12-14, row 230):** B-stream tests use a
    pretend mailbox written in the tests, with made-up mails. No new tool.
-2. **Issues — decided (owner, 2026-12-14):** created after this plan is
+2. **Issues — decided (owner, 2026-12-14, row 231):** created after this plan is
    approved, in the First release milestone, 42 in all.

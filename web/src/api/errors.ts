@@ -24,7 +24,10 @@ export type ApiErrorCode =
   | 'record_trashed' // PROVISIONAL: a trashed record accepts only a pure restore
   | 'invalid_value' // PROVISIONAL: a value its facet type cannot take
   | 'unknown_kind' // PROVISIONAL: a create whose kind is not in the registry
-  | 'conflicting_change'; // PROVISIONAL: one key both set and unset
+  | 'conflicting_change' // PROVISIONAL: one key both set and unset
+  | 'invalid_params' // PROVISIONAL: action parameters that do not fit the action type (A7)
+  | 'setup_incomplete' // PROVISIONAL: finishing first-run setup without a workspace (A7)
+  | 'already_revoked'; // PROVISIONAL: revoking a device twice (A7)
 
 export interface ApiErrorExtra {
   facet?: string;

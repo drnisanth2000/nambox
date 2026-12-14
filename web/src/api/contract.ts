@@ -31,7 +31,45 @@ export interface IntentItem { record_id: string | null; kind?: string; base_vers
   set?: Fields; unset?: string[]; body?: { op: 'replace'; text: string }; trashed?: boolean }
 export interface ProposalIntent { origin: ProposalOrigin; on_behalf_of?: string; rationale: string;
   items: IntentItem[] }
-export type ActionType = 'browser.open' | 'email.send' | 'archive.copy' | 'trash.move';
+// PROVISIONAL: the four earlier action types stay until the stand-in's old fixtures move to mail.* (A7).
+export type LegacyActionType = 'browser.open' | 'email.send' | 'archive.copy' | 'trash.move';
+/** The nine Gmail actions of the first release (design §6), plus the batch, PDF and hand-off actions. */
+export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.archive'
+  | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
+  | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever';
+export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
+  | 'pdf.file' | 'file.cleanup' | 'agent.handoff';
+export type ActionType = LegacyActionType | FirstReleaseActionType;
+
+// PROVISIONAL: parameter shapes of the first-release actions (A7); the server tickets may refine them.
+interface MailRef { mail_id: string }
+interface Outgoing { from_address: string; to: string[]; cc?: string[]; subject: string; body: string }
+/** Runs only after the named action's receipt confirms it (design §7: delete waits for the filing). */
+interface AfterAction { after_action_id?: string }
+export interface ActionParamsByType {
+  'mail.reply': MailRef & Outgoing;
+  'mail.new': Outgoing;
+  'mail.forward': MailRef & Omit<Outgoing, 'subject'>;
+  'mail.archive': MailRef;
+  'mail.label_add': MailRef & { label: string };
+  'mail.label_remove': MailRef & { label: string };
+  'mail.mark_read': MailRef;
+  'mail.mark_unread': MailRef;
+  'mail.save_draft': { mail_id: string | null } & Outgoing;
+  'mail.trash': MailRef & AfterAction;
+  /** One mail, always: delete forever is never batched (design §6). */
+  'mail.delete_forever': MailRef & AfterAction;
+  /** The hash covers exactly these mails, sorted; mail that arrives later is never swept in (226). */
+  'mail.trash_batch': { mail_ids: string[] };
+  /** Undo is its own outside action with its own approval (round 97). */
+  'mail.untrash_batch': { mail_ids: string[]; undoes_action_id: string };
+  /** A password PDF binds folder, naming rule and attachment hash; its file name is set after unlock (§7). */
+  'pdf.file': MailRef & { attachment_name: string; attachment_hash: string; folder: string;
+    naming: 'iso_date_content'; file_name: string | null; password_protected: boolean };
+  /** Names every file; only files NamBox filed, each by its filing action (218). */
+  'file.cleanup': { folder: string; files: { path: string; filed_by_action_id: string }[] };
+  'agent.handoff': { filed_action_id: string; document: 'bank_statement' | 'invoice' };
+}
 export interface ActionProposal { id: string; action_type: ActionType; params: Record<string, unknown>;
   action_hash: string; state: ProposalState; origin: 'rule' | 'agent' | 'owner';
   on_behalf_of: string | null; rationale: string; expires_at: string; about_record_id: string | null;
@@ -52,17 +90,69 @@ export interface QueryPage { rows: RecordView[]; next_cursor: string | null }
 export interface KillSwitchState { on: boolean; changed_at: string | null }
 export interface Account { display_name: string; initials: string }
 
+// PROVISIONAL: the shapes below are A7's first cut for the first-release screens; their
+// owning tickets (C5, C6, C7, C8, D2, B6, A4) settle them on the server.
+
+/** A rule the owner set, or a learned rule the owner approved (design §4). */
+export interface Rule { id: string; name: string; source: 'owner' | 'learned'; enabled: boolean;
+  when: { sender?: string; recipient?: string; subject_has?: string }; then: { add_tags: string[] };
+  created_at: string }
+export type RuleInput = Pick<Rule, 'name' | 'when' | 'then'>;
+export type RulePatch = Partial<Pick<Rule, 'name' | 'when' | 'then' | 'enabled'>>;
+
+/** What a suggestion proposes for one mail. */
+export interface MailChoice { tags: string[]; action: 'keep' | 'archive' | 'reply' | 'trash' | null }
+/** One of the two side-by-side proposals. `source` stays hidden until the owner has decided. */
+export interface StudyProposal { position: 'left' | 'right'; label: 'Suggestion 1' | 'Suggestion 2';
+  choice: MailChoice; source: 'rules' | 'ai' | null }
+export type StudyOutcome = 'both_agreed' | 'only_rules' | 'only_ai' | 'neither';
+/** The side-by-side card (228, 229). On a blind mail `proposals` is null until decided. */
+export interface StudyCard { mail_id: string; in_study: boolean; blind: boolean; decided: boolean;
+  proposals: [StudyProposal, StudyProposal] | null; outcome: StudyOutcome | null }
+
+/** A code in the AI's answer that matches nothing in that request's codebook (design §5, step 7). */
+export interface DecodeMismatch { id: string; mail_id: string; sent: string; answer: string;
+  unmatched_code: string; candidates: string[]; state: 'open' | 'mapped' | 'made_up' | 'retried' }
+export type DecodeResolution = { map_to: string } | { made_up: true } | { retry_model: string };
+
+export type BudgetName = 'ordinary' | 'study';
+export interface Budget { limit_usd: number; spent_usd: number; warn_at: number; paused: boolean }
+/** Asked when a budget reaches its limit; only that budget pauses (222, 223). */
+export interface BudgetQuestion { budget: BudgetName; asked_at: string }
+export interface Budgets { ordinary: Budget; study: Budget; questions: BudgetQuestion[] }
+export type BudgetAnswer = { spend_more_usd: number } | { pause_until_next_month: true };
+
+/** First-run setup (design §4, owner's choice C). */
+export interface SetupState { done: boolean; workspaces: { name: string; addresses: string[] }[];
+  pdf_folders: { path: string; keep_years: 1 | 2 }[] }
+export type SetupInput = Omit<SetupState, 'done'>;
+
+export interface Device { id: string; name: string; paired_at: string; last_seen_at: string | null;
+  revoked_at: string | null }
+
+/** The owner's tag click: the tag commits at once, the Gmail label waits for approval (design §2). */
+export interface TagClickResult { version: Version; label_actions: ActionProposal[] }
+
 export const API_METHODS = [
   'getAccount', 'getRegistry', 'queryRecords', 'getRecord', 'getVersions', 'getVersion',
   'listProposals', 'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
   'listActionProposals', 'createActionProposal', 'approveAction', 'refuseAction',
   'getAudit', 'getKillSwitch', 'setKillSwitch',
+  'listRules', 'createRule', 'editRule', 'removeRule',
+  'getStudyCard', 'decideStudyMail',
+  'listDecodeMismatches', 'resolveDecodeMismatch',
+  'getBudgets', 'changeBudgetLimit', 'answerBudgetQuestion',
+  'getSetup', 'submitSetup', 'finishSetup',
+  'listDevices', 'revokeDevice',
+  'tagMail',
 ] as const;
 
 /** The methods that change something. A client refreshes what it shows after any of them succeeds. */
 export const WRITE_METHODS = [
   'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
   'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
+  'createRule', 'editRule', 'removeRule', 'decideStudyMail', 'resolveDecodeMismatch',
+  'changeBudgetLimit', 'answerBudgetQuestion', 'submitSetup', 'finishSetup', 'revokeDevice', 'tagMail',
 ] as const satisfies readonly (typeof API_METHODS)[number][];
 
 /** Which proposals a list returns: those still waiting for the owner, or every state. */
@@ -93,6 +183,30 @@ export interface NamBoxApi {
   getAudit(): Promise<AuditEvent[]>;
   getKillSwitch(): Promise<KillSwitchState>; // PROVISIONAL: kill-switch methods
   setKillSwitch(on: boolean, idempotencyKey: string): Promise<KillSwitchState>; // PROVISIONAL: kill-switch methods
+
+  // PROVISIONAL: first-release methods (A7). Owning tickets: rules C6, study C7, decode C5,
+  // budgets C8, setup A4, devices D2, tag click B6.
+  listRules(): Promise<Rule[]>;
+  createRule(input: RuleInput, idempotencyKey: string): Promise<Rule>;
+  editRule(id: string, patch: RulePatch, idempotencyKey: string): Promise<Rule>;
+  removeRule(id: string, idempotencyKey: string): Promise<void>;
+  getStudyCard(mailId: string): Promise<StudyCard>;
+  decideStudyMail(mailId: string, choice: MailChoice, idempotencyKey: string): Promise<StudyCard>;
+  listDecodeMismatches(): Promise<DecodeMismatch[]>;
+  resolveDecodeMismatch(id: string, resolution: DecodeResolution, idempotencyKey: string): Promise<DecodeMismatch>;
+  getBudgets(): Promise<Budgets>;
+  changeBudgetLimit(budget: BudgetName, limitUsd: number, idempotencyKey: string): Promise<Budgets>;
+  answerBudgetQuestion(budget: BudgetName, answer: BudgetAnswer, idempotencyKey: string): Promise<Budgets>;
+  getSetup(): Promise<SetupState>;
+  submitSetup(input: SetupInput, idempotencyKey: string): Promise<SetupState>;
+  /** Refused until at least one workspace exists. */
+  finishSetup(idempotencyKey: string): Promise<SetupState>;
+  listDevices(): Promise<Device[]>;
+  revokeDevice(id: string, idempotencyKey: string): Promise<Device>;
+  /** Commits the tag change as an owner edit; each label change becomes an action proposal, approved by the
+   *  same click when the kill switch is off, left pending ("waiting: kill switch") when it is on. */
+  tagMail(recordId: string, baseVersionId: string, baseContentHash: string, tags: string[],
+    idempotencyKey: string): Promise<TagClickResult>;
 }
 
 // Compile-time check, both ways: API_METHODS and the interface must name the same methods.

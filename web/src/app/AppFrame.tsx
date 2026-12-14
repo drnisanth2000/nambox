@@ -32,6 +32,17 @@ function Screen({ route }: { route: string }) {
       return <Placeholder name="Outbox" />
     case '/settings':
       return <Placeholder name="Settings" />
+    // First-release screens (A7). Each is filled in by its own ticket (E2, E3, E5, E6, E8).
+    case '/inbox':
+      return <Placeholder name="Inbox" />
+    case '/approvals':
+      return <Placeholder name="Approvals" />
+    case '/cleanup':
+      return <Placeholder name="Clean-up" />
+    case '/rules':
+      return <Placeholder name="Rules" />
+    case '/setup':
+      return <Placeholder name="First-run setup" />
     default:
       return (
         <div>

@@ -125,6 +125,14 @@ describe('AppFrame', () => {
     }
   })
 
+  it.each([
+    ['/inbox', 'Inbox'], ['/approvals', 'Approvals'], ['/cleanup', 'Clean-up'], ['/rules', 'Rules'],
+    ['/setup', 'First-run setup'],
+  ])('%s shows its placeholder', async (path, title) => {
+    await renderAt(path)
+    expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+  })
+
   it('unknown path shows Not found', async () => {
     await renderAt('/nowhere')
     expect(screen.getByText('Not found')).toBeTruthy()

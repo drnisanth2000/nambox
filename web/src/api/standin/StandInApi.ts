@@ -99,9 +99,17 @@ export class StandInApi implements NamBoxApi {
     return structuredClone(v);
   }
 
+  private _waitingOnly(opts: ListOptions): boolean {
+    const include = opts.include ?? 'waiting';
+    if (include !== 'waiting' && include !== 'all') {
+      throw new ApiError(422, 'unsupported_query', 'This list option is not known');
+    }
+    return include === 'waiting';
+  }
+
   async listProposals(opts: ListOptions = {}): Promise<Proposal[]> {
     const now = this.clock.now().getTime();
-    const waiting = (opts.include ?? 'waiting') === 'waiting';
+    const waiting = this._waitingOnly(opts);
     return [...this.store.proposals.values()]
       .filter((p) => !waiting || (p.state === 'pending' && new Date(p.expires_at).getTime() > now))
       .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
@@ -110,7 +118,7 @@ export class StandInApi implements NamBoxApi {
 
   async listActionProposals(opts: ListOptions = {}): Promise<ActionProposal[]> {
     const now = this.clock.now().getTime();
-    const waiting = (opts.include ?? 'waiting') === 'waiting';
+    const waiting = this._waitingOnly(opts);
     return [...this.store.actionProposals.values()]
       .filter((a) => !waiting || (a.state === 'pending' && new Date(a.expires_at).getTime() > now))
       .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
@@ -153,6 +161,20 @@ export class StandInApi implements NamBoxApi {
     return p;
   }
 
+  /** Builds a proposal. A record that moved under it leaves a conflicted audit row, as an approval would. */
+  private async _build(intent: ProposalIntent, action: string): Promise<Proposal> {
+    try {
+      return await buildProposal(this.store, intent, this.clock.now());
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'record_moved') {
+        // PROVISIONAL: audit action name proposal.create, 11.4 does not list it
+        this._record({ action, outcome: 'conflicted', reason: 'record_moved',
+          record_ids: e.record_id ? [e.record_id] : [] });
+      }
+      throw e;
+    }
+  }
+
   private _proposalOf(id: string): Proposal {
     const p = this.store.proposals.get(id);
     if (!p) throw new ApiError(404, 'not_found', 'No such proposal');
@@ -169,7 +191,7 @@ export class StandInApi implements NamBoxApi {
       if ((intent.origin as string) === 'import') {
         throw new ApiError(422, 'origin_not_allowed', 'Imports come in as an import job, not a proposal');
       }
-      const proposal = await buildProposal(this.store, intent, this.clock.now());
+      const proposal = await this._build(intent, 'proposal.create');
       this.store.proposals.set(proposal.id, proposal);
       return structuredClone(proposal);
     });
@@ -181,11 +203,11 @@ export class StandInApi implements NamBoxApi {
     const p = this._proposalOf(id);
     const now = this.clock.now();
     if (p.state !== 'pending') {
-      this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
+      this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id), auditHash);
       throw new ApiError(409, 'proposal_not_pending', 'This proposal was already decided');
     }
     if (new Date(p.expires_at).getTime() <= now.getTime()) {
-      this._audit(p, 'expired', 'proposal_expired', p.items.map((i) => i.record_id));
+      this._audit(p, 'expired', 'proposal_expired', p.items.map((i) => i.record_id), auditHash);
       throw new ApiError(409, 'proposal_expired', 'This proposal has expired');
     }
     if (shown.length !== p.items.length || p.items.some((it, i) => it.content_hash !== shown[i])) {
@@ -195,19 +217,19 @@ export class StandInApi implements NamBoxApi {
     for (const item of p.items) {
       const rec = store.records.get(item.record_id);
       if (checked.has(item.record_id)) {
-        throw this._stale(p, 'record_moved', 'A record appears twice in this proposal', item, true);
+        throw this._stale(p, 'record_moved', 'A record appears twice in this proposal', item, true, auditHash);
       }
       checked.add(item.record_id);
       if (item.base_version_id === null) {
-        if (rec) throw this._stale(p, 'already_created', 'This record was already created', item, true);
+        if (rec) throw this._stale(p, 'already_created', 'This record was already created', item, true, auditHash);
         continue;
       }
       const base = store.versions.get(item.base_version_id);
       if (!base || base.content_hash !== item.base_content_hash) {
-        throw this._stale(p, 'base_moved', 'The version this was based on has changed', item, true);
+        throw this._stale(p, 'base_moved', 'The version this was based on has changed', item, true, auditHash);
       }
       if (!rec || rec.current_version_id !== item.base_version_id) {
-        throw this._stale(p, 'record_moved', 'This record has a newer version', item, true);
+        throw this._stale(p, 'record_moved', 'This record has a newer version', item, true, auditHash);
       }
     }
 
@@ -241,11 +263,12 @@ export class StandInApi implements NamBoxApi {
     return out;
   }
 
-  private _audit(p: Proposal, outcome: 'conflicted' | 'expired', reason: string, recordIds: string[]): void {
+  private _audit(p: Proposal, outcome: 'conflicted' | 'expired', reason: string, recordIds: string[],
+    auditHash: string | null): void {
     // PROVISIONAL: audit action names record.edit and proposal.approve, 11.4 does not list them
     this._record({
       action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve', proposal_id: p.id,
-      record_ids: recordIds, outcome, reason,
+      record_ids: recordIds, outcome, reason, content_hash: auditHash,
     });
   }
 
@@ -260,7 +283,7 @@ export class StandInApi implements NamBoxApi {
 
   /** The 409 for a stale item. A moved base or record supersedes the proposal: it is never re-based. */
   private _stale(p: Proposal, code: 'base_moved' | 'record_moved' | 'already_created', message: string,
-    item: { record_id: string }, supersede: boolean): ApiError {
+    item: { record_id: string }, supersede: boolean, auditHash: string | null): ApiError {
     const rec = this.store.records.get(item.record_id);
     const cur = rec && this.store.versions.get(rec.current_version_id);
     if (supersede) {
@@ -268,7 +291,7 @@ export class StandInApi implements NamBoxApi {
       p.state = 'superseded';
       p.decided_at = this.clock.now().toISOString();
     }
-    this._audit(p, 'conflicted', code, [item.record_id]);
+    this._audit(p, 'conflicted', code, [item.record_id], auditHash);
     return new ApiError(409, code, message, {
       record_id: item.record_id,
       ...(cur ? { current: { current_version_id: cur.id, current_content_hash: cur.content_hash } } : {}),
@@ -294,7 +317,7 @@ export class StandInApi implements NamBoxApi {
       const p = this._proposalOf(id);
       const auditHash = await this._decisionHash(p);
       if (p.state !== 'pending') {
-        this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
+        this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id), auditHash);
         throw new ApiError(409, 'proposal_not_pending', 'This proposal was already decided');
       }
       const at = this.clock.now().toISOString();
@@ -323,9 +346,9 @@ export class StandInApi implements NamBoxApi {
           record_id: id, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
         });
       }
-      const proposal = await buildProposal(this.store, {
+      const proposal = await this._build({
         origin: 'owner_edit', rationale: '', items: [{ ...intent, record_id: id, base_version_id: baseVersionId }],
-      }, this.clock.now());
+      }, 'record.edit');
       // The owner saw this base; a mismatch with the stored one is base_moved at approval.
       const item = proposal.items[0]!;
       item.base_content_hash = baseContentHash;

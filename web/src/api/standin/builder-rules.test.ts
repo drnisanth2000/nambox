@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { fixedClock } from '../clock';
 import { ApiError } from '../errors';
+import { canonicalJson, sha256Hex } from '../hash';
 import { StandInApi } from './StandInApi';
 
 async function makeApi() {
@@ -230,5 +231,69 @@ describe('outside review follow-ups', () => {
     expect(err.status).toBe(409);
     expect(err.code).toBe('record_moved');
     expect(err.current?.current_version_id).toBe('matter-1-v2');
+  });
+});
+
+describe('Cursor review leftovers', () => {
+  it('a list option that is not waiting or all is refused', async () => {
+    const api = await makeApi();
+    const bad = { include: 'wating' } as never;
+    for (const call of [() => api.listProposals(bad), () => api.listActionProposals(bad)]) {
+      const err = await rejection(call());
+      expect(err.status).toBe(422);
+      expect(err.code).toBe('unsupported_query');
+      expect(err.message).toBe('This list option is not known');
+    }
+    await expect(api.listProposals({})).resolves.toBeTruthy();
+  });
+
+  it('a stale createProposal writes a conflicted audit row', async () => {
+    const api = await makeApi();
+    const v1 = (await api.getVersions('matter-2'))[0]!;
+    const before = (await api.getAudit()).length;
+    const err = await rejection(api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'matter-2', base_version_id: v1.id, set: { next_step: 'Call' } }],
+    }, 'k1'));
+    expect(err.code).toBe('record_moved');
+    const audit = await api.getAudit();
+    expect(audit).toHaveLength(before + 1);
+    expect(audit[0]).toMatchObject({ action: 'proposal.create', outcome: 'conflicted', reason: 'record_moved', record_ids: ['matter-2'] });
+  });
+
+  it('a record that moves during the build writes a conflicted audit row', async () => {
+    const api = await makeApi();
+    const rec = await api.getRecord('matter-1');
+    const slow = api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{
+        record_id: 'matter-1', base_version_id: rec.current.id, body: { op: 'replace', text: 'x'.repeat(20_000_000) },
+      }],
+    }, 'slow');
+    await api.editRecord('matter-1', rec.current.id, rec.current.content_hash, { set: { next_step: 'Call' } }, 'fast');
+    await rejection(slow);
+    const rows = (await api.getAudit()).filter((e) => e.action === 'proposal.create');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ outcome: 'conflicted', reason: 'record_moved', record_ids: ['matter-1'] });
+  });
+
+  it('a batch that fails at approval stores the batch decision hash', async () => {
+    const api = await makeApi();
+    const p = (await api.listProposals()).find((x) => x.id === 'proposal-3')!;
+    const rec = await api.getRecord('matter-2');
+    await api.editRecord('matter-2', rec.current.id, rec.current.content_hash, { set: { next_step: 'Call' } }, 'k0');
+    await rejection(api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'k1'));
+    const row = (await api.getAudit()).find((e) => e.proposal_id === 'proposal-3')!;
+    expect(row.outcome).toBe('conflicted');
+    expect(row.content_hash).toBe(await sha256Hex(canonicalJson(p.items.map((i) => i.content_hash))));
+  });
+
+  it('a single-item conflict keeps the item hash', async () => {
+    const api = await makeApi();
+    const p = (await api.listProposals()).find((x) => x.id === 'proposal-1')!;
+    const rec = await api.getRecord('matter-3');
+    await api.editRecord('matter-3', rec.current.id, rec.current.content_hash, { set: { next_step: 'x' } }, 'k0');
+    await rejection(api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'k1'));
+    const row = (await api.getAudit()).find((e) => e.proposal_id === 'proposal-1')!;
+    expect(row.content_hash).toBe(p.items[0]!.content_hash);
   });
 });

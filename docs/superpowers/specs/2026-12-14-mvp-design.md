@@ -105,7 +105,7 @@ Why now, in the owner's words and choices:
   registry, API, action proposals, builder) are the data contract. The web
   client already built (PR 34) copies §11.7 and is the client for this server.
 - Server: the owner's Oracle Cloud server (pay-as-you-go, India region, 2 Arm
-  cores, 12 GB memory) already runs the owner's website, Hermes, n8n and
+  cores, 12 GB memory or possibly as little as 5 GB) already runs the owner's website, Hermes, n8n and
   agentes.chat, managed with CloudPanel. NamBox must not disturb them.
 - Domains on Cloudflare.
 - Owner review time: 10+ hours a week. Builders: Claude and Codex; reviewers
@@ -253,8 +253,14 @@ server except one step:
    A code that does not match the request's codebook goes **to the owner**:
    the card shows what was sent (in codes), what came back, and the code
    that did not match. The owner either picks the name it should map to
-   (recorded, so matching improves) or marks it as made up by the AI, and
-   may send the mail to a different model for a second try. Each case is
+   or marks it as made up by the AI, and may send the mail to a different
+   model for a second try.
+   - "Recorded, so matching improves" means the decoder learns formats and
+     spellings (for example the AI writing `org 1` for `ORG_1`) and gets
+     better at spotting made-up codes. It **never** stores a lasting link
+     from a code to a real identity: codes stay fresh per request.
+   - A second try is a new request: it re-runs encoding and the leak check,
+     and its cost counts toward the AI budget (222). Each case is
    logged for the codebook paper (owner, round 97).
 8. **Propose.** The suggestion joins the rules' and patterns' suggestions in
    the order of §4, and the owner decides.
@@ -309,7 +315,8 @@ Supporting rules:
   workspace tags.
 - **Trash and delete forever:** the approval card says plainly whether the
   mail can be recovered. Delete forever is never batched: one mail, one
-  approval.
+  approval. A deleted mail leaves a tombstone record and an audit event
+  without its content.
 - **Clean-up list** (owner, round 97): one screen lists the mails NamBox
   proposes to bin — spam, newsletters, promotions, old notifications — with
   sender, subject, date and a tick box each, ticked by default.
@@ -319,8 +326,7 @@ Supporting rules:
   - The card says Trash keeps mail for 30 days. Each mail gets its own
     receipt, and the batch can be undone from NamBox while still in Trash.
   - Senders the owner keeps unticking stop being suggested; a sender always
-    binned gets an "always clean up" rule offered. A deleted mail leaves a tombstone record and an audit event
-  without its content.
+    binned gets an "always clean up" rule offered.
 - **Kill switch** (178) blocks approval of every action proposal; refusals and
   the owner's own edits keep working.
 
@@ -416,7 +422,10 @@ Supporting rules:
   n8n and agentes.chat). Target about 2 GB for the whole set: NamBox server
   512 MB, Postgres 512 MB, Presidio about 700 MB with the small spaCy English
   model, `cloudflared` 64 MB. If memory is tight, Presidio starts on demand
-  only when a mail needs it. Every image must be built for Arm64; the first
+  only when a mail needs it, under two guards: **one instance at most**, and
+  **one queue** that mails wait in while it starts or works, so a burst of
+  new mail never launches several copies. It stops again after a quiet spell.
+  A cold start takes seconds; mails simply wait in the queue. Every image must be built for Arm64; the first
   hosting task checks that and measures the server's real memory and the
   other apps' use before setting the limits.
 - **Access:** Cloudflare Tunnel to a NamBox subdomain, with a Cloudflare
@@ -512,25 +521,25 @@ Any other package is proposed in its own pull request first.
   sending generic case questions, before anyone other than the owner uses
   NamBox.
 
-## Calls made in the grill (Claude's, the owner may overturn)
+## Calls made in the grill (approved by the owner in round 97)
 
-Listed in brief §4.K as Proposed. The main ones: unsure mail treated as
+Claude's calls from the grill, approved one by one by the owner in round 97 (brief §4.K rows 209–216), some with changes noted in the sections above. The main ones: unsure mail treated as
 patient mail; codes fresh per request; facts instead of text; leak check fails
-closed; reply takes the answered mail's tags; reply falls back to the personal
-address with a warning; learned rule offered after two identical
+closed; reply takes the answered mail's tags; no automatic fallback to the personal
+address without send-as (the owner chooses on the card); learned rule offered after two identical
 corrections; Trash and delete-forever cards say if recoverable and delete
 forever is never batched; Docker beside CloudPanel; encrypted secrets with
 the key in Oracle's vault; nightly backups with a weekly restore test;
 importing never marks mail read; India's financial year for clean-up;
 deletion lists name every file; PDF passwords only in the Keychain; the Agent
-page opens in the owner's browser; Cloudflare login plus a passkey; $10 AI
-cap; the Today unread counter and the Downloads count; Netlify and Supabase
+page opens in the owner's browser; Cloudflare login plus a passkey; AI budgets of $50 plus
+a separate $50 for the study (222, 223); the Today unread counter and the Downloads count; Netlify and Supabase
 not used.
 
 ## Calls made after the builder review
 
-A builder read this document cold and raised six points. These are settled
-as Claude's calls (Proposed in the brief) unless the owner overturns them;
+A builder read this document cold and raised six points. They were settled
+as Claude's calls and approved by the owner in round 97 (row 220);
 the two that only the owner can answer are under "Owner answers after the
 builder review".
 
@@ -599,6 +608,11 @@ builder review".
   `ActionType` today has four values, to the nine Gmail actions plus PDF
   filing, file clean-up and the Agent hand-off; the stand-in and its tests
   follow.
+- A **batch Trash** action type for the Clean-up list (226): its action hash
+  covers exactly the ticked mails, so newly arrived mail is never swept in;
+  one receipt per mail; and partial failure handled mail by mail. A mail
+  already moved or deleted in Gmail is recorded as "already gone" without
+  failing the rest.
 
 - Exact table layouts, following §11.
 - The AI model on OpenRouter, chosen by test.

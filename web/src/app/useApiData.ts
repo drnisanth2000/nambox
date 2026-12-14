@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { NamBoxApi } from '../api/contract'
-import { useApi } from './ApiContext'
+import { useApi, useWriteCount } from './ApiContext'
 
 export type ApiData<T> = {
   status: 'loading' | 'ready' | 'error'
@@ -13,6 +13,7 @@ type State<T> = { status: 'loading' | 'ready' | 'error'; data?: T; error?: unkno
 
 export function useApiData<T>(load: (api: NamBoxApi) => Promise<T>, deps: unknown[]): ApiData<T> {
   const api = useApi()
+  const writes = useWriteCount()
   const [state, setState] = useState<State<T>>({ status: 'loading' })
   const [tick, setTick] = useState(0)
   const reload = useCallback(() => setTick((n) => n + 1), [])
@@ -32,7 +33,7 @@ export function useApiData<T>(load: (api: NamBoxApi) => Promise<T>, deps: unknow
       current = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, tick, ...deps])
+  }, [api, tick, writes, ...deps])
 
   return { ...state, reload }
 }

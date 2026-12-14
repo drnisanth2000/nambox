@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
-import { ApiProvider } from './ApiContext'
+import { ApiProvider, useApi } from './ApiContext'
 import { AppFrame } from './AppFrame'
 
 async function renderAt(path: string, prepare?: (api: StandInApi) => Promise<void>) {
@@ -193,5 +193,32 @@ describe('AppFrame, PR 34 review', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('AppFrame, reads refresh after writes', () => {
+  function KillSwitchButton() {
+    const api = useApi()
+    return (
+      <button type="button" onClick={() => void api.setKillSwitch(true, 'write-refresh-1')}>
+        Switch off sending
+      </button>
+    )
+  }
+
+  it('a write through the api from context updates the sidebar without a route change', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+        <KillSwitchButton />
+      </ApiProvider>,
+    )
+    await screen.findByText('[YOUR NAME]')
+    expect(screen.queryByTestId('kill-switch-on')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Switch off sending' }))
+    expect(await screen.findByTestId('kill-switch-on')).toBeTruthy()
+    expect(window.location.pathname).toBe('/today')
   })
 })

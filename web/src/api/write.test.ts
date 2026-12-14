@@ -18,7 +18,7 @@ describe('callWrite', () => {
     const a = await api.createActionProposal('email.send', { to: '[RECIPIENT]' }, 'Test', null, 'c1');
     // The write must have happened before the response was lost.
     await expect(api.approveAction(a.id, a.action_hash, 'direct')).rejects.toBeInstanceOf(NetworkError);
-    expect((await api.listActionProposals()).find((x) => x.id === a.id)!.state).toBe('approved');
+    expect((await api.listActionProposals({ include: 'all' })).find((x) => x.id === a.id)!.state).toBe('approved');
     expect((await api.getAudit()).filter((e) => e.action_proposal_id === a.id)).toHaveLength(1);
     // A retry with the same key returns the first result and writes nothing more.
     const first = await api.approveAction(a.id, a.action_hash, 'direct');

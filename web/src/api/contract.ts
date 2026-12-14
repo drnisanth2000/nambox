@@ -17,7 +17,7 @@ export interface Version { id: string; record_id: string; seq: number; parent_ve
   created_by: string; source: 'create' | 'approval' | 'owner_edit' }
 export interface RecordView { id: string; kind: string; current: Version }
 export type ProposalState = 'pending' | 'approved' | 'refused' | 'superseded' | 'expired';
-export type ProposalOrigin = 'rule' | 'agent' | 'import' | 'owner_edit' | 'revert';
+export type ProposalOrigin = 'rule' | 'agent' | 'owner_edit' | 'revert';
 // `body` and `trashed` appear in `changes` as pseudo-facets when they change.
 export interface FacetChange { facet: string; old: unknown; new: unknown }
 export interface ProposalItem { record_id: string; kind: string; base_version_id: string | null;
@@ -45,7 +45,9 @@ export interface AuditEvent { id: string; at: string; actor: string; action: str
   receipt: Record<string, unknown> | null }
 export interface Condition { facet: string; op: 'is' | 'on' | 'before' | 'is_empty'; value?: unknown }
 export interface RecordQuery { kinds: [string]; where?: { all: Condition[] };
-  sort?: { facet: string; dir: 'asc' | 'desc' }[]; select?: string[]; limit?: number }
+  sort?: { facet: string; dir: 'asc' | 'desc' }[]; select?: string[]; limit?: number;
+  /** Opaque. The `next_cursor` of the previous page; rows after it are returned (keyset, never an offset). */
+  cursor?: string | null }
 export interface QueryPage { rows: RecordView[]; next_cursor: string | null }
 export interface KillSwitchState { on: boolean; changed_at: string | null }
 export interface Account { display_name: string; initials: string }
@@ -57,6 +59,15 @@ export const API_METHODS = [
   'getAudit', 'getKillSwitch', 'setKillSwitch',
 ] as const;
 
+/** The methods that change something. A client refreshes what it shows after any of them succeeds. */
+export const WRITE_METHODS = [
+  'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
+  'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
+] as const satisfies readonly (typeof API_METHODS)[number][];
+
+/** Which proposals a list returns: those still waiting for the owner, or every state. */
+export interface ListOptions { include?: 'waiting' | 'all' }
+
 export interface NamBoxApi {
   getAccount(): Promise<Account>; // PROVISIONAL: login design settles the source of the name
   getRegistry(): Promise<Registry>;
@@ -65,15 +76,15 @@ export interface NamBoxApi {
   /** Oldest first. */
   getVersions(id: string): Promise<Version[]>;
   getVersion(id: string, vid: string): Promise<Version>;
-  /** Pending and expires_at > now. */
-  listProposals(): Promise<Proposal[]>;
+  /** Default `waiting`: pending and expires_at > now. `all`: every state, newest first. */
+  listProposals(opts?: ListOptions): Promise<Proposal[]>;
   createProposal(intent: ProposalIntent, idempotencyKey: string): Promise<Proposal>;
   approveProposal(id: string, shownContentHashes: string[], idempotencyKey: string): Promise<Version[]>;
   refuseProposal(id: string, reason: RefusalReason, note: string, idempotencyKey: string): Promise<Proposal>;
   editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, idempotencyKey: string): Promise<Version>;
-  /** Every state, newest first. */
-  listActionProposals(): Promise<ActionProposal[]>; // PROVISIONAL: action methods
+  /** Default `waiting`: pending and expires_at > now. `all`: every state, newest first. */
+  listActionProposals(opts?: ListOptions): Promise<ActionProposal[]>; // PROVISIONAL: action methods
   createActionProposal(actionType: ActionType, params: Record<string, unknown>, rationale: string,
     aboutRecordId: string | null, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods
   approveAction(id: string, shownActionHash: string, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods

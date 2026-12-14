@@ -1,5 +1,5 @@
 import type {
-  FacetChange, Fields, IntentItem, Proposal, ProposalIntent, ProposalItem, ProposalOrigin,
+  FacetChange, FacetDef, Fields, IntentItem, Proposal, ProposalIntent, ProposalItem, ProposalOrigin,
 } from '../contract';
 import { ApiError } from '../errors';
 import { canonicalJson, contentHash } from '../hash';
@@ -16,11 +16,62 @@ function windowMs(origin: ProposalOrigin): number {
 
 function checkFacet(store: Store, kind: string, key: string): void {
   const def = store.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
-  if (!def) throw new ApiError(422, 'unknown_facet', `Unknown facet ${key}`, { facet: key });
+  if (!def) throw new ApiError(422, 'unknown_facet', 'There is no such field', { facet: key });
+}
+
+const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DATETIME = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+function isRealDate(text: string): boolean {
+  const m = DATE.exec(text);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const t = new Date(Date.UTC(y, mo - 1, d));
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
+}
+
+/** Whether `value` can be held by a facet of this type. Types not listed are not checked yet. */
+function valueFits(def: FacetDef, value: unknown): boolean {
+  const optionKeys = (def.options ?? []).map((o) => o.key);
+  switch (def.type) {
+    case 'select':
+      return typeof value === 'string' && optionKeys.includes(value);
+    case 'multi_select':
+      return Array.isArray(value) && value.every((v) => typeof v === 'string' && optionKeys.includes(v))
+        && new Set(value).size === value.length;
+    case 'date':
+      return typeof value === 'string' && isRealDate(value);
+    case 'datetime': {
+      if (typeof value !== 'string') return false;
+      const m = DATETIME.exec(value);
+      return m !== null && isRealDate(m[1]!) && !Number.isNaN(Date.parse(value));
+    }
+    case 'number':
+    case 'money':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'bool':
+      return typeof value === 'boolean';
+    case 'text':
+    case 'long_text':
+    case 'url':
+    case 'email':
+    case 'phone':
+      return typeof value === 'string';
+    default:
+      return true;
+  }
+}
+
+function checkValue(store: Store, kind: string, key: string, value: unknown): void {
+  const def = store.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
+  if (def && !valueFits(def, value)) {
+    // PROVISIONAL: invalid_value, 11.6 names no code for a value its facet cannot take
+    throw new ApiError(422, 'invalid_value', `${def.label} has a value it cannot take`, { facet: key });
+  }
 }
 
 function isEmpty(v: unknown): boolean {
-  return v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+  return v === undefined || v === null || (typeof v === 'string' && v.trim() === '') || (Array.isArray(v) && v.length === 0);
 }
 
 /** What makes items one decision (11.10): the same facets set and unset, the same body and trash change. */
@@ -48,14 +99,18 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   if (intent.record_id === null) {
     // PROVISIONAL: missing_kind, 11.8 names no code for a create without a kind
     if (!intent.kind) throw new ApiError(422, 'missing_kind', 'A new record needs a kind');
+    // PROVISIONAL: unknown_kind, 11.8 names no code for a create of a kind the registry lacks
+    if (!store.registry.kinds.some((k) => k.key === intent.kind)) {
+      throw new ApiError(422, 'unknown_kind', 'There is no such kind of record', { kind: intent.kind });
+    }
     kind = intent.kind;
     recordId = newId(store, kind);
   } else {
     const rec = store.records.get(intent.record_id);
-    if (!rec) throw new ApiError(404, 'not_found', `No record ${intent.record_id}`);
+    if (!rec) throw new ApiError(404, 'not_found', 'No such record');
     const base = intent.base_version_id ? store.versions.get(intent.base_version_id) : undefined;
     if (!base || base.record_id !== rec.id) {
-      throw new ApiError(404, 'not_found', `No version ${intent.base_version_id} of ${rec.id}`);
+      throw new ApiError(404, 'not_found', 'No such version of this record');
     }
     recordId = rec.id;
     kind = rec.kind;
@@ -64,9 +119,28 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
     baseTrashed = base.trashed;
     baseVersionId = base.id;
     baseHash = base.content_hash;
+    if (rec.current_version_id !== base.id) {
+      const cur = store.versions.get(rec.current_version_id)!;
+      throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+        record_id: rec.id, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
+      });
+    }
+    // PROVISIONAL: record_trashed, a trashed record accepts only a pure restore
+    const pureRestore = intent.trashed === false && Object.keys(set).length === 0
+      && unset.length === 0 && intent.body === undefined;
+    if (base.trashed && !pureRestore) {
+      throw new ApiError(422, 'record_trashed', 'This record is in Trash. Restore it first.', { record_id: rec.id });
+    }
   }
 
+  for (const key of unset) {
+    if (Object.hasOwn(set, key)) {
+      // PROVISIONAL: conflicting_change, one key both set and unset
+      throw new ApiError(422, 'conflicting_change', 'A field cannot be set and cleared at once', { facet: key });
+    }
+  }
   for (const key of [...Object.keys(set), ...unset]) checkFacet(store, kind, key);
+  for (const [key, value] of Object.entries(set)) checkValue(store, kind, key, value);
 
   const fields: Fields = { ...baseFields, ...structuredClone(set) };
   for (const key of unset) delete fields[key];
@@ -89,8 +163,17 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   if (trashed !== baseTrashed) changes.push({ facet: 'trashed', old: baseTrashed, new: trashed });
 
   const hash = await contentHash({ record_id: recordId, kind, fields, body, trashed });
+  if (baseVersionId !== null) {
+    // The hash was awaited: the record may have moved meanwhile.
+    const cur = store.versions.get(store.records.get(recordId)?.current_version_id ?? '');
+    if (cur && cur.id !== baseVersionId) {
+      throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+        record_id: recordId, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
+      });
+    }
+  }
   if (baseHash !== null && hash === baseHash) {
-    throw new ApiError(422, 'no_change', `Nothing would change on ${recordId}`, { record_id: recordId });
+    throw new ApiError(422, 'no_change', 'Nothing would change', { record_id: recordId });
   }
   return {
     record_id: recordId, kind, base_version_id: baseVersionId, base_content_hash: baseHash,
@@ -107,7 +190,7 @@ export async function buildProposal(store: Store, intent: ProposalIntent, now: D
   for (const item of intent.items) {
     const built = await buildItem(store, item);
     if (seen.has(built.record_id)) {
-      throw new ApiError(422, 'duplicate_item', `Two items for ${built.record_id}`, { record_id: built.record_id });
+      throw new ApiError(422, 'duplicate_item', 'A proposal may change a record only once', { record_id: built.record_id });
     }
     seen.add(built.record_id);
     items.push(built);

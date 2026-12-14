@@ -141,7 +141,7 @@ describe('action writes', () => {
     const p = (await api.listProposals()).find((x) => x.id === 'proposal-3')!;
     await api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'ap-1');
     const rec = await api.getRecord('matter-2');
-    await api.editRecord('matter-2', rec.current.id, rec.current.content_hash, { set: { stage: 'closed' } }, 'edit-1');
+    await api.editRecord('matter-2', rec.current.id, rec.current.content_hash, { set: { stage: 'drafting' } }, 'edit-1');
     const q = (await api.listProposals())[0]!;
     expect((await api.refuseProposal(q.id, 'wrong', 'n', 'rp-1')).state).toBe('refused');
   });

@@ -30,14 +30,14 @@ export class StandInApi implements NamBoxApi {
     this.store = opts.store;
     this.latencyMs = opts.latencyMs ?? 0;
     this.loseResponseAfterWrite = opts.loseResponseAfterWrite ?? (() => false);
-    this.simulateNetwork();
+    this._simulateNetwork();
   }
 
   /**
    * Every public method waits latencyMs first. A write that finished and stored its outcome may then
    * lose its response: the caller gets a NetworkError and retries with the same key.
    */
-  private simulateNetwork(): void {
+  private _simulateNetwork(): void {
     const writes = new Set<(typeof API_METHODS)[number]>([
       'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
       'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
@@ -70,7 +70,7 @@ export class StandInApi implements NamBoxApi {
     return structuredClone(this.store.registry);
   }
 
-  private view(id: string): RecordView {
+  private _view(id: string): RecordView {
     const rec = this.store.records.get(id);
     const current = rec && this.store.versions.get(rec.current_version_id);
     if (!rec || !current) throw new ApiError(404, 'not_found', `No record ${id}`);
@@ -78,12 +78,12 @@ export class StandInApi implements NamBoxApi {
   }
 
   async queryRecords(q: RecordQuery): Promise<QueryPage> {
-    const all = [...this.store.records.keys()].map((id) => this.view(id));
+    const all = [...this.store.records.keys()].map((id) => this._view(id));
     return { rows: runQuery(this.store.registry, all, q), next_cursor: null };
   }
 
   async getRecord(id: string): Promise<RecordView> {
-    return this.view(id);
+    return this._view(id);
   }
 
   async getVersions(id: string): Promise<Version[]> {
@@ -129,7 +129,7 @@ export class StandInApi implements NamBoxApi {
   private readonly inFlight = new Map<string, Promise<unknown>>();
 
   /** Looks the key up first; stores the outcome (value or ApiError) before returning or throwing it. */
-  private idempotent<T>(key: string, run: () => Promise<T>): Promise<T> {
+  private _idempotent<T>(key: string, run: () => Promise<T>): Promise<T> {
     const seen = this.store.idempotency.get(key);
     if (seen) {
       return seen.ok ? Promise.resolve(structuredClone(seen.value) as T) : Promise.reject(seen.error);
@@ -152,16 +152,17 @@ export class StandInApi implements NamBoxApi {
     return p;
   }
 
-  private proposalOf(id: string): Proposal {
+  private _proposalOf(id: string): Proposal {
     const p = this.store.proposals.get(id);
     if (!p) throw new ApiError(404, 'not_found', `No proposal ${id}`);
     return p;
   }
 
   async createProposal(intent: ProposalIntent, key: string): Promise<Proposal> {
-    return this.idempotent(key, async () => {
+    return this._idempotent(key, async () => {
       if (intent.origin === 'owner_edit') {
-        throw new ApiError(422, 'unknown_facet', 'Only an owner edit may use this origin', { facet: 'origin' });
+        // PROVISIONAL: owner_edit refusal in createProposal, 11.8 names no code (422 origin_not_allowed)
+        throw new ApiError(422, 'origin_not_allowed', 'Only an owner edit may use this origin');
       }
       const proposal = await buildProposal(this.store, intent, this.clock.now());
       this.store.proposals.set(proposal.id, proposal);
@@ -170,13 +171,16 @@ export class StandInApi implements NamBoxApi {
   }
 
   /** All guards, then all items commit or none do. Everything after the checks is synchronous. */
-  private commit(id: string, shown: string[]): Version[] {
+  private _commit(id: string, shown: string[]): Version[] {
     const { store } = this;
-    const p = this.proposalOf(id);
+    const p = this._proposalOf(id);
     const now = this.clock.now();
-    if (p.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
+    if (p.state !== 'pending') {
+      this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
+      throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
+    }
     if (new Date(p.expires_at).getTime() <= now.getTime()) {
-      this.audit(p, 'expired', 'proposal_expired', p.items.map((i) => i.record_id));
+      this._audit(p, 'expired', 'proposal_expired', p.items.map((i) => i.record_id));
       throw new ApiError(409, 'proposal_expired', `Proposal ${id} has expired`);
     }
     if (shown.length !== p.items.length || p.items.some((it, i) => it.content_hash !== shown[i])) {
@@ -186,19 +190,19 @@ export class StandInApi implements NamBoxApi {
     for (const item of p.items) {
       const rec = store.records.get(item.record_id);
       if (checked.has(item.record_id)) {
-        throw this.stale(p, 'record_moved', `${item.record_id} appears twice`, item, true);
+        throw this._stale(p, 'record_moved', `${item.record_id} appears twice`, item, true);
       }
       checked.add(item.record_id);
       if (item.base_version_id === null) {
-        if (rec) throw this.stale(p, 'already_created', `Record ${item.record_id} already exists`, item, true);
+        if (rec) throw this._stale(p, 'already_created', `Record ${item.record_id} already exists`, item, true);
         continue;
       }
       const base = store.versions.get(item.base_version_id);
       if (!base || base.content_hash !== item.base_content_hash) {
-        throw this.stale(p, 'base_moved', `The base of ${item.record_id} has changed`, item, true);
+        throw this._stale(p, 'base_moved', `The base of ${item.record_id} has changed`, item, true);
       }
       if (!rec || rec.current_version_id !== item.base_version_id) {
-        throw this.stale(p, 'record_moved', `${item.record_id} has a newer version`, item, true);
+        throw this._stale(p, 'record_moved', `${item.record_id} has a newer version`, item, true);
       }
     }
 
@@ -223,6 +227,7 @@ export class StandInApi implements NamBoxApi {
     p.decided_at = at;
     store.audit.push({
       id: newId(store, 'audit'), at, actor: 'owner',
+      // PROVISIONAL: audit action names record.edit and proposal.approve, 11.4 does not list them
       action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve',
       proposal_id: p.id, action_proposal_id: null, record_ids: p.items.map((i) => i.record_id),
       outcome: 'committed', content_hash: p.items.length === 1 ? p.items[0]?.content_hash ?? null : null,
@@ -231,15 +236,16 @@ export class StandInApi implements NamBoxApi {
     return out;
   }
 
-  private audit(p: Proposal, outcome: 'conflicted' | 'expired', reason: string, recordIds: string[]): void {
-    this.record({
+  private _audit(p: Proposal, outcome: 'conflicted' | 'expired', reason: string, recordIds: string[]): void {
+    // PROVISIONAL: audit action names record.edit and proposal.approve, 11.4 does not list them
+    this._record({
       action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve', proposal_id: p.id,
       record_ids: recordIds, outcome, reason,
     });
   }
 
   /** The one place an audit event is built: the owner acts, nothing is linked unless given. */
-  private record(e: Pick<AuditEvent, 'action' | 'outcome'> & Partial<AuditEvent>): void {
+  private _record(e: Pick<AuditEvent, 'action' | 'outcome'> & Partial<AuditEvent>): void {
     this.store.audit.push({
       id: newId(this.store, 'audit'), at: this.clock.now().toISOString(), actor: 'owner',
       proposal_id: null, action_proposal_id: null, record_ids: [], content_hash: null, reason: null,
@@ -248,15 +254,16 @@ export class StandInApi implements NamBoxApi {
   }
 
   /** The 409 for a stale item. A moved base or record supersedes the proposal: it is never re-based. */
-  private stale(p: Proposal, code: 'base_moved' | 'record_moved' | 'already_created', message: string,
+  private _stale(p: Proposal, code: 'base_moved' | 'record_moved' | 'already_created', message: string,
     item: { record_id: string }, supersede: boolean): ApiError {
     const rec = this.store.records.get(item.record_id);
     const cur = rec && this.store.versions.get(rec.current_version_id);
     if (supersede) {
+      // PROVISIONAL: already_created moves the proposal to superseded, 11.8 leaves its state open
       p.state = 'superseded';
       p.decided_at = this.clock.now().toISOString();
     }
-    this.audit(p, 'conflicted', code, [item.record_id]);
+    this._audit(p, 'conflicted', code, [item.record_id]);
     return new ApiError(409, code, message, {
       record_id: item.record_id,
       ...(cur ? { current: { current_version_id: cur.id, current_content_hash: cur.content_hash } } : {}),
@@ -264,13 +271,16 @@ export class StandInApi implements NamBoxApi {
   }
 
   async approveProposal(id: string, shownContentHashes: string[], key: string): Promise<Version[]> {
-    return this.idempotent(key, async () => structuredClone(this.commit(id, shownContentHashes)));
+    return this._idempotent(key, async () => structuredClone(this._commit(id, shownContentHashes)));
   }
 
   async refuseProposal(id: string, reason: RefusalReason, note: string, key: string): Promise<Proposal> {
-    return this.idempotent(key, async () => {
-      const p = this.proposalOf(id);
-      if (p.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
+    return this._idempotent(key, async () => {
+      const p = this._proposalOf(id);
+      if (p.state !== 'pending') {
+        this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
+        throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
+      }
       const at = this.clock.now().toISOString();
       p.state = 'refused';
       p.owner_note = note.trim() === '' ? null : note;
@@ -287,7 +297,7 @@ export class StandInApi implements NamBoxApi {
 
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
-    return this.idempotent(key, async () => {
+    return this._idempotent(key, async () => {
       const proposal = await buildProposal(this.store, {
         origin: 'owner_edit', rationale: '', items: [{ ...intent, record_id: id, base_version_id: baseVersionId }],
       }, this.clock.now());
@@ -295,13 +305,13 @@ export class StandInApi implements NamBoxApi {
       const item = proposal.items[0]!;
       item.base_content_hash = baseContentHash;
       this.store.proposals.set(proposal.id, proposal);
-      const version = this.commit(proposal.id, [item.content_hash])[0]!;
+      const version = this._commit(proposal.id, [item.content_hash])[0]!;
       return structuredClone(version);
     });
   }
 
   // PROVISIONAL: action methods (11.8): codes, audit shape and receipt are not settled
-  private actionOf(id: string): ActionProposal {
+  private _actionOf(id: string): ActionProposal {
     const a = this.store.actionProposals.get(id);
     if (!a) throw new ApiError(404, 'not_found', `No action proposal ${id}`);
     return a;
@@ -309,7 +319,7 @@ export class StandInApi implements NamBoxApi {
 
   async createActionProposal(actionType: ActionType, params: Record<string, unknown>, rationale: string,
     aboutRecordId: string | null, key: string): Promise<ActionProposal> {
-    return this.idempotent(key, async () => {
+    return this._idempotent(key, async () => {
       const now = this.clock.now();
       const action: ActionProposal = {
         id: newId(this.store, 'action'), action_type: actionType, params: structuredClone(params),
@@ -325,18 +335,21 @@ export class StandInApi implements NamBoxApi {
 
   /** Check order: kill switch, state, expiry, shown hash. An approved action writes no version, ever. */
   async approveAction(id: string, shownActionHash: string, key: string): Promise<ActionProposal> {
-    return this.idempotent(key, async () => {
-      const a = this.actionOf(id);
+    return this._idempotent(key, async () => {
+      const a = this._actionOf(id);
       const about = { action: a.action_type, action_proposal_id: a.id,
         record_ids: a.about_record_id ? [a.about_record_id] : [] };
       // PROVISIONAL: 423 kill_switch
       if (this.store.killSwitch.on) {
-        this.record({ ...about, outcome: 'refused', reason: 'kill_switch' });
+        this._record({ ...about, outcome: 'refused', reason: 'kill_switch' });
         throw new ApiError(423, 'kill_switch', 'The kill switch is on');
       }
-      if (a.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+      if (a.state !== 'pending') {
+        this._record({ ...about, outcome: 'conflicted', reason: 'proposal_not_pending' });
+        throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+      }
       if (new Date(a.expires_at).getTime() <= this.clock.now().getTime()) {
-        this.record({ ...about, outcome: 'expired', reason: 'proposal_expired' });
+        this._record({ ...about, outcome: 'expired', reason: 'proposal_expired' });
         throw new ApiError(409, 'proposal_expired', `Action ${id} has expired`);
       }
       // PROVISIONAL: 422 hash_mismatch
@@ -348,23 +361,31 @@ export class StandInApi implements NamBoxApi {
       a.state = 'approved';
       a.decided_at = at;
       a.outcome = failed ? 'failed' : 'committed';
+      // 11.8: the error text (no PHI) goes in the audit reason, the provider response in the receipt.
       a.receipt = failed
-        ? { provider: 'stand-in', at, error: 'simulated failure' }
+        ? { provider: 'stand-in', at, response: 'connection refused' }
         : { provider: 'stand-in', at };
-      this.record({ ...about, outcome: a.outcome, content_hash: a.action_hash, receipt: structuredClone(a.receipt) });
+      this._record({
+        ...about, outcome: a.outcome, content_hash: a.action_hash, receipt: structuredClone(a.receipt),
+        reason: failed ? 'simulated failure' : null,
+      });
       return structuredClone(a);
     });
   }
 
   /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
   async refuseAction(id: string, reason: RefusalReason, note: string, key: string): Promise<ActionProposal> {
-    return this.idempotent(key, async () => {
-      const a = this.actionOf(id);
-      if (a.state !== 'pending') throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+    return this._idempotent(key, async () => {
+      const a = this._actionOf(id);
+      if (a.state !== 'pending') {
+        this._record({ action: a.action_type, action_proposal_id: a.id, outcome: 'conflicted',
+          reason: 'proposal_not_pending', record_ids: a.about_record_id ? [a.about_record_id] : [] });
+        throw new ApiError(409, 'proposal_not_pending', `Action ${id} is ${a.state}`);
+      }
       a.state = 'refused';
       a.owner_note = note.trim() === '' ? null : note;
       a.decided_at = this.clock.now().toISOString();
-      this.record({
+      this._record({
         action: a.action_type, action_proposal_id: a.id, outcome: 'refused', reason,
         record_ids: a.about_record_id ? [a.about_record_id] : [],
       });
@@ -374,10 +395,11 @@ export class StandInApi implements NamBoxApi {
 
   // PROVISIONAL: kill-switch methods (178)
   async setKillSwitch(on: boolean, key: string): Promise<KillSwitchState> {
-    return this.idempotent(key, async () => {
+    return this._idempotent(key, async () => {
       if (this.store.killSwitch.on !== on) {
         this.store.killSwitch = { on, changed_at: this.clock.now().toISOString() };
-        this.record({ action: on ? 'kill_switch.on' : 'kill_switch.off', outcome: 'committed' });
+        // PROVISIONAL: audit action names kill_switch.on and kill_switch.off (178)
+        this._record({ action: on ? 'kill_switch.on' : 'kill_switch.off', outcome: 'committed' });
       }
       return { ...this.store.killSwitch };
     });

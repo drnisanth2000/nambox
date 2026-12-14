@@ -15,7 +15,10 @@ export type ApiErrorCode =
   | 'hash_mismatch'
   | 'unsupported_query'
   | 'kill_switch'
-  | 'duplicate_item'; // PROVISIONAL: 11.10 one item per record
+  | 'duplicate_item' // PROVISIONAL: 11.10 one item per record
+  | 'empty_proposal' // PROVISIONAL: no items
+  | 'origin_not_allowed' // PROVISIONAL: owner_edit origin refused in createProposal
+  | 'missing_kind'; // PROVISIONAL: create without a kind
 
 export interface ApiErrorExtra {
   facet?: string;

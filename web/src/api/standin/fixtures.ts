@@ -144,7 +144,7 @@ export async function buildFixtures(now: Date): Promise<Store> {
   async function addAction(a: {
     id: string; type: ActionType; params: Record<string, unknown>; origin: ActionProposal['origin'];
     rationale: string; about: string | null; createdMinutesAgo: number;
-    decided?: { outcome: 'committed' | 'failed'; receipt: Record<string, unknown> };
+    decided?: { outcome: 'committed' | 'failed'; receipt: Record<string, unknown>; error?: string };
   }) {
     const created = -a.createdMinutesAgo * MINUTE;
     store.actionProposals.set(a.id, {
@@ -156,10 +156,11 @@ export async function buildFixtures(now: Date): Promise<Store> {
       outcome: a.decided?.outcome ?? null, receipt: a.decided?.receipt ?? null, owner_note: null,
     });
     if (a.decided) {
+      const hash = await actionHash(a.type, a.params);
       const event: AuditEvent = {
-        id: `audit-${a.id}`, at: at(created + 5 * MINUTE), actor: 'owner', action: `action.${a.type}`,
+        id: `audit-${a.id}`, at: at(created + 5 * MINUTE), actor: 'owner', action: a.type,
         proposal_id: null, action_proposal_id: a.id, record_ids: a.about ? [a.about] : [],
-        outcome: a.decided.outcome, content_hash: null, reason: null, receipt: a.decided.receipt,
+        outcome: a.decided.outcome, content_hash: hash, reason: a.decided.error ?? null, receipt: a.decided.receipt,
       };
       store.audit.push(event);
     }
@@ -178,7 +179,8 @@ export async function buildFixtures(now: Date): Promise<Store> {
   await addAction({ id: 'action-5', type: 'email.send',
     params: { to: '[LAB ADDRESS]', subject: 'Earlier request', body: '[MESSAGE TEXT]' },
     origin: 'rule', rationale: 'Send the earlier request.', about: 'matter-2', createdMinutesAgo: 900,
-    decided: { outcome: 'failed', receipt: { error: 'the mail provider refused the connection' } } });
+    decided: { outcome: 'failed', error: 'the mail provider refused the connection',
+      receipt: { provider: 'stand-in', response: 'connection refused' } } });
 
   return store;
 }

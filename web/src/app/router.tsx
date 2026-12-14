@@ -11,12 +11,18 @@ function subscribe(onChange: () => void): () => void {
   }
 }
 
+/** A trailing slash names the same place: /today/ is /today. */
+function currentPath(): string {
+  const path = window.location.pathname
+  return path.length > 1 && path.endsWith('/') ? path.replace(/\/+$/, '') || '/' : path
+}
+
 export function useRoute(): string {
-  return useSyncExternalStore(subscribe, () => window.location.pathname)
+  return useSyncExternalStore(subscribe, currentPath)
 }
 
 export function navigate(path: string): void {
-  if (path === window.location.pathname) return
+  if (path === currentPath()) return
   window.history.pushState({}, '', path)
   window.dispatchEvent(new Event(ROUTE_EVENT))
 }

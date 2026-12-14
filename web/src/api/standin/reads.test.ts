@@ -96,6 +96,27 @@ describe('stand-in reads', () => {
     expect(audit.map((a) => a.at)).toEqual([...audit.map((a) => a.at)].sort().reverse());
   });
 
+  it('fixture audit events match what approveAction writes', async () => {
+    const api = await makeApi();
+    const actions = await api.listActionProposals();
+    const audit = await api.getAudit();
+    for (const id of ['action-4', 'action-5']) {
+      const action = actions.find((a) => a.id === id)!;
+      const ev = audit.find((e) => e.action_proposal_id === id)!;
+      expect(ev.action).toBe(action.action_type);
+      expect(ev.content_hash).toBe(action.action_hash);
+    }
+  });
+
+  it('fixture failed action keeps the error text in reason and the provider response in receipt', async () => {
+    const api = await makeApi();
+    const ev = (await api.getAudit()).find((e) => e.action_proposal_id === 'action-5')!;
+    expect(ev.outcome).toBe('failed');
+    expect(ev.reason).toBe('the mail provider refused the connection');
+    expect(ev.receipt).toMatchObject({ provider: 'stand-in' });
+    expect(JSON.stringify(ev.receipt)).not.toContain(ev.reason!);
+  });
+
   it('keeps every fixture string free of @ outside bracketed placeholders', async () => {
     const api = await makeApi();
     const everything = [

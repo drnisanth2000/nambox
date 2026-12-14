@@ -48,6 +48,8 @@ export function AppFrame() {
   const route = useRoute()
   const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(window.localStorage))
   const narrow = useNarrow()
+  // Session only: below 900px the stored choice is never touched.
+  const [expandedWhileNarrow, setExpandedWhileNarrow] = useState(false)
 
   useEffect(() => {
     if (route === '/') replaceRoute('/today')
@@ -67,9 +69,16 @@ export function AppFrame() {
     applyPreferences(next, document.documentElement, matches(DARK))
   }
 
+  const collapsed = narrow ? !expandedWhileNarrow : preferences.sidebarCollapsed
+
+  function toggleCollapsed() {
+    if (narrow) setExpandedWhileNarrow((v) => !v)
+    else change((p) => ({ ...p, sidebarCollapsed: !p.sidebarCollapsed }))
+  }
+
   return (
     <div className={css.frame}>
-      <Sidebar collapsed={preferences.sidebarCollapsed || narrow} preferences={preferences} onPreferences={change} />
+      <Sidebar collapsed={collapsed} preferences={preferences} onPreferences={change} onToggleCollapsed={toggleCollapsed} />
       <main className={css.main}>{route === '/' ? null : <Screen route={route} />}</main>
     </div>
   )

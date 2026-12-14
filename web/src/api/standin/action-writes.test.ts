@@ -79,6 +79,30 @@ describe('action writes', () => {
     expect(done.outcome).toBe('failed');
     const ev = (await api.getAudit()).find((e) => e.action_proposal_id === a.id)!;
     expect(ev.outcome).toBe('failed');
+    expect(ev.reason).toBe('simulated failure');
+    expect(ev.receipt).toMatchObject({ provider: 'stand-in' });
+    expect(JSON.stringify(ev.receipt)).not.toContain('simulated failure');
+  });
+
+  it('a second approval of an action writes a conflicted event', async () => {
+    const { api } = await makeApi();
+    const a = await newAction(api);
+    await api.approveAction(a.id, a.action_hash, 'approve-1');
+    await rejection(api.approveAction(a.id, a.action_hash, 'approve-2'));
+    const events = (await api.getAudit()).filter((e) => e.action_proposal_id === a.id);
+    expect(events.map((e) => e.outcome).sort()).toEqual(['committed', 'conflicted']);
+    expect(events.find((e) => e.outcome === 'conflicted')).toMatchObject({
+      action: 'email.send', reason: 'proposal_not_pending',
+    });
+  });
+
+  it('refusing a decided action writes a conflicted event', async () => {
+    const { api } = await makeApi();
+    const a = await newAction(api);
+    await api.refuseAction(a.id, 'wrong', '', 'refuse-1');
+    await rejection(api.refuseAction(a.id, 'wrong', '', 'refuse-2'));
+    const events = (await api.getAudit()).filter((e) => e.action_proposal_id === a.id);
+    expect(events.map((e) => e.outcome).sort()).toEqual(['conflicted', 'refused']);
   });
 
   it('checks kill switch, then state, then expiry, then hash', async () => {
@@ -108,6 +132,12 @@ describe('action writes', () => {
     expect(ev.outcome).toBe('refused');
     expect(ev.reason).toBe('kill_switch');
     expect((await api.refuseAction(b.id, 'not_now', '  ', 'refuse-1')).state).toBe('refused');
+    const c = await api.createActionProposal('email.send', { ...params, subject: 'C' }, 'Test', 'matter-1', 'create-3');
+    expect(c.state).toBe('pending');
+    const prop = await api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{ record_id: null, kind: 'matter', base_version_id: null, set: { title: 'While on' } }],
+    }, 'create-4');
+    expect(prop.state).toBe('pending');
     const p = (await api.listProposals()).find((x) => x.id === 'proposal-3')!;
     await api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'ap-1');
     const rec = await api.getRecord('matter-2');

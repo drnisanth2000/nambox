@@ -22,6 +22,7 @@ void StandInApi.create({ clock: systemClock }).then((api) => {
       <AppFrame />
     </ApiProvider>,
   )
-}).catch(() => {
-  root.textContent = 'NamBox could not start. Reload the page to try again.'
+}).catch((error: unknown) => {
+  console.error(error)
+  root.textContent = 'NamBox could not start. It needs a secure page (https or localhost). Reload to try again.'
 })

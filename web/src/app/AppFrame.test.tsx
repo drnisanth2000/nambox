@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
@@ -86,6 +86,7 @@ describe('AppFrame', () => {
       </ApiProvider>,
     )
     expect(await screen.findByTestId('kill-switch-unknown')).toBeTruthy()
+    expect(screen.queryByTestId('kill-switch-on')).toBeNull()
     expect(screen.getByRole('link', { name: 'Kill switch (state unknown)' })).toBeTruthy()
   })
 
@@ -98,6 +99,30 @@ describe('AppFrame', () => {
     const saved = window.localStorage.getItem('nambox.ui-preferences') ?? ''
     expect(saved).toContain('"theme":"light"')
     expect(saved).toContain('"sidebarCollapsed":true')
+  })
+
+  it('trailing slash is the same path', async () => {
+    await renderAt('/today/')
+    expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
+  })
+
+  it('below 900px the sidebar starts collapsed and Expand opens it without touching the stored choice', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('max-width'), media: query,
+      addEventListener: () => {}, removeEventListener: () => {},
+    }))
+    try {
+      await renderAt('/today')
+      expect(screen.queryByText('Clinic workspace')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
+      expect(screen.getByText('Clinic workspace')).toBeTruthy()
+      expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
+      expect(screen.queryByText('Clinic workspace')).toBeNull()
+      expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('unknown path shows Not found', async () => {

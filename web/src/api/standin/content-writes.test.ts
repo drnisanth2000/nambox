@@ -68,6 +68,9 @@ describe('content writes', () => {
     const err = await rejection(api.approveProposal(p.id, hashes, 'k2'));
     expect(err.status).toBe(409);
     expect(err.code).toBe('proposal_not_pending');
+    const events = (await api.getAudit()).filter((e) => e.proposal_id === p.id);
+    expect(events.map((e) => e.outcome).sort()).toEqual(['committed', 'conflicted']);
+    expect(events.find((e) => e.outcome === 'conflicted')).toMatchObject({ reason: 'proposal_not_pending' });
   });
 
   it('expired pending proposal is proposal_expired', async () => {
@@ -205,7 +208,24 @@ describe('content writes, review fixes', () => {
       origin: 'owner_edit', rationale: 'x',
       items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { stage: 'sent' } }],
     }, 'k1'));
-    expect(err.facet).toBe('origin');
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('origin_not_allowed');
+  });
+
+  it('createProposal refuses a new record without a kind', async () => {
+    const { api } = await makeApi();
+    const err = await rejection(api.createProposal({
+      origin: 'rule', rationale: 'x', items: [{ record_id: null, base_version_id: null, set: { title: 'x' } }],
+    }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('missing_kind');
+  });
+
+  it('createProposal refuses an empty proposal', async () => {
+    const { api } = await makeApi();
+    const err = await rejection(api.createProposal({ origin: 'rule', rationale: 'x', items: [] }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('empty_proposal');
   });
 
   it('approved version carries exactly the shown content hash and fields', async () => {

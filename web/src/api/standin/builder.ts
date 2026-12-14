@@ -32,7 +32,8 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   let baseHash: string | null = null;
 
   if (intent.record_id === null) {
-    if (!intent.kind) throw new ApiError(422, 'unknown_facet', 'A new record needs a kind', { facet: 'kind' });
+    // PROVISIONAL: missing_kind, 11.8 names no code for a create without a kind
+    if (!intent.kind) throw new ApiError(422, 'missing_kind', 'A new record needs a kind');
     kind = intent.kind;
     recordId = newId(store, kind);
   } else {
@@ -79,6 +80,8 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
 
 /** The five steps of 11.10, minus encryption: resolve, merge, validate, hash, set expiry. Stores nothing. */
 export async function buildProposal(store: Store, intent: ProposalIntent, now: Date): Promise<Proposal> {
+  // PROVISIONAL: empty_proposal, 11.8 names no code for a proposal with no items
+  if (intent.items.length === 0) throw new ApiError(422, 'empty_proposal', 'A proposal needs at least one item');
   const items: ProposalItem[] = [];
   const seen = new Set<string>();
   for (const item of intent.items) {

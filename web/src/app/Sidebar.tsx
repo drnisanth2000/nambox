@@ -57,9 +57,11 @@ export function Sidebar({
   collapsed,
   preferences,
   onPreferences,
+  onToggleCollapsed,
 }: {
   collapsed: boolean
   preferences: UiPreferences
+  onToggleCollapsed: () => void
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
 }) {
   const route = useRoute()
@@ -86,7 +88,7 @@ export function Sidebar({
           type="button"
           aria-label={collapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
           className={css.square}
-          onClick={() => onPreferences((p) => ({ ...p, sidebarCollapsed: !collapsed }))}
+          onClick={onToggleCollapsed}
         >
           <Icon name="collapse" strokeWidth={1.8} />
         </button>
@@ -158,7 +160,7 @@ export function Sidebar({
         </Link>
         <Link to="/settings" aria-label={killLabel} className={`${css.square} ${css.power}`}>
           <Icon name="power" />
-          {kill.status === 'error' ? <span className={css.killDot} data-testid="kill-switch-unknown" /> : null}
+          {kill.status === 'error' ? <span className={`${css.killDot} ${css.killUnknown}`} data-testid="kill-switch-unknown" /> : null}
           {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}
         </Link>
       </div>

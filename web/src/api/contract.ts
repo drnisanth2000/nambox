@@ -83,3 +83,8 @@ export interface NamBoxApi {
   getKillSwitch(): Promise<KillSwitchState>; // PROVISIONAL: kill-switch methods
   setKillSwitch(on: boolean, idempotencyKey: string): Promise<KillSwitchState>; // PROVISIONAL: kill-switch methods
 }
+
+// Compile-time check, both ways: API_METHODS and the interface must name the same methods.
+type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type Assert<T extends true> = T;
+export type ApiMethodsMatchInterface = Assert<Equal<(typeof API_METHODS)[number], keyof NamBoxApi>>;

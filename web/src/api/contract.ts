@@ -65,6 +65,9 @@ export const WRITE_METHODS = [
   'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
 ] as const satisfies readonly (typeof API_METHODS)[number][];
 
+/** Which proposals a list returns: those still waiting for the owner, or every state. */
+export interface ListOptions { include?: 'waiting' | 'all' }
+
 export interface NamBoxApi {
   getAccount(): Promise<Account>; // PROVISIONAL: login design settles the source of the name
   getRegistry(): Promise<Registry>;
@@ -73,15 +76,15 @@ export interface NamBoxApi {
   /** Oldest first. */
   getVersions(id: string): Promise<Version[]>;
   getVersion(id: string, vid: string): Promise<Version>;
-  /** Pending and expires_at > now. */
-  listProposals(): Promise<Proposal[]>;
+  /** Default `waiting`: pending and expires_at > now. `all`: every state, newest first. */
+  listProposals(opts?: ListOptions): Promise<Proposal[]>;
   createProposal(intent: ProposalIntent, idempotencyKey: string): Promise<Proposal>;
   approveProposal(id: string, shownContentHashes: string[], idempotencyKey: string): Promise<Version[]>;
   refuseProposal(id: string, reason: RefusalReason, note: string, idempotencyKey: string): Promise<Proposal>;
   editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, idempotencyKey: string): Promise<Version>;
-  /** Every state, newest first. */
-  listActionProposals(): Promise<ActionProposal[]>; // PROVISIONAL: action methods
+  /** Default `waiting`: pending and expires_at > now. `all`: every state, newest first. */
+  listActionProposals(opts?: ListOptions): Promise<ActionProposal[]>; // PROVISIONAL: action methods
   createActionProposal(actionType: ActionType, params: Record<string, unknown>, rationale: string,
     aboutRecordId: string | null, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods
   approveAction(id: string, shownActionHash: string, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods

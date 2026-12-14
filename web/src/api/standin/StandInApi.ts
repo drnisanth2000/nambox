@@ -1,5 +1,5 @@
 import type {
-  Account, ActionProposal, ActionType, AuditEvent, IntentItem, KillSwitchState, NamBoxApi,
+  Account, ActionProposal, ActionType, AuditEvent, IntentItem, KillSwitchState, ListOptions, NamBoxApi,
   Proposal, ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Version,
 } from '../contract';
 import { systemClock, type Clock } from '../clock';
@@ -99,16 +99,20 @@ export class StandInApi implements NamBoxApi {
     return structuredClone(v);
   }
 
-  async listProposals(): Promise<Proposal[]> {
+  async listProposals(opts: ListOptions = {}): Promise<Proposal[]> {
     const now = this.clock.now().getTime();
+    const waiting = (opts.include ?? 'waiting') === 'waiting';
     return [...this.store.proposals.values()]
-      .filter((p) => p.state === 'pending' && new Date(p.expires_at).getTime() > now)
+      .filter((p) => !waiting || (p.state === 'pending' && new Date(p.expires_at).getTime() > now))
       .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
       .map((p) => structuredClone(p));
   }
 
-  async listActionProposals(): Promise<ActionProposal[]> {
+  async listActionProposals(opts: ListOptions = {}): Promise<ActionProposal[]> {
+    const now = this.clock.now().getTime();
+    const waiting = (opts.include ?? 'waiting') === 'waiting';
     return [...this.store.actionProposals.values()]
+      .filter((a) => !waiting || (a.state === 'pending' && new Date(a.expires_at).getTime() > now))
       .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0))
       .map((p) => structuredClone(p));
   }

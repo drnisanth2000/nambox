@@ -87,7 +87,7 @@ describe('stand-in reads', () => {
 
   it('serves action proposals newest first and an audit newest first', async () => {
     const api = await makeApi();
-    const actions = await api.listActionProposals();
+    const actions = await api.listActionProposals({ include: 'all' });
     expect(actions).toHaveLength(5);
     const times = actions.map((a) => a.created_at);
     expect(times).toEqual([...times].sort().reverse());
@@ -98,7 +98,7 @@ describe('stand-in reads', () => {
 
   it('fixture audit events match what approveAction writes', async () => {
     const api = await makeApi();
-    const actions = await api.listActionProposals();
+    const actions = await api.listActionProposals({ include: 'all' });
     const audit = await api.getAudit();
     for (const id of ['action-4', 'action-5']) {
       const action = actions.find((a) => a.id === id)!;
@@ -125,7 +125,7 @@ describe('stand-in reads', () => {
       (await api.queryRecords({ kinds: ['matter'] })).rows,
       (await api.queryRecords({ kinds: ['inbox_item'] })).rows,
       await api.listProposals(),
-      await api.listActionProposals(),
+      await api.listActionProposals({ include: 'all' }),
       await api.getAudit(),
     ];
     const strings: string[] = [];
@@ -165,5 +165,41 @@ describe('stand-in reads', () => {
     const page = await api.queryRecords({ kinds: ['matter'] });
     expect(page.rows.map((r) => r.id)).not.toContain('matter-1');
     expect((await api.getRecord('matter-1')).current.trashed).toBe(true);
+  });
+});
+
+describe('waiting lists match', () => {
+  it('listProposals defaults to waiting and include all returns every state, newest first', async () => {
+    const api = await makeApi();
+    const waiting = await api.listProposals();
+    expect(waiting.map((p) => p.id).sort()).toEqual(['proposal-1', 'proposal-2', 'proposal-3']);
+    expect((await api.listProposals({ include: 'waiting' })).map((p) => p.id)).toEqual(waiting.map((p) => p.id));
+    await api.refuseProposal('proposal-1', 'wrong', '', 'k1');
+    const all = await api.listProposals({ include: 'all' });
+    expect(all).toHaveLength(4);
+    expect(all.map((p) => p.state).sort()).toEqual(['pending', 'pending', 'pending', 'refused']);
+    const times = all.map((p) => p.created_at);
+    expect(times).toEqual([...times].sort().reverse());
+  });
+
+  it('listActionProposals defaults to waiting: pending and not expired', async () => {
+    const api = await makeApi();
+    const waiting = await api.listActionProposals();
+    expect(waiting.map((a) => a.id).sort()).toEqual(['action-1', 'action-2', 'action-3']);
+    expect(waiting.every((a) => a.state === 'pending')).toBe(true);
+  });
+
+  it('listActionProposals leaves out a pending action that has expired', async () => {
+    const clock = fixedClock('2026-12-14T09:00:00Z');
+    const api = await StandInApi.create({ clock });
+    clock.advance(25 * 3600 * 1000);
+    expect((await api.listActionProposals()).map((a) => a.id)).toEqual([]);
+  });
+
+  it('listActionProposals with include all returns every state, newest first', async () => {
+    const api = await makeApi();
+    const all = await api.listActionProposals({ include: 'all' });
+    expect(all).toHaveLength(5);
+    expect(all.map((a) => a.id)).toEqual(['action-1', 'action-2', 'action-3', 'action-4', 'action-5']);
   });
 });

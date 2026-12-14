@@ -291,12 +291,10 @@ Supporting rules:
   minute or two of the Mac waking. The server never writes to the Mac; the
   Mac helper connects out to the server with a paired device token, takes
   approved filing jobs, and reports back.
-- **File names:** `yyyy.mm.dd_content-name.pdf`, for example
-  `2026.11.30_axis_statement.pdf` (the owner's convention). The date is the
-  document's own date (statement or invoice date) from the parsed summary,
-  falling back to the mail's date. ISO 8601 writes dates with hyphens
-  (`2026-11-30`); the dotted form sorts the same way and is kept because the
-  owner's folders already use it. One setting switches to hyphens.
+- **File names:** `yyyy-mm-dd_content-name.pdf` (ISO 8601 date), for
+  example `2026-11-30_axis_statement.pdf`. The date is the document's own
+  date (statement or invoice date) from the parsed summary, falling back to
+  the mail's date.
 - **Clean-up rule:** each folder keeps one or two financial years (India's,
   April to March), counted from the date in the file name. **It only ever
   deletes files NamBox itself filed** (each tracked by its filing receipt);
@@ -494,7 +492,7 @@ builder review".
 ## Owner answers after the builder review
 
 - The clean-up deletes only files NamBox itself filed (decision 218).
-- PDFs are named `yyyy.mm.dd_content-name` (decision 217).
+- PDFs are named `yyyy-mm-dd_content-name`, ISO dates with hyphens (decision 217).
 - The "First release" milestone replaces Phases 1 and 2; the order stays
   open to change as needs move (decision 219). AGENTS.md is updated to match.
 

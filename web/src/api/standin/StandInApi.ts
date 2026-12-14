@@ -5,7 +5,7 @@ import type {
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS } from '../contract';
 import { ApiError, NetworkError } from '../errors';
-import { actionHash } from '../hash';
+import { actionHash, canonicalJson, sha256Hex } from '../hash';
 import { buildProposal } from './builder';
 import { buildFixtures } from './fixtures';
 import { runQuery } from './query';
@@ -171,7 +171,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   /** All guards, then all items commit or none do. Everything after the checks is synchronous. */
-  private _commit(id: string, shown: string[]): Version[] {
+  private _commit(id: string, shown: string[], auditHash: string | null): Version[] {
     const { store } = this;
     const p = this._proposalOf(id);
     const now = this.clock.now();
@@ -230,7 +230,7 @@ export class StandInApi implements NamBoxApi {
       // PROVISIONAL: audit action names record.edit and proposal.approve, 11.4 does not list them
       action: p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve',
       proposal_id: p.id, action_proposal_id: null, record_ids: p.items.map((i) => i.record_id),
-      outcome: 'committed', content_hash: p.items.length === 1 ? p.items[0]?.content_hash ?? null : null,
+      outcome: 'committed', content_hash: auditHash,
       reason: null, receipt: null,
     });
     return out;
@@ -270,13 +270,24 @@ export class StandInApi implements NamBoxApi {
     });
   }
 
+  /** One item: that item's hash. Several: the hash of the item hashes in order. Async, so it runs before the sync commit. */
+  private async _decisionHash(p: Proposal): Promise<string | null> {
+    if (p.items.length === 1) return p.items[0]!.content_hash;
+    if (p.items.length === 0) return null;
+    return sha256Hex(canonicalJson(p.items.map((i) => i.content_hash)));
+  }
+
   async approveProposal(id: string, shownContentHashes: string[], key: string): Promise<Version[]> {
-    return this._idempotent(key, async () => structuredClone(this._commit(id, shownContentHashes)));
+    return this._idempotent(key, async () => {
+      const auditHash = await this._decisionHash(this._proposalOf(id));
+      return structuredClone(this._commit(id, shownContentHashes, auditHash));
+    });
   }
 
   async refuseProposal(id: string, reason: RefusalReason, note: string, key: string): Promise<Proposal> {
     return this._idempotent(key, async () => {
       const p = this._proposalOf(id);
+      const auditHash = await this._decisionHash(p);
       if (p.state !== 'pending') {
         this._audit(p, 'conflicted', 'proposal_not_pending', p.items.map((i) => i.record_id));
         throw new ApiError(409, 'proposal_not_pending', `Proposal ${id} is ${p.state}`);
@@ -288,8 +299,7 @@ export class StandInApi implements NamBoxApi {
       this.store.audit.push({
         id: newId(this.store, 'audit'), at, actor: 'owner', action: 'proposal.refuse', proposal_id: p.id,
         action_proposal_id: null, record_ids: p.items.map((i) => i.record_id), outcome: 'refused',
-        content_hash: p.items.length === 1 ? p.items[0]?.content_hash ?? null : null,
-        reason, receipt: null,
+        content_hash: auditHash, reason, receipt: null,
       });
       return structuredClone(p);
     });
@@ -315,7 +325,7 @@ export class StandInApi implements NamBoxApi {
       const item = proposal.items[0]!;
       item.base_content_hash = baseContentHash;
       this.store.proposals.set(proposal.id, proposal);
-      const version = this._commit(proposal.id, [item.content_hash])[0]!;
+      const version = this._commit(proposal.id, [item.content_hash], item.content_hash)[0]!;
       return structuredClone(version);
     });
   }

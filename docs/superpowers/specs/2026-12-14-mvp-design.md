@@ -244,11 +244,18 @@ server except one step:
    list, urgency, tone, spam or useful, and a confidence for each. For
    patient case questions and reply drafts, free text is allowed in a
    separate field.
-6. **Validate.** Any answer outside the allowed list is discarded. Output is
-   schema-checked (106).
+6. **Validate.** Output is schema-checked (106). An answer outside the
+   owner's lists (a new tag, a new folder) is **kept and shown** on the card
+   as "new suggestion, not in your list". The owner may accept it, which adds
+   it to the list, or ignore it. It never acts on its own: anything that
+   sends, deletes or files still needs approval (owner, round 97).
 7. **Decode.** Codes in the answer are turned back into names on the server.
-   A code that does not match the request's codebook means nothing is
-   proposed and the mail goes to the owner.
+   A code that does not match the request's codebook goes **to the owner**:
+   the card shows what was sent (in codes), what came back, and the code
+   that did not match. The owner either picks the name it should map to
+   (recorded, so matching improves) or marks it as made up by the AI, and
+   may send the mail to a different model for a second try. Each case is
+   logged for the codebook paper (owner, round 97).
 8. **Propose.** The suggestion joins the rules' and patterns' suggestions in
    the order of §4, and the owner decides.
 9. **Record.** For every mail: the exact outgoing request, the AI's answer,
@@ -302,7 +309,17 @@ Supporting rules:
   workspace tags.
 - **Trash and delete forever:** the approval card says plainly whether the
   mail can be recovered. Delete forever is never batched: one mail, one
-  approval. A deleted mail leaves a tombstone record and an audit event
+  approval.
+- **Clean-up list** (owner, round 97): one screen lists the mails NamBox
+  proposes to bin — spam, newsletters, promotions, old notifications — with
+  sender, subject, date and a tick box each, ticked by default.
+  - One approval moves every ticked mail to **Gmail Trash, never deletes
+    forever**. The approval binds exactly the list shown (its hash); mail
+    that arrives meanwhile is not swept in.
+  - The card says Trash keeps mail for 30 days. Each mail gets its own
+    receipt, and the batch can be undone from NamBox while still in Trash.
+  - Senders the owner keeps unticking stop being suggested; a sender always
+    binned gets an "always clean up" rule offered. A deleted mail leaves a tombstone record and an audit event
   without its content.
 - **Kill switch** (178) blocks approval of every action proposal; refusals and
   the owner's own edits keep working.
@@ -332,6 +349,9 @@ Supporting rules:
   - if filing fails, the delete never runs; the card comes back as
     "filing failed — mail kept", and the attachment stays in Gmail for a
     retry.
+- **Unlocking stays on the Mac for the first release** (owner, round 97).
+  Unlocked PDFs are not sent to the server to be processed while the laptop
+  is closed; that, and PDF passwords on the server, are later steps (192).
 - **While the Mac is off** approved filings wait in a queue and run within a
   minute or two of the Mac waking. The server never writes to the Mac; the
   Mac helper connects out to the server with a paired device token, takes
@@ -391,13 +411,14 @@ Supporting rules:
 - **Docker compose project** on the Oracle server: NamBox server, Postgres 17,
   Presidio (its own Python container, reachable only from the NamBox server),
   `cloudflared`. Own network, own volumes, nothing on a public port.
-- **Memory budget** on 2 Arm cores and 12 GB shared with CloudPanel, MySQL,
-  Hermes, n8n and agentes.chat: NamBox server 1 GB, Postgres 1.5 GB, Presidio
-  1.5 GB, `cloudflared` 128 MB — a hard limit of about 4 GB for the whole
-  set, so neither side can starve the other. Presidio uses the medium spaCy
-  English model, not the large one, to stay inside its share. Every image
-  must be built for Arm64; the first hosting task checks that, and measures
-  the other apps' real use before setting the limits.
+- **Memory budget: as little as possible** (owner, round 97; the server may
+  have 12 GB or as little as 5 GB, shared with CloudPanel, MySQL, Hermes,
+  n8n and agentes.chat). Target about 2 GB for the whole set: NamBox server
+  512 MB, Postgres 512 MB, Presidio about 700 MB with the small spaCy English
+  model, `cloudflared` 64 MB. If memory is tight, Presidio starts on demand
+  only when a mail needs it. Every image must be built for Arm64; the first
+  hosting task checks that and measures the server's real memory and the
+  other apps' use before setting the limits.
 - **Access:** Cloudflare Tunnel to a NamBox subdomain, with a Cloudflare
   Access login in front. Behind it, NamBox's own login with a passkey (Touch
   ID, Face ID), per brief §2.

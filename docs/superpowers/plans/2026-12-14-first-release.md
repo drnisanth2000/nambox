@@ -20,6 +20,9 @@ of switching NamBox on, and no new PDFs in Downloads.
 
 ## How this plan is used
 
+- **42 tickets:** Start (S1–S2) plus six build streams (A1–A7, B1–B6,
+  C1–C9, D1–D6, E1–E8, F1–F4).
+
 - **One ticket = one issue = one branch = one pull request.** The issue copies
   the ticket below into the Task contract template.
 - **Every ticket has a concrete check.** The check is a command that must pass
@@ -81,23 +84,27 @@ These repeat AGENTS.md and the spec; a reviewer checks each one.
 | C — Codebook, AI and the study | C1–C9 | C1 after A1 |
 | D — Mac app and PDFs | D1–D6 | D1 now |
 | E — Screens | E1–E8 | E1 after A7 |
-| F — Hosting | F1–F4 | F1 now (owner part) |
+| F — Hosting | F1–F4 | F1 after A1 (owner measures now) |
 
 ### Suggested waves (four agents)
 
 | Wave | Agent 1 | Agent 2 | Agent 3 | Agent 4 |
 | --- | --- | --- | --- | --- |
-| 1 | A1 server scaffold | A7 contract extension (web) | D1 Mac shell | S1 + S2, F1 |
-| 2 | A2 database | C1 gate | C2 Presidio + encoder | E1 Today |
-| 3 | A3 proposals | C3 leak check | C4 patient case question | E2 Inbox |
-| 4 | A4 HTTP API | B1 mail import | C6 rules | E3 approval cards |
-| 5 | A5 passkey login | B2 live mail | C5 OpenRouter | D2 pairing |
-| 6 | A6 secrets | B3 Gmail changes | C7 study | D3 PDF proposals |
-| 7 | F2 tunnel | B4 sending | C8 budgets | D4 filing |
-| 8 | F3 backups | B5 clean-up | C9 model test | D5 folder clean-up |
-| 9 | F4 go-live | B6 tag ↔ label | E5–E8 | D6 hand-off |
+| 1 | A1 server scaffold | A7 contract extension (web) | D1 Mac shell | S1 + S2 |
+| 2 | A2 database | C1 gate | C2 Presidio + encoder | F1 compose file |
+| 3 | A3 proposals | A6 secrets | C3 leak check | E1 Today |
+| 4 | A4 HTTP API | C4 patient case question | C6 rules | E2 Inbox |
+| 5 | A5 passkey login | B1 mail import | C5 OpenRouter | E3 approval cards |
+| 6 | D2 pairing | B2 live mail | C7 study | B3 Gmail changes |
+| 7 | D3 PDF proposals | B4 sending | C8 budgets | E4 Outbox |
+| 8 | D4 filing | B5 clean-up | C9 model test | B6 tag ↔ label |
+| 9 | D5 folder clean-up | F2 tunnel + Arm64 images | F3 backups | E5 Clean-up list |
+| 10 | D6 hand-off | E6 Rules | E7 Settings | E8 First-run setup |
+| 11 | F4 go-live (owner) | | | |
 
-E4 (Outbox) fits wherever an agent is free after B3.
+Every ticket in a wave has all of its *Depends on* tickets in earlier waves.
+If a dependency has not merged yet, the ticket waits; the table is a guide,
+the *Depends on* line is the rule.
 
 ---
 
@@ -118,8 +125,12 @@ E4 (Outbox) fits wherever an agent is free after B3.
   row may be written.
 - **Size:** Tiny. **Depends on:** nothing.
 - **In scope:** `STATUS.md` only.
-- **Check:** `grep -q "Telemetry" STATUS.md`; the owner reads it and agrees
-  in the pull request.
+- **Also states the analysis rule:** results are read as a series by
+  blocks of 100 mails, and no curve is fitted until there are five blocks.
+- **Must merge before A2:** the brief puts this entry between the telemetry
+  schema and week zero.
+- **Check:** `grep -q "Telemetry" STATUS.md && grep -q "blocks of 100" STATUS.md`;
+  the owner reads it and agrees in the pull request.
 - **Brief:** telemetry schema, "Still owed before the first row".
 
 ---
@@ -141,7 +152,7 @@ E4 (Outbox) fits wherever an agent is free after B3.
   of §11.1, §11.4 and §11.5. The app connects as a role without RLS bypass and
   sets the tenant per transaction. The telemetry schema exists, append-only
   with its one allowed update (object id to null).
-- **Size:** Several sessions. **Depends on:** A1.
+- **Size:** Several sessions. **Depends on:** A1, S2.
 - **In scope:** `server/src/db/`, `server/drizzle/`.
 - **Check:** `npm test -- db` passes, including:
   - tenant B cannot read or write tenant A's rows;
@@ -162,6 +173,8 @@ E4 (Outbox) fits wherever an agent is free after B3.
   (`cd web && npm test`) and the server (`cd server && npm test -- contract`).
   Includes: lost response then retry writes once; expired-but-pending refused;
   one moved record fails a three-item batch; kill switch on still refuses.
+- **Keep provisional:** the stand-in's `// PROVISIONAL:` comments carry over,
+  including the five-key content hash, which the brief has not settled.
 
 ### A4. The §11.7 API over HTTP, and the web client on it
 - **Outcome:** the server serves the §11.7 API and the built web client at one
@@ -266,7 +279,9 @@ the owner.
 - **Size:** One session. **Depends on:** B3.
 - **Check:** `npm test -- mail/cleanup` passes: a mail that arrives after the
   list was shown is not moved; one failure does not stop the rest; undo needs
-  its own approval; the kill switch blocks both.
+  its own approval; the kill switch blocks both; a sender always left ticked
+  gets an "always clean up" rule offered; a sender the owner keeps unticking
+  stops being suggested.
 
 ### B6. Workspace tags and Gmail labels
 - **Outcome:** the owner's tag click commits the tag at once (`owner_edit`)
@@ -290,7 +305,7 @@ synthetic patient mails written for tests (no real case, ever).
 - **In scope:** `server/src/ai/gate/`, test fixtures.
 - **Check:** `npm test -- ai/gate` passes on at least 60 synthetic mails
   (20 each kind); every patient fixture is caught (no patient mail classed as
-  ordinary).
+  ordinary), and every unsure fixture is treated as patient.
 
 ### C2. Presidio and the encoder
 - **Outcome:** a Presidio container with Indian ID detectors (PAN, GSTIN,
@@ -336,6 +351,9 @@ synthetic patient mails written for tests (no real case, ever).
   zero-retention flag → nothing sent; malformed answer → no suggestion;
   unknown code → owner card; second try re-runs the leak check. No test calls
   the real OpenRouter.
+- **No lasting code map:** after a request ends, nothing stored maps a code
+  to a real name. The decoder may remember spellings (`org 1` for `ORG_1`).
+  A test checks the stored tables after a request for any code-to-name link.
 
 ### C6. Rules, patterns and learning
 - **Outcome:** suggestions follow the order of authority (owner rule, learned
@@ -357,15 +375,20 @@ synthetic patient mails written for tests (no real case, ever).
 - **Size:** Several sessions. **Depends on:** C5, C6, S2.
 - **In scope:** `server/src/study/`, telemetry writes.
 - **Check:** `npm test -- study` passes: over 10,000 simulated mails the
-  hidden share is 10% ± 1% and left/right is 50% ± 1%; a hidden mail shows
+  hidden share is 10% ± 2% and left/right is 50% ± 2%; a hidden mail shows
   nothing before the decision; telemetry rows hold no mail text; mail 1,001
-  is not in the study.
+  is not in the study; a mail arriving after 6 months is not in the study;
+  the day-30, day-60 and day-90 looks never end the study.
+  The share tests use a fixed random seed and a ±2% band, so they never fail
+  by chance.
 
 ### C8. AI budgets
 - **Outcome:** $50 ordinary and $50 study budgets, warning at 80%. Only the
   budget at its limit pauses; its calls wait, logged; the owner is asked on
   Today; declining pauses until next month; skipped study calls are protocol
-  deviations; at month start paused calls run in arrival order.
+  deviations; at month start paused calls run in arrival order. A second
+  model try counts toward the budget. A study call still unsent when the
+  study window ends is a protocol deviation, like a declined one.
 - **Size:** One session. **Depends on:** C7.
 - **Check:** `npm test -- study/budget` passes, covering each bullet above.
 
@@ -389,8 +412,9 @@ synthetic patient mails written for tests (no real case, ever).
 - **Size:** One session. **Depends on:** nothing.
 - **In scope:** `mac/`.
 - **Packages:** `electron`, `electron-builder`.
-- **Check:** `cd mac && npm test` passes; CI builds an unsigned `.dmg` for
-  Apple silicon as an artifact; the owner opens it with right-click → Open.
+- **Check:** `cd mac && npm test` passes on Ubuntu CI. The unsigned `.dmg`
+  for Apple silicon is built on a macOS runner (a separate CI job), or by the
+  owner on the Mac; the owner opens it with right-click → Open.
 
 ### D2. Pairing and the helper's job channel
 - **Outcome:** first-run pairs the Mac once; the device token and the
@@ -413,7 +437,9 @@ synthetic patient mails written for tests (no real case, ever).
 - **Packages:** `pdfjs-dist`.
 - **Check:** `npm test -- pdf` passes: synthetic statements give the right
   date and name; Downloads is never proposed; a password PDF gets a card
-  marked "date set after unlock".
+  marked "date set after unlock"; import stores only the file's name, size
+  and type; the summary step fetches the bytes from Gmail for that one parse
+  and a test proves they are not kept.
 
 ### D4. Filing on the Mac
 - **Outcome:** the helper saves the approved PDF, checks the written file's
@@ -424,7 +450,8 @@ synthetic patient mails written for tests (no real case, ever).
 - **Size:** Several sessions. **Depends on:** D2, D3, B3.
 - **Check:** tests in `mac/` and `server/` pass: hash mismatch → failed
   receipt and no delete; Mac offline → job waits; folder mismatch after
-  unlock → nothing saved, new proposal.
+  unlock → nothing saved, new proposal; an unlocked PDF is never uploaded to
+  the server (a test watches the helper's outgoing calls).
 
 ### D5. Folder clean-up rule
 - **Outcome:** each folder keeps one or two Indian financial years (April to
@@ -483,17 +510,18 @@ files; the owner runs them on the server.
   Postgres 17, Presidio and `cloudflared` on their own network, no public
   ports, with memory limits summing to about 2 GB; Presidio starts on demand
   with one instance and one queue.
-- **Size:** One session. **Depends on:** A1.
-- **Check:** `docker compose -f deploy/compose.yml config` passes; CI builds
-  every image for `linux/arm64`; a test proves two bursts of mail start only
-  one Presidio.
+- **Size:** One session. **Depends on:** A1 (the owner's measuring can
+  happen any time).
+- **Check:** `docker compose -f deploy/compose.yml config` passes; a test
+  proves two bursts of mail start only one Presidio. Building the images for
+  Arm64 is checked in F2, once the server (A1) and Presidio (C2) images exist.
 
 ### F2. Cloudflare tunnel, Access and the vault key
 - **Outcome:** a runbook in `deploy/README.md`: the tunnel to a NamBox
   subdomain, Cloudflare Access in front, a service token for the Mac helper
   only, and the encryption key read from Oracle's vault at start-up.
-- **Size:** One session. **Depends on:** F1, A6.
-- **Check:** the owner follows the runbook; the NamBox address asks for the
+- **Size:** One session. **Depends on:** F1, A6, C2.
+- **Check:** CI builds every image for `linux/arm64`; the owner follows the runbook; the NamBox address asks for the
   Cloudflare login and then the passkey; the helper's endpoints refuse a
   browser without the service token.
 - **Stop and ask:** deployment and security; the owner does the server steps.
@@ -510,7 +538,9 @@ files; the owner runs them on the server.
 - **Outcome:** the owner switches NamBox on with the real mailbox: first-run
   setup, import of the unread mail, first approvals.
 - **Size:** One session. **Depends on:** everything above that the owner wants
-  in the first day (at least A1–A6, B1–B4, C1–C6, E1–E3, E8, F1–F3).
+  in the first day (at least A1–A6, B1–B4, C1–C8, E1–E3, E8, F1–F3). The
+  study (C7, C8) is on from day one (row 228), so the starting unread pile
+  enters it.
 - **Check:** the owner sees the starting count on Today, approves one archive
   and sees it in Gmail, and one mail stays unread in Gmail until approved.
 
@@ -520,5 +550,5 @@ files; the owner runs them on the server.
 
 1. **Testing mail — decided (owner, 2026-12-14):** B-stream tests use a
    pretend mailbox written in the tests, with made-up mails. No new tool.
-2. **Issues now or after this plan is approved?** Recommended: after, so the
-   tickets match the approved plan.
+2. **Issues — decided (owner, 2026-12-14):** created after this plan is
+   approved, in the First release milestone, 42 in all.

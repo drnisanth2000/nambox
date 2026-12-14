@@ -292,12 +292,15 @@ Supporting rules:
   80%. During the study the AI is asked about every mail; those calls are
   charged to a separate study budget of $50 a month, outside that cap. When either budget is reached, NamBox asks the owner whether to spend
   more and acts on the answer:
-  - while the question waits, ordinary AI pauses (rules and the owner carry
-    on) and affected study calls pause too, each logged as "waiting for the
-    budget answer";
-  - if the owner declines, ordinary AI stays paused until the next month;
-    each study call skipped is a protocol deviation, reported as it
-    happened and never back-filled;
+  - **only the budget that reached its limit pauses.** The other keeps
+    running: a study budget at its limit never pauses ordinary AI, and an
+    ordinary budget at its limit never pauses study calls;
+  - while the question waits, the calls charged to that budget pause (rules
+    and the owner carry on); paused study calls are each logged as "waiting
+    for the budget answer";
+  - if the owner declines, that budget stays paused until the next month.
+    Each study call skipped is a protocol deviation, reported as it happened
+    and never back-filled;
   - an unanswered question stays on Today. At the start of a new month the
     budget resets, the question closes, and paused calls run in the order
     they arrived. A study call still unsent when the study window ends is

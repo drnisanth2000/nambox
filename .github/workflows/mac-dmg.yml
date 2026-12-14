@@ -1,0 +1,38 @@
+name: mac disk image
+# Builds the unsigned Apple-silicon .dmg on a macOS runner (D1), only when the Mac app changes.
+# The owner downloads it from the run's artifacts and opens it with right-click → Open.
+on:
+  pull_request:
+    paths: ["mac/**", ".github/workflows/mac-dmg.yml"]
+  push:
+    branches: [main]
+    paths: ["mac/**", ".github/workflows/mac-dmg.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dmg:
+    name: unsigned dmg (Apple silicon)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mac
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: mac/.nvmrc
+          cache: npm
+          cache-dependency-path: mac/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist
+      - name: one dmg was built
+        run: ls dist/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NamBox-mac-arm64-dmg
+          path: mac/dist/*.dmg
+          retention-days: 14

@@ -1,0 +1,44 @@
+{
+  "name": "nambox-mac",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NamBox for Mac: an unsigned Electron shell that loads the NamBox web client",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test",
+    "dist": "electron-builder --mac dmg --arm64 --publish never"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "build": {
+    "appId": "app.nambox.mac",
+    "productName": "NamBox",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "identity": null
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

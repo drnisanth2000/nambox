@@ -84,6 +84,8 @@ resolve it yourself.
    say what they are. No machine ids in anything a person reads.
 5. **One task, one branch, one pull request.** Branch from the latest
    `origin/main`. Never push to `main`. Never merge your own pull request.
+   Exception (234): Tiny, related tickets (decision records, short notes,
+   small doc fixes) may share one pull request that closes each of them.
 6. **Stop and ask** on: a dependency or stack change, a schema or security
    boundary change, anything destructive, deployment, or a product question
    the brief leaves Open.
@@ -113,6 +115,8 @@ resolve it yourself.
 3. Branch from the latest `origin/main`, one branch per issue. `main` is
    protected: pull request only, no force-push.
 4. Open a pull request that says `Closes #<issue>` and fills in the template.
+   Open it as a **draft** and follow the review routine in
+   `docs/cloud-development.md` (234).
 5. The AI reviewers comment on every push (see below). Answer **every**
    comment: fix it, or reply why not. All conversations must be resolved
    before merge.

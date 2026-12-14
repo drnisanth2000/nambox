@@ -32,12 +32,39 @@ for all of them are in `AGENTS.md` under "Review guidelines".
 
 | Reviewer | When it runs | Config in this repo | Owner sets up once |
 |---|---|---|---|
-| CodeRabbit | every push to a PR | `.coderabbit.yaml` | install the CodeRabbit GitHub app on `nambox` (free for public repos) |
+| CodeRabbit | once, when a PR is marked ready; ask again with `@coderabbitai review` | `.coderabbit.yaml` | install the CodeRabbit GitHub app on `nambox` (free plan, 233) |
 | Codex | when a PR opens; ask again with `@codex review` | reads `AGENTS.md` review guidelines | turn on code review for `nambox` in Codex settings |
 | Cursor Bugbot | every push to a PR | `.cursor/BUGBOT.md` | turn on Bugbot for `nambox` in the Cursor dashboard (paid plan) |
 | Gemini Code Assist | when a PR opens; ask again with `/gemini review` | `.gemini/config.yaml`, `.gemini/styleguide.md` | install the Gemini Code Assist GitHub app on `nambox` |
 | Grok Build | by the builder, before opening a PR | reads `AGENTS.md` | none; it has no GitHub app, so it runs locally |
 | Antigravity | as a builder that applies review comments, not as a PR bot | reads `GEMINI.md` → `AGENTS.md` | none |
+
+## Review routine (decision 234)
+
+CodeRabbit's free plan gives this repository about one pull request review an
+hour (233), and every re-review uses one. So the free reviewers go first and
+CodeRabbit reviews each pull request once.
+
+1. **Build in draft.** Open every pull request as a draft. CodeRabbit skips
+   drafts, so pushes while building cost nothing.
+2. **Free checks first.** Tests, types and build pass; then the builder's own
+   review (Claude `/code-review`), Codex and Gemini. On the owner's Mac the
+   CodeRabbit CLI (`coderabbit review`) or VS Code extension may run too; it is
+   not used in cloud sessions, because its key would have to live inside the
+   session.
+3. **Batch the tiny ones.** Tiny, related tickets (decision records, short
+   notes, small doc fixes) share one pull request that closes each issue.
+   Larger work stays one ticket per pull request.
+4. **One CodeRabbit review.** Mark the pull request ready for review;
+   CodeRabbit reviews it once. Later pushes are not reviewed automatically.
+5. **Fixes in one push.** Answer every comment and push all fixes together.
+   Ask `@coderabbitai review` again only after a Major or Critical finding;
+   for smaller ones, the builder's review or Codex checks the fix.
+6. **Take turns.** When several pull requests wait, the oldest ready one is
+   reviewed first. The owner merges only after its review is handled.
+
+Paying per review (about $1 per 25 files) stays an option if waiting slows the
+build (233).
 
 CI (`.github/workflows/checks.yml`) runs a secret scan and checks the
 generated screens match their sources. Once product code exists it also runs

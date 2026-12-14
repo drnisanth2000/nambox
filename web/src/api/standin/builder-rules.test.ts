@@ -160,3 +160,19 @@ describe('set and unset the same key', () => {
     expect(err.facet).toBe('next_step');
   });
 });
+
+describe('imports', () => {
+  it('never create a proposal', async () => {
+    const api = await makeApi();
+    const before = (await api.listProposals({ include: 'all' })).length;
+    const err = await rejection(api.createProposal({
+      // Not a ProposalOrigin any more: a caller from outside the types may still send it.
+      origin: 'import' as never, rationale: 'x',
+      items: [{ record_id: null, kind: 'matter', base_version_id: null, set: { title: 'From a file' } }],
+    }, 'k1'));
+    expect(err.status).toBe(422);
+    expect(err.code).toBe('origin_not_allowed');
+    expect(err.message).toBe('Imports come in as an import job, not a proposal');
+    expect((await api.listProposals({ include: 'all' })).length).toBe(before);
+  });
+});

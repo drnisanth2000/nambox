@@ -165,6 +165,10 @@ export class StandInApi implements NamBoxApi {
         // PROVISIONAL: owner_edit refusal in createProposal, 11.8 names no code (422 origin_not_allowed)
         throw new ApiError(422, 'origin_not_allowed', 'Only an owner edit may use this origin');
       }
+      // PROVISIONAL: imports are an import job with its own approval, not a proposal (decision 167)
+      if ((intent.origin as string) === 'import') {
+        throw new ApiError(422, 'origin_not_allowed', 'Imports come in as an import job, not a proposal');
+      }
       const proposal = await buildProposal(this.store, intent, this.clock.now());
       this.store.proposals.set(proposal.id, proposal);
       return structuredClone(proposal);

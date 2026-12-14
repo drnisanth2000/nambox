@@ -17,7 +17,7 @@ export interface Version { id: string; record_id: string; seq: number; parent_ve
   created_by: string; source: 'create' | 'approval' | 'owner_edit' }
 export interface RecordView { id: string; kind: string; current: Version }
 export type ProposalState = 'pending' | 'approved' | 'refused' | 'superseded' | 'expired';
-export type ProposalOrigin = 'rule' | 'agent' | 'import' | 'owner_edit' | 'revert';
+export type ProposalOrigin = 'rule' | 'agent' | 'owner_edit' | 'revert';
 // `body` and `trashed` appear in `changes` as pseudo-facets when they change.
 export interface FacetChange { facet: string; old: unknown; new: unknown }
 export interface ProposalItem { record_id: string; kind: string; base_version_id: string | null;

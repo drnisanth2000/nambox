@@ -175,7 +175,10 @@ export interface NamBoxApi {
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, idempotencyKey: string): Promise<Version>;
   /** Default `waiting`: pending and expires_at > now. `all`: every state, newest first. */
   listActionProposals(opts?: ListOptions): Promise<ActionProposal[]>; // PROVISIONAL: action methods
-  createActionProposal(actionType: ActionType, params: Record<string, unknown>, rationale: string,
+  /** First-release actions take their typed parameters; earlier action types keep the open shape. */
+  createActionProposal<T extends FirstReleaseActionType>(actionType: T, params: ActionParamsByType[T], rationale: string,
+    aboutRecordId: string | null, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods
+  createActionProposal(actionType: LegacyActionType, params: Record<string, unknown>, rationale: string,
     aboutRecordId: string | null, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods
   approveAction(id: string, shownActionHash: string, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods
   refuseAction(id: string, reason: RefusalReason, note: string, idempotencyKey: string): Promise<ActionProposal>; // PROVISIONAL: action methods

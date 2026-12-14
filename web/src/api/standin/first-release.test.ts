@@ -1,9 +1,14 @@
 // Tests for A7: the first-release action types and the stand-in's new methods. Synthetic data only.
 import { describe, expect, it } from 'vitest';
 import { fixedClock } from '../clock';
-import type { ActionType } from '../contract';
+import type { ActionProposal, ActionType } from '../contract';
 import { ApiError } from '../errors';
 import { StandInApi } from './StandInApi';
+
+/** The open call shape, for tests that send deliberately wrong parameters past the typed signature. */
+type RawCreate = (type: string, params: Record<string, unknown>, rationale: string, about: string | null,
+  key: string) => Promise<ActionProposal>;
+const raw = (api: StandInApi) => ({ createActionProposal: api.createActionProposal.bind(api) as unknown as RawCreate });
 
 async function makeApi() {
   return StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
@@ -32,7 +37,7 @@ const VALID: Record<Exclude<ActionType, 'browser.open' | 'email.send' | 'archive
   'mail.mark_unread': { mail_id: 'mail-1' },
   'mail.save_draft': { mail_id: null, ...out },
   'mail.trash': { mail_id: 'mail-1' },
-  'mail.delete_forever': { mail_id: 'mail-1', after_action_id: 'action-9' },
+  'mail.delete_forever': { mail_id: 'mail-1' },
   'mail.trash_batch': { mail_ids: ['mail-3', 'mail-2'] },
   'mail.untrash_batch': { mail_ids: ['mail-3'], undoes_action_id: 'action-9' },
   'pdf.file': { mail_id: 'mail-1', attachment_name: 'statement.pdf', attachment_hash: 'abc123',
@@ -45,13 +50,13 @@ const VALID: Record<Exclude<ActionType, 'browser.open' | 'email.send' | 'archive
 describe('first-release action types', () => {
   it.each(Object.entries(VALID))('%s accepts its parameters', async (type, params) => {
     const api = await makeApi();
-    const a = await api.createActionProposal(type as ActionType, params, 'Test', 'mail-1', `k-${type}`);
+    const a = await raw(api).createActionProposal(type, params, 'Test', 'mail-1', `k-${type}`);
     expect(a.state).toBe('pending');
   });
 
   it.each(Object.entries(VALID))('%s refuses an unknown parameter', async (type, params) => {
     const api = await makeApi();
-    const e = await rejection(api.createActionProposal(type as ActionType, { ...params, extra: 1 }, 'Test', null, 'k'));
+    const e = await rejection(raw(api).createActionProposal(type, { ...params, extra: 1 }, 'Test', null, 'k'));
     expect(e).toMatchObject({ status: 422, code: 'invalid_params' });
   });
 
@@ -59,23 +64,23 @@ describe('first-release action types', () => {
     const api = await makeApi();
     const first = Object.keys(params)[0]!;
     const { [first]: _dropped, ...rest } = params;
-    const e = await rejection(api.createActionProposal(type as ActionType, rest, 'Test', null, 'k'));
+    const e = await rejection(raw(api).createActionProposal(type, rest, 'Test', null, 'k'));
     expect(e.code).toBe('invalid_params');
   });
 
   it('delete forever refuses more than one mail', async () => {
     const api = await makeApi();
     for (const params of [{ mail_ids: ['mail-1', 'mail-2'] }, { mail_id: ['mail-1', 'mail-2'] }]) {
-      const e = await rejection(api.createActionProposal('mail.delete_forever', params, 'Test', null, JSON.stringify(params)));
+      const e = await rejection(raw(api).createActionProposal('mail.delete_forever', params, 'Test', null, JSON.stringify(params)));
       expect(e.code).toBe('invalid_params');
     }
   });
 
   it('batch Trash hashes exactly the ticked mails, in any order', async () => {
     const api = await makeApi();
-    const a = await api.createActionProposal('mail.trash_batch', { mail_ids: ['mail-3', 'mail-2'] }, 'Clean up', null, 'a');
-    const b = await api.createActionProposal('mail.trash_batch', { mail_ids: ['mail-2', 'mail-3'] }, 'Clean up', null, 'b');
-    const c = await api.createActionProposal('mail.trash_batch', { mail_ids: ['mail-2', 'mail-3', 'mail-1'] }, 'Clean up', null, 'c');
+    const a = await raw(api).createActionProposal('mail.trash_batch', { mail_ids: ['mail-3', 'mail-2'] }, 'Clean up', null, 'a');
+    const b = await raw(api).createActionProposal('mail.trash_batch', { mail_ids: ['mail-2', 'mail-3'] }, 'Clean up', null, 'b');
+    const c = await raw(api).createActionProposal('mail.trash_batch', { mail_ids: ['mail-2', 'mail-3', 'mail-1'] }, 'Clean up', null, 'c');
     expect(a.action_hash).toBe(b.action_hash);
     expect(c.action_hash).not.toBe(a.action_hash);
     // Approving the shorter list with the longer list's hash is refused: a newer mail is never swept in.
@@ -86,7 +91,7 @@ describe('first-release action types', () => {
   it('batch Trash refuses an empty or repeated list', async () => {
     const api = await makeApi();
     for (const ids of [[], ['mail-2', 'mail-2']]) {
-      const e = await rejection(api.createActionProposal('mail.trash_batch', { mail_ids: ids }, 'Test', null, ids.join() || 'empty'));
+      const e = await rejection(raw(api).createActionProposal('mail.trash_batch', { mail_ids: ids }, 'Test', null, ids.join() || 'empty'));
       expect(e.code).toBe('invalid_params');
     }
   });
@@ -94,7 +99,7 @@ describe('first-release action types', () => {
   it('a PDF is never filed into Downloads or the Desktop', async () => {
     const api = await makeApi();
     for (const folder of ['/Users/[YOU]/Downloads', '/Users/[YOU]/Desktop/bills']) {
-      const e = await rejection(api.createActionProposal('pdf.file', { ...VALID['pdf.file'], folder }, 'Test', null, folder));
+      const e = await rejection(raw(api).createActionProposal('pdf.file', { ...VALID['pdf.file'], folder }, 'Test', null, folder));
       expect(e.code).toBe('invalid_params');
     }
   });
@@ -102,17 +107,17 @@ describe('first-release action types', () => {
   it('a password PDF is named after unlock; a plain one is approved with its full name', async () => {
     const api = await makeApi();
     const locked = { ...VALID['pdf.file'], password_protected: true, file_name: null };
-    await expect(api.createActionProposal('pdf.file', locked, 'Test', null, 'locked')).resolves.toBeTruthy();
-    const e1 = await rejection(api.createActionProposal('pdf.file', { ...locked, file_name: 'x.pdf' }, 'Test', null, 'e1'));
-    const e2 = await rejection(api.createActionProposal('pdf.file', { ...VALID['pdf.file'], file_name: null }, 'Test', null, 'e2'));
+    await expect(raw(api).createActionProposal('pdf.file', locked, 'Test', null, 'locked')).resolves.toBeTruthy();
+    const e1 = await rejection(raw(api).createActionProposal('pdf.file', { ...locked, file_name: 'x.pdf' }, 'Test', null, 'e1'));
+    const e2 = await rejection(raw(api).createActionProposal('pdf.file', { ...VALID['pdf.file'], file_name: null }, 'Test', null, 'e2'));
     expect([e1.code, e2.code]).toEqual(['invalid_params', 'invalid_params']);
   });
 
   it('the kill switch blocks approving a batch Trash and its undo, never refusing them', async () => {
     const api = await makeApi();
     await api.setKillSwitch(true, 'kill');
-    const trash = await api.createActionProposal('mail.trash_batch', { mail_ids: ['mail-3'] }, 'Clean up', null, 't');
-    const undo = await api.createActionProposal('mail.untrash_batch', { mail_ids: ['mail-3'], undoes_action_id: trash.id }, 'Undo', null, 'u');
+    const trash = await raw(api).createActionProposal('mail.trash_batch', { mail_ids: ['mail-3'] }, 'Clean up', null, 't');
+    const undo = await raw(api).createActionProposal('mail.untrash_batch', { mail_ids: ['mail-3'], undoes_action_id: trash.id }, 'Undo', null, 'u');
     for (const a of [trash, undo]) {
       expect((await rejection(api.approveAction(a.id, a.action_hash, `ap-${a.id}`))).code).toBe('kill_switch');
       await expect(api.refuseAction(a.id, 'not_now', '', `rf-${a.id}`)).resolves.toMatchObject({ state: 'refused' });
@@ -318,5 +323,89 @@ describe('the tag click', () => {
     const base = await mail1(api);
     await api.tagMail('mail-1', base.id, base.content_hash, ['Clinic'], 'b');
     expect((await rejection(api.tagMail('mail-1', base.id, base.content_hash, ['College'], 'c'))).code).toBe('record_moved');
+  });
+});
+
+describe('review fixes (CodeRabbit on #85)', () => {
+  it('refuses a parameter name inherited from Object, such as toString', async () => {
+    const api = await makeApi();
+    const e = await rejection(raw(api).createActionProposal('mail.archive', { mail_id: 'mail-1', toString: 'x' }, 'Test', null, 'k'));
+    expect(e.code).toBe('invalid_params');
+  });
+
+  it('the typed signature rejects wrong parameters at compile time', async () => {
+    const api = await makeApi();
+    // @ts-expect-error delete forever takes one mail_id, never a list
+    const e = await rejection(api.createActionProposal('mail.delete_forever', { mail_ids: ['mail-1'] }, 'Test', null, 'k'));
+    expect(e.code).toBe('invalid_params');
+  });
+
+  const filing = {
+    mail_id: 'mail-1', attachment_name: '[STATEMENT].pdf', attachment_hash: 'sha256-[HASH]', folder: '[STATEMENTS FOLDER]',
+    naming: 'iso_date_content', file_name: '2026-11-30_statement.pdf', password_protected: false,
+  } as const;
+
+  it('a delete that waits for a filing stays approved but not done until the filing is confirmed', async () => {
+    const api = await makeApi();
+    const file = await api.createActionProposal('pdf.file', filing, 'File it', 'mail-1', 'f');
+    const del = await api.createActionProposal('mail.delete_forever', { mail_id: 'mail-1', after_action_id: file.id }, 'Delete', 'mail-1', 'd');
+    const waiting = await api.approveAction(del.id, del.action_hash, 'ad');
+    expect([waiting.state, waiting.outcome, waiting.receipt]).toEqual(['approved', null, null]);
+    await api.approveAction(file.id, file.action_hash, 'af');
+    const done = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === del.id)!;
+    expect(done.outcome).toBe('committed');
+  });
+
+  it('a delete fails, and deletes nothing, when the filing it waited for is refused', async () => {
+    const api = await makeApi();
+    const file = await api.createActionProposal('pdf.file', filing, 'File it', 'mail-1', 'f');
+    const del = await api.createActionProposal('mail.delete_forever', { mail_id: 'mail-1', after_action_id: file.id }, 'Delete', 'mail-1', 'd');
+    await api.refuseAction(file.id, 'wrong', '', 'rf');
+    const r = await api.approveAction(del.id, del.action_hash, 'ad');
+    expect(r.outcome).toBe('failed');
+  });
+
+  it('refuses to wait for an action that does not exist', async () => {
+    const api = await makeApi();
+    const e = await rejection(api.createActionProposal('mail.trash', { mail_id: 'mail-1', after_action_id: 'action-none' }, 'T', null, 'k'));
+    expect(e.code).toBe('invalid_params');
+  });
+
+  it('lowering a limit below what is spent pauses that budget and asks', async () => {
+    const api = await makeApi();
+    const b = await api.changeBudgetLimit('ordinary', 5, 'l');
+    expect(b.ordinary.paused).toBe(true);
+    expect(b.questions.map((q) => q.budget).sort()).toEqual(['ordinary', 'study']);
+    expect(b.study.limit_usd).toBe(50);
+  });
+
+  it('spending more that still does not cover what is spent is refused, and the pause stays', async () => {
+    const api = await makeApi();
+    await api.changeBudgetLimit('study', 1, 'l');
+    expect((await rejection(api.answerBudgetQuestion('study', { spend_more_usd: 20 }, 'a'))).code).toBe('invalid_params');
+    const b = await api.getBudgets();
+    expect([b.study.paused, b.questions.some((q) => q.budget === 'study')]).toEqual([true, true]);
+  });
+
+  it('a workspace named in setup can be used as a tag and in a rule; tags in use stay valid', async () => {
+    const api = await makeApi();
+    await api.submitSetup({ workspaces: [{ name: 'Research', addresses: ['me@research.example.test'] }], pdf_folders: [] }, 's');
+    const base = (await api.getRecord('mail-2')).current;
+    const r = await api.tagMail('mail-2', base.id, base.content_hash, ['Research'], 't');
+    expect(r.version.fields.workspace_tags).toEqual(['Research']);
+    await expect(api.createRule({ name: 'Research mail', when: { sender: 'lab@research.example.test' },
+      then: { add_tags: ['Research'] } }, 'r')).resolves.toBeTruthy();
+    const tags = (await api.getRegistry()).facets.find((f) => f.key === 'workspace_tags')!.options!.map((o) => o.key);
+    expect(tags).toContain('Company'); // still on mail-1
+  });
+
+  it('a tag click survives the kill switch going on part-way: every label proposal exists, none fails', async () => {
+    const api = await makeApi();
+    const base = (await api.getRecord('mail-1')).current;
+    const click = api.tagMail('mail-1', base.id, base.content_hash, ['Clinic'], 't');
+    await api.setKillSwitch(true, 'k');
+    const r = await click;
+    expect(r.label_actions.map((a) => a.action_type).sort()).toEqual(['mail.label_add', 'mail.label_remove']);
+    expect(r.label_actions.every((a) => a.state === 'pending' || a.state === 'approved')).toBe(true);
   });
 });

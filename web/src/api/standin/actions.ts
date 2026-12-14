@@ -57,13 +57,13 @@ export function checkActionParams(type: ActionType, params: Params): Params {
   if (!shape) return params;
   const allowed = { ...shape.required, ...shape.optional };
   for (const key of Object.keys(params)) {
-    if (!(key in allowed)) throw invalid(`This action does not take "${key}"`);
+    if (!Object.hasOwn(allowed, key)) throw invalid(`This action does not take "${key}"`);
   }
   for (const [key, check] of Object.entries(shape.required)) {
-    if (!(key in params) || !check(params[key])) throw invalid(`"${key}" is missing or not valid`);
+    if (!Object.hasOwn(params, key) || !check(params[key])) throw invalid(`"${key}" is missing or not valid`);
   }
   for (const [key, check] of Object.entries(shape.optional ?? {})) {
-    if (key in params && !check(params[key])) throw invalid(`"${key}" is not valid`);
+    if (Object.hasOwn(params, key) && !check(params[key])) throw invalid(`"${key}" is not valid`);
   }
   if (type === 'pdf.file') {
     if (FORBIDDEN_FOLDER.test(params.folder as string)) throw invalid('PDFs are never filed into Downloads or the Desktop');

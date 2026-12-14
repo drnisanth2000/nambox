@@ -1,6 +1,6 @@
 import type {
-  Account, ActionProposal, ActionType, AuditEvent, BudgetAnswer, BudgetName, Budgets, DecodeMismatch,
-  DecodeResolution, Device, IntentItem, KillSwitchState, ListOptions, MailChoice, NamBoxApi, Proposal,
+  Account, ActionParamsByType, ActionProposal, ActionType, AuditEvent, BudgetAnswer, BudgetName, Budgets, DecodeMismatch,
+  DecodeResolution, Device, FirstReleaseActionType, IntentItem, LegacyActionType, KillSwitchState, ListOptions, MailChoice, NamBoxApi, Proposal,
   ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Rule, RuleInput, RulePatch,
   SetupInput, SetupState, StudyCard, StudyOutcome, StudyProposal, TagClickResult, Version,
 } from '../contract';
@@ -372,14 +372,22 @@ export class StandInApi implements NamBoxApi {
     return a;
   }
 
-  async createActionProposal(actionType: ActionType, params: Record<string, unknown>, rationale: string,
+  createActionProposal<T extends FirstReleaseActionType>(actionType: T, params: ActionParamsByType[T], rationale: string,
+    aboutRecordId: string | null, key: string): Promise<ActionProposal>;
+  createActionProposal(actionType: LegacyActionType, params: Record<string, unknown>, rationale: string,
+    aboutRecordId: string | null, key: string): Promise<ActionProposal>;
+  async createActionProposal(actionType: ActionType, params: object, rationale: string,
     aboutRecordId: string | null, key: string): Promise<ActionProposal> {
-    return this._idempotent(key, () => this._newAction(actionType, params, rationale, aboutRecordId));
+    return this._idempotent(key, () =>
+      this._newAction(actionType, params as Record<string, unknown>, rationale, aboutRecordId));
   }
 
   private async _newAction(actionType: ActionType, rawParams: Record<string, unknown>, rationale: string,
     aboutRecordId: string | null): Promise<ActionProposal> {
     const params = checkActionParams(actionType, rawParams);
+    if (typeof params.after_action_id === 'string' && !this.store.actionProposals.has(params.after_action_id)) {
+      throw new ApiError(422, 'invalid_params', 'The action this one waits for does not exist');
+    }
     const now = this.clock.now();
     const action: ActionProposal = {
       id: newId(this.store, 'action'), action_type: actionType, params: structuredClone(params),
@@ -418,10 +426,34 @@ export class StandInApi implements NamBoxApi {
     if (a.action_hash !== shownActionHash) {
       throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the action holds');
     }
-    const at = this.clock.now().toISOString();
-    const failed = a.params.fail === true;
     a.state = 'approved';
-    a.decided_at = at;
+    a.decided_at = this.clock.now().toISOString();
+    this._run(a);
+    return structuredClone(a);
+  }
+
+  /**
+   * Carries out an approved action. One that names `after_action_id` waits, approved but with no outcome,
+   * until that action's receipt confirms success (design §7: delete waits for the filing); if that action
+   * failed, was refused or expired, this one fails too and nothing is deleted.
+   */
+  private _run(a: ActionProposal): void {
+    const about = { action: a.action_type, action_proposal_id: a.id,
+      record_ids: a.about_record_id ? [a.about_record_id] : [] };
+    const at = this.clock.now().toISOString();
+    const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
+    const before = afterId ? this.store.actionProposals.get(afterId) : undefined;
+    if (before && before.outcome !== 'committed') {
+      const beforeEnded = before.outcome === 'failed' || before.state === 'refused'
+        || (before.state === 'pending' && new Date(before.expires_at).getTime() <= this.clock.now().getTime());
+      if (!beforeEnded) return; // waits for the receipt
+      a.outcome = 'failed';
+      a.receipt = { provider: 'stand-in', at, response: 'the action it waited for did not succeed' };
+      this._record({ ...about, outcome: 'failed', content_hash: a.action_hash, receipt: structuredClone(a.receipt),
+        reason: 'prerequisite did not succeed' });
+      return;
+    }
+    const failed = a.params.fail === true;
     a.outcome = failed ? 'failed' : 'committed';
     // 11.8: the error text (no PHI) goes in the audit reason, the provider response in the receipt.
     a.receipt = failed
@@ -431,7 +463,14 @@ export class StandInApi implements NamBoxApi {
       ...about, outcome: a.outcome, content_hash: a.action_hash, receipt: structuredClone(a.receipt),
       reason: failed ? 'simulated failure' : null,
     });
-    return structuredClone(a);
+    this._runWaiting(a.id);
+  }
+
+  /** Settles every approved action that was waiting on this one. */
+  private _runWaiting(id: string): void {
+    for (const w of this.store.actionProposals.values()) {
+      if (w.state === 'approved' && w.outcome === null && w.params.after_action_id === id) this._run(w);
+    }
   }
 
   /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
@@ -602,7 +641,15 @@ export class StandInApi implements NamBoxApi {
       if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || limitUsd <= 0) {
         throw new ApiError(422, 'invalid_params', 'A budget is an amount above zero');
       }
-      this.store.budgets[budget].limit_usd = limitUsd;
+      const b = this.store.budgets;
+      b[budget].limit_usd = limitUsd;
+      // A lower limit can use up the budget: it pauses and asks, as reaching the limit would (223).
+      if (b[budget].spent_usd >= limitUsd && !b[budget].paused) {
+        b[budget].paused = true;
+        if (!b.questions.some((q) => q.budget === budget)) {
+          b.questions.push({ budget, asked_at: this.clock.now().toISOString() });
+        }
+      }
       this._record({ action: 'budget.set', outcome: 'committed', reason: budget });
       return structuredClone(this.store.budgets);
     });
@@ -617,6 +664,9 @@ export class StandInApi implements NamBoxApi {
       if ('spend_more_usd' in answer) {
         if (typeof answer.spend_more_usd !== 'number' || !Number.isFinite(answer.spend_more_usd) || answer.spend_more_usd <= 0) {
           throw new ApiError(422, 'invalid_params', 'Spend more by an amount above zero');
+        }
+        if (b[budget].limit_usd + answer.spend_more_usd <= b[budget].spent_usd) {
+          throw new ApiError(422, 'invalid_params', 'That is not enough to cover what is already spent');
         }
         b[budget].limit_usd += answer.spend_more_usd;
         b[budget].paused = false;
@@ -653,9 +703,27 @@ export class StandInApi implements NamBoxApi {
         }
       }
       this.store.setup = { ...structuredClone(input), done: this.store.setup.done };
+      this._syncWorkspaceTags(names);
       this._record({ action: 'setup.save', outcome: 'committed' });
       return structuredClone(this.store.setup);
     });
+  }
+
+  /**
+   * The workspace tags are the names saved in setup. A tag still used by a mail or a rule stays an option,
+   * so saving setup never makes existing tags or rules invalid.
+   */
+  private _syncWorkspaceTags(names: string[]): void {
+    const def = this.store.registry.facets.find((f) => f.key === 'workspace_tags');
+    if (!def) return;
+    const inUse = new Set<string>();
+    for (const r of this.store.records.values()) {
+      const v = this.store.versions.get(r.current_version_id)?.fields.workspace_tags;
+      if (Array.isArray(v)) v.forEach((t) => typeof t === 'string' && inUse.add(t));
+    }
+    for (const rule of this.store.rules.values()) rule.then.add_tags.forEach((t) => inUse.add(t));
+    const keys = [...names, ...[...inUse].filter((t) => !names.includes(t))];
+    def.options = keys.map((k, position) => ({ key: k, label: k, position }));
   }
 
   async finishSetup(key: string): Promise<SetupState> {
@@ -699,15 +767,20 @@ export class StandInApi implements NamBoxApi {
       const version = await this._ownerEdit(recordId, baseVersionId, baseContentHash, { set: { workspace_tags: next } });
       const added = next.filter((t) => !before.includes(t));
       const removed = before.filter((t) => !next.includes(t));
-      const waiting = this.store.killSwitch.on;
       const labelActions: ActionProposal[] = [];
       for (const [type, label] of [
         ...added.map((l) => ['mail.label_add', l] as const),
         ...removed.map((l) => ['mail.label_remove', l] as const),
       ]) {
-        const a = await this._newAction(type, { mail_id: recordId, label },
-          waiting ? 'Gmail label for your tag change. Waiting: kill switch.' : 'Gmail label for your tag change.', recordId);
-        labelActions.push(waiting ? a : this._approveAction(a.id, a.action_hash));
+        const a = await this._newAction(type, { mail_id: recordId, label }, 'Gmail label for your tag change.', recordId);
+        // Read the switch after the await: if it went on meanwhile, this label waits; the tag edit stands.
+        if (this.store.killSwitch.on) {
+          const stored = this._actionOf(a.id);
+          stored.rationale = 'Gmail label for your tag change. Waiting: kill switch.';
+          labelActions.push(structuredClone(stored));
+        } else {
+          labelActions.push(this._approveAction(a.id, a.action_hash));
+        }
       }
       return { version, label_actions: labelActions };
     });

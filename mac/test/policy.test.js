@@ -26,6 +26,20 @@ test("other web pages open in the owner's browser", () => {
   assert.equal(decideNavigation('https://mail.google.com/', app), 'browser');
 });
 
+test('during a login (window on a non-NamBox https page), the login steps stay in the app', () => {
+  const login = 'https://owner-team.cloudflareaccess.com/cdn-cgi/access/login';
+  assert.equal(decideNavigation('https://accounts.example.test/signin', app, login), 'stay');
+  assert.equal(decideNavigation('https://nambox.example.test/today', app, 'https://accounts.example.test/signin'), 'stay');
+  assert.equal(decideNavigation('http://accounts.example.test/', app, login), 'browser');
+  assert.equal(decideNavigation('file:///etc/hosts', app, login), 'block');
+});
+
+test('from a NamBox page, outside links still go to the browser', () => {
+  assert.equal(decideNavigation('https://mail.google.com/', app, 'https://nambox.example.test/inbox'), 'browser');
+  assert.equal(decideNavigation('https://mail.google.com/', app, ''), 'browser');
+  assert.equal(decideNavigation('https://mail.google.com/', app, 'not a url'), 'browser');
+});
+
 test('files, scripts and unknown schemes are blocked', () => {
   for (const t of ['file:///Users/owner/Documents/x.pdf', 'javascript:alert(1)', 'data:text/html,hi', 'smb://share', 'not a url']) {
     assert.equal(decideNavigation(t, app), 'block', t);

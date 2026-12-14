@@ -40,19 +40,21 @@ function openWindow() {
 
   const appUrl = address.url;
   const route = (target) => {
-    const decision = decideNavigation(target, appUrl);
+    const decision = decideNavigation(target, appUrl, win.webContents.getURL());
     if (decision === 'browser') shell.openExternal(target);
     return decision;
   };
   win.webContents.on('will-navigate', (event, target) => {
     if (route(target) !== 'stay') event.preventDefault();
   });
+  // A server redirect (Cloudflare's login sends the window to a sign-in provider and back) may leave
+  // NamBox over https; anything that is not a web page is still refused.
   win.webContents.on('will-redirect', (event, target) => {
-    if (decideNavigation(target, appUrl) === 'block') event.preventDefault();
+    if (decideNavigation(target, appUrl, win.webContents.getURL()) === 'block') event.preventDefault();
   });
   // New windows never open inside the app; web links go to the owner's browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    route(url);
+    if (decideNavigation(url, appUrl) !== 'block') shell.openExternal(url);
     return { action: 'deny' };
   });
   win.loadURL(appUrl.href);

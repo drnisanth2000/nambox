@@ -94,8 +94,8 @@ These repeat AGENTS.md and the spec; a reviewer checks each one.
 | 1 | A1 server scaffold | A7 contract extension (web) | D1 Mac shell | S1 + S2 |
 | 2 | A2 database | C1 gate | C2 Presidio + encoder | F1 compose file |
 | 3 | A3 proposals | A6 secrets | C3 leak check | E1 Today |
-| 4 | A4 HTTP API | C4 patient case question | C6 rules | E2 Inbox |
-| 5 | A5 passkey login | B1 mail import | C5 OpenRouter | E3 approval cards |
+| 4 | A4 HTTP API | C4 patient case question | E3 approval cards | E2 Inbox |
+| 5 | A5 passkey login | B1 mail import | C5 OpenRouter | C6 rules |
 | 6 | D2 pairing | B2 live mail | C7 study | B3 Gmail changes |
 | 7 | D3 PDF proposals | B4 sending | C8 budgets | E4 Outbox |
 | 8 | D4 filing | B5 clean-up | C9 model test | B6 tag ↔ label |
@@ -318,7 +318,7 @@ the owner.
   and creates the matching label change as an action proposal approved by the
   same click; with the kill switch on, it waits as "waiting: kill switch" and
   is never approved on its own later. Labels for workspace tags sync both ways.
-- **Size:** One session. **Depends on:** B3, B2.
+- **Size:** One session. **Depends on:** B3, B2, A4.
 - **Check:** `npm test -- mail/tags` passes, covering kill switch on and off,
   and a label added in Gmail becoming a tag; the label NamBox writes after a
   tag click comes back through B2's sync as an echo and makes no extra
@@ -380,7 +380,7 @@ synthetic patient mails written for tests (no real case, ever).
   owner with what was sent and what came back; a second try is a new request.
   The exact request and answer are stored per tenant under RLS (encrypted for
   patient mail).
-- **Size:** Several sessions. **Depends on:** C3, A6.
+- **Size:** Several sessions. **Depends on:** C3, A6, A4.
 - **In scope:** `server/src/ai/ask/`, `server/src/ai/decode/`.
 - **Check:** `npm test -- ai/ask` passes against a fake OpenRouter: no
   zero-retention flag → nothing sent; malformed answer → no suggestion;
@@ -397,7 +397,7 @@ synthetic patient mails written for tests (no real case, ever).
   rule, suggestion). After the same correction twice, NamBox offers "Always
   …?"; yes makes a visible rule. An overridden suggestion is not offered again
   for that case. Each suggestion says where it came from.
-- **Size:** Several sessions. **Depends on:** A3.
+- **Size:** Several sessions. **Depends on:** A3, A4.
 - **In scope:** `server/src/rules/`.
 - **Check:** `npm test -- rules` passes: a suggestion never beats a rule; two
   identical corrections offer a rule, one does not; a switched-off rule stops

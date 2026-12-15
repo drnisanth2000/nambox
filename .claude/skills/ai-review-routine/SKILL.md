@@ -20,7 +20,8 @@ first. Where they disagree with this skill, they win.
    nothing.
 2. **Free checks first**, before marking it ready:
    - tests, type checks, lint and build pass;
-   - your own review of the diff (for example Claude Code's `/code-review`);
+   - your own review of the diff (for example `/code-review` or an equivalent
+     agent diff-review command);
    - free pull request reviewers the repository has turned on, such as Codex
      (`@codex review`) or Gemini Code Assist (`/gemini review`);
    - optionally, the CodeRabbit CLI or VS Code extension on the owner's own
@@ -31,9 +32,11 @@ first. Where they disagree with this skill, they win.
    records, small doc fixes) may share one pull request that closes each
    issue. Larger work stays one ticket per pull request. Follow the
    repository's rule if it says otherwise.
-4. **Mark ready once.** When the free checks are clean, mark the pull request
-   ready for review. CodeRabbit reviews it once. Later pushes are not
-   reviewed automatically (`auto_incremental_review: false`).
+4. **Mark ready once.** Confirm `.coderabbit.yaml` disables automatic
+   re-reviews (`auto_incremental_review: false` in V2, or
+   `incremental_review: false` in V3; CodeRabbit defaults this to `true` when
+   omitted). When the free checks are clean, mark the pull request ready for
+   review so CodeRabbit reviews it once.
 5. **All fixes in one push.** Read every comment from every reviewer, fix or
    answer each one, then push all fixes together. Many small pushes waste
    reviews on reviewers that run on every push.
@@ -55,9 +58,11 @@ first. Where they disagree with this skill, they win.
   saying the review was rate limited, often with how long to wait, and adds
   a passing check named like "Review rate limited". The passing check does
   **not** mean it was reviewed: the comment is what counts.
-- Ask how many reviews are left with `@coderabbitai reviews remaining?`.
-- Do not ask again while limited: each request can use another review. Wait
-  the time it gives, then ask once with `@coderabbitai review`.
+- Check how many reviews are left without spending a review using
+  `@coderabbitai reviews remaining?`.
+- Do not request `@coderabbitai review` again while limited: each review
+  request can consume a review once the window resets. Wait the time it gives,
+  then ask once with `@coderabbitai review`.
 - Tell the owner how long the wait is, in one line.
 
 ## When to consider paying

@@ -5,9 +5,10 @@ reviewed: free reviewers first, then one CodeRabbit review per pull request.
 It suits teams on CodeRabbit's free plan, which allows only a few pull request
 reviews an hour.
 
-Licence: CC BY 4.0 (see `LICENSE.md`).
+Licensed under the [MIT License](./LICENSE).
 
-This is a copy. The skill's home is https://github.com/drnisanth2000/ai-review-routine;
+This is a copy. The skill's home is
+https://github.com/drnisanth2000/drnambison-skills (folder `ai-review-routine`);
 change it there first, then copy it here.
 
 ## What is in this folder
@@ -16,13 +17,25 @@ change it there first, then copy it here.
 |---|---|
 | `SKILL.md` | The routine the agent follows |
 | `coderabbit.sample.yaml` | A starting `.coderabbit.yaml`: drafts skipped, no re-review on every push |
-| `LICENSE.md` | Licence and how to give credit |
+| `README.md` | Setup instructions and local CodeRabbit CLI / IDE steps |
 
 ## Use it in your repository
 
-1. Copy this folder to `.claude/skills/ai-review-routine/` in your repository.
-   Claude Code finds it there. For other agents, add a line to your
-   `AGENTS.md`: "Follow `.claude/skills/ai-review-routine/SKILL.md` for pull
+1. Install this skill into `.agents/skills/ai-review-routine/` (for Antigravity,
+   Codex and other `.agents`-compatible agents) or `.claude/skills/ai-review-routine/`
+   (for Claude Code):
+   ```sh
+   npx skills add drnisanth2000/drnambison-skills --skill ai-review-routine
+   ```
+   Or copy the folder manually:
+   ```sh
+   git clone --depth 1 https://github.com/drnisanth2000/drnambison-skills /tmp/drnambison-skills
+   mkdir -p .agents/skills
+   cp -R /tmp/drnambison-skills/ai-review-routine .agents/skills/
+   rm -rf /tmp/drnambison-skills
+   ```
+   For agents that do not auto-discover `.agents/skills/`, add a line to your
+   `AGENTS.md`: "Follow `.agents/skills/ai-review-routine/SKILL.md` for pull
    request reviews."
 2. Copy `coderabbit.sample.yaml` to the repository root as `.coderabbit.yaml`,
    or add its `auto_review` settings to the one you have.
@@ -49,8 +62,9 @@ Use them on your own computer, not in a cloud agent session.
    coderabbit review --uncommitted    # only changes not yet committed
    coderabbit review --committed      # only committed changes
    ```
-   If your main branch is not `main`, set it once with
-   `coderabbit --base <branch>`.
+   If your main branch is not `main`, pass `--base <branch>` on your first
+   review (`coderabbit review --base <branch>`); the CLI remembers it for
+   that repository.
 4. Fix what it finds, then push.
 5. Something wrong? Run `coderabbit doctor`.
 

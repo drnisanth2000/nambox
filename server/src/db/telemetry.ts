@@ -40,7 +40,15 @@ export async function startPurgeRun(
  * writes the clearing's own audit event, names it for the update trigger, then
  * clears. Run as nambox_app, one tenant per transaction. Returns the rows cleared.
  */
-export async function clearObjectIds(tx: TransactionSql, tenantId: string, eventIds: string[]): Promise<number> {
+export async function clearObjectIds(tx: TransactionSql, tenantId: string, requested: string[]): Promise<number> {
+  // list only rows that still carry an object id: the event must name exactly
+  // the rows its one statement clears
+  const rows = await tx<{ event_id: string }[]>`
+    SELECT event_id FROM telemetry.engine_events
+     WHERE event_id = ANY(${requested.map(canonicalUuid)}::uuid[]) AND object_id IS NOT NULL
+     ORDER BY event_id`;
+  const eventIds = rows.map((r) => r.event_id);
+  if (eventIds.length === 0) return 0;
   const eventId = await appendAuditEvent(tx, tenantId, {
     actorId: null,
     actorKind: 'system',
@@ -48,11 +56,11 @@ export async function clearObjectIds(tx: TransactionSql, tenantId: string, event
     outcome: 'committed',
     reason: 'age_13_months',
     // the rows it authorizes: the update trigger refuses any row not listed here
-    detail: { rows: eventIds.length, event_ids: eventIds.map(canonicalUuid) },
+    detail: { rows: eventIds.length, event_ids: eventIds },
   });
   await tx`SELECT set_config('nambox.clear_event', ${eventId}, true)`;
   const cleared = await tx`
     UPDATE telemetry.engine_events SET object_id = NULL
-     WHERE event_id = ANY(${eventIds}::uuid[]) AND object_id IS NOT NULL`;
+     WHERE event_id = ANY(${eventIds}::uuid[])`;
   return cleared.count;
 }

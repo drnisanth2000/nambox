@@ -1,7 +1,7 @@
 -- NamBox core schema: tenants, records, versions, the audit log (§11.1, §11.4,
 -- §11.5) and the telemetry schema (brief "Telemetry schema", STATUS.md, 235).
 -- Runs as nambox_migrate, which owns every table. The roles themselves are
--- created by server/src/db/roles.sql, outside migrations, because roles belong
+-- created by server/src/db/roles.ts, outside migrations, because roles belong
 -- to the whole Postgres cluster and not to one database.
 
 -- ---------------------------------------------------------------------------
@@ -453,6 +453,21 @@ CREATE TABLE telemetry.owner_decisions (
 -- the retention purge looks decisions up by their engine event
 CREATE INDEX owner_decisions_event ON telemetry.owner_decisions (event_id, tenant_id);
 --> statement-breakpoint
+-- Lookups by the columns that foreign keys, retention and listings read.
+CREATE INDEX records_tenant_deleted ON records (tenant_id, deleted_at);
+--> statement-breakpoint
+CREATE INDEX records_current_version ON records (current_version_id, tenant_id);
+--> statement-breakpoint
+CREATE INDEX record_versions_tenant_record ON record_versions (tenant_id, record_id);
+--> statement-breakpoint
+CREATE INDEX record_versions_parent ON record_versions (parent_version_id, tenant_id);
+--> statement-breakpoint
+CREATE INDEX record_versions_audit_event ON record_versions (audit_event_id, tenant_id);
+--> statement-breakpoint
+CREATE INDEX engine_events_tenant_arrived ON telemetry.engine_events (tenant_id, arrived_at);
+--> statement-breakpoint
+CREATE INDEX engine_events_object ON telemetry.engine_events (object_id, tenant_id);
+--> statement-breakpoint
 
 CREATE TABLE telemetry.sop_events (
   sop_event_id uuid PRIMARY KEY,
@@ -546,15 +561,32 @@ $$;
 -- without ever being counted. Rows and the aggregate meet on one lock per
 -- tenant, month and arm: rows take it shared, the aggregate exclusive, so a
 -- row still being written is either counted or refused, never missed.
--- (Read committed: each check reads what is committed once the lock is held.)
+-- The checks rely on read committed, where each query reads what is
+-- committed once the lock is held; a later snapshot could miss the other side,
+-- so both triggers refuse any other isolation level.
+-- The key spells the month as year*100+month, a number, so no session setting
+-- (DateStyle) can give two sessions two keys for one month.
 CREATE FUNCTION telemetry.month_lock(tenant uuid, month date, arm text) RETURNS bigint
 LANGUAGE sql IMMUTABLE AS $$
-  SELECT hashtextextended('telemetry.month:' || tenant::text || ':' || month::text || ':' || arm, 0)
+  SELECT hashtextextended('telemetry.month:' || tenant::text || ':'
+    || (extract(year FROM month)::int * 100 + extract(month FROM month)::int)::text
+    || ':' || arm, 0)
+$$;
+--> statement-breakpoint
+CREATE FUNCTION telemetry.require_read_committed() RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'telemetry rows and aggregates are written at read committed only'
+      USING ERRCODE = 'invalid_transaction_state';
+  END IF;
+END
 $$;
 --> statement-breakpoint
 CREATE FUNCTION telemetry.refuse_closed_month() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+  PERFORM telemetry.require_read_committed();
   PERFORM pg_advisory_xact_lock_shared(
     telemetry.month_lock(NEW.tenant_id, telemetry.month_of(NEW.arrived_at), NEW.arm));
   IF EXISTS (
@@ -580,6 +612,7 @@ LANGUAGE plpgsql AS $$
 DECLARE
   live record;
 BEGIN
+  PERFORM telemetry.require_read_committed();
   PERFORM pg_advisory_xact_lock(telemetry.month_lock(NEW.tenant_id, NEW.month, NEW.arm));
   SELECT coalesce(sum(v.objects_arrived), 0) AS objects_arrived,
          coalesce(sum(v.needed_model), 0) AS needed_model,
@@ -606,10 +639,50 @@ CREATE TRIGGER engine_events_update
   BEFORE UPDATE ON telemetry.engine_events
   FOR EACH ROW EXECUTE FUNCTION telemetry.only_clear_object_id();
 --> statement-breakpoint
--- One clearing event covers one UPDATE statement: after it, the name is spent.
+-- One clearing event covers exactly one UPDATE statement, and that statement
+-- clears every row the event lists. The proof is in the rows themselves, not
+-- in the setting: before the statement no listed row may be cleared yet, and
+-- after it every listed row must be. A second statement under the same event,
+-- with the setting put back, finds listed rows already cleared and is refused.
+CREATE FUNCTION telemetry.listed_rows(run_event uuid) RETURNS TABLE (cleared boolean)
+LANGUAGE sql STABLE AS $$
+  SELECT t.object_id IS NULL
+    FROM audit_events e
+   CROSS JOIN LATERAL jsonb_array_elements_text(e.detail -> 'event_ids') AS l(id)
+    JOIN telemetry.engine_events t ON t.event_id = l.id::uuid AND t.tenant_id = e.tenant_id
+   WHERE e.id = run_event AND e.action = 'telemetry.clear_object_id'
+$$;
+--> statement-breakpoint
+CREATE FUNCTION telemetry.check_clear_event() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  run_event uuid := nullif(current_setting('nambox.clear_event', true), '')::uuid;
+BEGIN
+  IF run_event IS NOT NULL AND EXISTS (
+    SELECT 1 FROM telemetry.listed_rows(run_event) r WHERE r.cleared
+  ) THEN
+    RAISE EXCEPTION 'this clearing event has already been used'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER engine_events_update_unspent
+  BEFORE UPDATE ON telemetry.engine_events
+  FOR EACH STATEMENT EXECUTE FUNCTION telemetry.check_clear_event();
+--> statement-breakpoint
 CREATE FUNCTION telemetry.spend_clear_event() RETURNS trigger
 LANGUAGE plpgsql AS $$
+DECLARE
+  run_event uuid := nullif(current_setting('nambox.clear_event', true), '')::uuid;
 BEGIN
+  IF run_event IS NOT NULL AND EXISTS (
+    SELECT 1 FROM telemetry.listed_rows(run_event) r WHERE NOT r.cleared
+  ) THEN
+    RAISE EXCEPTION 'a clearing event''s statement must clear every row it lists'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
   PERFORM set_config('nambox.clear_event', '', true);
   RETURN NULL;
 END

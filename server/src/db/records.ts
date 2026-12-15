@@ -109,13 +109,17 @@ export async function changeRecord(
   const [base] = await tx<{ seq: number; kind: string; record_id: string }[]>`
     SELECT v.seq, r.kind, r.id AS record_id
       FROM record_versions v JOIN records r ON r.id = v.record_id
-     WHERE v.id = ${input.baseVersionId} AND v.record_id = ${input.recordId}`;
+     WHERE v.id = ${input.baseVersionId} AND v.record_id = ${input.recordId}
+       AND r.current_version_id = v.id`;
   if (!base) throw new RecordConflict(await currentVersion(tx, input.recordId));
 
   const versionId = uuidv7();
   const eventId = uuidv7();
   // the stored id, so the request's spelling of the UUID cannot change the hash
   const hash = contentHash(base.record_id, base.kind, input.content);
+  // The new version and the pointer swap stand or fall together: a conflict
+  // rolls both back, so a caller that catches it leaves no orphan version.
+  let moved = true;
   try {
     await tx.savepoint(async (sp) => {
       await insertVersion(sp, tenantId, {
@@ -123,18 +127,23 @@ export async function changeRecord(
         parentVersionId: input.baseVersionId, hash, eventId,
         content: input.content, actor: input.actor, source: input.source,
       });
+      const swap = await sp`
+        UPDATE records
+           SET current_version_id = ${versionId},
+               deleted_at = ${input.content.trashed ? sp`coalesce(deleted_at, now())` : null}
+         WHERE id = ${input.recordId}
+           AND current_version_id = ${input.baseVersionId}`;
+      if (swap.count === 0) {
+        moved = false;
+        throw new RecordConflict(null);
+      }
     });
   } catch (error) {
-    if (isUniqueViolation(error)) throw new RecordConflict(await currentVersion(tx, input.recordId));
+    if (!moved || isUniqueViolation(error)) {
+      throw new RecordConflict(await currentVersion(tx, input.recordId));
+    }
     throw error;
   }
-  const moved = await tx`
-    UPDATE records
-       SET current_version_id = ${versionId},
-           deleted_at = ${input.content.trashed ? tx`coalesce(deleted_at, now())` : null}
-     WHERE id = ${input.recordId}
-       AND current_version_id = ${input.baseVersionId}`;
-  if (moved.count === 0) throw new RecordConflict(await currentVersion(tx, input.recordId));
 
   await appendAuditEvent(tx, tenantId, {
     id: eventId, actorId: input.actor.id, actorKind: input.actor.kind,
@@ -160,8 +169,13 @@ async function insertVersion(
       (${v.versionId}, ${v.recordId}, ${tenantId}, ${v.seq}, ${v.parentVersionId},
        ${v.content.trashed}, ${v.content.trashed ? tx`now()` : null},
        ${JSON.stringify(v.content.fields)}::text::jsonb, ${v.content.body},
-       ${JSON.stringify(v.content.attachments)}::text::jsonb, ${v.hash}, ${v.actor.id},
+       ${JSON.stringify(storedAttachments(v.content.attachments))}::text::jsonb, ${v.hash}, ${v.actor.id},
        ${v.source}, ${v.eventId})`;
+}
+
+/** Exactly the attachment keys the content hash covers, so nothing is stored unhashed. */
+function storedAttachments(attachments: Attachment[]): Attachment[] {
+  return attachments.map((a) => ({ attachment_id: a.attachment_id, blob_sha256: a.blob_sha256 }));
 }
 
 async function currentVersion(tx: TransactionSql, recordId: string): Promise<string | null> {

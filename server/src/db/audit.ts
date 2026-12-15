@@ -125,7 +125,7 @@ export async function appendAuditEvent(
 
 export type ChainCheck =
   | { ok: true; events: number }
-  | { ok: false; seq: number; problem: 'gap' | 'prev_hash' | 'event_hash' };
+  | { ok: false; seq: string; problem: 'gap' | 'prev_hash' | 'event_hash' | 'head' };
 
 /** Walks the current tenant's chain and returns the first break (§11.4). */
 export async function verifyAuditChain(tx: TransactionSql): Promise<ChainCheck> {
@@ -141,12 +141,20 @@ export async function verifyAuditChain(tx: TransactionSql): Promise<ChainCheck> 
   let expectedSeq = 1n;
   let prev: string | null = null;
   for (const row of rows) {
-    const seq = Number(row.seq);
+    // kept as text: a bigint seq may pass what a JavaScript number holds exactly
+    const seq = row.seq;
     if (BigInt(row.seq) !== expectedSeq) return { ok: false, seq, problem: 'gap' };
     if (row.prev_hash !== prev) return { ok: false, seq, problem: 'prev_hash' };
     if (eventHash(row) !== row.event_hash) return { ok: false, seq, problem: 'event_hash' };
     prev = row.event_hash;
     expectedSeq += 1n;
+  }
+  // the head must name the last stored event (or nothing, before the first)
+  const [head] = await tx<{ last_seq: string; last_hash: string | null }[]>`
+    SELECT last_seq::text, last_hash FROM audit_heads`;
+  const lastSeq = (expectedSeq - 1n).toString();
+  if ((head?.last_seq ?? '0') !== lastSeq || (head?.last_hash ?? null) !== prev) {
+    return { ok: false, seq: lastSeq, problem: 'head' };
   }
   return { ok: true, events: rows.length };
 }

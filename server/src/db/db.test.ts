@@ -65,6 +65,21 @@ afterAll(async () => {
 });
 
 describe('db: the migrated schema', () => {
+  it('names every database column in the typed schema', async () => {
+    const rows = await migrate<{ t: string; c: string }[]>`
+      SELECT c.table_schema || '.' || c.table_name AS t, c.column_name AS c
+        FROM information_schema.columns c
+        JOIN information_schema.tables t USING (table_schema, table_name)
+       WHERE c.table_schema IN ('public', 'telemetry') AND t.table_type = 'BASE TABLE'
+         AND c.table_name <> '__drizzle_migrations'`;
+    const typed = new Set<string>();
+    for (const [qualified, table] of Object.entries(ALL_TABLES)) {
+      for (const column of Object.values(getTableColumns(table))) typed.add(`${qualified}.${column.name}`);
+    }
+    expect(rows.length).toBeGreaterThan(40);
+    for (const { t, c } of rows) expect(typed.has(`${t}.${c}`), `${t}.${c}`).toBe(true);
+  });
+
   it('has every column the typed schema names', async () => {
     const rows = await migrate<{ t: string; c: string }[]>`
       SELECT table_schema || '.' || table_name AS t, column_name AS c
@@ -285,6 +300,40 @@ describe('db: records change only through versions', () => {
       }),
     ).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(RecordConflict);
+  });
+
+  it('turns a base that is no longer current into a conflict, leaving no stray version', async () => {
+    const made = await withTenant(app, TENANT_A, (tx) => createRecord(tx, TENANT_A, {
+      kind: 'note', content: note('Sample first'), actor: OWNER, source: 'approval', action: 'proposal.approve',
+    }));
+    await withTenant(app, TENANT_A, (tx) => changeRecord(tx, TENANT_A, {
+      recordId: made.recordId, baseVersionId: made.versionId, content: note('Sample second'),
+      actor: OWNER, source: 'approval', action: 'proposal.approve',
+    }));
+    // the caller catches the conflict inside its own transaction, which then commits
+    const caught = await withTenant(app, TENANT_A, async (tx) => {
+      const error = await changeRecord(tx, TENANT_A, {
+        recordId: made.recordId, baseVersionId: made.versionId, content: note('Sample stale'),
+        actor: OWNER, source: 'approval', action: 'proposal.approve',
+      }).catch((e: unknown) => e);
+      return error;
+    });
+    expect(caught).toBeInstanceOf(RecordConflict);
+    const [count] = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ n: number }[]>`SELECT count(*)::int AS n FROM record_versions WHERE record_id = ${made.recordId}`);
+    expect(count?.n).toBe(2);
+  });
+
+  it('stores only the attachment keys the hash covers', async () => {
+    const blob = 'a'.repeat(64);
+    const content = { ...note('Sample with file'),
+      attachments: [{ attachment_id: OWNER.id, blob_sha256: blob, extra: 'not hashed' } as never] };
+    const made = await withTenant(app, TENANT_A, (tx) => createRecord(tx, TENANT_A, {
+      kind: 'note', content, actor: OWNER, source: 'approval', action: 'proposal.approve',
+    }));
+    const [row] = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ attachments: unknown }[]>`SELECT attachments FROM record_versions WHERE id = ${made.versionId}`);
+    expect(row?.attachments).toEqual([{ attachment_id: OWNER.id, blob_sha256: blob }]);
   });
 
   it('refuses a new record whose first version is trashed but deleted_at is empty', async () => {
@@ -550,6 +599,34 @@ describe('db: telemetry', () => {
     }))).toBe('42501');
   });
 
+  it('lets one clearing event cover exactly one statement over exactly its rows', async () => {
+    const a = await insertEvent({ arrived_at: monthsAgo(14) });
+    const b = await insertEvent({ arrived_at: monthsAgo(14) });
+    const listing = async (tx: Parameters<Parameters<typeof withTenant>[2]>[0]) => {
+      const id = await appendAuditEvent(tx, TENANT_A, { actorId: null, actorKind: 'system',
+        action: 'telemetry.clear_object_id', outcome: 'committed', reason: 'age_13_months',
+        detail: { rows: 2, event_ids: [a, b] } });
+      await tx`SELECT set_config('nambox.clear_event', ${id}, true)`;
+      return id;
+    };
+    // the event lists two rows: clearing one, then the other with the setting put back, is refused
+    expect(await fails(withTenant(app, TENANT_A, async (tx) => {
+      const id = await listing(tx);
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${a}`;
+      await tx`SELECT set_config('nambox.clear_event', ${id}, true)`;
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${b}`;
+    }))).toBe('42501');
+    // one statement over both listed rows is allowed; a second statement under it is refused
+    expect(await fails(withTenant(app, TENANT_A, async (tx) => {
+      const id = await listing(tx);
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id IN (${a}, ${b})`;
+      await tx`SELECT set_config('nambox.clear_event', ${id}, true)`;
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE false`;
+    }))).toBe('42501');
+    const cleared = await withTenant(app, TENANT_A, (tx) => clearObjectIds(tx, TENANT_A, [a, b]));
+    expect(cleared).toBe(2);
+  });
+
   it('refuses an audit event whose time the writer chose', async () => {
     const [head] = await withTenant(app, TENANT_A, (tx) =>
       tx<{ last_seq: string; last_hash: string }[]>`SELECT last_seq::text, last_hash FROM audit_heads`);
@@ -770,6 +847,47 @@ describe('db: telemetry', () => {
       return tx`DELETE FROM telemetry.engine_events WHERE event_id = ${recent}`;
     });
     expect(gone.count).toBe(1);
+  });
+
+  it('reports a head that does not name the last stored event', async () => {
+    const check = await withTenant(migrate, TENANT_A, async (tx) => {
+      await tx`ALTER TABLE audit_heads DISABLE TRIGGER audit_heads_forward`;
+      await tx`UPDATE audit_heads SET last_seq = last_seq - 1`;
+      const result = await verifyAuditChain(tx);
+      throw Object.assign(new Error('roll back'), { result });
+    }).catch((e: { result?: unknown }) => e.result);
+    expect(check).toMatchObject({ ok: false, problem: 'head' });
+    expect((await withTenant(app, TENANT_A, (tx) => verifyAuditChain(tx))).ok).toBe(true);
+  });
+
+  it('gives one month one lock key, whatever the session\'s date style', async () => {
+    const keys = [];
+    for (const style of ['ISO, YMD', 'SQL, DMY', 'German', 'Postgres, MDY']) {
+      keys.push(await withTenant(app, TENANT_A, async (tx) => {
+        await tx.unsafe(`SET LOCAL DateStyle = '${style}'`);
+        const [row] = await tx<{ k: string }[]>`
+          SELECT telemetry.month_lock(${TENANT_A}, '2019-03-01'::date, 'rules')::text AS k`;
+        return row!.k;
+      }));
+    }
+    expect(new Set(keys).size).toBe(1);
+  });
+
+  it('refuses telemetry rows and aggregates outside read committed', async () => {
+    for (const level of ['repeatable read', 'serializable']) {
+      const writeRow = app.begin(`isolation level ${level}`, async (tx) => {
+        await tx`SELECT set_config('app.tenant_id', ${TENANT_A}, true)`;
+        await tx`INSERT INTO telemetry.engine_events ${tx(event())}`;
+      });
+      expect(await fails(writeRow), level).toBe('25000');
+      const keep = purge.begin(`isolation level ${level}`, async (tx) => {
+        await tx`SELECT set_config('app.tenant_id', ${TENANT_A}, true)`;
+        await tx`INSERT INTO telemetry.monthly_aggregates
+          (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
+          VALUES (${TENANT_A}, '2014-02-01', 'rules', 0, 0, 0, 0)`;
+      });
+      expect(await fails(keep), level).toBe('25000');
+    }
   });
 
   it('leaves the audit chain whole after purge runs', async () => {

@@ -23,8 +23,10 @@ in D2–D6.
 - NamBox pages and Cloudflare's login page open in the app.
 - Outside web links followed from NamBox pages, and NamBox pages that redirect
   to an outside site, open in your normal browser.
-- While you are logging in, the login's own https pages (for example a Google
-  sign-in) stay in the app, so the login can finish and return to NamBox.
+- While the window shows a page that is not NamBox (during login, for
+  example a Google sign-in), every https link on that page stays in the app,
+  including links unrelated to the login, so the login can finish and return
+  to NamBox. Plain http links from such a page still open in the browser.
 - Files, scripts and other kinds of link are blocked. The page has no access
   to the Mac beyond what a browser tab has.
 

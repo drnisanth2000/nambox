@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- NamBox app icon: an inbox tray holding a mail, with a check that says "you approved it". -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3F82F5"/>
+      <stop offset="1" stop-color="#1449C4"/>
+    </linearGradient>
+    <linearGradient id="tray" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E3ECFD"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity="0.28"/>
+    </filter>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0A2C7A" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <!-- macOS tile: 824 px square with rounded corners, centred with the standard margin -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#shadow)"/>
+  <!-- the mail, half inside the tray -->
+  <g filter="url(#soft)">
+    <rect x="322" y="268" width="380" height="270" rx="34" fill="#FFFFFF"/>
+    <path d="M340 292 L512 420 L684 292" fill="none" stroke="#1E63E9" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <!-- the tray -->
+  <path filter="url(#soft)" fill="url(#tray)" d="
+    M252 470 h170 a14 14 0 0 1 13 9 l22 58 a24 24 0 0 0 22 16 h66 a24 24 0 0 0 22 -16 l22 -58 a14 14 0 0 1 13 -9 h170
+    a36 36 0 0 1 36 36 v178 a64 64 0 0 1 -64 64 h-480 a64 64 0 0 1 -64 -64 v-178 a36 36 0 0 1 36 -36 z"/>
+  <!-- the approval check -->
+  <circle cx="704" cy="676" r="104" fill="#18B26B" stroke="#FFFFFF" stroke-width="18" filter="url(#soft)"/>
+  <path d="M654 678 L692 716 L758 642" fill="none" stroke="#FFFFFF" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

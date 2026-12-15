@@ -1,0 +1,146 @@
+import {
+  bigint, boolean, customType, date, integer, jsonb, numeric, pgSchema, pgTable,
+  smallint, text, timestamp, uuid,
+} from 'drizzle-orm/pg-core';
+
+/**
+ * Typed table definitions for queries. The tables themselves are created by
+ * the hand-written SQL in server/drizzle/, which also holds the triggers,
+ * policies and grants that drizzle cannot express. A test checks that every
+ * column here exists in the migrated database.
+ */
+
+const bytea = customType<{ data: Buffer }>({ dataType: () => 'bytea' });
+const tz = { withTimezone: true } as const;
+
+export const tenants = pgTable('tenants', {
+  id: uuid('id').primaryKey(),
+  name: text('name').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
+export const records = pgTable('records', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  kind: text('kind').notNull(),
+  currentVersionId: uuid('current_version_id').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  deletedAt: timestamp('deleted_at', tz),
+});
+
+export const recordVersions = pgTable('record_versions', {
+  id: uuid('id').primaryKey(),
+  recordId: uuid('record_id').notNull(),
+  tenantId: uuid('tenant_id').notNull(),
+  seq: integer('seq').notNull(),
+  parentVersionId: uuid('parent_version_id'),
+  trashed: boolean('trashed').notNull(),
+  trashedAt: timestamp('trashed_at', tz),
+  fields: jsonb('fields').notNull(),
+  fieldsEnc: jsonb('fields_enc'),
+  body: text('body').notNull(),
+  bodyEnc: bytea('body_enc'),
+  attachments: jsonb('attachments').notNull(),
+  contentHash: text('content_hash').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  createdBy: uuid('created_by'),
+  source: text('source').notNull(),
+  auditEventId: uuid('audit_event_id').notNull(),
+});
+
+export const auditEvents = pgTable('audit_events', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  seq: bigint('seq', { mode: 'bigint' }).notNull(),
+  at: timestamp('at', tz).notNull(),
+  actorId: uuid('actor_id'),
+  actorKind: text('actor_kind').notNull(),
+  onBehalfOf: uuid('on_behalf_of'),
+  action: text('action').notNull(),
+  outcome: text('outcome').notNull(),
+  proposalId: uuid('proposal_id'),
+  recordId: uuid('record_id'),
+  versionId: uuid('version_id'),
+  contentHash: text('content_hash'),
+  reason: text('reason'),
+  detail: jsonb('detail'),
+  receipt: jsonb('receipt'),
+  prevHash: text('prev_hash'),
+  eventHash: text('event_hash').notNull(),
+});
+
+export const auditHeads = pgTable('audit_heads', {
+  tenantId: uuid('tenant_id').primaryKey(),
+  lastSeq: bigint('last_seq', { mode: 'bigint' }).notNull(),
+  lastHash: text('last_hash'),
+});
+
+export const telemetry = pgSchema('telemetry');
+
+export const engineEvents = telemetry.table('engine_events', {
+  eventId: uuid('event_id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  objectId: uuid('object_id'),
+  attemptSeq: smallint('attempt_seq').notNull(),
+  arrivedAt: timestamp('arrived_at', tz).notNull(),
+  decidedAt: timestamp('decided_at', tz),
+  channel: text('channel').notNull(),
+  box: text('box').notNull(),
+  engine: text('engine').notNull(),
+  outcome: text('outcome').notNull(),
+  confidence: numeric('confidence'),
+  model: text('model'),
+  promptTokens: integer('prompt_tokens'),
+  completionTokens: integer('completion_tokens'),
+  costMicros: bigint('cost_micros', { mode: 'bigint' }).notNull(),
+  proposalId: uuid('proposal_id'),
+  shapeId: uuid('shape_id').notNull(),
+  sopId: uuid('sop_id'),
+  novelShape: boolean('novel_shape').notNull(),
+  arm: text('arm').notNull(),
+  seedVersion: smallint('seed_version').notNull(),
+  phi: boolean('phi').notNull(),
+});
+
+export const ownerDecisions = telemetry.table('owner_decisions', {
+  decisionId: uuid('decision_id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  eventId: uuid('event_id').notNull(),
+  action: text('action').notNull(),
+  matchedProposal: boolean('matched_proposal').notNull(),
+  decidedAt: timestamp('decided_at', tz).notNull(),
+});
+
+export const sopEvents = telemetry.table('sop_events', {
+  sopEventId: uuid('sop_event_id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  sopId: uuid('sop_id').notNull(),
+  kind: text('kind').notNull(),
+  eventId: uuid('event_id'),
+  at: timestamp('at', tz).notNull(),
+});
+
+export const monthlyAggregates = telemetry.table('monthly_aggregates', {
+  tenantId: uuid('tenant_id').notNull(),
+  month: date('month').notNull(),
+  arm: text('arm').notNull(),
+  objectsArrived: bigint('objects_arrived', { mode: 'bigint' }).notNull(),
+  neededModel: bigint('needed_model', { mode: 'bigint' }).notNull(),
+  touchRate: numeric('touch_rate'),
+  llmCalls: bigint('llm_calls', { mode: 'bigint' }).notNull(),
+  costMicros: bigint('cost_micros', { mode: 'bigint' }).notNull(),
+  writtenAt: timestamp('written_at', tz).notNull(),
+});
+
+/** Every table defined above, for the column check. */
+export const ALL_TABLES = {
+  'public.tenants': tenants,
+  'public.records': records,
+  'public.record_versions': recordVersions,
+  'public.audit_events': auditEvents,
+  'public.audit_heads': auditHeads,
+  'telemetry.engine_events': engineEvents,
+  'telemetry.owner_decisions': ownerDecisions,
+  'telemetry.sop_events': sopEvents,
+  'telemetry.monthly_aggregates': monthlyAggregates,
+} as const;

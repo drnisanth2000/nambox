@@ -1,0 +1,46 @@
+name: mac disk image
+# Builds the Apple-silicon .dmg on a macOS runner (D1), only when the Mac app changes.
+# The app is ad-hoc signed (no Apple Developer account). The owner downloads it from the run's
+# artifacts and allows it once in System Settings → Privacy & Security → Open Anyway.
+on:
+  pull_request:
+    paths: ["mac/**", ".github/workflows/mac-dmg.yml"]
+  push:
+    branches: [main]
+    paths: ["mac/**", ".github/workflows/mac-dmg.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dmg:
+    name: unsigned dmg (Apple silicon)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mac
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      # electron-builder skips signing on pull requests unless told. The signature is ad-hoc
+      # ("-"): no certificate or secret is involved, so signing pull-request builds is safe.
+      CSC_FOR_PULL_REQUEST: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: mac/.nvmrc
+          cache: npm
+          cache-dependency-path: mac/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist
+      - name: one dmg was built
+        run: ls dist/*.dmg
+      - name: the app carries a valid ad-hoc signature
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/NamBox.app
+          codesign -dv dist/mac-arm64/NamBox.app 2>&1 | grep -q 'Signature=adhoc'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NamBox-mac-arm64-dmg
+          path: mac/dist/*.dmg
+          retention-days: 14

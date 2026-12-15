@@ -1,5 +1,6 @@
 // B1, the mail login (design §3): one interface hides how NamBox signs in to Gmail, so OAuth can
 // replace the app password later without touching the mail reader.
+import type { SecretStore } from '../../secrets/index.js';
 
 /** What the IMAP library needs to connect. The password lives here only for the connect call. */
 export interface ImapConnectOptions {
@@ -52,4 +53,9 @@ export class AppPasswordLogin implements MailLogin {
   toJSON(): { method: string } {
     return { method: this.method };
   }
+}
+
+/** The app-password login for one tenant, reading the password from A6's sealed store. */
+export function gmailLogin(store: SecretStore, tenantId: string, address: string): AppPasswordLogin {
+  return new AppPasswordLogin(address, (name) => store.get(tenantId, name));
 }

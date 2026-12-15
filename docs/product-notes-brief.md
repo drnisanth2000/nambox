@@ -15,6 +15,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 | Date | Round | What changed |
 | --- | --- | --- |
 | 2026-12-15 | 105 | The owner agreed the mail reader holds possible patient mail, keeping only where it sits in Gmail, until encrypted patient storage exists (243). |
+| 2026-12-15 | 103 | The owner approved how secrets are stored (240): sealed by the server with AES-256-GCM, versioned keys, the master key from Oracle's vault. Envelope encryption is looked at again in F2. |
 | 2026-12-15 | 102 | The owner settled a naming mismatch between §11.1 and the client contract: version sources use the contract's names, the latest (239). |
 | 2026-12-15 | 101 | The review routine (234) becomes a reusable skill, `ai-review-routine`, with no NamBox names in it. It lives in the owner's public skills repository, `drnambison-skills`, for anyone to use, with a copy in `.claude/skills/ai-review-routine/` for agents here. The owner first chose CC BY 4.0, then moved it to MIT with the rest of that repository, separate from NamBox's AGPL (238) |
 | 2026-12-15 | 100 | The owner approved how old telemetry rows are removed (235), and that the SOP log is kept forever so the SOP list stays rebuildable (236); and approved `@types/node` for the server (237): only a separate purge role may delete, and only rows past 24 months or inside a named phi migration; the app's own role can never delete. Raised by CodeRabbit's review of the S2 status note (pull request 86). |
@@ -442,7 +443,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-131 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 240 decisions; merged duplicates share a row. Change a status with its dropdown.
+132 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 241 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -712,6 +713,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 237 | The server adds `@types/node` (dev only, version 22), Node's type definitions, so the build no longer depends on getting them through Testcontainers | Decided | Owner, round 100: "add @types/node to the server" |
 | 238 | The review routine ships as a reusable skill in the owner's public skills repository, `drnambison-skills` (folder `ai-review-routine`), for anyone to see and use, with a copy in `.claude/skills/ai-review-routine/` for agents here. Licensed MIT; NamBox itself stays AGPL (202) | Decided | Owner, round 101: "new repository for all to see n use", then "yes, update #92 to drnambison-skills and MIT" (replacing the earlier "CC BY 4.0") |
 | 239 | Version sources use the names in the client contract, the latest: `create` (a record's first version), `approval` (an approved proposal) and `owner_edit` (the owner's own edit). The database also keeps `import`, `revert` and `system` for the tickets that will write them. This replaces the list in §11.1 | Decided | Owner, round 102: "A naming mismatch - use the latest" |
+| 240 | Secrets (the Gmail app password, the AI key) are sealed by the server with AES-256-GCM, Node's built-in crypto, before they reach the database: a fresh nonce each write, and the tenant, the name and the key version bound in so a sealed value cannot be moved. One row per secret per tenant, with row-level security. The master key is read once at start-up: made up in tests, from Oracle's vault on the server, how it is read there settled in F2. Keys are versioned so they can be rotated. Nothing logs a secret. The industry step up, envelope encryption (Oracle Vault holds the master key and only wraps per-secret keys), stays open for F2 | Decided | Owner, round 103: "yes, store the passwords that way for A6" |
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
 
 ### J. Packs for later (after the first release)

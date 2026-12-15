@@ -65,17 +65,12 @@ export async function startTestDatabase(): Promise<TestDatabase> {
       // Left over from a run that could not clean up: the database first, or its roles stay referenced.
       await admin.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`);
       for (const role of ROLES) await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
-      undo.push(async () => {
-        for (const role of ROLES) await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
-      });
+      for (const role of ROLES) undo.push(() => admin.unsafe(`DROP ROLE IF EXISTS ${role}`));
       undo.push(() => admin.unsafe(`DROP DATABASE IF EXISTS ${database} WITH (FORCE)`));
     }
     await createRolesAndDatabase(admin, database, passwords);
 
     const pools = new Map<RoleName, Sql>();
-    undo.push(async () => {
-      for (const pool of pools.values()) await pool.end();
-    });
     const as = (role: RoleName): Sql => {
       let pool = pools.get(role);
       if (!pool) {
@@ -83,8 +78,10 @@ export async function startTestDatabase(): Promise<TestDatabase> {
         url.username = role;
         url.password = passwords[role];
         url.pathname = `/${database}`;
-        pool = postgres(url.toString(), { max: 4, onnotice: () => {} });
-        pools.set(role, pool);
+        const created = postgres(url.toString(), { max: 4, onnotice: () => {} });
+        pools.set(role, created);
+        undo.push(() => created.end()); // each pool its own step, so one failure skips no other
+        pool = created;
       }
       return pool;
     };

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getTableColumns, getTableName } from 'drizzle-orm';
@@ -424,6 +425,18 @@ describe('db: the audit log', () => {
       detail: { note: 'Cafe\u0301' },
     }));
     expect((await withTenant(app, TENANT_A, (tx) => verifyAuditChain(tx))).ok).toBe(true);
+    // An independent JCS digest of the stored row, with no normalising, must match the stored hash.
+    const [row] = await withTenant(app, TENANT_A, (tx) => tx<Record<string, unknown>[]>`
+      SELECT id, tenant_id, seq::text AS seq, (extract(epoch FROM at) * 1000000)::bigint::text AS at,
+             actor_id, actor_kind, on_behalf_of, action, outcome, proposal_id, record_id, version_id,
+             content_hash, reason, detail, receipt, prev_hash, event_hash
+        FROM audit_events ORDER BY audit_events.seq DESC LIMIT 1`);
+    const { event_hash: stored, ...fields } = row!;
+    const jcs = (v: unknown): string => v !== null && typeof v === 'object' && !Array.isArray(v)
+      ? `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${jcs((v as Record<string, unknown>)[k])}`).join(',')}}`
+      : Array.isArray(v) ? `[${v.map(jcs).join(',')}]` : JSON.stringify(v);
+    expect(jcs(fields)).toContain('Cafe\u0301');
+    expect(createHash('sha256').update(jcs(fields), 'utf8').digest('hex')).toBe(stored);
   });
 
   it('never updates or deletes an event, whatever the role', async () => {
@@ -486,6 +499,28 @@ describe('db: telemetry', () => {
     const old = await insertEvent({ arrived_at: monthsAgo(14) });
     expect(await fails(withTenant(app, TENANT_A, (tx) =>
       tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${old}`))).toBe('42501');
+  });
+
+  it('refuses an aggregate that misses a row still being written', async () => {
+    let inserted!: () => void;
+    let release!: () => void;
+    const rowWritten = new Promise<void>((r) => (inserted = r));
+    const mayCommit = new Promise<void>((r) => (release = r));
+    // A row for an old month, inserted but not yet committed...
+    const writer = withTenant(app, TENANT_A, async (tx) => {
+      await tx`INSERT INTO telemetry.engine_events ${tx(event({ arrived_at: new Date('2015-04-10T00:00:00Z') }))}`;
+      inserted();
+      await mayCommit;
+    });
+    await rowWritten;
+    // ...while the retention run counts the month without it (zero rows), then writes the aggregate.
+    const keeper = withTenant(purge, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.monthly_aggregates
+        (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
+      VALUES (${TENANT_A}, '2015-04-01', 'rules', 0, 0, 0, 0)`);
+    setTimeout(release, 300);
+    await writer;
+    expect(await fails(keeper)).toBe('23514');
   });
 
   it('binds each clearing to its own event from the same transaction', async () => {
@@ -588,11 +623,17 @@ describe('db: telemetry', () => {
     expect(code).toBe('23514');
   });
 
-  const keepAggregates = (month: string) =>
+  // Counts taken from the rows themselves, as the retention run does.
+  const keepAggregates = (month: string, arm = 'rules') =>
     withTenant(purge, TENANT_A, (tx) => tx`
       INSERT INTO telemetry.monthly_aggregates
-        (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
-      VALUES (${TENANT_A}, ${month}, 'rules', 1, 0, 0, 0)
+        (tenant_id, month, arm, objects_arrived, needed_model, touch_rate, llm_calls, cost_micros)
+      SELECT ${TENANT_A}, ${month}::date, ${arm},
+             coalesce(v.objects_arrived, 0), coalesce(v.needed_model, 0), v.touch_rate,
+             coalesce(v.llm_calls, 0), coalesce(v.cost_micros, 0)
+        FROM (SELECT 1) one
+        LEFT JOIN telemetry.monthly_touch_rate v
+          ON v.tenant_id = ${TENANT_A} AND v.month = ${month}::date AND v.arm = ${arm}
       ON CONFLICT DO NOTHING`);
 
   it('deletes only through the purge role, and only past 24 months', async () => {

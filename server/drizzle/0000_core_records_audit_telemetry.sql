@@ -541,10 +541,20 @@ END
 $$;
 --> statement-breakpoint
 -- A month whose aggregates are kept is closed: a late row would be purged
--- without ever being counted.
+-- without ever being counted. Rows and the aggregate meet on one lock per
+-- tenant, month and arm: rows take it shared, the aggregate exclusive, so a
+-- row still being written is either counted or refused, never missed.
+-- (Read committed: each check reads what is committed once the lock is held.)
+CREATE FUNCTION telemetry.month_lock(tenant uuid, month date, arm text) RETURNS bigint
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT hashtextextended('telemetry.month:' || tenant::text || ':' || month::text || ':' || arm, 0)
+$$;
+--> statement-breakpoint
 CREATE FUNCTION telemetry.refuse_closed_month() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
+  PERFORM pg_advisory_xact_lock_shared(
+    telemetry.month_lock(NEW.tenant_id, telemetry.month_of(NEW.arrived_at), NEW.arm));
   IF EXISTS (
     SELECT 1 FROM telemetry.monthly_aggregates a
      WHERE a.tenant_id = NEW.tenant_id AND a.month = telemetry.month_of(NEW.arrived_at)
@@ -560,6 +570,35 @@ $$;
 CREATE TRIGGER engine_events_closed_month
   BEFORE INSERT ON telemetry.engine_events
   FOR EACH ROW EXECUTE FUNCTION telemetry.refuse_closed_month();
+--> statement-breakpoint
+-- A kept aggregate must count every row of its month and arm, as committed
+-- once no row of that month is still being written.
+CREATE FUNCTION telemetry.check_aggregate() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  live record;
+BEGIN
+  PERFORM pg_advisory_xact_lock(telemetry.month_lock(NEW.tenant_id, NEW.month, NEW.arm));
+  SELECT coalesce(sum(v.objects_arrived), 0) AS objects_arrived,
+         coalesce(sum(v.needed_model), 0) AS needed_model,
+         coalesce(sum(v.llm_calls), 0) AS llm_calls,
+         coalesce(sum(v.cost_micros), 0) AS cost_micros
+    INTO live
+    FROM telemetry.monthly_touch_rate v
+   WHERE v.tenant_id = NEW.tenant_id AND v.month = NEW.month AND v.arm = NEW.arm;
+  IF (NEW.objects_arrived, NEW.needed_model, NEW.llm_calls, NEW.cost_micros)
+     IS DISTINCT FROM (live.objects_arrived::bigint, live.needed_model::bigint,
+                       live.llm_calls::bigint, live.cost_micros::bigint) THEN
+    RAISE EXCEPTION 'a kept aggregate must count every row of its month'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER monthly_aggregates_complete
+  BEFORE INSERT ON telemetry.monthly_aggregates
+  FOR EACH ROW EXECUTE FUNCTION telemetry.check_aggregate();
 --> statement-breakpoint
 CREATE TRIGGER engine_events_update
   BEFORE UPDATE ON telemetry.engine_events

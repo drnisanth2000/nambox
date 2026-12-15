@@ -1,0 +1,53 @@
+// C5, fixed-order request builder (decision 241).
+// Every request is built in one fixed order so a provider that supports prompt caching can reuse
+// the opening:
+//   1. Shared opening (system message): instructions, fixed answer lists, owner's general rules.
+//      NEVER holds any real name or address.
+//   2. Mail's own part (user message): the C2-encoded mail under this request's fresh codes.
+import type { EncodedRequest } from '../encode/encoder.js';
+
+export interface PromptConfig {
+  /** Owner's workspace tags (the closed list of known tags). */
+  workspaceTags: readonly string[];
+  /** Owner's general rules (must never contain personal names or mail addresses). */
+  generalRules: readonly string[];
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user';
+  content: string;
+}
+
+export const ALLOWED_ACTIONS = ['keep', 'archive', 'reply', 'trash'] as const;
+
+/**
+ * Builds the shared opening (system message). Byte-for-byte identical across different mails
+ * for the same owner config (decision 241).
+ */
+export function buildSharedOpening(config: PromptConfig): string {
+  const tags = [...config.workspaceTags].sort();
+  const rules = [...config.generalRules];
+  return [
+    'You are NamBox, an assistant that classifies coded mail.',
+    'Answer with a single JSON object matching this exact schema:',
+    '{"tags": string[], "action": "keep" | "archive" | "reply" | "trash" | null, "summary": string}',
+    'Use ONLY the codes given in the mail payload (such as PERSON_... or ORG_...). Never invent new codes.',
+    `Known workspace tags: ${JSON.stringify(tags)}`,
+    `Allowed actions: ${JSON.stringify(ALLOWED_ACTIONS)}`,
+    'If a mail needs a tag not in the known list, include it in "tags"; NamBox will show it as a new suggestion.',
+    ...(rules.length > 0 ? ['General rules:', ...rules.map((r, i) => `${i + 1}. ${r}`)] : []),
+  ].join('\n');
+}
+
+/** Builds the two-message prompt in fixed order: shared opening first, encoded mail last. */
+export function buildPromptMessages(config: PromptConfig, encoded: EncodedRequest): readonly [ChatMessage, ChatMessage] {
+  const opening = buildSharedOpening(config);
+  const mailPart = JSON.stringify({
+    parties: encoded.parties,
+    fields: encoded.fields,
+  });
+  return [
+    { role: 'system', content: opening },
+    { role: 'user', content: mailPart },
+  ];
+}

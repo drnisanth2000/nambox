@@ -81,7 +81,7 @@ export async function buildFixtures(now: Date): Promise<Store> {
   }
 
   const matter = (title: string, stage: string, due: string, next_step: string): Fields => ({
-    title, stage, due, next_step, contact_note: '[CONTACT NOTE]', clinical_note: '[CLINICAL NOTE]',
+    title, stage, due, next_step, contact_note: '[CONTACT NOTE]',
   });
 
   await addRecord('matter-1', 'matter', [{ fields: matter('Lease counter-offer', 'drafting', day(0), 'Review the clauses'), ageDays: 5 }]);

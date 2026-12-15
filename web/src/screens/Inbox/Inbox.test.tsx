@@ -1,0 +1,189 @@
+// @vitest-environment jsdom
+// E2 acceptance: views by tag, one mail in several views, a suggestion card with its source,
+// and the side-by-side display that stays hidden on the blind tenth until the owner decides.
+import { afterEach, describe, expect, it } from 'vitest'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { fixedClock } from '../../api/clock'
+import { StandInApi } from '../../api/standin/StandInApi'
+import { ApiProvider } from '../../app/ApiContext'
+import type { NamBoxApi, RecordView } from '../../api/contract'
+import { Inbox, loadMail } from './Inbox'
+
+async function renderInbox(prepare?: (api: StandInApi) => Promise<void>,
+  opts: { lose?: { method: string; times: number }; wrap?: (api: StandInApi) => NamBoxApi } = {}) {
+  let lost = 0
+  const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z'),
+    loseResponseAfterWrite: (m) => (m === opts.lose?.method && lost < opts.lose.times ? (lost += 1, true) : false) })
+  if (prepare) await prepare(api)
+  render(<ApiProvider api={opts.wrap ? opts.wrap(api) : api}><Inbox /></ApiProvider>)
+  await screen.findByText('Invoice for November')
+  return api
+}
+
+const listed = () => within(screen.getByRole('list', { name: 'Mail' })).queryAllByRole('button')
+  .map((b) => b.querySelector('div')?.textContent)
+const view = (name: string) => fireEvent.click(within(screen.getByRole('group', { name: 'Views' })).getByRole('button', { name }))
+const open = (title: string) => fireEvent.click(screen.getByText(title, { selector: 'div' }))
+
+afterEach(cleanup)
+
+describe('Inbox', () => {
+  it('All workspaces shows every mail; a workspace view shows only its tag', async () => {
+    await renderInbox()
+    expect([...listed()].sort()).toEqual(['Invoice for November', 'Timetable change', 'Weekly newsletter'])
+    view('Company')
+    expect(listed()).toEqual(['Invoice for November'])
+    view('Clinic')
+    expect(listed()).toEqual([])
+    expect(screen.getByText('No mail in Clinic.')).toBeTruthy()
+  })
+
+  it('one mail shows in each of its workspace views', async () => {
+    await renderInbox(async (api) => {
+      const r = await api.getRecord('mail-1')
+      await api.tagMail('mail-1', r.current.id, r.current.content_hash, ['Company', 'College'], 'test-tag-1')
+    })
+    view('Company')
+    expect(listed()).toContain('Invoice for November')
+    view('College')
+    expect(listed()).toContain('Invoice for November')
+  })
+
+  it('a suggestion card says where it came from', async () => {
+    await renderInbox(async (api) => {
+      const r = await api.getRecord('mail-1')
+      await api.createProposal({ origin: 'rule', on_behalf_of: 'Vendor bills go to Company', rationale: 'File the bill in Company.',
+        items: [{ record_id: 'mail-1', base_version_id: r.current.id, set: { workspace_tags: ['Company', 'College'] } }] },
+      'test-proposal-1')
+    })
+    open('Invoice for November')
+    const card = await screen.findByTestId('suggestion')
+    expect(card.textContent).toContain('File the bill in Company.')
+    expect(card.textContent).toContain('From the rule "Vendor bills go to Company"')
+  })
+
+  it('a mail outside the study shows no side-by-side card', async () => {
+    await renderInbox()
+    open('Invoice for November')
+    await screen.findByRole('region', { name: 'Selected mail' })
+    expect(screen.queryByRole('region', { name: 'Side-by-side suggestions' })).toBeNull()
+  })
+
+  it('a hidden study mail shows no proposal before the decision', async () => {
+    const api = await renderInbox()
+    open('Weekly newsletter')
+    const study = await screen.findByRole('region', { name: 'Side-by-side suggestions' })
+    expect(within(study).getByText(/hidden tenth/)).toBeTruthy()
+    expect(screen.queryByTestId('suggestion-left')).toBeNull()
+    expect(screen.queryByTestId('suggestion-right')).toBeNull()
+    expect(within(study).queryByText(/Suggestion 1|Suggestion 2|From your rules|From the AI/)).toBeNull()
+
+    fireEvent.click(within(study).getByLabelText('Archive'))
+    fireEvent.click(within(study).getByRole('button', { name: 'Save my choice' }))
+
+    expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.getByTestId('suggestion-left').textContent).toContain('From your rules')
+    expect(screen.getByTestId('suggestion-right').textContent).toContain('From the AI')
+    expect((await api.getStudyCard('mail-3')).decided).toBe(true)
+  })
+
+  it('an open study mail shows both suggestions, and who made each only after the choice', async () => {
+    await renderInbox()
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    const right = screen.getByTestId('suggestion-right')
+    expect(left.textContent).toContain('College · Reply')
+    expect(right.textContent).toContain('College · Keep in the inbox')
+    expect(left.textContent).not.toMatch(/From your rules|From the AI/)
+    expect(right.textContent).not.toMatch(/From your rules|From the AI/)
+
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.getByTestId('suggestion-left').textContent).toContain('From the AI')
+    expect(screen.getByTestId('suggestion-right').textContent).toContain('From your rules')
+  })
+
+  it('a lost answer is retried with the same key: the choice is saved once and no error shows', async () => {
+    await renderInbox(undefined, { lose: { method: 'decideStudyMail', times: 1 } })
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('after every retry is lost, a different choice shows the earlier saved one instead of replaying it', async () => {
+    await renderInbox(undefined, { lose: { method: 'decideStudyMail', times: 3 } })
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    await screen.findByRole('alert')
+    fireEvent.click(within(screen.getByTestId('suggestion-right')).getByRole('button', { name: 'Choose Suggestion 2' }))
+    expect(await screen.findByText('Your earlier choice had already been saved.')).toBeTruthy()
+    expect(screen.getByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Choose Suggestion/ })).toBeNull()
+  })
+
+  it('once a choice is saved its buttons do not come back while the card reloads', async () => {
+    // After the first load of mail-2's card, every reload never finishes: only the write's own answer
+    // can show the result. The count lives outside the trap, so it survives each property lookup.
+    let mail2Loads = 0
+    await renderInbox(undefined, { wrap: (api) => new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop !== 'getStudyCard' || typeof v !== 'function') return typeof v === 'function' ? v.bind(target) : v
+        return (id: string) => (id === 'mail-2' && ++mail2Loads > 1 ? new Promise(() => {}) : target.getStudyCard(id))
+      },
+    }) })
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Choose Suggestion/ })).toBeNull()
+    expect(mail2Loads).toBeGreaterThan(1)
+  })
+
+  it('a workspace whose key is "all" is still its own view', async () => {
+    await renderInbox(undefined, { wrap: (api) => new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop === 'getRegistry') {
+          return async () => {
+            const r = await target.getRegistry()
+            return { ...r, facets: r.facets.map((f) => f.key !== 'workspace_tags' ? f
+              : { ...f, options: [...(f.options ?? []), { key: 'all', label: 'Everything else', position: 99 }] }) }
+          }
+        }
+        if (prop === 'queryRecords') {
+          return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+            const page = await target.queryRecords(q)
+            return { ...page, rows: page.rows.map((m): RecordView => m.id !== 'mail-3' ? m
+              : { ...m, current: { ...m.current, fields: { ...m.current.fields, workspace_tags: ['all'] } } }) }
+          }
+        }
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    }) })
+    view('Everything else')
+    expect(listed()).toEqual(['Weekly newsletter'])
+    view('All workspaces')
+    expect(listed()).toHaveLength(3)
+  })
+})
+
+describe('loadMail', () => {
+  it('reads every page, past 2,000 mails', async () => {
+    const total = 2050
+    const fake = { queryRecords: async (q: { cursor?: string | null }) => {
+      const start = q.cursor ? Number(q.cursor) : 0
+      const rows = Array.from({ length: Math.min(100, total - start) }, (_, i) => ({ id: `mail-${start + i}` }))
+      return { rows, next_cursor: start + 100 < total ? String(start + 100) : null }
+    } } as unknown as NamBoxApi
+    expect(await loadMail(fake)).toHaveLength(total)
+  })
+
+  it('stops with an error on a repeated page instead of looping', async () => {
+    const fake = { queryRecords: async () => ({ rows: [], next_cursor: 'same' }) } as unknown as NamBoxApi
+    await expect(loadMail(fake)).rejects.toThrow('The mail list repeated a page')
+  })
+})

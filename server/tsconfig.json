@@ -1,7 +1,9 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "lib": ["ES2022"],
+    "lib": [
+      "ES2022"
+    ],
     "module": "ESNext",
     "moduleResolution": "bundler",
     "strict": true,
@@ -9,10 +11,22 @@
     "exactOptionalPropertyTypes": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "noEmit": true,
     "outDir": "dist",
-    "rootDir": "src"
+    "rootDir": ".."
   },
-  "include": ["src"]
+  "include": [
+    "src",
+    "../web/src/api/core",
+    "../web/src/api/contract.ts",
+    "../web/src/api/errors.ts",
+    "../web/src/api/hash.ts",
+    "../web/src/api/clock.ts",
+    "../web/src/api/contract-suite",
+    "../web/src/api/standin/fixtures.ts",
+    "../web/src/api/standin/store.ts"
+  ]
 }

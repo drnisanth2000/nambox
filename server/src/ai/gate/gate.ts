@@ -32,7 +32,8 @@ export interface GateResult {
 
 /** Health ID numbers: a mail carrying one is patient mail, whatever the owner said before. */
 const HEALTH_IDS: ReadonlyArray<[RegExp, string]> = [
-  [/\b\d{2}-\d{4}-\d{4}-\d{4}\b/, 'a health ID number (ABHA form)'],
+  // 14 digits in ABHA's 2-4-4-4 groups, with hyphens, spaces, dashes, dots or nothing between them.
+  [/(?<!\d)\d{2}[-\s–—.]?\d{4}[-\s–—.]?\d{4}[-\s–—.]?\d{4}(?!\d)/, 'a health ID number (ABHA form)'],
   [/\b(abha|uhid|mrn|ipd?\s*no\.?|opd?\s*no\.?|patient\s*id|hospital\s*no\.?)\b/i, 'a hospital or health ID label'],
 ];
 
@@ -50,17 +51,25 @@ const LAB_VALUES: readonly RegExp[] = [
 ];
 
 /** Hints: any one, without a strong sign, makes the mail "unsure". */
-const HINT_WORDS = /\b(patients?|doctor|dr\.?|appointments?|consultations?|clinics?|hospitals?|medical|medicines?|health|healthcare|symptoms?|fever|pain|tablets?|capsules?|syrup|injections?|treatment|scans?|surgery|diagnos\w*|pregnan\w*|therapy|physiotherapy|vaccin\w*|allerg\w*|nurse|pharmacy|chemist|insurance\s+claim|cashless|tpa|lab|pathology|reports?\s+(are|is)\s+ready|test\s+results?|my\s+(mother|father|wife|husband|son|daughter|child)\b.*\b(unwell|sick|ill|admitted))\b/i;
+const HINT_WORDS = /\b(patients?|doctor|mri|ct|x-?rays?|ultrasound|usg|sonography|ecg|dr\.?|appointments?|consultations?|clinics?|hospitals?|medical|medicines?|health|healthcare|symptoms?|fever|pain|tablets?|capsules?|syrup|injections?|treatment|scans?|surgery|diagnos\w*|pregnan\w*|therapy|physiotherapy|vaccin\w*|allerg\w*|nurse|pharmacy|chemist|insurance\s+claim|cashless|tpa|lab|pathology|reports?\s+(are|is)\s+ready|test\s+results?|my\s+(mother|father|wife|husband|son|daughter|child)\b.*\b(unwell|sick|ill|admitted))\b/i;
 
 /** A sender whose domain looks like a health provider. Only the domain: "care@" is any helpdesk. */
 const HEALTH_DOMAIN = /(hospital|clinic|health|medical|medicare|diagnostic|pathology|pharma|nursing|dental|derma|ortho|cardio|onco|neuro|maternity|ayurved)/i;
 
 /** Attachments named like clinical documents or images of them. */
-const CLINICAL_ATTACHMENT = /(report|scan|rx|prescription|discharge|lab|xray|x-ray|mri|ct_|usg|ecg|echo)/i;
+const CLINICAL_ATTACHMENT = /(report|scan|rx|prescription|discharge|lab|xray|x-ray|mri|usg|ecg|echo|(?<![a-z])ct(?![a-z]))/i;
+
+/** Lookalike letters folded and invisible characters removed, so neither hides a sign. */
+const INVISIBLE = /[\u00ad\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g;
+const clean = (text: string): string => text.normalize('NFKC').replace(INVISIBLE, '');
+
+function mailText(mail: GateMail): { text: string; attachments: string } {
+  const attachments = clean((mail.attachmentNames ?? []).join('\n'));
+  return { attachments, text: clean([mail.fromName ?? '', mail.subject, mail.body].join('\n')) + '\n' + attachments };
+}
 
 function patientSigns(mail: GateMail): { strong: string[]; hints: string[] } {
-  const attachments = (mail.attachmentNames ?? []).join('\n');
-  const text = [mail.fromName ?? '', mail.subject, mail.body, attachments].join('\n');
+  const { text, attachments } = mailText(mail);
   const strong: string[] = [];
   const hints: string[] = [];
 
@@ -79,7 +88,7 @@ function patientSigns(mail: GateMail): { strong: string[]; hints: string[] } {
 
 /** True when the mail carries a health ID: no correction can make such a mail ordinary. */
 export function carriesHealthId(mail: GateMail): boolean {
-  const text = [mail.fromName ?? '', mail.subject, mail.body, (mail.attachmentNames ?? []).join('\n')].join('\n');
+  const { text } = mailText(mail);
   return HEALTH_IDS.some(([pattern]) => pattern.test(text));
 }
 

@@ -103,3 +103,39 @@ describe('ai/gate: the owner corrects a wrong guess (decision 210)', () => {
     expect(result).toMatchObject({ verdict: 'patient', treatAsPatient: true, fromOwnerCorrection: false });
   });
 });
+
+describe('ai/gate: review fixes', () => {
+  const mail = (body: string, extra: Partial<{ from: string; subject: string; attachmentNames: string[] }> = {}) => ({
+    from: 'someone@sample.example', subject: 'Hello', body, ...extra,
+  });
+
+  it('catches an ABHA number written with spaces, dashes, dots or nothing between the groups', () => {
+    for (const id of ['91 0000 1111 2222', '91–0000–1111–2222', '91.0000.1111.2222', '91000011112222']) {
+      expect(classify(mail(`Number ${id} attached`)).verdict, id).toBe('patient');
+    }
+  });
+
+  it('is not fooled by an invisible character or a lookalike letter', () => {
+    expect(classify(mail('Please send the dis​charge summary')).verdict).toBe('patient');
+    expect(classify(mail('Please send the ｄｉｓｃｈａｒｇｅ summary')).verdict).toBe('patient');
+  });
+
+  it('treats a scan named without "report" or "scan" as patient', () => {
+    expect(classify(mail('Had an MRI yesterday')).treatAsPatient).toBe(true);
+    expect(classify(mail('CT tomorrow at ten')).treatAsPatient).toBe(true);
+    expect(classify(mail('See attached', { attachmentNames: ['ct.pdf'] })).treatAsPatient).toBe(true);
+    expect(classify(mail('See attached', { attachmentNames: ['contract.pdf'] })).treatAsPatient).toBe(false);
+  });
+
+  it('a health ID with spaces still overrides an earlier "ordinary"', async () => {
+    const memory = new InMemoryGateMemory();
+    const m = mail('Quarterly newsletter', { from: 'news@sample.example' });
+    await correctGate(m, 'unsure', 'ordinary', 'owner', memory);
+    expect((await gate({ ...m, body: 'ID 91 0000 1111 2222' }, memory)).treatAsPatient).toBe(true);
+  });
+
+  it('a sender with a display name has the same shape as the bare address', async () => {
+    expect(await shapeOf({ from: 'Journal <Alerts@Journal.example>' })).toBe(await shapeOf({ from: 'alerts@journal.example' }));
+    await expect(shapeOf({ from: 'odd\ud800@sample.example' })).resolves.toMatch(/^sender:[0-9a-f]{64}$/);
+  });
+});

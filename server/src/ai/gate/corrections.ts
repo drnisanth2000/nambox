@@ -2,6 +2,7 @@
 // time. A correction is remembered by the mail's shape, never by its content: the shape is a
 // one-way hash of the sender's address, so the memory holds no name, subject or body text.
 
+import { createHash } from 'node:crypto';
 import { carriesHealthId, classify, type GateMail, type GateResult } from './gate.js';
 
 /** What the owner says a mail really is. */
@@ -35,11 +36,15 @@ export class InMemoryGateMemory implements GateMemory {
   }
 }
 
-/** The mail's shape: a SHA-256 of the sender's address, lower-cased and trimmed. */
+/**
+ * The mail's shape: a SHA-256 of the sender's address, lower-cased and trimmed. "Journal
+ * <alerts@journal.example>" and "alerts@journal.example" are the same sender.
+ */
 export async function shapeOf(mail: Pick<GateMail, 'from'>): Promise<string> {
-  const address = mail.from.trim().toLowerCase();
-  const digest = await webCrypto().subtle.digest('SHA-256', utf8(address));
-  return `sender:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+  const from = mail.from.trim();
+  const inBrackets = /<([^<>]+)>\s*$/.exec(from);
+  const address = (inBrackets ? inBrackets[1]! : from).trim().toLowerCase();
+  return `sender:${createHash('sha256').update(address, 'utf8').digest('hex')}`;
 }
 
 /**
@@ -70,26 +75,4 @@ export async function correctGate(
   const correction: GateCorrection = { shape: await shapeOf(mail), was, now, by, at: at.toISOString() };
   await memory.record(correction);
   return correction;
-}
-
-// Node 22 has Web Crypto on globalThis; the server's TypeScript settings carry no DOM or Node
-// types, so the two pieces used here are typed locally.
-interface SubtleDigest {
-  subtle: { digest(algorithm: 'SHA-256', data: Uint8Array): Promise<ArrayBuffer> };
-}
-function webCrypto(): SubtleDigest {
-  return (globalThis as unknown as { crypto: SubtleDigest }).crypto;
-}
-function utf8(text: string): Uint8Array {
-  const escaped = encodeURIComponent(text);
-  const bytes: number[] = [];
-  for (let i = 0; i < escaped.length; i++) {
-    if (escaped[i] === '%') {
-      bytes.push(parseInt(escaped.slice(i + 1, i + 3), 16));
-      i += 2;
-    } else {
-      bytes.push(escaped.charCodeAt(i));
-    }
-  }
-  return Uint8Array.from(bytes);
 }

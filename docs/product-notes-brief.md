@@ -14,7 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
-| 2026-12-15 | 107 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) held for the owner's next answer |
+| 2026-12-15 | 107 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) approved as an optional extra for later, outside the study |
 | 2026-12-15 | 106 | Owner review, batch 2: AI and privacy. 69 approved for codebook / de-identified requests, with cost per customer later and fixed-monthly Gemini and Grok sign-in plans added as gateway providers (tokens and estimated API cost logged, monthly fees counted, separate from the OpenRouter caps, zero-retention calls kept on OpenRouter); 132 rewritten to match the codebook and to move own models to later; 133 rewritten: rules first plus one AI suggestion per mail during the study; 97 approved and named Cascade Learning, with broken rules sent to the owner; 141 approved for the first release, with browser reading of other accounts later |
 | 2026-12-15 | 105 | Owner review of the Proposed rows, batch 1: rows already overtaken. 77, 137 and 124–125 dropped ("no"); 25 rewritten to match 179 and 208 ("change"); 134 approved with wording matching the codebook rules of 198–200, so patient mail goes as a generic case question. The owner parked 18 rows that only later work needs (Letters, Website, later packs, billing, model workshop and others): they stay Proposed and are marked parked |
 | 2026-12-15 | 101 | The review routine (234) becomes a reusable skill, `ai-review-routine`, with no NamBox names in it. It lives in the owner's public skills repository, `drnambison-skills`, for anyone to use, with a copy in `.claude/skills/ai-review-routine/` for agents here. The owner first chose CC BY 4.0, then moved it to MIT with the rest of that repository, separate from NamBox's AGPL (238) |
@@ -443,7 +443,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-142 rows are decided by the owner, 78 are proposals awaiting your yes (19 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
+143 rows are decided by the owner, 77 are proposals awaiting your yes (19 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -551,7 +551,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Proposed | Later; Parked for later (owner, round 105) |
 | 105 | Knowledge packs: a professional's own books answer with checked page citations | Proposed | Later; Parked for later (owner, round 105) |
 | 20 | MedGemma for drafting only; regulator-cleared models for detection | Proposed | Clinic pack; Parked for later (owner, round 105) |
-| 142 | Apple's on-device model is an optional local model through the Mac companion, beside Ollama and MLX; Apple Mail's own summaries are fine for personal reading; it cannot run on the VPS | Proposed | Round 45: small model, Mac must be on; good for sorting and summaries, weak for drafting |
+| 142 | Apple's on-device model is an optional extra local model through the Mac app, later, not in the first release; it stays out of the study's AI arm. Apple Mail's own summaries are fine for personal reading; it cannot run on the VPS | Decided | Owner, round 107: "yes, optional extra for later". Challenges noted: the Mac must be awake, a small model (sorting and summaries, weak at drafting), a small Swift helper beside the Electron app, Apple-chip Macs with Apple Intelligence only |
 
 ### F. Agents, assistants and the desktop
 

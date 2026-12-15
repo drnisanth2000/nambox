@@ -167,6 +167,40 @@ describe('secrets (A6)', () => {
   });
 });
 
+describe('secrets edge cases (A6)', () => {
+  it('two saves of a new name at once log one save and one replace', async () => {
+    const store = new SecretStore(app, new Keyring([keyOne]));
+    await Promise.all([
+      store.put(TENANT_C, 'race_case', 'made-up-a', OWNER),
+      store.put(TENANT_C, 'race_case', 'made-up-b', OWNER),
+    ]);
+    const audit = await withTenant(owner, TENANT_C, (tx) => tx<{ action: string }[]>`
+      SELECT action FROM audit_events WHERE detail->>'name' = 'race_case' ORDER BY seq`);
+    expect(audit.map((a) => a.action)).toEqual(['secret.save', 'secret.replace']);
+  });
+
+  it('refuses an empty secret, naming only the secret', async () => {
+    const store = new SecretStore(app, new Keyring([keyOne]));
+    await expect(store.put(TENANT_C, 'empty_case', '', OWNER)).rejects.toThrow('the secret "empty_case" is empty');
+    expect(await store.get(TENANT_C, 'empty_case')).toBeNull();
+  });
+
+  it('a changed key version fails to open, even when both keys are known', async () => {
+    const both = new SecretStore(app, new Keyring([keyOne, keyTwo]));
+    await new SecretStore(app, new Keyring([keyOne])).put(TENANT_C, 'version_case', FAKE_PASSWORD, OWNER);
+    await withTenant(owner, TENANT_C, (tx) => tx`UPDATE secrets SET key_version = 2 WHERE name = 'version_case'`);
+    await expect(both.get(TENANT_C, 'version_case')).rejects.toBeInstanceOf(SecretUnreadable);
+  });
+
+  it('reseal leaves rows sealed by a newer key alone', async () => {
+    const tenant = '0190e000-0000-7000-8000-0000000000e6';
+    await createTenant(owner, tenant, 'Sample tenant E');
+    await new SecretStore(app, new Keyring([keyOne, keyTwo])).put(tenant, 'newer_case', FAKE_PASSWORD, OWNER);
+    expect(await new SecretStore(app, new Keyring([keyOne])).reseal(tenant)).toBe(0);
+    expect(await new SecretStore(app, new Keyring([keyTwo])).get(tenant, 'newer_case')).toBe(FAKE_PASSWORD);
+  });
+});
+
 describe('keyring (A6)', () => {
   it('reads keys from the environment and seals with the newest', () => {
     const ring = keyringFromEnv({
@@ -186,6 +220,10 @@ describe('keyring (A6)', () => {
       expect(String(e)).not.toContain(short);
     }
     expect(() => new Keyring([keyOne, { ...keyOne }])).toThrow(/listed twice/);
+    expect(() => new Keyring([{ version: 2_147_483_648, key: keyOne.key }])).toThrow(/from 1 to 2147483647/);
+    const ring = new Keyring([keyOne]);
+    ring.key(1)!.fill(0);
+    expect(ring.key(1)!.equals(keyOne.key)).toBe(true);
     expect(() => keyringFromEnv({ NAMBOX_SECRET_KEYS: 'not-a-key' })).toThrow(/entry 1 is not version:base64/);
   });
 });

@@ -9,6 +9,8 @@ export interface MasterKey {
 }
 
 const KEY_BYTES = 32;
+/** The database stores the version as a 32-bit integer. */
+const MAX_VERSION = 2_147_483_647;
 
 export class Keyring {
   readonly #keys = new Map<number, Buffer>();
@@ -17,7 +19,9 @@ export class Keyring {
   constructor(keys: MasterKey[]) {
     if (keys.length === 0) throw new Error('the secrets keyring needs at least one key');
     for (const { version, key } of keys) {
-      if (!Number.isInteger(version) || version < 1) throw new Error('a key version must be a whole number from 1');
+      if (!Number.isInteger(version) || version < 1 || version > MAX_VERSION) {
+        throw new Error(`a key version must be a whole number from 1 to ${MAX_VERSION}`);
+      }
       if (key.length !== KEY_BYTES) throw new Error(`secrets key version ${version} must be ${KEY_BYTES} bytes`);
       if (this.#keys.has(version)) throw new Error(`secrets key version ${version} is listed twice`);
       this.#keys.set(version, Buffer.from(key));
@@ -30,8 +34,10 @@ export class Keyring {
     return this.#current;
   }
 
+  /** A copy, so a caller cannot change the key the keyring holds. */
   key(version: number): Buffer | undefined {
-    return this.#keys.get(version);
+    const key = this.#keys.get(version);
+    return key ? Buffer.from(key) : undefined;
   }
 
   // Never show key bytes, whether logged, printed or turned into JSON.

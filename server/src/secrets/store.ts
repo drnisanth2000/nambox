@@ -35,17 +35,20 @@ export class SecretStore {
   /** Saves or replaces a secret, and writes an audit event that names it but never holds it. */
   async put(tenantId: string, name: string, value: string, actor: Actor): Promise<void> {
     checkName(name);
+    if (typeof value !== 'string' || value.length === 0) throw new Error(`the secret "${name}" is empty`);
     const sealed = this.#seal(tenantId, name, value);
     await withTenant(this.sql, tenantId, async (tx) => {
-      const [before] = await tx`SELECT 1 FROM secrets WHERE name = ${name} FOR UPDATE`;
-      await tx`
+      // xmax = 0 only on a fresh insert: this tells save from replace in the same statement, so two
+      // saves of a new name at once are logged as one save and one replace.
+      const [row] = await tx<{ inserted: boolean }[]>`
         INSERT INTO secrets (tenant_id, name, key_version, nonce, ciphertext, auth_tag)
         VALUES (${tenantId}, ${name}, ${sealed.key_version}, ${sealed.nonce}, ${sealed.ciphertext},
                 ${sealed.auth_tag})
         ON CONFLICT (tenant_id, name) DO UPDATE
           SET key_version = EXCLUDED.key_version, nonce = EXCLUDED.nonce,
-              ciphertext = EXCLUDED.ciphertext, auth_tag = EXCLUDED.auth_tag, updated_at = now()`;
-      await audit(tx, tenantId, actor, before ? 'secret.replace' : 'secret.save', name);
+              ciphertext = EXCLUDED.ciphertext, auth_tag = EXCLUDED.auth_tag, updated_at = now()
+        RETURNING (xmax = 0) AS inserted`;
+      await audit(tx, tenantId, actor, row!.inserted ? 'secret.save' : 'secret.replace', name);
     });
   }
 
@@ -71,7 +74,8 @@ export class SecretStore {
   }
 
   /**
-   * Re-seals every secret of a tenant that an older key sealed, with the newest key. Run after a
+   * Re-seals every secret of a tenant that an older key sealed, with the newest key. Rows sealed by a
+   * newer key than this server knows (during a rolling deploy) are left alone, never sealed down. Run after a
    * new key is added; once it has run for every tenant, the old key can be retired.
    */
   async reseal(tenantId: string): Promise<number> {
@@ -79,7 +83,7 @@ export class SecretStore {
     return withTenant(this.sql, tenantId, async (tx) => {
       const rows = await tx<(SealedRow & { name: string })[]>`
         SELECT name, key_version, nonce, ciphertext, auth_tag FROM secrets
-         WHERE key_version <> ${current} FOR UPDATE`;
+         WHERE key_version < ${current} FOR UPDATE`;
       for (const row of rows) {
         const sealed = this.#seal(tenantId, row.name, this.#open(tenantId, row.name, row));
         await tx`

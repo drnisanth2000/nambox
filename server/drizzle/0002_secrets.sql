@@ -22,3 +22,6 @@ CREATE POLICY tenant_isolation ON secrets
   USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
 --> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE, DELETE ON secrets TO nambox_app;
+--> statement-breakpoint
+-- Backups read sealed rows only; the keys never live in the database.
+GRANT SELECT ON secrets TO nambox_verify;

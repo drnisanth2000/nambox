@@ -41,7 +41,7 @@ class AadhaarRecognizer(PatternRecognizer):
     def __init__(self) -> None:
         super().__init__(
             supported_entity="IN_AADHAAR",
-            patterns=[Pattern("aadhaar", r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b", 0.6)],
+            patterns=[Pattern("aadhaar", r"\b[2-9]\d{3}[ .-]?\d{4}[ .-]?\d{4}\b", 0.6)],
             context=["aadhaar", "aadhar", "uid", "uidai"],
         )
 

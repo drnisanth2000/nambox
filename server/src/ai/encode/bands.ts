@@ -12,7 +12,7 @@ export function amountBand(rupees: number): string {
 }
 
 /** Rupee amounts written in a mail: ₹4,200 / Rs. 4200 / INR 4,200.50 / 1.5 lakh. */
-export const AMOUNT = /(?:₹|\brs\.?|\binr)\s?(\d[\d,]*(?:\.\d+)?)(?:\s?(lakhs?|lacs?|crores?|cr|k)\b)?|\b(\d+(?:\.\d+)?)\s?(lakhs?|lacs?|crores?)\b/gi;
+export const AMOUNT = /(?:₹|\brs\.?|\binr)\s*(\d[\d,]*(?:\.\d+)?)(?:\s*(lakhs?|lacs?|crores?|cr|k)\b)?|\b(\d[\d,]*(?:\.\d+)?)\s*(lakhs?|lacs?|crores?)\b/gi;
 
 export function amountOf(match: RegExpExecArray): number | undefined {
   const figure = Number((match[1] ?? match[3] ?? '').replace(/,/g, ''));

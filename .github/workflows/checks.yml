@@ -26,6 +26,20 @@ jobs:
       - run: python3 scripts/render_screens.py --no-png
       - name: generated HTML is committed
         run: git diff --exit-code -- design/screens/html design/screens/README.md
+  presidio:
+    name: presidio checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: presidio/requirements.txt
+      - run: pip install -r presidio/requirements.txt
+      - name: the service's own tests (the image build runs them too)
+        working-directory: presidio
+        run: PYTHONPATH=. python -m unittest tests/test_recognizers.py
   web:
     name: web client checks
     runs-on: ubuntu-latest

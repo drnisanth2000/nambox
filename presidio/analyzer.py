@@ -39,9 +39,20 @@ def build_analyzer() -> AnalyzerEngine:
     return engine
 
 
+def utf16_offsets(text: str) -> list[int]:
+    """Python counts characters (code points); the server's JavaScript counts UTF-16 units, in
+    which an emoji is two. This maps each Python index to the JavaScript one, so a name after an
+    emoji is cut at the right place and no part of it is left showing."""
+    offsets = [0]
+    for ch in text:
+        offsets.append(offsets[-1] + (2 if ord(ch) > 0xFFFF else 1))
+    return offsets
+
+
 def analyze(engine: AnalyzerEngine, text: str) -> list[dict]:
     results = engine.analyze(text=text, language="en", entities=ENTITIES, score_threshold=SCORE_THRESHOLD)
+    js = utf16_offsets(text)
     return sorted(
-        ({"type": r.entity_type, "start": r.start, "end": r.end, "score": round(r.score, 2)} for r in results),
+        ({"type": r.entity_type, "start": js[r.start], "end": js[r.end], "score": round(r.score, 2)} for r in results),
         key=lambda f: (f["start"], -f["end"]),
     )

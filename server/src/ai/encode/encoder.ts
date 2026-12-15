@@ -64,7 +64,7 @@ const DROPPED: Readonly<Record<string, string>> = {
 /** Backstops in plain code, so a miss by Presidio still drops these. */
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const LINK = /\bhttps?:\/\/\S+|\bwww\.\S+/gi;
-const LONG_NUMBER = /\d(?:[\d -]{4,}\d)/g; // six or more digits, spaces or dashes allowed between
+const LONG_NUMBER = /\d(?:[\d ,.-]{4,}\d)/g; // six or more digits; spaces, commas, dots or dashes allowed between
 
 type Kind = 'party' | 'drop' | 'amount' | 'date';
 interface Span { start: number; end: number; kind: Kind; priority: number; label: string; party?: PartyKind }

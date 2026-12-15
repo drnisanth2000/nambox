@@ -7,7 +7,7 @@ import unittest
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-from analyzer import analyze, build_analyzer
+from analyzer import analyze, build_analyzer, utf16_offsets
 from recognizers import verhoeff_valid
 
 ENGINE = build_analyzer()
@@ -18,6 +18,23 @@ def types_in(text: str) -> dict[str, set[str]]:
     for f in analyze(ENGINE, text):
         found.setdefault(f["type"], set()).add(text[f["start"]:f["end"]])
     return found
+
+
+class Offsets(unittest.TestCase):
+    def test_offsets_count_utf16_units_as_javascript_does(self) -> None:
+        self.assertEqual(utf16_offsets("a\U0001F64Fb"), [0, 1, 3, 4])
+
+    def test_a_finding_after_an_emoji_lines_up_in_javascript_units(self) -> None:
+        text = "Thanks \U0001F64F PAN ABCPK1234F"
+        units = text.encode("utf-16-le")
+        pans = [f for f in analyze(ENGINE, text) if f["type"] == "IN_PAN"]
+        self.assertEqual(len(pans), 1)
+        found = units[pans[0]["start"] * 2:pans[0]["end"] * 2].decode("utf-16-le")
+        self.assertEqual(found, "ABCPK1234F")
+
+    def test_aadhaar_with_dots(self) -> None:
+        found = {f["type"] for f in analyze(ENGINE, "Aadhaar 2345.6789.0124 on file")}
+        self.assertIn("IN_AADHAAR", found)
 
 
 class IndianIds(unittest.TestCase):
@@ -85,6 +102,17 @@ class Service(unittest.TestCase):
         self.assertEqual(self.post(b"{not json")[0], 400)
         self.assertEqual(self.post(json.dumps({"text": 5}).encode())[0], 400)
         self.assertEqual(self.post(json.dumps({"text": "x" * 70000}).encode())[0], 413)
+
+    def test_a_non_numeric_content_length_is_a_400(self) -> None:
+        import http.client
+        host, port = self.server.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=10)
+        conn.putrequest("POST", "/analyze")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", "lots")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
 
     def test_health(self) -> None:
         with urllib.request.urlopen(f"{self.base}/health") as response:

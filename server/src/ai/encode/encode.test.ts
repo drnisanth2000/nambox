@@ -111,3 +111,29 @@ describe('ai/encode: the Presidio client', () => {
     await expect(wild.analyze('short')).rejects.toBeInstanceOf(PresidioUnavailable);
   });
 });
+
+describe('ai/encode: review fixes', () => {
+  it('drops a long number written with commas, and bands an amount with spaces or commas', async () => {
+    const none = { analyze: async () => [] };
+    const { request } = await encode({ parties: [], fields: { body: 'Ref 1,20,000 and 123,456,789. Pay ₹  4,200 or 1,500 lakhs' } }, none, { now: NOW });
+    const sent = request.fields.body!;
+    expect(sent).not.toMatch(/1,20,000|123,456,789|4,200|1,500/);
+    expect(sent).toContain('[amount ₹1k–10k]');
+    expect(sent).toContain('[amount over ₹1 crore]');
+  });
+
+  it('refuses a text too long for Presidio without calling it', async () => {
+    let called = false;
+    const client = new HttpPresidio('http://presidio.test', async () => { called = true; return { ok: true, status: 200, json: async () => ({ findings: [] }) }; });
+    await expect(client.analyze('x'.repeat(70_000))).rejects.toBeInstanceOf(PresidioUnavailable);
+    expect(called).toBe(false);
+  });
+
+  it('gives up on a call that hangs, failing closed', async () => {
+    const hang = (_url: string, init: { signal?: unknown }) => new Promise<never>((_resolve, reject) => {
+      (init.signal as AbortSignal).addEventListener('abort', () => reject(new Error('aborted')));
+    });
+    const client = new HttpPresidio('http://presidio.test', hang, 50);
+    await expect(client.analyze('Hello')).rejects.toBeInstanceOf(PresidioUnavailable);
+  });
+});

@@ -44,7 +44,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/analyze":
             self._reply(404, {"error": "not_found"})
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._reply(400, {"error": "bad_size"})
+            return
         if length <= 0 or length > MAX_BODY_BYTES:
             self._reply(413 if length > MAX_BODY_BYTES else 400, {"error": "bad_size"})
             return

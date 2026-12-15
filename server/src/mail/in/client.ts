@@ -59,8 +59,28 @@ export interface MailClient {
 export async function connectGmail(login: MailLogin): Promise<MailClient> {
   const options = await login.imapOptions();
   const client = new ImapFlow({ ...options, logger: false });
-  await client.connect();
-  return wrapImapFlow(client);
+  return connectClient(client);
+}
+
+/** Exported for testing; registers an error listener before connecting. */
+export async function connectClient(client: ImapFlow): Promise<MailClient> {
+  let connectionError: Error | null = null;
+  client.on('error', (err: unknown) => {
+    connectionError = sanitizeConnectionError(err);
+  });
+  try {
+    await client.connect();
+  } catch (err) {
+    throw connectionError ?? sanitizeConnectionError(err);
+  }
+  return new ImapFlowClient(client, () => connectionError);
+}
+
+function sanitizeConnectionError(err: unknown): Error {
+  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : '';
+  return new Error(code ? `Gmail connection failed (${code})` : 'Gmail connection failed');
 }
 
 /** Exported for the read-only test; use connectGmail. */
@@ -76,9 +96,14 @@ export function ownLabels(labels: Iterable<string> | undefined): string[] {
 }
 
 class ImapFlowClient implements MailClient {
-  constructor(private readonly client: ImapFlow) {}
+  constructor(
+    private readonly client: ImapFlow,
+    private readonly connectionError: () => Error | null = () => null,
+  ) {}
 
   async openReadOnly(folder: string): Promise<ReadOnlyFolder> {
+    const err = this.connectionError();
+    if (err) throw err;
     const lock = await this.client.getMailboxLock(folder, { readOnly: true });
     const box = this.client.mailbox;
     if (!box || !box.readOnly) {

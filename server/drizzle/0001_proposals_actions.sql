@@ -198,3 +198,13 @@ GRANT SELECT, INSERT, UPDATE ON kill_switches TO nambox_app;
 --> statement-breakpoint
 GRANT SELECT ON registries, proposals, action_proposals, idempotency_keys, kill_switches
   TO nambox_verify;
+
+--> statement-breakpoint
+
+-- Decision 239: version sources use the client contract's names, the latest. create is a record's
+-- first version, approval an approved proposal, owner_edit the owner's own edit. import, revert and
+-- system stay allowed for the tickets that will write them (mail import, revert).
+ALTER TABLE record_versions DROP CONSTRAINT record_versions_source_check;
+--> statement-breakpoint
+ALTER TABLE record_versions ADD CONSTRAINT record_versions_source_check
+  CHECK (source IN ('create', 'approval', 'owner_edit', 'import', 'revert', 'system'));

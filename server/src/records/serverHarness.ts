@@ -73,7 +73,7 @@ export function serverHarness(db: TestDatabase): MakeHarness {
           VALUES
             (${versionId}, ${recordId}, ${tenantId}, ${v.seq}, ${v.parent_version_id ? id(v.parent_version_id) : null},
              ${v.trashed}, ${JSON.stringify(v.fields)}::text::jsonb, ${v.body}, '[]'::jsonb, ${hash},
-             ${v.created_at}, null, ${v.source === 'owner_edit' ? 'approval' : 'system'}, ${eventId})`;
+             ${v.created_at}, null, ${v.source}, ${eventId})`;
         if (v.seq === 1) {
           await tx`INSERT INTO records (id, tenant_id, kind, current_version_id, created_at)
                    VALUES (${recordId}, ${tenantId}, ${rec.kind}, ${versionId}, ${v.created_at})`;

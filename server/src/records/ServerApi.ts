@@ -24,7 +24,7 @@ const DAY = 24 * 3600 * 1000;
 interface VersionRow {
   id: string; record_id: string; seq: number; parent_version_id: string | null; fields: Fields;
   body: string; trashed: boolean; content_hash: string; created_at: Date; created_by: string | null;
-  source: string; audit_action: string | null;
+  source: string;
 }
 interface RecordRow { id: string; kind: string; current_version_id: string }
 interface ProposalRow {
@@ -182,8 +182,8 @@ export class ServerApi implements NamBoxApi {
   private _versionRows(tx: TransactionSql, by: { recordId?: string; versionId?: string }): Promise<VersionRow[]> {
     return tx<VersionRow[]>`
       SELECT v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed, v.content_hash,
-             v.created_at, v.created_by, v.source, e.action AS audit_action
-        FROM record_versions v LEFT JOIN audit_events e ON e.id = v.audit_event_id
+             v.created_at, v.created_by, v.source
+        FROM record_versions v
        WHERE ${by.versionId ? tx`v.id = ${by.versionId}` : tx`v.record_id = ${by.recordId!}`}
        ORDER BY v.seq`;
   }
@@ -192,10 +192,10 @@ export class ServerApi implements NamBoxApi {
     if (id !== null && !isUuid(id)) return [];
     const rows = await tx<(VersionRow & { kind: string })[]>`
       SELECT r.kind, v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed,
-             v.content_hash, v.created_at, v.created_by, v.source, e.action AS audit_action
+             v.content_hash, v.created_at, v.created_by, v.source
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
-        LEFT JOIN audit_events e ON e.id = v.audit_event_id
+       
        WHERE ${id === null ? tx`true` : tx`r.id = ${id}`}`;
     return rows.map((r) => ({ id: r.record_id, kind: r.kind, current: toVersion(r) }));
   }
@@ -218,8 +218,8 @@ export class ServerApi implements NamBoxApi {
     if (versionIds.length > 0) {
       for (const v of await tx<VersionRow[]>`
         SELECT v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed, v.content_hash,
-               v.created_at, v.created_by, v.source, e.action AS audit_action
-          FROM record_versions v LEFT JOIN audit_events e ON e.id = v.audit_event_id
+               v.created_at, v.created_by, v.source
+          FROM record_versions v
          WHERE v.id = ANY(${versionIds}::uuid[])`) versions.set(v.id, toVersion(v));
     }
     const kinds = new Map([...records.values()].map((r) => [r.id, r.kind]));
@@ -426,7 +426,7 @@ export class ServerApi implements NamBoxApi {
 
     // Every version names the decision's one audit event; the deferred foreign keys check it at commit.
     const eventId = uuidv7();
-    const source = 'approval';
+    const source = p.origin === 'owner_edit' ? 'owner_edit' : 'approval';
     const out: Version[] = [];
     for (const item of p.items) {
       const rec = await this._record(tx, item.record_id);
@@ -453,7 +453,7 @@ export class ServerApi implements NamBoxApi {
                   ${item.trashed ? tx`now()` : null})`;
       }
       const [written] = await this._versionRows(tx, { versionId });
-      out.push({ ...toVersion(written!), source: p.origin === 'owner_edit' ? 'owner_edit' : 'approval' });
+      out.push(toVersion(written!));
     }
     await this._setState(tx, p, 'approved');
     await this._audit(tx, { eventId, action: this._decisionAction(p), proposalId: p.id, outcome: 'committed',
@@ -698,14 +698,11 @@ function waitingOnly(opts: ListOptions): boolean {
 }
 
 /**
- * PROVISIONAL: the brief's version sources are approval, import, revert and system (§11.1); the
- * client contract says create, approval and owner_edit. An owner edit is an approval whose event is
- * record.edit; anything that did not come from an approval reads as create. Reported, not resolved.
+ * Decision 239: the database stores the contract's names, so they pass straight through. import,
+ * revert and system are not written yet; the tickets that write them widen the contract too.
  */
 function toVersion(r: VersionRow): Version {
-  const source: Version['source'] = r.source === 'approval'
-    ? (r.audit_action === 'record.edit' ? 'owner_edit' : 'approval')
-    : 'create';
+  const source = r.source as Version['source'];
   return {
     id: r.id, record_id: r.record_id, seq: r.seq, parent_version_id: r.parent_version_id, fields: r.fields,
     body: r.body, trashed: r.trashed, content_hash: r.content_hash, created_at: r.created_at.toISOString(),

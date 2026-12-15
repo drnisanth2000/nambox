@@ -7,6 +7,7 @@
 import type { Sql, TransactionSql } from 'postgres';
 import { appendAuditEvent } from '../../db/audit.js';
 import type { Json } from '../../db/canonical.js';
+import { eraseRecordHistory } from '../../db/erasure.js';
 import { changeRecord, type VersionContent } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
 import type { GmailState } from '../in/import.js';
@@ -149,6 +150,12 @@ export class MailActionRunner {
       });
       await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
                WHERE id = ${a.id}`;
+      if (a.action_type === 'mail.delete_forever') {
+        // Decision 246: the older copies go too, through the one audited erasure path; the tombstone stays.
+        await eraseRecordHistory(tx, this.o.tenantId, {
+          recordId: mail.record_id, actor: SYSTEM, keepCurrent: true, reason: 'deleted_for_good',
+        });
+      }
       return 'committed';
     });
   }

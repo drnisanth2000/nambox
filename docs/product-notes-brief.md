@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 108 | "Delete forever" now wipes the mail's older copies, proposal snapshots and telemetry link through one audited erasure path; saving drafts moves to B4 (246). |
 | 2026-12-15 | 107 | Approved Gmail changes stay "approved" until the mail runner makes them in Gmail, then show "done" or "failed" (245). |
 | 2026-12-15 | 106 | A mail deleted in Gmail is not put in NamBox's Trash; NamBox only notes that it was deleted (244). |
 | 2026-12-15 | 105 | The owner agreed the mail reader holds possible patient mail, keeping only where it sits in Gmail, until encrypted patient storage exists (243). |
@@ -381,7 +382,7 @@ Append-only, non-phi, and holding no object content. Three tables and one derive
 
 **Where it lives.** The same Postgres and the same tenancy, in its own `telemetry` schema, under the same NOBYPASSRLS role and the same `SET LOCAL` context as everything else. A second schema, not a second data store: nothing new to operate, back up, or lose.
 
-**Erasure, and the one carve-out in append-only.** `object_id` is set to NULL when its record is erased, or thirteen months after that row's `arrived_at`, whichever comes first. Every other column survives, so every aggregate and the whole decay curve survive an erasure intact. Append-only therefore permits exactly one update — `object_id` to NULL, no other column — enforced by the trigger rather than by convention, and each such update writes its own audit event. That is the only exception to append-only anywhere in the schema, and it is written here as the only one. This closes exposure (b).
+**Erasure, and the one carve-out in append-only.** `object_id` is set to NULL when its record is erased, or thirteen months after that row's `arrived_at`, whichever comes first. Every other column survives, so every aggregate and the whole decay curve survive an erasure intact. Append-only therefore permits exactly one update — `object_id` to NULL, no other column — enforced by the trigger rather than by convention, and each such update writes its own audit event. That is the only exception to append-only anywhere in the schema, and it is written here as the only one. (Round 108, decision 246, adds a second, for erasure itself: an audited record.erase path that may only empty a record's older versions and proposal snapshots, once; audit_events stays untouched.) This closes exposure (b).
 
 **Retention.** Row-level telemetry is purged twenty-four months after `arrived_at`. Monthly aggregates are written into a plain table before each purge and kept — a plain table and not a materialized view, because 11.5 bars materialized views over tenant tables.
 
@@ -445,7 +446,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-134 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+135 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 244 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -719,6 +720,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
 | 244 | A mail deleted in Gmail stays out of NamBox's own Trash: Trash lives in one place, Gmail. NamBox keeps the record and shows a small note that the mail was moved to Gmail's Trash or deleted for good. | Decided | Owner, round 106: "deleting a mail in Gmail is deleted from gmail and a small mention in nambox that it has been deleted why keep trash at two places" |
 | 245 | An approved Gmail change shows as "approved" first and "done" (or "failed", with the reason) only once Gmail confirms it. The mail runner carries it out a few seconds after approval; the kill switch holds anything not yet sent. | Decided | Owner, round 107: "yes, connect approvals to Gmail" |
+| 246 | "Delete forever" also empties the mail's older copies in its history, the proposal snapshots and settled actions about it, and its telemetry link (object_id). It runs through one audited erasure path: the transaction first writes its own record.erase audit event, and the database allows only emptying, once, for that record. Ordinary code still cannot rewrite or delete history, and audit_events is never touched, so the chain still verifies (§11.4). Saving a Gmail draft moves to B4 and stays its own approved action. | Decided | Owner, round 108: "Yes, wipe the older copies on "delete forever" too (that matches §11.4's erasure model)" and "Moving "save draft" into B4 sounds good (just keep saving a Gmail draft as its own approved action)" |
 
 ### J. Packs for later (after the first release)
 

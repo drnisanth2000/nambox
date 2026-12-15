@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '../../db/canonical.js';
+import { verifyAuditChain } from '../../db/audit.js';
 import { createTenant, withTenant } from '../../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../../db/testDatabase.js';
 import { PretendMailbox, syntheticMail } from '../in/fixtures/pretendMailbox.js';
@@ -190,6 +191,65 @@ describe('approved changes to Gmail (B3)', () => {
     w.box.deliver('INBOX', syntheticMail(1));
     expect(await new MailImporter({ sql: app, tenantId: w.tenant, client: w.box, gate: () => 'ordinary' }).importUnread())
       .toMatchObject({ imported: 0, alreadyHad: 2 });
+  });
+
+  it('delete forever also wipes the older copies, proposal snapshots, settled actions and telemetry link, through one audited path', async () => {
+    const w = await world(2);
+    const { recordId } = w.mails[0]!;
+    const other = w.mails[1]!.recordId;
+    await action(w, 'mail.mark_read', { mail_id: recordId }, 'approved');
+    await w.runner.runApproved(); // a second copy that still holds the text
+    const ts = new Date();
+    const proposalId = uuidv7();
+    await withTenant(app, w.tenant, async (tx) => {
+      await tx`INSERT INTO proposals (id, tenant_id, state, origin, rationale, expires_at, created_at, decided_at, owner_note)
+               VALUES (${proposalId}, ${w.tenant}, 'refused', 'agent', 'MADE-UP-RATIONALE about Synthetic mail 1',
+                       ${new Date(ts.getTime() + 86_400_000)}, ${ts}, ${ts}, 'MADE-UP-NOTE')`;
+      await tx`INSERT INTO proposal_items (proposal_id, tenant_id, position, record_id, kind, fields, body, content_hash, changes)
+               VALUES (${proposalId}, ${w.tenant}, 0, ${recordId}, 'mail', '{"subject":"Synthetic mail 1"}'::jsonb,
+                       'MADE-UP-BODY-1', ${'a'.repeat(64)}, '[{"field":"subject","to":"Synthetic mail 1"}]'::jsonb)`;
+      await tx`INSERT INTO telemetry.engine_events ${tx({ event_id: uuidv7(), tenant_id: w.tenant, object_id: recordId,
+        attempt_seq: 1, arrived_at: ts, channel: 'mail', box: 'inbox', engine: 'rule', outcome: 'resolved',
+        shape_id: uuidv7(), novel_shape: false, arm: 'rules', seed_version: 1 })}`;
+    });
+    const waiting = await action(w, 'mail.label_add', { mail_id: recordId, label: 'MADE-UP-LABEL' }, 'pending');
+    await action(w, 'mail.delete_forever', { mail_id: recordId }, 'approved');
+
+    expect(await w.runner.runApproved()).toMatchObject({ committed: 1 });
+
+    await withTenant(app, w.tenant, async (tx) => {
+      const versions = await tx<{ seq: number; t: string; erased: boolean }[]>`
+        SELECT seq, row_to_json(v)::text AS t, erased_at IS NOT NULL AS erased
+          FROM record_versions v WHERE record_id = ${recordId} ORDER BY seq`;
+      expect(versions.map((v) => v.erased)).toEqual([true, true, false]); // the tombstone stays
+      for (const v of versions) {
+        expect(v.t).not.toContain('MADE-UP-BODY-1');
+        expect(v.t).not.toContain('Synthetic mail 1');
+        expect(v.t).not.toContain('sender1@');
+      }
+      const snap = await tx<{ t: string }[]>`
+        SELECT (SELECT row_to_json(p)::text FROM proposals p WHERE p.id = ${proposalId}) ||
+               (SELECT row_to_json(i)::text FROM proposal_items i WHERE i.proposal_id = ${proposalId}) AS t`;
+      expect(snap[0]!.t).not.toMatch(/MADE-UP|Synthetic mail 1/);
+      const acts = await tx<{ id: string; params: Record<string, unknown>; rationale: string }[]>`
+        SELECT id, params, rationale FROM action_proposals WHERE about_record_id = ${recordId}`;
+      expect(acts.find((x) => x.id === waiting)!.params).toMatchObject({ label: 'MADE-UP-LABEL' }); // still asking
+      for (const x of acts.filter((y) => y.id !== waiting)) {
+        expect(x.rationale).toBe('[erased]');
+        expect(Object.keys(x.params).every((k) => ['mail_id', 'mail_ids', 'after_action_id'].includes(k))).toBe(true);
+      }
+      const [tel] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM telemetry.engine_events WHERE object_id = ${recordId}`;
+      expect(tel!.n).toBe(0);
+      // The other mail is untouched, the erasure has its own event, and the chain still verifies.
+      const [kept] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM record_versions WHERE record_id = ${other} AND erased_at IS NULL`;
+      expect(kept!.n).toBe(1);
+      const erase = await tx<{ e: string }[]>`SELECT row_to_json(a)::text AS e FROM audit_events a WHERE action = 'record.erase'`;
+      expect(erase).toHaveLength(1);
+      expect(erase[0]!.e).not.toMatch(/MADE-UP|Synthetic mail 1/);
+      expect((await verifyAuditChain(tx)).ok).toBe(true);
+    });
   });
 
   it('a delete that waits for another action runs after it succeeds, and fails if it failed', async () => {

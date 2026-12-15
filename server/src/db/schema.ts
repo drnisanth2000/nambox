@@ -46,6 +46,7 @@ export const recordVersions = pgTable('record_versions', {
   createdBy: uuid('created_by'),
   source: text('source').notNull(),
   auditEventId: uuid('audit_event_id').notNull(),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const auditEvents = pgTable('audit_events', {
@@ -148,6 +149,7 @@ export const proposals = pgTable('proposals', {
   createdAt: timestamp('created_at', tz).notNull(),
   decidedAt: timestamp('decided_at', tz),
   ownerNote: text('owner_note'),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const proposalItems = pgTable('proposal_items', {
@@ -165,6 +167,7 @@ export const proposalItems = pgTable('proposal_items', {
   trashed: boolean('trashed').notNull(),
   contentHash: text('content_hash').notNull(),
   changes: jsonb('changes').notNull(),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const actionProposals = pgTable('action_proposals', {
@@ -184,6 +187,7 @@ export const actionProposals = pgTable('action_proposals', {
   outcome: text('outcome'),
   receipt: jsonb('receipt'),
   ownerNote: text('owner_note'),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const idempotencyKeys = pgTable('idempotency_keys', {

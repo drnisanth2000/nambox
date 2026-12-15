@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Sample .coderabbit.yaml (V2 schema) for the ai-review-routine skill.
+# Copy to the repository root as .coderabbit.yaml and adjust.
+# CodeRabbit reviews a pull request once, when it is marked ready.
+# Ask again with "@coderabbitai review" only after a Major or Critical finding.
+reviews:
+  profile: chill                     # fewer nitpicks; use "assertive" for stricter reviews
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  auto_review:
+    enabled: true
+    drafts: false                    # skip drafts: build in draft for free
+    auto_incremental_review: false   # no new review on every push (V3 uses incremental_review)
+  path_filters: []
+  # Example: skip generated files
+  #   - "!dist/**"
+  path_instructions: []
+  # Example:
+  #   - path: "docs/**"
+  #     instructions: "Check that every decision cites who made it."
+chat:
+  auto_reply: true

@@ -1,6 +1,6 @@
-import type { Condition, FacetDef, QueryPage, RecordQuery, RecordView, Registry } from '../contract';
-import { ApiError } from '../errors';
-import { canonicalJson } from '../hash';
+import type { Condition, FacetDef, QueryPage, RecordQuery, RecordView, Registry } from '../contract.js';
+import { ApiError } from '../errors.js';
+import { canonicalJson } from '../hash.js';
 
 type Op = Condition['op'];
 

@@ -1,6 +1,6 @@
 // PROVISIONAL: parameter checks for the first-release action types (A7). The server repeats them.
-import type { ActionType, FirstReleaseActionType } from '../contract';
-import { ApiError } from '../errors';
+import type { ActionType, FirstReleaseActionType } from '../contract.js';
+import { ApiError } from '../errors.js';
 
 type Params = Record<string, unknown>;
 type Check = (v: unknown) => boolean;

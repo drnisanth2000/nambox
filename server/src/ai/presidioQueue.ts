@@ -1,0 +1,210 @@
+// F1: on-demand Presidio coordinator (spec §9). Guarantees two guards so a
+// burst of mail on a ~2 GB server never spawns a second Presidio container:
+//   1. At most one Presidio instance is ever starting or running.
+//   2. Requests wait in one FIFO queue and run one at a time.
+// After a quiet spell with an empty queue, the instance stops to free memory.
+
+export type PresidioState = 'stopped' | 'starting' | 'running' | 'stopping';
+
+export interface PresidioEntitySpan {
+  entityType: string;
+  start: number;
+  end: number;
+  score: number;
+}
+
+export interface PresidioAnalyzeRequest {
+  text: string;
+  language?: string;
+  entities?: readonly string[];
+}
+
+export interface PresidioAnalyzeResult {
+  spans: PresidioEntitySpan[];
+}
+
+/**
+ * Container lifecycle and request hook for the single Presidio service.
+ * C2 plugs the real Docker/HTTP client in here; tests pass a fake runner.
+ */
+export interface PresidioRunner {
+  start(): Promise<void>;
+  stop(): Promise<void>;
+  analyze(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult>;
+}
+
+export interface PresidioQueueOptions {
+  /** Quiet period before stopping the idle Presidio container. Defaults to 60_000 ms. */
+  idleTimeoutMs?: number;
+  /** Optional hook for background idle-stop errors (never pass mail content). */
+  onError?: (error: unknown) => void;
+}
+
+interface QueuedRequest {
+  request: PresidioAnalyzeRequest;
+  resolve: (result: PresidioAnalyzeResult) => void;
+  reject: (error: unknown) => void;
+}
+
+const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+
+export class PresidioQueue {
+  readonly #runner: PresidioRunner;
+  readonly #idleTimeoutMs: number;
+  readonly #onError: ((error: unknown) => void) | undefined;
+  readonly #queue: QueuedRequest[] = [];
+
+  #state: PresidioState = 'stopped';
+  #startPromise: Promise<void> | null = null;
+  #stopPromise: Promise<void> | null = null;
+  #pumpPromise: Promise<void> | null = null;
+  #idleTimer: ReturnType<typeof setTimeout> | null = null;
+  #shuttingDown = false;
+
+  constructor(runner: PresidioRunner, options: PresidioQueueOptions = {}) {
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
+      throw new RangeError('idleTimeoutMs must be a non-negative finite number');
+    }
+    this.#runner = runner;
+    this.#idleTimeoutMs = idleTimeoutMs;
+    this.#onError = options.onError;
+  }
+
+  get state(): PresidioState {
+    return this.#state;
+  }
+
+  get queueDepth(): number {
+    return this.#queue.length;
+  }
+
+  /**
+   * Queues one text analysis request behind the single Presidio queue.
+   * Starts the single Presidio instance on demand if it is stopped.
+   */
+  analyze(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult> {
+    if (this.#shuttingDown) {
+      return Promise.reject(new Error('Presidio queue is shut down'));
+    }
+
+    // Any arriving work cancels a pending idle shutdown before it fires.
+    this.#clearIdleTimer();
+
+    return new Promise<PresidioAnalyzeResult>((resolve, reject) => {
+      this.#queue.push({ request, resolve, reject });
+      if (!this.#pumpPromise) {
+        this.#pumpPromise = this.#pump().finally(() => {
+          this.#pumpPromise = null;
+        });
+      }
+    });
+  }
+
+  /**
+   * Drains already-queued requests, cancels the idle timer, and stops the
+   * Presidio instance if it is running or starting.
+   */
+  async shutdown(): Promise<void> {
+    this.#shuttingDown = true;
+    this.#clearIdleTimer();
+    if (this.#pumpPromise) {
+      await this.#pumpPromise;
+    }
+    await this.#stopInstance();
+  }
+
+  async #pump(): Promise<void> {
+    while (this.#queue.length > 0) {
+      this.#clearIdleTimer();
+      const next = this.#queue.shift();
+      if (!next) continue;
+      try {
+        await this.#ensureRunning();
+        const result = await this.#runner.analyze(next.request);
+        next.resolve(result);
+      } catch (error) {
+        next.reject(error);
+      }
+    }
+
+    if (!this.#shuttingDown && this.#state === 'running') {
+      this.#scheduleIdleStop();
+    }
+  }
+
+  async #ensureRunning(): Promise<void> {
+    while (this.#state !== 'running') {
+      if (this.#state === 'starting' && this.#startPromise) {
+        await this.#startPromise;
+        continue;
+      }
+      if (this.#state === 'stopping' && this.#stopPromise) {
+        await this.#stopPromise;
+        continue;
+      }
+
+      // Transition from stopped -> starting in one single-flight promise so
+      // concurrent callers or rapid retries can never invoke runner.start() twice.
+      this.#state = 'starting';
+      const pending = (async () => {
+        try {
+          await this.#runner.start();
+          this.#state = 'running';
+        } catch (error) {
+          this.#state = 'stopped';
+          throw error;
+        } finally {
+          this.#startPromise = null;
+        }
+      })();
+      this.#startPromise = pending;
+      await pending;
+    }
+  }
+
+  async #stopInstance(): Promise<void> {
+    if (this.#state === 'stopped') return;
+    if (this.#state === 'stopping' && this.#stopPromise) {
+      await this.#stopPromise;
+      return;
+    }
+    if (this.#state === 'starting' && this.#startPromise) {
+      await this.#startPromise.catch(() => undefined);
+    }
+    if (this.#state !== 'running') return;
+
+    this.#state = 'stopping';
+    const pending = (async () => {
+      try {
+        await this.#runner.stop();
+      } finally {
+        this.#state = 'stopped';
+        this.#stopPromise = null;
+      }
+    })();
+    this.#stopPromise = pending;
+    await pending;
+  }
+
+  #scheduleIdleStop(): void {
+    this.#clearIdleTimer();
+    this.#idleTimer = setTimeout(() => {
+      this.#idleTimer = null;
+      if (this.#shuttingDown || this.#pumpPromise || this.#queue.length > 0) {
+        return;
+      }
+      void this.#stopInstance().catch((error: unknown) => {
+        this.#onError?.(error);
+      });
+    }, this.#idleTimeoutMs);
+    this.#idleTimer.unref?.();
+  }
+
+  #clearIdleTimer(): void {
+    if (this.#idleTimer !== null) {
+      clearTimeout(this.#idleTimer);
+      this.#idleTimer = null;
+    }
+  }
+}

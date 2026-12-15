@@ -1,0 +1,244 @@
+// F1 acceptance: proves with a fake container lifecycle runner that two
+// concurrent bursts of synthetic mail start only one Presidio instance and
+// serialize every request through one queue.
+import { describe, expect, it } from 'vitest';
+import {
+  PresidioQueue,
+  type PresidioAnalyzeRequest,
+  type PresidioAnalyzeResult,
+  type PresidioRunner,
+} from './presidioQueue.js';
+
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+class FakePresidioRunner implements PresidioRunner {
+  startCount = 0;
+  stopCount = 0;
+  activeInstances = 0;
+  maxActiveInstances = 0;
+  activeStarts = 0;
+  maxConcurrentStarts = 0;
+  activeLifecycleOps = 0;
+  maxConcurrentLifecycleOps = 0;
+  activeAnalyses = 0;
+  maxConcurrentAnalyses = 0;
+  analyzedTexts: string[] = [];
+
+  startHook?: () => Promise<void>;
+  stopHook?: () => Promise<void>;
+  analyzeHook?: (req: PresidioAnalyzeRequest) => Promise<void>;
+
+  async start(): Promise<void> {
+    this.startCount += 1;
+    this.activeStarts += 1;
+    this.maxConcurrentStarts = Math.max(this.maxConcurrentStarts, this.activeStarts);
+    this.activeLifecycleOps += 1;
+    this.maxConcurrentLifecycleOps = Math.max(
+      this.maxConcurrentLifecycleOps,
+      this.activeLifecycleOps,
+    );
+    try {
+      await this.startHook?.();
+      this.activeInstances += 1;
+      this.maxActiveInstances = Math.max(this.maxActiveInstances, this.activeInstances);
+    } finally {
+      this.activeStarts -= 1;
+      this.activeLifecycleOps -= 1;
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopCount += 1;
+    this.activeLifecycleOps += 1;
+    this.maxConcurrentLifecycleOps = Math.max(
+      this.maxConcurrentLifecycleOps,
+      this.activeLifecycleOps,
+    );
+    try {
+      await this.stopHook?.();
+      this.activeInstances = Math.max(0, this.activeInstances - 1);
+    } finally {
+      this.activeLifecycleOps -= 1;
+    }
+  }
+
+  async analyze(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult> {
+    if (this.activeInstances !== 1) {
+      throw new Error(`Expected exactly 1 running instance, saw ${this.activeInstances}`);
+    }
+    this.activeAnalyses += 1;
+    this.maxConcurrentAnalyses = Math.max(this.maxConcurrentAnalyses, this.activeAnalyses);
+    this.analyzedTexts.push(request.text);
+    try {
+      await this.analyzeHook?.(request);
+      return {
+        spans: [{ entityType: 'ORGANIZATION', start: 0, end: 4, score: 0.95 }],
+      };
+    } finally {
+      this.activeAnalyses -= 1;
+    }
+  }
+}
+
+describe('PresidioQueue (F1)', () => {
+  it('starts only one Presidio instance and serializes two concurrent bursts through one queue', async () => {
+    const runner = new FakePresidioRunner();
+    const coldStart = deferred();
+    runner.startHook = () => coldStart.promise;
+
+    let releaseFirstAnalyze = deferred();
+    let analyzeCalls = 0;
+    runner.analyzeHook = async () => {
+      analyzeCalls += 1;
+      if (analyzeCalls === 1) {
+        await releaseFirstAnalyze.promise;
+      } else {
+        await Promise.resolve();
+      }
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000 });
+
+    // Burst 1 arrives while Presidio is cold (triggers slow cold start).
+    const burstOne = Promise.all([
+      queue.analyze({ text: 'Synthetic invoice from Vendor One for [CLINIC NAME]' }),
+      queue.analyze({ text: 'Synthetic notice from Vendor Two for [CLINIC NAME]' }),
+      queue.analyze({ text: 'Synthetic statement from Bank Alpha' }),
+    ]);
+
+    // Yield once so start() is actively in flight before Burst 2 lands.
+    await Promise.resolve();
+    expect(queue.state).toBe('starting');
+    expect(runner.startCount).toBe(1);
+
+    // Burst 2 arrives concurrently while cold start is still running.
+    const burstTwo = Promise.all([
+      queue.analyze({ text: 'Synthetic case note for Patient Sample 1' }),
+      queue.analyze({ text: 'Synthetic case note for Patient Sample 2' }),
+      queue.analyze({ text: 'Synthetic receipt from Supplier Beta' }),
+    ]);
+
+    // Finish cold start and let the first queued item begin, then release it.
+    coldStart.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseFirstAnalyze.resolve();
+
+    const [resultsOne, resultsTwo] = await Promise.all([burstOne, burstTwo]);
+
+    expect(resultsOne).toHaveLength(3);
+    expect(resultsTwo).toHaveLength(3);
+    expect(runner.startCount).toBe(1);
+    expect(runner.maxActiveInstances).toBe(1);
+    expect(runner.maxConcurrentStarts).toBe(1);
+    expect(runner.maxConcurrentAnalyses).toBe(1);
+    expect(runner.analyzedTexts).toEqual([
+      'Synthetic invoice from Vendor One for [CLINIC NAME]',
+      'Synthetic notice from Vendor Two for [CLINIC NAME]',
+      'Synthetic statement from Bank Alpha',
+      'Synthetic case note for Patient Sample 1',
+      'Synthetic case note for Patient Sample 2',
+      'Synthetic receipt from Supplier Beta',
+    ]);
+
+    await queue.shutdown();
+    expect(runner.stopCount).toBe(1);
+    expect(queue.state).toBe('stopped');
+  });
+
+  it('stops after a quiet spell and starts one instance again for a later burst', async () => {
+    const runner = new FakePresidioRunner();
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 25 });
+
+    await queue.analyze({ text: 'First synthetic mail' });
+    expect(runner.startCount).toBe(1);
+    expect(runner.stopCount).toBe(0);
+
+    // Wait past the quiet spell so the idle timer stops the container.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(queue.state).toBe('stopped');
+    expect(runner.stopCount).toBe(1);
+    expect(runner.activeInstances).toBe(0);
+
+    // A second burst starts one fresh instance without ever running two at once.
+    await Promise.all([
+      queue.analyze({ text: 'Second burst mail A' }),
+      queue.analyze({ text: 'Second burst mail B' }),
+    ]);
+    expect(runner.startCount).toBe(2);
+    expect(runner.maxActiveInstances).toBe(1);
+    expect(runner.maxConcurrentAnalyses).toBe(1);
+
+    await queue.shutdown();
+  });
+
+  it('waits for an in-flight stop before starting a new instance', async () => {
+    const runner = new FakePresidioRunner();
+    const stopGate = deferred();
+    runner.stopHook = () => stopGate.promise;
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 15 });
+    await queue.analyze({ text: 'Initial synthetic mail' });
+
+    // Wait for idle stop to begin and block inside stop().
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(queue.state).toBe('stopping');
+    expect(runner.stopCount).toBe(1);
+
+    // Enqueue while stopping: must NOT overlap start() with stop().
+    const nextRequest = queue.analyze({ text: 'Arrived during stop' });
+    await Promise.resolve();
+    expect(runner.startCount).toBe(1);
+
+    stopGate.resolve();
+    await nextRequest;
+
+    expect(runner.startCount).toBe(2);
+    expect(runner.maxConcurrentLifecycleOps).toBe(1);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    // Release shutdown cleanly (reset stopHook so shutdown doesn't block).
+    delete runner.stopHook;
+    await queue.shutdown();
+    await expect(queue.analyze({ text: 'After shutdown' })).rejects.toThrow(
+      'Presidio queue is shut down',
+    );
+  });
+
+  it('recovers cleanly if a cold start fails without wedging the queue', async () => {
+    const runner = new FakePresidioRunner();
+    let failNextStart = true;
+    runner.startHook = async () => {
+      if (failNextStart) {
+        failNextStart = false;
+        throw new Error('container start failed');
+      }
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000 });
+
+    await expect(queue.analyze({ text: 'Mail during failed start' })).rejects.toThrow(
+      'container start failed',
+    );
+    expect(queue.state).toBe('stopped');
+
+    const recovered = await queue.analyze({ text: 'Mail after recovery' });
+    expect(recovered.spans).toHaveLength(1);
+    expect(runner.startCount).toBe(2);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    await queue.shutdown();
+  });
+});

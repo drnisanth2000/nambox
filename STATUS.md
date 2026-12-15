@@ -39,7 +39,7 @@ foreign keys and row-level security (§11.5).
 
 ### Append-only, with one update exception and two named deletes
 
-Rows are never updated or deleted by anyone, enforced by revoked rights and a
+Rows are never updated or deleted except as below, enforced by revoked rights and a
 trigger, as for `audit_events` (§11.4). The **only** update allowed anywhere
 in the schema:
 `object_id` may be set to NULL, and no other column changed, when its record
@@ -57,12 +57,10 @@ never by a manual delete:
 Each run writes its own audit event with the count of rows removed. The
 aggregates table is never purged.
 
-**Owner check before A2 builds this.** The brief says these purges happen but
-not how the trigger lets them through while blocking every other delete. The
-proposed way: only a separate purge role may delete, the trigger allows a
-delete only for that role and only for rows older than 24 months (or inside a
-named phi migration), and the normal app role keeps no delete right. This is a
-security boundary, so it waits for the owner's yes.
+**Approved by the owner, 2026-12-15 (decision 235).** Only a separate purge
+role may delete. The trigger allows a delete only for that role and only for
+rows older than 24 months, or inside a named phi migration. The app's normal
+role keeps no delete right.
 
 ### Retention
 

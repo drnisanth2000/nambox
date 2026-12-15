@@ -36,6 +36,16 @@ describe('AppFrame', () => {
     expect(within(nav).getByRole('link', { name: 'Today' }).getAttribute('aria-current')).toBe('page')
   })
 
+  it('sidebar links to each first-release placeholder; Inbox stays disabled until E2', async () => {
+    await renderAt('/today')
+    const nav = screen.getByRole('navigation', { name: 'First release' })
+    const links = within(nav).getAllByRole('link').map((el) => [el.getAttribute('aria-label'), el.getAttribute('href')])
+    expect(links).toEqual([['Approvals', '/approvals'], ['Clean-up', '/cleanup'], ['Rules', '/rules'], ['First-run setup', '/setup']])
+    fireEvent.click(within(nav).getByRole('link', { name: 'Rules' }))
+    expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Inbox' }).getAttribute('aria-disabled')).toBe('true')
+  })
+
   it('disabled entries do not navigate', async () => {
     await renderAt('/today')
     const inbox = screen.getByRole('button', { name: 'Inbox' })
@@ -123,6 +133,14 @@ describe('AppFrame', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it.each([
+    ['/inbox', 'Inbox'], ['/approvals', 'Approvals'], ['/cleanup', 'Clean-up'], ['/rules', 'Rules'],
+    ['/setup', 'First-run setup'],
+  ])('%s shows its placeholder', async (path, title) => {
+    await renderAt(path)
+    expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
   })
 
   it('unknown path shows Not found', async () => {

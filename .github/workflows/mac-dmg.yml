@@ -20,6 +20,9 @@ jobs:
         working-directory: mac
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      # electron-builder skips signing on pull requests unless told. The signature is ad-hoc
+      # ("-"): no certificate or secret is involved, so signing pull-request builds is safe.
+      CSC_FOR_PULL_REQUEST: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

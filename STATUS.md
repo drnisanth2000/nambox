@@ -77,7 +77,7 @@ The age each table is measured from:
 | --- | --- | --- |
 | `engine_events` | its own `arrived_at` | |
 | `owner_decisions` | the `arrived_at` of the engine event it decides | That event is purged in the same run, after its decisions, so the age is always readable. |
-| `sop_events` | **not purged by retention** (proposed, waiting for the owner) | The brief says the SOP list must be rebuildable from `sop_events` alone; purging an old `created` event would lose a live SOP. These rows hold no mail content, so keeping them is cheap. The phi migration can still remove them. |
+| `sop_events` | **not purged by retention** (decision 236, approved by the owner 2026-12-15) | The brief says the SOP list must be rebuildable from `sop_events` alone; purging an old `created` event would lose a live SOP. These rows hold no mail content, so keeping them is cheap. The phi migration can still remove them. |
 
 Monthly aggregates are written to a plain table (not a materialized view)
 before each purge and kept.

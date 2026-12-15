@@ -139,7 +139,7 @@ export class StandInApi implements NamBoxApi {
     return { ...this.store.killSwitch };
   }
 
-  private readonly inFlight = new Map<string, Promise<unknown>>();
+  private readonly inFlight = new Map<string, { method: string; promise: Promise<unknown> }>();
 
   /** Looks the key up first; stores the outcome (value or ApiError) before returning or throwing it. */
   private _idempotent<T>(key: string, method: string, run: () => Promise<T>): Promise<T> {
@@ -154,7 +154,9 @@ export class StandInApi implements NamBoxApi {
       return seen.ok ? Promise.resolve(structuredClone(seen.value) as T) : Promise.reject(seen.error);
     }
     const pending = this.inFlight.get(key);
-    if (pending) return pending.then((v) => structuredClone(v) as T);
+    // A key still running binds its method too: only the same method waits for its answer.
+    if (pending && pending.method !== method) return Promise.reject(keyReused());
+    if (pending) return pending.promise.then((v) => structuredClone(v) as T);
     const p = (async () => {
       try {
         const value = await run();
@@ -167,7 +169,7 @@ export class StandInApi implements NamBoxApi {
         this.inFlight.delete(key);
       }
     })();
-    this.inFlight.set(key, p);
+    this.inFlight.set(key, { method, promise: p });
     return p;
   }
 
@@ -448,6 +450,12 @@ export class StandInApi implements NamBoxApi {
     a.state = 'approved';
     a.decided_at = this.clock.now().toISOString();
     this._run(a);
+    if (a.outcome === null) {
+      // The approval is a decision of its own: record it now, even though the action waits (§11.4).
+      // PROVISIONAL: audit action name action.approve, 11.4 does not list it
+      this._record({ ...about, action: 'action.approve', outcome: 'committed', content_hash: a.action_hash,
+        reason: 'approved; waits for the action it depends on' });
+    }
     return structuredClone(a);
   }
 

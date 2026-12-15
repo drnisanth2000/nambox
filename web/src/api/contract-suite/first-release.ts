@@ -361,6 +361,9 @@ export function firstReleaseSuite(make: MakeHarness): void {
       const del = await api.createActionProposal('mail.delete_forever', { mail_id: id('mail-1'), after_action_id: file.id }, 'Delete', id('mail-1'), 'd');
       const waiting = await api.approveAction(del.id, del.action_hash, 'ad');
       expect([waiting.state, waiting.outcome, waiting.receipt]).toEqual(['approved', null, null]);
+      // The approval is recorded now, as an approval and not as a done delete (§11.4).
+      const approval = (await api.getAudit()).filter((e) => e.action_proposal_id === del.id);
+      expect(approval.map((e) => [e.action, e.outcome])).toEqual([['action.approve', 'committed']]);
       await api.approveAction(file.id, file.action_hash, 'af');
       const done = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === del.id)!;
       expect(done.outcome).toBe('committed');

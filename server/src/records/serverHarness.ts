@@ -139,7 +139,7 @@ export function serverHarness(db: TestDatabase): MakeHarness {
 
     const server = new ServerApi({ sql: db.as('nambox_app'), tenantId, clock });
     const api = opts.loseResponseAfterWrite ? lossy(server, opts.loseResponseAfterWrite) : server;
-    return { api, clock, id, provider: 'server' };
+    return { api, clock, id, provider: 'server', tenantId };
   };
 }
 

@@ -16,7 +16,7 @@ import { runQuery } from '../../../web/src/api/core/query.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
-import { contentHash as storedContentHash } from '../db/records.js';
+import { contentHash as storedContentHash, type Attachment } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 
 const DAY = 24 * 3600 * 1000;
@@ -130,6 +130,7 @@ export class ServerApi implements NamBoxApi {
   async listActionProposals(opts: ListOptions = {}): Promise<ActionProposal[]> {
     const waiting = waitingOnly(opts);
     return this.tx(async (tx) => {
+      await this._lockAuditHead(tx);
       await this._settleExpired(tx);
       const now = this.clock.now();
       const rows = await tx<ActionRow[]>`
@@ -223,13 +224,23 @@ export class ServerApi implements NamBoxApi {
          WHERE v.id = ANY(${versionIds}::uuid[])`) versions.set(v.id, toVersion(v));
     }
     const kinds = new Map([...records.values()].map((r) => [r.id, r.kind]));
+    // Attachments are not edited through proposals yet, so a new version carries its base's verbatim,
+    // and its hash covers them (§11.1). A record with no base has none.
+    const attachmentsOf = new Map<string, Json[]>();
+    for (const item of intent.items) {
+      if (typeof item.record_id !== 'string' || typeof item.base_version_id !== 'string' || !isUuid(item.base_version_id)) continue;
+      const [row] = await tx<{ attachments: Json[] }[]>`
+        SELECT attachments FROM record_versions WHERE id = ${item.base_version_id} AND record_id = ${item.record_id}`;
+      if (row) attachmentsOf.set(item.record_id, row.attachments);
+    }
     return {
       registry,
       record: (id) => records.get(id),
       version: (id) => versions.get(id),
       newId: () => uuidv7(),
       contentHash: async (item) => storedContentHash(item.record_id, kinds.get(item.record_id) ?? item.kind, {
-        fields: item.fields as { [key: string]: Json }, body: item.body, attachments: [], trashed: item.trashed,
+        fields: item.fields as { [key: string]: Json }, body: item.body,
+        attachments: (attachmentsOf.get(item.record_id) ?? []) as unknown as Attachment[], trashed: item.trashed,
       }),
     };
   }
@@ -296,7 +307,19 @@ export class ServerApi implements NamBoxApi {
 
   private async _build(tx: TransactionSql, intent: ProposalIntent, action: string): Promise<Proposal> {
     try {
-      const proposal = await buildProposal(await this._buildContext(tx, intent), intent, this.clock.now());
+      const ctx = await this._buildContext(tx, intent);
+      const proposal = await buildProposal(ctx, intent, this.clock.now());
+      // PROVISIONAL until encrypted facets have storage: a write that sets or changes a PHI facet is
+      // refused before anything is stored (§11.1, §11.10 step 4). A value the base already holds is
+      // copied as it stands and adds nothing new; the ticket that encrypts facets moves those too.
+      const phi = new Set(ctx.registry.facets.filter((f) => f.sensitivity === 'phi').map((f) => f.key));
+      for (const item of proposal.items) {
+        const touched = item.changes.find((c) => phi.has(c.facet));
+        if (touched) {
+          // PROVISIONAL: 422 phi_not_stored, 11.8 names no code
+          throw new ApiError(422, 'phi_not_stored', 'This field cannot be saved yet', { facet: touched.facet });
+        }
+      }
       // The builder read a snapshot; a record that moved while it hashed is record_moved, as in the stand-in.
       for (const item of proposal.items) {
         if (item.base_version_id === null) continue;
@@ -435,6 +458,10 @@ export class ServerApi implements NamBoxApi {
       const [parent] = rec ? await this._versionRows(tx, { versionId: rec.current_version_id }) : [];
       const versionId = uuidv7();
       const seq = parent ? parent.seq + 1 : 1;
+      // The base's attachments carry through verbatim; the item's hash already covers them.
+      const [carried] = parent
+        ? await tx<{ attachments: Json[] }[]>`SELECT attachments FROM record_versions WHERE id = ${parent.id}`
+        : [];
       await tx`
         INSERT INTO record_versions
           (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at, fields, body, attachments,
@@ -442,7 +469,8 @@ export class ServerApi implements NamBoxApi {
         VALUES
           (${versionId}, ${item.record_id}, ${this.tenantId}, ${seq}, ${parent ? parent.id : null},
            ${item.trashed}, ${item.trashed ? tx`now()` : null}, ${JSON.stringify(item.fields)}::text::jsonb,
-           ${item.body}, '[]'::jsonb, ${item.content_hash}, null, ${source}, ${eventId})`;
+           ${item.body}, ${JSON.stringify(carried?.attachments ?? [])}::text::jsonb, ${item.content_hash}, null,
+           ${source}, ${eventId})`;
       if (rec) {
         await tx`
           UPDATE records SET current_version_id = ${versionId},
@@ -520,6 +548,16 @@ export class ServerApi implements NamBoxApi {
   // PROVISIONAL: action methods (11.8): codes, audit shape and receipt are not settled.
   // Approving records the approval and its receipt only; the mail tickets (B3 onward) carry actions out.
 
+  /**
+   * Action decisions settle chains: an action, the ones waiting on it, and the one it waits for. Each
+   * locks action rows and appends audit events, so they take the tenant's audit head first. Every action
+   * write then locks in one order (head, then rows), and two decisions on one chain cannot deadlock.
+   * Nothing slow happens under it: no outside call is made inside these transactions.
+   */
+  private async _lockAuditHead(tx: TransactionSql): Promise<void> {
+    await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
+  }
+
   private async _actionOf(tx: TransactionSql, id: string): Promise<ActionProposal> {
     const [row] = isUuid(id) ? await tx<ActionRow[]>`SELECT * FROM action_proposals WHERE id = ${id} FOR UPDATE` : [];
     if (!row) throw new ApiError(404, 'not_found', 'No such action');
@@ -528,8 +566,10 @@ export class ServerApi implements NamBoxApi {
 
   async createActionProposal(actionType: ActionType, params: object, rationale: string,
     aboutRecordId: string | null, key: string): Promise<ActionProposal> {
+    // The caller's object may change while this awaits: validate, hash and store one owned copy.
+    const owned = structuredClone(params) as Record<string, unknown>;
     return this._idempotent(key, 'createActionProposal', async (tx) => {
-      const checked = checkActionParams(actionType, params as Record<string, unknown>);
+      const checked = checkActionParams(actionType, owned);
       const after = checked.after_action_id;
       if (typeof after === 'string') {
         const [row] = isUuid(after) ? await tx`SELECT 1 FROM action_proposals WHERE id = ${after}` : [];
@@ -562,6 +602,7 @@ export class ServerApi implements NamBoxApi {
   /** Check order: kill switch, state, expiry, shown hash. An approved action writes no version, ever. */
   async approveAction(id: string, shownActionHash: string, key: string): Promise<ActionProposal> {
     return this._idempotent(key, 'approveAction', async (tx) => {
+      await this._lockAuditHead(tx);
       await this._settleExpired(tx);
       const a = await this._actionOf(tx, id);
       // PROVISIONAL: 423 kill_switch
@@ -583,7 +624,14 @@ export class ServerApi implements NamBoxApi {
       }
       await tx`UPDATE action_proposals SET state = 'approved', decided_at = ${this.clock.now()} WHERE id = ${a.id}`;
       await this._run(tx, a.id);
-      return this._actionOf(tx, a.id);
+      const after = await this._actionOf(tx, a.id);
+      if (after.outcome === null) {
+        // The approval is a decision of its own: record it now, even though the action waits (§11.4).
+        // PROVISIONAL: audit action name action.approve, 11.4 does not list it
+        await this._audit(tx, { ...this._about(a), action: 'action.approve', outcome: 'committed',
+          contentHash: a.action_hash, reason: 'approved; waits for the action it depends on' });
+      }
+      return after;
     });
   }
 
@@ -595,6 +643,7 @@ export class ServerApi implements NamBoxApi {
    */
   private async _run(tx: TransactionSql, id: string): Promise<void> {
     const a = await this._actionOf(tx, id);
+    if (a.outcome !== null) return; // already settled, by this call's chain or an earlier one
     const now = this.clock.now();
     const at = now.toISOString();
     const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
@@ -645,6 +694,7 @@ export class ServerApi implements NamBoxApi {
   /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
   async refuseAction(id: string, reason: RefusalReason, note: string, key: string): Promise<ActionProposal> {
     return this._idempotent(key, 'refuseAction', async (tx) => {
+      await this._lockAuditHead(tx);
       await this._settleExpired(tx);
       const a = await this._actionOf(tx, id);
       if (a.state !== 'pending') {

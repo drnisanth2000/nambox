@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { NamBoxApi } from '../contract.js';
+import { NetworkError } from '../errors.js';
 import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
@@ -20,7 +21,8 @@ export function messagesSuite(make: MakeHarness): void {
       const h = await make();
       id = h.id;
       const api = h.api;
-      const lossy = (await make({ loseResponseAfterWrite: () => true })).api;
+      const lossyHarness = await make({ loseResponseAfterWrite: () => true });
+      const lossy = lossyHarness.api;
       const rec = await api.getRecord(id('matter-1'));
       const v1 = (await api.getVersions(id('matter-2')))[0]!;
       const p2 = (await api.listProposals()).find((p) => p.id === id('proposal-2'))!;
@@ -48,12 +50,22 @@ export function messagesSuite(make: MakeHarness): void {
         }, 'm11')),
         messageOf(api.queryRecords({ kinds: ['matter'], where: { all: [{ facet: 'clinical_note', op: 'is_empty' }] } })),
         messageOf(lossy.setKillSwitch(true, 'm12')),
-        messageOf(lossy.refuseProposal(id('proposal-1'), 'wrong', '', 'm13')),
       ]);
+      // The lossy backend has its own ids: name its proposal, so the call reaches the lost response.
+      const lost = await lossy.refuseProposal(lossyHarness.id('proposal-1'), 'wrong', '', 'm13').then(
+        () => { throw new Error('expected a failure'); }, (e: unknown) => e);
+      expect(lost).toBeInstanceOf(NetworkError);
+      messages.push((lost as Error).message);
+      // Every id these scenarios used, in whatever form this backend gives it (a server uses UUIDs).
+      const usedIds = [rec.current.id, v1.id, p2.id, action.id, ...['matter-1', 'matter-2', 'matter-99',
+        'matter-1-v9', 'proposal-1', 'proposal-4', 'proposal-99', 'action-99'].map(id),
+        lossyHarness.id('proposal-1')];
       expect(messages.length).toBeGreaterThan(10);
       for (const m of messages) {
         expect(m).not.toMatch(/matter-|proposal-|action-|inbox-|-v\d/);
         expect(m).not.toMatch(/\b(?:stage|next_step|clinical_note|title)\b/);
+        expect(m).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+        for (const used of usedIds) expect(m).not.toContain(used);
       }
     });
   });

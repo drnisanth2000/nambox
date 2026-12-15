@@ -29,7 +29,8 @@ export type ApiErrorCode =
   | 'setup_incomplete' // PROVISIONAL: finishing first-run setup without a workspace (A7)
   | 'already_revoked' // PROVISIONAL: revoking a device twice (A7)
   | 'invalid_key' // PROVISIONAL: an idempotency key that is empty or longer than 200 characters
-  | 'key_reused'; // PROVISIONAL: an idempotency key first used by a different method
+  | 'key_reused' // PROVISIONAL: an idempotency key first used by a different method
+  | 'phi_not_stored'; // PROVISIONAL: the server refuses a PHI facet until encrypted facets have storage
 
 export interface ApiErrorExtra {
   facet?: string;

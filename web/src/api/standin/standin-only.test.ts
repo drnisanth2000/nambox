@@ -31,6 +31,18 @@ describe('stand-in only', () => {
     expect(b).toBe(a);
   });
 
+  it('a key still running refuses a different method, and the first call finishes untouched', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z'), latencyMs: 20 });
+    const rec = await api.getRecord('matter-1');
+    const first = api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { stage: 'sent' } }],
+    }, 'shared');
+    const err = await rejection(api.setKillSwitch(true, 'shared'));
+    expect(err.code).toBe('key_reused');
+    expect((await first).state).toBe('pending');
+    expect((await api.getKillSwitch()).on).toBe(false);
+  });
+
   // In memory, the build awaits its hash and another write can land meanwhile. On the server the
   // transactions decide the order: a build that finishes first makes the proposal, and approving it
   // later is record_moved (covered by the shared suite).

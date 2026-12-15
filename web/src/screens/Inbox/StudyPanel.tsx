@@ -17,7 +17,7 @@ export function StudyPanel({ mailId, tagOptions }: { mailId: string; tagOptions:
   // The saved card from the write itself, so the buttons never come back while the list reloads.
   const [saved, setSaved] = useState<StudyCard | null>(null)
   // A key whose answer was lost: the next click reuses it, so a choice that did save is not sent twice.
-  const pendingKey = useRef<{ mailId: string; key: string } | null>(null)
+  const pendingKey = useRef<{ mailId: string; key: string; choice: MailChoice } | null>(null)
 
   if (card.status === 'error') return <p className={css.error}>The study card could not load.</p>
   const fresh = card.data && card.data.mail_id === mailId ? card.data : null
@@ -27,9 +27,28 @@ export function StudyPanel({ mailId, tagOptions }: { mailId: string; tagOptions:
   async function decide(choice: MailChoice) {
     setBusy(true)
     setError(null)
-    const reuse = pendingKey.current?.mailId === mailId ? pendingKey.current.key : null
-    const key = reuse ?? newKey()
-    pendingKey.current = { mailId, key }
+    let pending = pendingKey.current?.mailId === mailId ? pendingKey.current : null
+    if (pending && !sameChoice(pending.choice, choice)) {
+      // A different choice after a lost answer: first ask whether the earlier one was saved. If it was,
+      // show it; replaying its key would only return the old choice, never save this one.
+      try {
+        const latest = await api.getStudyCard(mailId)
+        if (latest.decided) {
+          pendingKey.current = null
+          setSaved(latest)
+          setError('Your earlier choice had already been saved.')
+          setBusy(false)
+          return
+        }
+        pending = null // the earlier choice never landed: this one gets a key of its own
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Your choice was not saved.')
+        setBusy(false)
+        return
+      }
+    }
+    const key = pending?.key ?? newKey()
+    pendingKey.current = { mailId, key, choice }
     try {
       setSaved(await callWrite((k) => api.decideStudyMail(mailId, choice, k), { newKey: () => key }))
       pendingKey.current = null
@@ -109,4 +128,9 @@ function OwnChoice({ tagOptions, busy, onDecide }: {
       </div>
     </form>
   )
+}
+
+/** Two choices are the same when their tags (in any order) and their action match. */
+function sameChoice(a: MailChoice, b: MailChoice): boolean {
+  return JSON.stringify([[...a.tags].sort(), a.action]) === JSON.stringify([[...b.tags].sort(), b.action])
 }

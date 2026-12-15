@@ -10,10 +10,10 @@ import type { NamBoxApi, RecordView } from '../../api/contract'
 import { Inbox, loadMail } from './Inbox'
 
 async function renderInbox(prepare?: (api: StandInApi) => Promise<void>,
-  opts: { loseOnce?: string; wrap?: (api: StandInApi) => NamBoxApi } = {}) {
-  let lost = false
+  opts: { lose?: { method: string; times: number }; wrap?: (api: StandInApi) => NamBoxApi } = {}) {
+  let lost = 0
   const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z'),
-    loseResponseAfterWrite: (m) => (m === opts.loseOnce && !lost ? (lost = true) : false) })
+    loseResponseAfterWrite: (m) => (m === opts.lose?.method && lost < opts.lose.times ? (lost += 1, true) : false) })
   if (prepare) await prepare(api)
   render(<ApiProvider api={opts.wrap ? opts.wrap(api) : api}><Inbox /></ApiProvider>)
   await screen.findByText('Invoice for November')
@@ -104,12 +104,24 @@ describe('Inbox', () => {
   })
 
   it('a lost answer is retried with the same key: the choice is saved once and no error shows', async () => {
-    await renderInbox(undefined, { loseOnce: 'decideStudyMail' })
+    await renderInbox(undefined, { lose: { method: 'decideStudyMail', times: 1 } })
     open('Timetable change')
     const left = await screen.findByTestId('suggestion-left')
     fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
     expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('after every retry is lost, a different choice shows the earlier saved one instead of replaying it', async () => {
+    await renderInbox(undefined, { lose: { method: 'decideStudyMail', times: 3 } })
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    await screen.findByRole('alert')
+    fireEvent.click(within(screen.getByTestId('suggestion-right')).getByRole('button', { name: 'Choose Suggestion 2' }))
+    expect(await screen.findByText('Your earlier choice had already been saved.')).toBeTruthy()
+    expect(screen.getByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Choose Suggestion/ })).toBeNull()
   })
 
   it('once a choice is saved its buttons do not come back while the card reloads', async () => {

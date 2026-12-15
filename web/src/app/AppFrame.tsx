@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Inbox } from '../screens/Inbox/Inbox'
+import { Rules } from '../screens/Rules/Rules'
 import { Placeholder } from '../screens/Placeholder'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
@@ -41,7 +42,7 @@ function Screen({ route }: { route: string }) {
     case '/cleanup':
       return <Placeholder name="Clean-up" />
     case '/rules':
-      return <Placeholder name="Rules" />
+      return <Rules />
     case '/setup':
       return <Placeholder name="First-run setup" />
     default:

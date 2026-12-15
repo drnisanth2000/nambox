@@ -470,6 +470,42 @@ describe('db: telemetry', () => {
       tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`))).toBe('42501');
   });
 
+  it('refuses a purge that names an earlier run\'s audit event', async () => {
+    const old = await insertEvent({ arrived_at: new Date('2020-02-10T00:00:00Z') });
+    await keepAggregates('2020-02-01');
+    const earlier = await withTenant(purge, TENANT_A, (tx) =>
+      startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 0 }));
+    expect(await fails(withTenant(purge, TENANT_A, async (tx) => {
+      await tx`SELECT set_config('nambox.purge_event', ${earlier}, true)`;
+      await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    }))).toBe('42501');
+  });
+
+  it('needs the kept aggregates for the row\'s own arm', async () => {
+    const old = await insertEvent({ arrived_at: new Date('2020-03-10T00:00:00Z'), arm: 'ai' });
+    await keepAggregates('2020-03-01'); // the rules arm only
+    expect(await fails(withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    }))).toBe('42501');
+    await withTenant(purge, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.monthly_aggregates
+        (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
+      VALUES (${TENANT_A}, '2020-03-01', 'ai', 1, 0, 0, 0)`);
+    const gone = await withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      return tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    });
+    expect(gone.count).toBe(1);
+  });
+
+  it('lets only the retention run write the kept aggregates', async () => {
+    expect(await fails(withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.monthly_aggregates
+        (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
+      VALUES (${TENANT_A}, '2020-04-01', 'rules', 1, 0, 0, 0)`))).toBe('42501');
+  });
+
   it('refuses a retention delete before that month\'s aggregates are kept', async () => {
     const old = await insertEvent({ arrived_at: new Date('2019-06-10T00:00:00Z') });
     expect(await fails(withTenant(purge, TENANT_A, async (tx) => {

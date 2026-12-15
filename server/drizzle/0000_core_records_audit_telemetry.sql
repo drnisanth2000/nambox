@@ -507,6 +507,7 @@ CREATE FUNCTION telemetry.check_purge() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
   arrived timestamptz;
+  row_arm text;
   run_event uuid := nullif(current_setting('nambox.purge_event', true), '')::uuid;
   phi_run boolean := coalesce(current_setting('nambox.phi_migration', true), '') <> '';
 BEGIN
@@ -517,6 +518,9 @@ BEGIN
   IF run_event IS NULL OR NOT EXISTS (
     SELECT 1 FROM audit_events e
      WHERE e.id = run_event AND e.tenant_id = OLD.tenant_id AND e.action = 'telemetry.purge'
+       -- written by this run: an event's at is its transaction's now(), so an
+       -- earlier run's event cannot be named again.
+       AND e.at = now()
   ) THEN
     RAISE EXCEPTION 'a telemetry purge must first write its own audit event'
       USING ERRCODE = 'insufficient_privilege';
@@ -526,8 +530,9 @@ BEGIN
   END IF;
   IF TG_TABLE_NAME = 'engine_events' THEN
     arrived := OLD.arrived_at;
+    row_arm := OLD.arm;
   ELSIF TG_TABLE_NAME = 'owner_decisions' THEN
-    SELECT e.arrived_at INTO arrived FROM telemetry.engine_events e
+    SELECT e.arrived_at, e.arm INTO arrived, row_arm FROM telemetry.engine_events e
      WHERE e.event_id = OLD.event_id AND e.tenant_id = OLD.tenant_id;
   ELSE
     RAISE EXCEPTION 'sop_events are kept; only a named phi migration removes them'
@@ -541,8 +546,9 @@ BEGIN
     SELECT 1 FROM telemetry.monthly_aggregates a
      WHERE a.tenant_id = OLD.tenant_id
        AND a.month = date_trunc('month', arrived)::date
+       AND a.arm = row_arm
   ) THEN
-    RAISE EXCEPTION 'write that month''s aggregates before purging it'
+    RAISE EXCEPTION 'write that month''s aggregates for this arm before purging it'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN OLD;
@@ -612,7 +618,10 @@ GRANT SELECT, INSERT ON audit_events TO nambox_app;
 GRANT SELECT, UPDATE ON audit_heads TO nambox_app;
 --> statement-breakpoint
 GRANT SELECT, INSERT ON telemetry.engine_events, telemetry.owner_decisions,
-  telemetry.sop_events, telemetry.monthly_aggregates TO nambox_app;
+  telemetry.sop_events TO nambox_app;
+--> statement-breakpoint
+-- The kept aggregates are written only by the retention run (nambox_purge).
+GRANT SELECT ON telemetry.monthly_aggregates TO nambox_app;
 --> statement-breakpoint
 GRANT UPDATE (object_id) ON telemetry.engine_events TO nambox_app;
 --> statement-breakpoint

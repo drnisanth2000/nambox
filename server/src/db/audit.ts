@@ -136,7 +136,8 @@ export async function verifyAuditChain(tx: TransactionSql): Promise<ChainCheck> 
            record_id, version_id, content_hash, reason, detail, receipt,
            prev_hash, event_hash
       FROM audit_events
-     ORDER BY seq`;
+     -- by the number, not the text alias above: as text, 10 sorts before 2.
+     ORDER BY audit_events.seq`;
   let expectedSeq = 1n;
   let prev: string | null = null;
   for (const row of rows) {

@@ -1,5 +1,6 @@
 {
   "name": "nambox-mac",
+  "productName": "NamBox",
   "version": "0.1.0",
   "private": true,
   "description": "NamBox for Mac: an Electron shell, ad-hoc signed (no Apple Developer account), that loads the NamBox web client",

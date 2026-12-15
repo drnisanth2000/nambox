@@ -14,6 +14,9 @@ test('builds an ad-hoc signed dmg for Apple silicon, with the NamBox icon', () =
   assert.equal(pkg.build.mac.icon, 'build/icon.png');
   assert.ok(existsSync(new URL('../build/icon.png', import.meta.url)));
   assert.equal(pkg.main, 'src/main.js');
+  // Electron names the settings folder after productName: ~/Library/Application Support/NamBox,
+  // as the README and the "address not set" page say.
+  assert.equal(pkg.productName, 'NamBox');
 });
 
 test('uses only the packages the design approves (Electron and electron-builder)', () => {

@@ -438,7 +438,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-120 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 229 decisions; merged duplicates share a row. Change a status with its dropdown.
+125 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 234 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 

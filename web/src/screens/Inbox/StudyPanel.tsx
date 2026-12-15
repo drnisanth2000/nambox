@@ -1,7 +1,9 @@
 // The side-by-side study for one mail (decisions 228, 229). Who made each suggestion stays hidden
 // until the owner has chosen; on a mail in the hidden tenth the suggestions themselves stay hidden too.
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { FacetOption, MailChoice, StudyCard } from '../../api/contract'
+import { ApiError } from '../../api/errors'
+import { callWrite } from '../../api/write'
 import { useApi } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import { ACTION_KEYS, actionLabel, describeChoice, newKey, OUTCOME_LABEL, SOURCE_LABEL } from './describe'
@@ -12,20 +14,29 @@ export function StudyPanel({ mailId, tagOptions }: { mailId: string; tagOptions:
   const card = useApiData((a) => a.getStudyCard(mailId), [mailId])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // The saved card from the write itself, so the buttons never come back while the list reloads.
+  const [saved, setSaved] = useState<StudyCard | null>(null)
+  // A key whose answer was lost: the next click reuses it, so a choice that did save is not sent twice.
+  const pendingKey = useRef<{ mailId: string; key: string } | null>(null)
 
   if (card.status === 'error') return <p className={css.error}>The study card could not load.</p>
-  if (!card.data || card.data.mail_id !== mailId) return null
-  const c: StudyCard = card.data
-  if (!c.in_study) return null
+  const fresh = card.data && card.data.mail_id === mailId ? card.data : null
+  const c: StudyCard | null = saved && saved.mail_id === mailId && !fresh?.decided ? saved : fresh
+  if (!c || !c.in_study) return null
 
   async function decide(choice: MailChoice) {
     setBusy(true)
     setError(null)
+    const reuse = pendingKey.current?.mailId === mailId ? pendingKey.current.key : null
+    const key = reuse ?? newKey()
+    pendingKey.current = { mailId, key }
     try {
-      await api.decideStudyMail(mailId, choice, newKey())
+      setSaved(await callWrite((k) => api.decideStudyMail(mailId, choice, k), { newKey: () => key }))
+      pendingKey.current = null
+      setBusy(false)
     } catch (e) {
+      if (e instanceof ApiError) pendingKey.current = null
       setError(e instanceof Error ? e.message : 'Your choice was not saved.')
-    } finally {
       setBusy(false)
     }
   }

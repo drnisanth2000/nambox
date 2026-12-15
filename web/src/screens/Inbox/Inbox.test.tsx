@@ -6,12 +6,16 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { fixedClock } from '../../api/clock'
 import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
-import { Inbox } from './Inbox'
+import type { NamBoxApi, RecordView } from '../../api/contract'
+import { Inbox, loadMail } from './Inbox'
 
-async function renderInbox(prepare?: (api: StandInApi) => Promise<void>) {
-  const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+async function renderInbox(prepare?: (api: StandInApi) => Promise<void>,
+  opts: { loseOnce?: string; wrap?: (api: StandInApi) => NamBoxApi } = {}) {
+  let lost = false
+  const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z'),
+    loseResponseAfterWrite: (m) => (m === opts.loseOnce && !lost ? (lost = true) : false) })
   if (prepare) await prepare(api)
-  render(<ApiProvider api={api}><Inbox /></ApiProvider>)
+  render(<ApiProvider api={opts.wrap ? opts.wrap(api) : api}><Inbox /></ApiProvider>)
   await screen.findByText('Invoice for November')
   return api
 }
@@ -97,5 +101,75 @@ describe('Inbox', () => {
     expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
     expect(screen.getByTestId('suggestion-left').textContent).toContain('From the AI')
     expect(screen.getByTestId('suggestion-right').textContent).toContain('From your rules')
+  })
+
+  it('a lost answer is retried with the same key: the choice is saved once and no error shows', async () => {
+    await renderInbox(undefined, { loseOnce: 'decideStudyMail' })
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('once a choice is saved its buttons do not come back while the card reloads', async () => {
+    await renderInbox(undefined, { wrap: (api) => new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop !== 'getStudyCard' || typeof v !== 'function') return typeof v === 'function' ? v.bind(target) : v
+        // After the first load, the reload never finishes: only the write's own answer can show the result.
+        let calls = 0
+        return (id: string) => (++calls > 1 && id === 'mail-2' ? new Promise(() => {}) : target.getStudyCard(id))
+      },
+    }) })
+    open('Timetable change')
+    const left = await screen.findByTestId('suggestion-left')
+    fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
+    expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Choose Suggestion/ })).toBeNull()
+  })
+
+  it('a workspace whose key is "all" is still its own view', async () => {
+    await renderInbox(undefined, { wrap: (api) => new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop === 'getRegistry') {
+          return async () => {
+            const r = await target.getRegistry()
+            return { ...r, facets: r.facets.map((f) => f.key !== 'workspace_tags' ? f
+              : { ...f, options: [...(f.options ?? []), { key: 'all', label: 'Everything else', position: 99 }] }) }
+          }
+        }
+        if (prop === 'queryRecords') {
+          return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+            const page = await target.queryRecords(q)
+            return { ...page, rows: page.rows.map((m): RecordView => m.id !== 'mail-3' ? m
+              : { ...m, current: { ...m.current, fields: { ...m.current.fields, workspace_tags: ['all'] } } }) }
+          }
+        }
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    }) })
+    view('Everything else')
+    expect(listed()).toEqual(['Weekly newsletter'])
+    view('All workspaces')
+    expect(listed()).toHaveLength(3)
+  })
+})
+
+describe('loadMail', () => {
+  it('reads every page, past 2,000 mails', async () => {
+    const total = 2050
+    const fake = { queryRecords: async (q: { cursor?: string | null }) => {
+      const start = q.cursor ? Number(q.cursor) : 0
+      const rows = Array.from({ length: Math.min(100, total - start) }, (_, i) => ({ id: `mail-${start + i}` }))
+      return { rows, next_cursor: start + 100 < total ? String(start + 100) : null }
+    } } as unknown as NamBoxApi
+    expect(await loadMail(fake)).toHaveLength(total)
+  })
+
+  it('stops with an error on a repeated page instead of looping', async () => {
+    const fake = { queryRecords: async () => ({ rows: [], next_cursor: 'same' }) } as unknown as NamBoxApi
+    await expect(loadMail(fake)).rejects.toThrow('The mail list repeated a page')
   })
 })

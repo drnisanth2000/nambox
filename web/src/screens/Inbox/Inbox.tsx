@@ -9,18 +9,18 @@ import { proposalSource } from './describe'
 import { StudyPanel } from './StudyPanel'
 import css from './Inbox.module.css'
 
-const ALL = 'all'
-const MAX_PAGES = 20
-
-async function loadMail(api: NamBoxApi): Promise<RecordView[]> {
+/** Every page of mail, until the cursor runs out. A cursor seen twice stops the loop rather than spin. */
+export async function loadMail(api: NamBoxApi): Promise<RecordView[]> {
   const rows: RecordView[] = []
+  const seen = new Set<string>()
   let cursor: string | null = null
-  for (let page = 0; page < MAX_PAGES; page++) {
+  do {
     const result = await api.queryRecords({ kinds: ['mail'], limit: 100, cursor })
     rows.push(...result.rows)
     cursor = result.next_cursor
-    if (!cursor) break
-  }
+    if (cursor !== null && seen.has(cursor)) throw new Error('The mail list repeated a page')
+    if (cursor !== null) seen.add(cursor)
+  } while (cursor)
   return rows
 }
 
@@ -32,22 +32,25 @@ export function Inbox() {
   const registry = useApiData((api) => api.getRegistry(), [])
   const mail = useApiData(loadMail, [])
   const proposals = useApiData((api) => api.listProposals(), [])
-  const [view, setView] = useState<string>(ALL)
+  const [view, setView] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
 
   const tagOptions: FacetOption[] = [...(registry.data?.facets.find((f) => f.key === 'workspace_tags')?.options ?? [])]
     .sort((a, b) => a.position - b.position)
   const labelOf = (key: string) => tagOptions.find((o) => o.key === key)?.label ?? key
   const all = (mail.data ?? []).filter((m) => !m.current.trashed)
-  const shown = view === ALL ? all : all.filter((m) => tagsOf(m).includes(view))
+  const shown = view === null ? all : all.filter((m) => tagsOf(m).includes(view))
   const current = shown.find((m) => m.id === selected) ?? null
 
   return (
     <div>
       <ScreenHeader eyebrow="INBOX" title="Inbox" />
       <div className={css.views} role="group" aria-label="Views">
-        {[{ key: ALL, label: 'All workspaces' }, ...tagOptions].map((o) => (
-          <button key={o.key} type="button" className={css.view} aria-pressed={view === o.key}
+        <button type="button" className={css.view} aria-pressed={view === null} onClick={() => setView(null)}>
+          All workspaces
+        </button>
+        {tagOptions.map((o) => (
+          <button key={`workspace-${o.key}`} type="button" className={css.view} aria-pressed={view === o.key}
             onClick={() => setView(o.key)}>
             {o.label}
           </button>
@@ -56,7 +59,7 @@ export function Inbox() {
 
       {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
       {mail.status === 'ready' && shown.length === 0 ? (
-        <p className={css.note}>{view === ALL ? 'No mail yet.' : `No mail in ${labelOf(view)}.`}</p>
+        <p className={css.note}>{view === null ? 'No mail yet.' : `No mail in ${labelOf(view)}.`}</p>
       ) : null}
 
       <div className={css.layout}>

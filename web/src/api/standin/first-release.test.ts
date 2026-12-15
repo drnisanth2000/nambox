@@ -379,6 +379,18 @@ describe('review fixes (CodeRabbit on #85)', () => {
     expect(after.outcome).toBe('failed');
   });
 
+  it('a delete approved first fails on its own once the filing it waits for expires unapproved', async () => {
+    const clock = fixedClock('2026-12-14T09:00:00Z');
+    const api = await StandInApi.create({ clock });
+    const file = await api.createActionProposal('pdf.file', filing, 'File it', 'mail-1', 'f');
+    const del = await api.createActionProposal('mail.delete_forever', { mail_id: 'mail-1', after_action_id: file.id }, 'Delete', 'mail-1', 'd');
+    expect((await api.approveAction(del.id, del.action_hash, 'ad')).outcome).toBeNull();
+    clock.advance(25 * 3600 * 1000); // past the filing's 24-hour expiry; nothing else happens
+    const after = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === del.id)!;
+    expect([after.state, after.outcome]).toEqual(['approved', 'failed']);
+    expect(after.receipt?.response).toBe('the action it waited for did not succeed');
+  });
+
   it('refuses to wait for an action that does not exist', async () => {
     const api = await makeApi();
     const e = await rejection(api.createActionProposal('mail.trash', { mail_id: 'mail-1', after_action_id: 'action-none' }, 'T', null, 'k'));
@@ -421,6 +433,27 @@ describe('review fixes (CodeRabbit on #85)', () => {
       then: { add_tags: ['Research'] } }, 'r')).resolves.toBeTruthy();
     const tags = (await api.getRegistry()).facets.find((f) => f.key === 'workspace_tags')!.options!.map((o) => o.key);
     expect(tags).toContain('Company'); // still on mail-1
+  });
+
+  it('a proposal made before setup keeps its tag valid: approving it later, then editing, still works', async () => {
+    const api = await makeApi();
+    const base = (await api.getRecord('mail-2')).current;
+    const p = await api.createProposal({ origin: 'agent', on_behalf_of: 'Inbox helper', rationale: 'Tag it', items: [
+      { record_id: 'mail-2', base_version_id: base.id, set: { workspace_tags: ['Clinic'] } }] }, 'p');
+    await api.submitSetup({ workspaces: [{ name: 'Research', addresses: ['me@research.example.test'] }], pdf_folders: [] }, 's');
+    const [v] = await api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'ap');
+    const r = await api.tagMail('mail-2', v!.id, v!.content_hash, ['Clinic', 'Research'], 't');
+    expect(r.version.fields.workspace_tags).toEqual(['Clinic', 'Research']);
+  });
+
+  it('an owner edit still being saved when setup runs keeps its tag a valid option', async () => {
+    const api = await makeApi();
+    const base = (await api.getRecord('mail-2')).current;
+    const click = api.tagMail('mail-2', base.id, base.content_hash, ['Clinic'], 't1');
+    await api.submitSetup({ workspaces: [{ name: 'Research', addresses: ['me@research.example.test'] }], pdf_folders: [] }, 's');
+    const first = await click;
+    const second = await api.tagMail('mail-2', first.version.id, first.version.content_hash, ['Clinic', 'Research'], 't2');
+    expect(second.version.fields.workspace_tags).toEqual(['Clinic', 'Research']);
   });
 
   it('a tag click survives the kill switch going on part-way: every label proposal exists, none fails', async () => {

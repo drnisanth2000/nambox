@@ -120,6 +120,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async listActionProposals(opts: ListOptions = {}): Promise<ActionProposal[]> {
+    this._settleExpired();
     const now = this.clock.now().getTime();
     const waiting = this._waitingOnly(opts);
     return [...this.store.actionProposals.values()]
@@ -249,6 +250,7 @@ export class StandInApi implements NamBoxApi {
         source: p.origin === 'owner_edit' ? 'owner_edit' : 'approval',
       };
       store.versions.set(version.id, version);
+      this._keepTagOptions(version.fields);
       if (rec) rec.current_version_id = version.id;
       else store.records.set(item.record_id, { id: item.record_id, kind: item.kind, current_version_id: version.id });
       out.push(version);
@@ -406,6 +408,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   private _approveAction(id: string, shownActionHash: string): ActionProposal {
+    this._settleExpired();
     const a = this._actionOf(id);
     const about = { action: a.action_type, action_proposal_id: a.id,
       record_ids: a.about_record_id ? [a.about_record_id] : [] };
@@ -467,6 +470,17 @@ export class StandInApi implements NamBoxApi {
     this._runWaiting(a.id);
   }
 
+  /**
+   * An action that expired while still pending ends there: any approved action waiting on it fails now.
+   * The stand-in has no timer, so every read and decision of actions settles expiries first.
+   */
+  private _settleExpired(): void {
+    const now = this.clock.now().getTime();
+    for (const a of [...this.store.actionProposals.values()]) {
+      if (a.state === 'pending' && new Date(a.expires_at).getTime() <= now) this._runWaiting(a.id);
+    }
+  }
+
   /** Settles every approved action that was waiting on this one. */
   private _runWaiting(id: string): void {
     for (const w of this.store.actionProposals.values()) {
@@ -477,6 +491,7 @@ export class StandInApi implements NamBoxApi {
   /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
   async refuseAction(id: string, reason: RefusalReason, note: string, key: string): Promise<ActionProposal> {
     return this._idempotent(key, async () => {
+      this._settleExpired();
       const a = this._actionOf(id);
       if (a.state !== 'pending') {
         this._record({ action: a.action_type, action_proposal_id: a.id, outcome: 'conflicted',
@@ -730,8 +745,32 @@ export class StandInApi implements NamBoxApi {
       if (Array.isArray(v)) v.forEach((t) => typeof t === 'string' && inUse.add(t));
     }
     for (const rule of this.store.rules.values()) rule.then.add_tags.forEach((t) => inUse.add(t));
+    // A proposal still waiting for approval keeps its tags as options, so approving it later stays valid.
+    for (const p of this.store.proposals.values()) {
+      if (p.state !== 'pending') continue;
+      for (const item of p.items) {
+        const v = item.fields.workspace_tags;
+        if (Array.isArray(v)) v.forEach((t) => typeof t === 'string' && inUse.add(t));
+      }
+    }
     const keys = [...names, ...[...inUse].filter((t) => !names.includes(t))];
     def.options = keys.map((k, position) => ({ key: k, label: k, position }));
+  }
+
+  /**
+   * A committed tag is always a registry option. This covers an owner edit that was still being hashed
+   * when setup replaced the options: the commit adds its tags back, so a later edit keeping them is valid.
+   */
+  private _keepTagOptions(fields: Record<string, unknown>): void {
+    const v = fields.workspace_tags;
+    const def = this.store.registry.facets.find((f) => f.key === 'workspace_tags');
+    if (!def || !Array.isArray(v)) return;
+    const options = (def.options ??= []);
+    for (const t of v) {
+      if (typeof t === 'string' && !options.some((o) => o.key === t)) {
+        options.push({ key: t, label: t, position: options.length });
+      }
+    }
   }
 
   async finishSetup(key: string): Promise<SetupState> {

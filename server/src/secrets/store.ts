@@ -76,7 +76,8 @@ export class SecretStore {
   /**
    * Re-seals every secret of a tenant that an older key sealed, with the newest key. Rows sealed by a
    * newer key than this server knows (during a rolling deploy) are left alone, never sealed down. Run after a
-   * new key is added; once it has run for every tenant, the old key can be retired.
+   * new key is added and no server that holds only the old key still writes (such a server would seal
+   * new rows with the old key again). Once it has run for every tenant, the old key can be retired.
    */
   async reseal(tenantId: string): Promise<number> {
     const current = this.keyring.currentVersion;

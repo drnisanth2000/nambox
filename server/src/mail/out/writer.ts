@@ -11,6 +11,7 @@ export type GmailChange =
   | { kind: 'mark_read' }
   | { kind: 'mark_unread' }
   | { kind: 'trash' }
+  | { kind: 'untrash'; to?: string }
   | { kind: 'delete_forever' };
 
 /** A refusal from Gmail, in words safe to keep: never the mail's content. */
@@ -71,6 +72,9 @@ async function applyWith(client: ImapFlow, gmailId: string, change: GmailChange)
         break;
       case 'trash':
         done = await inFolder(client, ALL_MAIL, gmailId, async (uid) => !!(await client.messageMove(uid, TRASH, opts)));
+        break;
+      case 'untrash':
+        done = await inFolder(client, TRASH, gmailId, async (uid) => !!(await client.messageMove(uid, change.to ?? 'INBOX', opts)));
         break;
       case 'delete_forever':
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.

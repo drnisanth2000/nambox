@@ -34,6 +34,8 @@ export class PretendMailbox implements MailClient, GmailWriter {
   readonly writes: { gmailId: string; change: GmailChange }[] = [];
   /** The next write fails, as a refused or broken IMAP call. */
   failNextWrite = false;
+  /** Writes for these Gmail ids fail once, to test partial failure inside a batch. */
+  readonly failOnceForGmailIds = new Set<string>();
   /** On by default; a polling test turns it off, as a server without IDLE.  */
   idleWorks = true;
 
@@ -180,13 +182,20 @@ export class PretendMailbox implements MailClient, GmailWriter {
       this.failNextWrite = false;
       throw new GmailRefused('refused');
     }
+    if (this.failOnceForGmailIds.delete(gmailId)) {
+      throw new GmailRefused('refused');
+    }
     const found = this.byGmailId(gmailId);
     if (!found) throw new GmailRefused('not_found');
+    if (change.kind === 'untrash' && found.folder !== TRASH) {
+      throw new GmailRefused('not_found');
+    }
     this.writes.push({ gmailId, change });
     const { folder, mail } = found;
     switch (change.kind) {
       case 'archive': if (folder === 'INBOX') this.archive(folder, mail.uid); break;
       case 'trash': if (folder !== TRASH) this.trash(folder, mail.uid); break;
+      case 'untrash': this.move(TRASH, mail.uid, change.to ?? 'INBOX'); break;
       case 'delete_forever': this.deleteForever(folder, mail.uid); break;
       case 'mark_read': mail.seen = true; this.changed(); break;
       case 'mark_unread': mail.seen = false; this.changed(); break;

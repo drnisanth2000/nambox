@@ -48,18 +48,41 @@ describe('server only (A3)', () => {
     expect((await h.api.getRecord(rec.id)).current.seq).toBe(rec.current.seq + 1);
   });
 
-  it('a write that sets a PHI field is refused, and nothing is stored', async () => {
+  it('a malformed record id with a valid base version id returns 404 not_found', async () => {
     const h = await make();
     const rec = await h.api.getRecord(h.id('matter-1'));
+    await expect(h.api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: 'not-a-uuid', base_version_id: rec.current.id, set: { stage: 'sent' } }],
+    }, 'bad-rec-1')).rejects.toMatchObject({ status: 404, code: 'not_found' });
+    await expect(h.api.editRecord('not-a-uuid', rec.current.id, rec.current.content_hash,
+      { set: { stage: 'sent' } }, 'bad-rec-2')).rejects.toMatchObject({ status: 404, code: 'not_found' });
+  });
+
+  it('a write that sets a PHI field is refused, and nothing is stored', async () => {
+    const h = await make();
+    const tenantId = (h as typeof h & { tenantId: string }).tenantId;
+    const rec = await h.api.getRecord(h.id('matter-1'));
+    expect(rec.current.fields.clinical_note).toBe('[CLINICAL NOTE]');
     const before = (await h.api.listProposals({ include: 'all' })).length;
     await expect(h.api.createProposal({
       origin: 'agent', rationale: 'x',
       items: [{ record_id: rec.id, base_version_id: rec.current.id, set: { clinical_note: 'synthetic note' } }],
     }, 'phi-1')).rejects.toMatchObject({ status: 422, code: 'phi_not_stored', facet: 'clinical_note' });
     await expect(h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash,
-      { set: { clinical_note: 'synthetic note' } }, 'phi-2')).rejects.toMatchObject({ code: 'phi_not_stored' });
+      { set: { clinical_note: 'synthetic note' } }, 'phi-2')).rejects.toMatchObject({ status: 422, code: 'phi_not_stored' });
+    await expect(h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash,
+      { set: { clinical_note: rec.current.fields.clinical_note, stage: 'sent' } }, 'phi-same'))
+      .rejects.toMatchObject({ status: 422, code: 'phi_not_stored', facet: 'clinical_note' });
     expect((await h.api.listProposals({ include: 'all' })).length).toBe(before);
     expect((await h.api.getRecord(rec.id)).current.id).toBe(rec.current.id);
+    const leaked = await withTenant(db!.as('nambox_app'), tenantId, async (tx) => {
+      const p = await tx`SELECT id FROM proposals WHERE items::text LIKE '%synthetic note%'`;
+      const v = await tx`SELECT id FROM record_versions WHERE fields::text LIKE '%synthetic note%'`;
+      const k = await tx`SELECT key FROM idempotency_keys WHERE response::text LIKE '%synthetic note%'`;
+      return p.length + v.length + k.length;
+    });
+    expect(leaked).toBe(0);
     // A change elsewhere on the same record still goes through.
     const ok = await h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash, { set: { stage: 'sent' } }, 'phi-3');
     expect(ok.fields.stage).toBe('sent');
@@ -100,11 +123,11 @@ describe('server only (A3)', () => {
 
   it('refusing an action while its waiter is approved again: both answer, never a deadlock', async () => {
     const h = await make();
-    const a = await h.api.createActionProposal('mail.archive', { mail_id: 'synthetic-1' }, 'first', null, 'd-a');
-    const b = await h.api.createActionProposal('mail.trash',
-      { mail_id: 'synthetic-2', after_action_id: a.id }, 'second', null, 'd-b');
-    await h.api.approveAction(b.id, b.action_hash, 'd-b-ok');
     for (let i = 0; i < 5; i += 1) {
+      const a = await h.api.createActionProposal('mail.archive', { mail_id: `synthetic-${i}-a` }, 'first', null, `d-a-${i}`);
+      const b = await h.api.createActionProposal('mail.trash',
+        { mail_id: `synthetic-${i}-b`, after_action_id: a.id }, 'second', null, `d-b-${i}`);
+      await h.api.approveAction(b.id, b.action_hash, `d-b-ok-${i}`);
       const results = await Promise.allSettled([
         h.api.refuseAction(a.id, 'wrong', '', `d-refuse-${i}`),
         h.api.approveAction(b.id, b.action_hash, `d-again-${i}`),
@@ -112,7 +135,24 @@ describe('server only (A3)', () => {
       for (const r of results) {
         if (r.status === 'rejected') expect(r.reason).toBeInstanceOf(ApiError);
       }
+      expect((await h.api.listActionProposals({ include: 'all' })).find((x) => x.id === b.id)!.outcome).toBe('failed');
     }
-    expect((await h.api.listActionProposals({ include: 'all' })).find((x) => x.id === b.id)!.outcome).toBe('failed');
+  });
+
+  it('editing a record while approving an action about it: both commit, never a deadlock', async () => {
+    const h = await make();
+    const stages = ['sent', 'signed', 'drafting', 'sent', 'signed'] as const;
+    for (let i = 0; i < stages.length; i += 1) {
+      const rec = await h.api.getRecord(h.id('matter-1'));
+      const a = await h.api.createActionProposal('mail.archive',
+        { mail_id: `synthetic-ea-${i}` }, 'parallel test', rec.id, `ea-a-${i}`);
+      const results = await Promise.allSettled([
+        h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash, { set: { stage: stages[i]! } }, `ea-edit-${i}`),
+        h.api.approveAction(a.id, a.action_hash, `ea-ok-${i}`),
+      ]);
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+      expect((results[0] as PromiseFulfilledResult<{ seq: number }>).value.seq).toBe(rec.current.seq + 1);
+      expect((results[1] as PromiseFulfilledResult<{ outcome: string | null }>).value.outcome).toBe('committed');
+    }
   });
 });

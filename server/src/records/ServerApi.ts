@@ -228,7 +228,7 @@ export class ServerApi implements NamBoxApi {
     // and its hash covers them (§11.1). A record with no base has none.
     const attachmentsOf = new Map<string, Json[]>();
     for (const item of intent.items) {
-      if (typeof item.record_id !== 'string' || typeof item.base_version_id !== 'string' || !isUuid(item.base_version_id)) continue;
+      if (!isUuid(item.record_id) || !isUuid(item.base_version_id)) continue;
       const [row] = await tx<{ attachments: Json[] }[]>`
         SELECT attachments FROM record_versions WHERE id = ${item.base_version_id} AND record_id = ${item.record_id}`;
       if (row) attachmentsOf.set(item.record_id, row.attachments);
@@ -309,10 +309,18 @@ export class ServerApi implements NamBoxApi {
     try {
       const ctx = await this._buildContext(tx, intent);
       const proposal = await buildProposal(ctx, intent, this.clock.now());
-      // PROVISIONAL until encrypted facets have storage: a write that sets or changes a PHI facet is
-      // refused before anything is stored (§11.1, §11.10 step 4). A value the base already holds is
-      // copied as it stands and adds nothing new; the ticket that encrypts facets moves those too.
+      // PROVISIONAL until encrypted facets have storage: a write that sets, clears or changes a PHI facet
+      // is refused before anything is stored (§11.1, §11.10 step 4). The synthetic fixtures keep a
+      // placeholder '[CLINICAL NOTE]' in base fields so the shared contract suite can verify unrelated
+      // edits preserve it; production records carry no plaintext PHI until A6 encrypts facets into fields_enc.
       const phi = new Set(ctx.registry.facets.filter((f) => f.sensitivity === 'phi').map((f) => f.key));
+      for (const req of intent.items) {
+        const named = [...Object.keys(req.set ?? {}), ...(req.unset ?? [])].find((k) => phi.has(k));
+        if (named) {
+          // PROVISIONAL: 422 phi_not_stored, 11.8 names no code
+          throw new ApiError(422, 'phi_not_stored', 'This field cannot be saved yet', { facet: named });
+        }
+      }
       for (const item of proposal.items) {
         const touched = item.changes.find((c) => phi.has(c.facet));
         if (touched) {
@@ -426,9 +434,10 @@ export class ServerApi implements NamBoxApi {
     if (shown.length !== p.items.length || p.items.some((it, i) => it.content_hash !== shown[i])) {
       throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the proposal holds');
     }
-    // Lock every named record in a fixed order, so two approvals over the same records cannot deadlock.
+    // Lock every named record in a fixed order so concurrent writes serialize without conflicting with
+    // FOR KEY SHARE checks from audit_events_record_fk on action decisions.
     const lockIds = [...new Set(allIds)].filter(isUuid).sort();
-    if (lockIds.length > 0) await tx`SELECT id FROM records WHERE id = ANY(${lockIds}::uuid[]) ORDER BY id FOR UPDATE`;
+    if (lockIds.length > 0) await tx`SELECT id FROM records WHERE id = ANY(${lockIds}::uuid[]) ORDER BY id FOR NO KEY UPDATE`;
     const checked = new Set<string>();
     for (const item of p.items) {
       const rec = await this._record(tx, item.record_id);
@@ -519,9 +528,10 @@ export class ServerApi implements NamBoxApi {
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
     return this._idempotent(key, 'editRecord', async (tx) => {
-      // Take the write lock first: _build's share lock followed by _commit's update lock would let two
-      // edits of one record deadlock, each holding a share lock the other needs to upgrade.
-      if (isUuid(id)) await tx`SELECT id FROM records WHERE id = ${id} FOR UPDATE`;
+      // Take FOR NO KEY UPDATE first: _build's share lock followed by _commit's update lock would let two
+      // edits of one record deadlock, while FOR UPDATE would also block audit_events_record_fk's FOR KEY SHARE
+      // lock when an action decision targeting the same record holds audit_heads.
+      if (isUuid(id)) await tx`SELECT id FROM records WHERE id = ${id} FOR NO KEY UPDATE`;
       const rec = await this._record(tx, id);
       const [base] = isUuid(baseVersionId) ? await this._versionRows(tx, { versionId: baseVersionId }) : [];
       if (rec && base && base.record_id === id && rec.current_version_id !== baseVersionId) {

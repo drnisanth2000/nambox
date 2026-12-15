@@ -55,11 +55,18 @@ function joinDigits(text: string): string {
   return text.normalize('NFKC').replace(INVISIBLE, '').replace(/(?<=\d)[\s.\-–—()/]+(?=\d)/g, '');
 }
 
+function cleaned(text: string): string {
+  return text.normalize('NFKC').replace(INVISIBLE, '');
+}
+
+// Run on the cleaned text (lookalikes folded, invisible characters removed). Any case, and a space,
+// dot or dash may sit between the groups ("ABCPK 1234 F"), so these do not slip through either.
+const SEP = '[\\s.\\-–—]*';
 const PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
-  ['email', /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/i],
-  ['pan', /\b[A-Z]{3}[ABCFGHLJPT][A-Z]\d{4}[A-Z]\b/i],
-  ['gstin', /\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/i],
-  ['ifsc', /\b[A-Z]{4}0[A-Z0-9]{6}\b/],
+  ['email', /[\w.+-]+\s*@\s*[\w-]+(?:\s*\.\s*[\w-]+)+/i],
+  ['pan', new RegExp(`\\b[A-Z]{3}${SEP}[ABCFGHLJPT]${SEP}[A-Z]${SEP}\\d{4}${SEP}[A-Z]\\b`, 'i')],
+  ['gstin', new RegExp(`\\b\\d{2}${SEP}[A-Z]{5}${SEP}\\d{4}${SEP}[A-Z]${SEP}[1-9A-Z]${SEP}Z${SEP}[0-9A-Z]\\b`, 'i')],
+  ['ifsc', new RegExp(`\\b[A-Z]{4}${SEP}0${SEP}[A-Z0-9]{6}\\b`, 'i')],
 ];
 const DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['aadhaar', /(?<!\d)[2-9]\d{11}(?!\d)/],
@@ -69,8 +76,9 @@ const DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
 /** Added for patient requests. */
 const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['health_id', /\b(abha|uhid|mrn|ip\s*no|op\s*no|patient\s*id|hospital\s*no|bed\s*no)\b/i],
-  ['date', /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{2,4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b/i],
-  ['doctor_name', /\b[Dd][Rr]\.?\s+[A-Z][a-z]/],
+  ['date', /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{2,4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/i],
+  // Any case and a lone initial too: "Dr. A. Rao", "DR RAO", "dr rao".
+  ['doctor_name', /\bdr(?:\.\s*|\s+)\p{L}/iu],
 ];
 const STRICT_DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['long_number', /(?<!\d)\d{5,}(?!\d)/],
@@ -84,6 +92,7 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
     const spacedText = spaced(text);
     const compactText = compact(text);
     const digitText = joinDigits(text);
+    const cleanText = cleaned(text);
 
     for (const name of context.names) {
       if (nameFound(name, spacedText, compactText)) hits.add('name');
@@ -92,10 +101,10 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
       const a = address.trim();
       if (a !== '' && (spacedText.includes(spaced(a).trim()) || compactText.includes(compact(a)))) hits.add('address');
     }
-    for (const [kind, pattern] of PATTERNS) if (pattern.test(text)) hits.add(kind);
+    for (const [kind, pattern] of PATTERNS) if (pattern.test(cleanText)) hits.add(kind);
     for (const [kind, pattern] of DIGIT_PATTERNS) if (pattern.test(digitText)) hits.add(kind);
     if (context.strict) {
-      for (const [kind, pattern] of STRICT_PATTERNS) if (pattern.test(text)) hits.add(kind);
+      for (const [kind, pattern] of STRICT_PATTERNS) if (pattern.test(cleanText)) hits.add(kind);
       for (const [kind, pattern] of STRICT_DIGIT_PATTERNS) if (pattern.test(digitText)) hits.add(kind);
     }
     return hits.size === 0 ? { ok: true } : { ok: false, hits: [...hits].sort() };
@@ -115,6 +124,10 @@ function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (value === null || value === undefined) return '';
   if (typeof value !== 'object') throw new Error('not plain data');
+  // Only plain objects and arrays: a Date, URL or class instance has no own entries to read, yet
+  // JSON.stringify would still send what its toJSON returns. Refuse it rather than check nothing.
+  const proto = Object.getPrototypeOf(value) as unknown;
+  if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) throw new Error('not plain data');
   if (seen.has(value)) throw new Error('a loop');
   seen.add(value);
   const parts = Array.isArray(value)

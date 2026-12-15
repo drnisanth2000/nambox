@@ -115,3 +115,36 @@ describe('ai/leak: fails closed', () => {
     ]);
   });
 });
+
+describe('ai/leak: review fixes', () => {
+  const blocks = (firstLines: string, strict = false) => {
+    const result = checkLeak(clean(firstLines), { ...CONTEXT, strict });
+    return result.ok ? [] : result.hits;
+  };
+
+  it('blocks an IFSC code in any case', () => {
+    expect(blocks('Branch utib0001234')).toContain('ifsc');
+    expect(blocks('Branch UTIB0001234')).toContain('ifsc');
+  });
+
+  it('blocks a PAN broken up by spaces or an invisible character', () => {
+    expect(blocks('Tax id ABCPK\u200b1234F')).toContain('pan');
+    expect(blocks('Tax id ABCPK 1234 F')).toContain('pan');
+    expect(blocks('Tax id abcpk-1234-f')).toContain('pan');
+  });
+
+  it('refuses a Date, URL or class instance instead of reading nothing from it', () => {
+    for (const odd of [new Date('2027-01-12T10:30:00Z'), new URL('https://example.test/x'), new (class Box { a = 1 })()]) {
+      expect(checkLeak({ fields: { sent: odd } }, CONTEXT)).toEqual({ ok: false, hits: ['checker_error'] });
+    }
+    expect(checkLeak(Object.assign(Object.create(null) as object, { a: 'fine' }), CONTEXT)).toEqual({ ok: true });
+  });
+
+  it('in strict mode, blocks a doctor with an initial or in capitals, and an ISO timestamp', () => {
+    expect(blocks('Seen by Dr. A. Rao', true)).toContain('doctor_name');
+    expect(blocks('Seen by DR RAO', true)).toContain('doctor_name');
+    expect(blocks('Please draft a reply', true)).not.toContain('doctor_name');
+    expect(blocks('Visit at 2027-01-12T10:30:00Z', true)).toContain('date');
+  });
+});
+

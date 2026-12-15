@@ -27,7 +27,10 @@ export type ApiErrorCode =
   | 'conflicting_change' // PROVISIONAL: one key both set and unset
   | 'invalid_params' // PROVISIONAL: action parameters that do not fit the action type (A7)
   | 'setup_incomplete' // PROVISIONAL: finishing first-run setup without a workspace (A7)
-  | 'already_revoked'; // PROVISIONAL: revoking a device twice (A7)
+  | 'already_revoked' // PROVISIONAL: revoking a device twice (A7)
+  | 'invalid_key' // PROVISIONAL: an idempotency key that is empty or longer than 200 characters
+  | 'key_reused' // PROVISIONAL: an idempotency key first used by a different method
+  | 'phi_not_stored'; // PROVISIONAL: the server refuses a PHI facet until encrypted facets have storage
 
 export interface ApiErrorExtra {
   facet?: string;
@@ -62,4 +65,16 @@ export class NetworkError extends Error {
     super(message);
     this.name = 'NetworkError';
   }
+}
+
+/** PROVISIONAL: idempotency keys are 1 to 200 characters, the length the server stores. */
+export function checkIdempotencyKey(key: string): void {
+  if (typeof key !== 'string' || key.length < 1 || key.length > 200) {
+    throw new ApiError(422, 'invalid_key', 'The request key must be 1 to 200 characters');
+  }
+}
+
+/** PROVISIONAL: a key replays only the method that first used it. */
+export function keyReused(): ApiError {
+  return new ApiError(422, 'key_reused', 'This request key was already used for something else');
 }

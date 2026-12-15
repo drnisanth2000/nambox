@@ -495,33 +495,56 @@ CREATE TRIGGER monthly_aggregates_append_only
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
 --> statement-breakpoint
 
--- The two named purges (decision 235): only the purge role deletes, and only
--- rows past 24 months, or any row inside a named phi migration.
-CREATE FUNCTION telemetry.purge_allowed(arrived timestamptz) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-  SELECT current_user = 'nambox_purge'
-     AND (arrived < now() - interval '24 months'
-          OR coalesce(current_setting('nambox.phi_migration', true), '') <> '')
-$$;
---> statement-breakpoint
+-- The two named purges (decision 235, STATUS.md). Only the purge role
+-- deletes. Every delete must sit in a transaction that has already written
+-- its run's telemetry.purge audit event and named it in nambox.purge_event.
+-- A retention delete needs rows past 24 months whose month's aggregates are
+-- already kept; a named phi migration (nambox.phi_migration) may remove any
+-- row. sop_events are not purged by retention (proposed, waiting for the
+-- owner): the SOP list must stay rebuildable from them alone.
 CREATE FUNCTION telemetry.check_purge() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
   arrived timestamptz;
+  run_event uuid := nullif(current_setting('nambox.purge_event', true), '')::uuid;
+  phi_run boolean := coalesce(current_setting('nambox.phi_migration', true), '') <> '';
 BEGIN
+  IF current_user <> 'nambox_purge' THEN
+    RAISE EXCEPTION 'only the purge role deletes telemetry rows (235)'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF run_event IS NULL OR NOT EXISTS (
+    SELECT 1 FROM audit_events e
+     WHERE e.id = run_event AND e.tenant_id = OLD.tenant_id AND e.action = 'telemetry.purge'
+  ) THEN
+    RAISE EXCEPTION 'a telemetry purge must first write its own audit event'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF phi_run THEN
+    RETURN OLD;
+  END IF;
   IF TG_TABLE_NAME = 'engine_events' THEN
     arrived := OLD.arrived_at;
   ELSIF TG_TABLE_NAME = 'owner_decisions' THEN
     SELECT e.arrived_at INTO arrived FROM telemetry.engine_events e
-     WHERE e.event_id = OLD.event_id;
+     WHERE e.event_id = OLD.event_id AND e.tenant_id = OLD.tenant_id;
   ELSE
-    arrived := OLD.at;
+    RAISE EXCEPTION 'sop_events are kept; only a named phi migration removes them'
+      USING ERRCODE = 'insufficient_privilege';
   END IF;
-  IF arrived IS NOT NULL AND telemetry.purge_allowed(arrived) THEN
-    RETURN OLD;
+  IF arrived IS NULL OR arrived >= now() - interval '24 months' THEN
+    RAISE EXCEPTION 'only rows past 24 months are purged'
+      USING ERRCODE = 'insufficient_privilege';
   END IF;
-  RAISE EXCEPTION 'telemetry rows leave only through the two named purges (235)'
-    USING ERRCODE = 'insufficient_privilege';
+  IF NOT EXISTS (
+    SELECT 1 FROM telemetry.monthly_aggregates a
+     WHERE a.tenant_id = OLD.tenant_id
+       AND a.month = date_trunc('month', arrived)::date
+  ) THEN
+    RAISE EXCEPTION 'write that month''s aggregates before purging it'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN OLD;
 END
 $$;
 --> statement-breakpoint
@@ -606,3 +629,8 @@ GRANT SELECT, DELETE ON telemetry.engine_events, telemetry.owner_decisions,
 GRANT SELECT, INSERT ON telemetry.monthly_aggregates TO nambox_purge;
 --> statement-breakpoint
 GRANT SELECT ON telemetry.monthly_touch_rate TO nambox_purge;
+--> statement-breakpoint
+-- the purge run writes its own audit event, like any other decision
+GRANT SELECT, INSERT ON audit_events TO nambox_purge;
+--> statement-breakpoint
+GRANT SELECT, UPDATE ON audit_heads TO nambox_purge;

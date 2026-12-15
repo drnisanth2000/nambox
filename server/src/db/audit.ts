@@ -117,8 +117,8 @@ export async function appendAuditEvent(
       (${row.id}, ${row.tenant_id}, ${row.seq}, now(), ${row.actor_id}, ${row.actor_kind},
        ${row.on_behalf_of}, ${row.action}, ${row.outcome}, ${row.proposal_id},
        ${row.record_id}, ${row.version_id}, ${row.content_hash}, ${row.reason},
-       ${row.detail === null ? null : tx.json(row.detail as never)},
-       ${row.receipt === null ? null : tx.json(row.receipt as never)},
+       ${row.detail === null ? null : JSON.stringify(row.detail)}::text::jsonb,
+       ${row.receipt === null ? null : JSON.stringify(row.receipt)}::text::jsonb,
        ${row.prev_hash}, ${hash})`;
   return row.id;
 }

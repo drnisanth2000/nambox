@@ -5,6 +5,7 @@ import { verifyAuditChain, appendAuditEvent } from './audit.js';
 import { canonicalize, uuidv7 } from './canonical.js';
 import { changeRecord, contentHash, createRecord, RecordConflict, type VersionContent } from './records.js';
 import { ALL_TABLES } from './schema.js';
+import { startPurgeRun } from './telemetry.js';
 import { createTenant, withTenant } from './tenant.js';
 import { startTestDatabase, type TestDatabase } from './testDatabase.js';
 
@@ -435,34 +436,96 @@ describe('db: telemetry', () => {
     expect(code).toBe('23514');
   });
 
+  const keepAggregates = (month: string) =>
+    withTenant(purge, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.monthly_aggregates
+        (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
+      VALUES (${TENANT_A}, ${month}, 'rules', 1, 0, 0, 0)
+      ON CONFLICT DO NOTHING`);
+
   it('deletes only through the purge role, and only past 24 months', async () => {
     const recent = await insertEvent();
     const old = await insertEvent({ arrived_at: new Date('2020-01-15T00:00:00Z') });
+    await keepAggregates('2020-01-01');
     expect(await fails(withTenant(app, TENANT_A, (tx) =>
       tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`))).toBe('42501');
-    expect(await fails(withTenant(migrate, TENANT_A, (tx) =>
-      tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`))).toBe('42501');
+    expect(await fails(withTenant(migrate, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    }))).toBe('42501');
+    expect(await fails(withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${recent}`;
+    }))).toBe('42501');
+    const gone = await withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      return tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    });
+    expect(gone.count).toBe(1);
+  });
+
+  it('refuses a purge delete without its run audit event', async () => {
+    const old = await insertEvent({ arrived_at: new Date('2020-01-20T00:00:00Z') });
     expect(await fails(withTenant(purge, TENANT_A, (tx) =>
-      tx`DELETE FROM telemetry.engine_events WHERE event_id = ${recent}`))).toBe('42501');
-    const gone = await withTenant(purge, TENANT_A, (tx) =>
-      tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`);
+      tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`))).toBe('42501');
+  });
+
+  it('refuses a retention delete before that month\'s aggregates are kept', async () => {
+    const old = await insertEvent({ arrived_at: new Date('2019-06-10T00:00:00Z') });
+    expect(await fails(withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    }))).toBe('42501');
+  });
+
+  it('purges an old owner decision by its engine event\'s age, then the event', async () => {
+    const old = await insertEvent({ arrived_at: new Date('2019-03-05T00:00:00Z') });
+    await keepAggregates('2019-03-01');
+    await withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.owner_decisions (decision_id, tenant_id, event_id, action,
+        matched_proposal, decided_at)
+      VALUES (${uuidv7()}, ${TENANT_A}, ${old}, 'approved', true, now())`);
+    const removed = await withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 2 });
+      const d = await tx`DELETE FROM telemetry.owner_decisions WHERE event_id = ${old}`;
+      const e = await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+      return d.count + e.count;
+    });
+    expect(removed).toBe(2);
+  });
+
+  it('keeps sop_events through retention; only a named phi migration removes them', async () => {
+    const sopEvent = uuidv7();
+    await withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.sop_events (sop_event_id, tenant_id, sop_id, kind, at)
+      VALUES (${sopEvent}, ${TENANT_A}, ${uuidv7()}, 'created', '2019-01-01')`);
+    expect(await fails(withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      await tx`DELETE FROM telemetry.sop_events WHERE sop_event_id = ${sopEvent}`;
+    }))).toBe('42501');
+    const gone = await withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'phi_migration', migration: 'test_phi_facet_raised', rows: 1 });
+      return tx`DELETE FROM telemetry.sop_events WHERE sop_event_id = ${sopEvent}`;
+    });
     expect(gone.count).toBe(1);
   });
 
   it('lets a named phi migration purge recent rows, through the purge role only', async () => {
     const recent = await insertEvent();
     const gone = await withTenant(purge, TENANT_A, async (tx) => {
-      await tx`SELECT set_config('nambox.phi_migration', 'test_phi_facet_raised', true)`;
+      await startPurgeRun(tx, TENANT_A, { kind: 'phi_migration', migration: 'test_phi_facet_raised', rows: 1 });
       return tx`DELETE FROM telemetry.engine_events WHERE event_id = ${recent}`;
     });
     expect(gone.count).toBe(1);
   });
 
+  it('leaves the audit chain whole after purge runs', async () => {
+    const check = await withTenant(app, TENANT_A, (tx) => verifyAuditChain(tx));
+    expect(check.ok).toBe(true);
+  });
+
   it('never purges the kept monthly aggregates', async () => {
-    await withTenant(purge, TENANT_A, (tx) => tx`
-      INSERT INTO telemetry.monthly_aggregates
-        (tenant_id, month, arm, objects_arrived, needed_model, llm_calls, cost_micros)
-      VALUES (${TENANT_A}, '2020-01-01', 'rules', 1, 0, 0, 0)`);
+    await keepAggregates('2020-01-01');
     const code = await fails(withTenant(purge, TENANT_A, (tx) =>
       tx`DELETE FROM telemetry.monthly_aggregates`));
     expect(code).toBe('42501');

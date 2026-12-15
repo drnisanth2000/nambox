@@ -145,8 +145,8 @@ async function insertVersion(
     VALUES
       (${v.versionId}, ${v.recordId}, ${tenantId}, ${v.seq}, ${v.parentVersionId},
        ${v.content.trashed}, ${v.content.trashed ? tx`now()` : null},
-       ${tx.json(v.content.fields as never)}, ${v.content.body},
-       ${tx.json(v.content.attachments as never)}, ${v.hash}, ${v.actor.id},
+       ${JSON.stringify(v.content.fields)}::text::jsonb, ${v.content.body},
+       ${JSON.stringify(v.content.attachments)}::text::jsonb, ${v.hash}, ${v.actor.id},
        ${v.source}, ${v.eventId})`;
 }
 

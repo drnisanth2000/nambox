@@ -132,6 +132,93 @@ export const monthlyAggregates = telemetry.table('monthly_aggregates', {
   writtenAt: timestamp('written_at', tz).notNull(),
 });
 
+export const registries = pgTable('registries', {
+  tenantId: uuid('tenant_id').primaryKey(),
+  registry: jsonb('registry').notNull(),
+});
+
+export const proposals = pgTable('proposals', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  state: text('state').notNull(),
+  origin: text('origin').notNull(),
+  onBehalfOf: text('on_behalf_of'),
+  rationale: text('rationale').notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  decidedAt: timestamp('decided_at', tz),
+  ownerNote: text('owner_note'),
+});
+
+export const proposalItems = pgTable('proposal_items', {
+  proposalId: uuid('proposal_id').notNull(),
+  tenantId: uuid('tenant_id').notNull(),
+  position: integer('position').notNull(),
+  recordId: uuid('record_id').notNull(),
+  kind: text('kind').notNull(),
+  baseVersionId: uuid('base_version_id'),
+  baseContentHash: text('base_content_hash'),
+  fields: jsonb('fields').notNull(),
+  fieldsEnc: jsonb('fields_enc'),
+  body: text('body').notNull(),
+  attachments: jsonb('attachments').notNull(),
+  trashed: boolean('trashed').notNull(),
+  contentHash: text('content_hash').notNull(),
+  changes: jsonb('changes').notNull(),
+});
+
+export const actionProposals = pgTable('action_proposals', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  actionType: text('action_type').notNull(),
+  params: jsonb('params').notNull(),
+  actionHash: text('action_hash').notNull(),
+  state: text('state').notNull(),
+  origin: text('origin').notNull(),
+  onBehalfOf: text('on_behalf_of'),
+  rationale: text('rationale').notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  aboutRecordId: uuid('about_record_id'),
+  createdAt: timestamp('created_at', tz).notNull(),
+  decidedAt: timestamp('decided_at', tz),
+  outcome: text('outcome'),
+  receipt: jsonb('receipt'),
+  ownerNote: text('owner_note'),
+});
+
+export const idempotencyKeys = pgTable('idempotency_keys', {
+  tenantId: uuid('tenant_id').notNull(),
+  key: text('key').notNull(),
+  ok: boolean('ok').notNull(),
+  response: jsonb('response').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
+export const killSwitches = pgTable('kill_switches', {
+  tenantId: uuid('tenant_id').primaryKey(),
+  isOn: boolean('is_on').notNull(),
+  changedAt: timestamp('changed_at', tz),
+});
+
+export const secrets = pgTable('secrets', {
+  tenantId: uuid('tenant_id').notNull(),
+  name: text('name').notNull(),
+  keyVersion: integer('key_version').notNull(),
+  nonce: bytea('nonce').notNull(),
+  ciphertext: bytea('ciphertext').notNull(),
+  authTag: bytea('auth_tag').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
+export const setups = pgTable('setups', {
+  tenantId: uuid('tenant_id').primaryKey(),
+  done: boolean('done').notNull(),
+  workspaces: jsonb('workspaces').notNull(),
+  pdfFolders: jsonb('pdf_folders').notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
@@ -143,4 +230,12 @@ export const ALL_TABLES = {
   'telemetry.owner_decisions': ownerDecisions,
   'telemetry.sop_events': sopEvents,
   'telemetry.monthly_aggregates': monthlyAggregates,
+  'public.registries': registries,
+  'public.proposals': proposals,
+  'public.proposal_items': proposalItems,
+  'public.action_proposals': actionProposals,
+  'public.idempotency_keys': idempotencyKeys,
+  'public.kill_switches': killSwitches,
+  'public.secrets': secrets,
+  'public.setups': setups,
 } as const;

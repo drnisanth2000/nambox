@@ -21,7 +21,8 @@ export interface Actor {
   kind: ActorKind;
 }
 
-export type VersionSource = 'approval' | 'import' | 'revert' | 'system';
+/** Decision 239: the client contract's names (create, approval, owner_edit) plus those later tickets write. */
+export type VersionSource = 'create' | 'approval' | 'owner_edit' | 'import' | 'revert' | 'system';
 
 /** §11.1: SHA-256 over {record_id, kind, fields, phi, body, attachments, trashed}. */
 export function contentHash(recordId: string, kind: string, content: VersionContent): string {

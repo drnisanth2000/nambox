@@ -291,6 +291,11 @@ BEGIN
     RAISE EXCEPTION 'an audit event must continue its tenant''s chain'
       USING ERRCODE = 'check_violation';
   END IF;
+  -- an event's time is its transaction's time, never a value the writer chose
+  IF NEW.at IS DISTINCT FROM now() THEN
+    RAISE EXCEPTION 'an audit event''s time is its transaction''s time'
+      USING ERRCODE = 'check_violation';
+  END IF;
   RETURN NEW;
 END
 $$;
@@ -521,10 +526,12 @@ BEGIN
     RAISE EXCEPTION 'object_id is cleared only 13 months after arrival'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
+  -- written by this very transaction (its xmin), not just at the same time
   IF run_event IS NULL OR NOT EXISTS (
     SELECT 1 FROM audit_events e
      WHERE e.id = run_event AND e.tenant_id = OLD.tenant_id
-       AND e.action = 'telemetry.clear_object_id' AND e.at = now()
+       AND e.action = 'telemetry.clear_object_id'
+       AND e.xmin = pg_current_xact_id()::xid
   ) THEN
     RAISE EXCEPTION 'clearing object_id must first write its own audit event'
       USING ERRCODE = 'insufficient_privilege';
@@ -557,6 +564,19 @@ CREATE TRIGGER engine_events_closed_month
 CREATE TRIGGER engine_events_update
   BEFORE UPDATE ON telemetry.engine_events
   FOR EACH ROW EXECUTE FUNCTION telemetry.only_clear_object_id();
+--> statement-breakpoint
+-- One clearing event covers one UPDATE statement: after it, the name is spent.
+CREATE FUNCTION telemetry.spend_clear_event() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('nambox.clear_event', '', true);
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER engine_events_update_spent
+  AFTER UPDATE ON telemetry.engine_events
+  FOR EACH STATEMENT EXECUTE FUNCTION telemetry.spend_clear_event();
 --> statement-breakpoint
 CREATE TRIGGER owner_decisions_no_update
   BEFORE UPDATE ON telemetry.owner_decisions
@@ -593,9 +613,9 @@ BEGIN
   IF run_event IS NULL OR NOT EXISTS (
     SELECT 1 FROM audit_events e
      WHERE e.id = run_event AND e.tenant_id = OLD.tenant_id AND e.action = 'telemetry.purge'
-       -- written by this run: an event's at is its transaction's now(), so an
-       -- earlier run's event cannot be named again.
-       AND e.at = now()
+       -- written by this run's own transaction, so an earlier run's event,
+       -- or one from another session, cannot be named
+       AND e.xmin = pg_current_xact_id()::xid
   ) THEN
     RAISE EXCEPTION 'a telemetry purge must first write its own audit event'
       USING ERRCODE = 'insufficient_privilege';

@@ -488,6 +488,35 @@ describe('db: telemetry', () => {
       tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${old}`))).toBe('42501');
   });
 
+  it('binds each clearing to its own event from the same transaction', async () => {
+    const first = await insertEvent({ arrived_at: monthsAgo(14) });
+    const second = await insertEvent({ arrived_at: monthsAgo(14) });
+    // reusing one event for a second statement is refused
+    expect(await fails(withTenant(app, TENANT_A, async (tx) => {
+      await clearObjectIds(tx, TENANT_A, [first]);
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${second}`;
+    }))).toBe('42501');
+    // an event written by another transaction is refused
+    const earlier = await withTenant(app, TENANT_A, async (tx) => {
+      const [row] = await tx<{ id: string }[]>`SELECT id FROM audit_events
+        WHERE action = 'telemetry.clear_object_id' ORDER BY seq DESC LIMIT 1`;
+      return row!.id;
+    });
+    expect(await fails(withTenant(app, TENANT_A, async (tx) => {
+      await tx`SELECT set_config('nambox.clear_event', ${earlier}, true)`;
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${second}`;
+    }))).toBe('42501');
+  });
+
+  it('refuses an audit event whose time the writer chose', async () => {
+    const [head] = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ last_seq: string; last_hash: string }[]>`SELECT last_seq::text, last_hash FROM audit_heads`);
+    expect(await fails(withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO audit_events (id, tenant_id, seq, at, actor_kind, action, outcome, prev_hash, event_hash)
+      VALUES (${uuidv7()}, ${TENANT_A}, ${BigInt(head!.last_seq) + 1n}, now() - interval '1 day', 'system',
+              'telemetry.clear_object_id', 'committed', ${head!.last_hash}, ${'7'.repeat(64)})`))).toBe('23514');
+  });
+
   it('refuses a late row into a month whose aggregates are already kept', async () => {
     await keepAggregates('2018-05-01');
     expect(await fails(insertEvent({ arrived_at: new Date('2018-05-20T00:00:00Z') }))).toBe('23514');

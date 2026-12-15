@@ -4,14 +4,14 @@ import type {
   ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Rule, RuleInput, RulePatch,
   SetupInput, SetupState, StudyCard, StudyOutcome, StudyProposal, TagClickResult, Version,
 } from '../contract';
-import { checkActionParams, isForbiddenFolder } from './actions';
+import { checkActionParams, isForbiddenFolder } from '../core/actions';
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS, WRITE_METHODS } from '../contract';
 import { ApiError, NetworkError } from '../errors';
 import { actionHash, canonicalJson, sha256Hex } from '../hash';
-import { buildProposal } from './builder';
+import { buildProposal, type BuildContext } from '../core/builder';
 import { buildFixtures } from './fixtures';
-import { runQuery } from './query';
+import { runQuery } from '../core/query';
 import { newId, type StudyEntry, type Store } from './store';
 
 export interface StandInOptions {
@@ -168,7 +168,7 @@ export class StandInApi implements NamBoxApi {
   /** Builds a proposal. A record that moved under it leaves a conflicted audit row, as an approval would. */
   private async _build(intent: ProposalIntent, action: string): Promise<Proposal> {
     try {
-      return await buildProposal(this.store, intent, this.clock.now());
+      return await buildProposal(this._buildContext(), intent, this.clock.now());
     } catch (e) {
       if (e instanceof ApiError && e.code === 'record_moved') {
         // PROVISIONAL: audit action name proposal.create, 11.4 does not list it
@@ -177,6 +177,16 @@ export class StandInApi implements NamBoxApi {
       }
       throw e;
     }
+  }
+
+  private _buildContext(): BuildContext {
+    const store = this.store;
+    return {
+      registry: store.registry,
+      record: (id) => store.records.get(id),
+      version: (id) => store.versions.get(id),
+      newId: (prefix) => newId(store, prefix),
+    };
   }
 
   private _proposalOf(id: string): Proposal {

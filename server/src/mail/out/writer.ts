@@ -1,7 +1,9 @@
 // B3, the one place NamBox changes Gmail. Only the action runner calls it, and only for an action the
 // owner approved (AGENTS rule 3). Mail is found by Gmail's own id (X-GM-MSGID), the same in every
 // folder, so a move since import does not matter.
+import { randomUUID } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
+import MailComposer from 'nodemailer/lib/mail-composer';
 import type { MailLogin } from '../login/index.js';
 
 export type GmailChange =
@@ -22,18 +24,40 @@ export class GmailRefused extends Error {
   }
 }
 
+export interface DraftMessage {
+  from: string;
+  to: string[];
+  cc?: string[];
+  subject: string;
+  text: string;
+  inReplyTo?: string;
+}
+
+export interface DraftSaved {
+  folder: string;
+  uid: number | null;
+  uidValidity: string | null;
+  gmailId: string | null;
+}
+
 export interface GmailWriter {
   apply(gmailId: string, change: GmailChange): Promise<void>;
+  saveDraft?(draft: DraftMessage): Promise<DraftSaved>;
 }
 
 const ALL_MAIL = '[Gmail]/All Mail';
 const TRASH = '[Gmail]/Trash';
+export const DRAFTS = '[Gmail]/Drafts';
 
 /** The real writer: its own connection, folders opened for writing. */
 export async function connectGmailWriter(login: MailLogin): Promise<GmailWriter & { logout(): Promise<void> }> {
   const client = new ImapFlow({ ...(await login.imapOptions()), logger: false });
   await client.connect();
-  return { apply: (id, change) => applyWith(client, id, change), logout: () => client.logout() };
+  return {
+    apply: (id, change) => applyWith(client, id, change),
+    saveDraft: (draft) => saveDraftWith(client, draft),
+    logout: () => client.logout(),
+  };
 }
 
 async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
@@ -83,6 +107,43 @@ async function applyWith(client: ImapFlow, gmailId: string, change: GmailChange)
   } catch (error) {
     if (error instanceof GmailRefused) throw error;
     // The library's message may quote the server; only the kind of failure is kept.
+    const code = (error as { code?: string }).code;
+    throw new GmailRefused(code === 'NoConnection' || code === 'ETIMEDOUT' || code === 'ECONNRESET' ? 'unreachable' : 'refused');
+  }
+}
+
+async function saveDraftWith(client: ImapFlow, draft: DraftMessage): Promise<DraftSaved> {
+  try {
+    const raw = await new MailComposer({
+      from: draft.from,
+      to: draft.to,
+      ...(draft.cc && draft.cc.length > 0 ? { cc: draft.cc } : {}),
+      subject: draft.subject,
+      text: draft.text,
+      messageId: `<${randomUUID()}@nambox.local>`,
+      ...(draft.inReplyTo ? { inReplyTo: draft.inReplyTo } : {}),
+    }).compile().build();
+    const res = await client.append(DRAFTS, raw, ['\\Draft']);
+    if (res === false) throw new GmailRefused('refused');
+    let gmailId: string | null = null;
+    if (res.uid !== undefined) {
+      const lock = await client.getMailboxLock(DRAFTS, { readOnly: true });
+      try {
+        for await (const m of client.fetch(String(res.uid), { uid: true, emailId: true }, { uid: true })) {
+          gmailId = m.emailId ?? null;
+        }
+      } finally {
+        lock.release();
+      }
+    }
+    return {
+      folder: res.destination || DRAFTS,
+      uid: res.uid ?? null,
+      uidValidity: res.uidValidity !== undefined ? res.uidValidity.toString() : null,
+      gmailId,
+    };
+  } catch (error) {
+    if (error instanceof GmailRefused) throw error;
     const code = (error as { code?: string }).code;
     throw new GmailRefused(code === 'NoConnection' || code === 'ETIMEDOUT' || code === 'ECONNRESET' ? 'unreachable' : 'refused');
   }

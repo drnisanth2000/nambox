@@ -13,8 +13,19 @@ export const GMAIL_CHANGE_TYPES: readonly ActionType[] = [
   'mail.trash', 'mail.delete_forever',
 ];
 
+export const MAIL_SEND_TYPES: readonly ActionType[] = ['mail.reply', 'mail.new', 'mail.forward'];
+export const MAIL_DRAFT_TYPES: readonly ActionType[] = ['mail.save_draft'];
+
 export function isGmailChange(type: ActionType): boolean {
   return GMAIL_CHANGE_TYPES.includes(type);
+}
+
+export function isMailSend(type: ActionType): boolean {
+  return MAIL_SEND_TYPES.includes(type);
+}
+
+export function isMailRunnerAction(type: ActionType): boolean {
+  return GMAIL_CHANGE_TYPES.includes(type) || MAIL_SEND_TYPES.includes(type) || MAIL_DRAFT_TYPES.includes(type);
 }
 type Check = (v: unknown) => boolean;
 

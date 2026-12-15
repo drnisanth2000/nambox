@@ -1,2 +1,13 @@
-export { GMAIL_CHANGE_TYPES, MailActionRunner, type RunReport } from './runner.js';
-export { connectGmailWriter, GmailRefused, type GmailChange, type GmailWriter } from './writer.js';
+export {
+  GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MailActionRunner, type RunReport,
+} from './runner.js';
+export {
+  createGmailSender, forwardSubject, messageKeyOf, proposeReply, replyFromAddress, replySubject,
+  SENT_FOLDER, SmtpRefused, switchReplyFromAddress,
+  type GmailSenderOptions, type MailSender, type OutgoingMessage, type ProposeReplyOptions,
+  type SentCopy, type SwitchReplyFromOptions,
+} from './send.js';
+export {
+  connectGmailWriter, DRAFTS, GmailRefused, type DraftMessage, type DraftSaved, type GmailChange,
+  type GmailWriter,
+} from './writer.js';

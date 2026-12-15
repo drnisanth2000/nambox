@@ -4,7 +4,7 @@ import type {
   ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Rule, RuleInput, RulePatch,
   SetupInput, SetupState, StudyCard, StudyOutcome, StudyProposal, TagClickResult, Version,
 } from '../contract';
-import { checkActionParams, isForbiddenFolder, isGmailChange } from '../core/actions';
+import { checkActionParams, isForbiddenFolder, isMailRunnerAction } from '../core/actions';
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS, WRITE_METHODS } from '../contract';
 import { ApiError, checkIdempotencyKey, keyReused, NetworkError } from '../errors';
@@ -481,8 +481,8 @@ export class StandInApi implements NamBoxApi {
       this._runWaiting(a.id);
       return;
     }
-    // B3: a Gmail change waits, approved, for the mail runner; the stand-in has none (see _finishGmailChanges).
-    if (isGmailChange(a.action_type)) return;
+    // B3/B4: a Gmail change or send waits, approved, for the mail runner; the stand-in has none (see _finishGmailChanges).
+    if (isMailRunnerAction(a.action_type)) return;
     const failed = a.params.fail === true;
     a.outcome = failed ? 'failed' : 'committed';
     // 11.8: the error text (no PHI) goes in the audit reason, the provider response in the receipt.
@@ -503,7 +503,7 @@ export class StandInApi implements NamBoxApi {
   _finishGmailChanges(): number {
     let done = 0;
     for (const a of this.store.actionProposals.values()) {
-      if (a.state !== 'approved' || a.outcome !== null || !isGmailChange(a.action_type)) continue;
+      if (a.state !== 'approved' || a.outcome !== null || !isMailRunnerAction(a.action_type)) continue;
       const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
       if (afterId && this.store.actionProposals.get(afterId)?.outcome !== 'committed') continue;
       a.outcome = 'committed';

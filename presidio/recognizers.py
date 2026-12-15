@@ -80,7 +80,7 @@ def indian_recognizers() -> list[PatternRecognizer]:
             supported_entity="ORGANIZATION",
             patterns=[Pattern(
                 "company",
-                r"\b(?:[A-Z][\w&.'-]*\s+){1,4}(?:Pvt\.?\s+Ltd\.?|Private\s+Limited|Ltd\.?|Limited|LLP|Inc\.?"
+                r"(?<![\w&.'-])(?:[A-Z][\w&.'-]*\s+){1,4}(?:Pvt\.?\s+Ltd\.?|Private\s+Limited|Ltd\.?|Limited|LLP|Inc\.?"
                 r"|Bank|Hospitals?|Clinic|Traders|Enterprises|Industries|Associates|& Co\.?)(?!\w)",
                 0.6,
             )],

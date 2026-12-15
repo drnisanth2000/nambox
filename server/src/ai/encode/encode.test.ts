@@ -136,4 +136,29 @@ describe('ai/encode: review fixes', () => {
     const client = new HttpPresidio('http://presidio.test', hang, 50);
     await expect(client.analyze('Hello')).rejects.toBeInstanceOf(PresidioUnavailable);
   });
+
+  it('does not mint an extra person when a known name appears inside an email or link', async () => {
+    const none = { analyze: async () => [] };
+    const { request, codebook } = await encode({
+      parties: [{ kind: 'person', names: ['Meera Iyer', 'Meera'], addresses: ['meera@example.com'], role: 'vendor contact' }],
+      fields: { body: 'Meera Iyer <meera@example.com> sent https://example.com/meera' },
+    }, none, { now: NOW });
+    expect(request.parties).toHaveLength(1);
+    expect(codebook.size).toBe(1);
+    const code = request.parties[0]!.code;
+    expect(request.fields.body).toBe(`${code} <[email]> sent [link]`);
+  });
+
+  it('handles long repeated tokens without backtracking delays', async () => {
+    const none = { analyze: async () => [] };
+    const start = performance.now();
+    await encode({
+      parties: [],
+      fields: {
+        letters: 'a'.repeat(32_000),
+        commas: `${'1,'.repeat(16_000)}x`,
+      },
+    }, none, { now: NOW });
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
 });

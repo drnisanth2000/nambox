@@ -70,6 +70,16 @@ class IndianIds(unittest.TestCase):
         self.assertIn("Meera Iyer", found.get("PERSON", set()))
         self.assertIn("Bengaluru", found.get("LOCATION", set()))
 
+    def test_model_detected_organisations_reach_the_encoder(self) -> None:
+        found = types_in("We met with Acme Corp in Bengaluru.")
+        self.assertIn("ORGANIZATION", found)
+
+    def test_company_pattern_does_not_backtrack_on_repeated_dots(self) -> None:
+        import time
+        t0 = time.monotonic()
+        self.assertNotIn("ORGANIZATION", types_in("A." * 4000))
+        self.assertLess(time.monotonic() - t0, 1.0)
+
 
 class Service(unittest.TestCase):
     @classmethod

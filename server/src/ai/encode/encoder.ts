@@ -62,14 +62,14 @@ const DROPPED: Readonly<Record<string, string>> = {
 };
 
 /** Backstops in plain code, so a miss by Presidio still drops these. */
-const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+const EMAIL = /(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const LINK = /\bhttps?:\/\/\S+|\bwww\.\S+/gi;
 const LONG_NUMBER = /\d(?:[\d ,.-]{4,}\d)/g; // six or more digits; spaces, commas, dots or dashes allowed between
 
 type Kind = 'party' | 'drop' | 'amount' | 'date';
 interface Span { start: number; end: number; kind: Kind; priority: number; label: string; party?: PartyKind }
 
-const PRIORITY: Readonly<Record<Kind, number>> = { party: 4, drop: 3, amount: 2, date: 1 };
+const PRIORITY: Readonly<Record<Kind, number>> = { drop: 4, party: 3, amount: 2, date: 1 };
 
 export async function encode(input: EncodeInput, presidio: PresidioClient, options: EncodeOptions): Promise<{ request: EncodedRequest; codebook: Codebook }> {
   for (const party of input.parties) {

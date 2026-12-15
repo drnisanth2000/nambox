@@ -30,7 +30,7 @@ def build_analyzer() -> AnalyzerEngine:
             "labels_to_ignore": ["CARDINAL", "ORDINAL", "QUANTITY", "PERCENT", "MONEY", "NORP", "EVENT",
                                  "LAW", "LANGUAGE", "PRODUCT", "WORK_OF_ART"],
             "low_confidence_score_multiplier": 0.4,
-            "low_score_entity_names": ["ORG", "ORGANIZATION"],
+            "low_score_entity_names": [],
         },
     })
     engine = AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["en"])

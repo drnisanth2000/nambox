@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 106 | Owner review, batch 2: AI and privacy. 69 approved for codebook / de-identified requests, with cost per customer later and fixed-monthly Gemini and Grok sign-in plans added as gateway providers (tokens and estimated API cost logged, monthly fees counted, separate from the OpenRouter caps, zero-retention calls kept on OpenRouter); 132 rewritten to match the codebook and to move own models to later; 133 rewritten: rules first plus one AI suggestion per mail during the study; 97 approved and named Cascade Learning, with broken rules sent to the owner; 141 approved for the first release, with browser reading of other accounts later |
 | 2026-12-15 | 105 | Owner review of the Proposed rows, batch 1: rows already overtaken. 77, 137 and 124–125 dropped ("no"); 25 rewritten to match 179 and 208 ("change"); 134 approved with wording matching the codebook rules of 198–200, so patient mail goes as a generic case question. The owner parked 18 rows that only later work needs (Letters, Website, later packs, billing, model workshop and others): they stay Proposed and are marked parked |
 | 2026-12-15 | 101 | The review routine (234) becomes a reusable skill, `ai-review-routine`, with no NamBox names in it. It lives in the owner's public skills repository, `drnambison-skills`, for anyone to use, with a copy in `.claude/skills/ai-review-routine/` for agents here. The owner first chose CC BY 4.0, then moved it to MIT with the rest of that repository, separate from NamBox's AGPL (238) |
 | 2026-12-15 | 100 | The owner approved how old telemetry rows are removed (235), and that the SOP log is kept forever so the SOP list stays rebuildable (236); and approved `@types/node` for the server (237): only a separate purge role may delete, and only rows past 24 months or inside a named phi migration; the app's own role can never delete. Raised by CodeRabbit's review of the S2 status note (pull request 86). |
@@ -441,7 +442,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-134 rows are decided by the owner, 86 are proposals awaiting your yes (18 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
+139 rows are decided by the owner, 81 are proposals awaiting your yes (18 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -525,13 +526,13 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | --- | --- | --- | --- |
 | 4 | One inbox and one outbox, with categories, tags and labels | Decided |  |
 | 25 | Email read by IMAP and sent by SMTP through Gmail, with an app password stored encrypted (179, 208); Google sign-in (OAuth) with Google's review before the first paying doctor | Decided | Owner, round 105: "change" to match 179 and 208. Was: IMAP or a forwarding rule, sent by SMTP from our own domain |
-| 133 | Email handled mostly without a chat AI: rules, small classifiers, parsers, OCR, patterns, templates, local search | Proposed | AI for new replies and odd documents only |
+| 133 | Email handled by rules and code first (small classifiers, parsers, OCR, patterns, templates, local search), plus one recorded AI suggestion on every mail during the study (197, 228); once rules graduate after the study, repeats skip the AI (97) | Decided | Owner, round 106: "change", in the owner's words. Was: AI for new replies and odd documents only |
 | 24 | Personal WhatsApp and iPhone SMS by copy-paste or share, plus WhatsApp's chat export | Decided | No automation of WhatsApp Web |
 | 26 | Web capture through a small browser extension | Decided |  |
 | 27 | Customers and patients use messaging; secure one-time links for consent, uploads and signatures | Proposed |  |
 | 9 | No paid Zernio; free social posting | Decided | Postiz proposed |
 | 35 | Newsletters through self-hosted Listmonk and an email provider | Proposed | Run unmodified (AGPL) |
-| 141 | Mail is read through IMAP, forwarding or the official API, never by an AI reading webmail in a browser | Proposed | Round 45: webmail scraping is fragile, slow, costly, needs a browser open and holds full-account cookies |
+| 141 | For the first release and the study, mail is read only through IMAP or the official API, never by an AI reading webmail in a browser. Later, once browser tabs ship in the Mac app, an occasional account that does not land in the IMAP-connected Gmail may be read in the browser, on rows the person selects | Decided | Owner, round 106: "yes" for the first release and the study, with the later browser-tab case added. Round 45: webmail scraping is fragile, slow, costly, needs a browser open and holds full-account cookies |
 
 ### E. AI, privacy and learning
 
@@ -539,11 +540,11 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | --- | --- | --- | --- |
 | 5 | Code and machine learning first; LLMs sparingly, for decisions only | Decided |  |
 | 6 | Long-term memory layer | Decided | Hindsight proposed |
-| 69 | Own AI gateway: usage ledger, quota, spend caps, cost per customer; OpenRouter as one provider for non-sensitive work | Proposed | Which cloud provider (conflict C4) |
-| 132 | Privacy in five layers: rules first; sensitive items only on our models; identifiers hidden before any cloud call; one paid zero-retention provider; gateway routes by Privacy and logs every call | Proposed | Named Vertex AI Gemini (conflict C4) |
+| 69 | Own AI gateway: usage ledger, quota and spend caps; OpenRouter as a provider for codebook / de-identified requests (198–200); cost per customer later. Fixed-monthly Gemini and Grok sign-in (OAuth) plans can be providers too: the gateway logs their tokens and an estimated equivalent API cost for usage tracking, and their fixed monthly fees count in the cost calculation, kept separate from the OpenRouter $50 + $50 metered caps (222). Patient mail and any call that needs zero retention stay on OpenRouter unless the other provider guarantees zero retention | Decided | Owner, round 106: "yes", with the wording changed to codebook / de-identified requests, per-customer tracking moved to later, and the Gemini and Grok plans added in the owner's words (conflict C4) |
+| 132 | Privacy in layers: rules first; identifiers hidden by the codebook before any cloud call (198); zero-retention OpenRouter for calls that need it (199); patient mail only as an anonymous generic case question (200); the gateway routes by Privacy and logs every call. The first release has no model of our own; sensitive work on our own models comes later | Decided | Owner, round 106: "change": Vertex replaced by OpenRouter, and "sensitive items only on our models" moved to later since the first release has no own model (conflict C4) |
 | 134 | OpenRouter with zero retention, training opt-out and prompt logging off is used for all mail, always through the codebook: identities never leave the server, and patient mail goes only as a generic case question (198–200) | Decided | Owner, round 105: "yes", with the wording changed to match 198–200 rather than ordinary mail only (conflict C4) |
 | 135 | Presidio is the main tool for hiding personal details, plus our own Indian ID detectors | Decided |  |
-| 97 | Graduation: AI decisions logged with your verdict, then a small model, then a rule; shadow-tested, owner-approved, falls back on accuracy loss | Proposed |  |
+| 97 | Graduation (Cascade Learning, CL): AI decisions logged with your verdict, then a small model, then a rule; shadow-tested, owner-approved, falls back on accuracy loss. A rule that breaks asks the owner for a fix; it is never silently weakened | Decided | Owner, round 106: "yes", noting the Cascade Learning name and that broken rules prompt the owner |
 | 106 | AI engineering rules: Zod-checked outputs, all calls through the gateway, golden-set evals in CI, full traces, guardrails | Proposed | Self-hosted Promptfoo and Langfuse |
 | 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Proposed | Threshold is Q41 |
 | 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Proposed | Later; Parked for later (owner, round 105) |

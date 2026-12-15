@@ -1,0 +1,86 @@
+// PROVISIONAL: parameter checks for the first-release action types (A7). The server repeats them.
+import type { ActionType, FirstReleaseActionType } from '../contract';
+import { ApiError } from '../errors';
+
+type Params = Record<string, unknown>;
+type Check = (v: unknown) => boolean;
+
+const text: Check = (v) => typeof v === 'string' && v.trim() !== '';
+const textOrNull: Check = (v) => v === null || text(v);
+const bool: Check = (v) => typeof v === 'boolean';
+const list = (each: Check, min = 0): Check => (v) =>
+  Array.isArray(v) && v.length >= min && v.every(each);
+const uniqueTexts: Check = (v) => list(text, 1)(v) && new Set(v as string[]).size === (v as string[]).length;
+const oneOf = (...values: string[]): Check => (v) => typeof v === 'string' && values.includes(v);
+const filedFile: Check = (v) =>
+  v !== null && typeof v === 'object' && !Array.isArray(v)
+  && Object.keys(v).sort().join() === 'filed_by_action_id,path'
+  && text((v as Params).path) && text((v as Params).filed_by_action_id);
+
+interface Shape { required: Record<string, Check>; optional?: Record<string, Check> }
+
+const outgoing = { from_address: text, to: list(text, 1), subject: text, body: text };
+const SHAPES: Record<FirstReleaseActionType, Shape> = {
+  'mail.reply': { required: { mail_id: text, ...outgoing }, optional: { cc: list(text) } },
+  'mail.new': { required: outgoing, optional: { cc: list(text) } },
+  'mail.forward': { required: { mail_id: text, from_address: text, to: list(text, 1), body: text },
+    optional: { cc: list(text) } },
+  'mail.archive': { required: { mail_id: text } },
+  'mail.label_add': { required: { mail_id: text, label: text } },
+  'mail.label_remove': { required: { mail_id: text, label: text } },
+  'mail.mark_read': { required: { mail_id: text } },
+  'mail.mark_unread': { required: { mail_id: text } },
+  'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(text) } },
+  'mail.trash': { required: { mail_id: text }, optional: { after_action_id: text } },
+  'mail.delete_forever': { required: { mail_id: text }, optional: { after_action_id: text } },
+  'mail.trash_batch': { required: { mail_ids: uniqueTexts } },
+  'mail.untrash_batch': { required: { mail_ids: uniqueTexts, undoes_action_id: text } },
+  'pdf.file': { required: { mail_id: text, attachment_name: text, attachment_hash: text, folder: text,
+    naming: oneOf('iso_date_content'), file_name: textOrNull, password_protected: bool } },
+  'file.cleanup': { required: { folder: text, files: list(filedFile, 1) } },
+  'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') } },
+};
+
+/**
+ * A folder NamBox may never file into (design §7): Downloads or the Desktop, in any letter case
+ * (Mac disks ignore case), and any path with a ".." step, which could climb back into them.
+ */
+export function isForbiddenFolder(path: string): boolean {
+  return path.split(/[\\/]/).some((step) => step === '..' || /^(downloads|desktop)$/i.test(step));
+}
+
+function invalid(message: string): ApiError {
+  return new ApiError(422, 'invalid_params', message);
+}
+
+/**
+ * Checks a first-release action's parameters and returns them in canonical form: batch mail lists are
+ * sorted, so the same set of mails always gives the same action hash. Earlier action types pass through.
+ */
+export function checkActionParams(type: ActionType, params: Params): Params {
+  const shape = (SHAPES as Partial<Record<ActionType, Shape>>)[type];
+  if (!shape) return params;
+  const allowed = { ...shape.required, ...shape.optional };
+  for (const key of Object.keys(params)) {
+    if (!Object.hasOwn(allowed, key)) throw invalid(`This action does not take "${key}"`);
+  }
+  for (const [key, check] of Object.entries(shape.required)) {
+    if (!Object.hasOwn(params, key) || !check(params[key])) throw invalid(`"${key}" is missing or not valid`);
+  }
+  for (const [key, check] of Object.entries(shape.optional ?? {})) {
+    if (Object.hasOwn(params, key) && !check(params[key])) throw invalid(`"${key}" is not valid`);
+  }
+  if (type === 'pdf.file') {
+    if (isForbiddenFolder(params.folder as string)) throw invalid('PDFs are never filed into Downloads or the Desktop');
+    if (params.password_protected === false && params.file_name === null) {
+      throw invalid('A PDF without a password is approved with its full file name');
+    }
+    if (params.password_protected === true && params.file_name !== null) {
+      throw invalid('A password-protected PDF is named after it is unlocked');
+    }
+  }
+  if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
+    return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };
+  }
+  return params;
+}

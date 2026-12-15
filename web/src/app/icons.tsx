@@ -1,7 +1,7 @@
 // Icon paths copied from design/tools/sidebar.py (SV). Drawn inline, no icon library.
 import type { ReactNode } from 'react'
 
-export type IconName = 'collapse' | 'bldg' | 'updown' | 'sun' | 'inbox' | 'out' | 'map' | 'search' | 'star' | 'action' | 'knowledge' | 'people' | 'memory' | 'more' | 'gear' | 'moon' | 'power' | 'chev' | 'home' | 'half'
+export type IconName = 'collapse' | 'bldg' | 'updown' | 'sun' | 'inbox' | 'out' | 'map' | 'search' | 'star' | 'action' | 'knowledge' | 'people' | 'memory' | 'more' | 'gear' | 'moon' | 'power' | 'chev' | 'home' | 'half' | 'trash'
 
 const PATHS: Record<IconName, ReactNode> = {
   collapse: (
@@ -52,6 +52,11 @@ const PATHS: Record<IconName, ReactNode> = {
   star: (
     <>
       <path d="m12 4 2.4 5 5.4.6-4 3.7 1.1 5.3L12 16l-4.9 2.6 1.1-5.3-4-3.7 5.4-.6z" />
+    </>
+  ),
+  trash: (
+    <>
+      <path d="M4 7h16M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5" />
     </>
   ),
   action: (

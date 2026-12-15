@@ -510,6 +510,23 @@ describe('db: telemetry', () => {
     expect(gone.count).toBe(1);
   });
 
+  it('purges an old engine event that a kept SOP event still names', async () => {
+    const old = await insertEvent({ arrived_at: new Date('2019-02-02T00:00:00Z') });
+    await keepAggregates('2019-02-01');
+    const sopEvent = uuidv7();
+    await withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.sop_events (sop_event_id, tenant_id, sop_id, kind, event_id, at)
+      VALUES (${sopEvent}, ${TENANT_A}, ${uuidv7()}, 'created', ${old}, '2019-02-02')`);
+    const gone = await withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      return tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`;
+    });
+    expect(gone.count).toBe(1);
+    const kept = await withTenant(app, TENANT_A, (tx) =>
+      tx`SELECT event_id FROM telemetry.sop_events WHERE sop_event_id = ${sopEvent}`);
+    expect(kept[0]?.event_id).toBe(old);
+  });
+
   it('lets a named phi migration purge recent rows, through the purge role only', async () => {
     const recent = await insertEvent();
     const gone = await withTenant(purge, TENANT_A, async (tx) => {

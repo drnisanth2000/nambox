@@ -424,10 +424,11 @@ CREATE TABLE telemetry.sop_events (
   sop_id       uuid NOT NULL,
   kind         text NOT NULL CHECK (kind IN ('created', 'shadow_started', 'graduated',
                  'paused', 'resumed', 'overridden', 'updated', 'retired')),
+  -- a plain reference, not a foreign key: SOP events are kept forever (236)
+  -- while engine events are purged at 24 months, so this may name a purged
+  -- event. A foreign key would block that purge or delete the SOP event.
   event_id     uuid,
-  at           timestamptz NOT NULL,
-  FOREIGN KEY (event_id, tenant_id)
-    REFERENCES telemetry.engine_events (event_id, tenant_id)
+  at           timestamptz NOT NULL
 );
 --> statement-breakpoint
 

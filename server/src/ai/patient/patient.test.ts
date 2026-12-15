@@ -1,0 +1,282 @@
+import { describe, expect, it } from 'vitest';
+import { InMemoryBlockLog } from '../leak/index.js';
+import {
+  buildPatientCaseQuestion,
+  CASE_QUESTION_PROMPT,
+  CLINICAL_DISCLAIMER,
+  NO_AI_HELP_REASON,
+  sendPatientQuestionIfClean,
+  toPhiRecordContent,
+  type Deidentifier,
+} from './index.js';
+import {
+  REF_DATE,
+  SYNTHETIC_CLEAN_WITH_ENVELOPE,
+  SYNTHETIC_ELDERLY_DOB_CASE,
+  SYNTHETIC_FORWARDED_THREAD_ONLY,
+  SYNTHETIC_INLINE_AGE_AND_DATES,
+  SYNTHETIC_LEAKY_HOSPITAL_IN_CLINICAL,
+  SYNTHETIC_LEAKY_NAME_IN_CLINICAL,
+  SYNTHETIC_LEAKY_ODD_SPACED_NAME,
+  SYNTHETIC_LEAKY_PHONE_IN_CLINICAL,
+  SYNTHETIC_LEAKY_UHID_AND_DOCTOR_IN_CLINICAL,
+  SYNTHETIC_LEAKY_UNPARSED_DATE_IN_CLINICAL,
+  SYNTHETIC_NON_CLINICAL_BILLING,
+  SYNTHETIC_PEDIATRIC_INFANT,
+  SYNTHETIC_UNSPECIFIED_DEMOGRAPHICS,
+  SYNTHETIC_VAGUE_UNCLEAR,
+} from './fixtures/patientMails.js';
+
+describe('ai/patient: builds generic case questions cleanly', () => {
+  it('extracts age band, sex, relative dates, and strips greetings, metadata, signatures, and quoted threads', async () => {
+    const result = await buildPatientCaseQuestion(SYNTHETIC_CLEAN_WITH_ENVELOPE);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.sensitivity).toBe('phi');
+    expect(result.question.ageBand).toBe('30s');
+    expect(result.question.sex).toBe('female');
+    expect(result.question.question).toBe(CASE_QUESTION_PROMPT);
+    expect(result.question.label).toBe(CLINICAL_DISCLAIMER);
+
+    const joined = result.question.clinicalSentences.join(' ');
+    expect(joined).toContain('fever of 102F');
+    expect(joined).toContain('dry cough');
+    expect(joined).toContain('4 days ago');
+    expect(joined).toContain('Paracetamol 500 mg.');
+
+    // Stripped elements must never appear anywhere in the outgoing question.
+    const serialized = JSON.stringify(result.question);
+    expect(serialized).not.toMatch(/asha|verma|rao|sunrise|44712|98765|example\.test/i);
+    expect(serialized).not.toMatch(/dear|warm regards|please confirm my slot|please share your current/i);
+    expect(serialized).not.toMatch(/12 jan 2027|jan 13, 2027|\b34\b/i);
+  });
+
+  it('computes age band from DOB without leaking DOB or exact birth year, and strips mobile footers', async () => {
+    const result = await buildPatientCaseQuestion(SYNTHETIC_ELDERLY_DOB_CASE);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.question.ageBand).toBe('60s');
+    expect(result.question.sex).toBe('male');
+    const serialized = JSON.stringify(result.question);
+    expect(serialized).toContain('2 weeks ago');
+    expect(serialized).toContain('amlodipine 5 mg');
+    expect(serialized).not.toMatch(/1962|2027-01-02|rohan|kulkarni|iphone|thanks/i);
+  });
+
+  it('defaults ageBand and sex to unspecified when absent', async () => {
+    const result = await buildPatientCaseQuestion(SYNTHETIC_UNSPECIFIED_DEMOGRAPHICS);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.question.ageBand).toBe('unspecified');
+    expect(result.question.sex).toBe('unspecified');
+    expect(result.question.clinicalSentences).toEqual([
+      'I have had burning sensation during urination and mild lower abdominal pain since yesterday.',
+      'No fever.',
+    ]);
+  });
+
+  it('scrubs inline exact ages and converts numeric DD/MM/YYYY dates to relative dates', async () => {
+    const result = await buildPatientCaseQuestion(SYNTHETIC_INLINE_AGE_AND_DATES);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.question.ageBand).toBe('40s');
+    expect(result.question.sex).toBe('female');
+    const serialized = JSON.stringify(result.question);
+    expect(serialized).toContain('40s');
+    expect(serialized).toContain('1 week ago');
+    expect(serialized).not.toMatch(/\b46\b|09\/01\/2027|kavita|nair|menon|regards/i);
+  });
+
+  it('maps infant months-old expressions to infant band without exact age in months', async () => {
+    const result = await buildPatientCaseQuestion(SYNTHETIC_PEDIATRIC_INFANT);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.question.ageBand).toBe('infant');
+    expect(result.question.sex).toBe('male');
+    const serialized = JSON.stringify(result.question);
+    expect(serialized).not.toMatch(/\b8\b/);
+  });
+
+  it('integrates with a Presidio de-identifier and normalizes placeholders cleanly', async () => {
+    const fakePresidio: Deidentifier = {
+      async deidentify(text) {
+        return {
+          text: text
+            .replace(/Dr\.\s*Subramanian/g, 'Dr. <PERSON>')
+            .replace(/Apollo Hospital/g, '<ORGANIZATION>')
+            .replace(/Priya Sen/g, '<PERSON>'),
+          detectedNames: ['Dr. Subramanian', 'Apollo Hospital', 'Priya Sen'],
+        };
+      },
+    };
+
+    const result = await buildPatientCaseQuestion(
+      {
+        referenceDate: REF_DATE,
+        body: 'I visited Apollo Hospital yesterday for severe abdominal pain and Dr. Subramanian prescribed antacids.',
+      },
+      { deidentifier: fakePresidio },
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const serialized = JSON.stringify(result.question);
+    expect(serialized).not.toMatch(/apollo|subramanian|<person>|<organization>/i);
+    expect(serialized).toContain('a clinic');
+    expect(serialized).toContain('a clinician');
+  });
+});
+
+describe('ai/patient: fails closed on unclear, non-clinical, or leaky mails', () => {
+  it('fails closed when only a forwarded thread or non-clinical text remains', async () => {
+    for (const mail of [
+      SYNTHETIC_FORWARDED_THREAD_ONLY,
+      SYNTHETIC_NON_CLINICAL_BILLING,
+      SYNTHETIC_VAGUE_UNCLEAR,
+      { body: '   \n  ' },
+    ]) {
+      const result = await buildPatientCaseQuestion(mail);
+      expect(result.ok).toBe(false);
+      if (result.ok) continue;
+      expect(result.reason).toBe(NO_AI_HELP_REASON);
+    }
+  });
+
+  it('fails closed when Presidio errors or throws', async () => {
+    const brokenPresidio: Deidentifier = {
+      async deidentify() {
+        throw new Error('presidio container unavailable');
+      },
+    };
+    const result = await buildPatientCaseQuestion(SYNTHETIC_UNSPECIFIED_DEMOGRAPHICS, {
+      deidentifier: brokenPresidio,
+    });
+    expect(result).toEqual({
+      ok: false,
+      reason: NO_AI_HELP_REASON,
+      causes: ['presidio_error'],
+    });
+  });
+
+  it('fails closed via strict c3-leak-check when names, odd-spaced names, phones, health IDs, doctor names, or unparsed dates leak', async () => {
+    const cases = [
+      [SYNTHETIC_LEAKY_NAME_IN_CLINICAL, 'name'],
+      [SYNTHETIC_LEAKY_ODD_SPACED_NAME, 'name'],
+      [SYNTHETIC_LEAKY_PHONE_IN_CLINICAL, 'phone'],
+      [SYNTHETIC_LEAKY_UHID_AND_DOCTOR_IN_CLINICAL, 'health_id'],
+      [SYNTHETIC_LEAKY_UNPARSED_DATE_IN_CLINICAL, 'date'],
+    ] as const;
+
+    for (const [mail, expectedHit] of cases) {
+      const result = await buildPatientCaseQuestion(mail);
+      expect(result.ok).toBe(false);
+      if (result.ok) continue;
+      expect(result.reason).toBe(NO_AI_HELP_REASON);
+      expect(result.leakHits).toContain(expectedHit);
+      expect(JSON.stringify(result)).not.toMatch(/ananya|priya|meera|98765|44712|subramanian/i);
+    }
+  });
+
+  it('fails closed when an unredacted hospital/clinic name remains in clinical prose', async () => {
+    const result = await buildPatientCaseQuestion(SYNTHETIC_LEAKY_HOSPITAL_IN_CLINICAL);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.reason).toBe(NO_AI_HELP_REASON);
+    expect(result.causes).toContain('residual_identifier');
+  });
+
+  it('fails closed on Indian IDs (Aadhaar/PAN) or email addresses inside clinical sentences', async () => {
+    const withAadhaar = await buildPatientCaseQuestion({
+      referenceDate: REF_DATE,
+      body: 'I have knee pain and my Aadhaar 2345 6789 0124 is linked.',
+    });
+    expect(withAadhaar.ok).toBe(false);
+    if (!withAadhaar.ok) expect(withAadhaar.leakHits).toContain('aadhaar');
+
+    const withEmail = await buildPatientCaseQuestion({
+      referenceDate: REF_DATE,
+      body: 'I have persistent cough, please reply to patient.alt@example.test soon.',
+    });
+    expect(withEmail.ok).toBe(false);
+    if (!withEmail.ok) expect(withEmail.leakHits).toContain('email');
+  });
+
+  it('never calls send when blocked, and records strict blocks in BlockLog', async () => {
+    const log = new InMemoryBlockLog();
+    let sends = 0;
+    const now = () => new Date('2027-01-16T10:00:00Z');
+
+    const blocked = await sendPatientQuestionIfClean(
+      SYNTHETIC_LEAKY_PHONE_IN_CLINICAL,
+      async () => {
+        sends++;
+        return 'should-not-send';
+      },
+      log,
+      { now },
+    );
+
+    expect(blocked.sent).toBe(false);
+    if (!blocked.sent) {
+      expect(blocked.reason).toBe(NO_AI_HELP_REASON);
+      expect(blocked.leakHits).toContain('phone');
+    }
+    expect(sends).toBe(0);
+    expect(log.blocks).toEqual([
+      { at: '2027-01-16T10:00:00.000Z', strict: true, hits: ['account_number', 'long_number', 'phone'] },
+    ]);
+
+    const clean = await sendPatientQuestionIfClean(
+      SYNTHETIC_CLEAN_WITH_ENVELOPE,
+      async (q) => {
+        sends++;
+        return q.ageBand;
+      },
+      log,
+      { now },
+    );
+
+    expect(clean.sent).toBe(true);
+    if (clean.sent) expect(clean.answer).toBe('30s');
+    expect(sends).toBe(1);
+    expect(log.blocks).toHaveLength(1);
+  });
+});
+
+describe('ai/patient: records are typed and stored as phi', () => {
+  it('stores patient mail only inside phi facets, keeps plaintext body empty, and excludes telemetry', async () => {
+    const ready = await buildPatientCaseQuestion(SYNTHETIC_CLEAN_WITH_ENVELOPE);
+    const readyRecord = toPhiRecordContent(SYNTHETIC_CLEAN_WITH_ENVELOPE, ready);
+
+    expect(readyRecord.body).toBe('');
+    expect(readyRecord.fields).toEqual({
+      sensitivity: 'phi',
+      ai_help_status: 'case_question_ready',
+      ai_help_notice: null,
+      telemetry_excluded: true,
+      case_question_built: true,
+    });
+    expect(readyRecord.phi.sensitivity).toBe('phi');
+    expect(readyRecord.phi.body).toBe(SYNTHETIC_CLEAN_WITH_ENVELOPE.body);
+    expect(readyRecord.phi.sender_name).toBe('Asha Verma');
+    expect(readyRecord.phi.case_question?.ageBand).toBe('30s');
+
+    const failed = await buildPatientCaseQuestion(SYNTHETIC_VAGUE_UNCLEAR);
+    const failedRecord = toPhiRecordContent(SYNTHETIC_VAGUE_UNCLEAR, failed);
+
+    expect(failedRecord.body).toBe('');
+    expect(failedRecord.fields).toEqual({
+      sensitivity: 'phi',
+      ai_help_status: 'no_ai_help',
+      ai_help_notice: NO_AI_HELP_REASON,
+      telemetry_excluded: true,
+      case_question_built: false,
+    });
+    expect(failedRecord.phi.case_question).toBeNull();
+  });
+});

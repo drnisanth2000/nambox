@@ -132,6 +132,17 @@ export const monthlyAggregates = telemetry.table('monthly_aggregates', {
   writtenAt: timestamp('written_at', tz).notNull(),
 });
 
+export const secrets = pgTable('secrets', {
+  tenantId: uuid('tenant_id').notNull(),
+  name: text('name').notNull(),
+  keyVersion: integer('key_version').notNull(),
+  nonce: bytea('nonce').notNull(),
+  ciphertext: bytea('ciphertext').notNull(),
+  authTag: bytea('auth_tag').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
@@ -143,4 +154,5 @@ export const ALL_TABLES = {
   'telemetry.owner_decisions': ownerDecisions,
   'telemetry.sop_events': sopEvents,
   'telemetry.monthly_aggregates': monthlyAggregates,
+  'public.secrets': secrets,
 } as const;

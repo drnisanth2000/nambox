@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 103 | The owner approved how secrets are stored (240): sealed by the server with AES-256-GCM, versioned keys, the master key from Oracle's vault. Envelope encryption is looked at again in F2. |
 | 2026-12-15 | 100 | The owner approved how old telemetry rows are removed (235), and that the SOP log is kept forever so the SOP list stays rebuildable (236); and approved `@types/node` for the server (237): only a separate purge role may delete, and only rows past 24 months or inside a named phi migration; the app's own role can never delete. Raised by CodeRabbit's review of the S2 status note (pull request 86). |
 | 2026-12-14 | 99 | The owner chose to keep CodeRabbit on its free open-source plan, with no paid seat (233), replacing the paid seat in 205. Reviews come about one an hour; fixes are pushed once per round of comments. Paying per review (about $1 each) stays an option if waiting slows the build. The owner also approved a review routine (234): drafts while building, free reviewers first, tiny tickets batched, one CodeRabbit review per pull request. The CodeRabbit CLI is for the owner's Mac only |
 | 2026-12-14 | 98 | The first release build plan merged (pull request 39): 42 tickets, now issues 40–81 in the First release milestone. Two owner decisions with it: mail tests use a pretend mailbox written in the tests (230), and tickets become issues only after the plan is approved (231). The owner also approved TypeScript and Vitest for the server (232) |
@@ -439,7 +440,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-128 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 237 decisions; merged duplicates share a row. Change a status with its dropdown.
+129 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 240 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -707,6 +708,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 235 | Telemetry rows leave only through two named purges — the 24-month retention purge (after that month's aggregates are written) and a named phi migration (157). Only a separate purge role may delete; the trigger allows a delete only for that role and only for rows past 24 months or inside a named phi migration. The app's normal role has no delete right, and the aggregates table is never purged | Decided | Owner, round 100: "yes, approve the clean-up account rule" |
 | 236 | The SOP log (`telemetry.sop_events`) is kept forever: the 24-month retention purge does not remove it, so the SOP list stays rebuildable from it alone (brief, Telemetry schema). It holds no mail content. A named phi migration (157) can still remove its rows | Decided | Owner, round 100: "yes, keep the rule log forever" |
 | 237 | The server adds `@types/node` (dev only, version 22), Node's type definitions, so the build no longer depends on getting them through Testcontainers | Decided | Owner, round 100: "add @types/node to the server" |
+| 240 | Secrets (the Gmail app password, the AI key) are sealed by the server with AES-256-GCM, Node's built-in crypto, before they reach the database: a fresh nonce each write, and the tenant, the name and the key version bound in so a sealed value cannot be moved. One row per secret per tenant, with row-level security. The master key is read once at start-up: made up in tests, from Oracle's vault on the server, how it is read there settled in F2. Keys are versioned so they can be rotated. Nothing logs a secret. The industry step up, envelope encryption (Oracle Vault holds the master key and only wraps per-secret keys), stays open for F2 | Decided | Owner, round 103: "yes, store the passwords that way for A6" |
 
 ### J. Packs for later (after the first release)
 

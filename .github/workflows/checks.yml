@@ -69,8 +69,13 @@ jobs:
         with:
           node-version-file: server/.nvmrc
           cache: npm
-          cache-dependency-path: server/package-lock.json
+          cache-dependency-path: |
+            server/package-lock.json
+            web/package-lock.json
       - run: npm ci
+      # the server runs the shared contract suite and the shared rules from web/src/api (A3)
+      - run: npm ci
+        working-directory: web
       - run: npm run typecheck
       - run: npm test
       - run: npm run build

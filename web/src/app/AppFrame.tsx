@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Placeholder } from '../screens/Placeholder'
+import { Today } from '../screens/Today/Today'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
@@ -28,7 +29,7 @@ function useNarrow(): boolean {
 function Screen({ route }: { route: string }) {
   switch (route) {
     case '/today':
-      return <Placeholder name="Today" />
+      return <Today />
     case '/outbox':
       return <Placeholder name="Outbox" />
     case '/settings':

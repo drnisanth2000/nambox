@@ -15,7 +15,12 @@ telemetry row is written ("Still owed before the first row is written").
 
 - Three append-only tables, `engine_events`, `owner_decisions` and
   `sop_events`, plus one derived view, `monthly_touch_rate`, with the columns
-  in the brief's "Telemetry schema" section. Nothing else.
+  in the brief's "Telemetry schema" section.
+- One plain table for the **kept monthly aggregates** that the retention rule
+  below requires (a plain table, not a materialized view, because §11.5 bars
+  materialized views over tenant tables). It holds the same columns as
+  `monthly_touch_rate` plus `tenant_id`, with the same tenancy and row-level
+  security, and it is append-only too. Nothing else.
 - **No mail or record content of any kind:** no subject lines, no sender
   addresses, no names, no file names. `shape_id` is a hash over structure
   only (channel, object kind, facet shape, attachment presence and type).
@@ -32,13 +37,32 @@ The same Postgres and the same tenancy as everything else, in its own
 per-transaction tenant setting. Every table has `tenant_id`, composite
 foreign keys and row-level security (§11.5).
 
-### Append-only, with one exception
+### Append-only, with one update exception and two named deletes
 
-Rows are never updated or deleted, enforced by revoked rights and a trigger,
-as for `audit_events` (§11.4). The **only** exception anywhere in the schema:
+Rows are never updated or deleted by anyone, enforced by revoked rights and a
+trigger, as for `audit_events` (§11.4). The **only** update allowed anywhere
+in the schema:
 `object_id` may be set to NULL, and no other column changed, when its record
 is erased or 13 months after the row's `arrived_at`, whichever comes first.
 Each such update writes its own audit event.
+
+Rows leave the three tables in exactly two ways, both named in the brief, and
+never by a manual delete:
+
+1. **The retention purge** (below): only rows whose `arrived_at` is more than
+   24 months old, and only after that month's aggregates are written.
+2. **The phi migration** (decision 157): if a facet is raised to phi after
+   the fact, a named migration purges every affected row.
+
+Each run writes its own audit event with the count of rows removed. The
+aggregates table is never purged.
+
+**Owner check before A2 builds this.** The brief says these purges happen but
+not how the trigger lets them through while blocking every other delete. The
+proposed way: only a separate purge role may delete, the trigger allows a
+delete only for that role and only for rows older than 24 months (or inside a
+named phi migration), and the normal app role keeps no delete right. This is a
+security boundary, so it waits for the owner's yes.
 
 ### Retention
 

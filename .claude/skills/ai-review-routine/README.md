@@ -7,6 +7,9 @@ reviews an hour.
 
 Licence: CC BY 4.0 (see `LICENSE.md`).
 
+This is a copy. The skill's home is https://github.com/drnisanth2000/ai-review-routine;
+change it there first, then copy it here.
+
 ## What is in this folder
 
 | File | What it is |

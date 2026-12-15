@@ -109,7 +109,7 @@ Why now, in the owner's words and choices:
   agentes.chat, managed with CloudPanel. NamBox must not disturb them.
 - Domains on Cloudflare.
 - Owner review time: 10+ hours a week. Builders: Claude and Codex; reviewers
-  include a paid CodeRabbit seat.
+  include CodeRabbit on its free plan (233, replacing a paid seat).
 - Licence: AGPL, plus a paid commercial licence, plus the NamBox trademark.
 
 ## The design

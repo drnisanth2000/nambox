@@ -6,7 +6,7 @@
 // Patient mail is stored only as encrypted `phi` (design, "Patient mail storage"), and that storage
 // does not exist yet (C4). Until it does, a mail the gate does not call ordinary — patient, unsure,
 // or a gate that failed — is held: its record keeps only where it sits in Gmail, never its sender,
-// subject or text.
+// subject or text (decision 243).
 import type { Sql, TransactionSql } from 'postgres';
 import type { Json } from '../../db/canonical.js';
 import { createRecord, type VersionContent } from '../../db/records.js';

@@ -1,0 +1,647 @@
+// E3: Approval cards screen (#76).
+// Reviews pending content proposals and pending outside action proposals.
+// Nothing leaves without explicit approval against the exact shown hash.
+import { useState, type ReactNode } from 'react'
+import type {
+  ActionProposal, ActionType, FacetChange, FacetDef, Proposal, ProposalItem, RefusalReason, Registry,
+} from '../../api/contract'
+import { ApiError } from '../../api/errors'
+import { callWrite } from '../../api/write'
+import { useApi } from '../../app/ApiContext'
+import { useApiData } from '../../app/useApiData'
+import { ScreenHeader } from '../../ui/ScreenHeader'
+import css from './Approvals.module.css'
+
+export const ACTION_LABELS: Record<ActionType, string> = {
+  'mail.reply': 'Reply to email',
+  'mail.new': 'Send new email',
+  'mail.forward': 'Forward email',
+  'mail.archive': 'Archive email',
+  'mail.label_add': 'Add Gmail label',
+  'mail.label_remove': 'Remove Gmail label',
+  'mail.mark_read': 'Mark email read',
+  'mail.mark_unread': 'Mark email unread',
+  'mail.save_draft': 'Save draft to Gmail',
+  'mail.trash': 'Move email to Trash',
+  'mail.delete_forever': 'Delete email forever',
+  'mail.trash_batch': 'Move batch to Trash',
+  'mail.untrash_batch': 'Restore batch from Trash',
+  'pdf.file': 'File PDF',
+  'file.cleanup': 'Clean up filed PDFs',
+  'agent.handoff': 'Hand off to Agent project',
+  'browser.open': 'Open in browser',
+  'email.send': 'Send email',
+  'archive.copy': 'Copy to archive',
+  'trash.move': 'Move to Trash',
+}
+
+const OUTGOING_MAIL_TYPES: ReadonlySet<ActionType> = new Set([
+  'mail.reply',
+  'mail.new',
+  'mail.forward',
+  'mail.save_draft',
+])
+
+const TRASH_TYPES: ReadonlySet<ActionType> = new Set([
+  'mail.trash',
+  'mail.trash_batch',
+  'trash.move',
+])
+
+const REFUSAL_REASONS: { value: RefusalReason; label: string }[] = [
+  { value: 'not_wanted', label: 'Not wanted' },
+  { value: 'wrong', label: 'Wrong' },
+  { value: 'not_now', label: 'Not now' },
+]
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function strList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
+}
+
+function formatOrigin(origin: string, onBehalfOf: string | null): string {
+  if (origin === 'rule') return onBehalfOf ? `From the rule "${onBehalfOf}"` : 'From a rule'
+  if (origin === 'agent') return onBehalfOf ? `From the AI (${onBehalfOf})` : 'From the AI'
+  if (origin === 'revert') return 'An undo'
+  if (origin === 'owner_edit') return 'Your own edit'
+  return 'Your request'
+}
+
+function formatValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return 'empty'
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
+  if (Array.isArray(value)) return value.length === 0 ? 'none' : value.map(formatValue).join(', ')
+  if (typeof value === 'object') return JSON.stringify(value)
+  return String(value)
+}
+
+function facetLabel(key: string, facets: FacetDef[]): string {
+  if (key === 'body') return 'Body'
+  if (key === 'trashed') return 'Trashed'
+  const def = facets.find((f) => f.key === key)
+  if (def) return def.label
+  return key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
+}
+
+function kindLabel(key: string, registry: Registry | undefined): string {
+  const def = registry?.kinds.find((k) => k.key === key)
+  if (def) return def.label
+  return key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
+}
+
+function itemTitle(item: ProposalItem, registry: Registry | undefined): string {
+  const title = str(item.fields.title).trim()
+  if (title) return title
+  return `Untitled ${kindLabel(item.kind, registry).toLowerCase()}`
+}
+
+function hasSendAsProblem(action: ActionProposal): boolean {
+  if (!OUTGOING_MAIL_TYPES.has(action.action_type)) return false
+  const from = str(action.params.from_address).trim()
+  if (!from) return true
+  if (action.params.send_as_verified === false) return true
+  if (action.params.send_as_configured === false) return true
+  return false
+}
+
+function formatPdfTarget(params: Record<string, unknown>): { folder: string; target: string; afterUnlock: boolean } {
+  const folder = str(params.folder).trim()
+  const fileName = params.file_name
+  const passwordProtected = params.password_protected === true
+  if (passwordProtected || fileName === null || typeof fileName !== 'string' || fileName.trim() === '') {
+    return { folder, target: 'date set after unlock', afterUnlock: true }
+  }
+  const cleanFolder = folder.replace(/\/+$/, '')
+  const cleanName = fileName.replace(/^\/+/, '')
+  return { folder, target: cleanFolder ? `${cleanFolder}/${cleanName}` : cleanName, afterUnlock: false }
+}
+
+function formatError(err: unknown): string {
+  if (err instanceof ApiError) {
+    switch (err.code) {
+      case 'kill_switch':
+        return 'Blocked: the kill switch is on. Turn it off before approving outside actions.'
+      case 'base_moved':
+      case 'record_moved':
+        return 'Conflict: this record changed after the proposal was built, so nothing was written.'
+      case 'already_created':
+        return 'Conflict: this record already exists, so nothing was written.'
+      case 'proposal_expired':
+        return 'Expired: this proposal passed its window and can no longer be approved.'
+      case 'proposal_not_pending':
+        return 'Already decided: this proposal is no longer waiting.'
+      case 'hash_mismatch':
+        return 'Hash mismatch: what was shown no longer matches the proposal. Refresh and review again.'
+      default:
+        return err.message
+    }
+  }
+  return err instanceof Error ? err.message : 'Something went wrong.'
+}
+
+export function Approvals() {
+  const proposals = useApiData((api) => api.listProposals(), [])
+  const actions = useApiData((api) => api.listActionProposals(), [])
+  const registry = useApiData((api) => api.getRegistry(), [])
+  const killSwitch = useApiData((api) => api.getKillSwitch(), [])
+
+  const pendingProposals = proposals.data ?? []
+  const pendingActions = actions.data ?? []
+  const killSwitchOn = killSwitch.data?.on === true
+  const totalPending = pendingProposals.length + pendingActions.length
+
+  const summaryText =
+    proposals.status === 'loading' && actions.status === 'loading' && !proposals.data && !actions.data
+      ? 'Loading…'
+      : totalPending === 0
+        ? 'Nothing waiting'
+        : `${totalPending} waiting`
+
+  return (
+    <div className={css.page}>
+      <ScreenHeader
+        eyebrow="APPROVALS"
+        title="Approvals"
+        right={<span className={css.summary}>{summaryText}</span>}
+      />
+
+      {killSwitchOn ? (
+        <div role="status" className={css.banner} data-testid="kill-switch-banner">
+          <strong>Kill switch is on</strong>
+          Outside actions cannot be approved while the kill switch is on. Refusals and content proposals still work.
+        </div>
+      ) : null}
+
+      {killSwitch.status === 'error' ? (
+        <p role="alert" className={css.error}>Could not read the kill switch state.</p>
+      ) : null}
+
+      <section className={css.section} aria-label="Outside action proposals">
+        <div className={css.sectionHeader}>
+          <h2 className={css.sectionTitle}>Outside actions</h2>
+          <span className={css.sectionMeta}>
+            {pendingActions.length === 1 ? '1 waiting' : `${pendingActions.length} waiting`}
+          </span>
+        </div>
+
+        {actions.status === 'error' ? (
+          <p role="alert" className={css.error}>Could not load pending outside actions.</p>
+        ) : null}
+
+        {actions.status === 'ready' && pendingActions.length === 0 ? (
+          <p className={css.note}>No outside actions waiting for approval.</p>
+        ) : null}
+
+        <div className={css.cards}>
+          {pendingActions.map((action) => (
+            <ActionCard key={action.id} action={action} killSwitchOn={killSwitchOn} />
+          ))}
+        </div>
+      </section>
+
+      <section className={css.section} aria-label="Content proposals">
+        <div className={css.sectionHeader}>
+          <h2 className={css.sectionTitle}>Record changes</h2>
+          <span className={css.sectionMeta}>
+            {pendingProposals.length === 1 ? '1 waiting' : `${pendingProposals.length} waiting`}
+          </span>
+        </div>
+
+        {proposals.status === 'error' ? (
+          <p role="alert" className={css.error}>Could not load pending record changes.</p>
+        ) : null}
+
+        {proposals.status === 'ready' && pendingProposals.length === 0 ? (
+          <p className={css.note}>No record changes waiting for approval.</p>
+        ) : null}
+
+        <div className={css.cards}>
+          {pendingProposals.map((proposal) => (
+            <ProposalCard key={proposal.id} proposal={proposal} registry={registry.data} />
+          ))}
+        </div>
+      </section>
+    </div>
+  )
+}
+
+function RefuseForm({
+  idPrefix,
+  busy,
+  onCancel,
+  onSubmit,
+}: {
+  idPrefix: string
+  busy: boolean
+  onCancel: () => void
+  onSubmit: (reason: RefusalReason, note: string) => Promise<void>
+}) {
+  const [reason, setReason] = useState<RefusalReason>('not_wanted')
+  const [note, setNote] = useState('')
+
+  return (
+    <form
+      className={css.refuseForm}
+      aria-label="Refuse proposal"
+      onSubmit={(e) => {
+        e.preventDefault()
+        void onSubmit(reason, note)
+      }}
+    >
+      <fieldset>
+        <legend>Reason for refusal</legend>
+        {REFUSAL_REASONS.map((r) => (
+          <label key={r.value}>
+            <input
+              type="radio"
+              name={`${idPrefix}-reason`}
+              value={r.value}
+              checked={reason === r.value}
+              onChange={() => setReason(r.value)}
+            />
+            {r.label}
+          </label>
+        ))}
+      </fieldset>
+
+      <label className={css.noteLabel}>
+        Note (optional)
+        <input
+          type="text"
+          className={css.noteInput}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="Add a short note for your own record"
+        />
+      </label>
+
+      <div className={css.actions}>
+        <button type="submit" className={`${css.button} ${css.dangerButton}`} disabled={busy}>
+          Confirm refusal
+        </button>
+        <button type="button" className={css.button} disabled={busy} onClick={onCancel}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function ProposalCard({ proposal, registry }: { proposal: Proposal; registry: Registry | undefined }) {
+  const api = useApi()
+  const [busy, setBusy] = useState(false)
+  const [refusing, setRefusing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const facets = registry?.facets ?? []
+  // Capture the exact content_hash list shown on this card.
+  const shownHashes = proposal.items.map((item) => item.content_hash)
+
+  const title =
+    proposal.items.length === 1
+      ? itemTitle(proposal.items[0]!, registry)
+      : `${proposal.items.length} records — all or none`
+
+  async function onApprove() {
+    setBusy(true)
+    setError(null)
+    try {
+      await callWrite((key) => api.approveProposal(proposal.id, shownHashes, key))
+    } catch (e) {
+      setError(formatError(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onRefuse(reason: RefusalReason, note: string) {
+    setBusy(true)
+    setError(null)
+    try {
+      await callWrite((key) => api.refuseProposal(proposal.id, reason, note, key))
+      setRefusing(false)
+    } catch (e) {
+      setError(formatError(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <article className={css.card} data-testid={`proposal-card-${proposal.id}`}>
+      <div className={css.cardTop}>
+        <div className={css.cardTitleGroup}>
+          <div className={css.eyebrow}>RECORD CHANGE · {formatOrigin(proposal.origin, proposal.on_behalf_of)}</div>
+          <h3 className={css.cardTitle}>{title}</h3>
+          <p className={css.rationale}>{proposal.rationale}</p>
+        </div>
+        <div className={css.badges}>
+          <span className={css.badge}>
+            {proposal.items.length === 1 ? '1 item' : `${proposal.items.length} items`}
+          </span>
+        </div>
+      </div>
+
+      <div className={css.items}>
+        {proposal.items.map((item) => (
+          <div key={item.record_id} className={css.itemBox}>
+            <div className={css.itemHead}>
+              <span>{itemTitle(item, registry)}</span>
+              <span className={css.itemKind}>{kindLabel(item.kind, registry)}</span>
+            </div>
+            <div className={css.changes}>
+              {item.changes.map((c: FacetChange) => (
+                <div key={c.facet} className={css.changeRow}>
+                  <span className={css.facetName}>{facetLabel(c.facet, facets)}</span>
+                  <span className={css.oldVal}>{formatValue(c.old)}</span>
+                  <span className={css.arrow} aria-hidden="true">→</span>
+                  <span className={css.newVal}>{formatValue(c.new)}</span>
+                </div>
+              ))}
+              <div className={css.hashRow}>
+                <span className={css.hashLabel}>Content hash</span>
+                <code className={css.hashValue}>{item.content_hash}</code>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className={css.actions}>
+        <button
+          type="button"
+          className={`${css.button} ${css.primary}`}
+          disabled={busy}
+          onClick={() => void onApprove()}
+        >
+          {proposal.items.length > 1 ? `Approve all ${proposal.items.length}` : 'Approve'}
+        </button>
+        {!refusing ? (
+          <button
+            type="button"
+            className={`${css.button} ${css.dangerButton}`}
+            disabled={busy}
+            onClick={() => {
+              setError(null)
+              setRefusing(true)
+            }}
+          >
+            Refuse
+          </button>
+        ) : null}
+      </div>
+
+      {refusing ? (
+        <RefuseForm
+          idPrefix={`proposal-${proposal.id}`}
+          busy={busy}
+          onCancel={() => setRefusing(false)}
+          onSubmit={onRefuse}
+        />
+      ) : null}
+
+      {error ? <p role="alert" className={css.error}>{error}</p> : null}
+    </article>
+  )
+}
+
+function ActionParams({ action }: { action: ActionProposal }) {
+  const p = action.params
+  const rows: { label: string; value: ReactNode }[] = []
+
+  switch (action.action_type) {
+    case 'mail.reply':
+    case 'mail.new':
+    case 'mail.forward':
+    case 'mail.save_draft': {
+      const from = str(p.from_address).trim()
+      const to = strList(p.to)
+      const cc = strList(p.cc)
+      const subject = str(p.subject).trim()
+      const body = str(p.body)
+      rows.push({ label: 'From', value: from || '(missing)' })
+      rows.push({ label: 'To', value: to.length ? to.join(', ') : '(none)' })
+      if (cc.length) rows.push({ label: 'Cc', value: cc.join(', ') })
+      if (subject) rows.push({ label: 'Subject', value: subject })
+      rows.push({ label: 'Message', value: <span className={css.bodyPreview}>{body}</span> })
+      break
+    }
+    case 'mail.archive':
+    case 'mail.mark_read':
+    case 'mail.mark_unread':
+    case 'mail.trash':
+    case 'mail.delete_forever': {
+      rows.push({ label: 'Email', value: 'Selected email in Gmail' })
+      if (str(p.after_action_id)) {
+        rows.push({ label: 'Order', value: 'Waits for the linked filing action to finish first' })
+      }
+      break
+    }
+    case 'mail.label_add':
+    case 'mail.label_remove': {
+      rows.push({ label: 'Label', value: str(p.label) })
+      rows.push({ label: 'Email', value: 'Selected email in Gmail' })
+      break
+    }
+    case 'mail.trash_batch': {
+      const ids = strList(p.mail_ids)
+      rows.push({ label: 'Emails', value: `${ids.length} ${ids.length === 1 ? 'email' : 'emails'} in this exact list` })
+      rows.push({ label: 'Scope', value: 'Only these emails are moved; newly arrived mail is never swept in.' })
+      break
+    }
+    case 'mail.untrash_batch': {
+      const ids = strList(p.mail_ids)
+      rows.push({ label: 'Emails', value: `${ids.length} ${ids.length === 1 ? 'email' : 'emails'} to restore from Trash` })
+      break
+    }
+    case 'pdf.file': {
+      const pdf = formatPdfTarget(p)
+      rows.push({ label: 'Attachment', value: str(p.attachment_name) })
+      rows.push({ label: 'Target folder', value: pdf.folder })
+      rows.push({ label: 'File path', value: pdf.target })
+      if (p.password_protected === true) {
+        rows.push({ label: 'Password', value: 'Password-protected — unlocked on your Mac after approval' })
+      }
+      if (str(p.attachment_hash)) {
+        rows.push({ label: 'Attachment hash', value: <code className={css.hashValue}>{str(p.attachment_hash)}</code> })
+      }
+      break
+    }
+    case 'file.cleanup': {
+      const files = Array.isArray(p.files) ? p.files : []
+      rows.push({ label: 'Folder', value: str(p.folder) })
+      rows.push({
+        label: 'Files to delete',
+        value: (
+          <ul className={css.fileList}>
+            {files.map((f, idx) => {
+              const path = f && typeof f === 'object' ? str((f as Record<string, unknown>).path) : ''
+              return <li key={`${path}-${idx}`}>{path}</li>
+            })}
+          </ul>
+        ),
+      })
+      break
+    }
+    case 'agent.handoff': {
+      const doc = p.document === 'bank_statement' ? 'Bank statement' : p.document === 'invoice' ? 'Invoice' : str(p.document)
+      rows.push({ label: 'Document', value: doc })
+      rows.push({ label: 'Destination', value: 'Opens in your Agent project for Zoho import' })
+      break
+    }
+    case 'browser.open': {
+      rows.push({ label: 'Link', value: str(p.url) })
+      break
+    }
+    case 'email.send': {
+      const to = Array.isArray(p.to) ? strList(p.to).join(', ') : str(p.to)
+      rows.push({ label: 'To', value: to })
+      if (str(p.subject)) rows.push({ label: 'Subject', value: str(p.subject) })
+      if (str(p.body)) rows.push({ label: 'Message', value: <span className={css.bodyPreview}>{str(p.body)}</span> })
+      break
+    }
+    case 'archive.copy': {
+      rows.push({ label: 'Destination', value: str(p.destination) })
+      break
+    }
+    case 'trash.move': {
+      rows.push({ label: 'Target', value: str(p.destination) || 'Gmail Trash' })
+      break
+    }
+  }
+
+  return (
+    <dl className={css.params}>
+      {rows.map((r) => (
+        <div key={r.label} style={{ display: 'contents' }}>
+          <dt>{r.label}</dt>
+          <dd>{r.value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function ActionCard({ action, killSwitchOn }: { action: ActionProposal; killSwitchOn: boolean }) {
+  const api = useApi()
+  const [busy, setBusy] = useState(false)
+  const [refusing, setRefusing] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  // Capture the exact action_hash shown on this card.
+  const shownHash = action.action_hash
+  const isDeleteForever = action.action_type === 'mail.delete_forever'
+  const isTrash = TRASH_TYPES.has(action.action_type)
+  const sendAsBlocked = hasSendAsProblem(action)
+  const approveDisabled = busy || killSwitchOn || sendAsBlocked
+
+  async function onApprove() {
+    setBusy(true)
+    setError(null)
+    try {
+      await callWrite((key) => api.approveAction(action.id, shownHash, key))
+    } catch (e) {
+      setError(formatError(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function onRefuse(reason: RefusalReason, note: string) {
+    setBusy(true)
+    setError(null)
+    try {
+      await callWrite((key) => api.refuseAction(action.id, reason, note, key))
+      setRefusing(false)
+    } catch (e) {
+      setError(formatError(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <article
+      className={`${css.card} ${isDeleteForever ? css.cardDanger : ''}`}
+      data-testid={`action-card-${action.id}`}
+      data-action-type={action.action_type}
+    >
+      <div className={css.cardTop}>
+        <div className={css.cardTitleGroup}>
+          <div className={css.eyebrow}>OUTSIDE ACTION · {formatOrigin(action.origin, action.on_behalf_of)}</div>
+          <h3 className={css.cardTitle}>{ACTION_LABELS[action.action_type]}</h3>
+          <p className={css.rationale}>{action.rationale}</p>
+        </div>
+        <div className={css.badges}>
+          {isTrash ? <span className={`${css.badge} ${css.badgeOk}`}>Recoverable</span> : null}
+          {isDeleteForever ? <span className={`${css.badge} ${css.badgeDanger}`}>Permanent</span> : null}
+          {killSwitchOn ? <span className={`${css.badge} ${css.badgeDanger}`}>Blocked by kill switch</span> : null}
+        </div>
+      </div>
+
+      {isTrash ? (
+        <div className={`${css.notice} ${css.noticeOk}`}>
+          Recoverable in Gmail Trash (kept for 30 days).
+        </div>
+      ) : null}
+
+      {isDeleteForever ? (
+        <div className={`${css.notice} ${css.noticeDanger}`}>
+          Permanent — cannot be undone. Not recoverable. Delete forever is always approved one email at a time.
+        </div>
+      ) : null}
+
+      {sendAsBlocked ? (
+        <div role="alert" className={`${css.notice} ${css.noticeDanger}`} data-testid="send-as-warning">
+          Send-as warning: the From address is missing or not verified in Gmail&apos;s send-as list. Set it up in Gmail
+          and try again, or switch this message to your personal address in a new proposal.
+        </div>
+      ) : null}
+
+      <ActionParams action={action} />
+
+      <div className={css.hashRow}>
+        <span className={css.hashLabel}>Action hash</span>
+        <code className={css.hashValue}>{shownHash}</code>
+      </div>
+
+      <div className={css.actions}>
+        <button
+          type="button"
+          className={`${css.button} ${isDeleteForever ? css.dangerButton : css.primary}`}
+          disabled={approveDisabled}
+          onClick={() => void onApprove()}
+        >
+          {isDeleteForever ? 'Approve permanent delete' : 'Approve'}
+        </button>
+        {!refusing ? (
+          <button
+            type="button"
+            className={`${css.button} ${css.dangerButton}`}
+            disabled={busy}
+            onClick={() => {
+              setError(null)
+              setRefusing(true)
+            }}
+          >
+            Refuse
+          </button>
+        ) : null}
+      </div>
+
+      {refusing ? (
+        <RefuseForm
+          idPrefix={`action-${action.id}`}
+          busy={busy}
+          onCancel={() => setRefusing(false)}
+          onSubmit={onRefuse}
+        />
+      ) : null}
+
+      {error ? <p role="alert" className={css.error}>{error}</p> : null}
+    </article>
+  )
+}

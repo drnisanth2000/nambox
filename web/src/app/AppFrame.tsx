@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Approvals } from '../screens/Approvals/Approvals'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Placeholder } from '../screens/Placeholder'
 import { Sidebar } from './Sidebar'
@@ -33,11 +34,11 @@ function Screen({ route }: { route: string }) {
       return <Placeholder name="Outbox" />
     case '/settings':
       return <Placeholder name="Settings" />
-    // First-release screens (A7). Each is filled in by its own ticket (E3, E5, E6, E8); E2 built the Inbox.
+    // First-release screens (A7). Each is filled in by its own ticket (E5, E6, E8); E2 built Inbox, E3 built Approvals.
     case '/inbox':
       return <Inbox />
     case '/approvals':
-      return <Placeholder name="Approvals" />
+      return <Approvals />
     case '/cleanup':
       return <Placeholder name="Clean-up" />
     case '/rules':

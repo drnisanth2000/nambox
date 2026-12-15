@@ -182,12 +182,11 @@ describe('server only (A3)', () => {
     for (let i = 0; i < 5; i += 1) {
       const m1 = await h.api.getRecord(h.id('matter-1'));
       const m2 = await h.api.getRecord(h.id('matter-2'));
-      const nextStage = i % 2 === 0 ? 'sent' : 'signed';
       const pA = await h.api.createProposal({
         origin: 'agent', rationale: 'forward',
         items: [
-          { record_id: m1.id, base_version_id: m1.current.id, set: { stage: nextStage } },
-          { record_id: m2.id, base_version_id: m2.current.id, set: { stage: nextStage } },
+          { record_id: m1.id, base_version_id: m1.current.id, set: { next_step: `forward-${i}` } },
+          { record_id: m2.id, base_version_id: m2.current.id, set: { next_step: `forward-${i}` } },
         ],
       }, `rev-a-${i}`);
       const results = await Promise.allSettled([
@@ -195,8 +194,8 @@ describe('server only (A3)', () => {
         h.api.createProposal({
           origin: 'agent', rationale: 'reverse',
           items: [
-            { record_id: m2.id, base_version_id: m2.current.id, set: { next_step: `step-${i}` } },
-            { record_id: m1.id, base_version_id: m1.current.id, set: { next_step: `step-${i}` } },
+            { record_id: m2.id, base_version_id: m2.current.id, set: { next_step: `reverse-${i}` } },
+            { record_id: m1.id, base_version_id: m1.current.id, set: { next_step: `reverse-${i}` } },
           ],
         }, `rev-create-${i}`),
       ]);

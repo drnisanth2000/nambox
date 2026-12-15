@@ -176,4 +176,33 @@ describe('server only (A3)', () => {
       expect((results[1] as PromiseFulfilledResult<{ outcome: string | null }>).value.outcome).toBe('committed');
     }
   });
+
+  it('creating and approving proposals with opposite item orders: both answer, never a deadlock', async () => {
+    const h = await make();
+    for (let i = 0; i < 5; i += 1) {
+      const m1 = await h.api.getRecord(h.id('matter-1'));
+      const m2 = await h.api.getRecord(h.id('matter-2'));
+      const nextStage = i % 2 === 0 ? 'sent' : 'signed';
+      const pA = await h.api.createProposal({
+        origin: 'agent', rationale: 'forward',
+        items: [
+          { record_id: m1.id, base_version_id: m1.current.id, set: { stage: nextStage } },
+          { record_id: m2.id, base_version_id: m2.current.id, set: { stage: nextStage } },
+        ],
+      }, `rev-a-${i}`);
+      const results = await Promise.allSettled([
+        h.api.approveProposal(pA.id, pA.items.map((x) => x.content_hash), `rev-approve-${i}`),
+        h.api.createProposal({
+          origin: 'agent', rationale: 'reverse',
+          items: [
+            { record_id: m2.id, base_version_id: m2.current.id, set: { next_step: `step-${i}` } },
+            { record_id: m1.id, base_version_id: m1.current.id, set: { next_step: `step-${i}` } },
+          ],
+        }, `rev-create-${i}`),
+      ]);
+      for (const r of results) {
+        if (r.status === 'rejected') expect(r.reason).toBeInstanceOf(ApiError);
+      }
+    }
+  });
 });

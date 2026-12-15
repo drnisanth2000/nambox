@@ -337,13 +337,21 @@ export class ServerApi implements NamBoxApi {
           throw new ApiError(422, 'phi_not_stored', 'This field cannot be saved yet', { facet: present });
         }
       }
-      // The builder read a snapshot; a record that moved while it hashed is record_moved, as in the stand-in.
+      // The builder read a snapshot; lock in the same sorted ID order as _commit so concurrent
+      // creation and approval over the same records in opposite item orders cannot deadlock.
+      const checkIds = [...new Set(proposal.items.filter((i) => i.base_version_id !== null).map((i) => i.record_id))].sort();
+      const currentByRecord = new Map<string, string>();
+      if (checkIds.length > 0) {
+        for (const row of await tx<{ id: string; current_version_id: string }[]>`
+          SELECT id, current_version_id FROM records WHERE id = ANY(${checkIds}::uuid[]) ORDER BY id FOR SHARE`) {
+          currentByRecord.set(row.id, row.current_version_id);
+        }
+      }
       for (const item of proposal.items) {
         if (item.base_version_id === null) continue;
-        const [now] = await tx<RecordRow[]>`
-          SELECT id, kind, current_version_id FROM records WHERE id = ${item.record_id} FOR SHARE`;
-        if (now && now.current_version_id !== item.base_version_id) {
-          const [cur] = await this._versionRows(tx, { versionId: now.current_version_id });
+        const currentId = currentByRecord.get(item.record_id);
+        if (currentId && currentId !== item.base_version_id) {
+          const [cur] = await this._versionRows(tx, { versionId: currentId });
           throw new ApiError(409, 'record_moved', 'This record has a newer version', {
             record_id: item.record_id,
             current: { current_version_id: cur!.id, current_content_hash: cur!.content_hash },

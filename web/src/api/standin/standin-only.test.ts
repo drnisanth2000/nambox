@@ -1,5 +1,5 @@
 // Stand-in behaviour that is not part of the contract: its store and its network simulation.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fixedClock } from '../clock';
 import { ApiError } from '../errors';
 import { StandInApi } from './StandInApi';
@@ -32,13 +32,29 @@ describe('stand-in only', () => {
   });
 
   it('a key still running refuses a different method, and the first call finishes untouched', async () => {
-    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z'), latencyMs: 20 });
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
     const rec = await api.getRecord('matter-1');
+    let markEntered!: () => void;
+    const entered = new Promise<void>((r) => { markEntered = r; });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const realDigest = crypto.subtle.digest.bind(crypto.subtle);
+    const spy = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (alg, data) => {
+      markEntered();
+      await gate;
+      return realDigest(alg, data);
+    });
     const first = api.createProposal({
       origin: 'agent', rationale: 'x', items: [{ record_id: 'matter-1', base_version_id: rec.current.id, set: { stage: 'sent' } }],
     }, 'shared');
-    const err = await rejection(api.setKillSwitch(true, 'shared'));
-    expect(err.code).toBe('key_reused');
+    try {
+      await entered;
+      const err = await rejection(api.setKillSwitch(true, 'shared'));
+      expect(err.code).toBe('key_reused');
+    } finally {
+      release();
+      spy.mockRestore();
+    }
     expect((await first).state).toBe('pending');
     expect((await api.getKillSwitch()).on).toBe(false);
   });

@@ -1,0 +1,192 @@
+// B1, mail import (design §3): the unread mail first, then everything new. Reading never changes
+// Gmail (folders open read-only). Each mail becomes a record with versions, written with source
+// `import` (decision 239); a mail already in NamBox is recognised by its Message-ID, so a second run,
+// a move to another folder or a Gmail renumbering (UIDVALIDITY) makes no duplicate.
+//
+// Patient mail is stored only as encrypted `phi` (design, "Patient mail storage"), and that storage
+// does not exist yet (C4). Until it does, a mail the gate does not call ordinary — patient, unsure,
+// or a gate that failed — is held: its record keeps only where it sits in Gmail, never its sender,
+// subject or text.
+import type { Sql, TransactionSql } from 'postgres';
+import type { Json } from '../../db/canonical.js';
+import { createRecord, type VersionContent } from '../../db/records.js';
+import { withTenant } from '../../db/tenant.js';
+import type { FolderState, MailClient } from './client.js';
+import { parseMail, type ParsedMail } from './parse.js';
+
+export type GateVerdict = 'ordinary' | 'patient' | 'unsure';
+/** C1's gate. Anything but 'ordinary', or an error, holds the mail. */
+export type Gate = (mail: ParsedMail) => GateVerdict | Promise<GateVerdict>;
+
+export interface ImportReport {
+  imported: number;
+  /** Already in NamBox: same Message-ID. */
+  alreadyHad: number;
+  /** Recorded without content until encrypted storage exists. */
+  held: number;
+  /** Could not be read or saved; tried again next run. */
+  failed: number;
+}
+
+export interface MailImporterOptions {
+  sql: Sql;
+  tenantId: string;
+  client: MailClient;
+  gate: Gate;
+  folder?: string;
+  /** Mails fetched per round trip. */
+  batchSize?: number;
+  now?: () => Date;
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+const IMPORTER = { id: null, kind: 'system' } as const;
+
+interface Location {
+  folder: string;
+  uid: number;
+  uid_validity: string;
+}
+
+export class MailImporter {
+  private readonly folder: string;
+  private readonly batchSize: number;
+  private readonly now: () => Date;
+
+  constructor(private readonly o: MailImporterOptions) {
+    this.folder = o.folder ?? 'INBOX';
+    this.batchSize = o.batchSize ?? 50;
+    this.now = o.now ?? (() => new Date());
+  }
+
+  /** Step one: every mail still unread in Gmail. */
+  async importUnread(): Promise<ImportReport> {
+    return this.run((folder) => folder.unreadUids());
+  }
+
+  /** Step two, and every run after: mail that arrived since the last import. */
+  async importNew(): Promise<ImportReport> {
+    return this.run(async (folder) => {
+      const lastUid = await this.lastUid(folder.state);
+      if (lastUid !== null) return folder.uidsFrom(lastUid + 1);
+      // Renumbered by Gmail, or nothing imported here yet: look back from the last import, by day.
+      // The Message-ID check drops what is already in NamBox.
+      const last = await this.lastImportAt();
+      const since = new Date((last ?? this.now()).getTime() - DAY);
+      return folder.uidsSince(since);
+    });
+  }
+
+  private async run(pick: (folder: Awaited<ReturnType<MailClient['openReadOnly']>>) => Promise<number[]>) {
+    const report: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
+    const folder = await this.o.client.openReadOnly(this.folder);
+    try {
+      const uids = await pick(folder);
+      for (let i = 0; i < uids.length; i += this.batchSize) {
+        const batch = uids.slice(i, i + this.batchSize);
+        let seen = 0;
+        for await (const fetched of folder.fetch(batch)) {
+          seen += 1;
+          const at: Location = { folder: this.folder, uid: fetched.uid, uid_validity: folder.state.uidValidity };
+          try {
+            report[await this.importOne(fetched.source, at)] += 1;
+          } catch {
+            report.failed += 1; // no detail: an error here may quote the mail
+          }
+        }
+        report.failed += Math.max(0, batch.length - seen); // gone from Gmail between search and fetch
+      }
+    } finally {
+      await folder.close();
+    }
+    return report;
+  }
+
+  private async importOne(source: Buffer, at: Location): Promise<'imported' | 'alreadyHad' | 'held'> {
+    const mail = await parseMail(source);
+    let verdict: GateVerdict;
+    try {
+      verdict = await this.o.gate(mail);
+    } catch {
+      verdict = 'unsure';
+    }
+    const held = verdict !== 'ordinary';
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      // Two imports of one mail at once would both see it missing; one waits for the other.
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.o.tenantId + mail.messageKey}, 0))`;
+      if (await this.has(tx, mail.messageKey)) return 'alreadyHad' as const;
+      await createRecord(tx, this.o.tenantId, {
+        kind: 'mail',
+        content: held ? heldContent(mail, at, verdict) : mailContent(mail, at),
+        actor: IMPORTER,
+        source: 'import',
+        action: 'mail.import',
+      });
+      return held ? ('held' as const) : ('imported' as const);
+    });
+  }
+
+  private async has(tx: TransactionSql, messageKey: string): Promise<boolean> {
+    const rows = await tx`
+      SELECT 1 FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = 'mail' AND v.fields->'gmail'->>'message_key' = ${messageKey}
+      LIMIT 1`;
+    return rows.length > 0;
+  }
+
+  private async lastUid(state: FolderState): Promise<number | null> {
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const [row] = await tx<{ last: number | null }[]>`
+        SELECT max((v.fields->'gmail'->>'uid')::bigint)::int AS last
+        FROM records r JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.kind = 'mail' AND v.fields->'gmail'->>'folder' = ${this.folder}
+          AND v.fields->'gmail'->>'uid_validity' = ${state.uidValidity}`;
+      return row?.last ?? null;
+    });
+  }
+
+  private async lastImportAt(): Promise<Date | null> {
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const [row] = await tx<{ last: Date | null }[]>`
+        SELECT max(r.created_at) AS last
+        FROM records r JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.kind = 'mail' AND v.fields->'gmail'->>'folder' = ${this.folder}`;
+      return row?.last ?? null;
+    });
+  }
+}
+
+function gmail(mail: ParsedMail, at: Location): Json {
+  return { message_key: mail.messageKey, folder: at.folder, uid: at.uid, uid_validity: at.uid_validity };
+}
+
+function mailContent(mail: ParsedMail, at: Location): VersionContent {
+  return {
+    fields: {
+      title: mail.subject || '(no subject)',
+      sender: mail.from,
+      to: mail.to,
+      sent_at: mail.sentAt,
+      attachments: mail.attachments.map((a) => ({ name: a.name, size: a.size, type: a.type })),
+      workspace_tags: [],
+      gmail: gmail(mail, at),
+    },
+    body: mail.text,
+    // Stored files only; an attachment is a name in `fields` until it is filed.
+    attachments: [],
+    trashed: false,
+  };
+}
+
+function heldContent(mail: ParsedMail, at: Location, verdict: GateVerdict): VersionContent {
+  return {
+    fields: {
+      title: 'Held: possible patient mail',
+      held: verdict === 'patient' ? 'patient' : 'unsure',
+      gmail: gmail(mail, at),
+    },
+    body: '',
+    attachments: [],
+    trashed: false,
+  };
+}

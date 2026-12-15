@@ -9,7 +9,7 @@ export interface StoredRecord { id: string; kind: string; current_version_id: st
 export interface StudyEntry { mail_id: string; in_study: boolean; blind: boolean;
   left_source: 'rules' | 'ai'; rules_choice: MailChoice; ai_choice: MailChoice; decided: MailChoice | null }
 
-export type IdempotencyEntry = { ok: true; value: unknown } | { ok: false; error: unknown };
+export type IdempotencyEntry = { method: string } & ({ ok: true; value: unknown } | { ok: false; error: unknown });
 
 /** Plain data in Maps, so the write methods in Tasks 4 and 5 add to it without reshaping it. */
 export interface Store {

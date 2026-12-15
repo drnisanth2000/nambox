@@ -113,13 +113,14 @@ describe('Inbox', () => {
   })
 
   it('once a choice is saved its buttons do not come back while the card reloads', async () => {
+    // After the first load of mail-2's card, every reload never finishes: only the write's own answer
+    // can show the result. The count lives outside the trap, so it survives each property lookup.
+    let mail2Loads = 0
     await renderInbox(undefined, { wrap: (api) => new Proxy(api, {
       get(target, prop, receiver) {
         const v = Reflect.get(target, prop, receiver) as unknown
         if (prop !== 'getStudyCard' || typeof v !== 'function') return typeof v === 'function' ? v.bind(target) : v
-        // After the first load, the reload never finishes: only the write's own answer can show the result.
-        let calls = 0
-        return (id: string) => (++calls > 1 && id === 'mail-2' ? new Promise(() => {}) : target.getStudyCard(id))
+        return (id: string) => (id === 'mail-2' && ++mail2Loads > 1 ? new Promise(() => {}) : target.getStudyCard(id))
       },
     }) })
     open('Timetable change')
@@ -127,6 +128,7 @@ describe('Inbox', () => {
     fireEvent.click(within(left).getByRole('button', { name: 'Choose Suggestion 1' }))
     expect(await screen.findByText('Only the AI matched your choice.')).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Choose Suggestion/ })).toBeNull()
+    expect(mail2Loads).toBeGreaterThan(1)
   })
 
   it('a workspace whose key is "all" is still its own view', async () => {

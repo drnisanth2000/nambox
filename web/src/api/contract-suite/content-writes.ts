@@ -40,6 +40,25 @@ export function contentWritesSuite(make: MakeHarness): void {
       expect(p.items[0]!.changes.map((c) => c.facet)).toEqual(['stage']);
     });
 
+    it('a request key replays only the method that first used it', async () => {
+      const { api } = await makeApi();
+      const p = await stageIntent(api, id('matter-1'), 'sent', 'k-reuse');
+      const err = await rejection(api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'k-reuse'));
+      expect(err.status).toBe(422);
+      expect(err.code).toBe('key_reused');
+      expect((await api.listProposals()).find((x) => x.id === p.id)!.state).toBe('pending');
+    });
+
+    it('refuses an empty or overlong request key', async () => {
+      const { api } = await makeApi();
+      for (const key of ['', 'k'.repeat(201)]) {
+        const err = await rejection(stageIntent(api, id('matter-1'), 'sent', key));
+        expect(err.status).toBe(422);
+        expect(err.code).toBe('invalid_key');
+      }
+      await stageIntent(api, id('matter-1'), 'sent', 'k'.repeat(200));
+    });
+
     it('refuses a no-op at build', async () => {
       const { api } = await makeApi();
       const rec = await api.getRecord(id('matter-1'));

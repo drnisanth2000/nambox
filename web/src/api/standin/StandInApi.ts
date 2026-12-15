@@ -7,7 +7,7 @@ import type {
 import { checkActionParams, isForbiddenFolder } from '../core/actions';
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS, WRITE_METHODS } from '../contract';
-import { ApiError, NetworkError } from '../errors';
+import { ApiError, checkIdempotencyKey, keyReused, NetworkError } from '../errors';
 import { actionHash, canonicalJson, sha256Hex } from '../hash';
 import { buildProposal, type BuildContext } from '../core/builder';
 import { buildFixtures } from './fixtures';
@@ -142,8 +142,14 @@ export class StandInApi implements NamBoxApi {
   private readonly inFlight = new Map<string, Promise<unknown>>();
 
   /** Looks the key up first; stores the outcome (value or ApiError) before returning or throwing it. */
-  private _idempotent<T>(key: string, run: () => Promise<T>): Promise<T> {
+  private _idempotent<T>(key: string, method: string, run: () => Promise<T>): Promise<T> {
+    try {
+      checkIdempotencyKey(key);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     const seen = this.store.idempotency.get(key);
+    if (seen && seen.method !== method) return Promise.reject(keyReused());
     if (seen) {
       return seen.ok ? Promise.resolve(structuredClone(seen.value) as T) : Promise.reject(seen.error);
     }
@@ -152,10 +158,10 @@ export class StandInApi implements NamBoxApi {
     const p = (async () => {
       try {
         const value = await run();
-        this.store.idempotency.set(key, { ok: true, value: structuredClone(value) });
+        this.store.idempotency.set(key, { method, ok: true, value: structuredClone(value) });
         return value;
       } catch (e) {
-        if (e instanceof ApiError) this.store.idempotency.set(key, { ok: false, error: e });
+        if (e instanceof ApiError) this.store.idempotency.set(key, { method, ok: false, error: e });
         throw e;
       } finally {
         this.inFlight.delete(key);
@@ -196,7 +202,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async createProposal(intent: ProposalIntent, key: string): Promise<Proposal> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'createProposal', async () => {
       if (intent.origin === 'owner_edit') {
         // PROVISIONAL: owner_edit refusal in createProposal, 11.8 names no code (422 origin_not_allowed)
         throw new ApiError(422, 'origin_not_allowed', 'Only an owner edit may use this origin');
@@ -321,14 +327,14 @@ export class StandInApi implements NamBoxApi {
   }
 
   async approveProposal(id: string, shownContentHashes: string[], key: string): Promise<Version[]> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'approveProposal', async () => {
       const auditHash = await this._decisionHash(this._proposalOf(id));
       return structuredClone(this._commit(id, shownContentHashes, auditHash));
     });
   }
 
   async refuseProposal(id: string, reason: RefusalReason, note: string, key: string): Promise<Proposal> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'refuseProposal', async () => {
       const p = this._proposalOf(id);
       const auditHash = await this._decisionHash(p);
       if (p.state !== 'pending') {
@@ -350,7 +356,7 @@ export class StandInApi implements NamBoxApi {
 
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
-    return this._idempotent(key, () => this._ownerEdit(id, baseVersionId, baseContentHash, intent));
+    return this._idempotent(key, 'editRecord', () => this._ownerEdit(id, baseVersionId, baseContentHash, intent));
   }
 
   /** An owner edit: built and committed in one step (158). */
@@ -390,7 +396,7 @@ export class StandInApi implements NamBoxApi {
     aboutRecordId: string | null, key: string): Promise<ActionProposal>;
   async createActionProposal(actionType: ActionType, params: object, rationale: string,
     aboutRecordId: string | null, key: string): Promise<ActionProposal> {
-    return this._idempotent(key, () =>
+    return this._idempotent(key, 'createActionProposal', () =>
       this._newAction(actionType, params as Record<string, unknown>, rationale, aboutRecordId));
   }
 
@@ -414,7 +420,7 @@ export class StandInApi implements NamBoxApi {
 
   /** Check order: kill switch, state, expiry, shown hash. An approved action writes no version, ever. */
   async approveAction(id: string, shownActionHash: string, key: string): Promise<ActionProposal> {
-    return this._idempotent(key, async () => this._approveAction(id, shownActionHash));
+    return this._idempotent(key, 'approveAction', async () => this._approveAction(id, shownActionHash));
   }
 
   private _approveAction(id: string, shownActionHash: string): ActionProposal {
@@ -500,7 +506,7 @@ export class StandInApi implements NamBoxApi {
 
   /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
   async refuseAction(id: string, reason: RefusalReason, note: string, key: string): Promise<ActionProposal> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'refuseAction', async () => {
       this._settleExpired();
       const a = this._actionOf(id);
       if (a.state !== 'pending') {
@@ -522,7 +528,7 @@ export class StandInApi implements NamBoxApi {
 
   // PROVISIONAL: kill-switch methods (178)
   async setKillSwitch(on: boolean, key: string): Promise<KillSwitchState> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'setKillSwitch', async () => {
       if (this.store.killSwitch.on !== on) {
         this.store.killSwitch = { on, changed_at: this.clock.now().toISOString() };
         // PROVISIONAL: audit action names kill_switch.on and kill_switch.off (178)
@@ -564,7 +570,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async createRule(input: RuleInput, key: string): Promise<Rule> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'createRule', async () => {
       this._checkRule(input);
       const rule: Rule = { id: newId(this.store, 'rule'), name: input.name, source: 'owner', enabled: true,
         when: structuredClone(input.when), then: structuredClone(input.then), created_at: this.clock.now().toISOString() };
@@ -575,7 +581,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async editRule(id: string, patch: RulePatch, key: string): Promise<Rule> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'editRule', async () => {
       const rule = this._ruleOf(id);
       const next: Rule = { ...rule, ...structuredClone(patch) };
       this._checkRule(next);
@@ -586,7 +592,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async removeRule(id: string, key: string): Promise<void> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'removeRule', async () => {
       this._ruleOf(id);
       this.store.rules.delete(id);
       this._record({ action: 'rule.delete', outcome: 'committed' });
@@ -618,7 +624,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async decideStudyMail(mailId: string, choice: MailChoice, key: string): Promise<StudyCard> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'decideStudyMail', async () => {
       this._view(mailId);
       const e = this.store.study.get(mailId);
       if (!e || !e.in_study) throw new ApiError(422, 'invalid_params', 'This mail is not in the study');
@@ -635,7 +641,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async resolveDecodeMismatch(id: string, resolution: DecodeResolution, key: string): Promise<DecodeMismatch> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'resolveDecodeMismatch', async () => {
       const d = this.store.decodeMismatches.get(id);
       if (!d) throw new ApiError(404, 'not_found', 'No such answer to check');
       if (d.state !== 'open') throw new ApiError(409, 'proposal_not_pending', 'This answer was already checked');
@@ -663,7 +669,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async changeBudgetLimit(budget: BudgetName, limitUsd: number, key: string): Promise<Budgets> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'changeBudgetLimit', async () => {
       if (budget !== 'ordinary' && budget !== 'study') throw new ApiError(422, 'invalid_params', 'No such budget');
       if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || limitUsd <= 0) {
         throw new ApiError(422, 'invalid_params', 'A budget is an amount above zero');
@@ -690,7 +696,7 @@ export class StandInApi implements NamBoxApi {
 
   /** Only the budget asked about changes; the other keeps running (222, 223). */
   async answerBudgetQuestion(budget: BudgetName, answer: BudgetAnswer, key: string): Promise<Budgets> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'answerBudgetQuestion', async () => {
       const b = this.store.budgets;
       const asked = b.questions.findIndex((q) => q.budget === budget);
       if (asked < 0) throw new ApiError(409, 'proposal_not_pending', 'There is no open question about this budget');
@@ -719,7 +725,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async submitSetup(input: SetupInput, key: string): Promise<SetupState> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'submitSetup', async () => {
       const names = input.workspaces.map((w) => w.name.trim());
       if (names.some((n) => n === '') || new Set(names).size !== names.length) {
         throw new ApiError(422, 'invalid_params', 'Each workspace needs its own name');
@@ -784,7 +790,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async finishSetup(key: string): Promise<SetupState> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'finishSetup', async () => {
       if (this.store.setup.workspaces.length === 0) {
         throw new ApiError(422, 'setup_incomplete', 'Add at least one workspace first');
       }
@@ -799,7 +805,7 @@ export class StandInApi implements NamBoxApi {
   }
 
   async revokeDevice(id: string, key: string): Promise<Device> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'revokeDevice', async () => {
       const d = this.store.devices.get(id);
       if (!d) throw new ApiError(404, 'not_found', 'No such device');
       if (d.revoked_at !== null) throw new ApiError(409, 'already_revoked', 'This device was already revoked');
@@ -815,7 +821,7 @@ export class StandInApi implements NamBoxApi {
    */
   async tagMail(recordId: string, baseVersionId: string, baseContentHash: string, tags: string[],
     key: string): Promise<TagClickResult> {
-    return this._idempotent(key, async () => {
+    return this._idempotent(key, 'tagMail', async () => {
       const view = this._view(recordId);
       if (view.kind !== 'mail') throw new ApiError(422, 'invalid_params', 'Only mail carries workspace tags');
       const base = this.store.versions.get(baseVersionId);

@@ -32,6 +32,9 @@ CREATE TABLE proposals (
 --> statement-breakpoint
 CREATE INDEX proposals_tenant_created ON proposals (tenant_id, created_at);
 --> statement-breakpoint
+-- The waiting list and the expiry sweep read pending proposals by expiry.
+CREATE INDEX proposals_tenant_state_expires ON proposals (tenant_id, state, expires_at);
+--> statement-breakpoint
 
 CREATE TABLE action_proposals (
   id              uuid PRIMARY KEY,
@@ -54,7 +57,9 @@ CREATE TABLE action_proposals (
   UNIQUE (id, tenant_id),
   CHECK ((state = 'pending') = (decided_at IS NULL)),
   -- an outcome only after approval: nothing runs that the owner did not approve
-  CHECK (outcome IS NULL OR state = 'approved')
+  CHECK (outcome IS NULL OR state = 'approved'),
+  -- a receipt comes with its outcome, never alone
+  CHECK ((outcome IS NULL) = (receipt IS NULL))
 );
 --> statement-breakpoint
 ALTER TABLE action_proposals
@@ -64,6 +69,11 @@ ALTER TABLE action_proposals
 CREATE INDEX action_proposals_tenant_created ON action_proposals (tenant_id, created_at);
 --> statement-breakpoint
 CREATE INDEX action_proposals_about ON action_proposals (about_record_id, tenant_id);
+--> statement-breakpoint
+-- The expiry sweep reads by state; an action that waits on another is found by that other's id.
+CREATE INDEX action_proposals_tenant_state ON action_proposals (tenant_id, state, expires_at);
+--> statement-breakpoint
+CREATE INDEX action_proposals_after ON action_proposals (tenant_id, (params ->> 'after_action_id'));
 --> statement-breakpoint
 
 -- One stored outcome per idempotency key, value or refusal: a retry with the
@@ -101,6 +111,9 @@ BEGIN
   IF OLD.state <> 'pending' THEN
     RAISE EXCEPTION 'a decided proposal does not change' USING ERRCODE = 'insufficient_privilege';
   END IF;
+  IF NEW.state = 'pending' THEN
+    RAISE EXCEPTION 'a pending proposal changes only by being decided' USING ERRCODE = 'insufficient_privilege';
+  END IF;
   IF (to_jsonb(NEW) - 'state' - 'decided_at' - 'owner_note')
      IS DISTINCT FROM (to_jsonb(OLD) - 'state' - 'decided_at' - 'owner_note') THEN
     RAISE EXCEPTION 'only the decision of a proposal changes' USING ERRCODE = 'insufficient_privilege';
@@ -122,6 +135,9 @@ BEGIN
      IS DISTINCT FROM (to_jsonb(OLD) - 'state' - 'decided_at' - 'owner_note' - 'outcome' - 'receipt') THEN
     RAISE EXCEPTION 'only the decision and outcome of an action change'
       USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  IF OLD.state = 'pending' AND NEW.state = 'pending' THEN
+    RAISE EXCEPTION 'a pending action changes only by being decided' USING ERRCODE = 'insufficient_privilege';
   END IF;
   IF OLD.state <> 'pending' AND (NEW.state, NEW.decided_at, NEW.owner_note)
        IS DISTINCT FROM (OLD.state, OLD.decided_at, OLD.owner_note) THEN

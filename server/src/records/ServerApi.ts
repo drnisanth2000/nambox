@@ -9,7 +9,7 @@ import type {
   RefusalReason, Registry, Version,
 } from '../../../web/src/api/contract.js';
 import type { Clock } from '../../../web/src/api/clock.js';
-import { ApiError } from '../../../web/src/api/errors.js';
+import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/errors.js';
 import { actionHash, canonicalJson, sha256Hex } from '../../../web/src/api/hash.js';
 import { buildProposal, type BuildContext } from '../../../web/src/api/core/builder.js';
 import { runQuery } from '../../../web/src/api/core/query.js';
@@ -265,10 +265,12 @@ export class ServerApi implements NamBoxApi {
    * with whatever it recorded, such as its audit event; any other error rolls everything back.
    */
   private async _idempotent<T>(key: string, method: string, run: (tx: TransactionSql) => Promise<T>): Promise<T> {
+    checkIdempotencyKey(key);
     const outcome = await this.tx(async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.tenantId}:${key}`}, 0))`;
       const [seen] = await tx<{ ok: boolean; response: { method: string; value?: unknown; error?: StoredError } }[]>`
         SELECT ok, response FROM idempotency_keys WHERE key = ${key}`;
+      if (seen && seen.response.method !== method) throw keyReused();
       if (seen) return seen;
       let stored: { ok: boolean; response: { method: string; value?: unknown; error?: StoredError } };
       try {
@@ -489,6 +491,9 @@ export class ServerApi implements NamBoxApi {
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
     return this._idempotent(key, 'editRecord', async (tx) => {
+      // Take the write lock first: _build's share lock followed by _commit's update lock would let two
+      // edits of one record deadlock, each holding a share lock the other needs to upgrade.
+      if (isUuid(id)) await tx`SELECT id FROM records WHERE id = ${id} FOR UPDATE`;
       const rec = await this._record(tx, id);
       const [base] = isUuid(baseVersionId) ? await this._versionRows(tx, { versionId: baseVersionId }) : [];
       if (rec && base && base.record_id === id && rec.current_version_id !== baseVersionId) {

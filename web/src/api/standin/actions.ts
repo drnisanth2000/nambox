@@ -41,8 +41,13 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') } },
 };
 
-/** A folder NamBox may never file into (design §7). */
-const FORBIDDEN_FOLDER = /(^|\/)(Downloads|Desktop)(\/|$)/;
+/**
+ * A folder NamBox may never file into (design §7): Downloads or the Desktop, in any letter case
+ * (Mac disks ignore case), and any path with a ".." step, which could climb back into them.
+ */
+export function isForbiddenFolder(path: string): boolean {
+  return path.split(/[\\/]/).some((step) => step === '..' || /^(downloads|desktop)$/i.test(step));
+}
 
 function invalid(message: string): ApiError {
   return new ApiError(422, 'invalid_params', message);
@@ -66,7 +71,7 @@ export function checkActionParams(type: ActionType, params: Params): Params {
     if (Object.hasOwn(params, key) && !check(params[key])) throw invalid(`"${key}" is not valid`);
   }
   if (type === 'pdf.file') {
-    if (FORBIDDEN_FOLDER.test(params.folder as string)) throw invalid('PDFs are never filed into Downloads or the Desktop');
+    if (isForbiddenFolder(params.folder as string)) throw invalid('PDFs are never filed into Downloads or the Desktop');
     if (params.password_protected === false && params.file_name === null) {
       throw invalid('A PDF without a password is approved with its full file name');
     }

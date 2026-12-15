@@ -4,7 +4,7 @@ import type {
   ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Rule, RuleInput, RulePatch,
   SetupInput, SetupState, StudyCard, StudyOutcome, StudyProposal, TagClickResult, Version,
 } from '../contract';
-import { checkActionParams } from './actions';
+import { checkActionParams, isForbiddenFolder } from './actions';
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS, WRITE_METHODS } from '../contract';
 import { ApiError, NetworkError } from '../errors';
@@ -652,6 +652,12 @@ export class StandInApi implements NamBoxApi {
           b.questions.push({ budget, asked_at: this.clock.now().toISOString() });
         }
       }
+      // Raising the limit above what is spent already says "spend more": it resumes and closes the
+      // question (owner, 2026-12-15).
+      if (b[budget].spent_usd < limitUsd && b[budget].paused) {
+        b[budget].paused = false;
+        b.questions = b.questions.filter((q) => q.budget !== budget);
+      }
       this._record({ action: 'budget.set', outcome: 'committed', reason: budget });
       return structuredClone(this.store.budgets);
     });
@@ -697,7 +703,7 @@ export class StandInApi implements NamBoxApi {
         throw new ApiError(422, 'invalid_params', 'An address must be an email address');
       }
       for (const f of input.pdf_folders) {
-        if (typeof f.path !== 'string' || f.path.trim() === '' || /(^|\/)(Downloads|Desktop)(\/|$)/.test(f.path)) {
+        if (typeof f.path !== 'string' || f.path.trim() === '' || isForbiddenFolder(f.path)) {
           throw new ApiError(422, 'invalid_params', 'Pick a folder other than Downloads or the Desktop');
         }
         if (f.keep_years !== 1 && f.keep_years !== 2) {

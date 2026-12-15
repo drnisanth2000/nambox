@@ -98,7 +98,10 @@ describe('first-release action types', () => {
 
   it('a PDF is never filed into Downloads or the Desktop', async () => {
     const api = await makeApi();
-    for (const folder of ['/Users/[YOU]/Downloads', '/Users/[YOU]/Desktop/bills']) {
+    for (const folder of [
+      '/Users/[YOU]/Downloads', '/Users/[YOU]/Desktop/bills', '/Users/[YOU]/downloads',
+      '/Users/[YOU]/DESKTOP/bills', '/Users/[YOU]/Documents/../Downloads', '/Users/[YOU]/Documents/../x',
+    ]) {
       const e = await rejection(raw(api).createActionProposal('pdf.file', { ...VALID['pdf.file'], folder }, 'Test', null, folder));
       expect(e.code).toBe('invalid_params');
     }
@@ -270,6 +273,7 @@ describe('first-run setup', () => {
     const ws = [{ name: 'Company', addresses: [] }];
     const bad = [
       { workspaces: ws, pdf_folders: [{ path: '/Users/[YOU]/Downloads', keep_years: 1 as const }] },
+      { workspaces: ws, pdf_folders: [{ path: '/Users/[YOU]/desktop/bills', keep_years: 1 as const }] },
       { workspaces: ws, pdf_folders: [{ path: '[FOLDER]', keep_years: 3 as unknown as 1 }] },
       { workspaces: [...ws, ...ws], pdf_folders: [] },
     ];
@@ -387,6 +391,16 @@ describe('review fixes (CodeRabbit on #85)', () => {
     expect(b.ordinary.paused).toBe(true);
     expect(b.questions.map((q) => q.budget).sort()).toEqual(['ordinary', 'study']);
     expect(b.study.limit_usd).toBe(50);
+  });
+
+  it('raising a paused limit above what is spent resumes it and closes its question', async () => {
+    const api = await makeApi();
+    await api.changeBudgetLimit('ordinary', 5, 'low');
+    const b = await api.changeBudgetLimit('ordinary', 80, 'high');
+    expect(b.ordinary.paused).toBe(false);
+    expect(b.questions.some((q) => q.budget === 'ordinary')).toBe(false);
+    expect(b.study.paused).toBe(true); // the other budget keeps its own pause and question
+    expect(b.questions.some((q) => q.budget === 'study')).toBe(true);
   });
 
   it('spending more that still does not cover what is spent is refused, and the pause stays', async () => {

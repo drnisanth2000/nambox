@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 108 | Owner review, batch 4: agents. 59 approved; 127, 128 and 129 dropped: in the owner's words, NamBox doesn't need Hermes, and any outside assistant connects later through NamBox's own connection point (60); 42 approved, with browser automation after the first release |
 | 2026-12-15 | 107 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) approved as an optional extra for later, outside the study |
 | 2026-12-15 | 106 | Owner review, batch 2: AI and privacy. 69 approved for codebook / de-identified requests, with cost per customer later and fixed-monthly Gemini and Grok sign-in plans added as gateway providers (tokens and estimated API cost logged, monthly fees counted, separate from the OpenRouter caps, zero-retention calls kept on OpenRouter); 132 rewritten to match the codebook and to move own models to later; 133 rewritten: rules first plus one AI suggestion per mail during the study; 97 approved and named Cascade Learning, with broken rules sent to the owner; 141 approved for the first release, with browser reading of other accounts later |
 | 2026-12-15 | 105 | Owner review of the Proposed rows, batch 1: rows already overtaken. 77, 137 and 124–125 dropped ("no"); 25 rewritten to match 179 and 208 ("change"); 134 approved with wording matching the codebook rules of 198–200, so patient mail goes as a generic case question. The owner parked 18 rows that only later work needs (Letters, Website, later packs, billing, model workshop and others): they stay Proposed and are marked parked |
@@ -443,7 +444,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-143 rows are decided by the owner, 77 are proposals awaiting your yes (19 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
+148 rows are decided by the owner, 72 are proposals awaiting your yes (19 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -561,12 +562,12 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 131 | Keep tool calls, browser use (sites with no API) and computer use (desktop companion) | Decided | Timing per 48–50 and 61–62 |
 | 126 | Test OpenWorker Harness against Mastra on one real task before choosing the agent engine; keep the engine behind our own interface | Decided |  |
 | 58 | Agents are workspace members you assign work to; results come back as proposals | Decided | Owner, round 107: "yes". Consistent with 158 |
-| 59 | Each agent has a job description: skills, tools, data scope, schedule, budget, approval level | Proposed | Kill switch and caps now in 138 |
+| 59 | Each agent has a job description: skills, tools, data scope, schedule, budget, approval level | Decided | Owner, round 108: "yes". Kill switch and caps now in 138 |
 | 60 | Outside assistants (Hermes, Claude and others) connect through our MCP server with a scoped token; never approval authority | Decided | Owner, round 107: "yes". Consistent with 158 |
-| 127 | One personal assistant: Hermes, self-hosted on the VPS; skip Nous Portal and OpenWorker Desktop | Proposed |  |
-| 128 | Hermes setup: no email channel on the real mailbox; read-only mail skill; Telegram locked to you; Docker; private dashboard; Hindsight memory | Proposed |  |
-| 129 | Keep OneOS's eight Hermes rules; approvals recorded only in the system of record, never in Telegram | Proposed |  |
-| 42 | Outside tools are orchestrated, not rebuilt: official API, then MCP, then aggregator, browser agent last | Proposed |  |
+| 127 | Dropped: NamBox does not name a personal assistant; Hermes is not part of the spec | Decided | Owner, round 108: "NamBox doesn't need Hermes; any outside assistant connects later through NamBox's own connection point (60)". Was: one personal assistant, Hermes, self-hosted on the VPS; skip Nous Portal and OpenWorker Desktop |
+| 128 | Dropped: no Hermes setup in the spec | Decided | Owner, round 108: dropped with 127. Was: no email channel on the real mailbox; read-only mail skill; Telegram locked to you; Docker; private dashboard; Hindsight memory |
+| 129 | Dropped: OneOS's eight Hermes rules are not carried into NamBox. Approvals are recorded only in NamBox, as 158 and 60 already require | Decided | Owner, round 108: dropped with 127. Was: keep OneOS's eight Hermes rules; approvals never in Telegram |
+| 42 | Outside tools are orchestrated, not rebuilt: official API, then MCP, then aggregator, browser agent last; browser automation comes after the first release | Decided | Owner, round 108: "yes", with browser automation kept for later |
 | 43 | Media pipeline: durable job, two approval gates, cost estimate per paid step, budget cap | Proposed | Used by Creator studio |
 | 44 | Browser agent in an isolated browser on our server; user signs in; screenshots logged; never PHI | Proposed |  |
 | 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Proposed |  |

@@ -104,11 +104,20 @@ export function Sidebar({
       </button>
 
       <nav aria-label="Places" className={css.places}>
-        <Disabled icon="inbox" label="Inbox" />
+        <LiveItem to="/inbox" icon="inbox" label="Inbox" active={route === '/inbox'} />
         <LiveItem to="/today" icon="sun" label="Today" active={route === '/today'} />
         <LiveItem to="/outbox" icon="out" label="Outbox" active={route === '/outbox'} />
         <Disabled icon="map" label="Life map" />
         <Disabled icon="search" label="Search" hint="⌘K" />
+      </nav>
+
+      {/* First-release screens (A7): placeholders until their E tickets build them. Inbox (E2) stays in Places. */}
+      <Heading>FIRST RELEASE</Heading>
+      <nav aria-label="First release" className={css.places}>
+        <LiveItem to="/approvals" icon="action" label="Approvals" active={route === '/approvals'} />
+        <LiveItem to="/cleanup" icon="trash" label="Clean-up" active={route === '/cleanup'} />
+        <LiveItem to="/rules" icon="knowledge" label="Rules" active={route === '/rules'} />
+        <LiveItem to="/setup" icon="gear" label="First-run setup" active={route === '/setup'} />
       </nav>
 
       <Heading extra={<span className={css.plus}>+</span>}>APPS</Heading>

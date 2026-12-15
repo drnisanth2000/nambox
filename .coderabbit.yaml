@@ -1,4 +1,5 @@
-# CodeRabbit: line-by-line review on every pull request and every push.
+# CodeRabbit: one review when a pull request is marked ready (decision 234).
+# Later pushes are reviewed only on request: @coderabbitai review.
 # Review rules live in AGENTS.md ("Review guidelines"); CodeRabbit reads it.
 reviews:
   profile: assertive
@@ -9,6 +10,7 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    auto_incremental_review: false
   path_filters:
     - "!design/screens/**"
   path_instructions:

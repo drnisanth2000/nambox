@@ -1,0 +1,732 @@
+// A3: content proposals (§11.3) and action proposals (§11.8) on the server, over Postgres.
+// It follows the stand-in (web/src/api/standin/StandInApi.ts) rule for rule; the shared contract
+// suite (web/src/api/contract-suite/) checks both. The rules themselves are shared, not copied:
+// the proposal builder, the query runner and the action checks come from web/src/api/core/.
+import type { Sql, TransactionSql } from 'postgres';
+import type {
+  Account, ActionProposal, ActionType, AuditEvent, FacetChange, Fields, IntentItem, KillSwitchState,
+  ListOptions, NamBoxApi, Proposal, ProposalIntent, ProposalItem, QueryPage, RecordQuery, RecordView,
+  RefusalReason, Registry, Version,
+} from '../../../web/src/api/contract.js';
+import type { Clock } from '../../../web/src/api/clock.js';
+import { ApiError } from '../../../web/src/api/errors.js';
+import { actionHash, canonicalJson, sha256Hex } from '../../../web/src/api/hash.js';
+import { buildProposal, type BuildContext } from '../../../web/src/api/core/builder.js';
+import { runQuery } from '../../../web/src/api/core/query.js';
+import { checkActionParams } from '../../../web/src/api/core/actions.js';
+import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
+import { uuidv7, type Json } from '../db/canonical.js';
+import { contentHash as storedContentHash } from '../db/records.js';
+import { withTenant } from '../db/tenant.js';
+
+const DAY = 24 * 3600 * 1000;
+
+interface VersionRow {
+  id: string; record_id: string; seq: number; parent_version_id: string | null; fields: Fields;
+  body: string; trashed: boolean; content_hash: string; created_at: Date; created_by: string | null;
+  source: string; audit_action: string | null;
+}
+interface RecordRow { id: string; kind: string; current_version_id: string }
+interface ProposalRow {
+  id: string; state: Proposal['state']; origin: Proposal['origin']; on_behalf_of: string | null;
+  rationale: string; items: ProposalItem[]; expires_at: Date; created_at: Date; decided_at: Date | null;
+  owner_note: string | null;
+}
+interface ActionRow {
+  id: string; action_type: ActionType; params: Record<string, unknown>; action_hash: string;
+  state: ActionProposal['state']; origin: ActionProposal['origin']; on_behalf_of: string | null;
+  rationale: string; expires_at: Date; about_record_id: string | null; created_at: Date;
+  decided_at: Date | null; outcome: ActionProposal['outcome']; receipt: Record<string, unknown> | null;
+  owner_note: string | null;
+}
+
+/** A refusal the caller gets back, stored with its idempotency key like any answer. */
+interface StoredError { status: ApiError['status']; code: ApiError['code']; message: string; extra: Record<string, unknown> }
+
+export interface ServerApiOptions {
+  /** A pool connected as nambox_app. */
+  sql: Sql;
+  tenantId: string;
+  clock: Clock;
+}
+
+const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
+
+/** The §11.7 API for one tenant. Every call is one transaction under that tenant (§11.5). */
+export class ServerApi implements NamBoxApi {
+  private readonly sql: Sql;
+  private readonly tenantId: string;
+  private readonly clock: Clock;
+
+  constructor(opts: ServerApiOptions) {
+    this.sql = opts.sql;
+    this.tenantId = opts.tenantId;
+    this.clock = opts.clock;
+  }
+
+  private tx<T>(work: (tx: TransactionSql) => Promise<T>): Promise<T> {
+    return withTenant(this.sql, this.tenantId, work);
+  }
+
+  // ------------------------------------------------------------------ reads
+
+  // PROVISIONAL: the login design settles where the name comes from.
+  async getAccount(): Promise<Account> {
+    return { display_name: '[YOUR NAME]', initials: 'YN' };
+  }
+
+  async getRegistry(): Promise<Registry> {
+    return this.tx((tx) => this._registry(tx));
+  }
+
+  private async _registry(tx: TransactionSql): Promise<Registry> {
+    const [row] = await tx<{ registry: Registry }[]>`SELECT registry FROM registries`;
+    return row?.registry ?? { kinds: [], facets: [], packs: [] };
+  }
+
+  async queryRecords(q: RecordQuery): Promise<QueryPage> {
+    return this.tx(async (tx) => {
+      const registry = await this._registry(tx);
+      const rows = await this._views(tx, null);
+      return runQuery(registry, rows, q);
+    });
+  }
+
+  async getRecord(id: string): Promise<RecordView> {
+    return this.tx(async (tx) => {
+      const [view] = await this._views(tx, id);
+      if (!view) throw new ApiError(404, 'not_found', 'No such record');
+      return view;
+    });
+  }
+
+  async getVersions(id: string): Promise<Version[]> {
+    return this.tx(async (tx) => {
+      if (!(await this._record(tx, id))) throw new ApiError(404, 'not_found', 'No such record');
+      return (await this._versionRows(tx, { recordId: id })).map(toVersion);
+    });
+  }
+
+  async getVersion(id: string, vid: string): Promise<Version> {
+    return this.tx(async (tx) => {
+      const [row] = isUuid(vid) ? await this._versionRows(tx, { versionId: vid }) : [];
+      if (!row || row.record_id !== id) throw new ApiError(404, 'not_found', 'No such version of this record');
+      return toVersion(row);
+    });
+  }
+
+  async listProposals(opts: ListOptions = {}): Promise<Proposal[]> {
+    const waiting = waitingOnly(opts);
+    const now = this.clock.now();
+    return this.tx(async (tx) => {
+      const rows = await tx<ProposalRow[]>`
+        SELECT * FROM proposals
+         WHERE ${waiting ? tx`state = 'pending' AND expires_at > ${now}` : tx`true`}
+         ORDER BY created_at DESC, id`;
+      return rows.map(toProposal);
+    });
+  }
+
+  async listActionProposals(opts: ListOptions = {}): Promise<ActionProposal[]> {
+    const waiting = waitingOnly(opts);
+    return this.tx(async (tx) => {
+      await this._settleExpired(tx);
+      const now = this.clock.now();
+      const rows = await tx<ActionRow[]>`
+        SELECT * FROM action_proposals
+         WHERE ${waiting ? tx`state = 'pending' AND expires_at > ${now}` : tx`true`}
+         ORDER BY created_at DESC, id`;
+      return rows.map(toAction);
+    });
+  }
+
+  async getAudit(): Promise<AuditEvent[]> {
+    return this.tx(async (tx) => {
+      const rows = await tx<{
+        id: string; at: Date; actor_kind: string; action: string; proposal_id: string | null;
+        record_id: string | null; outcome: AuditEvent['outcome']; content_hash: string | null;
+        reason: string | null; detail: Record<string, unknown> | null; receipt: Record<string, unknown> | null;
+      }[]>`
+        SELECT id, at, actor_kind, action, proposal_id, record_id, outcome, content_hash, reason, detail, receipt
+          FROM audit_events
+         -- the record-keeping events of the seed and of record writes are not decisions
+         WHERE detail ? 'contract'
+         ORDER BY seq DESC`;
+      return rows.map((r) => ({
+        id: r.id, at: r.at.toISOString(), actor: String(r.detail?.actor ?? r.actor_kind), action: r.action,
+        proposal_id: r.proposal_id,
+        action_proposal_id: (r.detail?.action_proposal_id as string | undefined) ?? null,
+        record_ids: (r.detail?.record_ids as string[] | undefined) ?? (r.record_id ? [r.record_id] : []),
+        outcome: r.outcome, content_hash: r.content_hash, reason: r.reason, receipt: r.receipt,
+      }));
+    });
+  }
+
+  async getKillSwitch(): Promise<KillSwitchState> {
+    return this.tx((tx) => this._killSwitch(tx));
+  }
+
+  private async _killSwitch(tx: TransactionSql): Promise<KillSwitchState> {
+    const [row] = await tx<{ is_on: boolean; changed_at: Date | null }[]>`SELECT is_on, changed_at FROM kill_switches`;
+    return { on: row?.is_on ?? false, changed_at: iso(row?.changed_at ?? null) };
+  }
+
+  // ------------------------------------------------------------------ helpers
+
+  private async _record(tx: TransactionSql, id: string): Promise<RecordRow | undefined> {
+    if (!isUuid(id)) return undefined;
+    const [row] = await tx<RecordRow[]>`SELECT id, kind, current_version_id FROM records WHERE id = ${id}`;
+    return row;
+  }
+
+  private _versionRows(tx: TransactionSql, by: { recordId?: string; versionId?: string }): Promise<VersionRow[]> {
+    return tx<VersionRow[]>`
+      SELECT v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed, v.content_hash,
+             v.created_at, v.created_by, v.source, e.action AS audit_action
+        FROM record_versions v LEFT JOIN audit_events e ON e.id = v.audit_event_id
+       WHERE ${by.versionId ? tx`v.id = ${by.versionId}` : tx`v.record_id = ${by.recordId!}`}
+       ORDER BY v.seq`;
+  }
+
+  private async _views(tx: TransactionSql, id: string | null): Promise<RecordView[]> {
+    if (id !== null && !isUuid(id)) return [];
+    const rows = await tx<(VersionRow & { kind: string })[]>`
+      SELECT r.kind, v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed,
+             v.content_hash, v.created_at, v.created_by, v.source, e.action AS audit_action
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+        LEFT JOIN audit_events e ON e.id = v.audit_event_id
+       WHERE ${id === null ? tx`true` : tx`r.id = ${id}`}`;
+    return rows.map((r) => ({ id: r.record_id, kind: r.kind, current: toVersion(r) }));
+  }
+
+  /**
+   * The builder reads synchronously, so everything an intent names is loaded first: its records,
+   * their current versions and its base versions.
+   */
+  private async _buildContext(tx: TransactionSql, intent: ProposalIntent): Promise<BuildContext> {
+    const registry = await this._registry(tx);
+    const recordIds = intent.items.map((i) => i.record_id).filter((x): x is string => typeof x === 'string' && isUuid(x));
+    const baseIds = intent.items.map((i) => i.base_version_id).filter((x): x is string => typeof x === 'string' && isUuid(x));
+    const records = new Map<string, RecordRow>();
+    const versions = new Map<string, Version>();
+    if (recordIds.length > 0) {
+      for (const r of await tx<RecordRow[]>`
+        SELECT id, kind, current_version_id FROM records WHERE id = ANY(${recordIds}::uuid[])`) records.set(r.id, r);
+    }
+    const versionIds = [...baseIds, ...[...records.values()].map((r) => r.current_version_id)];
+    if (versionIds.length > 0) {
+      for (const v of await tx<VersionRow[]>`
+        SELECT v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed, v.content_hash,
+               v.created_at, v.created_by, v.source, e.action AS audit_action
+          FROM record_versions v LEFT JOIN audit_events e ON e.id = v.audit_event_id
+         WHERE v.id = ANY(${versionIds}::uuid[])`) versions.set(v.id, toVersion(v));
+    }
+    const kinds = new Map([...records.values()].map((r) => [r.id, r.kind]));
+    return {
+      registry,
+      record: (id) => records.get(id),
+      version: (id) => versions.get(id),
+      newId: () => uuidv7(),
+      contentHash: async (item) => storedContentHash(item.record_id, kinds.get(item.record_id) ?? item.kind, {
+        fields: item.fields as { [key: string]: Json }, body: item.body, attachments: [], trashed: item.trashed,
+      }),
+    };
+  }
+
+  /** One audit event for a decision, in the contract's shape (§11.4). */
+  private async _audit(tx: TransactionSql, e: {
+    action: string; outcome: Outcome; proposalId?: string | null; actionProposalId?: string | null;
+    recordIds?: string[]; contentHash?: string | null; reason?: string | null;
+    receipt?: Record<string, unknown> | null; eventId?: string; actor?: ActorKind;
+  }): Promise<string> {
+    const recordIds = e.recordIds ?? [];
+    return appendAuditEvent(tx, this.tenantId, {
+      ...(e.eventId ? { id: e.eventId } : {}),
+      actorId: null, actorKind: 'system',
+      action: e.action, outcome: e.outcome,
+      proposalId: e.proposalId ?? null,
+      // A refused or conflicted decision may name a record that was never created.
+      recordId: e.outcome === 'committed' && recordIds.length === 1 ? recordIds[0]! : null,
+      contentHash: e.contentHash ?? null,
+      reason: e.reason ?? null,
+      // PROVISIONAL: the owner is the one actor until login lands; the contract's fields ride in detail.
+      detail: {
+        contract: true, actor: e.actor ?? 'owner', record_ids: recordIds,
+        action_proposal_id: e.actionProposalId ?? null,
+      },
+      receipt: (e.receipt ?? null) as Json,
+    });
+  }
+
+  /**
+   * One stored answer per idempotency key. The key is locked first, so a retry that arrives while
+   * the first call runs waits for it and then reads its answer. A refusal (ApiError) is committed
+   * with whatever it recorded, such as its audit event; any other error rolls everything back.
+   */
+  private async _idempotent<T>(key: string, method: string, run: (tx: TransactionSql) => Promise<T>): Promise<T> {
+    const outcome = await this.tx(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.tenantId}:${key}`}, 0))`;
+      const [seen] = await tx<{ ok: boolean; response: { method: string; value?: unknown; error?: StoredError } }[]>`
+        SELECT ok, response FROM idempotency_keys WHERE key = ${key}`;
+      if (seen) return seen;
+      let stored: { ok: boolean; response: { method: string; value?: unknown; error?: StoredError } };
+      try {
+        const value = await run(tx);
+        stored = { ok: true, response: { method, value: value === undefined ? null : value } };
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        const extra: Record<string, unknown> = {};
+        for (const k of ['facet', 'record_id', 'kind', 'current'] as const) if (error[k] !== undefined) extra[k] = error[k];
+        stored = { ok: false, response: { method, error: { status: error.status, code: error.code, message: error.message, extra } } };
+      }
+      await tx`
+        INSERT INTO idempotency_keys (tenant_id, key, ok, response)
+        VALUES (${this.tenantId}, ${key}, ${stored.ok}, ${JSON.stringify(stored.response)}::text::jsonb)`;
+      return stored;
+    });
+    if (outcome.ok) return outcome.response.value as T;
+    const e = outcome.response.error!;
+    throw new ApiError(e.status, e.code, e.message, e.extra);
+  }
+
+  // ------------------------------------------------------------------ content proposals
+
+  private async _build(tx: TransactionSql, intent: ProposalIntent, action: string): Promise<Proposal> {
+    try {
+      const proposal = await buildProposal(await this._buildContext(tx, intent), intent, this.clock.now());
+      // The builder read a snapshot; a record that moved while it hashed is record_moved, as in the stand-in.
+      for (const item of proposal.items) {
+        if (item.base_version_id === null) continue;
+        const [now] = await tx<RecordRow[]>`
+          SELECT id, kind, current_version_id FROM records WHERE id = ${item.record_id} FOR SHARE`;
+        if (now && now.current_version_id !== item.base_version_id) {
+          const [cur] = await this._versionRows(tx, { versionId: now.current_version_id });
+          throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+            record_id: item.record_id,
+            current: { current_version_id: cur!.id, current_content_hash: cur!.content_hash },
+          });
+        }
+      }
+      return proposal;
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'record_moved') {
+        // PROVISIONAL: audit action name proposal.create, 11.4 does not list it
+        await this._audit(tx, { action, outcome: 'conflicted', reason: 'record_moved',
+          recordIds: e.record_id ? [e.record_id] : [] });
+      }
+      throw e;
+    }
+  }
+
+  private async _insertProposal(tx: TransactionSql, p: Proposal): Promise<void> {
+    await tx`
+      INSERT INTO proposals (id, tenant_id, state, origin, on_behalf_of, rationale, items,
+                             expires_at, created_at, decided_at, owner_note)
+      VALUES (${p.id}, ${this.tenantId}, ${p.state}, ${p.origin}, ${p.on_behalf_of}, ${p.rationale},
+              ${JSON.stringify(p.items)}::text::jsonb, ${p.expires_at}, ${p.created_at}, ${p.decided_at},
+              ${p.owner_note})`;
+  }
+
+  async createProposal(intent: ProposalIntent, key: string): Promise<Proposal> {
+    return this._idempotent(key, 'createProposal', async (tx) => {
+      if (intent.origin === 'owner_edit') {
+        // PROVISIONAL: owner_edit refusal in createProposal, 11.8 names no code (422 origin_not_allowed)
+        throw new ApiError(422, 'origin_not_allowed', 'Only an owner edit may use this origin');
+      }
+      // PROVISIONAL: imports are an import job with its own approval, not a proposal (decision 167)
+      if ((intent.origin as string) === 'import') {
+        throw new ApiError(422, 'origin_not_allowed', 'Imports come in as an import job, not a proposal');
+      }
+      const proposal = await this._build(tx, intent, 'proposal.create');
+      await this._insertProposal(tx, proposal);
+      return proposal;
+    });
+  }
+
+  private async _proposalOf(tx: TransactionSql, id: string): Promise<Proposal> {
+    const [row] = isUuid(id) ? await tx<ProposalRow[]>`SELECT * FROM proposals WHERE id = ${id} FOR UPDATE` : [];
+    if (!row) throw new ApiError(404, 'not_found', 'No such proposal');
+    return toProposal(row);
+  }
+
+  /** One item: that item's hash. Several: the hash of the item hashes in order. */
+  private async _decisionHash(p: Proposal): Promise<string | null> {
+    if (p.items.length === 1) return p.items[0]!.content_hash;
+    if (p.items.length === 0) return null;
+    return sha256Hex(canonicalJson(p.items.map((i) => i.content_hash)));
+  }
+
+  private _decisionAction(p: Proposal): string {
+    // PROVISIONAL: audit action names record.edit and proposal.approve, 11.4 does not list them
+    return p.origin === 'owner_edit' ? 'record.edit' : 'proposal.approve';
+  }
+
+  private async _setState(tx: TransactionSql, p: Proposal, state: Proposal['state'], note?: string | null): Promise<void> {
+    const at = this.clock.now();
+    await tx`UPDATE proposals SET state = ${state}, decided_at = ${at},
+             owner_note = ${note === undefined ? p.owner_note : note} WHERE id = ${p.id}`;
+  }
+
+  /** The 409 for a stale item. A moved base or record supersedes the proposal: it is never re-based. */
+  private async _stale(tx: TransactionSql, p: Proposal, code: 'base_moved' | 'record_moved' | 'already_created',
+    message: string, recordId: string, auditHash: string | null): Promise<ApiError> {
+    const rec = await this._record(tx, recordId);
+    const cur = rec ? (await this._versionRows(tx, { versionId: rec.current_version_id }))[0] : undefined;
+    // PROVISIONAL: already_created moves the proposal to superseded, 11.8 leaves its state open
+    await this._setState(tx, p, 'superseded');
+    await this._audit(tx, { action: this._decisionAction(p), proposalId: p.id, outcome: 'conflicted', reason: code,
+      recordIds: [recordId], contentHash: auditHash });
+    return new ApiError(409, code, message, {
+      record_id: recordId,
+      ...(cur ? { current: { current_version_id: cur.id, current_content_hash: cur.content_hash } } : {}),
+    });
+  }
+
+  /** All guards, then all items commit or none do (§11.3). */
+  private async _commit(tx: TransactionSql, id: string, shown: string[], auditHash: string | null): Promise<Version[]> {
+    const p = await this._proposalOf(tx, id);
+    const now = this.clock.now();
+    const allIds = p.items.map((i) => i.record_id);
+    if (p.state !== 'pending') {
+      await this._audit(tx, { action: this._decisionAction(p), proposalId: p.id, outcome: 'conflicted',
+        reason: 'proposal_not_pending', recordIds: allIds, contentHash: auditHash });
+      throw new ApiError(409, 'proposal_not_pending', 'This proposal was already decided');
+    }
+    if (new Date(p.expires_at).getTime() <= now.getTime()) {
+      await this._audit(tx, { action: this._decisionAction(p), proposalId: p.id, outcome: 'expired',
+        reason: 'proposal_expired', recordIds: allIds, contentHash: auditHash });
+      throw new ApiError(409, 'proposal_expired', 'This proposal has expired');
+    }
+    if (shown.length !== p.items.length || p.items.some((it, i) => it.content_hash !== shown[i])) {
+      throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the proposal holds');
+    }
+    // Lock every named record in a fixed order, so two approvals over the same records cannot deadlock.
+    const lockIds = [...new Set(allIds)].filter(isUuid).sort();
+    if (lockIds.length > 0) await tx`SELECT id FROM records WHERE id = ANY(${lockIds}::uuid[]) ORDER BY id FOR UPDATE`;
+    const checked = new Set<string>();
+    for (const item of p.items) {
+      const rec = await this._record(tx, item.record_id);
+      if (checked.has(item.record_id)) {
+        throw await this._stale(tx, p, 'record_moved', 'A record appears twice in this proposal', item.record_id, auditHash);
+      }
+      checked.add(item.record_id);
+      if (item.base_version_id === null) {
+        if (rec) throw await this._stale(tx, p, 'already_created', 'This record was already created', item.record_id, auditHash);
+        continue;
+      }
+      const [base] = isUuid(item.base_version_id) ? await this._versionRows(tx, { versionId: item.base_version_id }) : [];
+      if (!base || base.content_hash !== item.base_content_hash) {
+        throw await this._stale(tx, p, 'base_moved', 'The version this was based on has changed', item.record_id, auditHash);
+      }
+      if (!rec || rec.current_version_id !== item.base_version_id) {
+        throw await this._stale(tx, p, 'record_moved', 'This record has a newer version', item.record_id, auditHash);
+      }
+    }
+
+    // Every version names the decision's one audit event; the deferred foreign keys check it at commit.
+    const eventId = uuidv7();
+    const source = 'approval';
+    const out: Version[] = [];
+    for (const item of p.items) {
+      const rec = await this._record(tx, item.record_id);
+      const [parent] = rec ? await this._versionRows(tx, { versionId: rec.current_version_id }) : [];
+      const versionId = uuidv7();
+      const seq = parent ? parent.seq + 1 : 1;
+      await tx`
+        INSERT INTO record_versions
+          (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at, fields, body, attachments,
+           content_hash, created_by, source, audit_event_id)
+        VALUES
+          (${versionId}, ${item.record_id}, ${this.tenantId}, ${seq}, ${parent ? parent.id : null},
+           ${item.trashed}, ${item.trashed ? tx`now()` : null}, ${JSON.stringify(item.fields)}::text::jsonb,
+           ${item.body}, '[]'::jsonb, ${item.content_hash}, null, ${source}, ${eventId})`;
+      if (rec) {
+        await tx`
+          UPDATE records SET current_version_id = ${versionId},
+                 deleted_at = ${item.trashed ? tx`coalesce(deleted_at, now())` : null}
+           WHERE id = ${item.record_id} AND current_version_id = ${rec.current_version_id}`;
+      } else {
+        await tx`
+          INSERT INTO records (id, tenant_id, kind, current_version_id, deleted_at)
+          VALUES (${item.record_id}, ${this.tenantId}, ${item.kind}, ${versionId},
+                  ${item.trashed ? tx`now()` : null})`;
+      }
+      const [written] = await this._versionRows(tx, { versionId });
+      out.push({ ...toVersion(written!), source: p.origin === 'owner_edit' ? 'owner_edit' : 'approval' });
+    }
+    await this._setState(tx, p, 'approved');
+    await this._audit(tx, { eventId, action: this._decisionAction(p), proposalId: p.id, outcome: 'committed',
+      recordIds: allIds, contentHash: auditHash });
+    return out;
+  }
+
+  async approveProposal(id: string, shownContentHashes: string[], key: string): Promise<Version[]> {
+    return this._idempotent(key, 'approveProposal', async (tx) => {
+      const auditHash = await this._decisionHash(await this._proposalOf(tx, id));
+      return this._commit(tx, id, shownContentHashes, auditHash);
+    });
+  }
+
+  async refuseProposal(id: string, reason: RefusalReason, note: string, key: string): Promise<Proposal> {
+    return this._idempotent(key, 'refuseProposal', async (tx) => {
+      const p = await this._proposalOf(tx, id);
+      const auditHash = await this._decisionHash(p);
+      const recordIds = p.items.map((i) => i.record_id);
+      if (p.state !== 'pending') {
+        await this._audit(tx, { action: this._decisionAction(p), proposalId: p.id, outcome: 'conflicted',
+          reason: 'proposal_not_pending', recordIds, contentHash: auditHash });
+        throw new ApiError(409, 'proposal_not_pending', 'This proposal was already decided');
+      }
+      await this._setState(tx, p, 'refused', note.trim() === '' ? null : note);
+      // The audit event holds the reason code, never the note.
+      await this._audit(tx, { action: 'proposal.refuse', proposalId: p.id, outcome: 'refused', recordIds,
+        contentHash: auditHash, reason });
+      return this._proposalOf(tx, id);
+    });
+  }
+
+  async editRecord(id: string, baseVersionId: string, baseContentHash: string,
+    intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
+    return this._idempotent(key, 'editRecord', async (tx) => {
+      const rec = await this._record(tx, id);
+      const [base] = isUuid(baseVersionId) ? await this._versionRows(tx, { versionId: baseVersionId }) : [];
+      if (rec && base && base.record_id === id && rec.current_version_id !== baseVersionId) {
+        const [cur] = await this._versionRows(tx, { versionId: rec.current_version_id });
+        // PROVISIONAL: audit action name record.edit, 11.4 does not list it
+        await this._audit(tx, { action: 'record.edit', outcome: 'conflicted', reason: 'record_moved', recordIds: [id] });
+        throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+          record_id: id, current: { current_version_id: cur!.id, current_content_hash: cur!.content_hash },
+        });
+      }
+      const proposal = await this._build(tx, {
+        origin: 'owner_edit', rationale: '', items: [{ ...intent, record_id: id, base_version_id: baseVersionId }],
+      }, 'record.edit');
+      // The owner saw this base; a mismatch with the stored one is base_moved at approval.
+      const item = proposal.items[0]!;
+      item.base_content_hash = baseContentHash;
+      await this._insertProposal(tx, proposal);
+      const [version] = await this._commit(tx, proposal.id, [item.content_hash], item.content_hash);
+      return version!;
+    });
+  }
+
+  // ------------------------------------------------------------------ action proposals
+  // PROVISIONAL: action methods (11.8): codes, audit shape and receipt are not settled.
+  // Approving records the approval and its receipt only; the mail tickets (B3 onward) carry actions out.
+
+  private async _actionOf(tx: TransactionSql, id: string): Promise<ActionProposal> {
+    const [row] = isUuid(id) ? await tx<ActionRow[]>`SELECT * FROM action_proposals WHERE id = ${id} FOR UPDATE` : [];
+    if (!row) throw new ApiError(404, 'not_found', 'No such action');
+    return toAction(row);
+  }
+
+  async createActionProposal(actionType: ActionType, params: object, rationale: string,
+    aboutRecordId: string | null, key: string): Promise<ActionProposal> {
+    return this._idempotent(key, 'createActionProposal', async (tx) => {
+      const checked = checkActionParams(actionType, params as Record<string, unknown>);
+      const after = checked.after_action_id;
+      if (typeof after === 'string') {
+        const [row] = isUuid(after) ? await tx`SELECT 1 FROM action_proposals WHERE id = ${after}` : [];
+        if (!row) throw new ApiError(422, 'invalid_params', 'The action this one waits for does not exist');
+      }
+      if (aboutRecordId !== null && !(await this._record(tx, aboutRecordId))) {
+        throw new ApiError(404, 'not_found', 'No such record');
+      }
+      const now = this.clock.now();
+      const action: ActionProposal = {
+        id: uuidv7(), action_type: actionType, params: checked, action_hash: await actionHash(actionType, checked),
+        state: 'pending', origin: 'owner', on_behalf_of: null, rationale,
+        expires_at: new Date(now.getTime() + DAY).toISOString(), about_record_id: aboutRecordId,
+        created_at: now.toISOString(), decided_at: null, outcome: null, receipt: null, owner_note: null,
+      };
+      await tx`
+        INSERT INTO action_proposals (id, tenant_id, action_type, params, action_hash, state, origin, on_behalf_of,
+                                      rationale, expires_at, about_record_id, created_at)
+        VALUES (${action.id}, ${this.tenantId}, ${action.action_type}, ${JSON.stringify(action.params)}::text::jsonb,
+                ${action.action_hash}, 'pending', 'owner', null, ${rationale}, ${action.expires_at},
+                ${aboutRecordId}, ${action.created_at})`;
+      return action;
+    });
+  }
+
+  private _about(a: ActionProposal) {
+    return { action: a.action_type, actionProposalId: a.id, recordIds: a.about_record_id ? [a.about_record_id] : [] };
+  }
+
+  /** Check order: kill switch, state, expiry, shown hash. An approved action writes no version, ever. */
+  async approveAction(id: string, shownActionHash: string, key: string): Promise<ActionProposal> {
+    return this._idempotent(key, 'approveAction', async (tx) => {
+      await this._settleExpired(tx);
+      const a = await this._actionOf(tx, id);
+      // PROVISIONAL: 423 kill_switch
+      if ((await this._killSwitch(tx)).on) {
+        await this._audit(tx, { ...this._about(a), outcome: 'refused', reason: 'kill_switch' });
+        throw new ApiError(423, 'kill_switch', 'The kill switch is on');
+      }
+      if (a.state !== 'pending') {
+        await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'proposal_not_pending' });
+        throw new ApiError(409, 'proposal_not_pending', 'This action was already decided');
+      }
+      if (new Date(a.expires_at).getTime() <= this.clock.now().getTime()) {
+        await this._audit(tx, { ...this._about(a), outcome: 'expired', reason: 'proposal_expired' });
+        throw new ApiError(409, 'proposal_expired', 'This action has expired');
+      }
+      // PROVISIONAL: 422 hash_mismatch
+      if (a.action_hash !== shownActionHash) {
+        throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the action holds');
+      }
+      await tx`UPDATE action_proposals SET state = 'approved', decided_at = ${this.clock.now()} WHERE id = ${a.id}`;
+      await this._run(tx, a.id);
+      return this._actionOf(tx, a.id);
+    });
+  }
+
+  /**
+   * Records the outcome of an approved action. One that names `after_action_id` waits, approved but with
+   * no outcome, until that action succeeded (design §7: delete waits for the filing); if that action failed,
+   * was refused or expired, this one fails too and nothing is deleted.
+   * PROVISIONAL: nothing is carried out yet; the receipt says so. The mail tickets replace this.
+   */
+  private async _run(tx: TransactionSql, id: string): Promise<void> {
+    const a = await this._actionOf(tx, id);
+    const now = this.clock.now();
+    const at = now.toISOString();
+    const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
+    const before = afterId ? await this._actionOf(tx, afterId).catch(() => undefined) : undefined;
+    let outcome: 'committed' | 'failed';
+    let receipt: Record<string, unknown>;
+    let reason: string | null;
+    if (before && before.outcome !== 'committed') {
+      const ended = before.outcome === 'failed' || before.state === 'refused'
+        || (before.state === 'pending' && new Date(before.expires_at).getTime() <= now.getTime());
+      if (!ended) return; // waits for the receipt
+      outcome = 'failed';
+      receipt = { provider: 'server', at, response: 'the action it waited for did not succeed' };
+      reason = 'prerequisite did not succeed';
+    } else {
+      const failed = a.params.fail === true;
+      outcome = failed ? 'failed' : 'committed';
+      // 11.8: the error text (no PHI) goes in the audit reason, the provider response in the receipt.
+      receipt = failed ? { provider: 'server', at, response: 'connection refused' } : { provider: 'server', at };
+      reason = failed ? 'simulated failure' : null;
+    }
+    await tx`UPDATE action_proposals SET outcome = ${outcome}, receipt = ${JSON.stringify(receipt)}::text::jsonb
+             WHERE id = ${a.id}`;
+    await this._audit(tx, { ...this._about(a), outcome, contentHash: a.action_hash, receipt, reason });
+    await this._runWaiting(tx, a.id);
+  }
+
+  /** An action that expired while still pending ends there: any approved action waiting on it fails now. */
+  private async _settleExpired(tx: TransactionSql): Promise<void> {
+    const now = this.clock.now();
+    const expired = await tx<{ id: string }[]>`
+      SELECT p.id FROM action_proposals p
+       WHERE p.state = 'pending' AND p.expires_at <= ${now}
+         AND EXISTS (SELECT 1 FROM action_proposals w
+                      WHERE w.state = 'approved' AND w.outcome IS NULL AND w.params ->> 'after_action_id' = p.id::text)`;
+    for (const e of expired) await this._runWaiting(tx, e.id);
+  }
+
+  /** Settles every approved action that was waiting on this one. */
+  private async _runWaiting(tx: TransactionSql, id: string): Promise<void> {
+    const waiting = await tx<{ id: string }[]>`
+      SELECT id FROM action_proposals
+       WHERE state = 'approved' AND outcome IS NULL AND params ->> 'after_action_id' = ${id}
+       ORDER BY created_at, id`;
+    for (const w of waiting) await this._run(tx, w.id);
+  }
+
+  /** Refusing works with the kill switch on or off. The audit event holds the reason code, never the note. */
+  async refuseAction(id: string, reason: RefusalReason, note: string, key: string): Promise<ActionProposal> {
+    return this._idempotent(key, 'refuseAction', async (tx) => {
+      await this._settleExpired(tx);
+      const a = await this._actionOf(tx, id);
+      if (a.state !== 'pending') {
+        await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'proposal_not_pending' });
+        throw new ApiError(409, 'proposal_not_pending', 'This action was already decided');
+      }
+      await tx`UPDATE action_proposals SET state = 'refused', decided_at = ${this.clock.now()},
+               owner_note = ${note.trim() === '' ? null : note} WHERE id = ${a.id}`;
+      await this._audit(tx, { ...this._about(a), outcome: 'refused', reason });
+      await this._runWaiting(tx, a.id); // an approved action waiting on this one now fails; nothing is deleted
+      return this._actionOf(tx, a.id);
+    });
+  }
+
+  // PROVISIONAL: kill-switch methods (178)
+  async setKillSwitch(on: boolean, key: string): Promise<KillSwitchState> {
+    return this._idempotent(key, 'setKillSwitch', async (tx) => {
+      const current = await this._killSwitch(tx);
+      if (current.on !== on) {
+        await tx`
+          INSERT INTO kill_switches (tenant_id, is_on, changed_at) VALUES (${this.tenantId}, ${on}, ${this.clock.now()})
+          ON CONFLICT (tenant_id) DO UPDATE SET is_on = EXCLUDED.is_on, changed_at = EXCLUDED.changed_at`;
+        // PROVISIONAL: audit action names kill_switch.on and kill_switch.off (178)
+        await this._audit(tx, { action: on ? 'kill_switch.on' : 'kill_switch.off', outcome: 'committed' });
+      }
+      return this._killSwitch(tx);
+    });
+  }
+
+  // ------------------------------------------------------------------ not built on the server yet
+  // The first-release screen methods belong to their own tickets: rules C6, study C7, decode C5,
+  // budgets C8, setup A4, devices D2, tag click B6.
+  listRules = notBuilt; createRule = notBuilt; editRule = notBuilt; removeRule = notBuilt;
+  getStudyCard = notBuilt; decideStudyMail = notBuilt;
+  listDecodeMismatches = notBuilt; resolveDecodeMismatch = notBuilt;
+  getBudgets = notBuilt; changeBudgetLimit = notBuilt; answerBudgetQuestion = notBuilt;
+  getSetup = notBuilt; submitSetup = notBuilt; finishSetup = notBuilt;
+  listDevices = notBuilt; revokeDevice = notBuilt; tagMail = notBuilt;
+}
+
+async function notBuilt(): Promise<never> {
+  throw new Error('This part of NamBox is not built on the server yet');
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function isUuid(id: unknown): id is string {
+  return typeof id === 'string' && UUID.test(id);
+}
+
+function waitingOnly(opts: ListOptions): boolean {
+  const include = opts.include ?? 'waiting';
+  if (include !== 'waiting' && include !== 'all') {
+    throw new ApiError(422, 'unsupported_query', 'This list option is not known');
+  }
+  return include === 'waiting';
+}
+
+/**
+ * PROVISIONAL: the brief's version sources are approval, import, revert and system (§11.1); the
+ * client contract says create, approval and owner_edit. An owner edit is an approval whose event is
+ * record.edit; anything that did not come from an approval reads as create. Reported, not resolved.
+ */
+function toVersion(r: VersionRow): Version {
+  const source: Version['source'] = r.source === 'approval'
+    ? (r.audit_action === 'record.edit' ? 'owner_edit' : 'approval')
+    : 'create';
+  return {
+    id: r.id, record_id: r.record_id, seq: r.seq, parent_version_id: r.parent_version_id, fields: r.fields,
+    body: r.body, trashed: r.trashed, content_hash: r.content_hash, created_at: r.created_at.toISOString(),
+    // PROVISIONAL: one owner until login lands; versions not written by a person read as system.
+    created_by: source === 'create' ? 'system' : 'owner', source,
+  };
+}
+
+function toProposal(r: ProposalRow): Proposal {
+  return {
+    id: r.id, state: r.state, origin: r.origin, on_behalf_of: r.on_behalf_of, rationale: r.rationale,
+    expires_at: r.expires_at.toISOString(), created_at: r.created_at.toISOString(), decided_at: iso(r.decided_at),
+    items: r.items.map((i) => ({ ...i, changes: i.changes as FacetChange[] })), owner_note: r.owner_note,
+  };
+}
+
+function toAction(r: ActionRow): ActionProposal {
+  return {
+    id: r.id, action_type: r.action_type, params: r.params, action_hash: r.action_hash, state: r.state,
+    origin: r.origin, on_behalf_of: r.on_behalf_of, rationale: r.rationale, expires_at: r.expires_at.toISOString(),
+    about_record_id: r.about_record_id, created_at: r.created_at.toISOString(), decided_at: iso(r.decided_at),
+    outcome: r.outcome, receipt: r.receipt, owner_note: r.owner_note,
+  };
+}

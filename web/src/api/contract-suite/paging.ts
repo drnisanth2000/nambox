@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { RecordQuery } from '../contract';
-import type { NamBoxApi } from '../contract';
-import type { MakeHarness } from './harness';
+import type { RecordQuery } from '../contract.js';
+import type { NamBoxApi } from '../contract.js';
+import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function pagingSuite(make: MakeHarness): void {
@@ -52,7 +52,7 @@ export function pagingSuite(make: MakeHarness): void {
     it('works with a desc sort, and ties fall back to record id ascending', async () => {
       const api = await makeApi();
       const q: RecordQuery = { kinds: ['matter'], sort: [{ facet: 'due', dir: 'desc' }], limit: 2 };
-      const whole = (await api.queryRecords({ kinds: ['matter'], sort: q.sort })).rows.map((r) => r.id);
+      const whole = (await api.queryRecords({ kinds: ['matter'], sort: q.sort! })).rows.map((r) => r.id);
       expect(whole.slice(0, 2)).toEqual([id('matter-6'), id('matter-4')]);
       const { ids } = await everyPage(api, q);
       expect(ids).toEqual(whole);
@@ -114,7 +114,7 @@ export function pagingSuite(make: MakeHarness): void {
       expect(first.next_cursor).not.toBeNull();
       const cursor = first.next_cursor;
       for (const w of [undefined, { all: [{ facet: 'stage', op: 'is' as const, value: 'sent' }] }]) {
-        await expect(api.queryRecords({ kinds: ['matter'], where: w, limit: 1, cursor })).rejects.toMatchObject({
+        await expect(api.queryRecords({ kinds: ['matter'], ...(w ? { where: w } : {}), limit: 1, cursor })).rejects.toMatchObject({
           status: 422, code: 'unsupported_query',
         });
       }

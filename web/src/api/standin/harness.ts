@@ -6,5 +6,5 @@ import { StandInApi } from './StandInApi';
 export const standInHarness: MakeHarness = async (opts = {}) => {
   const clock = fixedClock(FIXTURE_TIME);
   const api = await StandInApi.create({ clock, ...opts });
-  return { api, clock, id: (name) => name };
+  return { api, clock, id: (name) => name, provider: 'stand-in' };
 };

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../errors';
-import type { NamBoxApi } from '../contract';
-import type { MakeHarness } from './harness';
+import { ApiError } from '../errors.js';
+import type { NamBoxApi } from '../contract.js';
+import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function contentWritesSuite(make: MakeHarness): void {
@@ -101,7 +101,8 @@ export function contentWritesSuite(make: MakeHarness): void {
       const err = await rejection(api.approveProposal(p.id, p.items.map((i) => i.content_hash), 'k1'));
       expect(err.code).toBe('record_moved');
       expect(err.record_id).toBe(id('matter-2'));
-      expect(err.current?.current_version_id).toBe(id('matter-2-v3'));
+      // the version the edit wrote: the server names new versions itself
+      expect(err.current?.current_version_id).toBe((await api.getRecord(id('matter-2'))).current.id);
       expect((await api.getRecord(id('matter-1'))).current.seq).toBe(1);
       expect((await api.getRecord(id('matter-6'))).current.seq).toBe(1);
       expect((await api.getRecord(id('matter-2'))).current.seq).toBe(3);
@@ -165,7 +166,9 @@ export function contentWritesSuite(make: MakeHarness): void {
       const { api } = await makeApi();
       const a = await rejection(api.approveProposal(id('proposal-4'), [], 'same'));
       const b = await rejection(api.approveProposal(id('proposal-1'), [], 'same'));
-      expect(b).toBe(a);
+      // the same refusal, rebuilt from what was stored; the stand-in also hands back the same object
+      expect(b).toEqual(a);
+      expect([b.status, b.code, b.message]).toEqual([a.status, a.code, a.message]);
     });
   });
 

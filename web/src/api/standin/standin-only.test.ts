@@ -1,8 +1,20 @@
 // Stand-in behaviour that is not part of the contract: its store and its network simulation.
 import { describe, expect, it } from 'vitest';
+import { fixedClock } from '../clock';
+import { ApiError } from '../errors';
 import { StandInApi } from './StandInApi';
 import { buildFixtures } from './fixtures';
 import { newId } from './store';
+
+async function rejection(p: Promise<unknown>): Promise<ApiError> {
+  try {
+    await p;
+  } catch (e) {
+    expect(e).toBeInstanceOf(ApiError);
+    return e as ApiError;
+  }
+  throw new Error('expected a rejection');
+}
 
 describe('stand-in only', () => {
   it('waits latencyMs before answering', async () => {
@@ -10,6 +22,51 @@ describe('stand-in only', () => {
     const t = Date.now();
     await api.getAccount();
     expect(Date.now() - t).toBeGreaterThanOrEqual(25);
+  });
+
+  it('a repeated failed key hands back the very same error object', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+    const a = await api.approveProposal('proposal-4', [], 'same').catch((e: unknown) => e);
+    const b = await api.approveProposal('proposal-1', [], 'same').catch((e: unknown) => e);
+    expect(b).toBe(a);
+  });
+
+  // In memory, the build awaits its hash and another write can land meanwhile. On the server the
+  // transactions decide the order: a build that finishes first makes the proposal, and approving it
+  // later is record_moved (covered by the shared suite).
+  it('a record that moves while a proposal is being built is record_moved', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+    const rec = await api.getRecord('matter-1');
+    const slow = api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{
+        record_id: 'matter-1', base_version_id: rec.current.id,
+        body: { op: 'replace', text: 'x'.repeat(20_000_000) },
+      }],
+    }, 'slow');
+    const fast = api.editRecord('matter-1', rec.current.id, rec.current.content_hash,
+      { set: { next_step: 'Call' } }, 'fast');
+    await fast;
+    const err = await rejection(slow);
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('record_moved');
+    const current = (await api.getRecord('matter-1')).current;
+    expect(current.seq).toBe(2);
+    expect(err.current?.current_version_id).toBe(current.id);
+  });
+
+  it('a record that moves during the build writes a conflicted audit row', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+    const rec = await api.getRecord('matter-1');
+    const slow = api.createProposal({
+      origin: 'agent', rationale: 'x', items: [{
+        record_id: 'matter-1', base_version_id: rec.current.id, body: { op: 'replace', text: 'x'.repeat(20_000_000) },
+      }],
+    }, 'slow');
+    await api.editRecord('matter-1', rec.current.id, rec.current.content_hash, { set: { next_step: 'Call' } }, 'fast');
+    await rejection(slow);
+    const rows = (await api.getAudit()).filter((e) => e.action === 'proposal.create');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ outcome: 'conflicted', reason: 'record_moved', record_ids: ['matter-1'] });
   });
 
   it('newId after fixtures returns an id not already in the store', async () => {

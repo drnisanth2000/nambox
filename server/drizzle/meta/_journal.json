@@ -8,6 +8,13 @@
       "when": 1765756800000,
       "tag": "0000_core_records_audit_telemetry",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1765843200000,
+      "tag": "0001_proposals_actions",
+      "breakpoints": true
     }
   ]
 }

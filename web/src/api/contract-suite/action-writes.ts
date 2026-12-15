@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../errors';
-import { actionHash } from '../hash';
-import type { NamBoxApi } from '../contract';
-import type { MakeHarness } from './harness';
+import { ApiError } from '../errors.js';
+import { actionHash } from '../hash.js';
+import type { NamBoxApi } from '../contract.js';
+import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function actionWritesSuite(make: MakeHarness): void {
   let id = (name: string): string => name;
+  let provider = '';
 
   async function makeApi() {
     const h = await make();
     id = h.id;
+    provider = h.provider;
     return { api: h.api, clock: h.clock };
   }
 
@@ -55,7 +57,7 @@ export function actionWritesSuite(make: MakeHarness): void {
       const done = await api.approveAction(a.id, a.action_hash, 'approve-1');
       expect(done.state).toBe('approved');
       expect(done.outcome).toBe('committed');
-      expect(done.receipt).toMatchObject({ provider: 'stand-in' });
+      expect(done.receipt).toMatchObject({ provider });
       expect(await versionCounts(api)).toEqual(before);
       const audit = await api.getAudit();
       expect(audit).toHaveLength(auditBefore + 1);
@@ -85,7 +87,7 @@ export function actionWritesSuite(make: MakeHarness): void {
       const ev = (await api.getAudit()).find((e) => e.action_proposal_id === a.id)!;
       expect(ev.outcome).toBe('failed');
       expect(ev.reason).toBe('simulated failure');
-      expect(ev.receipt).toMatchObject({ provider: 'stand-in' });
+      expect(ev.receipt).toMatchObject({ provider });
       expect(JSON.stringify(ev.receipt)).not.toContain('simulated failure');
     });
 

@@ -1,9 +1,9 @@
 // Tests for A7: the first-release action types and the stand-in's new methods. Synthetic data only.
 import { describe, expect, it } from 'vitest';
-import type { ActionProposal, ActionType } from '../contract';
-import { ApiError } from '../errors';
-import type { NamBoxApi } from '../contract';
-import type { MakeHarness } from './harness';
+import type { ActionProposal, ActionType } from '../contract.js';
+import { ApiError } from '../errors.js';
+import type { NamBoxApi } from '../contract.js';
+import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function firstReleaseSuite(make: MakeHarness): void {

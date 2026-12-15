@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { ApiError } from '../errors';
-import { canonicalJson, sha256Hex } from '../hash';
-import type { NamBoxApi } from '../contract';
-import type { MakeHarness } from './harness';
+import { ApiError } from '../errors.js';
+import { canonicalJson, sha256Hex } from '../hash.js';
+import type { NamBoxApi } from '../contract.js';
+import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function builderRulesSuite(make: MakeHarness): void {
@@ -195,7 +195,9 @@ export function builderRulesSuite(make: MakeHarness): void {
       }, 'p1'));
       expect(err.status).toBe(409);
       expect(err.code).toBe('record_moved');
-      expect(err.current?.current_version_id).toBe(id('matter-1-v3'));
+      const current = (await api.getRecord(id('matter-1'))).current;
+      expect(current.seq).toBe(3);
+      expect(err.current?.current_version_id).toBe(current.id);
     });
 
     it('unset of an inherited name such as constructor is unknown_facet', async () => {
@@ -221,23 +223,6 @@ export function builderRulesSuite(make: MakeHarness): void {
       expect(err.facet).toBe('title');
     });
 
-    it('a record that moves while a proposal is being built is record_moved', async () => {
-      const api = await makeApi();
-      const rec = await api.getRecord(id('matter-1'));
-      const slow = api.createProposal({
-        origin: 'agent', rationale: 'x', items: [{
-          record_id: id('matter-1'), base_version_id: rec.current.id,
-          body: { op: 'replace', text: 'x'.repeat(20_000_000) },
-        }],
-      }, 'slow');
-      const fast = api.editRecord(id('matter-1'), rec.current.id, rec.current.content_hash,
-        { set: { next_step: 'Call' } }, 'fast');
-      await fast;
-      const err = await rejection(slow);
-      expect(err.status).toBe(409);
-      expect(err.code).toBe('record_moved');
-      expect(err.current?.current_version_id).toBe(id('matter-1-v2'));
-    });
   });
 
   describe('Cursor review leftovers', () => {
@@ -267,20 +252,6 @@ export function builderRulesSuite(make: MakeHarness): void {
       expect(audit[0]).toMatchObject({ action: 'proposal.create', outcome: 'conflicted', reason: 'record_moved', record_ids: [id('matter-2')] });
     });
 
-    it('a record that moves during the build writes a conflicted audit row', async () => {
-      const api = await makeApi();
-      const rec = await api.getRecord(id('matter-1'));
-      const slow = api.createProposal({
-        origin: 'agent', rationale: 'x', items: [{
-          record_id: id('matter-1'), base_version_id: rec.current.id, body: { op: 'replace', text: 'x'.repeat(20_000_000) },
-        }],
-      }, 'slow');
-      await api.editRecord(id('matter-1'), rec.current.id, rec.current.content_hash, { set: { next_step: 'Call' } }, 'fast');
-      await rejection(slow);
-      const rows = (await api.getAudit()).filter((e) => e.action === 'proposal.create');
-      expect(rows).toHaveLength(1);
-      expect(rows[0]).toMatchObject({ outcome: 'conflicted', reason: 'record_moved', record_ids: [id('matter-1')] });
-    });
 
     it('a batch that fails at approval stores the batch decision hash', async () => {
       const api = await makeApi();

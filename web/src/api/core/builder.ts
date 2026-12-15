@@ -1,9 +1,9 @@
 import type {
   FacetChange, FacetDef, Fields, IntentItem, Proposal, ProposalIntent, ProposalItem, ProposalOrigin, Registry,
   Version,
-} from '../contract';
-import { ApiError } from '../errors';
-import { canonicalJson, contentHash } from '../hash';
+} from '../contract.js';
+import { ApiError } from '../errors.js';
+import { canonicalJson, contentHash } from '../hash.js';
 
 /**
  * What the builder reads from a backend: the registry, records and versions by id, and new ids.
@@ -14,6 +14,8 @@ export interface BuildContext {
   record(id: string): { id: string; kind: string; current_version_id: string } | undefined;
   version(id: string): Version | undefined;
   newId(prefix: string): string;
+  /** The backend's content hash; the stand-in's five-key hash when left out. PROVISIONAL: 11.1 settles it. */
+  contentHash?: (item: { record_id: string; kind: string; fields: Fields; body: string; trashed: boolean }) => Promise<string>;
 }
 
 const MINUTE = 60_000;
@@ -173,7 +175,7 @@ async function buildItem(ctx: BuildContext, intent: IntentItem): Promise<Proposa
   if (body !== baseBody) changes.push({ facet: 'body', old: baseBody, new: body });
   if (trashed !== baseTrashed) changes.push({ facet: 'trashed', old: baseTrashed, new: trashed });
 
-  const hash = await contentHash({ record_id: recordId, kind, fields, body, trashed });
+  const hash = await (ctx.contentHash ?? contentHash)({ record_id: recordId, kind, fields, body, trashed });
   if (baseVersionId !== null) {
     // The hash was awaited: the record may have moved meanwhile.
     const cur = ctx.version(ctx.record(recordId)?.current_version_id ?? '');

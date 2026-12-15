@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { NamBoxApi } from '../contract';
-import type { MakeHarness } from './harness';
+import type { NamBoxApi } from '../contract.js';
+import type { MakeHarness } from './harness.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function messagesSuite(make: MakeHarness): void {

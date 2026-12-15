@@ -1,6 +1,6 @@
 // The shared contract suite (A3): the same tests run against the stand-in and the server.
-import type { Clock } from '../clock';
-import type { NamBoxApi } from '../contract';
+import type { Clock } from '../clock.js';
+import type { NamBoxApi } from '../contract.js';
 
 /** The time the synthetic fixtures are built around. */
 export const FIXTURE_TIME = '2026-12-14T09:00:00Z';
@@ -11,6 +11,8 @@ export interface Harness {
   clock: Clock & { advance(ms: number): void };
   /** The backend's id for a fixture's readable name, such as `proposal-1`. */
   id(name: string): string;
+  /** The provider name this backend writes in an action's receipt. */
+  provider: string;
 }
 
 export interface HarnessOptions {

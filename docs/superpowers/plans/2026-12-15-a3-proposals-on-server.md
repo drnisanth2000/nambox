@@ -33,16 +33,29 @@ against both.
 4. **Server storage.** A new migration, `0001_proposals_actions.sql`, adds
    tenant-scoped tables, each with forced row-level security and composite
    tenant foreign keys (§11.5):
-   - `proposals` and `proposal_items`;
+   - `proposals`, whose items are stored as written in one JSON column, because
+     they are the snapshot the owner approves and never change;
    - `action_proposals`;
    - `idempotency_keys` (key, method, stored result);
-   - `kill_switch`.
+   - `kill_switches`;
+   - `registries`, one registry per tenant. This is PROVISIONAL until the
+     registry tables of §11.6 are built.
    Approvals write versions through A2's `changeRecord`, and the audit log through
    `appendAuditEvent`, so nothing bypasses versions or the audit log.
-5. **Hashes.** Proposals keep the stand-in's five-key content hash, marked
-   PROVISIONAL, because the brief has not settled it. The stored version keeps
-   A2's §11.1 hash. The `// PROVISIONAL:` comments carry over unchanged.
-6. **No AI call and no outside action.** Approving an action records the
+5. **Hashes.** The builder takes its content hash from the backend. The
+   stand-in keeps its five-key hash, marked PROVISIONAL. The server uses A2's
+   §11.1 hash, so a proposal's item hash is the hash of the version it writes.
+   The `// PROVISIONAL:` comments carry over unchanged.
+6. **Shared code at run time.** The server's build includes `web/src/api/core`
+   and the contract types, so the built server holds them under `dist/web/`.
+   The shared files import with `.js` extensions, so Node runs them as they
+   are.
+7. **What stays stand-in-only.** Some tests can't hold on the server, so they
+   stay in `standin/standin-only.test.ts`:
+   - two tests that depend on the stand-in's in-memory timing. On the server,
+     the transactions decide the order instead.
+   - the check that a stored refusal is the very same object.
+8. **No AI call and no outside action.** Approving an action records the
    approval and its receipt only. The mail tickets (B3 onward) do the real work.
 
 ## Parts

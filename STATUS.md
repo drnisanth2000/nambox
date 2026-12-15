@@ -46,27 +46,41 @@ in the schema:
 is erased or 13 months after the row's `arrived_at`, whichever comes first.
 Each such update writes its own audit event.
 
-Rows leave the three tables in exactly two ways, both named in the brief, and
+Rows leave the tables in exactly two ways, both named in the brief, and
 never by a manual delete:
 
-1. **The retention purge** (below): only rows whose `arrived_at` is more than
-   24 months old, and only after that month's aggregates are written.
+1. **The retention purge** (below): only rows past 24 months, and only after
+   that month's aggregates are written.
 2. **The phi migration** (decision 157): if a facet is raised to phi after
    the fact, a named migration purges every affected row.
-
-Each run writes its own audit event with the count of rows removed. The
-aggregates table is never purged.
 
 **Approved by the owner, 2026-12-15 (decision 235).** Only a separate purge
 role may delete. The trigger allows a delete only for that role and only for
 rows older than 24 months, or inside a named phi migration. The app's normal
 role keeps no delete right.
 
+**How the trigger holds every delete to that path** (so a direct delete by the
+purge role cannot skip a step):
+
+- Each purge run first writes its own audit event (`telemetry.purge`, with
+  the number of rows it will remove, or the phi migration's name). The
+  trigger refuses any delete in a transaction that has not named such an
+  event.
+- A retention delete is refused unless the kept aggregates for that tenant
+  and month already exist. A phi-migration delete needs no aggregate.
+
 ### Retention
 
-Row-level telemetry is purged 24 months after `arrived_at`. Monthly
-aggregates are written to a plain table (not a materialized view) before each
-purge and kept.
+The age each table is measured from:
+
+| Table | Age taken from | Notes |
+| --- | --- | --- |
+| `engine_events` | its own `arrived_at` | |
+| `owner_decisions` | the `arrived_at` of the engine event it decides | That event is purged in the same run, after its decisions, so the age is always readable. |
+| `sop_events` | **not purged by retention** (proposed, waiting for the owner) | The brief says the SOP list must be rebuildable from `sop_events` alone; purging an old `created` event would lose a live SOP. These rows hold no mail content, so keeping them is cheap. The phi migration can still remove them. |
+
+Monthly aggregates are written to a plain table (not a materialized view)
+before each purge and kept.
 
 ### The study it serves (as amended, round 97)
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Inbox } from '../screens/Inbox/Inbox'
+import { Outbox } from '../screens/Outbox/Outbox'
 import { Placeholder } from '../screens/Placeholder'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
@@ -30,7 +31,7 @@ function Screen({ route }: { route: string }) {
     case '/today':
       return <Placeholder name="Today" />
     case '/outbox':
-      return <Placeholder name="Outbox" />
+      return <Outbox />
     case '/settings':
       return <Placeholder name="Settings" />
     // First-release screens (A7). Each is filled in by its own ticket (E3, E5, E6, E8); E2 built the Inbox.

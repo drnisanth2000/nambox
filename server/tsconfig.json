@@ -9,6 +9,7 @@
     "exactOptionalPropertyTypes": true,
     "skipLibCheck": true,
     "isolatedModules": true,
+    "types": ["node"],
     "noEmit": true,
     "outDir": "dist",
     "rootDir": "src"

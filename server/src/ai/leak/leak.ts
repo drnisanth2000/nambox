@@ -1,0 +1,172 @@
+// C3, the leak check (design §5 step 4). The last gate before anything leaves the server: plain
+// code scans the exact outgoing request for every name and address in that request's codebook and
+// for ID patterns. Any hit blocks the request. It fails closed: an error inside the check blocks too.
+// Patient requests use a stricter set (decision 200). The check never repeats what it found: a
+// result and a block record name only the kinds of hit, so the log itself cannot leak.
+
+/** What the check knows about this one request. */
+export interface LeakContext {
+  /** Every real name in the request's codebook (people and organisations). */
+  names: readonly string[];
+  /** Every real mail address of the request's parties. */
+  addresses: readonly string[];
+  /** Patient case questions use the stricter pattern set. */
+  strict: boolean;
+}
+
+export type HitKind =
+  | 'name' | 'address' | 'email' | 'phone' | 'pan' | 'gstin' | 'aadhaar' | 'account_number' | 'ifsc'
+  | 'health_id' | 'long_number' | 'date' | 'doctor_name' | 'checker_error';
+
+export type LeakResult = { ok: true } | { ok: false; hits: HitKind[] };
+
+/** A recorded block: when, how strict, and the kinds of hit. Never the text. */
+export interface LeakBlock {
+  at: string;
+  strict: boolean;
+  hits: HitKind[];
+}
+
+export interface BlockLog {
+  record(block: LeakBlock): Promise<void>;
+}
+
+export class InMemoryBlockLog implements BlockLog {
+  readonly blocks: LeakBlock[] = [];
+  async record(block: LeakBlock): Promise<void> {
+    this.blocks.push(block);
+  }
+}
+
+// The text is checked in three forms, so spacing and lookalike tricks do not slip through:
+//   spaced:  lower-case, lookalikes folded (NFKC), invisible characters removed, any run of
+//            spaces or punctuation made one space;
+//   compact: the same with every space and punctuation removed;
+//   digits:  the original with spaces, dots and dashes between digits removed.
+const INVISIBLE = /[\u00ad\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g;
+
+function spaced(text: string): string {
+  return ` ${text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}@]+/gu, ' ').trim()} `;
+}
+function compact(text: string): string {
+  return text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+function joinDigits(text: string): string {
+  return text.normalize('NFKC').replace(INVISIBLE, '').replace(/(?<=\d)[\s.\-–—()/]+(?=\d)/g, '');
+}
+
+const PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
+  ['email', /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/i],
+  ['pan', /\b[A-Z]{3}[ABCFGHLJPT][A-Z]\d{4}[A-Z]\b/i],
+  ['gstin', /\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b/i],
+  ['ifsc', /\b[A-Z]{4}0[A-Z0-9]{6}\b/],
+];
+const DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
+  ['aadhaar', /(?<!\d)[2-9]\d{11}(?!\d)/],
+  ['phone', /(?<!\d)(?:\+?91|0)?[6-9]\d{9}(?!\d)/],
+  ['account_number', /(?<!\d)\d{9,18}(?!\d)/],
+];
+/** Added for patient requests. */
+const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
+  ['health_id', /\b(abha|uhid|mrn|ip\s*no|op\s*no|patient\s*id|hospital\s*no|bed\s*no)\b/i],
+  ['date', /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{2,4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b/i],
+  ['doctor_name', /\b[Dd][Rr]\.?\s+[A-Z][a-z]/],
+];
+const STRICT_DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
+  ['long_number', /(?<!\d)\d{5,}(?!\d)/],
+];
+
+/** Checks one outgoing request. Any problem, including an error in the check, is a block. */
+export function checkLeak(request: unknown, context: LeakContext): LeakResult {
+  try {
+    const text = flatten(request);
+    const hits = new Set<HitKind>();
+    const spacedText = spaced(text);
+    const compactText = compact(text);
+    const digitText = joinDigits(text);
+
+    for (const name of context.names) {
+      if (nameFound(name, spacedText, compactText)) hits.add('name');
+    }
+    for (const address of context.addresses) {
+      const a = address.trim();
+      if (a !== '' && (spacedText.includes(spaced(a).trim()) || compactText.includes(compact(a)))) hits.add('address');
+    }
+    for (const [kind, pattern] of PATTERNS) if (pattern.test(text)) hits.add(kind);
+    for (const [kind, pattern] of DIGIT_PATTERNS) if (pattern.test(digitText)) hits.add(kind);
+    if (context.strict) {
+      for (const [kind, pattern] of STRICT_PATTERNS) if (pattern.test(text)) hits.add(kind);
+      for (const [kind, pattern] of STRICT_DIGIT_PATTERNS) if (pattern.test(digitText)) hits.add(kind);
+    }
+    return hits.size === 0 ? { ok: true } : { ok: false, hits: [...hits].sort() };
+  } catch {
+    return { ok: false, hits: ['checker_error'] };
+  }
+}
+
+/**
+ * Every key and value of the request as plain text, one per line. Not JSON: JSON writes a line break
+ * as "\\n", which would glue the "n" to the next word and hide a short name from the word check.
+ * Anything that is not plain data, or a loop, throws, and the caller blocks.
+ */
+function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
+  if (depth > 50) throw new Error('too deep');
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'object') throw new Error('not plain data');
+  if (seen.has(value)) throw new Error('a loop');
+  seen.add(value);
+  const parts = Array.isArray(value)
+    ? value.map((v) => flatten(v, depth + 1, seen))
+    : Object.entries(value).map(([k, v]) => `${k}\n${flatten(v, depth + 1, seen)}`);
+  seen.delete(value);
+  return parts.join('\n');
+}
+
+/**
+ * A name is found if the whole name appears with any spacing or punctuation ("Meera-Iyer"), if any
+ * part of three letters or more appears as a word on its own ("Iyer"), if two or more of its words
+ * appear run together ("SunriseTraders"), or if the name or a part is spelt out ("M e e r a").
+ */
+function nameFound(name: string, spacedText: string, compactText: string): boolean {
+  const whole = compact(name);
+  if (whole.length === 0) return false;
+  if (whole.length >= 4 && compactText.includes(whole)) return true;
+  const words = spaced(name).trim().split(' ').filter((w) => w.length > 0);
+  if (spacedText.includes(` ${words.join(' ')} `)) return true;
+  if (words.some((w) => w.length >= 3 && spacedText.includes(` ${w} `))) return true;
+  // Two or more of the name's words run together, in any spacing: "SunriseTraders", "meera.iyer".
+  for (let i = 0; i < words.length; i++) {
+    for (let j = i + 2; j <= words.length; j++) {
+      const run = words.slice(i, j).join('');
+      if (run.length >= 6 && compactText.includes(run)) return true;
+    }
+  }
+  return [whole, ...words].some((w) => lettersSpacedOut(compact(w), spacedText));
+}
+
+/** "m e e r a" or "m.e.e.r.a": single letters in a row that spell the name. */
+function lettersSpacedOut(whole: string, spacedText: string): boolean {
+  if (whole.length < 3) return false;
+  return spacedText.includes(` ${[...whole].join(' ')} `);
+}
+
+/**
+ * The only way a request leaves: it is checked, and sent only if clean. A block is recorded and
+ * nothing is sent; the caller shows the mail to the owner without an AI suggestion.
+ */
+export async function sendIfClean<T>(
+  request: unknown,
+  context: LeakContext,
+  send: () => Promise<T>,
+  log: BlockLog,
+  now: () => Date = () => new Date(),
+): Promise<{ sent: true; answer: T } | { sent: false; hits: HitKind[] }> {
+  const result = checkLeak(request, context);
+  if (!result.ok) {
+    await log.record({ at: now().toISOString(), strict: context.strict, hits: result.hits });
+    return { sent: false, hits: result.hits };
+  }
+  return { sent: true, answer: await send() };
+}

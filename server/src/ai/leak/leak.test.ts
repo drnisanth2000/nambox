@@ -1,0 +1,117 @@
+// C3 acceptance: a planted name, a planted phone and a name with odd spacing all block, and an
+// error inside the checker blocks too. Synthetic names and numbers only.
+import { describe, expect, it } from 'vitest';
+import { checkLeak, InMemoryBlockLog, sendIfClean, type LeakContext } from './index.js';
+
+const CONTEXT: LeakContext = {
+  names: ['Meera Iyer', 'Sunrise Traders Pvt Ltd', 'Ram'],
+  addresses: ['accounts@sunrise.example'],
+  strict: false,
+};
+
+/** A clean request, shaped like the encoder's output. */
+const clean = (firstLines = 'Please find our invoice for [amount ₹10k–1 lakh] due [date: in 4 weeks]. Regards, PERSON_7U7PX, [email], [phone]') => ({
+  parties: [{ code: 'ORG_4M9NM', kind: 'org', role: 'vendor' }, { code: 'PERSON_7U7PX', kind: 'person', role: 'vendor contact' }],
+  fields: { subject: 'Invoice INV-2041 from ORG_4M9NM', firstLines },
+});
+
+describe('ai/leak: what passes', () => {
+  it('passes a properly encoded request', () => {
+    expect(checkLeak(clean(), CONTEXT)).toEqual({ ok: true });
+  });
+
+  it('does not mistake a code, band or placeholder for a leak', () => {
+    const request = clean('ORG_4M9NM sent [amount ₹1–10 lakh]; PERSON_7U7PX replies [date: in 12 days]. Invoice INV-2041.');
+    expect(checkLeak(request, { ...CONTEXT, strict: true })).toEqual({ ok: true });
+  });
+});
+
+describe('ai/leak: what blocks', () => {
+  const blocks = (firstLines: string, context: LeakContext = CONTEXT) => {
+    const result = checkLeak(clean(firstLines), context);
+    return result.ok ? [] : result.hits;
+  };
+
+  it('blocks a planted name', () => {
+    expect(blocks('Regards, Meera Iyer')).toContain('name');
+    expect(blocks('Regards, Iyer')).toContain('name');
+    expect(blocks('Sent by Sunrise Traders')).toContain('name');
+    expect(blocks('Thanks,\nRam')).toContain('name');
+  });
+
+  it('blocks a name with odd spacing, punctuation, case or hidden characters', () => {
+    for (const odd of ['M e e r a  I y e r', 'MEERA-IYER', 'meera.iyer', 'Mee\u200bra Iyer', 'Ｍｅｅｒａ Iyer', 'm.e.e.r.a', 'SunriseTraders']) {
+      expect(blocks(`Regards, ${odd}`), odd).toContain('name');
+    }
+  });
+
+  it('blocks a planted phone, however it is written', () => {
+    for (const phone of ['9876543210', '+91 98765 43210', '098765-43210', '98765.43210', '(98765) 43210']) {
+      expect(blocks(`Call ${phone}`), phone).toContain('phone');
+    }
+  });
+
+  it('blocks addresses and the ID patterns', () => {
+    expect(blocks('write to accounts@sunrise.example')).toEqual(expect.arrayContaining(['address', 'email']));
+    expect(blocks('or someone@else.example')).toContain('email');
+    expect(blocks('PAN ABCPK1234F')).toContain('pan');
+    expect(blocks('GSTIN 29ABCDE1234F1Z5')).toContain('gstin');
+    expect(blocks('Aadhaar 2345 6789 0124')).toContain('aadhaar');
+    expect(blocks('a/c 918020041122334')).toContain('account_number');
+    expect(blocks('IFSC UTIB0001234')).toContain('ifsc');
+  });
+
+  it('checks every field, keys included', () => {
+    const request = { ...clean(), extra: { 'Meera Iyer': 'x' } };
+    expect(checkLeak(request, CONTEXT)).toEqual({ ok: false, hits: ['name'] });
+  });
+
+  it('uses the stricter set for patient requests', () => {
+    const strict = { ...CONTEXT, strict: true };
+    for (const [text, kind] of [
+      ['UHID 000123 follow-up', 'health_id'], ['seen on 12 Jan 2027', 'date'], ['on 12/01/2027', 'date'],
+      ['referred by Dr. Rao', 'doctor_name'], ['sample 44712', 'long_number'],
+    ] as const) {
+      expect(blocks(text), text).toEqual([]);
+      expect(blocks(text, strict), text).toContain(kind);
+    }
+  });
+
+  it('names only the kinds of hit, never the text it found', () => {
+    const result = checkLeak(clean('Regards, Meera Iyer, 9876543210'), CONTEXT);
+    expect(result.ok).toBe(false);
+    expect(result.ok ? [] : result.hits).toEqual(expect.arrayContaining(['name', 'phone']));
+    expect(JSON.stringify(result)).not.toMatch(/meera|9876/i);
+  });
+});
+
+describe('ai/leak: fails closed', () => {
+  it('blocks when the check itself errors', () => {
+    const loop: Record<string, unknown> = { fields: { subject: 'x' } };
+    loop.self = loop;
+    expect(checkLeak(loop, CONTEXT)).toEqual({ ok: false, hits: ['checker_error'] });
+    const throwing = { get fields(): string { throw new Error('boom'); } };
+    expect(checkLeak(throwing, CONTEXT)).toEqual({ ok: false, hits: ['checker_error'] });
+    expect(checkLeak({ f: () => 1 }, CONTEXT)).toEqual({ ok: false, hits: ['checker_error'] });
+    expect(checkLeak(clean(), { ...CONTEXT, names: null as unknown as string[] })).toEqual({ ok: false, hits: ['checker_error'] });
+  });
+
+  it('sends only a clean request, and records a block without sending', async () => {
+    const log = new InMemoryBlockLog();
+    let sends = 0;
+    const send = async () => { sends++; return 'answer'; };
+    const now = () => new Date('2026-12-15T05:30:00Z');
+
+    expect(await sendIfClean(clean(), CONTEXT, send, log, now)).toEqual({ sent: true, answer: 'answer' });
+    expect(await sendIfClean(clean('Regards, Meera'), CONTEXT, send, log, now)).toEqual({ sent: false, hits: ['name'] });
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    expect(await sendIfClean(loop, CONTEXT, send, log, now)).toEqual({ sent: false, hits: ['checker_error'] });
+
+    expect(sends).toBe(1);
+    expect(log.blocks).toEqual([
+      { at: '2026-12-15T05:30:00.000Z', strict: false, hits: ['name'] },
+      { at: '2026-12-15T05:30:00.000Z', strict: false, hits: ['checker_error'] },
+    ]);
+  });
+});

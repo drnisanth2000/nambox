@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 107 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) held for the owner's next answer |
 | 2026-12-15 | 106 | Owner review, batch 2: AI and privacy. 69 approved for codebook / de-identified requests, with cost per customer later and fixed-monthly Gemini and Grok sign-in plans added as gateway providers (tokens and estimated API cost logged, monthly fees counted, separate from the OpenRouter caps, zero-retention calls kept on OpenRouter); 132 rewritten to match the codebook and to move own models to later; 133 rewritten: rules first plus one AI suggestion per mail during the study; 97 approved and named Cascade Learning, with broken rules sent to the owner; 141 approved for the first release, with browser reading of other accounts later |
 | 2026-12-15 | 105 | Owner review of the Proposed rows, batch 1: rows already overtaken. 77, 137 and 124–125 dropped ("no"); 25 rewritten to match 179 and 208 ("change"); 134 approved with wording matching the codebook rules of 198–200, so patient mail goes as a generic case question. The owner parked 18 rows that only later work needs (Letters, Website, later packs, billing, model workshop and others): they stay Proposed and are marked parked |
 | 2026-12-15 | 101 | The review routine (234) becomes a reusable skill, `ai-review-routine`, with no NamBox names in it. It lives in the owner's public skills repository, `drnambison-skills`, for anyone to use, with a copy in `.claude/skills/ai-review-routine/` for agents here. The owner first chose CC BY 4.0, then moved it to MIT with the rest of that repository, separate from NamBox's AGPL (238) |
@@ -442,7 +443,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-139 rows are decided by the owner, 81 are proposals awaiting your yes (18 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
+142 rows are decided by the owner, 78 are proposals awaiting your yes (19 of them parked for later), and 1 is open. Rows cover all 238 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -545,8 +546,8 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 134 | OpenRouter with zero retention, training opt-out and prompt logging off is used for all mail, always through the codebook: identities never leave the server, and patient mail goes only as a generic case question (198–200) | Decided | Owner, round 105: "yes", with the wording changed to match 198–200 rather than ordinary mail only (conflict C4) |
 | 135 | Presidio is the main tool for hiding personal details, plus our own Indian ID detectors | Decided |  |
 | 97 | Graduation (Cascade Learning, CL): AI decisions logged with your verdict, then a small model, then a rule; shadow-tested, owner-approved, falls back on accuracy loss. A rule that breaks asks the owner for a fix; it is never silently weakened | Decided | Owner, round 106: "yes", noting the Cascade Learning name and that broken rules prompt the owner |
-| 106 | AI engineering rules: Zod-checked outputs, all calls through the gateway, golden-set evals in CI, full traces, guardrails | Proposed | Self-hosted Promptfoo and Langfuse |
-| 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Proposed | Threshold is Q41 |
+| 106 | AI engineering rules: Zod-checked outputs, all calls through the gateway, golden-set evals in CI run with the existing test tool (Vitest), full traces, guardrails. Promptfoo and Langfuse are not added now; each comes back as its own proposal only if needed | Decided | Owner, round 107: "change" as recommended, to keep the server within its ~2 GB memory share (214). Was: self-hosted Promptfoo and Langfuse |
+| 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Proposed | Threshold is Q41; Parked for later (owner, round 107) |
 | 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Proposed | Later; Parked for later (owner, round 105) |
 | 105 | Knowledge packs: a professional's own books answer with checked page citations | Proposed | Later; Parked for later (owner, round 105) |
 | 20 | MedGemma for drafting only; regulator-cleared models for detection | Proposed | Clinic pack; Parked for later (owner, round 105) |
@@ -559,9 +560,9 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 7 | Agents work in tandem, with tool calling and outside connectors | Decided |  |
 | 131 | Keep tool calls, browser use (sites with no API) and computer use (desktop companion) | Decided | Timing per 48–50 and 61–62 |
 | 126 | Test OpenWorker Harness against Mastra on one real task before choosing the agent engine; keep the engine behind our own interface | Decided |  |
-| 58 | Agents are workspace members you assign work to; results come back as proposals | Proposed |  |
+| 58 | Agents are workspace members you assign work to; results come back as proposals | Decided | Owner, round 107: "yes". Consistent with 158 |
 | 59 | Each agent has a job description: skills, tools, data scope, schedule, budget, approval level | Proposed | Kill switch and caps now in 138 |
-| 60 | Outside assistants (Hermes, Claude and others) connect through our MCP server with a scoped token; never approval authority | Proposed |  |
+| 60 | Outside assistants (Hermes, Claude and others) connect through our MCP server with a scoped token; never approval authority | Decided | Owner, round 107: "yes". Consistent with 158 |
 | 127 | One personal assistant: Hermes, self-hosted on the VPS; skip Nous Portal and OpenWorker Desktop | Proposed |  |
 | 128 | Hermes setup: no email channel on the real mailbox; read-only mail skill; Telegram locked to you; Docker; private dashboard; Hindsight memory | Proposed |  |
 | 129 | Keep OneOS's eight Hermes rules; approvals recorded only in the system of record, never in Telegram | Proposed |  |

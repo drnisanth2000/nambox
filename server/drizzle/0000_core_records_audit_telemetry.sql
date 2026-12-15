@@ -500,8 +500,8 @@ CREATE TRIGGER monthly_aggregates_append_only
 -- its run's telemetry.purge audit event and named it in nambox.purge_event.
 -- A retention delete needs rows past 24 months whose month's aggregates are
 -- already kept; a named phi migration (nambox.phi_migration) may remove any
--- row. sop_events are not purged by retention (proposed, waiting for the
--- owner): the SOP list must stay rebuildable from them alone.
+-- row. sop_events are not purged by retention (decision 236): the SOP list
+-- must stay rebuildable from them alone.
 CREATE FUNCTION telemetry.check_purge() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE

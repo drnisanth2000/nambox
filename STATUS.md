@@ -65,9 +65,11 @@ purge role cannot skip a step):
 - Each purge run first writes its own audit event (`telemetry.purge`, with
   the number of rows it will remove, or the phi migration's name). The
   trigger refuses any delete in a transaction that has not named such an
-  event.
-- A retention delete is refused unless the kept aggregates for that tenant
-  and month already exist. A phi-migration delete needs no aggregate.
+  event, written in that same transaction: an earlier run's event cannot be
+  reused.
+- A retention delete is refused unless the kept aggregates for that tenant,
+  month and arm already exist. A phi-migration delete needs no aggregate.
+- Only the purge role writes the kept aggregates; the app reads them.
 - A retention delete on `sop_events` is always refused (decision 236); only
   a named phi migration may remove them.
 

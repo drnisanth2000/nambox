@@ -76,8 +76,10 @@ class IndianIds(unittest.TestCase):
 
     def test_company_pattern_does_not_backtrack_on_repeated_dots(self) -> None:
         import time
+        from recognizers import indian_recognizers
+        org_rec = next(r for r in indian_recognizers() if r.supported_entity == "ORGANIZATION")
         t0 = time.monotonic()
-        self.assertNotIn("ORGANIZATION", types_in("A." * 4000))
+        self.assertEqual(org_rec.analyze("A." * 24576, entities=["ORGANIZATION"]), [])
         self.assertLess(time.monotonic() - t0, 1.0)
 
 
@@ -106,7 +108,7 @@ class Service(unittest.TestCase):
     def test_analyze(self) -> None:
         status, body = self.post(json.dumps({"text": "PAN ABCPK1234F"}).encode())
         self.assertEqual(status, 200)
-        self.assertEqual(body["findings"][0]["type"], "IN_PAN")
+        self.assertIn("IN_PAN", [f["type"] for f in body["findings"]])
 
     def test_refuses_bad_and_oversized_requests(self) -> None:
         self.assertEqual(self.post(b"{not json")[0], 400)

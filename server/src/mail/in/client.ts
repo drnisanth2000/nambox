@@ -10,11 +10,24 @@ export interface FolderState {
   uidNext: number;
 }
 
-export interface FetchedMail {
+/** What Gmail says about one mail right now: read, starred and its own labels. */
+export interface ObservedMail {
   uid: number;
+  /** Gmail's id for the mail, the same in every folder (X-GM-MSGID); null off Gmail. */
+  gmailId: string | null;
+  read: boolean;
+  starred: boolean;
+  /** The owner's labels; Gmail's system labels (\Inbox, \Important ...) are left out. */
+  labels: string[];
+}
+
+export interface FetchedMail extends ObservedMail {
   /** The raw message, for parsing only. It is never stored. */
   source: Buffer;
 }
+
+/** Where a mail that left the folder went (B2). */
+export type Whereabouts = 'archived' | 'trash' | 'gone';
 
 export interface ReadOnlyFolder {
   readonly state: FolderState;
@@ -25,11 +38,20 @@ export interface ReadOnlyFolder {
   /** UIDs of mail received on or after this day. */
   uidsSince(day: Date): Promise<number[]>;
   fetch(uids: number[]): AsyncIterable<FetchedMail>;
+  /** Read, starred and labels of every mail in the folder, without the mail itself. */
+  observe(): Promise<ObservedMail[]>;
   close(): Promise<void>;
 }
 
 export interface MailClient {
   openReadOnly(folder: string): Promise<ReadOnlyFolder>;
+  /** Where a mail went after it left a folder: Trash, All Mail (archived), or nowhere. */
+  locate(gmailId: string): Promise<Whereabouts>;
+  /**
+   * Waits for Gmail to say something changed in the folder (IMAP IDLE), up to `ms`. True when it
+   * did, false on time-out or abort.
+   */
+  waitForNews(folder: string, ms: number, signal?: AbortSignal): Promise<boolean>;
   logout(): Promise<void>;
 }
 
@@ -66,6 +88,13 @@ export function wrapImapFlow(client: ImapFlow): MailClient {
   return new ImapFlowClient(client);
 }
 
+const TRASH = '[Gmail]/Trash';
+const ALL_MAIL = '[Gmail]/All Mail';
+
+export function ownLabels(labels: Iterable<string> | undefined): string[] {
+  return [...(labels ?? [])].filter((l) => !l.startsWith('\\')).sort();
+}
+
 class ImapFlowClient implements MailClient {
   constructor(
     private readonly client: ImapFlow,
@@ -84,6 +113,14 @@ class ImapFlowClient implements MailClient {
     const client = this.client;
     const uids = async (query: Parameters<ImapFlow['search']>[0]): Promise<number[]> =>
       ((await client.search(query, { uid: true })) || []).sort((a, b) => a - b);
+    const observed = (m: { uid: number; emailId?: string | undefined; flags?: Set<string> | undefined;
+      labels?: Set<string> | undefined }) => ({
+      uid: m.uid,
+      gmailId: m.emailId ?? null,
+      read: m.flags?.has('\\Seen') ?? false,
+      starred: m.flags?.has('\\Flagged') ?? false,
+      labels: ownLabels(m.labels),
+    });
     return {
       state: { uidValidity: box.uidValidity.toString(), uidNext: box.uidNext },
       unreadUids: () => uids({ seen: false }),
@@ -92,15 +129,61 @@ class ImapFlowClient implements MailClient {
       uidsSince: (day) => uids({ since: day }),
       async *fetch(list) {
         if (list.length === 0) return;
-        for await (const m of client.fetch(list.join(','), { uid: true, source: true }, { uid: true })) {
-          if (m.source) yield { uid: m.uid, source: m.source };
+        const query = { uid: true, source: true, flags: true, labels: true, emailId: true } as const;
+        for await (const m of client.fetch(list.join(','), query, { uid: true })) {
+          if (m.source) yield { ...observed(m), source: m.source };
         }
+      },
+      async observe() {
+        if (box.exists === 0) return [];
+        const out: ObservedMail[] = [];
+        for await (const m of client.fetch('1:*', { uid: true, flags: true, labels: true, emailId: true })) {
+          out.push(observed(m));
+        }
+        return out;
       },
       close: async () => lock.release(),
     };
+  }
+
+  async locate(gmailId: string): Promise<Whereabouts> {
+    for (const [folder, where] of [[TRASH, 'trash'], [ALL_MAIL, 'archived']] as const) {
+      const lock = await this.client.getMailboxLock(folder, { readOnly: true });
+      try {
+        const found = await this.client.search({ emailId: gmailId }, { uid: true });
+        if (found && found.length > 0) return where;
+      } finally {
+        lock.release();
+      }
+    }
+    return 'gone';
+  }
+
+  async waitForNews(folder: string, ms: number, signal?: AbortSignal): Promise<boolean> {
+    const lock = await this.client.getMailboxLock(folder, { readOnly: true });
+    try {
+      return await new Promise<boolean>((resolve) => {
+        const done = (news: boolean) => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          for (const e of EVENTS) this.client.off(e, onNews);
+          resolve(news);
+        };
+        const onNews = () => done(true);
+        const onAbort = () => done(false);
+        const timer = setTimeout(() => done(false), ms);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        for (const e of EVENTS) this.client.on(e, onNews);
+        void this.client.idle().catch(() => done(false));
+      });
+    } finally {
+      lock.release(); // the next command ends IDLE
+    }
   }
 
   async logout(): Promise<void> {
     await this.client.logout();
   }
 }
+
+const EVENTS = ['exists', 'expunge', 'flags'] as const;

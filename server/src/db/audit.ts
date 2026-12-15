@@ -1,5 +1,5 @@
 import type { TransactionSql } from 'postgres';
-import { type Json, sha256Canonical, uuidv7 } from './canonical.js';
+import { canonicalUuid, canonicalUuidOrNull, type Json, sha256Canonical, uuidv7 } from './canonical.js';
 
 export type ActorKind = 'owner' | 'agent' | 'rule' | 'system';
 export type Outcome = 'committed' | 'refused' | 'expired' | 'conflicted' | 'failed';
@@ -66,7 +66,7 @@ function eventHash(row: ChainRow): string {
     detail: row.detail,
     receipt: row.receipt,
     prev_hash: row.prev_hash,
-  });
+  }, { nfc: false });
 }
 
 /**
@@ -88,18 +88,18 @@ export async function appendAuditEvent(
   if (!head) throw new Error('this tenant has no audit head');
 
   const row: ChainRow = {
-    id: input.id ?? uuidv7(),
-    tenant_id: tenantId,
+    id: canonicalUuid(input.id ?? uuidv7()),
+    tenant_id: canonicalUuid(tenantId),
     seq: (BigInt(head.last_seq) + 1n).toString(),
     at_us: head.at_us,
-    actor_id: input.actorId,
+    actor_id: canonicalUuidOrNull(input.actorId),
     actor_kind: input.actorKind,
-    on_behalf_of: input.onBehalfOf ?? null,
+    on_behalf_of: canonicalUuidOrNull(input.onBehalfOf),
     action: input.action,
     outcome: input.outcome,
-    proposal_id: input.proposalId ?? null,
-    record_id: input.recordId ?? null,
-    version_id: input.versionId ?? null,
+    proposal_id: canonicalUuidOrNull(input.proposalId),
+    record_id: canonicalUuidOrNull(input.recordId),
+    version_id: canonicalUuidOrNull(input.versionId),
     content_hash: input.contentHash ?? null,
     reason: input.reason ?? null,
     detail: input.detail ?? null,

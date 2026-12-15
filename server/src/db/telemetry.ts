@@ -14,6 +14,9 @@ export async function startPurgeRun(
   tenantId: string,
   run: { kind: 'retention'; rows: number } | { kind: 'phi_migration'; migration: string; rows: number },
 ): Promise<string> {
+  if (run.kind === 'phi_migration' && run.migration.trim() === '') {
+    throw new Error('a phi migration needs its name');
+  }
   const eventId = await appendAuditEvent(tx, tenantId, {
     actorId: null,
     actorKind: 'system',
@@ -25,8 +28,29 @@ export async function startPurgeRun(
       : { rows: run.rows, migration: run.migration },
   });
   await tx`SELECT set_config('nambox.purge_event', ${eventId}, true)`;
-  if (run.kind === 'phi_migration') {
-    await tx`SELECT set_config('nambox.phi_migration', ${run.migration}, true)`;
-  }
+  // Set on every run: a retention run must not inherit an earlier phi run's marker.
+  await tx`SELECT set_config('nambox.phi_migration',
+    ${run.kind === 'phi_migration' ? run.migration : ''}, true)`;
   return eventId;
+}
+
+/**
+ * Clears object_id on telemetry rows 13 months after arrival (STATUS.md):
+ * writes the clearing's own audit event, names it for the update trigger, then
+ * clears. Run as nambox_app, one tenant per transaction. Returns the rows cleared.
+ */
+export async function clearObjectIds(tx: TransactionSql, tenantId: string, eventIds: string[]): Promise<number> {
+  const eventId = await appendAuditEvent(tx, tenantId, {
+    actorId: null,
+    actorKind: 'system',
+    action: 'telemetry.clear_object_id',
+    outcome: 'committed',
+    reason: 'age_13_months',
+    detail: { rows: eventIds.length },
+  });
+  await tx`SELECT set_config('nambox.clear_event', ${eventId}, true)`;
+  const cleared = await tx`
+    UPDATE telemetry.engine_events SET object_id = NULL
+     WHERE event_id = ANY(${eventIds}::uuid[]) AND object_id IS NOT NULL`;
+  return cleared.count;
 }

@@ -3,29 +3,51 @@ import { createHash, randomBytes } from 'node:crypto';
 /** A JSON value as the canonical form accepts it. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
+export interface CanonicalOptions {
+  /** NFC-normalise text first. §11.1 asks it for record content; the audit chain (§11.4) is strict JCS. */
+  nfc: boolean;
+}
+
 /**
  * JCS (RFC 8785) canonical JSON: keys sorted by UTF-16 code units, no
- * insignificant whitespace, numbers in ECMAScript form. Text is NFC-normalised
- * first, as §11.1 requires.
+ * insignificant whitespace, numbers in ECMAScript form. With `nfc`, text is
+ * NFC-normalised first, and two keys that become the same name are refused.
  */
-export function canonicalize(value: Json): string {
+export function canonicalize(value: Json, options: CanonicalOptions = { nfc: true }): string {
+  const text = (s: string) => (options.nfc ? s.normalize('NFC') : s);
   if (value === null || typeof value === 'boolean') return JSON.stringify(value);
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new TypeError('canonical JSON has no NaN or Infinity');
     return JSON.stringify(value);
   }
-  if (typeof value === 'string') return JSON.stringify(value.normalize('NFC'));
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
+  if (typeof value === 'string') return JSON.stringify(text(value));
+  if (Array.isArray(value)) return `[${value.map((v) => canonicalize(v, options)).join(',')}]`;
   const keys = Object.keys(value)
     .filter((k) => value[k] !== undefined)
-    .map((k) => [k.normalize('NFC'), k] as const)
+    .map((k) => [text(k), k] as const)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return `{${keys.map(([nk, k]) => `${JSON.stringify(nk)}:${canonicalize(value[k] as Json)}`).join(',')}}`;
+  for (let i = 1; i < keys.length; i++) {
+    if (keys[i]![0] === keys[i - 1]![0]) throw new TypeError('two keys name the same text after normalising');
+  }
+  return `{${keys.map(([nk, k]) => `${JSON.stringify(nk)}:${canonicalize(value[k] as Json, options)}`).join(',')}}`;
 }
 
 /** SHA-256 over the canonical form, as lowercase hex. */
-export function sha256Canonical(value: Json): string {
-  return createHash('sha256').update(canonicalize(value), 'utf8').digest('hex');
+export function sha256Canonical(value: Json, options: CanonicalOptions = { nfc: true }): string {
+  return createHash('sha256').update(canonicalize(value, options), 'utf8').digest('hex');
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A UUID in the form Postgres returns it (lowercase), so hashes match what is read back. */
+export function canonicalUuid(id: string): string {
+  const lower = id.toLowerCase();
+  if (!UUID.test(lower)) throw new TypeError('not a UUID');
+  return lower;
+}
+
+export function canonicalUuidOrNull(id: string | null | undefined): string | null {
+  return id === null || id === undefined ? null : canonicalUuid(id);
 }
 
 /** A UUID version 7: time-ordered, so ids sort by when they were made. */

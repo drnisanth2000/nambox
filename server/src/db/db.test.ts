@@ -2,10 +2,10 @@ import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getTableColumns, getTableName } from 'drizzle-orm';
 import { verifyAuditChain, appendAuditEvent } from './audit.js';
-import { canonicalize, uuidv7 } from './canonical.js';
+import { canonicalize, sha256Canonical, uuidv7 } from './canonical.js';
 import { changeRecord, contentHash, createRecord, RecordConflict, type VersionContent } from './records.js';
 import { ALL_TABLES } from './schema.js';
-import { startPurgeRun } from './telemetry.js';
+import { clearObjectIds, startPurgeRun } from './telemetry.js';
 import { createTenant, withTenant } from './tenant.js';
 import { startTestDatabase, type TestDatabase } from './testDatabase.js';
 
@@ -286,6 +286,42 @@ describe('db: records change only through versions', () => {
     expect(error).toBeInstanceOf(RecordConflict);
   });
 
+  it('refuses a new record whose first version is trashed but deleted_at is empty', async () => {
+    const code = await fails(withTenant(app, TENANT_A, async (tx) => {
+      const recordId = uuidv7();
+      const versionId = uuidv7();
+      const eventId = uuidv7();
+      const content = note('Sample trashed', true);
+      const hash = contentHash(recordId, 'note', content);
+      await tx`INSERT INTO record_versions (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at,
+        fields, body, attachments, content_hash, created_by, source, audit_event_id)
+        VALUES (${versionId}, ${recordId}, ${TENANT_A}, 1, null, true, now(), '{}'::jsonb, 'x', '[]'::jsonb,
+          ${hash}, ${OWNER.id}, 'approval', ${eventId})`;
+      await tx`INSERT INTO records (id, tenant_id, kind, current_version_id, deleted_at)
+        VALUES (${recordId}, ${TENANT_A}, 'note', ${versionId}, null)`;
+      await appendAuditEvent(tx, TENANT_A, { id: eventId, actorId: OWNER.id, actorKind: 'owner',
+        action: 'proposal.approve', outcome: 'committed', recordId, versionId, contentHash: hash });
+    }));
+    expect(code).toBe('23514');
+  });
+
+  it('hashes the stored record id, whatever spelling the request used', async () => {
+    const made = await withTenant(app, TENANT_A, (tx) => createRecord(tx, TENANT_A, {
+      kind: 'note', content: note('Sample case'), actor: OWNER, source: 'approval', action: 'proposal.approve' }));
+    const changed = await withTenant(app, TENANT_A, (tx) => changeRecord(tx, TENANT_A, {
+      recordId: made.recordId.toUpperCase(), baseVersionId: made.versionId, content: note('Sample case 2'),
+      actor: OWNER, source: 'approval', action: 'proposal.approve' }));
+    const [row] = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ content_hash: string }[]>`SELECT content_hash FROM record_versions WHERE id = ${changed.versionId}`);
+    expect(row?.content_hash).toBe(contentHash(made.recordId, 'note', note('Sample case 2')));
+  });
+
+  it('refuses encrypted facets until they can be stored (A6)', async () => {
+    await expect(withTenant(app, TENANT_A, (tx) => createRecord(tx, TENANT_A, {
+      kind: 'note', content: { ...note('Sample'), phi: { finding: 'placeholder' } }, actor: OWNER,
+      source: 'approval', action: 'proposal.approve' }))).rejects.toThrow(/cannot be stored yet/);
+  });
+
   it('keeps deleted_at as a mirror of the trashed flag', async () => {
     const trashed = await withTenant(app, TENANT_A, (tx) =>
       changeRecord(tx, TENANT_A, {
@@ -350,6 +386,46 @@ describe('db: the audit log', () => {
     expect(code).toBe('23514');
   });
 
+  it('does not move the head when an insert is skipped', async () => {
+    const before = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ last_seq: string }[]>`SELECT last_seq::text FROM audit_heads`);
+    const [head] = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ last_seq: string; last_hash: string }[]>`SELECT last_seq::text, last_hash FROM audit_heads`);
+    await withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO audit_events (id, tenant_id, seq, actor_kind, action, outcome, prev_hash, event_hash)
+      VALUES (${recordA.eventId}, ${TENANT_A}, ${BigInt(head!.last_seq) + 1n}, 'system', 'proposal.expire',
+              'expired', ${head!.last_hash}, ${'5'.repeat(64)})
+      ON CONFLICT DO NOTHING`);
+    const after = await withTenant(app, TENANT_A, (tx) =>
+      tx<{ last_seq: string }[]>`SELECT last_seq::text FROM audit_heads`);
+    expect(after[0]?.last_seq).toBe(before[0]?.last_seq);
+    expect((await withTenant(app, TENANT_A, (tx) => verifyAuditChain(tx))).ok).toBe(true);
+  });
+
+  it('refuses a direct head advance with no stored event', async () => {
+    for (const role of [app, purge]) {
+      const code = await fails(withTenant(role, TENANT_A, (tx) =>
+        tx`UPDATE audit_heads SET last_seq = last_seq + 1, last_hash = ${'6'.repeat(64)}`));
+      expect(code).toBe('23514');
+    }
+  });
+
+  it('hashes ids as Postgres returns them, so an uppercase id still verifies', async () => {
+    await withTenant(app, TENANT_A, (tx) => appendAuditEvent(tx, TENANT_A.toUpperCase(), {
+      actorId: OWNER.id.toUpperCase(), actorKind: 'owner', action: 'proposal.approve', outcome: 'committed',
+      recordId: recordA.recordId.toUpperCase(),
+    }));
+    expect((await withTenant(app, TENANT_A, (tx) => verifyAuditChain(tx))).ok).toBe(true);
+  });
+
+  it('hashes audit text as stored, without normalising it', async () => {
+    await withTenant(app, TENANT_A, (tx) => appendAuditEvent(tx, TENANT_A, {
+      actorId: null, actorKind: 'system', action: 'proposal.expire', outcome: 'expired',
+      detail: { note: 'Cafe\u0301' },
+    }));
+    expect((await withTenant(app, TENANT_A, (tx) => verifyAuditChain(tx))).ok).toBe(true);
+  });
+
   it('never updates or deletes an event, whatever the role', async () => {
     // The app role lacks the rights. The owning role meets the third layer:
     // no UPDATE or DELETE policy, so the statement matches no rows (§11.5).
@@ -387,17 +463,59 @@ describe('db: telemetry', () => {
     return row.event_id;
   }
 
-  it('allows the one update: object_id to null, nothing else', async () => {
-    const id = await insertEvent();
-    await withTenant(app, TENANT_A, (tx) =>
-      tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${id}`,
-    );
+  const monthsAgo = (n: number) => new Date(Date.now() - n * 31 * 24 * 3600 * 1000);
+
+  it('allows the one update: object_id to null, 13 months on, with its own audit event', async () => {
+    const id = await insertEvent({ arrived_at: monthsAgo(14) });
+    const cleared = await withTenant(app, TENANT_A, (tx) => clearObjectIds(tx, TENANT_A, [id]));
+    expect(cleared).toBe(1);
     const again = await fails(
       withTenant(app, TENANT_A, (tx) =>
         tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${id}`,
       ),
     );
     expect(again).toBe('42501');
+    const actions = await withTenant(app, TENANT_A, (tx) =>
+      tx`SELECT count(*)::int AS n FROM audit_events WHERE action = 'telemetry.clear_object_id'`);
+    expect(actions[0]?.n).toBeGreaterThan(0);
+  });
+
+  it('refuses to clear object_id before 13 months, or without its audit event', async () => {
+    const recent = await insertEvent();
+    expect(await fails(withTenant(app, TENANT_A, (tx) => clearObjectIds(tx, TENANT_A, [recent])))).toBe('42501');
+    const old = await insertEvent({ arrived_at: monthsAgo(14) });
+    expect(await fails(withTenant(app, TENANT_A, (tx) =>
+      tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${old}`))).toBe('42501');
+  });
+
+  it('refuses a late row into a month whose aggregates are already kept', async () => {
+    await keepAggregates('2018-05-01');
+    expect(await fails(insertEvent({ arrived_at: new Date('2018-05-20T00:00:00Z') }))).toBe('23514');
+  });
+
+  it('uses UTC month keys, whatever the purge session\'s time zone', async () => {
+    const edge = await insertEvent({ arrived_at: new Date('2018-01-01T00:30:00Z') });
+    await keepAggregates('2018-01-01');
+    const gone = await withTenant(purge, TENANT_A, async (tx) => {
+      await tx`SET LOCAL TIME ZONE 'America/Los_Angeles'`;
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      return tx`DELETE FROM telemetry.engine_events WHERE event_id = ${edge}`;
+    });
+    expect(gone.count).toBe(1);
+  });
+
+  it('keeps the retention checks when a phi run came first in the same transaction', async () => {
+    const recent = await insertEvent();
+    expect(await fails(withTenant(purge, TENANT_A, async (tx) => {
+      await startPurgeRun(tx, TENANT_A, { kind: 'phi_migration', migration: 'test_phi_facet_raised', rows: 0 });
+      await startPurgeRun(tx, TENANT_A, { kind: 'retention', rows: 1 });
+      await tx`DELETE FROM telemetry.engine_events WHERE event_id = ${recent}`;
+    }))).toBe('42501');
+  });
+
+  it('refuses a phi migration without a name', async () => {
+    await expect(withTenant(purge, TENANT_A, (tx) =>
+      startPurgeRun(tx, TENANT_A, { kind: 'phi_migration', migration: ' ', rows: 0 }))).rejects.toThrow(/needs its name/);
   });
 
   it('refuses an update to any other telemetry column, even by the owning role', async () => {
@@ -418,16 +536,21 @@ describe('db: telemetry', () => {
         expect(code, column_name).toBe('42501');
       }
     }
+    // A populated row in each, so a missing refusal shows as a change, not as zero rows.
+    await withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.owner_decisions (decision_id, tenant_id, event_id, action, matched_proposal, decided_at)
+      VALUES (${uuidv7()}, ${TENANT_A}, ${id}, 'approved', false, now())`);
+    await withTenant(app, TENANT_A, (tx) => tx`
+      INSERT INTO telemetry.sop_events (sop_event_id, tenant_id, sop_id, kind, at)
+      VALUES (${uuidv7()}, ${TENANT_A}, ${uuidv7()}, 'created', now())`);
+    await keepAggregates('2017-01-01');
     for (const statement of [
       `UPDATE telemetry.owner_decisions SET matched_proposal = true`,
       `UPDATE telemetry.sop_events SET kind = 'paused'`,
       `UPDATE telemetry.monthly_aggregates SET llm_calls = 0`,
     ]) {
-      const code = await fails(withTenant(migrate, TENANT_A, async (tx) => {
-        const r = await tx.unsafe(statement);
-        if (r.count === 0) throw Object.assign(new Error('no rows'), { code: 'no_rows' });
-      }));
-      expect(['42501', 'no_rows'], statement).toContain(code);
+      const code = await fails(withTenant(migrate, TENANT_A, (tx) => tx.unsafe(statement)));
+      expect(code, statement).toBe('42501');
     }
   });
 
@@ -465,7 +588,7 @@ describe('db: telemetry', () => {
   });
 
   it('refuses a purge delete without its run audit event', async () => {
-    const old = await insertEvent({ arrived_at: new Date('2020-01-20T00:00:00Z') });
+    const old = await insertEvent({ arrived_at: new Date('2016-07-20T00:00:00Z') });
     expect(await fails(withTenant(purge, TENANT_A, (tx) =>
       tx`DELETE FROM telemetry.engine_events WHERE event_id = ${old}`))).toBe('42501');
   });
@@ -591,6 +714,11 @@ describe('db: canonical form', () => {
     expect(canonicalize({ b: [1, { d: null, c: true }], a: '' })).toBe(
       '{"a":"","b":[1,{"c":true,"d":null}]}',
     );
+  });
+
+  it('refuses two keys that become the same text after normalising', () => {
+    expect(() => canonicalize({ 'e\u0301': 1, '\u00e9': 2 })).toThrow(/same text/);
+    expect(() => sha256Canonical({ 'e\u0301': 1, '\u00e9': 2 }, { nfc: false })).not.toThrow();
   });
 
   it('makes time-ordered version 7 ids', () => {

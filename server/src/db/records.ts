@@ -1,6 +1,6 @@
 import type { TransactionSql } from 'postgres';
 import { appendAuditEvent, type ActorKind } from './audit.js';
-import { type Json, sha256Canonical, uuidv7 } from './canonical.js';
+import { canonicalUuid, type Json, sha256Canonical, uuidv7 } from './canonical.js';
 
 export interface Attachment {
   attachment_id: string;
@@ -25,6 +25,7 @@ export type VersionSource = 'approval' | 'import' | 'revert' | 'system';
 
 /** §11.1: SHA-256 over {record_id, kind, fields, phi, body, attachments, trashed}. */
 export function contentHash(recordId: string, kind: string, content: VersionContent): string {
+  recordId = canonicalUuid(recordId);
   return sha256Canonical({
     record_id: recordId,
     kind,
@@ -37,6 +38,16 @@ export function contentHash(recordId: string, kind: string, content: VersionCont
     })),
     trashed: content.trashed,
   });
+}
+
+/**
+ * PROVISIONAL until A6: encrypted facets have no storage path yet, so a write
+ * that carries any is refused rather than hashed and then dropped (§11.1).
+ */
+function refusePhi(content: VersionContent): void {
+  if (content.phi && Object.keys(content.phi).length > 0) {
+    throw new Error('encrypted facets cannot be stored yet (A6)');
+  }
 }
 
 /** Someone else moved the record first (§11.1). Re-read; never retry blind. */
@@ -57,6 +68,7 @@ export async function createRecord(
   tenantId: string,
   input: { kind: string; content: VersionContent; actor: Actor; source: VersionSource; action: string },
 ): Promise<{ recordId: string; versionId: string; eventId: string }> {
+  refusePhi(input.content);
   const recordId = uuidv7();
   const versionId = uuidv7();
   const eventId = uuidv7();
@@ -93,15 +105,17 @@ export async function changeRecord(
     action: string;
   },
 ): Promise<{ versionId: string; eventId: string }> {
-  const [base] = await tx<{ seq: number; kind: string }[]>`
-    SELECT v.seq, r.kind
+  refusePhi(input.content);
+  const [base] = await tx<{ seq: number; kind: string; record_id: string }[]>`
+    SELECT v.seq, r.kind, r.id AS record_id
       FROM record_versions v JOIN records r ON r.id = v.record_id
      WHERE v.id = ${input.baseVersionId} AND v.record_id = ${input.recordId}`;
   if (!base) throw new RecordConflict(await currentVersion(tx, input.recordId));
 
   const versionId = uuidv7();
   const eventId = uuidv7();
-  const hash = contentHash(input.recordId, base.kind, input.content);
+  // the stored id, so the request's spelling of the UUID cannot change the hash
+  const hash = contentHash(base.record_id, base.kind, input.content);
   try {
     await tx.savepoint(async (sp) => {
       await insertVersion(sp, tenantId, {

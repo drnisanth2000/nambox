@@ -67,7 +67,7 @@ Paying per review (about $1 per 25 files) stays an option if waiting slows the
 build (233).
 
 The same routine, without NamBox names, is a reusable skill with its own
-repository, `drnisanth2000/ai-review-routine`, for anyone to use (235). A copy
+repository, `drnisanth2000/ai-review-routine`, for anyone to use (238). A copy
 sits in `.claude/skills/ai-review-routine/` so agents here load it; change the
 skill in its own repository first, then copy it here. Its README explains how
 to run the CodeRabbit CLI and VS Code extension on a Mac. The skill is licensed

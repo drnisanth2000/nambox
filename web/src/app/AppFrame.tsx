@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Placeholder } from '../screens/Placeholder'
+import { Settings } from '../screens/Settings/Settings'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
@@ -25,14 +26,22 @@ function useNarrow(): boolean {
   return narrow
 }
 
-function Screen({ route }: { route: string }) {
+function Screen({
+  route,
+  preferences,
+  onPreferences,
+}: {
+  route: string
+  preferences: UiPreferences
+  onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
+}) {
   switch (route) {
     case '/today':
       return <Placeholder name="Today" />
     case '/outbox':
       return <Placeholder name="Outbox" />
     case '/settings':
-      return <Placeholder name="Settings" />
+      return <Settings preferences={preferences} onPreferences={onPreferences} />
     // First-release screens (A7). Each is filled in by its own ticket (E3, E5, E6, E8); E2 built the Inbox.
     case '/inbox':
       return <Inbox />
@@ -104,7 +113,9 @@ export function AppFrame() {
   return (
     <div className={css.frame}>
       <Sidebar collapsed={collapsed} preferences={preferences} onPreferences={change} onToggleCollapsed={toggleCollapsed} />
-      <main className={css.main}>{route === '/' ? null : <Screen route={route} />}</main>
+      <main className={css.main}>
+        {route === '/' ? null : <Screen route={route} preferences={preferences} onPreferences={change} />}
+      </main>
     </div>
   )
 }

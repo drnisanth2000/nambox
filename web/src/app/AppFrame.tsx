@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Placeholder } from '../screens/Placeholder'
+import { Setup } from '../screens/Setup/Setup'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
@@ -33,7 +34,7 @@ function Screen({ route }: { route: string }) {
       return <Placeholder name="Outbox" />
     case '/settings':
       return <Placeholder name="Settings" />
-    // First-release screens (A7). Each is filled in by its own ticket (E3, E5, E6, E8); E2 built the Inbox.
+    // First-release screens (A7). Each is filled in by its own ticket (E3, E5, E6); E2 built the Inbox, E8 built Setup.
     case '/inbox':
       return <Inbox />
     case '/approvals':
@@ -43,7 +44,7 @@ function Screen({ route }: { route: string }) {
     case '/rules':
       return <Placeholder name="Rules" />
     case '/setup':
-      return <Placeholder name="First-run setup" />
+      return <Setup />
     default:
       return (
         <div>

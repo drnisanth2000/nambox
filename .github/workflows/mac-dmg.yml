@@ -1,6 +1,7 @@
 name: mac disk image
-# Builds the unsigned Apple-silicon .dmg on a macOS runner (D1), only when the Mac app changes.
-# The owner downloads it from the run's artifacts and opens it with right-click → Open.
+# Builds the Apple-silicon .dmg on a macOS runner (D1), only when the Mac app changes.
+# The app is ad-hoc signed (no Apple Developer account). The owner downloads it from the run's
+# artifacts and allows it once in System Settings → Privacy & Security → Open Anyway.
 on:
   pull_request:
     paths: ["mac/**", ".github/workflows/mac-dmg.yml"]
@@ -31,6 +32,10 @@ jobs:
       - run: npm run dist
       - name: one dmg was built
         run: ls dist/*.dmg
+      - name: the app carries a valid ad-hoc signature
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/mac-arm64/NamBox.app
+          codesign -dv dist/mac-arm64/NamBox.app 2>&1 | grep -q 'Signature=adhoc'
       - uses: actions/upload-artifact@v4
         with:
           name: NamBox-mac-arm64-dmg

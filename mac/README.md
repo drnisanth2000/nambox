@@ -1,6 +1,6 @@
 # NamBox for Mac
 
-An unsigned Electron app that opens the NamBox web client in its own window
+An Electron app, ad-hoc signed (free, no Apple Developer account), that opens the NamBox web client in its own window
 (design §8, ticket D1). The local helper (PDF filing, Keychain, pairing) comes
 in D2–D6.
 
@@ -9,8 +9,10 @@ in D2–D6.
 1. Download the `NamBox-mac-arm64-dmg` artifact from the latest
    "mac disk image" run in GitHub Actions, and open the `.dmg`.
 2. Drag NamBox to Applications.
-3. The app is unsigned, so the first time: right-click NamBox → **Open** →
-   **Open**.
+3. The first time, macOS says it can't check the app. Press **Done**, then
+   open System Settings → Privacy & Security and press **Open Anyway** next to
+   NamBox. A copy built before the ad-hoc signature may say "damaged"
+   instead: run `xattr -cr /Applications/NamBox.app` in Terminal once.
 4. Tell it the NamBox address: create
    `~/Library/Application Support/NamBox/nambox.json` containing
    `{ "address": "https://[YOUR NAMBOX ADDRESS]" }`, then reopen the app.

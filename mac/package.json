@@ -2,7 +2,7 @@
   "name": "nambox-mac",
   "version": "0.1.0",
   "private": true,
-  "description": "NamBox for Mac: an unsigned Electron shell that loads the NamBox web client",
+  "description": "NamBox for Mac: an Electron shell, ad-hoc signed (no Apple Developer account), that loads the NamBox web client",
   "license": "AGPL-3.0-only",
   "type": "module",
   "main": "src/main.js",
@@ -34,7 +34,10 @@
           ]
         }
       ],
-      "identity": null
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "icon": "build/icon.png"
     }
   },
   "devDependencies": {

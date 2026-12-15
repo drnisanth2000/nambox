@@ -13,6 +13,7 @@
 <body>
   <h1>NamBox needs its address</h1>
   <p id="reason">No NamBox address is set.</p>
+  <p id="from-env" hidden>The address comes from the <code>NAMBOX_URL</code> setting, which overrides the file. Correct it or remove it, then quit and reopen NamBox. Without it, the app uses the file below.</p>
   <p>Create this file:</p>
   <p><code id="file">~/Library/Application Support/NamBox/nambox.json</code></p>
   <p>with this content, using your NamBox web address:</p>
@@ -21,6 +22,7 @@
   <script>
     const q = new URLSearchParams(location.search);
     if (q.get('reason')) document.getElementById('reason').textContent = q.get('reason') + '.';
+    if (q.get('source') === 'env') document.getElementById('from-env').hidden = false;
     if (q.get('file')) document.getElementById('file').textContent = q.get('file');
   </script>
 </body>

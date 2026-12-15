@@ -1,7 +1,7 @@
 // D1: what the app window may open.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { WEB_PREFERENCES, decideNavigation } from '../src/policy.js';
+import { WEB_PREFERENCES, decideNavigation, decideRedirect, isLoginPage } from '../src/policy.js';
 
 const app = new URL('https://nambox.example.test/today');
 
@@ -44,6 +44,33 @@ test('files, scripts and unknown schemes are blocked', () => {
   for (const t of ['file:///Users/owner/Documents/x.pdf', 'javascript:alert(1)', 'data:text/html,hi', 'smb://share', 'not a url']) {
     assert.equal(decideNavigation(t, app), 'block', t);
   }
+});
+
+test('a blob address on the NamBox origin is still blocked', () => {
+  assert.equal(decideNavigation('blob:https://nambox.example.test/3f1c', app), 'block');
+  assert.equal(decideNavigation('blob:https://nambox.example.test/3f1c', app, 'https://owner-team.cloudflareaccess.com/'), 'block');
+});
+
+test('a NamBox page redirecting to an outside site goes to the browser', () => {
+  const home = 'https://nambox.example.test/inbox';
+  assert.equal(decideRedirect('https://elsewhere.example/', app, home, false), 'browser');
+  assert.equal(decideRedirect('https://nambox.example.test/today', app, home, false), 'stay');
+  assert.equal(decideRedirect('file:///etc/hosts', app, home, false), 'block');
+});
+
+test('a redirect chain through the login keeps its https steps in the app, even before a page shows', () => {
+  const home = 'https://nambox.example.test/today';
+  assert.equal(decideRedirect('https://owner-team.cloudflareaccess.com/cdn-cgi/access/login', app, home, false), 'stay');
+  assert.equal(decideRedirect('https://accounts.google.example/signin', app, home, true), 'stay');
+  assert.equal(decideRedirect('http://accounts.google.example/signin', app, home, true), 'browser');
+  assert.equal(decideRedirect('javascript:alert(1)', app, home, true), 'block');
+});
+
+test('only https Cloudflare login addresses count as the login page', () => {
+  assert.equal(isLoginPage('https://owner-team.cloudflareaccess.com/x'), true);
+  assert.equal(isLoginPage('http://owner-team.cloudflareaccess.com/x'), false);
+  assert.equal(isLoginPage('https://cloudflareaccess.com.evil.example/'), false);
+  assert.equal(isLoginPage('not a url'), false);
 });
 
 test('the page runs sandboxed with no Node.js access', () => {

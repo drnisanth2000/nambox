@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_FILE_NAME, resolveAddress } from './config.js';
-import { WEB_PREFERENCES, decideNavigation } from './policy.js';
+import { WEB_PREFERENCES, decideNavigation, decideRedirect, isLoginPage } from './policy.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -30,7 +30,12 @@ function openWindow() {
   const address = resolveAddress({ env: process.env, fileText: readSettings() });
   if (!address.ok) {
     win.loadFile(path.join(here, 'not-set.html'), {
-      query: { reason: address.reason, file: path.join(app.getPath('userData'), CONFIG_FILE_NAME) },
+      query: {
+        reason: address.reason,
+        file: path.join(app.getPath('userData'), CONFIG_FILE_NAME),
+        // When the address came from NAMBOX_URL, fixing the file does not help: the page says so.
+        ...(process.env.NAMBOX_URL ? { source: 'env' } : {}),
+      },
     });
     // The help page has no links to follow.
     win.webContents.on('will-navigate', (event) => event.preventDefault());
@@ -47,10 +52,23 @@ function openWindow() {
   win.webContents.on('will-navigate', (event, target) => {
     if (route(target) !== 'stay') event.preventDefault();
   });
-  // A server redirect (Cloudflare's login sends the window to a sign-in provider and back) may leave
-  // NamBox over https; anything that is not a web page is still refused.
-  win.webContents.on('will-redirect', (event, target) => {
-    if (decideNavigation(target, appUrl, win.webContents.getURL()) === 'block') event.preventDefault();
+  // A server redirect: the chain that goes through Cloudflare's login keeps its https steps in the
+  // window (sign-in provider and back); a NamBox page redirecting elsewhere goes to the browser.
+  let chainInLogin = false;
+  win.webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) chainInLogin = isLoginPage(details.url);
+  });
+  win.webContents.on('will-redirect', (event) => {
+    const target = event.url;
+    if (!event.isMainFrame) {
+      if (decideNavigation(target, appUrl, win.webContents.getURL()) === 'block') event.preventDefault();
+      return;
+    }
+    if (isLoginPage(target)) chainInLogin = true;
+    const decision = decideRedirect(target, appUrl, win.webContents.getURL(), chainInLogin);
+    if (decision === 'stay') return;
+    event.preventDefault();
+    if (decision === 'browser') shell.openExternal(target);
   });
   // New windows never open inside the app; web links go to the owner's browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -74,6 +92,8 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(() => {
     // Camera, microphone, location and the like are refused; NamBox asks for none of them.
     session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+    // Permission checks are refused too, so a page cannot read device names (such as the microphone's).
+    session.defaultSession.setPermissionCheckHandler(() => false);
     openWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) openWindow();

@@ -22,11 +22,40 @@ export function decideNavigation(target, appUrl, currentUrl = '') {
   } catch {
     return 'block';
   }
+  // Only web pages go further: blob:, file:, javascript: and the like are refused before origins are
+  // compared (a blob: address reports the origin of the page that made it).
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return 'block';
   if (url.origin === appUrl.origin) return 'stay';
   if (url.protocol === 'https:' && CLOUDFLARE_LOGIN.test(url.hostname)) return 'stay';
   if (url.protocol === 'https:' && inLogin(currentUrl, appUrl)) return 'stay';
-  if (url.protocol === 'https:' || url.protocol === 'http:') return 'browser';
-  return 'block';
+  return 'browser';
+}
+
+/**
+ * Decides a server redirect of the window's own page. A redirect chain that has passed through
+ * Cloudflare's login keeps its https steps in the app (the sign-in provider and the way back), even
+ * before any login page has shown. Any other redirect is judged like a link: a NamBox page that
+ * redirects to an outside site sends it to the browser instead.
+ * @param {string} target
+ * @param {URL} appUrl
+ * @param {string} currentUrl the page the window shows now
+ * @param {boolean} chainInLogin whether this redirect chain has already passed through the login
+ * @returns {'stay' | 'browser' | 'block'}
+ */
+export function decideRedirect(target, appUrl, currentUrl, chainInLogin) {
+  const decision = decideNavigation(target, appUrl, currentUrl);
+  if (decision === 'browser' && chainInLogin && new URL(target).protocol === 'https:') return 'stay';
+  return decision;
+}
+
+/** True when the address is Cloudflare's login page. */
+export function isLoginPage(target) {
+  try {
+    const url = new URL(target);
+    return url.protocol === 'https:' && CLOUDFLARE_LOGIN.test(url.hostname);
+  } catch {
+    return false;
+  }
 }
 
 /** True when the window shows an https page that is not NamBox: it is part of the way in. */

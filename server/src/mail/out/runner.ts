@@ -10,14 +10,13 @@ import type { Json } from '../../db/canonical.js';
 import { changeRecord, type VersionContent } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
 import type { GmailState } from '../in/import.js';
+import { GMAIL_CHANGE_TYPES } from '../../../../web/src/api/core/actions.js';
 import { GmailRefused, type GmailChange, type GmailWriter } from './writer.js';
 
-/** The action types this runner carries out. Drafts and sending are B4; batch Trash is B5. */
-export const GMAIL_CHANGE_TYPES = [
-  'mail.archive', 'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
-  'mail.trash', 'mail.delete_forever',
-] as const;
-type ChangeType = (typeof GMAIL_CHANGE_TYPES)[number];
+/** The action types this runner carries out, shared with approval. Drafts and sending are B4; batch Trash is B5. */
+export { GMAIL_CHANGE_TYPES } from '../../../../web/src/api/core/actions.js';
+type ChangeType = 'mail.archive' | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
+  | 'mail.trash' | 'mail.delete_forever';
 
 export interface RunReport {
   committed: number;

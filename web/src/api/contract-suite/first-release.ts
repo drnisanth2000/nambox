@@ -310,7 +310,8 @@ export function firstReleaseSuite(make: MakeHarness): void {
       expect(r.version.source).toBe('owner_edit');
       expect(r.version.fields.workspace_tags).toEqual(['Clinic', 'Company']);
       expect(r.label_actions.map((a) => [a.action_type, a.params.label, a.state, a.outcome])).toEqual([
-        ['mail.label_add', 'Clinic', 'approved', 'committed'],
+        // Approved by the click; the mail runner then changes Gmail and writes the outcome (B3).
+        ['mail.label_add', 'Clinic', 'approved', null],
       ]);
     });
 
@@ -365,8 +366,10 @@ export function firstReleaseSuite(make: MakeHarness): void {
       const approval = (await api.getAudit()).filter((e) => e.action_proposal_id === del.id);
       expect(approval.map((e) => [e.action, e.outcome])).toEqual([['action.approve', 'committed']]);
       await api.approveAction(file.id, file.action_hash, 'af');
-      const done = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === del.id)!;
-      expect(done.outcome).toBe('committed');
+      // The filing succeeded, so the delete is ready; still approved and not done until the mail runner
+      // deletes it in Gmail (B3). It never fails here, as it would if the filing had not succeeded.
+      const ready = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === del.id)!;
+      expect([ready.state, ready.outcome]).toEqual(['approved', null]);
     });
 
     it('a delete fails, and deletes nothing, when the filing it waited for is refused', async () => {

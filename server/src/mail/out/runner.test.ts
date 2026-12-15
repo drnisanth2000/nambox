@@ -9,6 +9,8 @@ import { createTenant, withTenant } from '../../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../../db/testDatabase.js';
 import { PretendMailbox, syntheticMail } from '../in/fixtures/pretendMailbox.js';
 import { MailImporter } from '../in/import.js';
+import { systemClock } from '../../../../web/src/api/clock.js';
+import { ServerApi } from '../../records/ServerApi.js';
 import { MailActionRunner } from './runner.js';
 
 let db: TestDatabase;
@@ -118,6 +120,21 @@ describe('approved changes to Gmail (B3)', () => {
     expect(rec.fields.gmail_state).toEqual({ read: false, starred: false, labels: ['College'], location: 'archived' });
     expect([rec.source, rec.event_action, rec.versions]).toEqual(['approval', 'mail.archive', 7]);
     for (const id of ids) expect((await outcomeOf(w, id)).outcome).toBe('committed');
+  });
+
+  it('an approval through the app stays approved, not done, until the runner changes Gmail', async () => {
+    const w = await world(1);
+    const { recordId, gmailId } = w.mails[0]!;
+    const api = new ServerApi({ sql: app, tenantId: w.tenant, clock: systemClock });
+    const a = await api.createActionProposal('mail.archive', { mail_id: recordId }, 'test', recordId, 'e2e-a');
+    const approved = await api.approveAction(a.id, a.action_hash, 'e2e-ok');
+    expect([approved.state, approved.outcome]).toEqual(['approved', null]);
+    expect(w.box.writes).toEqual([]);
+
+    expect(await w.runner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    expect(w.box.peek(gmailId)?.folder).toBe('[Gmail]/All Mail');
+    const done = (await api.listActionProposals({ include: 'all' })).find((x) => x.id === a.id)!;
+    expect(done.outcome).toBe('committed');
   });
 
   it('runs nothing while the kill switch is on, and runs it once the switch is off', async () => {

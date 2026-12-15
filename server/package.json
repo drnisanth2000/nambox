@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "model-test": "npm run build && node dist/server/scripts/model-test/run.js"
   },
   "engines": {
     "node": ">=22"

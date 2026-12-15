@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 106 | A mail deleted in Gmail is not put in NamBox's Trash; NamBox only notes that it was deleted (244). |
 | 2026-12-15 | 105 | The owner agreed the mail reader holds possible patient mail, keeping only where it sits in Gmail, until encrypted patient storage exists (243). |
 | 2026-12-15 | 103 | The owner approved how secrets are stored (240): sealed by the server with AES-256-GCM, versioned keys, the master key from Oracle's vault. Envelope encryption is looked at again in F2. |
 | 2026-12-15 | 102 | The owner settled a naming mismatch between §11.1 and the client contract: version sources use the contract's names, the latest (239). |
@@ -443,7 +444,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-132 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 241 decisions; merged duplicates share a row. Change a status with its dropdown.
+133 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 242 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -715,6 +716,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 239 | Version sources use the names in the client contract, the latest: `create` (a record's first version), `approval` (an approved proposal) and `owner_edit` (the owner's own edit). The database also keeps `import`, `revert` and `system` for the tickets that will write them. This replaces the list in §11.1 | Decided | Owner, round 102: "A naming mismatch - use the latest" |
 | 240 | Secrets (the Gmail app password, the AI key) are sealed by the server with AES-256-GCM, Node's built-in crypto, before they reach the database: a fresh nonce each write, and the tenant, the name and the key version bound in so a sealed value cannot be moved. One row per secret per tenant, with row-level security. The master key is read once at start-up: made up in tests, from Oracle's vault on the server, how it is read there settled in F2. Keys are versioned so they can be rotated. Nothing logs a secret. The industry step up, envelope encryption (Oracle Vault holds the master key and only wraps per-secret keys), stays open for F2 | Decided | Owner, round 103: "yes, store the passwords that way for A6" |
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
+| 244 | A mail deleted in Gmail stays out of NamBox's own Trash: Trash lives in one place, Gmail. NamBox keeps the record and shows a small note that the mail was moved to Gmail's Trash or deleted for good. | Decided | Owner, round 106: "deleting a mail in Gmail is deleted from gmail and a small mention in nambox that it has been deleted why keep trash at two places" |
 
 ### J. Packs for later (after the first release)
 

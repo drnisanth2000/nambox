@@ -133,6 +133,7 @@ export class GmailSync {
         fields: { ...rec.fields, gmail: ref as unknown as Json, gmail_state: state as unknown as Json },
         body: rec.body,
         attachments: rec.attachments,
+        // Decision 244: a delete in Gmail is only noted (gmail_state.location); Trash lives in Gmail alone.
         trashed: false,
       },
       actor: IMPORTER,

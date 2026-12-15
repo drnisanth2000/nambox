@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 100 | The review routine (234) becomes a reusable skill, `ai-review-routine`, with no NamBox names in it. The owner chose where it lives, `.claude/skills/ai-review-routine/`, and its licence for sharing, CC BY 4.0, separate from the repository's AGPL (235) |
 | 2026-12-14 | 99 | The owner chose to keep CodeRabbit on its free open-source plan, with no paid seat (233), replacing the paid seat in 205. Reviews come about one an hour; fixes are pushed once per round of comments. Paying per review (about $1 each) stays an option if waiting slows the build. The owner also approved a review routine (234): drafts while building, free reviewers first, tiny tickets batched, one CodeRabbit review per pull request. The CodeRabbit CLI is for the owner's Mac only |
 | 2026-12-14 | 98 | The first release build plan merged (pull request 39): 42 tickets, now issues 40–81 in the First release milestone. Two owner decisions with it: mail tests use a pretend mailbox written in the tests (230), and tickets become issues only after the plan is approved (231). The owner also approved TypeScript and Vitest for the server (232) |
 | 2026-12-14 | 97 | The owner set the AI budgets — $50 a month for ordinary use and a separate $50 for the study's holdout (222) — and that NamBox asks before spending past either (223). The study length changes from twelve months to "3 months or 6 months or 1000 email study target" (224), read as 1,000 holdout mails or 6 months, whichever first, with a first look at 3 months (225, confirmed by the owner). Both are recorded as a dated amendment to the pre-registration, before any row was written. Also: `import` is no longer listed as a proposal origin (167). The owner then went through Claude's ten Proposed calls one by one and approved all of them: 209 with two changes (out-of-list AI answers are shown, not discarded; unmatched codes go to the owner to map or mark as made up), 214 with memory kept as low as possible (about 2 GB). New: a Clean-up list that moves ticked mail to Gmail Trash in one approval, never deleting forever in bulk (226); PDF unlocking stays on the Mac for the first release (227) Finally, the owner replaced the pre-registered holdout with a side-by-side study: every mail gets an AI proposal and a rules proposal and the owner chooses, measuring how early the system learns (228), with random order and a blind tenth as safeguards (229); the study is 1,000 mails or 6 months |
@@ -438,7 +439,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-125 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 234 decisions; merged duplicates share a row. Change a status with its dropdown.
+126 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 235 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -703,6 +704,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 232 | The server uses TypeScript and Vitest, the same toolchain as the web client | Decided | Owner, round 98: "yes, approve TypeScript and Vitest for the server" |
 | 233 | CodeRabbit stays on its free open-source plan: no paid seat. Its free limit (about one review an hour for this repository) is accepted; fixes for one round of comments go in one push, and pull requests are reviewed in turn. Paying per review can be reconsidered when waiting slows the build | Decided | Owner, round 99: "No paid seat, stay on the free plan". Replaces the paid CodeRabbit seat in 205 |
 | 234 | Review routine: pull requests open as drafts; free checks first (tests, the builder's review, Codex, Gemini; the CodeRabbit CLI only on the owner's Mac); tiny related tickets share one pull request; CodeRabbit reviews each pull request once when marked ready, and again only after a Major or Critical finding; fixes go in one push; waiting pull requests are reviewed oldest first | Decided | Owner, round 99: "yes, approve the review routine". Amends AGENTS.md rule 5 for tiny tickets |
+| 235 | The review routine ships as a reusable skill in `.claude/skills/ai-review-routine/`, licensed CC BY 4.0 so it can be shared; the rest of the repository stays AGPL (202) | Decided | Owner, round 100: "yes" to the folder, "CC BY 4.0" for the licence |
 
 ### J. Packs for later (after the first release)
 

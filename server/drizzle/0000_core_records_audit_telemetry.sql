@@ -1,0 +1,608 @@
+-- NamBox core schema: tenants, records, versions, the audit log (§11.1, §11.4,
+-- §11.5) and the telemetry schema (brief "Telemetry schema", STATUS.md, 235).
+-- Runs as nambox_migrate, which owns every table. The roles themselves are
+-- created by server/src/db/roles.sql, outside migrations, because roles belong
+-- to the whole Postgres cluster and not to one database.
+
+-- ---------------------------------------------------------------------------
+-- Tenant context (§11.5): read through one STABLE helper. A missing setting is
+-- null, and null fails every policy, so a job that forgot it reads nothing.
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION app_tenant() RETURNS uuid
+LANGUAGE sql STABLE AS $$
+  SELECT nullif(current_setting('app.tenant_id', true), '')::uuid
+$$;
+--> statement-breakpoint
+
+-- Raised by every append-only trigger, whatever the role (§11.4).
+CREATE FUNCTION refuse_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION '% is append-only: % refused', TG_TABLE_NAME, TG_OP
+    USING ERRCODE = 'insufficient_privilege';
+END
+$$;
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- Tenants
+-- ---------------------------------------------------------------------------
+CREATE TABLE tenants (
+  id         uuid PRIMARY KEY,
+  name       text NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- Records and their immutable versions (§11.1)
+-- ---------------------------------------------------------------------------
+CREATE TABLE records (
+  id                 uuid PRIMARY KEY,
+  tenant_id          uuid NOT NULL REFERENCES tenants (id),
+  kind               text NOT NULL CHECK (length(kind) BETWEEN 1 AND 64),
+  current_version_id uuid NOT NULL,
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  -- a mirror of the current version's trashed flag, written only with the
+  -- pointer swap; nothing reads it as truth
+  deleted_at         timestamptz,
+  UNIQUE (id, tenant_id)
+);
+--> statement-breakpoint
+
+CREATE TABLE record_versions (
+  id                uuid PRIMARY KEY,
+  record_id         uuid NOT NULL,
+  tenant_id         uuid NOT NULL,
+  seq               integer NOT NULL CHECK (seq >= 1),
+  parent_version_id uuid,
+  trashed           boolean NOT NULL DEFAULT false,
+  trashed_at        timestamptz,
+  fields            jsonb NOT NULL DEFAULT '{}'::jsonb,
+  fields_enc        jsonb,
+  body              text NOT NULL DEFAULT '',
+  body_enc          bytea,
+  attachments       jsonb NOT NULL DEFAULT '[]'::jsonb,
+  content_hash      text NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  created_by        uuid,
+  source            text NOT NULL
+                    CHECK (source IN ('approval', 'import', 'revert', 'system')),
+  -- every version is written by a decision that has its own audit event
+  audit_event_id    uuid NOT NULL,
+  UNIQUE (record_id, seq),
+  UNIQUE (id, tenant_id),
+  CHECK ((seq = 1) = (parent_version_id IS NULL)),
+  CHECK (jsonb_typeof(fields) = 'object'),
+  CHECK (jsonb_typeof(attachments) = 'array'),
+  CHECK (trashed OR trashed_at IS NULL)
+);
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- The audit log (§11.4): append-only, never purged (151)
+-- ---------------------------------------------------------------------------
+CREATE TABLE audit_events (
+  id           uuid PRIMARY KEY,
+  tenant_id    uuid NOT NULL REFERENCES tenants (id),
+  seq          bigint NOT NULL CHECK (seq >= 1),
+  at           timestamptz NOT NULL DEFAULT now(),
+  actor_id     uuid,
+  actor_kind   text NOT NULL CHECK (actor_kind IN ('owner', 'agent', 'rule', 'system')),
+  on_behalf_of uuid,
+  -- PROVISIONAL: §11.4 lists eight actions; imports and telemetry erasures
+  -- need more, so the list is not fixed by a CHECK until the brief settles it.
+  action       text NOT NULL CHECK (action ~ '^[a-z_]+\.[a-z_]+$'),
+  outcome      text NOT NULL
+               CHECK (outcome IN ('committed', 'refused', 'expired', 'conflicted', 'failed')),
+  -- the proposals table arrives in A3, which adds the composite foreign key
+  proposal_id  uuid,
+  record_id    uuid,
+  version_id   uuid,
+  content_hash text CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+  reason       text,
+  detail       jsonb,
+  receipt      jsonb,
+  prev_hash    text CHECK (prev_hash ~ '^[0-9a-f]{64}$'),
+  event_hash   text NOT NULL CHECK (event_hash ~ '^[0-9a-f]{64}$'),
+  UNIQUE (tenant_id, seq),
+  UNIQUE (id, tenant_id),
+  CHECK ((actor_kind = 'system') OR actor_id IS NOT NULL),
+  CHECK ((seq = 1) = (prev_hash IS NULL))
+);
+--> statement-breakpoint
+
+CREATE TABLE audit_heads (
+  tenant_id uuid PRIMARY KEY REFERENCES tenants (id),
+  last_seq  bigint NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+  last_hash text CHECK (last_hash ~ '^[0-9a-f]{64}$')
+);
+--> statement-breakpoint
+
+-- Composite foreign keys: every foreign key carries tenant_id (§11.5).
+ALTER TABLE records
+  ADD CONSTRAINT records_current_version_fk
+  FOREIGN KEY (current_version_id, tenant_id)
+  REFERENCES record_versions (id, tenant_id)
+  DEFERRABLE INITIALLY DEFERRED;
+--> statement-breakpoint
+ALTER TABLE record_versions
+  ADD CONSTRAINT record_versions_record_fk
+  FOREIGN KEY (record_id, tenant_id) REFERENCES records (id, tenant_id)
+  DEFERRABLE INITIALLY DEFERRED;
+--> statement-breakpoint
+ALTER TABLE record_versions
+  ADD CONSTRAINT record_versions_parent_fk
+  FOREIGN KEY (parent_version_id, tenant_id) REFERENCES record_versions (id, tenant_id);
+--> statement-breakpoint
+ALTER TABLE record_versions
+  ADD CONSTRAINT record_versions_audit_event_fk
+  FOREIGN KEY (audit_event_id, tenant_id) REFERENCES audit_events (id, tenant_id)
+  DEFERRABLE INITIALLY DEFERRED;
+--> statement-breakpoint
+ALTER TABLE audit_events
+  ADD CONSTRAINT audit_events_record_fk
+  FOREIGN KEY (record_id, tenant_id) REFERENCES records (id, tenant_id)
+  DEFERRABLE INITIALLY DEFERRED;
+--> statement-breakpoint
+ALTER TABLE audit_events
+  ADD CONSTRAINT audit_events_version_fk
+  FOREIGN KEY (version_id, tenant_id) REFERENCES record_versions (id, tenant_id)
+  DEFERRABLE INITIALLY DEFERRED;
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- Integrity triggers
+-- ---------------------------------------------------------------------------
+
+-- A version is numbered from its parent, inside the same record.
+CREATE FUNCTION check_version_parent() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  parent record_versions%ROWTYPE;
+BEGIN
+  IF NEW.parent_version_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT * INTO parent FROM record_versions WHERE id = NEW.parent_version_id;
+  IF NOT FOUND OR parent.record_id <> NEW.record_id OR NEW.seq <> parent.seq + 1 THEN
+    RAISE EXCEPTION 'a version must follow its parent in the same record'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER record_versions_parent
+  BEFORE INSERT ON record_versions
+  FOR EACH ROW EXECUTE FUNCTION check_version_parent();
+--> statement-breakpoint
+
+-- Versions are immutable. (The re-encryption carve-out of decision 157 is a
+-- later, named migration.)
+CREATE TRIGGER record_versions_append_only
+  BEFORE UPDATE OR DELETE ON record_versions
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+
+-- A newly written version must be the record's current version when the
+-- transaction commits: no version is written on the side.
+CREATE FUNCTION check_version_is_current() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM records r
+     WHERE r.id = NEW.record_id AND r.current_version_id = NEW.id
+  ) THEN
+    RAISE EXCEPTION 'a new version must become its record''s current version'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE CONSTRAINT TRIGGER record_versions_current
+  AFTER INSERT ON record_versions
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION check_version_is_current();
+--> statement-breakpoint
+
+-- A record's first version is seq 1 of that same record.
+CREATE FUNCTION check_record_first_version() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM record_versions v
+     WHERE v.id = NEW.current_version_id AND v.record_id = NEW.id AND v.seq = 1
+  ) THEN
+    RAISE EXCEPTION 'a new record must start at its own first version'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NULL;
+END
+$$;
+--> statement-breakpoint
+CREATE CONSTRAINT TRIGGER records_first_version
+  AFTER INSERT ON records
+  DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION check_record_first_version();
+--> statement-breakpoint
+
+-- A record changes only by moving its pointer to a new child version, and
+-- deleted_at only mirrors that version's trashed flag.
+CREATE FUNCTION check_record_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  next record_versions%ROWTYPE;
+BEGIN
+  IF NEW.id <> OLD.id OR NEW.tenant_id <> OLD.tenant_id OR NEW.kind <> OLD.kind
+     OR NEW.created_at <> OLD.created_at THEN
+    RAISE EXCEPTION 'a record''s identity never changes'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.current_version_id = OLD.current_version_id THEN
+    RAISE EXCEPTION 'a record change needs a new version'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  SELECT * INTO next FROM record_versions WHERE id = NEW.current_version_id;
+  IF NOT FOUND OR next.record_id <> NEW.id
+     OR next.parent_version_id IS DISTINCT FROM OLD.current_version_id THEN
+    RAISE EXCEPTION 'a record change needs a new version that follows the current one'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  IF (NEW.deleted_at IS NOT NULL) <> next.trashed THEN
+    RAISE EXCEPTION 'deleted_at must mirror the current version''s trashed flag'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER records_change
+  BEFORE UPDATE ON records
+  FOR EACH ROW EXECUTE FUNCTION check_record_change();
+--> statement-breakpoint
+CREATE TRIGGER records_no_delete
+  BEFORE DELETE ON records
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+
+-- The audit chain: an event must continue its tenant's chain exactly, and
+-- advances the head in the same statement. The application takes the head
+-- with SELECT ... FOR UPDATE, last in its transaction (§11.4).
+CREATE FUNCTION advance_audit_chain() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  head audit_heads%ROWTYPE;
+BEGIN
+  SELECT * INTO head FROM audit_heads WHERE tenant_id = NEW.tenant_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'no audit head for this tenant' USING ERRCODE = 'check_violation';
+  END IF;
+  IF NEW.seq <> head.last_seq + 1 OR NEW.prev_hash IS DISTINCT FROM head.last_hash THEN
+    RAISE EXCEPTION 'an audit event must continue its tenant''s chain'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  UPDATE audit_heads SET last_seq = NEW.seq, last_hash = NEW.event_hash
+   WHERE tenant_id = NEW.tenant_id;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER audit_events_chain
+  BEFORE INSERT ON audit_events
+  FOR EACH ROW EXECUTE FUNCTION advance_audit_chain();
+--> statement-breakpoint
+CREATE TRIGGER audit_events_append_only
+  BEFORE UPDATE OR DELETE ON audit_events
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+
+-- The head moves forward only, one step at a time, never back.
+CREATE FUNCTION check_audit_head() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.tenant_id <> OLD.tenant_id OR NEW.last_seq <> OLD.last_seq + 1 THEN
+    RAISE EXCEPTION 'the audit head only moves forward one event at a time'
+      USING ERRCODE = 'check_violation';
+  END IF;
+  RETURN NEW;
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER audit_heads_forward
+  BEFORE UPDATE ON audit_heads
+  FOR EACH ROW EXECUTE FUNCTION check_audit_head();
+--> statement-breakpoint
+CREATE TRIGGER audit_heads_no_delete
+  BEFORE DELETE ON audit_heads
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- Row-level security (§11.5): forced, with USING and WITH CHECK on every
+-- tenant table. audit_events gets SELECT and INSERT only.
+-- ---------------------------------------------------------------------------
+ALTER TABLE tenants ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE tenants FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON tenants
+  USING (id = app_tenant()) WITH CHECK (id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE records ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE records FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON records
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE record_versions ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE record_versions FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON record_versions
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE audit_heads ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE audit_heads FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON audit_heads
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE audit_events ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE audit_events FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_read ON audit_events FOR SELECT
+  USING (tenant_id = app_tenant());
+--> statement-breakpoint
+CREATE POLICY tenant_append ON audit_events FOR INSERT
+  WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- Telemetry (brief "Telemetry schema"; STATUS.md; decision 235). Append-only,
+-- non-phi, no object content. Own schema, same tenancy.
+-- ---------------------------------------------------------------------------
+CREATE SCHEMA telemetry;
+--> statement-breakpoint
+
+CREATE TABLE telemetry.engine_events (
+  event_id          uuid PRIMARY KEY,
+  tenant_id         uuid NOT NULL REFERENCES tenants (id),
+  object_id         uuid,
+  attempt_seq       smallint NOT NULL CHECK (attempt_seq BETWEEN 1 AND 3),
+  arrived_at        timestamptz NOT NULL,
+  decided_at        timestamptz,
+  channel           text NOT NULL,
+  box               text NOT NULL,
+  engine            text NOT NULL CHECK (engine IN ('rule', 'learned', 'llm')),
+  outcome           text NOT NULL CHECK (outcome IN ('resolved', 'abstained', 'no_match')),
+  confidence        numeric,
+  model             text,
+  prompt_tokens     integer CHECK (prompt_tokens >= 0),
+  completion_tokens integer CHECK (completion_tokens >= 0),
+  cost_micros       bigint NOT NULL DEFAULT 0 CHECK (cost_micros >= 0),
+  -- the proposals and SOP tables arrive later and add their foreign keys
+  proposal_id       uuid,
+  shape_id          uuid NOT NULL,
+  sop_id            uuid,
+  novel_shape       boolean NOT NULL,
+  -- PROVISIONAL: the brief lists promoted/holdout; the side-by-side study
+  -- (228, 229) changes the arms, so no CHECK until C7 settles them.
+  arm               text NOT NULL,
+  seed_version      smallint NOT NULL,
+  phi               boolean NOT NULL DEFAULT false CHECK (phi = false),
+  UNIQUE (event_id, tenant_id),
+  CHECK (engine = 'learned' OR confidence IS NULL),
+  CHECK (engine = 'llm' OR (model IS NULL AND prompt_tokens IS NULL
+                             AND completion_tokens IS NULL))
+);
+--> statement-breakpoint
+ALTER TABLE telemetry.engine_events
+  ADD CONSTRAINT engine_events_object_fk
+  FOREIGN KEY (object_id, tenant_id) REFERENCES records (id, tenant_id);
+--> statement-breakpoint
+
+CREATE TABLE telemetry.owner_decisions (
+  decision_id      uuid PRIMARY KEY,
+  tenant_id        uuid NOT NULL REFERENCES tenants (id),
+  event_id         uuid NOT NULL,
+  action           text NOT NULL CHECK (action IN ('approved', 'edited', 'rejected')),
+  matched_proposal boolean NOT NULL,
+  decided_at       timestamptz NOT NULL,
+  FOREIGN KEY (event_id, tenant_id)
+    REFERENCES telemetry.engine_events (event_id, tenant_id)
+);
+--> statement-breakpoint
+
+CREATE TABLE telemetry.sop_events (
+  sop_event_id uuid PRIMARY KEY,
+  tenant_id    uuid NOT NULL REFERENCES tenants (id),
+  sop_id       uuid NOT NULL,
+  kind         text NOT NULL CHECK (kind IN ('created', 'shadow_started', 'graduated',
+                 'paused', 'resumed', 'overridden', 'updated', 'retired')),
+  event_id     uuid,
+  at           timestamptz NOT NULL,
+  FOREIGN KEY (event_id, tenant_id)
+    REFERENCES telemetry.engine_events (event_id, tenant_id)
+);
+--> statement-breakpoint
+
+-- Kept monthly aggregates, written before each purge and never purged.
+-- A plain table, because §11.5 bars materialized views over tenant tables.
+CREATE TABLE telemetry.monthly_aggregates (
+  tenant_id       uuid NOT NULL REFERENCES tenants (id),
+  month           date NOT NULL CHECK (month = date_trunc('month', month)::date),
+  arm             text NOT NULL,
+  objects_arrived bigint NOT NULL CHECK (objects_arrived >= 0),
+  needed_model    bigint NOT NULL CHECK (needed_model >= 0),
+  touch_rate      numeric,
+  llm_calls       bigint NOT NULL CHECK (llm_calls >= 0),
+  cost_micros     bigint NOT NULL CHECK (cost_micros >= 0),
+  written_at      timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, month, arm)
+);
+--> statement-breakpoint
+
+-- PROVISIONAL: the view's definitions of "needed the model" and the touch
+-- rate follow the brief's twelve-month design; C7 revisits them for the
+-- side-by-side study (228, 229).
+CREATE VIEW telemetry.monthly_touch_rate WITH (security_invoker = true) AS
+SELECT tenant_id,
+       date_trunc('month', arrived_at)::date AS month,
+       arm,
+       count(*) FILTER (WHERE attempt_seq = 1) AS objects_arrived,
+       count(*) FILTER (WHERE engine = 'llm' AND outcome = 'resolved') AS needed_model,
+       (count(*) FILTER (WHERE engine = 'llm' AND outcome = 'resolved'))::numeric
+         / nullif(count(*) FILTER (WHERE attempt_seq = 1), 0) AS touch_rate,
+       count(*) FILTER (WHERE engine = 'llm') AS llm_calls,
+       coalesce(sum(cost_micros), 0)::bigint AS cost_micros
+  FROM telemetry.engine_events
+ GROUP BY tenant_id, date_trunc('month', arrived_at)::date, arm;
+--> statement-breakpoint
+
+-- The one allowed update anywhere in telemetry: object_id to NULL, nothing
+-- else changed (STATUS.md).
+CREATE FUNCTION telemetry.only_clear_object_id() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF OLD.object_id IS NOT NULL AND NEW.object_id IS NULL
+     AND (to_jsonb(NEW) - 'object_id') = (to_jsonb(OLD) - 'object_id') THEN
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'telemetry is append-only: the only allowed update sets object_id to null'
+    USING ERRCODE = 'insufficient_privilege';
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER engine_events_update
+  BEFORE UPDATE ON telemetry.engine_events
+  FOR EACH ROW EXECUTE FUNCTION telemetry.only_clear_object_id();
+--> statement-breakpoint
+CREATE TRIGGER owner_decisions_no_update
+  BEFORE UPDATE ON telemetry.owner_decisions
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+CREATE TRIGGER sop_events_no_update
+  BEFORE UPDATE ON telemetry.sop_events
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+CREATE TRIGGER monthly_aggregates_append_only
+  BEFORE UPDATE OR DELETE ON telemetry.monthly_aggregates
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
+
+-- The two named purges (decision 235): only the purge role deletes, and only
+-- rows past 24 months, or any row inside a named phi migration.
+CREATE FUNCTION telemetry.purge_allowed(arrived timestamptz) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+  SELECT current_user = 'nambox_purge'
+     AND (arrived < now() - interval '24 months'
+          OR coalesce(current_setting('nambox.phi_migration', true), '') <> '')
+$$;
+--> statement-breakpoint
+CREATE FUNCTION telemetry.check_purge() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  arrived timestamptz;
+BEGIN
+  IF TG_TABLE_NAME = 'engine_events' THEN
+    arrived := OLD.arrived_at;
+  ELSIF TG_TABLE_NAME = 'owner_decisions' THEN
+    SELECT e.arrived_at INTO arrived FROM telemetry.engine_events e
+     WHERE e.event_id = OLD.event_id;
+  ELSE
+    arrived := OLD.at;
+  END IF;
+  IF arrived IS NOT NULL AND telemetry.purge_allowed(arrived) THEN
+    RETURN OLD;
+  END IF;
+  RAISE EXCEPTION 'telemetry rows leave only through the two named purges (235)'
+    USING ERRCODE = 'insufficient_privilege';
+END
+$$;
+--> statement-breakpoint
+CREATE TRIGGER engine_events_purge
+  BEFORE DELETE ON telemetry.engine_events
+  FOR EACH ROW EXECUTE FUNCTION telemetry.check_purge();
+--> statement-breakpoint
+CREATE TRIGGER owner_decisions_purge
+  BEFORE DELETE ON telemetry.owner_decisions
+  FOR EACH ROW EXECUTE FUNCTION telemetry.check_purge();
+--> statement-breakpoint
+CREATE TRIGGER sop_events_purge
+  BEFORE DELETE ON telemetry.sop_events
+  FOR EACH ROW EXECUTE FUNCTION telemetry.check_purge();
+--> statement-breakpoint
+
+ALTER TABLE telemetry.engine_events ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE telemetry.engine_events FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON telemetry.engine_events
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE telemetry.owner_decisions ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE telemetry.owner_decisions FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON telemetry.owner_decisions
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE telemetry.sop_events ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE telemetry.sop_events FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON telemetry.sop_events
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE telemetry.monthly_aggregates ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE telemetry.monthly_aggregates FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON telemetry.monthly_aggregates
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+
+-- ---------------------------------------------------------------------------
+-- Grants. nambox_migrate owns everything; nothing else owns anything.
+-- ---------------------------------------------------------------------------
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+--> statement-breakpoint
+REVOKE ALL ON SCHEMA telemetry FROM PUBLIC;
+--> statement-breakpoint
+GRANT USAGE ON SCHEMA public, telemetry TO nambox_app, nambox_verify, nambox_purge;
+--> statement-breakpoint
+
+GRANT SELECT ON tenants TO nambox_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT, UPDATE ON records TO nambox_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT ON record_versions TO nambox_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT ON audit_events TO nambox_app;
+--> statement-breakpoint
+GRANT SELECT, UPDATE ON audit_heads TO nambox_app;
+--> statement-breakpoint
+GRANT SELECT, INSERT ON telemetry.engine_events, telemetry.owner_decisions,
+  telemetry.sop_events, telemetry.monthly_aggregates TO nambox_app;
+--> statement-breakpoint
+GRANT UPDATE (object_id) ON telemetry.engine_events TO nambox_app;
+--> statement-breakpoint
+GRANT SELECT ON telemetry.monthly_touch_rate TO nambox_app;
+--> statement-breakpoint
+
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO nambox_verify;
+--> statement-breakpoint
+GRANT SELECT ON ALL TABLES IN SCHEMA telemetry TO nambox_verify;
+--> statement-breakpoint
+
+GRANT SELECT, DELETE ON telemetry.engine_events, telemetry.owner_decisions,
+  telemetry.sop_events TO nambox_purge;
+--> statement-breakpoint
+GRANT SELECT, INSERT ON telemetry.monthly_aggregates TO nambox_purge;
+--> statement-breakpoint
+GRANT SELECT ON telemetry.monthly_touch_rate TO nambox_purge;

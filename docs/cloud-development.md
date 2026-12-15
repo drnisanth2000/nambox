@@ -48,7 +48,9 @@ CodeRabbit reviews each pull request once.
 1. **Build in draft.** Open every pull request as a draft. CodeRabbit skips
    drafts, so pushes while building cost nothing.
 2. **Free checks first.** Tests, types and build pass; then the builder's own
-   review (Claude `/code-review`), Codex and Gemini. On the owner's Mac the
+   review (Claude `/code-review`), Codex and Gemini. Gemini reviews a pull
+   request only when it opens, so comment `/gemini review` after the last
+   push. On the owner's Mac the
    CodeRabbit CLI (`coderabbit review`) or VS Code extension may run too; it is
    not used in cloud sessions, because its key would have to live inside the
    session.
@@ -57,6 +59,8 @@ CodeRabbit reviews each pull request once.
    Larger work stays one ticket per pull request.
 4. **One CodeRabbit review.** Mark the pull request ready for review;
    CodeRabbit reviews it once. Later pushes are not reviewed automatically.
+   If CodeRabbit does not review because of its rate limit, comment
+   `@coderabbitai review` when capacity returns.
 5. **Fixes in one push.** Answer every comment and push all fixes together.
    Ask `@coderabbitai review` again only after a Major or Critical finding;
    for smaller ones, the builder's review or Codex checks the fix.

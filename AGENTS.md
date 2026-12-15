@@ -117,8 +117,9 @@ resolve it yourself.
 4. Open a pull request that says `Closes #<issue>` and fills in the template.
    Open it as a **draft** and follow the review routine in
    `docs/cloud-development.md` (234).
-5. The AI reviewers comment on every push (see below). Answer **every**
-   comment: fix it, or reply why not. All conversations must be resolved
+5. Codex and Gemini review when the pull request opens; CodeRabbit reviews
+   once, when it is marked ready or asked with `@coderabbitai review` (see the
+   routine). Answer **every** comment: fix it, or reply why not. All conversations must be resolved
    before merge.
 6. Only the owner merges.
 

@@ -393,9 +393,16 @@ synthetic patient mails written for tests (no real case, ever).
   A test checks the stored tables after a request for any code-to-name link.
 - **Same request shape (decision 241):** every request is built in one fixed
   order, the parts that rarely change first (instructions, answer lists, the
-  owner's rules) and the mail's question last, so each model can reuse its
-  cache and repeat calls cost less. A test checks two requests for different
-  mails share the same opening, byte for byte, up to the mail's part.
+  owner's general rules) and the mail's question last, so a model that caches
+  can reuse that opening. The opening holds no name or address: a rule that
+  names a sender is applied by NamBox before the call, or sent in the mail's
+  own part under that request's fresh codes (C2, decision 198), never in the
+  shared opening. A test checks two requests for different mails share the
+  same opening, byte for byte, up to the mail's part; this proves the shape
+  is consistent, not that the provider caches it. Whether a model caches
+  (some need an explicit cache marker, some endpoints have none) is checked
+  per model, and any saving is measured from the provider's reported cached
+  tokens, not assumed.
 
 ### C6. Rules, patterns and learning
 - **Outcome:** suggestions follow the order of authority (owner rule, learned

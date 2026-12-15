@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "noEmit": false, "types": ["node"] },
+  "compilerOptions": { "noEmit": false },
   "exclude": ["src/**/*.test.ts", "src/**/testDatabase.ts"]
 }

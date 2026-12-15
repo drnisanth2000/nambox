@@ -29,8 +29,13 @@ interface VersionRow {
 interface RecordRow { id: string; kind: string; current_version_id: string }
 interface ProposalRow {
   id: string; state: Proposal['state']; origin: Proposal['origin']; on_behalf_of: string | null;
-  rationale: string; items: ProposalItem[]; expires_at: Date; created_at: Date; decided_at: Date | null;
+  rationale: string; expires_at: Date; created_at: Date; decided_at: Date | null;
   owner_note: string | null;
+}
+interface ProposalItemRow {
+  proposal_id: string; position: number; record_id: string; kind: string;
+  base_version_id: string | null; base_content_hash: string | null; fields: Fields;
+  body: string; trashed: boolean; content_hash: string; changes: FacetChange[];
 }
 interface ActionRow {
   id: string; action_type: ActionType; params: Record<string, unknown>; action_hash: string;
@@ -123,7 +128,7 @@ export class ServerApi implements NamBoxApi {
         SELECT * FROM proposals
          WHERE ${waiting ? tx`state = 'pending' AND expires_at > ${now}` : tx`true`}
          ORDER BY created_at DESC, id`;
-      return rows.map(toProposal);
+      return this._attachItems(tx, rows);
     });
   }
 
@@ -205,7 +210,7 @@ export class ServerApi implements NamBoxApi {
    * The builder reads synchronously, so everything an intent names is loaded first: its records,
    * their current versions and its base versions.
    */
-  private async _buildContext(tx: TransactionSql, intent: ProposalIntent): Promise<BuildContext> {
+  private async _buildContext(tx: TransactionSql, intent: ProposalIntent): Promise<{ ctx: BuildContext; attachmentsOf: Map<string, Json[]> }> {
     const registry = await this._registry(tx);
     const recordIds = intent.items.map((i) => i.record_id).filter((x): x is string => typeof x === 'string' && isUuid(x));
     const baseIds = intent.items.map((i) => i.base_version_id).filter((x): x is string => typeof x === 'string' && isUuid(x));
@@ -234,14 +239,17 @@ export class ServerApi implements NamBoxApi {
       if (row) attachmentsOf.set(item.record_id, row.attachments);
     }
     return {
-      registry,
-      record: (id) => records.get(id),
-      version: (id) => versions.get(id),
-      newId: () => uuidv7(),
-      contentHash: async (item) => storedContentHash(item.record_id, kinds.get(item.record_id) ?? item.kind, {
-        fields: item.fields as { [key: string]: Json }, body: item.body,
-        attachments: (attachmentsOf.get(item.record_id) ?? []) as unknown as Attachment[], trashed: item.trashed,
-      }),
+      ctx: {
+        registry,
+        record: (id) => records.get(id),
+        version: (id) => versions.get(id),
+        newId: () => uuidv7(),
+        contentHash: async (item) => storedContentHash(item.record_id, kinds.get(item.record_id) ?? item.kind, {
+          fields: item.fields as { [key: string]: Json }, body: item.body,
+          attachments: (attachmentsOf.get(item.record_id) ?? []) as unknown as Attachment[], trashed: item.trashed,
+        }),
+      },
+      attachmentsOf,
     };
   }
 
@@ -305,14 +313,14 @@ export class ServerApi implements NamBoxApi {
 
   // ------------------------------------------------------------------ content proposals
 
-  private async _build(tx: TransactionSql, intent: ProposalIntent, action: string): Promise<Proposal> {
+  private async _build(tx: TransactionSql, intent: ProposalIntent, action: string): Promise<{ proposal: Proposal; attachmentsOf: Map<string, Json[]> }> {
     try {
-      const ctx = await this._buildContext(tx, intent);
+      const { ctx, attachmentsOf } = await this._buildContext(tx, intent);
       const proposal = await buildProposal(ctx, intent, this.clock.now());
-      // PROVISIONAL until encrypted facets have storage: a write that sets, clears or changes a PHI facet
-      // is refused before anything is stored (§11.1, §11.10 step 4). The synthetic fixtures keep a
-      // placeholder '[CLINICAL NOTE]' in base fields so the shared contract suite can verify unrelated
-      // edits preserve it; production records carry no plaintext PHI until A6 encrypts facets into fields_enc.
+      // PROVISIONAL until encrypted facets have storage: any write whose intent or merged snapshot
+      // includes a PHI facet is refused before anything is stored (§11.1, §11.10 step 4), so an
+      // unrelated edit can never copy plaintext PHI into proposals, proposal_items, record_versions,
+      // or idempotency_keys. Non-PHI records remain editable until A6 encrypts facets into fields_enc.
       const phi = new Set(ctx.registry.facets.filter((f) => f.sensitivity === 'phi').map((f) => f.key));
       for (const req of intent.items) {
         const named = [...Object.keys(req.set ?? {}), ...(req.unset ?? [])].find((k) => phi.has(k));
@@ -322,10 +330,11 @@ export class ServerApi implements NamBoxApi {
         }
       }
       for (const item of proposal.items) {
-        const touched = item.changes.find((c) => phi.has(c.facet));
-        if (touched) {
+        const present = item.changes.find((c) => phi.has(c.facet))?.facet
+          ?? Object.keys(item.fields).find((k) => phi.has(k));
+        if (present) {
           // PROVISIONAL: 422 phi_not_stored, 11.8 names no code
-          throw new ApiError(422, 'phi_not_stored', 'This field cannot be saved yet', { facet: touched.facet });
+          throw new ApiError(422, 'phi_not_stored', 'This field cannot be saved yet', { facet: present });
         }
       }
       // The builder read a snapshot; a record that moved while it hashed is record_moved, as in the stand-in.
@@ -341,7 +350,7 @@ export class ServerApi implements NamBoxApi {
           });
         }
       }
-      return proposal;
+      return { proposal, attachmentsOf };
     } catch (e) {
       if (e instanceof ApiError && e.code === 'record_moved') {
         // PROVISIONAL: audit action name proposal.create, 11.4 does not list it
@@ -352,13 +361,24 @@ export class ServerApi implements NamBoxApi {
     }
   }
 
-  private async _insertProposal(tx: TransactionSql, p: Proposal): Promise<void> {
+  private async _insertProposal(tx: TransactionSql, p: Proposal, attachmentsOf: Map<string, Json[]>): Promise<void> {
     await tx`
-      INSERT INTO proposals (id, tenant_id, state, origin, on_behalf_of, rationale, items,
+      INSERT INTO proposals (id, tenant_id, state, origin, on_behalf_of, rationale,
                              expires_at, created_at, decided_at, owner_note)
       VALUES (${p.id}, ${this.tenantId}, ${p.state}, ${p.origin}, ${p.on_behalf_of}, ${p.rationale},
-              ${JSON.stringify(p.items)}::text::jsonb, ${p.expires_at}, ${p.created_at}, ${p.decided_at},
-              ${p.owner_note})`;
+              ${p.expires_at}, ${p.created_at}, ${p.decided_at}, ${p.owner_note})`;
+    for (const [position, item] of p.items.entries()) {
+      const attachments = attachmentsOf.get(item.record_id) ?? [];
+      await tx`
+        INSERT INTO proposal_items
+          (proposal_id, tenant_id, position, record_id, kind, base_version_id, base_content_hash,
+           fields, fields_enc, body, attachments, trashed, content_hash, changes)
+        VALUES
+          (${p.id}, ${this.tenantId}, ${position}, ${item.record_id}, ${item.kind},
+           ${item.base_version_id}, ${item.base_content_hash}, ${JSON.stringify(item.fields)}::text::jsonb,
+           null, ${item.body}, ${JSON.stringify(attachments)}::text::jsonb, ${item.trashed},
+           ${item.content_hash}, ${JSON.stringify(item.changes)}::text::jsonb)`;
+    }
   }
 
   async createProposal(intent: ProposalIntent, key: string): Promise<Proposal> {
@@ -371,16 +391,48 @@ export class ServerApi implements NamBoxApi {
       if ((intent.origin as string) === 'import') {
         throw new ApiError(422, 'origin_not_allowed', 'Imports come in as an import job, not a proposal');
       }
-      const proposal = await this._build(tx, intent, 'proposal.create');
-      await this._insertProposal(tx, proposal);
+      const { proposal, attachmentsOf } = await this._build(tx, intent, 'proposal.create');
+      await this._insertProposal(tx, proposal, attachmentsOf);
       return proposal;
     });
+  }
+
+  private async _attachItems(tx: TransactionSql, rows: ProposalRow[]): Promise<Proposal[]> {
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const itemRows = await tx<ProposalItemRow[]>`
+      SELECT proposal_id, position, record_id, kind, base_version_id, base_content_hash,
+             fields, body, trashed, content_hash, changes
+        FROM proposal_items
+       WHERE proposal_id = ANY(${ids}::uuid[])
+       ORDER BY proposal_id, position`;
+    const byProposal = new Map<string, ProposalItem[]>();
+    for (const row of itemRows) {
+      let list = byProposal.get(row.proposal_id);
+      if (!list) {
+        list = [];
+        byProposal.set(row.proposal_id, list);
+      }
+      list.push({
+        record_id: row.record_id,
+        kind: row.kind,
+        base_version_id: row.base_version_id,
+        base_content_hash: row.base_content_hash,
+        fields: row.fields,
+        body: row.body,
+        trashed: row.trashed,
+        content_hash: row.content_hash,
+        changes: row.changes,
+      });
+    }
+    return rows.map((r) => toProposal(r, byProposal.get(r.id) ?? []));
   }
 
   private async _proposalOf(tx: TransactionSql, id: string): Promise<Proposal> {
     const [row] = isUuid(id) ? await tx<ProposalRow[]>`SELECT * FROM proposals WHERE id = ${id} FOR UPDATE` : [];
     if (!row) throw new ApiError(404, 'not_found', 'No such proposal');
-    return toProposal(row);
+    const [p] = await this._attachItems(tx, [row]);
+    return p!;
   }
 
   /** One item: that item's hash. Several: the hash of the item hashes in order. */
@@ -417,7 +469,9 @@ export class ServerApi implements NamBoxApi {
   }
 
   /** All guards, then all items commit or none do (§11.3). */
-  private async _commit(tx: TransactionSql, id: string, shown: string[], auditHash: string | null): Promise<Version[]> {
+  private async _commit(
+    tx: TransactionSql, id: string, shown: string[], auditHash: string | null, expectedBaseHash?: string,
+  ): Promise<Version[]> {
     const p = await this._proposalOf(tx, id);
     const now = this.clock.now();
     const allIds = p.items.map((i) => i.record_id);
@@ -450,7 +504,8 @@ export class ServerApi implements NamBoxApi {
         continue;
       }
       const [base] = isUuid(item.base_version_id) ? await this._versionRows(tx, { versionId: item.base_version_id }) : [];
-      if (!base || base.content_hash !== item.base_content_hash) {
+      if (!base || base.content_hash !== item.base_content_hash
+          || (expectedBaseHash !== undefined && base.content_hash !== expectedBaseHash)) {
         throw await this._stale(tx, p, 'base_moved', 'The version this was based on has changed', item.record_id, auditHash);
       }
       if (!rec || rec.current_version_id !== item.base_version_id) {
@@ -542,14 +597,12 @@ export class ServerApi implements NamBoxApi {
           record_id: id, current: { current_version_id: cur!.id, current_content_hash: cur!.content_hash },
         });
       }
-      const proposal = await this._build(tx, {
+      const { proposal, attachmentsOf } = await this._build(tx, {
         origin: 'owner_edit', rationale: '', items: [{ ...intent, record_id: id, base_version_id: baseVersionId }],
       }, 'record.edit');
-      // The owner saw this base; a mismatch with the stored one is base_moved at approval.
       const item = proposal.items[0]!;
-      item.base_content_hash = baseContentHash;
-      await this._insertProposal(tx, proposal);
-      const [version] = await this._commit(tx, proposal.id, [item.content_hash], item.content_hash);
+      await this._insertProposal(tx, proposal, attachmentsOf);
+      const [version] = await this._commit(tx, proposal.id, [item.content_hash], item.content_hash, baseContentHash);
       return version!;
     });
   }
@@ -776,11 +829,11 @@ function toVersion(r: VersionRow): Version {
   };
 }
 
-function toProposal(r: ProposalRow): Proposal {
+function toProposal(r: ProposalRow, items: ProposalItem[]): Proposal {
   return {
     id: r.id, state: r.state, origin: r.origin, on_behalf_of: r.on_behalf_of, rationale: r.rationale,
     expires_at: r.expires_at.toISOString(), created_at: r.created_at.toISOString(), decided_at: iso(r.decided_at),
-    items: r.items.map((i) => ({ ...i, changes: i.changes as FacetChange[] })), owner_note: r.owner_note,
+    items, owner_note: r.owner_note,
   };
 }
 

@@ -36,7 +36,7 @@ export function contentWritesSuite(make: MakeHarness): void {
       const base = (await api.getRecord(id('matter-1'))).current;
       const p = await stageIntent(api, id('matter-1'), 'sent', 'k1');
       expect(p.items[0]!.fields.stage).toBe('sent');
-      expect(p.items[0]!.fields.clinical_note).toBe(base.fields.clinical_note);
+      expect(p.items[0]!.fields.contact_note).toBe(base.fields.contact_note);
       expect(p.items[0]!.changes.map((c) => c.facet)).toEqual(['stage']);
     });
 

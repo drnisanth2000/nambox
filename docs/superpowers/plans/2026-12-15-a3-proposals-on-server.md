@@ -33,8 +33,8 @@ against both.
 4. **Server storage.** A new migration, `0001_proposals_actions.sql`, adds
    tenant-scoped tables, each with forced row-level security and composite
    tenant foreign keys (§11.5):
-   - `proposals`, whose items are stored as written in one JSON column, because
-     they are the snapshot the owner approves and never change;
+   - `proposals` and `proposal_items` (one row per record, §11.3), whose items
+     are stored as written and never change;
    - `action_proposals`;
    - `idempotency_keys` (key, method, stored result);
    - `kill_switches`;

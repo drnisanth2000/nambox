@@ -11,8 +11,9 @@ CREATE TABLE registries (
 );
 --> statement-breakpoint
 
--- A proposal's items are the snapshot the owner approves: written once, never
--- changed. Only the decision columns move, and only away from pending.
+-- A proposal header and one proposal_items row per record (§11.3). Snapshots are
+-- written once and never change; only the header's decision columns move, and only
+-- away from pending.
 CREATE TABLE proposals (
   id           uuid PRIMARY KEY,
   tenant_id    uuid NOT NULL REFERENCES tenants (id),
@@ -21,7 +22,6 @@ CREATE TABLE proposals (
   origin       text NOT NULL CHECK (origin IN ('rule', 'agent', 'owner_edit', 'revert')),
   on_behalf_of text,
   rationale    text NOT NULL,
-  items        jsonb NOT NULL CHECK (jsonb_typeof(items) = 'array'),
   expires_at   timestamptz NOT NULL,
   created_at   timestamptz NOT NULL,
   decided_at   timestamptz,
@@ -34,6 +34,33 @@ CREATE INDEX proposals_tenant_created ON proposals (tenant_id, created_at);
 --> statement-breakpoint
 -- The waiting list and the expiry sweep read pending proposals by expiry.
 CREATE INDEX proposals_tenant_state_expires ON proposals (tenant_id, state, expires_at);
+--> statement-breakpoint
+
+-- One row per record a proposal changes (§11.3, §11.10 step 5). record_id is pre-assigned
+-- on creates (152), so it has no FK to records until approval creates the record.
+CREATE TABLE proposal_items (
+  proposal_id       uuid NOT NULL,
+  tenant_id         uuid NOT NULL,
+  position          integer NOT NULL CHECK (position >= 0),
+  record_id         uuid NOT NULL,
+  kind              text NOT NULL CHECK (length(kind) BETWEEN 1 AND 64),
+  base_version_id   uuid,
+  base_content_hash text CHECK (base_content_hash ~ '^[0-9a-f]{64}$'),
+  fields            jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(fields) = 'object'),
+  fields_enc        jsonb,
+  body              text NOT NULL DEFAULT '',
+  attachments       jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(attachments) = 'array'),
+  trashed           boolean NOT NULL DEFAULT false,
+  content_hash      text NOT NULL CHECK (content_hash ~ '^[0-9a-f]{64}$'),
+  changes           jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(changes) = 'array'),
+  PRIMARY KEY (proposal_id, record_id),
+  UNIQUE (proposal_id, position),
+  CHECK ((base_version_id IS NULL) = (base_content_hash IS NULL)),
+  FOREIGN KEY (proposal_id, tenant_id) REFERENCES proposals (id, tenant_id),
+  FOREIGN KEY (base_version_id, tenant_id) REFERENCES record_versions (id, tenant_id)
+);
+--> statement-breakpoint
+CREATE INDEX proposal_items_record ON proposal_items (record_id, tenant_id);
 --> statement-breakpoint
 
 CREATE TABLE action_proposals (
@@ -158,6 +185,10 @@ CREATE TRIGGER proposals_no_delete
   BEFORE DELETE ON proposals
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
 --> statement-breakpoint
+CREATE TRIGGER proposal_items_append_only
+  BEFORE UPDATE OR DELETE ON proposal_items
+  FOR EACH ROW EXECUTE FUNCTION refuse_change();
+--> statement-breakpoint
 CREATE TRIGGER action_proposals_no_delete
   BEFORE DELETE ON action_proposals
   FOR EACH ROW EXECUTE FUNCTION refuse_change();
@@ -180,6 +211,13 @@ ALTER TABLE proposals ENABLE ROW LEVEL SECURITY;
 ALTER TABLE proposals FORCE ROW LEVEL SECURITY;
 --> statement-breakpoint
 CREATE POLICY tenant_isolation ON proposals
+  USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
+--> statement-breakpoint
+ALTER TABLE proposal_items ENABLE ROW LEVEL SECURITY;
+--> statement-breakpoint
+ALTER TABLE proposal_items FORCE ROW LEVEL SECURITY;
+--> statement-breakpoint
+CREATE POLICY tenant_isolation ON proposal_items
   USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
 --> statement-breakpoint
 ALTER TABLE action_proposals ENABLE ROW LEVEL SECURITY;
@@ -208,11 +246,11 @@ GRANT SELECT ON registries TO nambox_app;
 --> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE ON proposals, action_proposals TO nambox_app;
 --> statement-breakpoint
-GRANT SELECT, INSERT ON idempotency_keys TO nambox_app;
+GRANT SELECT, INSERT ON idempotency_keys, proposal_items TO nambox_app;
 --> statement-breakpoint
 GRANT SELECT, INSERT, UPDATE ON kill_switches TO nambox_app;
 --> statement-breakpoint
-GRANT SELECT ON registries, proposals, action_proposals, idempotency_keys, kill_switches
+GRANT SELECT ON registries, proposals, proposal_items, action_proposals, idempotency_keys, kill_switches
   TO nambox_verify;
 
 --> statement-breakpoint

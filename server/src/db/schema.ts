@@ -144,11 +144,27 @@ export const proposals = pgTable('proposals', {
   origin: text('origin').notNull(),
   onBehalfOf: text('on_behalf_of'),
   rationale: text('rationale').notNull(),
-  items: jsonb('items').notNull(),
   expiresAt: timestamp('expires_at', tz).notNull(),
   createdAt: timestamp('created_at', tz).notNull(),
   decidedAt: timestamp('decided_at', tz),
   ownerNote: text('owner_note'),
+});
+
+export const proposalItems = pgTable('proposal_items', {
+  proposalId: uuid('proposal_id').notNull(),
+  tenantId: uuid('tenant_id').notNull(),
+  position: integer('position').notNull(),
+  recordId: uuid('record_id').notNull(),
+  kind: text('kind').notNull(),
+  baseVersionId: uuid('base_version_id'),
+  baseContentHash: text('base_content_hash'),
+  fields: jsonb('fields').notNull(),
+  fieldsEnc: jsonb('fields_enc'),
+  body: text('body').notNull(),
+  attachments: jsonb('attachments').notNull(),
+  trashed: boolean('trashed').notNull(),
+  contentHash: text('content_hash').notNull(),
+  changes: jsonb('changes').notNull(),
 });
 
 export const actionProposals = pgTable('action_proposals', {
@@ -197,6 +213,7 @@ export const ALL_TABLES = {
   'telemetry.monthly_aggregates': monthlyAggregates,
   'public.registries': registries,
   'public.proposals': proposals,
+  'public.proposal_items': proposalItems,
   'public.action_proposals': actionProposals,
   'public.idempotency_keys': idempotencyKeys,
   'public.kill_switches': killSwitches,

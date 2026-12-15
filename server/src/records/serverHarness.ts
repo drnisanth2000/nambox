@@ -100,11 +100,21 @@ export function serverHarness(db: TestDatabase): MakeHarness {
         });
         const row: Proposal = { ...p, id: id(p.id), items };
         await tx`
-          INSERT INTO proposals (id, tenant_id, state, origin, on_behalf_of, rationale, items, expires_at,
+          INSERT INTO proposals (id, tenant_id, state, origin, on_behalf_of, rationale, expires_at,
                                  created_at, decided_at, owner_note)
           VALUES (${row.id}, ${tenantId}, ${row.state}, ${row.origin}, ${row.on_behalf_of}, ${row.rationale},
-                  ${JSON.stringify(row.items)}::text::jsonb, ${row.expires_at}, ${row.created_at},
-                  ${row.decided_at}, ${row.owner_note})`;
+                  ${row.expires_at}, ${row.created_at}, ${row.decided_at}, ${row.owner_note})`;
+        for (const [position, item] of row.items.entries()) {
+          await tx`
+            INSERT INTO proposal_items
+              (proposal_id, tenant_id, position, record_id, kind, base_version_id, base_content_hash,
+               fields, fields_enc, body, attachments, trashed, content_hash, changes)
+            VALUES
+              (${row.id}, ${tenantId}, ${position}, ${item.record_id}, ${item.kind},
+               ${item.base_version_id}, ${item.base_content_hash}, ${JSON.stringify(item.fields)}::text::jsonb,
+               null, ${item.body}, '[]'::jsonb, ${item.trashed}, ${item.content_hash},
+               ${JSON.stringify(item.changes)}::text::jsonb)`;
+        }
       }
       const actions = new Map<string, ActionProposal>();
       for (const a of store.actionProposals.values()) {

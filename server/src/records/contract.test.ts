@@ -59,11 +59,11 @@ describe('server only (A3)', () => {
       { set: { stage: 'sent' } }, 'bad-rec-2')).rejects.toMatchObject({ status: 404, code: 'not_found' });
   });
 
-  it('a write that sets a PHI field is refused, and nothing is stored', async () => {
+  it('a write that sets or would preserve a PHI field is refused, and nothing is stored', async () => {
     const h = await make();
     const tenantId = (h as typeof h & { tenantId: string }).tenantId;
     const rec = await h.api.getRecord(h.id('matter-1'));
-    expect(rec.current.fields.clinical_note).toBe('[CLINICAL NOTE]');
+    expect(rec.current.fields.clinical_note).toBeUndefined();
     const before = (await h.api.listProposals({ include: 'all' })).length;
     await expect(h.api.createProposal({
       origin: 'agent', rationale: 'x',
@@ -71,21 +71,42 @@ describe('server only (A3)', () => {
     }, 'phi-1')).rejects.toMatchObject({ status: 422, code: 'phi_not_stored', facet: 'clinical_note' });
     await expect(h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash,
       { set: { clinical_note: 'synthetic note' } }, 'phi-2')).rejects.toMatchObject({ status: 422, code: 'phi_not_stored' });
-    await expect(h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash,
-      { set: { clinical_note: rec.current.fields.clinical_note, stage: 'sent' } }, 'phi-same'))
-      .rejects.toMatchObject({ status: 422, code: 'phi_not_stored', facet: 'clinical_note' });
     expect((await h.api.listProposals({ include: 'all' })).length).toBe(before);
     expect((await h.api.getRecord(rec.id)).current.id).toBe(rec.current.id);
+    // A seeded record that already carries plaintext PHI in fields refuses unrelated edits too.
+    const seeded = await withTenant(db!.as('nambox_app'), tenantId, (tx) => createRecord(tx, tenantId, {
+      kind: 'matter', action: 'record.seed', source: 'create', actor: { id: null, kind: 'system' },
+      content: { fields: { title: 'Synthetic PHI record', clinical_note: 'seeded plaintext phi' }, body: '', attachments: [], trashed: false },
+    }));
+    const phiRec = await h.api.getRecord(seeded.recordId);
+    await expect(h.api.createProposal({
+      origin: 'agent', rationale: 'x',
+      items: [{ record_id: phiRec.id, base_version_id: phiRec.current.id, set: { stage: 'sent' } }],
+    }, 'phi-unrelated-1')).rejects.toMatchObject({ status: 422, code: 'phi_not_stored', facet: 'clinical_note' });
+    await expect(h.api.editRecord(phiRec.id, phiRec.current.id, phiRec.current.content_hash,
+      { set: { stage: 'sent' } }, 'phi-unrelated-2'))
+      .rejects.toMatchObject({ status: 422, code: 'phi_not_stored', facet: 'clinical_note' });
     const leaked = await withTenant(db!.as('nambox_app'), tenantId, async (tx) => {
-      const p = await tx`SELECT id FROM proposals WHERE items::text LIKE '%synthetic note%'`;
-      const v = await tx`SELECT id FROM record_versions WHERE fields::text LIKE '%synthetic note%'`;
-      const k = await tx`SELECT key FROM idempotency_keys WHERE response::text LIKE '%synthetic note%'`;
-      return p.length + v.length + k.length;
+      const pi = await tx`SELECT proposal_id FROM proposal_items WHERE fields::text LIKE '%synthetic note%' OR fields::text LIKE '%seeded plaintext phi%'`;
+      const v = await tx`SELECT id FROM record_versions WHERE id <> ${seeded.versionId} AND (fields::text LIKE '%synthetic note%' OR fields::text LIKE '%seeded plaintext phi%')`;
+      const k = await tx`SELECT key FROM idempotency_keys WHERE response::text LIKE '%synthetic note%' OR response::text LIKE '%seeded plaintext phi%'`;
+      return pi.length + v.length + k.length;
     });
     expect(leaked).toBe(0);
-    // A change elsewhere on the same record still goes through.
+    // A non-PHI record stays editable.
     const ok = await h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash, { set: { stage: 'sent' } }, 'phi-3');
     expect(ok.fields.stage).toBe('sent');
+  });
+
+  it('stores one proposal_items row per record even when a multi-record proposal is refused', async () => {
+    const h = await make();
+    const tenantId = (h as typeof h & { tenantId: string }).tenantId;
+    const p3 = (await h.api.listProposals()).find((x) => x.id === h.id('proposal-3'))!;
+    await h.api.refuseProposal(p3.id, 'wrong', 'not needed', 'refuse-p3');
+    const items = await withTenant(db!.as('nambox_app'), tenantId, (tx) =>
+      tx<{ record_id: string; position: number }[]>`
+        SELECT record_id, position FROM proposal_items WHERE proposal_id = ${p3.id} ORDER BY position`);
+    expect(items.map((r) => r.record_id)).toEqual(p3.items.map((i) => i.record_id));
   });
 
   it('a new version keeps its base version\'s attachments', async () => {

@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 104 | The owner chose how the AI keeps its memory across models: a work file kept in NamBox, the main way, with stable-first requests, one model per task and short summaries (241). Requests are built stable-first from C5 on; the work file comes with the Creator studio. Direct log-ins to Grok or Gemini are proposed, not decided (242). |
 | 2026-12-15 | 100 | The owner approved how old telemetry rows are removed (235), and that the SOP log is kept forever so the SOP list stays rebuildable (236); and approved `@types/node` for the server (237): only a separate purge role may delete, and only rows past 24 months or inside a named phi migration; the app's own role can never delete. Raised by CodeRabbit's review of the S2 status note (pull request 86). |
 | 2026-12-14 | 99 | The owner chose to keep CodeRabbit on its free open-source plan, with no paid seat (233), replacing the paid seat in 205. Reviews come about one an hour; fixes are pushed once per round of comments. Paying per review (about $1 each) stays an option if waiting slows the build. The owner also approved a review routine (234): drafts while building, free reviewers first, tiny tickets batched, one CodeRabbit review per pull request. The CodeRabbit CLI is for the owner's Mac only |
 | 2026-12-14 | 98 | The first release build plan merged (pull request 39): 42 tickets, now issues 40–81 in the First release milestone. Two owner decisions with it: mail tests use a pretend mailbox written in the tests (230), and tickets become issues only after the plan is approved (231). The owner also approved TypeScript and Vitest for the server (232) |
@@ -439,7 +440,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-128 rows are decided by the owner, 91 are proposals awaiting your yes, and 1 is open. Rows cover all 237 decisions; merged duplicates share a row. Change a status with its dropdown.
+129 rows are decided by the owner, 92 are proposals awaiting your yes, and 1 is open. Rows cover all 242 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -707,6 +708,8 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 235 | Telemetry rows leave only through two named purges — the 24-month retention purge (after that month's aggregates are written) and a named phi migration (157). Only a separate purge role may delete; the trigger allows a delete only for that role and only for rows past 24 months or inside a named phi migration. The app's normal role has no delete right, and the aggregates table is never purged | Decided | Owner, round 100: "yes, approve the clean-up account rule" |
 | 236 | The SOP log (`telemetry.sop_events`) is kept forever: the 24-month retention purge does not remove it, so the SOP list stays rebuildable from it alone (brief, Telemetry schema). It holds no mail content. A named phi migration (157) can still remove its rows | Decided | Owner, round 100: "yes, keep the rule log forever" |
 | 237 | The server adds `@types/node` (dev only, version 22), Node's type definitions, so the build no longer depends on getting them through Testcontainers | Decided | Owner, round 100: "add @types/node to the server" |
+| 241 | Keeping the AI's memory when switching models: NamBox keeps the memory, not the AI company. Each piece of long work (a script in the Creator studio, say) gets a short **work file**, a normal NamBox record with versions, history and owner approval: the goal and style rules, decisions so far, a running summary and the latest draft. Any model reads it at the start, so a switch loses nothing that matters. Like every request, it holds codes, never real patient details. With it: every request puts the parts that rarely change first and the new question last, so each model reuses its cache (built now, in C5); one model per task, switched between tasks, not in the middle; and the summary kept short. The work file is built with the Creator studio (Phase 3) | Decided | Owner, round 104: "yes, record it with the work file as main" |
+| 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Proposed | Raised by the owner, round 104; OpenRouter stays the route until the owner decides |
 
 ### J. Packs for later (after the first release)
 

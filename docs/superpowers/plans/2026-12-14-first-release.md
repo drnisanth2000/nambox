@@ -391,6 +391,11 @@ synthetic patient mails written for tests (no real case, ever).
 - **No lasting code map:** after a request ends, nothing stored maps a code
   to a real name. The decoder may remember spellings (`org 1` for `ORG_1`).
   A test checks the stored tables after a request for any code-to-name link.
+- **Same request shape (decision 241):** every request is built in one fixed
+  order, the parts that rarely change first (instructions, answer lists, the
+  owner's rules) and the mail's question last, so each model can reuse its
+  cache and repeat calls cost less. A test checks two requests for different
+  mails share the same opening, byte for byte, up to the mail's part.
 
 ### C6. Rules, patterns and learning
 - **Outcome:** suggestions follow the order of authority (owner rule, learned

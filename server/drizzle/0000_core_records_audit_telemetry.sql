@@ -509,8 +509,8 @@ SELECT tenant_id,
 
 -- The one allowed update anywhere in telemetry: object_id to NULL, nothing
 -- else changed (STATUS.md), 13 months after arrival, in a transaction that has
--- already written its own telemetry.clear_object_id audit event and named it
--- in nambox.clear_event. PROVISIONAL: the "record erased" path arrives with
+-- already written its own telemetry.clear_object_id audit event, listing the
+-- rows it clears, and named it in nambox.clear_event. PROVISIONAL: the "record erased" path arrives with
 -- erasure itself, which adds its own condition here.
 CREATE FUNCTION telemetry.only_clear_object_id() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -532,6 +532,8 @@ BEGIN
      WHERE e.id = run_event AND e.tenant_id = OLD.tenant_id
        AND e.action = 'telemetry.clear_object_id'
        AND e.xmin = pg_current_xact_id()::xid
+       -- and the event names this very row, so it authorizes nothing else
+       AND e.detail -> 'event_ids' ? OLD.event_id::text
   ) THEN
     RAISE EXCEPTION 'clearing object_id must first write its own audit event'
       USING ERRCODE = 'insufficient_privilege';

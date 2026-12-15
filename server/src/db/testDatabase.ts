@@ -51,8 +51,13 @@ export async function startTestDatabase(): Promise<TestDatabase> {
     const admin = postgres(adminUrl, { max: 2, onnotice: () => {} });
     undo.push(() => admin.end());
     if (!container) {
-      // Held on its own connection for the whole fixture, teardown included.
-      const lock = await admin.reserve();
+      // Held on its own connection for the whole fixture, teardown included. Advisory locks
+      // belong to one database, so every fixture takes it in the same one: postgres.
+      const lockUrl = new URL(adminUrl);
+      lockUrl.pathname = '/postgres';
+      const lockSql = postgres(lockUrl.toString(), { max: 1, onnotice: () => {} });
+      undo.push(() => lockSql.end());
+      const lock = await lockSql.reserve();
       undo.push(async () => lock.release());
       await lock`SELECT pg_advisory_lock(hashtext(${FIXTURE_LOCK}))`;
       undo.push(() => lock`SELECT pg_advisory_unlock(hashtext(${FIXTURE_LOCK}))`);

@@ -526,9 +526,16 @@ describe('db: telemetry', () => {
   it('binds each clearing to its own event from the same transaction', async () => {
     const first = await insertEvent({ arrived_at: monthsAgo(14) });
     const second = await insertEvent({ arrived_at: monthsAgo(14) });
-    // reusing one event for a second statement is refused
+    // reusing one event for a second statement is refused, even with the setting put back
     expect(await fails(withTenant(app, TENANT_A, async (tx) => {
       await clearObjectIds(tx, TENANT_A, [first]);
+      await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${second}`;
+    }))).toBe('42501');
+    expect(await fails(withTenant(app, TENANT_A, async (tx) => {
+      await clearObjectIds(tx, TENANT_A, [first]);
+      const [e] = await tx<{ id: string }[]>`SELECT id FROM audit_events
+        WHERE action = 'telemetry.clear_object_id' ORDER BY seq DESC LIMIT 1`;
+      await tx`SELECT set_config('nambox.clear_event', ${e!.id}, true)`;
       await tx`UPDATE telemetry.engine_events SET object_id = NULL WHERE event_id = ${second}`;
     }))).toBe('42501');
     // an event written by another transaction is refused

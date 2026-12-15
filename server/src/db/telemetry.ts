@@ -1,5 +1,6 @@
 import type { TransactionSql } from 'postgres';
 import { appendAuditEvent } from './audit.js';
+import { canonicalUuid } from './canonical.js';
 
 /**
  * Opens a telemetry purge run (decision 235): writes the run's own audit
@@ -46,7 +47,8 @@ export async function clearObjectIds(tx: TransactionSql, tenantId: string, event
     action: 'telemetry.clear_object_id',
     outcome: 'committed',
     reason: 'age_13_months',
-    detail: { rows: eventIds.length },
+    // the rows it authorizes: the update trigger refuses any row not listed here
+    detail: { rows: eventIds.length, event_ids: eventIds.map(canonicalUuid) },
   });
   await tx`SELECT set_config('nambox.clear_event', ${eventId}, true)`;
   const cleared = await tx`

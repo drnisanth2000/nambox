@@ -138,4 +138,33 @@ describe('ai/gate: review fixes', () => {
     expect(await shapeOf({ from: 'Journal <Alerts@Journal.example>' })).toBe(await shapeOf({ from: 'alerts@journal.example' }));
     await expect(shapeOf({ from: 'odd\ud800@sample.example' })).resolves.toMatch(/^sender:[0-9a-f]{64}$/);
   });
+
+  it('clinical words alone make a mail unsure, not ordinary', () => {
+    const r = classify(mail('Should I increase the dose?', { subject: 'Question' }));
+    expect([r.verdict, r.treatAsPatient]).toEqual(['unsure', true]);
+  });
+
+  it('reads a family illness in linear time, and still catches it', () => {
+    expect(classify(mail('my mother is unwell since Monday')).treatAsPatient).toBe(true);
+    const t = Date.now();
+    classify(mail('my mother '.repeat(16_000)));
+    expect(Date.now() - t).toBeLessThan(500);
+  });
+
+  it('recognises a case sheet or discharge summary by its file name alone', () => {
+    for (const name of ['case_sheet_bed12.pdf', 'Discharge-Summary.pdf']) {
+      expect(classify(mail('', { subject: 'See attached', attachmentNames: [name] })).treatAsPatient, name).toBe(true);
+    }
+  });
+
+  it('keeps words apart across Unicode line separators', () => {
+    expect(classify(mail('discharge\u2028summary', { subject: '' })).verdict).toBe('patient');
+    expect(classify(mail('discharge\u2029summary', { subject: '' })).verdict).toBe('patient');
+  });
+
+  it('a mail of only invisible characters counts as having no text', () => {
+    for (const body of ['\u200b', '\u2060']) {
+      expect(classify(mail(body, { subject: '' })).verdict).toBe('unsure');
+    }
+  });
 });

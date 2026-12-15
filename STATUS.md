@@ -68,6 +68,8 @@ purge role cannot skip a step):
   event.
 - A retention delete is refused unless the kept aggregates for that tenant
   and month already exist. A phi-migration delete needs no aggregate.
+- A retention delete on `sop_events` is always refused (decision 236); only
+  a named phi migration may remove them.
 
 ### Retention
 
@@ -77,7 +79,7 @@ The age each table is measured from:
 | --- | --- | --- |
 | `engine_events` | its own `arrived_at` | |
 | `owner_decisions` | the `arrived_at` of the engine event it decides | That event is purged in the same run, after its decisions, so the age is always readable. |
-| `sop_events` | **not purged by retention** (decision 236, approved by the owner 2026-12-15) | The brief says the SOP list must be rebuildable from `sop_events` alone; purging an old `created` event would lose a live SOP. These rows hold no mail content, so keeping them is cheap. The phi migration can still remove them. |
+| `sop_events` | **not purged by retention** (decision 236, approved by the owner 2026-12-15) | The brief says the SOP list must be rebuildable from `sop_events` alone; purging an old `created` event would lose a live SOP. These rows hold no mail content, so keeping them is cheap. The phi migration can still remove them. Their `event_id` is kept as a plain reference, not a foreign key, so it may name an engine event that has since been purged: the purge is never blocked and no SOP event is deleted with it. |
 
 Monthly aggregates are written to a plain table (not a materialized view)
 before each purge and kept.

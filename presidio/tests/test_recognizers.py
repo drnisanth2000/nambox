@@ -77,7 +77,7 @@ class IndianIds(unittest.TestCase):
     def test_company_pattern_does_not_backtrack_on_repeated_dots(self) -> None:
         import time
         from recognizers import indian_recognizers
-        org_rec = next(r for r in indian_recognizers() if r.supported_entity == "ORGANIZATION")
+        org_rec = next(r for r in indian_recognizers() if "ORGANIZATION" in r.supported_entities)
         t0 = time.monotonic()
         self.assertEqual(org_rec.analyze("A." * 24576, entities=["ORGANIZATION"]), [])
         self.assertLess(time.monotonic() - t0, 1.0)

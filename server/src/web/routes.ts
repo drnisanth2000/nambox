@@ -56,7 +56,7 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   finishSetup: { method: 'POST', path: '/api/v1/setup/finish', owner: 'A4', built: true },
   listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: false },
   revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: false },
-  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: false },
+  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: true },
 };
 
 class HttpRequestError extends Error {

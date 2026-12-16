@@ -161,10 +161,19 @@ export function Cleanup() {
     setBusy(true)
     setError(null)
     try {
-      const proposal = await callWrite((k) =>
-        api.createActionProposal('mail.trash_batch', { mail_ids: idsToTrash }, rationale, null, k),
+      const existing = pendingActions.find(
+        (a) => a.action_type === 'mail.trash_batch' && a.action_hash === hashToApprove,
       )
-      await callWrite((k) => api.approveAction(proposal.id, hashToApprove, k))
+      const proposal =
+        existing ??
+        (await callWrite((k) =>
+          api.createActionProposal('mail.trash_batch', { mail_ids: idsToTrash }, rationale, null, k),
+        ))
+      const approved = await callWrite((k) => api.approveAction(proposal.id, hashToApprove, k))
+      if (approved.outcome === 'failed') {
+        setError('Could not move ticked mail to Gmail Trash. Check Outbox for details.')
+        return
+      }
       setTickedIds((prev) => prev.filter((id) => !idsToTrash.includes(id)))
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not move ticked mail to Trash.')
@@ -195,7 +204,11 @@ export function Cleanup() {
     setBusy(true)
     setError(null)
     try {
-      await callWrite((k) => api.approveAction(undoProposal.id, undoProposal.action_hash, k))
+      const approved = await callWrite((k) => api.approveAction(undoProposal.id, undoProposal.action_hash, k))
+      if (approved.outcome === 'failed') {
+        setError('Could not restore mail from Gmail Trash. Check Outbox for details.')
+        return
+      }
       const restoredIds = mailIdsOf(undoProposal)
       setTickedIds((prev) => prev.filter((id) => !restoredIds.includes(id)))
     } catch (e) {
@@ -355,8 +368,8 @@ export function Cleanup() {
                   {!isUndone && pendingUndo ? (
                     <div className={css.undoBox} data-testid="pending-undo">
                       <p className={css.note}>
-                        Undo is its own outside action. Approving moves {mailCountLabel(ids.length)} back out of Gmail
-                        Trash.
+                        Undo is its own outside action. Approving moves {mailCountLabel(mailIdsOf(pendingUndo).length)}{' '}
+                        back out of Gmail Trash.
                       </p>
                       <div>
                         <div className={css.hashLabel}>Undo action hash</div>

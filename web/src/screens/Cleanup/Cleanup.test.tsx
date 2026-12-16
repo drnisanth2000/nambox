@@ -30,7 +30,7 @@ describe('Cleanup', () => {
     await renderCleanup()
     expect(screen.getByRole('heading', { name: 'Clean-up' })).toBeTruthy()
     expect(screen.getByText(/Moves ticked mail to Gmail Trash \(recoverable\)/)).toBeTruthy()
-    expect(screen.getByText('3 of 3 ticked')).toBeTruthy()
+    expect(await screen.findByText('3 of 3 ticked')).toBeTruthy()
 
     const invoiceBox = screen.getByLabelText(/Invoice for November/) as HTMLInputElement
     expect(invoiceBox.checked).toBe(true)
@@ -66,6 +66,7 @@ describe('Cleanup', () => {
     const approveSpy = vi.spyOn(api, 'approveAction')
 
     // Untick mail-1 so only mail-2 and mail-3 are ticked
+    await screen.findByText('3 of 3 ticked')
     fireEvent.click(screen.getByLabelText(/Invoice for November/))
     const expectedHash = await actionHash('mail.trash_batch', { mail_ids: ['mail-2', 'mail-3'] })
 
@@ -89,10 +90,12 @@ describe('Cleanup', () => {
     expect(approveSpy).toHaveBeenCalledWith(trashBatch.id, expectedHash, expect.any(String))
 
     // Only unticked mail-1 remains in the clean-up candidate list
-    const list = screen.getByRole('list', { name: 'Clean-up mail list' })
-    expect(within(list).getByText('Invoice for November')).toBeTruthy()
-    expect(within(list).queryByText('Timetable change')).toBeNull()
-    expect(within(list).queryByText('Weekly newsletter')).toBeNull()
+    await waitFor(() => {
+      const list = screen.getByRole('list', { name: 'Clean-up mail list' })
+      expect(within(list).getByText('Invoice for November')).toBeTruthy()
+      expect(within(list).queryByText('Timetable change')).toBeNull()
+      expect(within(list).queryByText('Weekly newsletter')).toBeNull()
+    })
 
     // The committed batch appears in Moved to Gmail Trash
     const batchItem = await screen.findByTestId('trashed-batch')
@@ -152,5 +155,47 @@ describe('Cleanup', () => {
     expect(await screen.findByText(/kill switch is on/i)).toBeTruthy()
     expect((screen.getByRole('button', { name: 'Move ticked to Trash' }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: 'Approve undo' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('surfaces an error and keeps mails ticked when provider execution fails', async () => {
+    const api = await renderCleanup()
+    const origApprove = api.approveAction.bind(api)
+    vi.spyOn(api, 'approveAction').mockImplementation(async (id, hash, key) => {
+      const result = await origApprove(id, hash, key)
+      return { ...result, outcome: 'failed' }
+    })
+
+    const expectedHash = await actionHash('mail.trash_batch', { mail_ids: ['mail-1', 'mail-2', 'mail-3'] })
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-hash').textContent).toBe(expectedHash)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Move ticked to Trash' }))
+
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toMatch(/Check Outbox/i)
+    // Ticked selection was not cleared on failure
+    expect((screen.getByLabelText(/Invoice for November/) as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('reuses a matching pending mail.trash_batch proposal instead of creating a duplicate', async () => {
+    const api = await renderCleanup(async (a) => {
+      await a.createActionProposal('mail.trash_batch', { mail_ids: ['mail-1', 'mail-2', 'mail-3'] }, 'Clean up', null, 'k-pre')
+    })
+    const createSpy = vi.spyOn(api, 'createActionProposal')
+
+    const expectedHash = await actionHash('mail.trash_batch', { mail_ids: ['mail-1', 'mail-2', 'mail-3'] })
+    await waitFor(() => {
+      expect(screen.getByTestId('batch-hash').textContent).toBe(expectedHash)
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Move ticked to Trash' }))
+
+    await waitFor(async () => {
+      const all = await api.listActionProposals({ include: 'all' })
+      expect(all.filter((a) => a.action_type === 'mail.trash_batch')).toHaveLength(1)
+      expect(all[0].outcome).toBe('committed')
+    })
+    expect(createSpy).not.toHaveBeenCalled()
   })
 })

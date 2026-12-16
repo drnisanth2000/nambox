@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 122 | Owner decisions on rows 50 ("AGPL parts REQUIRES owner approval after thorough r & d"), 43 ("ok"), 49 ("ok"), 35 ("ok"), and 110 ("ok"). |
 | 2026-12-16 | 121 | Owner decisions on rows 76 ("ok"), 80 ("ok"), 83 ("ok"), 98 ("ok"), and 82 ("ok"): typed/faceted tags, field types, universal view action bar, and read-only folder export with per-entity encryption. |
 | 2026-12-16 | 120 | Owner decisions on rows 21/112/114 ("ok", without Hermes per round 109), 113 ("ok", adding `pr-review-orchestrator` adversarial review), 109 ("ok"), 115 ("ok"), and 27 ("ok"). |
 | 2026-12-16 | 119 | Owner decisions on rows 140 ("ok"), 44 ("ok"), 48 ("ok"), 121 ("ok"), and 145 ("ok"): urgent-action cards, isolated browser agent (no PHI), typed MCP adapters, 12-stage content pipeline SOP, and Life OS renewal tracker/rituals. |
@@ -460,7 +461,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-191 rows are decided by the owner, 35 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+196 rows are decided by the owner, 30 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -549,7 +550,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 26 | Web capture through a small browser extension | Decided |  |
 | 27 | Customers and patients use messaging; secure one-time links for consent, uploads and signatures | Decided | Owner (round 120): "ok" |
 | 9 | No paid Zernio; free social posting | Decided | Postiz proposed |
-| 35 | Newsletters through self-hosted Listmonk and an email provider | Proposed | Run unmodified (AGPL) |
+| 35 | Newsletters through self-hosted Listmonk and an email provider | Decided | Owner (round 122): "ok" (run unmodified, AGPL) |
 | 141 | For the first release and the study, mail is read only through IMAP or the official API, never by an AI reading webmail in a browser. Later, once browser tabs ship in the Mac app, an occasional account that does not land in the IMAP-connected Gmail may be read in the browser, on rows the person selects | Decided | Owner, round 106: "yes" for the first release and the study, with the later browser-tab case added. Round 45: webmail scraping is fragile, slow, costly, needs a browser open and holds full-account cookies |
 
 ### E. AI, privacy and learning
@@ -584,11 +585,11 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 128 | Dropped: no Hermes setup in the spec | Decided | Owner, round 108: dropped with 127. Was: no email channel on the real mailbox; read-only mail skill; Telegram locked to you; Docker; private dashboard; Hindsight memory |
 | 129 | Dropped: OneOS's eight Hermes rules are not carried into NamBox. Approvals are recorded only in NamBox, as 158 and 60 already require | Decided | Owner, round 108: dropped with 127. Was: keep OneOS's eight Hermes rules; approvals never in Telegram |
 | 42 | Outside tools are orchestrated, not rebuilt: official API, then MCP, then aggregator, browser agent last; browser automation comes after the first release | Decided | Owner, round 108: "yes", with browser automation kept for later |
-| 43 | Media pipeline: durable job, two approval gates, cost estimate per paid step, budget cap | Proposed | Used by Creator studio |
+| 43 | Media pipeline: durable job, two approval gates, cost estimate per paid step, budget cap | Decided | Owner (round 122): "ok" (used by Creator studio) |
 | 44 | Browser agent in an isolated browser on our server; user signs in; screenshots logged; never PHI | Decided | Owner (round 119): "ok" |
 | 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Decided | Owner (round 119): "ok" |
-| 49 | Sites with no API: record once, replay without AI; AI only proposes repairs | Proposed |  |
-| 50 | Prefer MIT/Apache parts; AGPL parts only after the licence decision | Proposed | Depends on Q42 |
+| 49 | Sites with no API: record once, replay without AI; AI only proposes repairs | Decided | Owner (round 122): "ok" |
+| 50 | Prefer MIT/Apache parts; AGPL parts require owner approval after thorough R&D | Decided | Owner (round 122): "AGPL parts REQUIRES owner approval after thorough r & d" |
 | 61 | Desktop companion (Tauri, Mac first): open apps and files, organise folders, watch intake folders, capture, computer use | Decided | Owner (round 118): "ok" (Phase 2; Electron for first release) |
 | 62 | Companion safety: paired device token, outbound only, approved actions, chosen folders, audited, kill switch | Decided | Owner (round 118): "ok" |
 | 8 | Reuse open-source projects | Decided | Mind AGPL licences |
@@ -654,7 +655,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 107 | Team of agents: orchestrator, planner, 2–3 builders, cross-model reviewer, tester, eval keeper, compliance checker, librarian, shared ai-memory | Proposed | You stay the only approver |
 | 108 | Eight skills to write: doc-sync, pack-scaffold, schema-change, eval-author, connector-author, compliance-check, adr-writer, release-notes | Proposed |  |
 | 109 | Card to production: spec, task contract, tests first, CI with evals, cross-model review, owner merge, staging, owner-approved production | Decided | Owner (round 120): "ok" (at most 3 open agent PRs) |
-| 110 | Project Sync as a process: small on every PR, full every 5 merges or weekly, audit at each gate | Proposed |  |
+| 110 | Project Sync as a process: small on every PR, full every 5 merges or weekly, audit at each gate | Decided | Owner (round 122): "ok" |
 | 113 | Review layers: CI hard checks, CodeRabbit line review, cross-model agent against the spec, `pr-review-orchestrator` adversarial review, owner decides | Decided | Owner (round 120): "ok we are also using the pr-review-orchestrator adversarial review" |
 | 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Decided | Owner (round 120): "ok" |
 | 116 | Goal-based development on top of task contracts; /goal only for testable goals | Proposed |  |

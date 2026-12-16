@@ -182,7 +182,7 @@ export class MailImporter {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
             content: {
-              fields: { ...existing.fields, gmail: gmail(mail, at) },
+              fields: { ...existing.fields, gmail: gmail(mail, at, fetched.gmailId) },
               body: existing.body,
               attachments: existing.attachments,
               trashed: existing.trashed,

@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 111 | Owner decision on row 242: add direct logins to AI providers (such as Gemini or Grok) alongside OpenRouter so work files can move between them ("yes"). |
 | 2026-12-16 | 110 | Owner decision on row 23: no IT policy restrictions on connecting work/job email ("no restrictions i can use all emails"), closing the last Open row. |
 | 2026-12-15 | 109 | Owner review, batch 4: agents. 59 approved; 127, 128 and 129 dropped: in the owner's words, NamBox doesn't need Hermes, and any outside assistant connects later through NamBox's own connection point (60); 42 approved, with browser automation after the first release |
 | 2026-12-15 | 108 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) approved as an optional extra for later, outside the study |
@@ -449,7 +450,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-153 rows are decided by the owner, 73 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+154 rows are decided by the owner, 72 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -721,7 +722,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 239 | Version sources use the names in the client contract, the latest: `create` (a record's first version), `approval` (an approved proposal) and `owner_edit` (the owner's own edit). The database also keeps `import`, `revert` and `system` for the tickets that will write them. This replaces the list in §11.1 | Decided | Owner, round 102: "A naming mismatch - use the latest" |
 | 240 | Secrets (the Gmail app password, the AI key) are sealed by the server with AES-256-GCM, Node's built-in crypto, before they reach the database: a fresh nonce each write, and the tenant, the name and the key version bound in so a sealed value cannot be moved. One row per secret per tenant, with row-level security. The master key is read once at start-up: made up in tests, from Oracle's vault on the server, how it is read there settled in F2. Keys are versioned so they can be rotated. Nothing logs a secret. The industry step up, envelope encryption (Oracle Vault holds the master key and only wraps per-secret keys), stays open for F2 | Decided | Owner, round 103: "yes, store the passwords that way for A6" |
 | 241 | Keeping the AI's memory when switching models: NamBox keeps the memory, not the AI company. Each piece of long work (a script in the Creator studio, say) gets a short **work file**, a normal NamBox record with versions, history and owner approval: the goal and style rules, decisions so far, a running summary and the latest draft. Any model reads it at the start, so a switch loses nothing that matters. Like every request, it holds codes, never real patient details. With it: every request puts the parts that rarely change first and the new question last, so each model reuses its cache (built now, in C5); one model per task, switched between tasks, not in the middle; and the summary kept short. The work file is built with the Creator studio (Phase 3) | Decided | Owner, round 104: "yes, record it with the work file as main" |
-| 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Proposed | Raised by the owner, round 104; OpenRouter stays the route until the owner decides |
+| 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Decided | Owner (round 111): add direct Gemini/Grok logins alongside OpenRouter |
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
 
 ### J. Packs for later (after the first release)

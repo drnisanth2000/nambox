@@ -503,10 +503,10 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
 | 3 | Everything in related tables (Notion and GoHighLevel style), including PII, PHI and transactions | Decided |  |
-| 95 | Postgres from day one, also for one user; SQLite only as the desktop app's offline cache | Proposed | pgvector, row-level security, many writers |
+| 95 | Postgres from day one, also for one user; SQLite only as the desktop app's offline cache | Decided | Owner (round 116): "ok" (pgvector, row-level security, many writers) |
 | 77 | Dropped: Markdown files are not the source of truth; the database is (146) | Decided | Owner, round 105: "no". Was: Markdown files as the source of truth with a rebuildable database index |
 | 79 | Folders for protection and storage, tags for meaning: stable IDs that never move, an encrypted area for sensitive data, attachments stored by SHA-256 fingerprint | Decided | File-layout wording now describes the export projection (C1 resolved) |
-| 85 | Fields stored once and indexed in Postgres JSONB, hot fields as generated columns; no EAV tables | Proposed | Original said 'front-matter is the truth'; fields are now columns (C1 resolved) |
+| 85 | Fields stored once and indexed in Postgres JSONB, hot fields as generated columns; no EAV tables | Decided | Owner (round 116): "ok" (original said 'front-matter is the truth'; fields are now columns, C1 resolved) |
 | 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Proposed | Markdown inside the database; files are the export projection (C1 resolved) |
 | 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Proposed | File part is the export projection (C1 resolved) |
 | 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Proposed |  |

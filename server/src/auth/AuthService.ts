@@ -126,10 +126,20 @@ export class AuthService {
 
   constructor(private readonly o: AuthServiceOptions) {
     if (!o.rpID.trim()) throw new RangeError('rpID is required');
+    const origins = Array.isArray(o.expectedOrigin) ? o.expectedOrigin : [o.expectedOrigin];
+    if (origins.length === 0 || origins.some((orig) => typeof orig !== 'string' || !orig.trim())) {
+      throw new RangeError('expectedOrigin must be a non-empty origin string or array of strings');
+    }
     this.rpName = o.rpName ?? 'NamBox';
     this.userName = o.userName ?? 'owner';
     this.sessionTtlMs = o.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.challengeTtlMs = o.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS;
+    if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs <= 0) {
+      throw new RangeError('sessionTtlMs must be a finite positive number');
+    }
+    if (!Number.isFinite(this.challengeTtlMs) || this.challengeTtlMs <= 0) {
+      throw new RangeError('challengeTtlMs must be a finite positive number');
+    }
     this.now = o.now ?? (() => new Date());
   }
 
@@ -137,11 +147,15 @@ export class AuthService {
     return Math.floor(this.sessionTtlMs / 1000);
   }
 
-  /** Returns whether any active passkey is registered and whether the caller holds a valid session. */
+  /**
+   * Returns whether any passkey has ever been registered for this tenant (closing first-passkey
+   * bootstrap permanently even if all passkeys are later revoked) and whether the caller holds
+   * a valid session.
+   */
   async getStatus(rawToken: string | null): Promise<AuthStatus> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const [countRow] = await tx<{ n: number }[]>`
-        SELECT count(*)::int AS n FROM auth_passkeys WHERE revoked_at IS NULL`;
+        SELECT count(*)::int AS n FROM auth_passkeys`;
       const hasPasskeys = (countRow?.n ?? 0) > 0;
       const session = rawToken ? await this._verifySessionTx(tx, rawToken) : null;
       return {
@@ -154,16 +168,21 @@ export class AuthService {
 
   /**
    * Starts passkey registration. Allowed without a session ONLY during first-passkey bootstrap
-   * (0 active passkeys). Once a passkey exists, an active authenticated session is required.
+   * (0 passkeys ever registered). Once any passkey exists (even if later revoked), an active
+   * authenticated session verified inside the same transaction is required.
    */
   async beginRegistration(opts: {
-    callerSession: AuthSession | null;
+    rawSessionToken?: string | null;
+    callerSession?: AuthSession | null;
   }): Promise<{ challengeId: string; options: PublicKeyCredentialCreationOptionsJSON }> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
       const existing = await tx<{ credential_id: string; transports: string[] }[]>`
-        SELECT credential_id, transports FROM auth_passkeys WHERE revoked_at IS NULL`;
-      if (existing.length > 0 && !opts.callerSession) {
+        SELECT credential_id, transports FROM auth_passkeys`;
+      const verifiedSession = opts.rawSessionToken !== undefined
+        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
+        : (opts.callerSession ?? null);
+      if (existing.length > 0 && !verifiedSession) {
         throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
       }
 
@@ -196,12 +215,15 @@ export class AuthService {
 
   /**
    * Verifies the WebAuthn registration response, stores the passkey, and issues a new session.
+   * Consumes the challenge in its own committed transaction before cryptographic verification
+   * so failed attempts permanently burn the challenge.
    */
   async finishRegistration(opts: {
     challengeId: string;
     response: RegistrationResponseJSON;
     deviceName?: string;
-    callerSession: AuthSession | null;
+    rawSessionToken?: string | null;
+    callerSession?: AuthSession | null;
   }): Promise<{ device: Device; session: AuthSession; sessionToken: string }> {
     if (!UUID.test(opts.challengeId)) {
       throw new AuthError(400, 'invalid_params', 'Invalid registration challenge');
@@ -209,11 +231,16 @@ export class AuthService {
     const deviceName = cleanDeviceName(opts.deviceName);
     const now = this.now();
 
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    // Commit challenge consumption in its own transaction before verification so a failed
+    // verification never rolls back `used_at`.
+    const expectedChallenge = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
-      const [activeCount] = await tx<{ n: number }[]>`
-        SELECT count(*)::int AS n FROM auth_passkeys WHERE revoked_at IS NULL`;
-      if ((activeCount?.n ?? 0) > 0 && !opts.callerSession) {
+      const [totalCount] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM auth_passkeys`;
+      const verifiedSession = opts.rawSessionToken !== undefined
+        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
+        : (opts.callerSession ?? null);
+      if ((totalCount?.n ?? 0) > 0 && !verifiedSession) {
         throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
       }
 
@@ -228,26 +255,46 @@ export class AuthService {
       if (!ch) {
         throw new AuthError(400, 'invalid_params', 'Registration challenge is missing, expired, or already used');
       }
+      return ch.challenge;
+    });
 
-      let verification;
-      try {
-        verification = await verifyRegistrationResponse({
-          response: opts.response,
-          expectedChallenge: ch.challenge,
-          expectedOrigin: this.o.expectedOrigin,
-          expectedRPID: this.o.rpID,
-          requireUserVerification: true,
-        });
-      } catch {
-        throw new AuthError(400, 'invalid_params', 'Passkey registration could not be verified');
-      }
-      if (!verification.verified || !verification.registrationInfo) {
-        throw new AuthError(400, 'invalid_params', 'Passkey registration could not be verified');
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: opts.response,
+        expectedChallenge,
+        expectedOrigin: this.o.expectedOrigin,
+        expectedRPID: this.o.rpID,
+        requireUserVerification: true,
+      });
+    } catch {
+      throw new AuthError(400, 'invalid_params', 'Passkey registration could not be verified');
+    }
+    if (!verification.verified || !verification.registrationInfo) {
+      throw new AuthError(400, 'invalid_params', 'Passkey registration could not be verified');
+    }
+
+    const { credential } = verification.registrationInfo;
+    const transports = Array.isArray(credential.transports) ? credential.transports : [];
+    const passkeyId = uuidv7();
+
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
+      const [totalCount] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM auth_passkeys`;
+      const verifiedSession = opts.rawSessionToken !== undefined
+        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
+        : (opts.callerSession ?? null);
+      if ((totalCount?.n ?? 0) > 0 && !verifiedSession) {
+        throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
       }
 
-      const { credential } = verification.registrationInfo;
-      const transports = Array.isArray(credential.transports) ? credential.transports : [];
-      const passkeyId = uuidv7();
+      const [dup] = await tx<{ id: string }[]>`
+        SELECT id FROM auth_passkeys WHERE credential_id = ${credential.id}`;
+      if (dup) {
+        throw new AuthError(400, 'invalid_params', 'This passkey is already registered');
+      }
+
       await tx`
         INSERT INTO auth_passkeys
           (id, tenant_id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at)
@@ -306,7 +353,10 @@ export class AuthService {
     });
   }
 
-  /** Verifies a WebAuthn assertion and issues a new opaque-token session. */
+  /**
+   * Verifies a WebAuthn assertion and issues a new opaque-token session.
+   * Burns the challenge in its own committed transaction before assertion verification.
+   */
   async finishAuthentication(opts: {
     challengeId: string;
     response: AuthenticationResponseJSON;
@@ -316,7 +366,7 @@ export class AuthService {
     }
     const now = this.now();
 
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    const expectedChallenge = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const [ch] = await tx<{ challenge: string }[]>`
         UPDATE auth_challenges
         SET used_at = ${now}
@@ -328,7 +378,10 @@ export class AuthService {
       if (!ch) {
         throw new AuthError(401, 'unauthenticated', 'Sign-in challenge is missing, expired, or already used');
       }
+      return ch.challenge;
+    });
 
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const credentialId = typeof opts.response?.id === 'string' ? opts.response.id : '';
       const [passkey] = await tx<PasskeyRow[]>`
         SELECT id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at, revoked_at
@@ -343,7 +396,7 @@ export class AuthService {
       try {
         verification = await verifyAuthenticationResponse({
           response: opts.response,
-          expectedChallenge: ch.challenge,
+          expectedChallenge,
           expectedOrigin: this.o.expectedOrigin,
           expectedRPID: this.o.rpID,
           requireUserVerification: true,

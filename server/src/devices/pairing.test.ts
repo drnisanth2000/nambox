@@ -309,4 +309,31 @@ describe('D2 pairing and helper job channel', () => {
     const rowsInB = await withTenant(appSql, tenantB, (tx) => tx`SELECT id FROM helper_devices`);
     expect(rowsInB).toHaveLength(0);
   });
+
+  it('halts job claims while kill switch is ON and handles concurrent idempotent revokes cleanly', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+
+    const code = await devices.createPairingCode({ deviceName: 'KillSwitch Mac' });
+    const paired = await devices.exchangePairingCode({ code: code.code });
+    const queued = await createApprovedPdfJob(records, devices, 'killswitch');
+
+    // Kill switch ON -> helper gets null and job stays queued
+    await records.setKillSwitch(true, 'ks-on-1');
+    expect(await devices.claimNextJob(paired.device.id)).toBeNull();
+
+    // Kill switch OFF -> helper can claim
+    await records.setKillSwitch(false, 'ks-off-1');
+    const claimed = await devices.claimNextJob(paired.device.id);
+    expect(claimed?.id).toBe(queued.id);
+
+    // Concurrent idempotent revokes with the same key both succeed without 500
+    const [r1, r2] = await Promise.all([
+      devices.revokeDevice(paired.device.id, 'same-revoke-key'),
+      devices.revokeDevice(paired.device.id, 'same-revoke-key'),
+    ]);
+    expect(r1.revoked_at).not.toBeNull();
+    expect(r2.revoked_at).toBe(r1.revoked_at);
+  });
 });

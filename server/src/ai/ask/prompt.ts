@@ -21,7 +21,7 @@ export interface ChatMessage {
 export const ALLOWED_ACTIONS = ['keep', 'archive', 'reply', 'trash'] as const;
 
 const RULE_EMAIL_RE = /\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/;
-const RULE_PROPER_NAME_RE = /\b[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}\b/g;
+const RULE_CAP_WORD_RE = /^[A-Z][a-z]{1,20}$/;
 const RULE_SAFE_CAPS = new Set([
   'company', 'clinic', 'college', 'finance', 'family', 'personal', 'india', 'indian',
   'general', 'default', 'inbox', 'trash', 'archive', 'reply', 'keep', 'monthly', 'weekly',
@@ -33,13 +33,15 @@ export function findUnsafeOpeningHits(config: PromptConfig): ('email' | 'name')[
   const hits = new Set<'email' | 'name'>();
   for (const text of [...config.generalRules, ...config.workspaceTags]) {
     if (RULE_EMAIL_RE.test(text)) hits.add('email');
-    RULE_PROPER_NAME_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = RULE_PROPER_NAME_RE.exec(text)) !== null) {
-      const [a, b] = m[0].toLowerCase().split(/\s+/);
-      if (a && b && !RULE_SAFE_CAPS.has(a) && !RULE_SAFE_CAPS.has(b)) {
-        hits.add('name');
-        break;
+    const tokens = text.split(/[^A-Za-z]+/).filter(Boolean);
+    for (let i = 0; i + 1 < tokens.length; i += 1) {
+      const first = tokens[i]!;
+      const second = tokens[i + 1]!;
+      if (RULE_CAP_WORD_RE.test(first) && RULE_CAP_WORD_RE.test(second)) {
+        if (!RULE_SAFE_CAPS.has(first.toLowerCase()) && !RULE_SAFE_CAPS.has(second.toLowerCase())) {
+          hits.add('name');
+          break;
+        }
       }
     }
   }

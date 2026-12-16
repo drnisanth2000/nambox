@@ -71,7 +71,8 @@ export class DecodeMismatchService {
 
   /** Records a new open decode-mismatch owner card under RLS. Encrypts when `phi` is true. */
   async recordMismatch(input: CreateMismatchInput): Promise<DecodeMismatch> {
-    const candidates = [...new Set(input.candidates.map((c) => c.trim()).filter(Boolean))];
+    const candidates = [...new Set(input.candidates.map((c) => c.trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b));
     const phi = input.phi === true;
     let fields: VersionContent['fields'];
     if (phi) {
@@ -220,16 +221,22 @@ export class DecodeMismatchService {
   }
 
   private async load(tx: TransactionSql, id: string, lock: boolean): Promise<MismatchRow | undefined> {
-    const [row] = lock
-      ? await tx<MismatchRow[]>`
-          SELECT r.id AS record_id, v.id AS version_id, v.fields
-          FROM records r JOIN record_versions v ON v.id = r.current_version_id
-          WHERE r.id = ${id} AND r.kind = ${MISMATCH_KIND}
-          FOR NO KEY UPDATE OF r`
-      : await tx<MismatchRow[]>`
-          SELECT r.id AS record_id, v.id AS version_id, v.fields
-          FROM records r JOIN record_versions v ON v.id = r.current_version_id
-          WHERE r.id = ${id} AND r.kind = ${MISMATCH_KIND}`;
+    if (lock) {
+      const [rec] = await tx<{ id: string; current_version_id: string }[]>`
+        SELECT id, current_version_id
+        FROM records
+        WHERE id = ${id} AND kind = ${MISMATCH_KIND}
+        FOR NO KEY UPDATE`;
+      if (!rec) return undefined;
+      const [ver] = await tx<{ id: string; fields: MismatchFields }[]>`
+        SELECT id, fields FROM record_versions WHERE id = ${rec.current_version_id}`;
+      if (!ver) return undefined;
+      return { record_id: rec.id, version_id: ver.id, fields: ver.fields };
+    }
+    const [row] = await tx<MismatchRow[]>`
+      SELECT r.id AS record_id, v.id AS version_id, v.fields
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.id = ${id} AND r.kind = ${MISMATCH_KIND}`;
     return row;
   }
 

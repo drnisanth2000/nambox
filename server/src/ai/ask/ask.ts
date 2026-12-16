@@ -113,8 +113,10 @@ export class AiAsker {
       return { ok: false, reason: 'budget_refused', detail: budgetDecision.reason };
     }
 
+    // Snapshot phi once before any await so caller mutation cannot weaken leak check or encryption.
+    const isPhi = input.phi === true;
     // Fail fast before calling OpenRouter if patient mail cannot be encrypted at rest.
-    if (input.phi && !this.o.keyring) {
+    if (isPhi && !this.o.keyring) {
       throw new Error('Keyring is required to store encrypted patient AI exchanges');
     }
 
@@ -138,13 +140,13 @@ export class AiAsker {
       ...input.encodeInput.parties.flatMap((p) => p.names),
     ];
     const addresses = input.encodeInput.parties.flatMap((p) => p.addresses ?? []);
-    const leak = checkLeak(wirePayload, { names, addresses, strict: input.phi });
+    const leak = checkLeak(wirePayload, { names, addresses, strict: isPhi });
     const openingHits = findUnsafeOpeningHits(input.promptConfig);
     if (!leak.ok || openingHits.length > 0) {
       const combinedHits = [...new Set([...(leak.ok ? [] : leak.hits), ...openingHits])];
       await this.o.blockLog.record({
         at: this.now().toISOString(),
-        strict: input.phi,
+        strict: isPhi,
         hits: combinedHits,
       });
       return { ok: false, reason: 'leak_blocked', hits: combinedHits };
@@ -167,7 +169,7 @@ export class AiAsker {
       model: input.model,
       sent: sentSerialized,
       answer: boundedAnswer,
-      phi: input.phi,
+      phi: isPhi,
     });
     if (oversizedAnswer) {
       return { ok: false, reason: 'malformed_answer', exchangeId };
@@ -188,7 +190,7 @@ export class AiAsker {
         answer: response.content,
         unmatchedCode: decodedSummary.unmatchedCode,
         candidates: [...codebook.values()],
-        phi: input.phi,
+        phi: isPhi,
       });
       return { ok: false, reason: 'unmatched_code', exchangeId, mismatch };
     }
@@ -202,7 +204,7 @@ export class AiAsker {
           answer: response.content,
           unmatchedCode: decodedTag.unmatchedCode,
           candidates: [...codebook.values()],
-          phi: input.phi,
+          phi: isPhi,
         });
         return { ok: false, reason: 'unmatched_code', exchangeId, mismatch };
       }

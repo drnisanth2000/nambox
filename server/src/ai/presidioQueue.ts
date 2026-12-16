@@ -36,6 +36,10 @@ export interface PresidioRunner {
 export interface PresidioQueueOptions {
   /** Quiet period before stopping the idle Presidio container. Defaults to 60_000 ms. */
   idleTimeoutMs?: number;
+  /** Maximum time to wait for a single runner.analyze() call before timing out. Defaults to 30_000 ms. */
+  analyzeTimeoutMs?: number;
+  /** Maximum queued requests before backpressure rejects new arrivals. Defaults to 100. */
+  maxQueueDepth?: number;
   /** Optional hook for background idle-stop errors (never pass mail content). */
   onError?: (error: unknown) => void;
 }
@@ -47,10 +51,14 @@ interface QueuedRequest {
 }
 
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const DEFAULT_ANALYZE_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_QUEUE_DEPTH = 100;
 
 export class PresidioQueue {
   readonly #runner: PresidioRunner;
   readonly #idleTimeoutMs: number;
+  readonly #analyzeTimeoutMs: number;
+  readonly #maxQueueDepth: number;
   readonly #onError: ((error: unknown) => void) | undefined;
   readonly #queue: QueuedRequest[] = [];
 
@@ -66,8 +74,18 @@ export class PresidioQueue {
     if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs < 0) {
       throw new RangeError('idleTimeoutMs must be a non-negative finite number');
     }
+    const analyzeTimeoutMs = options.analyzeTimeoutMs ?? DEFAULT_ANALYZE_TIMEOUT_MS;
+    if (!Number.isFinite(analyzeTimeoutMs) || analyzeTimeoutMs <= 0) {
+      throw new RangeError('analyzeTimeoutMs must be a positive finite number');
+    }
+    const maxQueueDepth = options.maxQueueDepth ?? DEFAULT_MAX_QUEUE_DEPTH;
+    if (!Number.isInteger(maxQueueDepth) || maxQueueDepth <= 0) {
+      throw new RangeError('maxQueueDepth must be a positive integer');
+    }
     this.#runner = runner;
     this.#idleTimeoutMs = idleTimeoutMs;
+    this.#analyzeTimeoutMs = analyzeTimeoutMs;
+    this.#maxQueueDepth = maxQueueDepth;
     this.#onError = options.onError;
   }
 
@@ -86,6 +104,9 @@ export class PresidioQueue {
   analyze(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult> {
     if (this.#shuttingDown) {
       return Promise.reject(new Error('Presidio queue is shut down'));
+    }
+    if (this.#queue.length >= this.#maxQueueDepth) {
+      return Promise.reject(new Error('Presidio queue is full'));
     }
 
     // Any arriving work cancels a pending idle shutdown before it fires.
@@ -112,6 +133,25 @@ export class PresidioQueue {
     await this.#stopInstance();
   }
 
+  async #analyzeWithTimeout(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        this.#runner.analyze(request),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('Presidio analysis timed out'));
+          }, this.#analyzeTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async #pump(): Promise<void> {
     try {
       while (this.#queue.length > 0) {
@@ -120,7 +160,7 @@ export class PresidioQueue {
         if (!next) continue;
         try {
           await this.#ensureRunning();
-          const result = await this.#runner.analyze(next.request);
+          const result = await this.#analyzeWithTimeout(next.request);
           next.resolve(result);
         } catch (error) {
           next.reject(error);
@@ -143,7 +183,9 @@ export class PresidioQueue {
         continue;
       }
       if (this.#state === 'stopping' && this.#stopPromise) {
-        await this.#stopPromise;
+        // If an idle stop fails, #stopInstance restores state to 'running'; swallow its error
+        // here so arriving mail proceeds against the still-running Presidio instance.
+        await this.#stopPromise.catch(() => undefined);
         continue;
       }
 

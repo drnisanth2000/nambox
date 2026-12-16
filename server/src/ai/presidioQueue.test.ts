@@ -309,4 +309,78 @@ describe('PresidioQueue (F1)', () => {
 
     await queue.shutdown();
   });
+
+  it('times out a hung analyze() call without wedging subsequent queued requests', async () => {
+    const runner = new FakePresidioRunner();
+    const origAnalyze = runner.analyze.bind(runner);
+    let hangFirst = true;
+    runner.analyze = async (req) => {
+      if (hangFirst) {
+        hangFirst = false;
+        return new Promise<never>(() => {}); // hangs forever
+      }
+      return origAnalyze(req);
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000, analyzeTimeoutMs: 30 });
+    const first = queue.analyze({ text: 'Hung mail' });
+    const second = queue.analyze({ text: 'Following mail' });
+
+    await expect(first).rejects.toThrow('Presidio analysis timed out');
+    const secondRes = await second;
+    expect(secondRes.spans).toHaveLength(1);
+
+    await queue.shutdown();
+  });
+
+  it('enforces maxQueueDepth backpressure when the queue is full', async () => {
+    const runner = new FakePresidioRunner();
+    const gate = deferred();
+    const origAnalyze = runner.analyze.bind(runner);
+    let blockFirst = true;
+    runner.analyze = async (req) => {
+      if (blockFirst) {
+        blockFirst = false;
+        await gate.promise;
+      }
+      return origAnalyze(req);
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000, maxQueueDepth: 1 });
+    const p1 = queue.analyze({ text: 'In-flight' });
+    await Promise.resolve();
+    const p2 = queue.analyze({ text: 'Queued slot 1' });
+    await expect(queue.analyze({ text: 'Overflow slot' })).rejects.toThrow('Presidio queue is full');
+
+    gate.resolve();
+    await Promise.all([p1, p2]);
+    await queue.shutdown();
+  });
+
+  it('processes mail arriving during a failed idle stop instead of rejecting it', async () => {
+    const runner = new FakePresidioRunner();
+    const stopGate = deferred();
+    runner.stopHook = async () => {
+      await stopGate.promise;
+      throw new Error('transient stop failure');
+    };
+    const errors: unknown[] = [];
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 15, onError: (e) => errors.push(e) });
+
+    await queue.analyze({ text: 'First mail' });
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(queue.state).toBe('stopping');
+
+    // Mail arrives while stop() is in flight and about to fail.
+    const arriving = queue.analyze({ text: 'Mail during failed stop' });
+    stopGate.resolve();
+
+    const result = await arriving;
+    expect(result.spans).toHaveLength(1);
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    delete runner.stopHook;
+    await queue.shutdown();
+  });
 });

@@ -49,7 +49,8 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: ${NAMBOX_PORT:-3000}
-      # Connects as nambox_app (no RLS bypass, owns nothing; see server/src/db/roles.ts).
+      # Connects as nambox_app (no RLS bypass, owns nothing; F2 wires the one-shot
+      # role bootstrap + migration step via server/src/db/roles.ts before startup).
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in untracked .env}
       PRESIDIO_URL: ${PRESIDIO_URL:-http://presidio:5001}
       PRESIDIO_IDLE_TIMEOUT_MS: ${PRESIDIO_IDLE_TIMEOUT_MS:-60000}
@@ -116,9 +117,10 @@ services:
 
 networks:
   nambox_edge:
-    # Edge network connecting only cloudflared and nambox (never postgres or presidio).
+    # Outbound-capable bridge connecting only cloudflared and nambox (so cloudflared
+    # reaches Cloudflare Tunnel edge and nambox reaches Gmail/OpenRouter/Vault, while
+    # postgres and presidio remain completely unreachable from outside).
     driver: bridge
-    internal: true
   nambox_db:
     # Database network connecting only nambox and postgres.
     driver: bridge

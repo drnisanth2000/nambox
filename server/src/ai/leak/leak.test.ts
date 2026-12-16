@@ -201,5 +201,25 @@ describe('ai/leak: review fixes', () => {
     // Separate fields with short digit groups must NOT merge into an Aadhaar/phone.
     expect(checkLeak({ a: '2345', b: '6789', c: '0124' }, emptyCtx)).toEqual({ ok: true });
   });
+
+  it('catches non-ASCII Unicode decimal digits (e.g. Devanagari) and month-first written dates with two-digit years', () => {
+    const strictCtx = { names: [], addresses: [], strict: true };
+    // Unlabeled 5+ digit ID written in Devanagari digits must hit long_number in strict mode.
+    const devanagariId = checkLeak({ text: 'Case ref १२३४५' }, strictCtx);
+    expect(devanagariId.ok).toBe(false);
+    if (!devanagariId.ok) expect(devanagariId.hits).toContain('long_number');
+
+    // Devanagari phone number must hit phone even in non-strict mode.
+    const devanagariPhone = checkLeak({ text: 'Call ९८७६५ ४३२१०' }, { names: [], addresses: [], strict: false });
+    expect(devanagariPhone.ok).toBe(false);
+    if (!devanagariPhone.ok) expect(devanagariPhone.hits).toContain('phone');
+
+    // Month-first written dates with two-digit years must hit date in strict mode.
+    for (const sample of ['Seen on Mar 14, 24', "Seen on March 14 '24", 'Seen on Jan 5th, 24']) {
+      const res = checkLeak({ text: sample }, strictCtx);
+      expect(res.ok, sample).toBe(false);
+      if (!res.ok) expect(res.hits, sample).toContain('date');
+    }
+  });
 });
 

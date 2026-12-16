@@ -54,8 +54,20 @@ function spaced(text: string): string {
 function compact(text: string): string {
   return text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
+function foldUnicodeDigits(text: string): string {
+  return text.replace(/\p{Nd}/gu, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0x30 && cp <= 0x39) return ch;
+    let start = cp;
+    while (start > 0 && /^\p{Nd}$/u.test(String.fromCodePoint(start - 1))) {
+      start -= 1;
+    }
+    return String((cp - start) % 10);
+  });
+}
+
 function cleaned(text: string): string {
-  return text.normalize('NFKC').replace(INVISIBLE, '');
+  return foldUnicodeDigits(text.normalize('NFKC').replace(INVISIBLE, ''));
 }
 
 // Run on the cleaned text (lookalikes folded, invisible characters removed). Any case, and a space,
@@ -79,7 +91,7 @@ const DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
 /** Added for patient requests. */
 const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['health_id', /\b(abha|uhid|mrn|ip\s*no|op\s*no|patient\s*id|hospital\s*no|bed\s*no)\b/i],
-  ['date', /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+\d{2,4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/i],
+  ['date', /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+'?\d{2,4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+'?\d{2,4}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/i],
   // Any case and a lone initial too: "Dr. A. Rao", "DR RAO", "dr rao".
   ['doctor_name', /\bdr(?:\.\s*|\s+)\p{L}/iu],
 ];

@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 117 | Owner decisions on rows 67 ("ok"), 52 ("yes", noting packs include custom workflows, agents, and skills designed by the user), 119 ("yes"), 100 ("yes"), and 54 ("yes"). |
 | 2026-12-16 | 116 | Owner decisions on rows 18 ("yes"), 68 ("yes"), 71/63 ("sure"), 95 ("ok"), and 85 ("ok"): modular monolith, portable Postgres/RLS backend, React web + PWA first + Tauri desktop (Electron for first release), Postgres from day one, and JSONB + generated columns. |
 | 2026-12-16 | 115 | Owner decision on row 17: TypeScript and Postgres, with Python only for machine learning and documents, not Rust ("yes"). |
 | 2026-12-16 | 114 | Owner decisions on rows 130 ("yes"), 51 ("yes"), 72 ("ok"), and 75 ("yes"): piece-by-piece switch from OneOS, one platform with profession packs, server/personal modes with tenant IDs from day one, and email cleanup + PDF autopilot (AI suggests, never deletes). |
@@ -455,7 +456,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-166 rows are decided by the owner, 60 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+171 rows are decided by the owner, 55 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -471,7 +472,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 10 | Clinical work is the first business use case | Decided | Comes after the owner's own year one (conflict C9) |
 | 130 | Switch from OneOS piece by piece if selling to others is a real goal; checkpoint after the email slice | Decided | Owner (round 114): "yes" (depends on Q80) |
 | 51 | One platform, one codebase, one login; each profession is a pack switched on per workspace | Decided | Owner (round 114): "yes" (editions are marketing only) |
-| 52 | Pack contract: a manifest of data types, screens, workflows, rules, templates, adapters, AI skills, roles, compliance; core never depends on a pack | Proposed | Turning a pack off hides it and keeps its data |
+| 52 | Pack contract: a manifest of data types, screens, workflows, rules, templates, adapters, AI skills, roles, compliance; core never depends on a pack | Decided | Owner (round 117): "yes it has its own work flow agents skills as custom desigen by the user" (turning a pack off hides it and keeps its data) |
 | 53 | Packs that need stricter hosting (Clinic, Gov office) run on a dedicated or India-hosted copy of the same code | Proposed | Parked for later (owner, round 105) |
 
 ### B. Year one: your setup and what comes first
@@ -484,7 +485,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 118 | First slices in the owner's order: Inbox, Letters with memory, Content pipeline, Website, Finance and Wealth | Decided | Decision 137 proposes Creator studio before Letters (conflict C2) |
 | 137 | Dropped: the quick start (Email plus Creator studio in 5–6 weeks) is replaced by the First release milestone (219) | Decided | Owner, round 105: "no". Was: thin core plus Email and Creator studio; versions and audit in the database; thorough tests only on the approval and version core |
 | 75 | Email cleanup and PDF autopilot (unlock, file, dedupe), carried over from OneOS Phase 3; AI suggests, never deletes | Decided | Owner (round 114): "yes" (conflict C2) |
-| 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Proposed | Answers Q67 |
+| 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Decided | Owner (round 117): "yes" (answers Q67) |
 | 124, 125 | Dropped: no email bridge through Hermes; NamBox email comes first (conflict C5) | Decided | Owner, round 105: "no". Was: Hermes bridge for digest, drafts and cleanup saving verdicts, rules and memory in NamBox formats |
 | 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Proposed | Sensitive letters drafted only by our own models; Parked for later (owner, round 105) |
 | 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Proposed | NMC medical-advertising and AI-label checks |
@@ -507,7 +508,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 77 | Dropped: Markdown files are not the source of truth; the database is (146) | Decided | Owner, round 105: "no". Was: Markdown files as the source of truth with a rebuildable database index |
 | 79 | Folders for protection and storage, tags for meaning: stable IDs that never move, an encrypted area for sensitive data, attachments stored by SHA-256 fingerprint | Decided | File-layout wording now describes the export projection (C1 resolved) |
 | 85 | Fields stored once and indexed in Postgres JSONB, hot fields as generated columns; no EAV tables | Decided | Owner (round 116): "ok" (original said 'front-matter is the truth'; fields are now columns, C1 resolved) |
-| 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Proposed | Markdown inside the database; files are the export projection (C1 resolved) |
+| 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Decided | Owner (round 117): "yes" (Markdown inside the database; files are the export projection, C1 resolved) |
 | 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Proposed | File part is the export projection (C1 resolved) |
 | 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Proposed |  |
 | 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Proposed | ICOR for Life ideas |
@@ -522,7 +523,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 92 | Next step adds Edit and Delete; Delete only marks, then confirm, then Trash with recovery | Decided |  |
 | 93 | Project and People are separate fields, each a link to its own page | Decided |  |
 | 94 | Dates add Remind me and Expires on; Overdue and Expired are worked out automatically as badges | Decided |  |
-| 54 | Views over one set of records: table, board, calendar, timeline, list, gallery, chart, page; saved filters, sort, group; never copy data; obey permissions | Proposed |  |
+| 54 | Views over one set of records: table, board, calendar, timeline, list, gallery, chart, page; saved filters, sort, group; never copy data; obey permissions | Decided | Owner (round 117): "yes" |
 | 57 | Launch views: table, board, calendar, page and Gantt timeline with dependencies; gallery and charts later | Decided | Decision 137 leaves Gantt out of the first personal release (conflict C2) |
 | 55 | Packs ship ready-made views plus a few purpose-built screens | Proposed | Avoids the blank-tool feeling |
 | 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Proposed |  |
@@ -614,7 +615,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | --- | --- | --- | --- |
 | 17 | TypeScript and Postgres, with Python only for machine learning and documents; not Rust | Decided | Owner (round 115): "yes" |
 | 18 | Modular monolith with adapters, not microservices | Decided | Owner (round 116): "yes" |
-| 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Proposed |  |
+| 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Decided | Owner (round 117): "ok" |
 | 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Decided | Owner (round 116): "yes" |
 | 71, 63 | Clients: React web app; phone as a PWA first (capture, approve, today), Expo app later; Tauri desktop companion | Decided | Owner (round 116): "sure" (answers Q9 and Q49; Electron used for first release, portable to Tauri 3) |
 | 70 | Billing: Zoho Payments and Billing plus RevenueCat, one entitlement table that also switches packs | Proposed | Before SaaS; Parked for later (owner, round 105) |

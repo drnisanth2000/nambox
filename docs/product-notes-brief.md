@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 116 | Owner decisions on rows 18 ("yes"), 68 ("yes"), 71/63 ("sure"), 95 ("ok"), and 85 ("ok"): modular monolith, portable Postgres/RLS backend, React web + PWA first + Tauri desktop (Electron for first release), Postgres from day one, and JSONB + generated columns. |
 | 2026-12-16 | 115 | Owner decision on row 17: TypeScript and Postgres, with Python only for machine learning and documents, not Rust ("yes"). |
 | 2026-12-16 | 114 | Owner decisions on rows 130 ("yes"), 51 ("yes"), 72 ("ok"), and 75 ("yes"): piece-by-piece switch from OneOS, one platform with profession packs, server/personal modes with tenant IDs from day one, and email cleanup + PDF autopilot (AI suggests, never deletes). |
 | 2026-12-16 | 113 | Owner decision on row 19: HIPAA and DPDP as per-tenant compliance profiles on one core ("Yes. #19"). |
@@ -454,7 +455,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-161 rows are decided by the owner, 65 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+166 rows are decided by the owner, 60 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -612,10 +613,10 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
 | 17 | TypeScript and Postgres, with Python only for machine learning and documents; not Rust | Decided | Owner (round 115): "yes" |
-| 18 | Modular monolith with adapters, not microservices | Proposed |  |
+| 18 | Modular monolith with adapters, not microservices | Decided | Owner (round 116): "yes" |
 | 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Proposed |  |
-| 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Proposed |  |
-| 71, 63 | Clients: React web app; phone as a PWA first (capture, approve, today), Expo app later; Tauri desktop companion | Proposed | Answers Q9 and Q49 if accepted |
+| 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Decided | Owner (round 116): "yes" |
+| 71, 63 | Clients: React web app; phone as a PWA first (capture, approve, today), Expo app later; Tauri desktop companion | Decided | Owner (round 116): "sure" (answers Q9 and Q49; Electron used for first release, portable to Tauri 3) |
 | 70 | Billing: Zoho Payments and Billing plus RevenueCat, one entitlement table that also switches packs | Proposed | Before SaaS; Parked for later (owner, round 105) |
 | 147 | React with TypeScript and Vite for the web client, served same-origin. Chosen for the view engine — five views over one record set (table, board, calendar, timeline, page) with saved filters, sort, group and inline editing — not for any grid library | Decided | Carries 54 and 57; tightens the client half of 71 and 63 |
 | 158 | The API has no endpoint that mutates a record. Every write is a proposal; an owner's own edit creates and approves one inside a single transaction; an agent session can propose but has no approve capability at all | Decided | Hermes proposing and never approving becomes a missing permission rather than a remembered rule (11.7) |

@@ -1,5 +1,5 @@
-// D6 server test: "Prepare the Zoho import" creates a pending agent.handoff proposal
-// for bank statements and invoices; nothing runs until the owner approves it.
+// D6 server test: "Prepare the Zoho import" validates the referenced pdf.file action,
+// creates a pending agent.handoff proposal, and queues a helper job only after approval.
 import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { systemClock } from '../../../web/src/api/clock.js';
@@ -30,15 +30,60 @@ async function newTenant(): Promise<string> {
 }
 
 describe('D6 Agent hand-off proposal', () => {
-  it('creates a pending "Prepare the Zoho import" proposal and queues a helper job only after approval', async () => {
+  it('validates filedActionId, creates a pending "Prepare the Zoho import" proposal, and queues only after approval', async () => {
     const tenantId = await newTenant();
     const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
     const devices = new DevicePairingService({ sql: appSql, tenantId });
 
-    const filedId = '0190e000-0000-7000-8000-000000000069';
+    // Non-existent filedActionId is rejected
+    await expect(proposeAgentHandoff({
+      records,
+      filedActionId: '0190e000-0000-7000-8000-000000000069',
+      document: 'invoice',
+      fileName: '2026-11-30_vendor_invoice.pdf',
+      idempotencyKey: 'd6-bad-missing',
+    })).rejects.toThrow();
+
+    // Create and approve a real pdf.file action first
+    const filedProp = await records.createActionProposal(
+      'pdf.file',
+      {
+        mail_id: '0190e000-0000-7000-8000-000000000061',
+        attachment_name: 'invoice.pdf',
+        attachment_hash: 'sha256-invoice-69',
+        folder: 'Clinic/Invoices',
+        naming: 'iso_date_content',
+        file_name: '2026-11-30_vendor_invoice.pdf',
+        password_protected: false,
+      },
+      'File vendor invoice',
+      null,
+      'd6-file-1',
+    );
+
+    // Pending (unapproved) pdf.file action is rejected
+    await expect(proposeAgentHandoff({
+      records,
+      filedActionId: filedProp.id,
+      document: 'invoice',
+      fileName: '2026-11-30_vendor_invoice.pdf',
+      idempotencyKey: 'd6-bad-pending',
+    })).rejects.toThrow();
+
+    await records.approveAction(filedProp.id, filedProp.action_hash, 'd6-file-approve');
+
+    // Path-containing fileName is rejected
+    await expect(proposeAgentHandoff({
+      records,
+      filedActionId: filedProp.id,
+      document: 'invoice',
+      fileName: '../evil.pdf',
+      idempotencyKey: 'd6-bad-name',
+    })).rejects.toThrow();
+
     const prop = await proposeAgentHandoff({
       records,
-      filedActionId: filedId,
+      filedActionId: filedProp.id,
       document: 'invoice',
       fileName: '2026-11-30_vendor_invoice.pdf',
       idempotencyKey: 'd6-handoff-1',
@@ -47,7 +92,7 @@ describe('D6 Agent hand-off proposal', () => {
     expect(prop.state).toBe('pending');
     expect(prop.action_type).toBe('agent.handoff');
     expect(prop.rationale).toContain('Prepare the Zoho import');
-    expect(prop.params).toEqual({ filed_action_id: filedId, document: 'invoice' });
+    expect(prop.params).toEqual({ filed_action_id: filedProp.id, document: 'invoice' });
 
     // Refuses to queue before approval
     await expect(devices.enqueueApprovedJob(prop.id)).rejects.toMatchObject({

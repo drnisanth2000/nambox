@@ -6,6 +6,7 @@ import path from 'node:path';
 
 const ALLOWED_DOCUMENTS = new Set(['bank_statement', 'invoice']);
 const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
+const INVISIBLE_FORMAT = /\p{Cf}/gu;
 const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i;
 
 /**
@@ -20,11 +21,30 @@ export function assertLocalAgentUrl(rawUrl) {
   } catch {
     throw new Error('Agent page URL is not a valid address');
   }
-  const isLoopback = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  const isLoopback = parsed.hostname === '127.0.0.1'
+    || parsed.hostname === 'localhost'
+    || parsed.hostname === '[::1]';
   if (parsed.protocol !== 'http:' || !isLoopback || parsed.username !== '' || parsed.password !== '') {
-    throw new Error('Agent hand-off only allows a local http://localhost or http://127.0.0.1 address');
+    throw new Error('Agent hand-off only allows a local http://localhost, http://127.0.0.1, or http://[::1] address');
   }
   return parsed;
+}
+
+function assertSafeRelativeSegments(rawPath) {
+  const cleaned = rawPath.normalize('NFKC').replace(INVISIBLE_FORMAT, '');
+  if (CONTROL_OR_NULL.test(cleaned)) {
+    throw new Error('Filed PDF path contains forbidden characters');
+  }
+  const slashNormalized = cleaned.replaceAll('\\', '/');
+  if (slashNormalized.startsWith('/') || path.isAbsolute(rawPath)) {
+    throw new Error('Filed PDF path must be relative to the filing root');
+  }
+  for (const rawSeg of slashNormalized.split('/')) {
+    const seg = rawSeg.trim();
+    if (!seg || seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg)) {
+      throw new Error('Filed PDF path contains a forbidden segment');
+    }
+  }
 }
 
 /**
@@ -35,12 +55,17 @@ export function assertLocalAgentUrl(rawUrl) {
  */
 async function isAgentReachable(healthUrl, fetchImpl, timeoutMs) {
   try {
+    const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 1000) : 100;
     const res = await fetchImpl(healthUrl, {
       method: 'GET',
       redirect: 'error',
-      signal: AbortSignal.timeout(Math.max(100, Math.min(timeoutMs || 1000, 1000))),
+      signal: AbortSignal.timeout(Math.max(100, ms)),
     });
-    return res.ok;
+    const ok = res.ok;
+    if (res.body && typeof res.body.cancel === 'function') {
+      await res.body.cancel().catch(() => {});
+    }
+    return ok;
   } catch {
     return false;
   }
@@ -106,20 +131,29 @@ export function createAgentHandoffHandler(deps) {
     if (typeof relativeFiledPath !== 'string' || !relativeFiledPath.trim() || CONTROL_OR_NULL.test(relativeFiledPath)) {
       throw new Error('Could not find the filed PDF for this hand-off');
     }
-    for (const seg of relativeFiledPath.replaceAll('\\', '/').split('/')) {
-      if (seg === '..' || FORBIDDEN_SEGMENT.test(seg.trim())) {
-        throw new Error('Filed PDF path contains a forbidden segment');
-      }
+    assertSafeRelativeSegments(relativeFiledPath);
+
+    let rootReal;
+    let pdfReal;
+    let st;
+    try {
+      rootReal = await fs.realpath(rootResolved);
+      const lexicalPath = path.resolve(rootReal, relativeFiledPath);
+      pdfReal = await fs.realpath(lexicalPath);
+      st = await fs.stat(pdfReal);
+    } catch {
+      // Never propagate raw Node fs errors containing local OS usernames or absolute paths.
+      throw new Error('Could not find the filed PDF for this hand-off');
     }
 
-    const rootReal = await fs.realpath(rootResolved);
-    const lexicalPath = path.resolve(rootReal, relativeFiledPath);
-    const pdfReal = await fs.realpath(lexicalPath);
     const rel = path.relative(rootReal, pdfReal);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       throw new Error('Filed PDF path escapes the configured filing root');
     }
-    const st = await fs.stat(pdfReal);
+    const normalizedRel = rel.split(path.sep).join('/');
+    // Re-check forbidden segments on the symlink-resolved path too!
+    assertSafeRelativeSegments(normalizedRel);
+
     if (!st.isFile() || !pdfReal.toLowerCase().endsWith('.pdf')) {
       throw new Error('Hand-off target must be a regular PDF file');
     }
@@ -131,12 +165,13 @@ export function createAgentHandoffHandler(deps) {
 
       const deadline = Date.now() + pollTimeoutMs;
       let ready = false;
-      while (Date.now() <= deadline) {
-        const remaining = Math.max(100, deadline - Date.now());
-        if (await isAgentReachable(healthUrl, fetchImpl, remaining)) {
+      while (true) {
+        const remaining = deadline - Date.now();
+        if (await isAgentReachable(healthUrl, fetchImpl, Math.max(0, remaining))) {
           ready = true;
           break;
         }
+        if (Date.now() >= deadline) break;
         await new Promise((resolve) => setTimeout(resolve, pollStepMs));
       }
       if (!ready) {
@@ -157,7 +192,7 @@ export function createAgentHandoffHandler(deps) {
         agent_origin: baseUrl.origin,
         started_agent: startedAgent,
         document,
-        pdf_path: relativeFiledPath,
+        pdf_path: normalizedRel,
       },
     };
   };

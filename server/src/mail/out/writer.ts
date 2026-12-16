@@ -70,7 +70,8 @@ async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
   const lock = await client.getMailboxLock(folder);
   try {
     const found = await client.search({ emailId: gmailId }, { uid: true });
-    const uid = found ? found[0] : undefined;
+    if (!found) throw new GmailRefused('refused');
+    const uid = found[0];
     return uid === undefined ? undefined : await work(uid);
   } finally {
     lock.release();
@@ -119,15 +120,20 @@ async function applyWith(
           done = await inFolder(client, trash, gmailId, async () => true);
         }
         break;
-      case 'delete_forever':
+      case 'delete_forever': {
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
-        await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));
+        const moved = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
+        if (moved === false) throw new GmailRefused('refused');
         done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
         if (done === undefined) {
-          // Idempotent: already deleted from Gmail (e.g. crash retry or deleted in Gmail); still run erasure.
+          // Re-check All Mail to guard against a concurrent restore from Trash before assuming already deleted.
+          const restoredInAllMail = await inFolder(client, allMail, gmailId, async () => true);
+          if (restoredInAllMail) throw new GmailRefused('refused');
+          // Idempotent: confirmed absent from both Trash and All Mail (e.g. crash retry); still run erasure.
           done = true;
         }
         break;
+      }
     }
     if (done === undefined) throw new GmailRefused('not_found');
     if (done === false) throw new GmailRefused('refused');

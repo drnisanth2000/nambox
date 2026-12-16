@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 119 | Owner decisions on rows 140 ("ok"), 44 ("ok"), 48 ("ok"), 121 ("ok"), and 145 ("ok"): urgent-action cards, isolated browser agent (no PHI), typed MCP adapters, 12-stage content pipeline SOP, and Life OS renewal tracker/rituals. |
 | 2026-12-16 | 118 | Owner decisions on rows 56 ("ok"), 81 ("ok"), 86/96 ("ok"), 61 ("ok"), and 62 ("ok"): record pages & Today home, privacy-up-only tagging, hybrid search with pre-ranking privacy filter, and desktop companion + safety rules. |
 | 2026-12-16 | 117 | Owner decisions on rows 67 ("ok"), 52 ("yes", noting packs include custom workflows, agents, and skills designed by the user), 119 ("yes"), 100 ("yes"), and 54 ("yes"). |
 | 2026-12-16 | 116 | Owner decisions on rows 18 ("yes"), 68 ("yes"), 71/63 ("sure"), 95 ("ok"), and 85 ("ok"): modular monolith, portable Postgres/RLS backend, React web + PWA first + Tauri desktop (Electron for first release), Postgres from day one, and JSONB + generated columns. |
@@ -457,7 +458,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-176 rows are decided by the owner, 50 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+181 rows are decided by the owner, 45 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -489,12 +490,12 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Decided | Owner (round 117): "yes" (answers Q67) |
 | 124, 125 | Dropped: no email bridge through Hermes; NamBox email comes first (conflict C5) | Decided | Owner, round 105: "no". Was: Hermes bridge for digest, drafts and cleanup saving verdicts, rules and memory in NamBox formats |
 | 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Proposed | Sensitive letters drafted only by our own models; Parked for later (owner, round 105) |
-| 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Proposed | NMC medical-advertising and AI-label checks |
+| 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Decided | Owner (round 119): "ok" (NMC medical-advertising and AI-label checks) |
 | 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Proposed | Astra or Astro is Q76; Parked for later (owner, round 105) |
 | 99, 123 | The Agent finance tool and eVesh become the Finance and Wealth packs; statements and CAS arrive in the inbox; Zoho pushes go through the outbox | Decided | Both keep running until their slice; Agent tool backup is a separate session |
 | 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Proposed | No building needed now |
 | 23 | Whether the job inbox is allowed under the employer's IT policy | Decided | Owner: "no restrictions i can use all emails" |
-| 145 | From Life OS Dashboard: renewal and subscription tracker fed by email (first release); then review rituals (daily to yearly) built from your data, goals linked to projects and habits with streaks, ICE scoring for ideas and projects, a limit on active projects, scores worked out by code; skip personality and astrology profiles, AI reading all your data in the cloud, and Notion lock-in | Proposed | Round 51; extends 78, 94, 121 and 140; owner kept the Yes ideas (round 52), timing and details to deliberate later |
+| 145 | From Life OS Dashboard: renewal and subscription tracker fed by email (first release); then review rituals (daily to yearly) built from your data, goals linked to projects and habits with streaks, ICE scoring for ideas and projects, a limit on active projects, scores worked out by code; skip personality and astrology profiles, AI reading all your data in the cloud, and Notion lock-in | Decided | Owner (round 119): "ok" (round 51; extends 78, 94, 121 and 140) |
 
 ### C. Data, notes, fields and views
 
@@ -582,14 +583,14 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 129 | Dropped: OneOS's eight Hermes rules are not carried into NamBox. Approvals are recorded only in NamBox, as 158 and 60 already require | Decided | Owner, round 108: dropped with 127. Was: keep OneOS's eight Hermes rules; approvals never in Telegram |
 | 42 | Outside tools are orchestrated, not rebuilt: official API, then MCP, then aggregator, browser agent last; browser automation comes after the first release | Decided | Owner, round 108: "yes", with browser automation kept for later |
 | 43 | Media pipeline: durable job, two approval gates, cost estimate per paid step, budget cap | Proposed | Used by Creator studio |
-| 44 | Browser agent in an isolated browser on our server; user signs in; screenshots logged; never PHI | Proposed |  |
-| 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Proposed |  |
+| 44 | Browser agent in an isolated browser on our server; user signs in; screenshots logged; never PHI | Decided | Owner (round 119): "ok" |
+| 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Decided | Owner (round 119): "ok" |
 | 49 | Sites with no API: record once, replay without AI; AI only proposes repairs | Proposed |  |
 | 50 | Prefer MIT/Apache parts; AGPL parts only after the licence decision | Proposed | Depends on Q42 |
 | 61 | Desktop companion (Tauri, Mac first): open apps and files, organise folders, watch intake folders, capture, computer use | Decided | Owner (round 118): "ok" (Phase 2; Electron for first release) |
 | 62 | Companion safety: paired device token, outbound only, approved actions, chosen folders, audited, kill switch | Decided | Owner (round 118): "ok" |
 | 8 | Reuse open-source projects | Decided | Mind AGPL licences |
-| 140 | Urgent-action emails (renewals, cancellations): first release shows a deadline card with the direct link; later the browser agent prepares the steps and stops before sign-in, payment or the final confirm, which you do; it never types passwords, card numbers or one-time codes; auto-renew or an official API first | Proposed | Round 45; extends 44 and 131; page content seen by a cloud model leaves our server, so the browser agent uses a local model where it can |
+| 140 | Urgent-action emails (renewals, cancellations): first release shows a deadline card with the direct link; later the browser agent prepares the steps and stops before sign-in, payment or the final confirm, which you do; it never types passwords, card numbers or one-time codes; auto-renew or an official API first | Decided | Owner (round 119): "ok" (round 45; extends 44 and 131; uses local model where it can) |
 
 ### G. Security and compliance
 

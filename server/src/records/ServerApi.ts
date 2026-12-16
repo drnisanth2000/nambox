@@ -13,7 +13,7 @@ import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/e
 import { actionHash, canonicalJson, sha256Hex } from '../../../web/src/api/hash.js';
 import { buildProposal, type BuildContext } from '../../../web/src/api/core/builder.js';
 import { runQuery } from '../../../web/src/api/core/query.js';
-import { checkActionParams, isGmailChange } from '../../../web/src/api/core/actions.js';
+import { checkActionParams, isGmailChange, isMailCleanup } from '../../../web/src/api/core/actions.js';
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import { contentHash as storedContentHash, type Attachment } from '../db/records.js';
@@ -732,8 +732,8 @@ export class ServerApi implements NamBoxApi {
       outcome = 'failed';
       receipt = { provider: 'server', at, response: 'the action it waited for did not succeed' };
       reason = 'prerequisite did not succeed';
-    } else if (isGmailChange(a.action_type)) {
-      return; // B3: approved, and left for the mail runner, which changes Gmail outside this transaction
+    } else if (isGmailChange(a.action_type) || isMailCleanup(a.action_type)) {
+      return; // B3/B5: approved, and left for the mail/cleanup runner, which changes Gmail outside this transaction
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';

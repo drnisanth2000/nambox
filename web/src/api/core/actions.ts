@@ -23,7 +23,7 @@ export function isMailCleanup(type: ActionType): boolean {
 }
 
 export function isGmailChange(type: ActionType): boolean {
-  return GMAIL_CHANGE_TYPES.includes(type) || MAIL_CLEANUP_TYPES.includes(type);
+  return GMAIL_CHANGE_TYPES.includes(type);
 }
 type Check = (v: unknown) => boolean;
 

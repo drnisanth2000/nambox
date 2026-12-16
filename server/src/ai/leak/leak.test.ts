@@ -281,5 +281,82 @@ describe('ai/leak: review fixes', () => {
     expect(called).toBe(false);
     expect(log.blocks).toHaveLength(1);
   });
+
+  it('bounds repeated Dr.( scans, catches month + apostrophe 2-digit year, and catches split 2-letter known names', () => {
+    const strict: LeakContext = { names: [], addresses: [], strict: true };
+
+    // Bounded doctor_name parenthetical scan: repeated "Dr.(" finishes fast and still catches multiline/long qualifiers
+    const start = Date.now();
+    expect(checkLeak({ t: 'Dr.('.repeat(32_000) }, strict)).toEqual({ ok: true });
+    expect(checkLeak({ t: 'Dr.   ('.repeat(16_000) }, strict)).toEqual({ ok: true });
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(checkLeak({ t: 'Seen by Dr.(Mrs.) Rao' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
+    expect(checkLeak({ t: 'Seen by Dr.(Mrs.\n) Qex' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
+    expect(checkLeak({ t: 'Seen by Dr.(Consultant Senior Cardiologist Fellow) Rao' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
+
+    // Month + apostrophe-prefixed 2-digit year (with or without space) without matching relative durations
+    expect(checkLeak({ t: "Visit in Mar '25" }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: "Visit in Mar'25" }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: 'Visit in March ’25' }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: 'Visit in March’25' }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: 'Symptoms for 3 months, follow up in 25 days' }, strict)).toEqual({ ok: true });
+
+    // Separator-split 2-letter known name caught without matching inside unrelated words
+    const shortCtx: LeakContext = { names: ['Li'], addresses: [], strict: false };
+    expect(checkLeak({ t: 'Patient L.i reported cough' }, shortCtx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Patient L i reported cough' }, shortCtx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Clinical lipid profile normal' }, shortCtx)).toEqual({ ok: true });
+  });
+
+  it('catches homoglyphs/leet/digit-split names, obfuscated addresses, IP_No/OP-No, skips substring false positives, and passes checked snapshot to send', async () => {
+    const strict: LeakContext = {
+      names: ['Meera Iyer', 'Anil'],
+      addresses: ['accounts@sunrise.example'],
+      strict: true,
+    };
+
+    // Cyrillic/Greek lookalikes in names and IDs.
+    expect(checkLeak({ t: 'Patient M\u0435era Iy\u0435r' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'U\u0422IB0001234' }, { ...strict, strict: false })).toEqual({ ok: false, hits: ['ifsc'] });
+
+    // Leet-digit and digit-interleaved names, without matching pure numbers or substrings inside unrelated words.
+    expect(checkLeak({ t: 'M33ra Iy3r' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'M1e2e3r4a' }, { names: ['Meera'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Use vanilla settings' }, { names: ['Anil'], addresses: [], strict: false })).toEqual({ ok: true });
+
+    // Glued/affixed names and multi-word runs (without spaces) still trigger a leak hit.
+    expect(checkLeak({ t: 'xMeeraIyerx' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'MeeraIyerReport' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'qM33raq' }, { names: ['Meera'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'XSunriseTradersY' }, { names: ['Sunrise Traders'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'aSunriseTradersb' }, { names: ['Sunrise Traders Pvt Ltd'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+
+    // Obfuscated addresses with [at]/[dot] or (at)/(dot), with or without known addresses.
+    const obfAddr = checkLeak({ t: 'Write to accounts [at] sunrise [dot] example' }, strict);
+    expect(obfAddr.ok).toBe(false);
+    if (!obfAddr.ok) expect(obfAddr.hits).toEqual(expect.arrayContaining(['address', 'email']));
+    expect(checkLeak({ t: 'Write to someone (at) else (dot) example' }, { names: [], addresses: [], strict: false })).toEqual({ ok: false, hits: ['email'] });
+
+    // Short hospital IDs with underscore or hyphen before No.
+    expect(checkLeak({ t: 'IP_No: 1234' }, strict)).toEqual({ ok: false, hits: ['health_id'] });
+    expect(checkLeak({ t: 'OP-No: 42' }, strict)).toEqual({ ok: false, hits: ['health_id'] });
+
+    // sendIfClean passes a frozen checked snapshot to send so later caller mutation cannot alter what leaves.
+    const log = new InMemoryBlockLog();
+    const mutable = { fields: { subject: 'Clean subject' } };
+    let sentSubject = '';
+    const out = await sendIfClean(
+      mutable,
+      { names: ['Meera'], addresses: [], strict: false },
+      async (checked) => {
+        mutable.fields.subject = 'Meera';
+        sentSubject = checked.fields.subject;
+        return 'ok';
+      },
+      log,
+    );
+    expect(out).toEqual({ sent: true, answer: 'ok' });
+    expect(sentSubject).toBe('Clean subject');
+  });
 });
 

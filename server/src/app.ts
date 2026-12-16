@@ -13,7 +13,13 @@ export interface AppOptions extends ApiRouterDeps {
 export function createApp(opts: AppOptions = {}): Hono {
   const app = new Hono();
 
-  app.onError((_err, c) => {
+  app.onError((err, c) => {
+    if (opts.onError) {
+      opts.onError(err, c.req.path);
+    } else {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      console.error(`[nambox] unexpected server error (${name}) on ${c.req.path}`);
+    }
     if (c.req.path === '/api/v1' || c.req.path.startsWith('/api/v1/')) {
       return c.json({ code: 'internal_error', message: 'Something went wrong on the server' }, 500);
     }
@@ -35,6 +41,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.rules !== undefined ? { rules: opts.rules } : {}),
       ...(opts.decode !== undefined ? { decode: opts.decode } : {}),
       ...(opts.study !== undefined ? { study: opts.study } : {}),
+      ...(opts.onError !== undefined ? { onError: opts.onError } : {}),
     }));
   }
 

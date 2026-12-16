@@ -138,7 +138,7 @@ describe('HTTP API + HttpApi (A4)', () => {
 
     const unbuiltCalls: [keyof NamBoxApi, () => Promise<unknown>][] = [
       ['listRules', () => api.listRules()],
-      ['createRule', () => api.createRule({ name: 'R', when: { sender: 'a@b.test' }, then: { add_tags: ['Company'] } }, 'k1')],
+      ['createRule', () => api.createRule({ name: 'R', when: { sender: 'a@example.test' }, then: { add_tags: ['Company'] } }, 'k1')],
       ['editRule', () => api.editRule('rule-1', { enabled: false }, 'k2')],
       ['removeRule', () => api.removeRule('rule-1', 'k3')],
       ['getStudyCard', () => api.getStudyCard(h.id('mail-2'))],
@@ -262,5 +262,67 @@ describe('HTTP API + HttpApi (A4)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('rejects invalid refusal reasons, unknown action types, malformed payloads, and non-ASCII idempotency keys with 422', async () => {
+    const h = await serverHarness(db!)({});
+    const tenantId = (h as typeof h & { tenantId: string }).tenantId;
+    const setup = new SetupService({ sql: db!.as('nambox_app'), tenantId, clock: h.clock });
+    const app = createApp({ records: h.api as ServerApi, setup });
+    const running = await listen(app);
+    servers.push(running);
+    const url = running.url;
+    const httpApi = new HttpApi({ baseUrl: url, headers: { 'Sec-Fetch-Site': 'same-origin' } });
+    const headers = {
+      'content-type': 'application/json',
+      'sec-fetch-site': 'same-origin',
+      'idempotency-key': 'val-1',
+    };
+
+    // Invalid refusal reason must be rejected with 422 and never written to audit_events.
+    const auditBefore = await h.api.getAudit();
+    const badPropRefuse = await fetch(`${url}/api/v1/proposals/${h.id('proposal-1')}/refuse`, {
+      method: 'POST', headers, body: JSON.stringify({ reason: 'free text PHI', note: '' }),
+    });
+    expect(badPropRefuse.status).toBe(422);
+    const badActRefuse = await fetch(`${url}/api/v1/actions/${h.id('action-1')}/refuse`, {
+      method: 'POST', headers: { ...headers, 'idempotency-key': 'val-2' },
+      body: JSON.stringify({ reason: 'free text PHI', note: '' }),
+    });
+    expect(badActRefuse.status).toBe(422);
+    expect((await h.api.getAudit()).length).toBe(auditBefore.length);
+
+    // Unknown action_type must return 422 (never 500 or 200).
+    for (const badType of ['not_valid', 'shell.exec']) {
+      const r = await fetch(`${url}/api/v1/actions`, {
+        method: 'POST', headers: { ...headers, 'idempotency-key': `act-${badType}` },
+        body: JSON.stringify({ action_type: badType, params: {}, rationale: 'r', about_record_id: null }),
+      });
+      expect(r.status).toBe(422);
+    }
+
+    // Malformed /proposals, /records/query, and /records/:id/edit must return 422 (never 500).
+    const badProposals = await fetch(`${url}/api/v1/proposals`, {
+      method: 'POST', headers: { ...headers, 'idempotency-key': 'prop-bad' },
+      body: JSON.stringify({ origin: 'agent', rationale: 'r', items: [null] }),
+    });
+    expect(badProposals.status).toBe(422);
+
+    const badQuery = await fetch(`${url}/api/v1/records/query`, {
+      method: 'POST', headers, body: JSON.stringify({ kinds: ['matter'], where: { all: 'bad' } }),
+    });
+    expect(badQuery.status).toBe(422);
+
+    const badEdit = await fetch(`${url}/api/v1/records/${h.id('matter-1')}/edit`, {
+      method: 'POST', headers: { ...headers, 'idempotency-key': 'edit-bad' },
+      body: JSON.stringify({ base_version_id: 'v1', base_content_hash: 'h1', intent: { unset: 'stage' } }),
+    });
+    expect(badEdit.status).toBe(422);
+
+    // Non-ASCII idempotency key fails immediately with ApiError (422 invalid_key), not NetworkError.
+    await expect(httpApi.setKillSwitch(true, 'key-\u2603')).rejects.toMatchObject({
+      status: 422,
+      code: 'invalid_key',
+    });
   });
 });

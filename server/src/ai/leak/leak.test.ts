@@ -146,5 +146,60 @@ describe('ai/leak: review fixes', () => {
     expect(blocks('Please draft a reply', true)).not.toContain('doctor_name');
     expect(blocks('Visit at 2027-01-12T10:30:00Z', true)).toContain('date');
   });
+
+  it('blocks two phone numbers separated by a slash without merging them into one 20-digit run', () => {
+    expect(blocks('Call 9876543210 / 9123456789')).toContain('phone');
+    expect(blocks('Call 98765 43210')).toContain('phone');
+  });
+
+  it('blocks PAN, GSTIN and IFSC preceded by an underscore', () => {
+    expect(blocks('PAN_ABCPK1234F')).toContain('pan');
+    expect(blocks('GSTIN_29ABCDE1234F1Z5')).toContain('gstin');
+    expect(blocks('IFSC_UTIB0001234')).toContain('ifsc');
+  });
+
+  it('handles a long run of letters without @ quickly (no ReDoS)', () => {
+    const start = Date.now();
+    expect(blocks('a'.repeat(32_000))).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  it('rejects custom toJSON, non-index array properties, and accessor getters', () => {
+    const arrayWithToJson = Object.assign(['fine'], { toJSON: () => 'Meera Iyer' });
+    const objWithToJson = { a: 'fine', toJSON: () => 'Meera Iyer' };
+    const arrayWithExtra = Object.assign(['fine'], { extra: 'hidden' });
+    const objWithGetter = Object.defineProperty({}, 'a', { enumerable: true, get: () => 'Meera Iyer' });
+    for (const bad of [arrayWithToJson, objWithToJson, arrayWithExtra, objWithGetter]) {
+      expect(checkLeak(bad, CONTEXT)).toEqual({ ok: false, hits: ['checker_error'] });
+    }
+  });
+
+  it('blocks partially spaced short names without false-matching inside longer words', () => {
+    const ctx = { names: ['Ram'], addresses: [], strict: false };
+    expect(checkLeak(clean('Regards, R am'), ctx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak(clean('Regards, Ra m'), ctx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak(clean('Regards, R a m'), ctx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak(clean('The program is ready'), ctx)).toEqual({ ok: true });
+  });
+
+  it('catches adjacent space-grouped phone numbers and multiline Aadhaar/phone within a field without merging separate fields', () => {
+    const emptyCtx = { names: [], addresses: [], strict: false };
+    // Adjacent space-separated phones must still report phone in non-strict mode.
+    const adjacent = checkLeak({ text: 'Call 98765 43210 91234 56789' }, emptyCtx);
+    expect(adjacent.ok).toBe(false);
+    if (!adjacent.ok) expect(adjacent.hits).toContain('phone');
+
+    // Multiline Aadhaar and phone within one field must be caught.
+    const multiAadhaar = checkLeak({ text: '2345\n6789\n0124' }, { names: [], addresses: [], strict: true });
+    expect(multiAadhaar.ok).toBe(false);
+    if (!multiAadhaar.ok) expect(multiAadhaar.hits).toContain('aadhaar');
+
+    const multiPhone = checkLeak({ text: '98765\n43210' }, emptyCtx);
+    expect(multiPhone.ok).toBe(false);
+    if (!multiPhone.ok) expect(multiPhone.hits).toContain('phone');
+
+    // Separate fields with short digit groups must NOT merge into an Aadhaar/phone.
+    expect(checkLeak({ a: '2345', b: '6789', c: '0124' }, emptyCtx)).toEqual({ ok: true });
+  });
 });
 

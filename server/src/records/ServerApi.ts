@@ -809,13 +809,14 @@ export class ServerApi implements NamBoxApi {
   async tagMail(recordId: string, baseVersionId: string, baseContentHash: string, tags: string[],
     key: string): Promise<TagClickResult> {
     return this._idempotent(key, 'tagMail', async (tx) => {
-      await this._lockAuditHead(tx);
       if (isUuid(recordId)) await tx`SELECT id FROM records WHERE id = ${recordId} FOR NO KEY UPDATE`;
+      await this._lockAuditHead(tx);
       const rec = await this._record(tx, recordId);
       if (!rec) throw new ApiError(404, 'not_found', 'No such record');
       if (rec.kind !== 'mail') throw new ApiError(422, 'invalid_params', 'Only mail carries workspace tags');
       const [base] = isUuid(baseVersionId) ? await this._versionRows(tx, { versionId: baseVersionId }) : [];
-      if (base && base.record_id === recordId && rec.current_version_id !== baseVersionId) {
+      if (base && base.record_id === recordId
+        && (rec.current_version_id !== baseVersionId || base.content_hash !== baseContentHash)) {
         const [cur] = await this._versionRows(tx, { versionId: rec.current_version_id });
         await this._audit(tx, { action: 'record.edit', outcome: 'conflicted', reason: 'record_moved', recordIds: [recordId] });
         throw new ApiError(409, 'record_moved', 'This record has a newer version', {
@@ -826,6 +827,17 @@ export class ServerApi implements NamBoxApi {
         ? (base!.fields.workspace_tags as string[]).filter((x): x is string => typeof x === 'string')
         : [];
       const next = [...new Set(tags)].sort();
+      const added = next.filter((t) => !before.includes(t));
+      const removed = before.filter((t) => !next.includes(t));
+      const plannedLabels: { type: 'mail.label_add' | 'mail.label_remove'; checked: Record<string, unknown>; hash: string }[] = [];
+      for (const [type, label] of [
+        ...added.map((l) => ['mail.label_add', l] as const),
+        ...removed.map((l) => ['mail.label_remove', l] as const),
+      ]) {
+        const checked = checkActionParams(type, { mail_id: recordId, label });
+        const hash = await actionHash(type, checked);
+        plannedLabels.push({ type, checked, hash });
+      }
       const { proposal, attachmentsOf } = await this._build(tx, {
         origin: 'owner_edit', rationale: '',
         items: [{ record_id: recordId, base_version_id: baseVersionId, set: { workspace_tags: next } }],
@@ -834,19 +846,12 @@ export class ServerApi implements NamBoxApi {
       await this._insertProposal(tx, proposal, attachmentsOf);
       const [version] = await this._commit(tx, proposal.id, [item.content_hash], item.content_hash, baseContentHash);
 
-      const added = next.filter((t) => !before.includes(t));
-      const removed = before.filter((t) => !next.includes(t));
       const [ks] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
       const killOn = ks?.is_on ?? false;
       const now = this.clock.now();
       const labelActions: ActionProposal[] = [];
 
-      for (const [type, label] of [
-        ...added.map((l) => ['mail.label_add', l] as const),
-        ...removed.map((l) => ['mail.label_remove', l] as const),
-      ]) {
-        const checked = checkActionParams(type, { mail_id: recordId, label });
-        const hash = await actionHash(type, checked);
+      for (const { type, checked, hash } of plannedLabels) {
         const rationale = killOn
           ? 'Gmail label for your tag change. Waiting: kill switch.'
           : 'Gmail label for your tag change.';

@@ -9,6 +9,7 @@ import type { OwnWrites } from './sync.js';
 interface MailRow {
   record_id: string;
   gmail_state: GmailState | null;
+  created_at: Date;
 }
 
 interface LabelActionRow {
@@ -23,7 +24,7 @@ export class DatabaseOwnWrites implements OwnWrites {
     if (!Array.isArray(observed.labels)) return false;
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const [mail] = await tx<MailRow[]>`
-        SELECT r.id AS record_id, v.fields->'gmail_state' AS gmail_state
+        SELECT r.id AS record_id, v.fields->'gmail_state' AS gmail_state, v.created_at
         FROM records r JOIN record_versions v ON v.id = r.current_version_id
         WHERE r.kind = 'mail' AND v.fields->'gmail'->>'message_key' = ${messageKey}
         LIMIT 1`;
@@ -40,16 +41,17 @@ export class DatabaseOwnWrites implements OwnWrites {
         FROM action_proposals
         WHERE about_record_id = ${mail.record_id}
           AND state = 'approved'
-          AND (outcome IS NULL OR outcome = 'committed')
+          AND (outcome IS NULL OR (outcome = 'committed' AND decided_at >= ${mail.created_at}))
           AND action_type IN ('mail.label_add', 'mail.label_remove')
         ORDER BY created_at, id`;
       if (actions.length === 0) return false;
 
-      const expected = new Set<string>(mail.gmail_state.labels ?? []);
-      const observedSorted = [...observed.labels!].sort();
+      const expected = new Set<string>((mail.gmail_state.labels ?? []).map((l) => l.toLowerCase()));
+      const observedSorted = [...new Set(observed.labels!.map((l) => l.toLowerCase()))].sort();
       for (const a of actions) {
-        if (a.action_type === 'mail.label_add') expected.add(a.label);
-        else expected.delete(a.label);
+        const label = a.label.toLowerCase();
+        if (a.action_type === 'mail.label_add') expected.add(label);
+        else expected.delete(label);
         if (sameStringList([...expected].sort(), observedSorted)) return true;
       }
       return false;

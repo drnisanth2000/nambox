@@ -111,7 +111,7 @@ export class GmailSync {
         report.echoes += 1;
         if (nextRef !== ref) {
           try {
-            await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, before));
+            await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, before, before, held));
           } catch (error) {
             if (error instanceof RecordConflict) report.conflicts += 1;
             else throw error;

@@ -164,4 +164,63 @@ describe('Workspace tags and Gmail labels (B6)', () => {
     expect(body.version.fields.workspace_tags).toEqual(['Clinic']);
     expect(body.label_actions[0]?.state).toBe('approved');
   });
+
+  it('rejects malformed tag payloads, stale hashes, and invalid labels without partial writes, and matches echoes case-insensitively without replaying stale history', async () => {
+    const w = await world();
+    const rec = await w.api.getRecord(w.mail.recordId);
+
+    // Malformed HTTP payloads must return 422 rather than silently clearing tags.
+    const router = createApiRouter({ records: w.api });
+    const missingTags = await router.request(`/records/${rec.id}/tags`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'sec-fetch-site': 'same-origin',
+        'idempotency-key': 'http-bad-tags-1',
+      },
+      body: JSON.stringify({ base_version_id: rec.current.id, base_content_hash: rec.current.content_hash }),
+    });
+    expect(missingTags.status).toBe(422);
+
+    const nonStringTags = await router.request(`/records/${rec.id}/tags`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'sec-fetch-site': 'same-origin',
+        'idempotency-key': 'http-bad-tags-2',
+      },
+      body: JSON.stringify({
+        base_version_id: rec.current.id,
+        base_content_hash: rec.current.content_hash,
+        tags: ['Clinic', 42],
+      }),
+    });
+    expect(nonStringTags.status).toBe(422);
+
+    // Invalid label (empty string) must fail 422 before creating any record version.
+    const versionsBefore = await versionCount(w.tenant, rec.id);
+    await expect(w.api.tagMail(rec.id, rec.current.id, rec.current.content_hash, [''], 'tag-invalid'))
+      .rejects.toMatchObject({ status: 422 });
+    expect(await versionCount(w.tenant, rec.id)).toBe(versionsBefore);
+
+    // Stale base_content_hash must fail 409 before creating any record version.
+    await expect(w.api.tagMail(rec.id, rec.current.id, '0'.repeat(64), ['Company'], 'tag-stale-hash'))
+      .rejects.toMatchObject({ status: 409 });
+    expect(await versionCount(w.tenant, rec.id)).toBe(versionsBefore);
+
+    // Case-insensitive echo match when Gmail returns 'company' for NamBox's 'Company' label_add.
+    await w.api.tagMail(rec.id, rec.current.id, rec.current.content_hash, ['Company'], 'tag-ci');
+    w.box.setLabels('INBOX', w.mail.uid, ['company']);
+    expect(await w.sync.run()).toEqual({ changed: 0, echoes: 1, conflicts: 0 });
+
+    // Commit the label action so gmail_state now has ['Company'].
+    w.box.setLabels('INBOX', w.mail.uid, []);
+    expect(await w.runner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+
+    // Later, if the user removes 'Company' in Gmail, sync must NOT misclassify it as an echo.
+    w.box.setLabels('INBOX', w.mail.uid, []);
+    expect(await w.sync.run()).toEqual({ changed: 1, echoes: 0, conflicts: 0 });
+    const afterRemove = await w.api.getRecord(w.mail.recordId);
+    expect(afterRemove.current.fields.workspace_tags).toEqual([]);
+  });
 });

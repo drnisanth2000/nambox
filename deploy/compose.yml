@@ -9,9 +9,9 @@
 # `uname -m`, `docker stats --no-stream`) into issue #70.
 #
 # All secrets and deployment values MUST be supplied via an untracked `.env`
-# file (or Oracle vault at runtime in F2). The defaults below are non-secret
-# placeholders so `docker compose -f deploy/compose.yml config` can validate
-# structure in CI without a `.env` file.
+# file (or Oracle vault at runtime in F2). Required secrets fail closed (`:?`)
+# so Postgres never initializes with a placeholder password; validate structure
+# without `.env` via `docker compose -f deploy/compose.yml config --no-interpolate`.
 
 name: nambox
 
@@ -22,8 +22,7 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-nambox}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      # REQUIRED in server .env; never use the placeholder in production.
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-replace-with-local-postgres-password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in untracked .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -33,7 +32,7 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - nambox_internal
+      - nambox_db
     deploy:
       resources:
         limits:
@@ -51,11 +50,11 @@ services:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: ${NAMBOX_PORT:-3000}
       # Connects as nambox_app (no RLS bypass, owns nothing; see server/src/db/roles.ts).
-      DATABASE_URL: ${DATABASE_URL:-postgres://nambox_app:replace-with-app-password@postgres:5432/nambox}
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in untracked .env}
       PRESIDIO_URL: ${PRESIDIO_URL:-http://presidio:5001}
       PRESIDIO_IDLE_TIMEOUT_MS: ${PRESIDIO_IDLE_TIMEOUT_MS:-60000}
       # Oracle Vault secret OCID/name read at startup (wired in F2).
-      NAMBOX_VAULT_SECRET_ID: ${NAMBOX_VAULT_SECRET_ID:-replace-with-oracle-vault-secret-id}
+      NAMBOX_VAULT_SECRET_ID: ${NAMBOX_VAULT_SECRET_ID:-}
     healthcheck:
       test:
         [
@@ -67,7 +66,9 @@ services:
       retries: 3
       start_period: 10s
     networks:
-      - nambox_internal
+      - nambox_edge
+      - nambox_db
+      - nambox_presidio
     deploy:
       resources:
         limits:
@@ -78,6 +79,7 @@ services:
     # Python Presidio analyzer + Indian ID detectors (C2); Arm64 build checked in F2.
     # On-demand only: started by the server's single-instance queue when needed and
     # stopped after an idle spell, so a burst of mail never launches a second copy.
+    # Isolated on nambox_presidio so ONLY the NamBox server can reach it (spec §9).
     image: ${PRESIDIO_IMAGE:-nambox-presidio:local}
     profiles:
       - on-demand
@@ -85,7 +87,7 @@ services:
     environment:
       PRESIDIO_PORT: ${PRESIDIO_PORT:-5001}
     networks:
-      - nambox_internal
+      - nambox_presidio
     deploy:
       replicas: 1
       resources:
@@ -94,7 +96,7 @@ services:
           memory: 768M
 
   cloudflared:
-    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.11.1}
     restart: unless-stopped
     depends_on:
       nambox:
@@ -102,10 +104,10 @@ services:
     command: tunnel --no-autoupdate run
     environment:
       # REQUIRED in server .env; token stays out of CLI args and tracked files.
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-replace-with-cloudflare-tunnel-token}
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in untracked .env}
       TUNNEL_URL: ${CLOUDFLARE_TUNNEL_TARGET:-http://nambox:3000}
     networks:
-      - nambox_internal
+      - nambox_edge
     deploy:
       resources:
         limits:
@@ -113,12 +115,16 @@ services:
           memory: 128M
 
 networks:
-  nambox_internal:
-    # Internal-only bridge network: no published host ports and no lateral reach
-    # from CloudPanel/other host containers. Note for F2: postgres and presidio
-    # must stay strictly on this internal network; when wiring live Gmail/OpenRouter/
-    # Cloudflare egress in F2, give only nambox and cloudflared an outbound path
-    # if needed on the Oracle host.
+  nambox_edge:
+    # Edge network connecting only cloudflared and nambox (never postgres or presidio).
+    driver: bridge
+    internal: true
+  nambox_db:
+    # Database network connecting only nambox and postgres.
+    driver: bridge
+    internal: true
+  nambox_presidio:
+    # Presidio network connecting only nambox and presidio (spec §9).
     driver: bridge
     internal: true
 

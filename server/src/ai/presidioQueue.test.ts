@@ -241,4 +241,72 @@ describe('PresidioQueue (F1)', () => {
 
     await queue.shutdown();
   });
+
+  it('does not deadlock on back-to-back sequential analyze() calls', async () => {
+    const runner = new FakePresidioRunner();
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000 });
+
+    const first = await queue.analyze({ text: 'Sequential mail 1' });
+    const second = await queue.analyze({ text: 'Sequential mail 2' });
+    const third = await queue.analyze({ text: 'Sequential mail 3' });
+
+    expect(first.spans).toHaveLength(1);
+    expect(second.spans).toHaveLength(1);
+    expect(third.spans).toHaveLength(1);
+    expect(runner.startCount).toBe(1);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    await queue.shutdown();
+  });
+
+  it('stays running without spawning a second instance if stop() fails', async () => {
+    const runner = new FakePresidioRunner();
+    let failOnce = true;
+    const errors: unknown[] = [];
+    runner.stopHook = async () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('docker stop timed out');
+      }
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 20, onError: (e) => errors.push(e) });
+    await queue.analyze({ text: 'First mail' });
+
+    // Wait for first idle stop attempt to fail.
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    // Next analyze() must reuse the still-running container (or cleanly restart only if a retry stopped it),
+    // never running 2 instances at once.
+    await queue.analyze({ text: 'Second mail after failed stop' });
+    expect(runner.maxActiveInstances).toBe(1);
+
+    await queue.shutdown();
+    expect(queue.state).toBe('stopped');
+  });
+
+  it('recovers cleanly if runner.start() throws synchronously', async () => {
+    const runner = new FakePresidioRunner();
+    let throwSync = true;
+    const origStart = runner.start.bind(runner);
+    runner.start = () => {
+      if (throwSync) {
+        throwSync = false;
+        throw new Error('sync start failure');
+      }
+      return origStart();
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000 });
+    await expect(queue.analyze({ text: 'First attempt' })).rejects.toThrow('sync start failure');
+    expect(queue.state).toBe('stopped');
+
+    const ok = await queue.analyze({ text: 'Second attempt' });
+    expect(ok.spans).toHaveLength(1);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    await queue.shutdown();
+  });
 });

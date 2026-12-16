@@ -94,9 +94,7 @@ export class PresidioQueue {
     return new Promise<PresidioAnalyzeResult>((resolve, reject) => {
       this.#queue.push({ request, resolve, reject });
       if (!this.#pumpPromise) {
-        this.#pumpPromise = this.#pump().finally(() => {
-          this.#pumpPromise = null;
-        });
+        this.#pumpPromise = this.#pump();
       }
     });
   }
@@ -115,21 +113,26 @@ export class PresidioQueue {
   }
 
   async #pump(): Promise<void> {
-    while (this.#queue.length > 0) {
-      this.#clearIdleTimer();
-      const next = this.#queue.shift();
-      if (!next) continue;
-      try {
-        await this.#ensureRunning();
-        const result = await this.#runner.analyze(next.request);
-        next.resolve(result);
-      } catch (error) {
-        next.reject(error);
+    try {
+      while (this.#queue.length > 0) {
+        this.#clearIdleTimer();
+        const next = this.#queue.shift();
+        if (!next) continue;
+        try {
+          await this.#ensureRunning();
+          const result = await this.#runner.analyze(next.request);
+          next.resolve(result);
+        } catch (error) {
+          next.reject(error);
+        }
       }
-    }
-
-    if (!this.#shuttingDown && this.#state === 'running') {
-      this.#scheduleIdleStop();
+    } finally {
+      // Clear synchronously before #pump() settles so sequential `await analyze()` continuations
+      // never see a stale #pumpPromise and deadlock.
+      this.#pumpPromise = null;
+      if (!this.#shuttingDown && this.#state === 'running' && this.#queue.length === 0) {
+        this.#scheduleIdleStop();
+      }
     }
   }
 
@@ -147,17 +150,20 @@ export class PresidioQueue {
       // Transition from stopped -> starting in one single-flight promise so
       // concurrent callers or rapid retries can never invoke runner.start() twice.
       this.#state = 'starting';
-      const pending = (async () => {
-        try {
-          await this.#runner.start();
-          this.#state = 'running';
-        } catch (error) {
-          this.#state = 'stopped';
-          throw error;
-        } finally {
+      const pending = Promise.resolve()
+        .then(() => this.#runner.start())
+        .then(
+          () => {
+            this.#state = 'running';
+          },
+          (error: unknown) => {
+            this.#state = 'stopped';
+            throw error;
+          },
+        )
+        .finally(() => {
           this.#startPromise = null;
-        }
-      })();
+        });
       this.#startPromise = pending;
       await pending;
     }
@@ -175,14 +181,21 @@ export class PresidioQueue {
     if (this.#state !== 'running') return;
 
     this.#state = 'stopping';
-    const pending = (async () => {
-      try {
-        await this.#runner.stop();
-      } finally {
-        this.#state = 'stopped';
+    const pending = Promise.resolve()
+      .then(() => this.#runner.stop())
+      .then(
+        () => {
+          this.#state = 'stopped';
+        },
+        (error: unknown) => {
+          // Container may still be running: stay 'running' so the next analyze() never spawns a second copy.
+          this.#state = 'running';
+          throw error;
+        },
+      )
+      .finally(() => {
         this.#stopPromise = null;
-      }
-    })();
+      });
     this.#stopPromise = pending;
     await pending;
   }
@@ -196,6 +209,9 @@ export class PresidioQueue {
       }
       void this.#stopInstance().catch((error: unknown) => {
         this.#onError?.(error);
+        if (!this.#shuttingDown && this.#state === 'running' && !this.#pumpPromise && this.#queue.length === 0) {
+          this.#scheduleIdleStop();
+        }
       });
     }, this.#idleTimeoutMs);
     this.#idleTimer.unref?.();

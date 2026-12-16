@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 118 | Owner decisions on rows 56 ("ok"), 81 ("ok"), 86/96 ("ok"), 61 ("ok"), and 62 ("ok"): record pages & Today home, privacy-up-only tagging, hybrid search with pre-ranking privacy filter, and desktop companion + safety rules. |
 | 2026-12-16 | 117 | Owner decisions on rows 67 ("ok"), 52 ("yes", noting packs include custom workflows, agents, and skills designed by the user), 119 ("yes"), 100 ("yes"), and 54 ("yes"). |
 | 2026-12-16 | 116 | Owner decisions on rows 18 ("yes"), 68 ("yes"), 71/63 ("sure"), 95 ("ok"), and 85 ("ok"): modular monolith, portable Postgres/RLS backend, React web + PWA first + Tauri desktop (Electron for first release), Postgres from day one, and JSONB + generated columns. |
 | 2026-12-16 | 115 | Owner decision on row 17: TypeScript and Postgres, with Python only for machine learning and documents, not Rust ("yes"). |
@@ -456,7 +457,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-171 rows are decided by the owner, 55 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+176 rows are decided by the owner, 50 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -513,7 +514,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Proposed |  |
 | 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Proposed | ICOR for Life ideas |
 | 80 | Faceted tags: each tag belongs to a registry facet; free tags only in Topics | Proposed | Prevents tag sprawl |
-| 81 | Tags suggested by rules, a classifier and a PII detector, approved in triage; Privacy can be raised automatically, lowered only by a person | Proposed |  |
+| 81 | Tags suggested by rules, a classifier and a PII detector, approved in triage; Privacy can be raised automatically, lowered only by a person | Decided | Owner (round 118): "ok" |
 | 83 | Field types: single and multi select, relation with rollups, date and range, person, text, number, money, URL, file, formula | Proposed |  |
 | 84 | Taxonomy from registries plus free topic tags; a popular free tag is proposed for promotion | Proposed |  |
 | 88 | Thirteen facets in three layers: automatic, per kind, optional; Importance defaults to none | Proposed | Status and Stage separate per 89 |
@@ -526,9 +527,9 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 54 | Views over one set of records: table, board, calendar, timeline, list, gallery, chart, page; saved filters, sort, group; never copy data; obey permissions | Decided | Owner (round 117): "yes" |
 | 57 | Launch views: table, board, calendar, page and Gantt timeline with dependencies; gallery and charts later | Decided | Decision 137 leaves Gantt out of the first personal release (conflict C2) |
 | 55 | Packs ship ready-made views plus a few purpose-built screens | Proposed | Avoids the blank-tool feeling |
-| 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Proposed |  |
+| 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Decided | Owner (round 118): "ok" |
 | 98 | One action bar on every table and view: sort, filter, group, copy, export, share with a person, share with AI (scoped, expiring, logged key) | Proposed |  |
-| 86, 96 | Search: keyword plus meaning (pgvector, own-server models), merged and reranked; privacy filters before ranking; Meilisearch only if needed | Proposed |  |
+| 86, 96 | Search: keyword plus meaning (pgvector, own-server models), merged and reranked; privacy filters before ranking; Meilisearch only if needed | Decided | Owner (round 118): "ok" |
 | 87 | Tables and views: @tanstack/react-table pinned to v8 (headless) with TanStack Virtual for long lists, React Query Builder for saved filters; AG Grid dropped — TanStack Table has grouping, aggregation, expansion, selection and pinning built in, and AG Grid keeps all of those behind Enterprise. No live-sync engine until several people edit at once | Decided | OneOS part dropped; AG Grid dropped, so no Enterprise licence wall; v8 pinned because v9 makes sorting, filtering, pagination, selection and sizing opt-in |
 | 146 | Postgres is the record; Markdown is the body format and an export projection. Note bodies live as Markdown text in a column; the folder export is written on demand from the database and is never the truth | Decided | Resolves conflict C1. Replaces 77 and the file-as-truth part of 82; 100 and the export in 82 stand |
 | 154 | The facet registry has three tiers: core and pack facets defined in typed code, custom facets as policy-protected rows. The three merge into one runtime registry per tenant and nothing downstream distinguishes them. The type list is closed | Decided | Core facets stay out of the database so a schema change is not a per-tenant migration (11.6) |
@@ -585,8 +586,8 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Proposed |  |
 | 49 | Sites with no API: record once, replay without AI; AI only proposes repairs | Proposed |  |
 | 50 | Prefer MIT/Apache parts; AGPL parts only after the licence decision | Proposed | Depends on Q42 |
-| 61 | Desktop companion (Tauri, Mac first): open apps and files, organise folders, watch intake folders, capture, computer use | Proposed | Phase 2 |
-| 62 | Companion safety: paired device token, outbound only, approved actions, chosen folders, audited, kill switch | Proposed |  |
+| 61 | Desktop companion (Tauri, Mac first): open apps and files, organise folders, watch intake folders, capture, computer use | Decided | Owner (round 118): "ok" (Phase 2; Electron for first release) |
+| 62 | Companion safety: paired device token, outbound only, approved actions, chosen folders, audited, kill switch | Decided | Owner (round 118): "ok" |
 | 8 | Reuse open-source projects | Decided | Mind AGPL licences |
 | 140 | Urgent-action emails (renewals, cancellations): first release shows a deadline card with the direct link; later the browser agent prepares the steps and stops before sign-in, payment or the final confirm, which you do; it never types passwords, card numbers or one-time codes; auto-renew or an official API first | Proposed | Round 45; extends 44 and 131; page content seen by a cloud model leaves our server, so the browser agent uses a local model where it can |
 

@@ -52,7 +52,7 @@ export async function countNewDownloadsPdfs(opts) {
       stats = await statFn(path.join(opts.downloadsDir, entry.name));
     } catch (err) {
       const code = err && typeof err === 'object' && 'code' in err ? err.code : null;
-      if (code === 'ENOENT' || code === 'EACCES') {
+      if (code === 'ENOENT') {
         continue;
       }
       throw new Error('Could not inspect Downloads folder');

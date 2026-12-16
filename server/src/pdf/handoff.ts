@@ -44,9 +44,14 @@ export async function proposeAgentHandoff(opts: ProposeAgentHandoffOptions): Pro
   if (!filed || filed.action_type !== 'pdf.file' || filed.state !== 'approved' || filed.outcome === 'failed') {
     throw new Error('Agent hand-off requires an existing approved pdf.file action');
   }
+  const filedFileName = typeof filed.params.filename === 'string' ? filed.params.filename.trim() : null;
+  const trimmedInputName = opts.fileName.trim();
+  if (filedFileName && filedFileName !== trimmedInputName) {
+    throw new Error('Agent hand-off fileName does not match the referenced pdf.file proposal');
+  }
 
   const label = opts.document === 'bank_statement' ? 'bank statement' : 'invoice';
-  const safeFileName = opts.fileName.trim().slice(0, 160);
+  const safeFileName = (filedFileName ?? trimmedInputName).slice(0, 160);
   const rationale = `Prepare the Zoho import for ${label} "${safeFileName}" in the local Agent page.`;
   return opts.records.createActionProposal(
     'agent.handoff',

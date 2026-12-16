@@ -104,12 +104,13 @@ const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['date', new RegExp(
     `(?<![A-Z0-9])(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?[\\s/-]+${MON}\\.?(?:[\\s.,/-]+'?\\d{2,4})?(?![A-Z0-9])`
     + `|(?<![A-Z0-9])${MON}\\.?[\\s/-]+(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?(?:[\\s.,/-]+'?\\d{2,4})?(?![A-Z0-9])`
-    + `|(?<![A-Z0-9])${MON}\\.?[\\s.,/-]+\\d{4}(?![A-Z0-9])`
+    + `|(?<![A-Z0-9])${MON}\\.?[\\s.,/-]+(?:\\d{4}|['’]\\d{2})(?![A-Z0-9])`
     + `|(?<!\\d)(?:\\d{1,2}\\s*[/.-]\\s*\\d{1,2}\\s*[/.-]\\s*\\d{2,4}|\\d{4}\\s*[/.-]\\s*\\d{1,2}\\s*[/.-]\\s*\\d{1,2})(?!\\d)`,
     'i',
   )],
   // Any case and a lone initial too: "Dr. A. Rao", "DR RAO", "Doctor Rao", "Dr.(Mrs.) Rao", "M.D.", "MBBS".
-  ['doctor_name', /(?<![\p{L}\p{N}])(?:dr\.?|doctor)(?:[\s._-]+|\s*\([^)]*\)\s*)\p{L}|(?<![\p{L}\p{N}])(?:m\.?d\.?|m\.?b\.?b\.?s\.?)(?![\p{L}\p{N}])/iu],
+  // Exclude '(' and '\n' and bound parenthetical length so repeated "Dr.(" never backtracks quadratically.
+  ['doctor_name', /(?<![\p{L}\p{N}])(?:dr\.?|doctor)(?:[\s._-]+|\s*\([^()\n]{1,32}\)\s*)\p{L}|(?<![\p{L}\p{N}])(?:m\.?d\.?|m\.?b\.?b\.?s\.?)(?![\p{L}\p{N}])/iu],
 ];
 const STRICT_DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['long_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){4,}(?!\\d)`)],
@@ -213,7 +214,7 @@ function flatten(
  * A name is found if the whole name appears with any spacing or punctuation ("Meera-Iyer"), if any
  * part of three letters or more appears as a word on its own ("Iyer"), if all words of a multi-word
  * name appear in any order ("Wu Li"), if two or more of its words appear run together
- * ("SunriseTraders"), or if the name or a part is spelt out ("M e e r a", "R am").
+ * ("SunriseTraders"), or if the name or a part is spelt out ("M e e r a", "R am", "L.i").
  */
 function nameFound(name: string, spacedText: string, compactText: string): boolean {
   const whole = compact(name);
@@ -231,16 +232,17 @@ function nameFound(name: string, spacedText: string, compactText: string): boole
       if (run.length >= 6 && compactText.includes(run)) return true;
     }
   }
-  return [whole, ...words].some((w) => lettersSpacedOut(compact(w), spacedText));
+  if (lettersSpacedOut(whole, spacedText, 2)) return true;
+  return words.some((w) => lettersSpacedOut(compact(w), spacedText, 3));
 }
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/** "m e e r a", "r am", "ra m": fully or partially spaced letters spelling the name, word-bounded. */
-function lettersSpacedOut(whole: string, spacedText: string): boolean {
-  if (whole.length < 3) return false;
+/** "m e e r a", "r am", "l i": fully or partially spaced letters spelling the name, word-bounded. */
+function lettersSpacedOut(whole: string, spacedText: string, minLen = 3): boolean {
+  if (whole.length < minLen) return false;
   const pattern = new RegExp(`(?<!\\p{L})${[...whole].map(escapeRegex).join(' ?')}(?!\\p{L})`, 'u');
   return pattern.test(spacedText);
 }

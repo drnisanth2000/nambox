@@ -281,5 +281,26 @@ describe('ai/leak: review fixes', () => {
     expect(called).toBe(false);
     expect(log.blocks).toHaveLength(1);
   });
+
+  it('bounds repeated Dr.( scans, catches month + apostrophe 2-digit year, and catches split 2-letter known names', () => {
+    const strict: LeakContext = { names: [], addresses: [], strict: true };
+
+    // Bounded doctor_name parenthetical scan: repeated "Dr.(" finishes fast and still catches "Dr.(Mrs.) Rao"
+    const start = Date.now();
+    expect(checkLeak({ t: 'Dr.('.repeat(4000) }, strict)).toEqual({ ok: true });
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(checkLeak({ t: 'Seen by Dr.(Mrs.) Rao' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
+
+    // Month + apostrophe-prefixed 2-digit year without day, without matching relative durations
+    expect(checkLeak({ t: "Visit in Mar '25" }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: 'Visit in March ’25' }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: 'Symptoms for 3 months, follow up in 25 days' }, strict)).toEqual({ ok: true });
+
+    // Separator-split 2-letter known name caught without matching inside unrelated words
+    const shortCtx: LeakContext = { names: ['Li'], addresses: [], strict: false };
+    expect(checkLeak({ t: 'Patient L.i reported cough' }, shortCtx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Patient L i reported cough' }, shortCtx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Clinical lipid profile normal' }, shortCtx)).toEqual({ ok: true });
+  });
 });
 

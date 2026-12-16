@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 121 | Owner decisions on rows 76 ("ok"), 80 ("ok"), 83 ("ok"), 98 ("ok"), and 82 ("ok"): typed/faceted tags, field types, universal view action bar, and read-only folder export with per-entity encryption. |
 | 2026-12-16 | 120 | Owner decisions on rows 21/112/114 ("ok", without Hermes per round 109), 113 ("ok", adding `pr-review-orchestrator` adversarial review), 109 ("ok"), 115 ("ok"), and 27 ("ok"). |
 | 2026-12-16 | 119 | Owner decisions on rows 140 ("ok"), 44 ("ok"), 48 ("ok"), 121 ("ok"), and 145 ("ok"): urgent-action cards, isolated browser agent (no PHI), typed MCP adapters, 12-stage content pipeline SOP, and Life OS renewal tracker/rituals. |
 | 2026-12-16 | 118 | Owner decisions on rows 56 ("ok"), 81 ("ok"), 86/96 ("ok"), 61 ("ok"), and 62 ("ok"): record pages & Today home, privacy-up-only tagging, hybrid search with pre-ranking privacy filter, and desktop companion + safety rules. |
@@ -459,7 +460,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-186 rows are decided by the owner, 40 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+191 rows are decided by the owner, 35 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -512,12 +513,12 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 79 | Folders for protection and storage, tags for meaning: stable IDs that never move, an encrypted area for sensitive data, attachments stored by SHA-256 fingerprint | Decided | File-layout wording now describes the export projection (C1 resolved) |
 | 85 | Fields stored once and indexed in Postgres JSONB, hot fields as generated columns; no EAV tables | Decided | Owner (round 116): "ok" (original said 'front-matter is the truth'; fields are now columns, C1 resolved) |
 | 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Decided | Owner (round 117): "yes" (Markdown inside the database; files are the export projection, C1 resolved) |
-| 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Proposed | File part is the export projection (C1 resolved) |
-| 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Proposed |  |
+| 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Decided | Owner (round 121): "ok" (file part is the export projection, C1 resolved) |
+| 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Decided | Owner (round 121): "ok" |
 | 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Proposed | ICOR for Life ideas |
-| 80 | Faceted tags: each tag belongs to a registry facet; free tags only in Topics | Proposed | Prevents tag sprawl |
+| 80 | Faceted tags: each tag belongs to a registry facet; free tags only in Topics | Decided | Owner (round 121): "ok" (prevents tag sprawl) |
 | 81 | Tags suggested by rules, a classifier and a PII detector, approved in triage; Privacy can be raised automatically, lowered only by a person | Decided | Owner (round 118): "ok" |
-| 83 | Field types: single and multi select, relation with rollups, date and range, person, text, number, money, URL, file, formula | Proposed |  |
+| 83 | Field types: single and multi select, relation with rollups, date and range, person, text, number, money, URL, file, formula | Decided | Owner (round 121): "ok" |
 | 84 | Taxonomy from registries plus free topic tags; a popular free tag is proposed for promotion | Proposed |  |
 | 88 | Thirteen facets in three layers: automatic, per kind, optional; Importance defaults to none | Proposed | Status and Stage separate per 89 |
 | 89 | Progress (status) and Stage stay separate fields | Decided |  |
@@ -530,7 +531,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 57 | Launch views: table, board, calendar, page and Gantt timeline with dependencies; gallery and charts later | Decided | Decision 137 leaves Gantt out of the first personal release (conflict C2) |
 | 55 | Packs ship ready-made views plus a few purpose-built screens | Proposed | Avoids the blank-tool feeling |
 | 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Decided | Owner (round 118): "ok" |
-| 98 | One action bar on every table and view: sort, filter, group, copy, export, share with a person, share with AI (scoped, expiring, logged key) | Proposed |  |
+| 98 | One action bar on every table and view: sort, filter, group, copy, export, share with a person, share with AI (scoped, expiring, logged key) | Decided | Owner (round 121): "ok" |
 | 86, 96 | Search: keyword plus meaning (pgvector, own-server models), merged and reranked; privacy filters before ranking; Meilisearch only if needed | Decided | Owner (round 118): "ok" |
 | 87 | Tables and views: @tanstack/react-table pinned to v8 (headless) with TanStack Virtual for long lists, React Query Builder for saved filters; AG Grid dropped — TanStack Table has grouping, aggregation, expansion, selection and pinning built in, and AG Grid keeps all of those behind Enterprise. No live-sync engine until several people edit at once | Decided | OneOS part dropped; AG Grid dropped, so no Enterprise licence wall; v8 pinned because v9 makes sorting, filtering, pagination, selection and sizing opt-in |
 | 146 | Postgres is the record; Markdown is the body format and an export projection. Note bodies live as Markdown text in a column; the folder export is written on demand from the database and is never the truth | Decided | Resolves conflict C1. Replaces 77 and the file-as-truth part of 82; 100 and the export in 82 stand |

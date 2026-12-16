@@ -194,4 +194,83 @@ describe('The side-by-side study (C7)', () => {
     });
     expect(m4.in_study).toBe(false);
   });
+
+  it('enforces idempotency, validates inputs/MailChoice, isolates tenants under RLS, verifies audit chain, sets attempt_seq=2 for llm, and wires createApp', async () => {
+    const tenantA = await newTenant();
+    const tenantB = await newTenant();
+
+    expect(() => new StudyService({ sql: app, tenantId: tenantA, studyStart: new Date('invalid') })).toThrow(RangeError);
+    expect(() => new StudyService({ sql: app, tenantId: tenantA, studyStart: STUDY_START, maxMails: 0 })).toThrow(RangeError);
+
+    const svcA = new StudyService({ sql: app, tenantId: tenantA, studyStart: STUDY_START, rng: () => 0.5 });
+    const svcB = new StudyService({ sql: app, tenantId: tenantB, studyStart: STUDY_START, rng: () => 0.5 });
+
+    // Pre-study arrival is excluded; invalid Date throws 422.
+    const pre = await svcA.enrollMail({
+      mailId: 'mail-pre', phi: false, arrivedAt: new Date('2026-12-31T23:59:59Z'),
+      rulesChoice: { tags: ['Company'], action: 'archive' }, aiChoice: { tags: ['Company'], action: 'archive' },
+    });
+    expect(pre.in_study).toBe(false);
+    await expect(svcA.enrollMail({
+      mailId: 'mail-bad-date', phi: false, arrivedAt: new Date('bad'),
+      rulesChoice: { tags: ['Company'], action: 'archive' }, aiChoice: { tags: ['Company'], action: 'archive' },
+    })).rejects.toMatchObject({ status: 422 });
+
+    // Enroll 4 mails covering all 4 outcomes + idempotent re-enrollment.
+    const rulesC = { tags: ['Company'], action: 'archive' as const };
+    const aiC = { tags: ['Personal'], action: 'keep' as const };
+    const first = await svcA.enrollMail({
+      mailId: 'mail-o1', phi: false, arrivedAt: new Date('2027-01-10T00:00:00Z'),
+      rulesChoice: rulesC, aiChoice: rulesC,
+    });
+    const reEnrolled = await svcA.enrollMail({
+      mailId: 'mail-o1', phi: false, arrivedAt: new Date('2027-01-10T00:00:00Z'),
+      rulesChoice: rulesC, aiChoice: rulesC,
+    });
+    expect(reEnrolled).toEqual(first);
+
+    await svcA.enrollMail({ mailId: 'mail-o2', phi: false, arrivedAt: new Date('2027-01-11T00:00:00Z'), rulesChoice: rulesC, aiChoice: aiC });
+    await svcA.enrollMail({ mailId: 'mail-o3', phi: false, arrivedAt: new Date('2027-01-12T00:00:00Z'), rulesChoice: rulesC, aiChoice: aiC });
+    await svcA.enrollMail({ mailId: 'mail-o4', phi: false, arrivedAt: new Date('2027-01-13T00:00:00Z'), rulesChoice: rulesC, aiChoice: aiC });
+
+    // Invalid MailChoice rejected with 422.
+    await expect(svcA.decideStudyMail('mail-o1', { tags: ['Company'], action: 'bogus' as never }, 'bad-1'))
+      .rejects.toMatchObject({ status: 422 });
+    await expect(svcA.decideStudyMail('mail-o1', { tags: ['Company'], action: 'archive', extra: 1 } as never, 'bad-2'))
+      .rejects.toMatchObject({ status: 422 });
+
+    // All 4 outcomes + idempotent replay on same key + 409 on new key.
+    const d1 = await svcA.decideStudyMail('mail-o1', rulesC, 'idem-o1');
+    const d1Replay = await svcA.decideStudyMail('mail-o1', rulesC, 'idem-o1');
+    expect(d1.outcome).toBe('both_agreed');
+    expect(d1Replay).toEqual(d1);
+    await expect(svcA.decideStudyMail('mail-o1', rulesC, 'idem-o1-other')).rejects.toMatchObject({ status: 409 });
+
+    expect((await svcA.decideStudyMail('mail-o2', rulesC, 'idem-o2')).outcome).toBe('only_rules');
+    expect((await svcA.decideStudyMail('mail-o3', aiC, 'idem-o3')).outcome).toBe('only_ai');
+    expect((await svcA.decideStudyMail('mail-o4', { tags: ['Clinic'], action: 'trash' }, 'idem-o4')).outcome).toBe('neither');
+
+    // attempt_seq: rule = 1, llm = 2.
+    const seqs = await withTenant(app, tenantA, (tx) => tx<{ engine: string; attempt_seq: number }[]>`
+      SELECT DISTINCT engine, attempt_seq FROM telemetry.engine_events ORDER BY engine`);
+    expect(seqs).toEqual([
+      { engine: 'llm', attempt_seq: 2 },
+      { engine: 'rule', attempt_seq: 1 },
+    ]);
+
+    // Cross-tenant RLS isolation.
+    expect((await svcB.getStudyCard('mail-o1')).in_study).toBe(false);
+
+    // Audit chain intact.
+    const { verifyAuditChain } = await import('../db/audit.js');
+    const chain = await withTenant(app, tenantA, (tx) => verifyAuditChain(tx));
+    expect(chain.ok).toBe(true);
+
+    // createApp forwards opts.study.
+    const { createApp } = await import('../app.js');
+    const webApp = createApp({ study: svcA });
+    const httpRes = await webApp.request('/api/v1/study/mail-o1');
+    expect(httpRes.status).toBe(200);
+    expect(await httpRes.json()).toMatchObject({ mail_id: 'mail-o1', outcome: 'both_agreed' });
+  });
 });

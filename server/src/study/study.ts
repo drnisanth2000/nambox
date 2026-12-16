@@ -5,19 +5,38 @@
 // only_ai, neither) is recorded with timing in content-free telemetry (phi = false).
 // Stops at 1,000 mails or 6 months. Day-30, day-60 and day-90 interim looks never end the study.
 // Patient (phi = true) mail is never counted toward the 1,000 and writes no telemetry row.
+import { randomBytes } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import type { MailChoice, StudyCard, StudyOutcome, StudyProposal } from '../../../web/src/api/contract.js';
-import { ApiError } from '../../../web/src/api/errors.js';
+import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/errors.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import { changeRecord, createRecord, type VersionContent } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
-import { assignStudySlot, createRng, type Rng } from './random.js';
+import { assignStudySlot, type Rng } from './random.js';
 
 export const STUDY_MAX_MAILS = 1000;
 const STUDY_WINDOW_MONTHS = 6;
 const ENTRY_KIND = 'study_entry';
 const SYSTEM = { id: null, kind: 'system' } as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ALLOWED_ACTIONS = new Set(['keep', 'archive', 'reply', 'trash']);
+
+function defaultRng(): number {
+  return randomBytes(4).readUInt32BE(0) / 0x1_0000_0000;
+}
+
+interface StoredError {
+  status: ApiError['status'];
+  code: ApiError['code'];
+  message: string;
+  extra: Record<string, unknown>;
+}
+
+interface IdempotencyEnvelope {
+  method: string;
+  value?: StudyCard;
+  error?: StoredError;
+}
 
 export interface EnrollMailInput {
   mailId: string;
@@ -63,11 +82,11 @@ interface EntryRow {
 export interface StudyServiceOptions {
   sql: Sql;
   tenantId: string;
-  /** When the study started; mails arriving after studyStart + 6 months are excluded. */
+  /** When the study started; mails arriving before studyStart or at/after studyStart + 6 months are excluded. */
   studyStart: Date;
-  /** Override max enrolled mails (defaults to 1,000). */
+  /** Override max enrolled mails (defaults to 1,000). Must be a positive integer. */
   maxMails?: number;
-  /** Seeded PRNG (defaults to a fixed-seed Mulberry32 if seed provided, or Math.random). */
+  /** Seeded PRNG (defaults to CSPRNG entropy via node:crypto). */
   rng?: Rng;
   seedVersion?: number;
   now?: () => Date;
@@ -81,22 +100,34 @@ function addMonthsUtc(base: Date, months: number): Date {
 
 export class StudyService {
   private readonly maxMails: number;
+  private readonly studyStart: Date;
   private readonly studyEnd: Date;
   private readonly rng: Rng;
   private readonly seedVersion: number;
   private readonly now: () => Date;
 
   constructor(private readonly o: StudyServiceOptions) {
-    this.maxMails = o.maxMails ?? STUDY_MAX_MAILS;
-    this.studyEnd = addMonthsUtc(o.studyStart, STUDY_WINDOW_MONTHS);
-    this.rng = o.rng ?? createRng(0x57ad1001);
+    if (!(o.studyStart instanceof Date) || Number.isNaN(o.studyStart.getTime())) {
+      throw new RangeError('studyStart must be a valid Date');
+    }
+    const maxMails = o.maxMails ?? STUDY_MAX_MAILS;
+    if (!Number.isInteger(maxMails) || maxMails < 1) {
+      throw new RangeError('maxMails must be a positive integer');
+    }
+    this.maxMails = maxMails;
+    this.studyStart = new Date(o.studyStart.getTime());
+    this.studyEnd = addMonthsUtc(this.studyStart, STUDY_WINDOW_MONTHS);
+    this.rng = o.rng ?? defaultRng;
     this.seedVersion = o.seedVersion ?? 1;
     this.now = o.now ?? (() => new Date());
   }
 
   /** Whether the study window is still open at `at` given `enrolledCount`. */
   isWindowOpen(at: Date, enrolledCount: number): boolean {
-    return enrolledCount < this.maxMails && at.getTime() < this.studyEnd.getTime();
+    if (!(at instanceof Date) || Number.isNaN(at.getTime())) return false;
+    return enrolledCount < this.maxMails
+      && at.getTime() >= this.studyStart.getTime()
+      && at.getTime() < this.studyEnd.getTime();
   }
 
   /**
@@ -104,13 +135,18 @@ export class StudyService {
    * Returns the StudyCard (with `in_study: false` when excluded).
    */
   async enrollMail(input: EnrollMailInput): Promise<StudyCard> {
+    if (!(input.arrivedAt instanceof Date) || Number.isNaN(input.arrivedAt.getTime())) {
+      throw new ApiError(422, 'invalid_params', 'arrivedAt must be a valid Date');
+    }
     if (input.phi) {
       // Decision 220: patient mail is never counted toward the 1,000 and writes no telemetry row.
       return { mail_id: input.mailId, in_study: false, blind: false, decided: false, proposals: null, outcome: null };
     }
-    if (input.arrivedAt.getTime() >= this.studyEnd.getTime()) {
+    if (input.arrivedAt.getTime() < this.studyStart.getTime() || input.arrivedAt.getTime() >= this.studyEnd.getTime()) {
       return { mail_id: input.mailId, in_study: false, blind: false, decided: false, proposals: null, outcome: null };
     }
+    const rulesChoice = validateAndNormalizeChoice(input.rulesChoice);
+    const aiChoice = validateAndNormalizeChoice(input.aiChoice);
 
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:study`}, 0))`;
@@ -139,6 +175,8 @@ export class StudyService {
       }
 
       // Write content-free telemetry rows (phi = false, ZERO mail text).
+      // Rules uses attempt_seq = 1 and LLM uses attempt_seq = 2 so monthly_touch_rate counts
+      // each mail once in objects_arrived.
       await tx`
         INSERT INTO telemetry.engine_events
           (event_id, tenant_id, object_id, attempt_seq, arrived_at, channel, box, engine, outcome,
@@ -151,7 +189,7 @@ export class StudyService {
           (event_id, tenant_id, object_id, attempt_seq, arrived_at, channel, box, engine, outcome,
            model, prompt_tokens, completion_tokens, cost_micros, shape_id, novel_shape, arm, seed_version, phi)
         VALUES
-          (${aiEventId}, ${this.o.tenantId}, ${objectId}, 1, ${input.arrivedAt}, 'gmail', 'inbox',
+          (${aiEventId}, ${this.o.tenantId}, ${objectId}, 2, ${input.arrivedAt}, 'gmail', 'inbox',
            'llm', 'resolved', ${input.model ?? 'candidate-model'}, ${input.promptTokens ?? 0},
            ${input.completionTokens ?? 0}, ${input.costMicros ?? 0}, ${shapeId}, false,
            ${arm}, ${this.seedVersion}, false)`;
@@ -160,8 +198,8 @@ export class StudyService {
         mail_id: input.mailId,
         blind: slot.blind,
         rules_on_left: slot.rulesOnLeft,
-        rules_choice: normalizeChoice(input.rulesChoice),
-        ai_choice: normalizeChoice(input.aiChoice),
+        rules_choice: rulesChoice,
+        ai_choice: aiChoice,
         arrived_at: input.arrivedAt.toISOString(),
         decided_at: null,
         outcome: null,
@@ -197,52 +235,85 @@ export class StudyService {
   }
 
   /** Records the owner's decision, computes the four-way outcome, and writes timing to telemetry. */
-  async decideStudyMail(mailId: string, choice: MailChoice, _idempotencyKey: string): Promise<StudyCard> {
-    const decidedAt = this.now();
-    const normalized = normalizeChoice(choice);
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      const row = await this.loadByMailId(tx, mailId, true);
-      if (!row) throw new ApiError(404, 'not_found', 'This mail is not in the study');
-      if (row.fields.decided_at !== null) {
-        throw new ApiError(409, 'proposal_not_pending', 'This study mail was already decided');
+  async decideStudyMail(mailId: string, choice: MailChoice, idempotencyKey: string): Promise<StudyCard> {
+    checkIdempotencyKey(idempotencyKey);
+    const outcome = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:${idempotencyKey}`}, 0))`;
+      const [seen] = await tx<{ ok: boolean; response: IdempotencyEnvelope }[]>`
+        SELECT ok, response FROM idempotency_keys WHERE key = ${idempotencyKey}`;
+      if (seen && seen.response.method !== 'decideStudyMail') throw keyReused();
+      if (seen) {
+        return seen.ok
+          ? { ok: true as const, value: seen.response.value! }
+          : { ok: false as const, error: seen.response.error! };
       }
 
-      const matchedRules = sameChoice(normalized, row.fields.rules_choice);
-      const matchedAi = sameChoice(normalized, row.fields.ai_choice);
-      const outcome: StudyOutcome = matchedRules && matchedAi
-        ? 'both_agreed'
-        : matchedRules ? 'only_rules' : matchedAi ? 'only_ai' : 'neither';
+      try {
+        const normalized = validateAndNormalizeChoice(choice);
+        const decidedAt = this.now();
+        const row = await this.loadByMailId(tx, mailId, true);
+        if (!row) throw new ApiError(404, 'not_found', 'This mail is not in the study');
+        if (row.fields.decided_at !== null) {
+          throw new ApiError(409, 'proposal_not_pending', 'This study mail was already decided');
+        }
 
-      const nextFields: EntryFields = {
-        ...row.fields,
-        decided_at: decidedAt.toISOString(),
-        outcome,
-      };
-      await changeRecord(tx, this.o.tenantId, {
-        recordId: row.record_id,
-        baseVersionId: row.version_id,
-        content: {
-          fields: { title: 'Study entry', ...(nextFields as unknown as { [k: string]: Json }) },
-          body: '',
-          attachments: [],
-          trashed: false,
-        },
-        actor: { id: this.o.tenantId, kind: 'owner' },
-        source: 'owner_edit',
-        action: 'study.decide',
-      });
+        const matchedRules = sameChoice(normalized, row.fields.rules_choice);
+        const matchedAi = sameChoice(normalized, row.fields.ai_choice);
+        const studyOutcome: StudyOutcome = matchedRules && matchedAi
+          ? 'both_agreed'
+          : matchedRules ? 'only_rules' : matchedAi ? 'only_ai' : 'neither';
 
-      // Content-free telemetry decision rows (timing + matched_proposal, zero mail text).
-      await tx`
-        INSERT INTO telemetry.owner_decisions (decision_id, tenant_id, event_id, action, matched_proposal, decided_at)
-        VALUES
-          (${uuidv7()}, ${this.o.tenantId}, ${row.fields.rules_event_id},
-           ${matchedRules ? 'approved' : 'edited'}, ${matchedRules}, ${decidedAt}),
-          (${uuidv7()}, ${this.o.tenantId}, ${row.fields.ai_event_id},
-           ${matchedAi ? 'approved' : 'edited'}, ${matchedAi}, ${decidedAt})`;
+        const nextFields: EntryFields = {
+          ...row.fields,
+          decided_at: decidedAt.toISOString(),
+          outcome: studyOutcome,
+        };
+        await changeRecord(tx, this.o.tenantId, {
+          recordId: row.record_id,
+          baseVersionId: row.version_id,
+          content: {
+            fields: { title: 'Study entry', ...(nextFields as unknown as { [k: string]: Json }) },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: this.o.tenantId, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'study.decide',
+        });
 
-      return toCard(nextFields);
+        // Content-free telemetry decision rows (timing + matched_proposal, zero mail text).
+        await tx`
+          INSERT INTO telemetry.owner_decisions (decision_id, tenant_id, event_id, action, matched_proposal, decided_at)
+          VALUES
+            (${uuidv7()}, ${this.o.tenantId}, ${row.fields.rules_event_id},
+             ${matchedRules ? 'approved' : 'edited'}, ${matchedRules}, ${decidedAt}),
+            (${uuidv7()}, ${this.o.tenantId}, ${row.fields.ai_event_id},
+             ${matchedAi ? 'approved' : 'edited'}, ${matchedAi}, ${decidedAt})`;
+
+        const card = toCard(nextFields);
+        const envelope: IdempotencyEnvelope = { method: 'decideStudyMail', value: card };
+        await tx`
+          INSERT INTO idempotency_keys (tenant_id, key, ok, response)
+          VALUES (${this.o.tenantId}, ${idempotencyKey}, true, ${JSON.stringify(envelope)}::text::jsonb)`;
+        return { ok: true as const, value: card };
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        const extra: Record<string, unknown> = {};
+        for (const k of ['facet', 'record_id', 'kind', 'current'] as const) {
+          if (error[k] !== undefined) extra[k] = error[k];
+        }
+        const storedErr: StoredError = { status: error.status, code: error.code, message: error.message, extra };
+        const envelope: IdempotencyEnvelope = { method: 'decideStudyMail', error: storedErr };
+        await tx`
+          INSERT INTO idempotency_keys (tenant_id, key, ok, response)
+          VALUES (${this.o.tenantId}, ${idempotencyKey}, false, ${JSON.stringify(envelope)}::text::jsonb)`;
+        return { ok: false as const, error: storedErr };
+      }
     });
+
+    if (outcome.ok) return outcome.value;
+    throw new ApiError(outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
   }
 
   /** Day-30, day-60, and day-90 interim looks: summarize counts/outcomes and NEVER end the study. */
@@ -275,7 +346,7 @@ export class StudyService {
           SELECT r.id AS record_id, v.id AS version_id, v.fields
           FROM records r JOIN record_versions v ON v.id = r.current_version_id
           WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
-          FOR UPDATE OF r`
+          FOR NO KEY UPDATE OF r`
       : await tx<EntryRow[]>`
           SELECT r.id AS record_id, v.id AS version_id, v.fields
           FROM records r JOIN record_versions v ON v.id = r.current_version_id
@@ -285,10 +356,25 @@ export class StudyService {
   }
 }
 
-function normalizeChoice(c: MailChoice): MailChoice {
+function validateAndNormalizeChoice(c: unknown): MailChoice {
+  if (c === null || typeof c !== 'object' || Array.isArray(c)) {
+    throw new ApiError(422, 'invalid_params', 'Choice must be an object with tags and action');
+  }
+  const obj = c as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (key !== 'tags' && key !== 'action') {
+      throw new ApiError(422, 'invalid_params', `Unknown choice field: ${key}`);
+    }
+  }
+  if (!Array.isArray(obj.tags) || !obj.tags.every((t): t is string => typeof t === 'string')) {
+    throw new ApiError(422, 'invalid_params', 'Choice tags must be an array of strings');
+  }
+  if (obj.action !== null && (typeof obj.action !== 'string' || !ALLOWED_ACTIONS.has(obj.action))) {
+    throw new ApiError(422, 'invalid_params', 'Choice action must be keep, archive, reply, trash, or null');
+  }
   return {
-    tags: [...new Set(c.tags)].sort(),
-    action: c.action,
+    tags: [...new Set(obj.tags)].sort(),
+    action: obj.action as MailChoice['action'],
   };
 }
 

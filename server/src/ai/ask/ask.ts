@@ -14,7 +14,7 @@ import { checkLeak, type BlockLog, type HitKind } from '../leak/leak.js';
 import { CodeSpellingMemory, decodeText } from '../decode/decoder.js';
 import { DecodeMismatchService } from '../decode/mismatches.js';
 import {
-  assertZeroDataRetention, ZeroDataRetentionRequired,
+  assertZeroDataRetention, buildOpenRouterPayload, ZeroDataRetentionRequired,
   type OpenRouterTransport,
 } from './openrouter.js';
 import { buildPromptMessages, type PromptConfig } from './prompt.js';
@@ -82,7 +82,7 @@ export class AiAsker {
 
   constructor(private readonly o: AiAskerOptions) {
     this.store = new AiExchangeStore({ sql: o.sql, tenantId: o.tenantId, ...(o.keyring ? { keyring: o.keyring } : {}) });
-    this.mismatches = new DecodeMismatchService({ sql: o.sql, tenantId: o.tenantId });
+    this.mismatches = new DecodeMismatchService({ sql: o.sql, tenantId: o.tenantId, ...(o.keyring ? { keyring: o.keyring } : {}) });
     this.budgetGate = o.budgetGate ?? ALLOW_ALL_BUDGET;
     this.spellingMemory = o.spellingMemory ?? new CodeSpellingMemory();
     this.now = o.now ?? (() => new Date());
@@ -113,6 +113,11 @@ export class AiAsker {
       return { ok: false, reason: 'budget_refused', detail: budgetDecision.reason };
     }
 
+    // Fail fast before calling OpenRouter if patient mail cannot be encrypted at rest.
+    if (input.phi && !this.o.keyring) {
+      throw new Error('Keyring is required to store encrypted patient AI exchanges');
+    }
+
     // 3. Encode with fresh codes for this request. The codebook lives only in this call frame.
     const { request: encoded, codebook } = await encode(input.encodeInput, this.o.presidio, {
       now: this.now(),
@@ -122,13 +127,18 @@ export class AiAsker {
     // 4. Build fixed-order prompt (decision 241): shared opening first, mail part last.
     const messages = buildPromptMessages(input.promptConfig, encoded);
 
-    // 5. C3 fail-closed leak check over the entire outgoing request (names, addresses, IDs).
+    // 5. C3 fail-closed leak check over the entire outgoing wire payload (model, messages, provider).
+    const wirePayload = buildOpenRouterPayload({
+      model: input.model,
+      messages,
+      zeroDataRetention: input.zeroDataRetention,
+    });
     const names = [
       ...codebook.values(),
       ...input.encodeInput.parties.flatMap((p) => p.names),
     ];
     const addresses = input.encodeInput.parties.flatMap((p) => p.addresses ?? []);
-    const leak = checkLeak(messages, { names, addresses, strict: input.phi });
+    const leak = checkLeak(wirePayload, { names, addresses, strict: input.phi });
     if (!leak.ok) {
       await this.o.blockLog.record({
         at: this.now().toISOString(),
@@ -161,7 +171,7 @@ export class AiAsker {
       return { ok: false, reason: 'malformed_answer', exchangeId };
     }
 
-    // 9. Server-side decode using the ephemeral codebook. Unmatched code -> owner card.
+    // 9. Server-side decode using the ephemeral codebook (summary + newSuggestions). Unmatched code -> owner card.
     const decodedSummary = decodeText(validated.answer.summary, codebook, this.spellingMemory);
     if (!decodedSummary.ok) {
       const mismatch = await this.mismatches.recordMismatch({
@@ -170,8 +180,25 @@ export class AiAsker {
         answer: response.content,
         unmatchedCode: decodedSummary.unmatchedCode,
         candidates: [...codebook.values()],
+        phi: input.phi,
       });
       return { ok: false, reason: 'unmatched_code', exchangeId, mismatch };
+    }
+    const decodedNewSuggestions: string[] = [];
+    for (const suggestionTag of validated.answer.newSuggestions) {
+      const decodedTag = decodeText(suggestionTag, codebook, this.spellingMemory);
+      if (!decodedTag.ok) {
+        const mismatch = await this.mismatches.recordMismatch({
+          mailId: input.mailId,
+          sent: sentSerialized,
+          answer: response.content,
+          unmatchedCode: decodedTag.unmatchedCode,
+          candidates: [...codebook.values()],
+          phi: input.phi,
+        });
+        return { ok: false, reason: 'unmatched_code', exchangeId, mismatch };
+      }
+      decodedNewSuggestions.push(decodedTag.text);
     }
 
     // 10. Return decoded suggestion; `codebook` is now out of scope and never persisted.
@@ -180,7 +207,7 @@ export class AiAsker {
       suggestion: {
         exchangeId,
         knownTags: validated.answer.knownTags,
-        newSuggestions: validated.answer.newSuggestions,
+        newSuggestions: decodedNewSuggestions,
         action: validated.answer.action,
         summary: decodedSummary.text,
         ...(typeof response.usage?.cachedTokens === 'number' ? { cachedTokens: response.usage.cachedTokens } : {}),

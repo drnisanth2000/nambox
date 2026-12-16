@@ -307,5 +307,49 @@ describe('ai/leak: review fixes', () => {
     expect(checkLeak({ t: 'Patient L i reported cough' }, shortCtx)).toEqual({ ok: false, hits: ['name'] });
     expect(checkLeak({ t: 'Clinical lipid profile normal' }, shortCtx)).toEqual({ ok: true });
   });
+
+  it('catches homoglyphs/leet/digit-split names, obfuscated addresses, IP_No/OP-No, skips substring false positives, and passes checked snapshot to send', async () => {
+    const strict: LeakContext = {
+      names: ['Meera Iyer', 'Anil'],
+      addresses: ['accounts@sunrise.example'],
+      strict: true,
+    };
+
+    // Cyrillic/Greek lookalikes in names and IDs.
+    expect(checkLeak({ t: 'Patient M\u0435era Iy\u0435r' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'U\u0422IB0001234' }, { ...strict, strict: false })).toEqual({ ok: false, hits: ['ifsc'] });
+
+    // Leet-digit and digit-interleaved names, without matching pure numbers or substrings inside unrelated words.
+    expect(checkLeak({ t: 'M33ra Iy3r' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'M1e2e3r4a' }, { names: ['Meera'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Use vanilla settings' }, { names: ['Anil'], addresses: [], strict: false })).toEqual({ ok: true });
+
+    // Obfuscated addresses with [at]/[dot] or (at)/(dot), with or without known addresses.
+    const obfAddr = checkLeak({ t: 'Write to accounts [at] sunrise [dot] example' }, strict);
+    expect(obfAddr.ok).toBe(false);
+    if (!obfAddr.ok) expect(obfAddr.hits).toEqual(expect.arrayContaining(['address', 'email']));
+    expect(checkLeak({ t: 'Write to someone (at) else (dot) example' }, { names: [], addresses: [], strict: false })).toEqual({ ok: false, hits: ['email'] });
+
+    // Short hospital IDs with underscore or hyphen before No.
+    expect(checkLeak({ t: 'IP_No: 1234' }, strict)).toEqual({ ok: false, hits: ['health_id'] });
+    expect(checkLeak({ t: 'OP-No: 42' }, strict)).toEqual({ ok: false, hits: ['health_id'] });
+
+    // sendIfClean passes a frozen checked snapshot to send so later caller mutation cannot alter what leaves.
+    const log = new InMemoryBlockLog();
+    const mutable = { fields: { subject: 'Clean subject' } };
+    let sentSubject = '';
+    const out = await sendIfClean(
+      mutable,
+      { names: ['Meera'], addresses: [], strict: false },
+      async (checked) => {
+        mutable.fields.subject = 'Meera';
+        sentSubject = checked.fields.subject;
+        return 'ok';
+      },
+      log,
+    );
+    expect(out).toEqual({ sent: true, answer: 'ok' });
+    expect(sentSubject).toBe('Clean subject');
+  });
 });
 

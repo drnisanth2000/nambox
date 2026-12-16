@@ -92,7 +92,7 @@ export class MailCleanupRunner {
         SELECT pg_try_advisory_lock(hashtextextended(${`nambox-action:${id}`}, 0)) AS ok`;
       if (!got?.ok) return null;
       try {
-        return await this.carryOut(id);
+        return await this.carryOut(id, conn);
       } finally {
         await conn`SELECT pg_advisory_unlock(hashtextextended(${`nambox-action:${id}`}, 0))`;
       }
@@ -108,16 +108,33 @@ export class MailCleanupRunner {
     });
   }
 
-  private async carryOut(id: string): Promise<keyof CleanupRunReport | null> {
+  private async carryOut(
+    id: string,
+    conn: Awaited<ReturnType<Sql['reserve']>>,
+  ): Promise<keyof CleanupRunReport | null> {
     // 1. Short tx: verify approved + kill switch off, and resolve the exact approved mail_ids.
     const prep = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const a = await this.action(tx, id);
       if (!a || a.state !== 'approved' || a.outcome !== null) return { skip: true as const };
       const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
       if (kill?.is_on) return { held: true as const };
-      const mailIds = Array.isArray(a.params.mail_ids)
+      let mailIds = Array.isArray(a.params.mail_ids)
         ? a.params.mail_ids.filter((x): x is string => typeof x === 'string')
         : [];
+      if (a.action_type === 'mail.untrash_batch') {
+        const undoesId = typeof a.params.undoes_action_id === 'string' ? a.params.undoes_action_id : null;
+        if (!undoesId || !UUID.test(undoesId)) return { skip: true as const };
+        const orig = await this.action(tx, undoesId);
+        if (!orig || orig.action_type !== 'mail.trash_batch' || orig.outcome === null) {
+          return { skip: true as const };
+        }
+        const origMailIds = new Set(
+          Array.isArray(orig.params.mail_ids)
+            ? orig.params.mail_ids.filter((x): x is string => typeof x === 'string')
+            : [],
+        );
+        mailIds = mailIds.filter((mid) => origMailIds.has(mid));
+      }
       const targets: PreparedMail[] = [];
       for (const mailId of mailIds) {
         const mail = await this.mail(tx, mailId);
@@ -134,36 +151,58 @@ export class MailCleanupRunner {
     if ('skip' in prep) return null;
     if ('held' in prep) return 'heldByKillSwitch';
 
-    // 2. Apply Gmail changes mail-by-mail outside any transaction. Re-check kill switch before each mail.
-    const receipts: PerMailReceipt[] = [];
-    let stoppedByKillSwitch = false;
-    for (const target of prep.targets) {
-      const at = this.now().toISOString();
-      if (stoppedByKillSwitch || (receipts.length > 0 && await this.isKillSwitchOn())) {
-        stoppedByKillSwitch = true;
-        receipts.push({ mail_id: target.mailId, status: 'failed', at, response: 'stopped by kill switch' });
-        continue;
+    // Acquire shared per-mail advisory locks in sorted order across Gmail writes and settlement
+    // so overlapping batches or single-mail actions cannot race on the same mail.
+    const lockedMailIds: string[] = [];
+    const uniqueSortedMailIds = [...new Set(prep.targets.map((t) => t.mailId))].sort();
+    try {
+      for (const mid of uniqueSortedMailIds) {
+        const [gotMail] = await conn<{ ok: boolean }[]>`
+          SELECT pg_try_advisory_lock(hashtextextended(${`nambox-mail:${mid}`}, 0)) AS ok`;
+        if (!gotMail?.ok) return null;
+        lockedMailIds.push(mid);
       }
-      if (!target.gmailId) {
-        receipts.push({ mail_id: target.mailId, status: 'already_gone', at, response: 'already gone' });
-        continue;
-      }
-      try {
-        if (prep.a.action_type === 'mail.trash_batch') {
-          await this.o.writer.apply(target.gmailId, { kind: 'trash' });
-        } else {
-          await this.o.writer.apply(target.gmailId, { kind: 'untrash', to: target.restoreTo });
+
+      // 2. Apply Gmail changes mail-by-mail outside any transaction. Re-check kill switch before EVERY mail.
+      const receipts: PerMailReceipt[] = [];
+      let stoppedByKillSwitch = false;
+      for (const target of prep.targets) {
+        const at = this.now().toISOString();
+        if (stoppedByKillSwitch || await this.isKillSwitchOn()) {
+          stoppedByKillSwitch = true;
+          receipts.push({ mail_id: target.mailId, status: 'failed', at, response: 'stopped by kill switch' });
+          continue;
         }
-        receipts.push({ mail_id: target.mailId, status: 'committed', at });
-      } catch (e) {
-        if (e instanceof GmailRefused && e.code === 'not_found') {
+        if (!target.gmailId) {
           receipts.push({ mail_id: target.mailId, status: 'already_gone', at, response: 'already gone' });
-        } else {
-          const response = e instanceof GmailRefused ? e.message : 'Gmail refused the change';
-          receipts.push({ mail_id: target.mailId, status: 'failed', at, response });
+          continue;
         }
+        try {
+          if (prep.a.action_type === 'mail.trash_batch') {
+            await this.o.writer.apply(target.gmailId, { kind: 'trash' });
+          } else {
+            await this.o.writer.apply(target.gmailId, { kind: 'untrash', to: target.restoreTo });
+          }
+          receipts.push({ mail_id: target.mailId, status: 'committed', at });
+        } catch (e) {
+          if (e instanceof GmailRefused && e.code === 'not_found') {
+            receipts.push({ mail_id: target.mailId, status: 'already_gone', at, response: 'already gone' });
+          } else {
+            const response = e instanceof GmailRefused ? e.message : 'Gmail refused the change';
+            receipts.push({ mail_id: target.mailId, status: 'failed', at, response });
+          }
+        }
+      }
+
+      return await this.settleBatch(id, receipts);
+    } finally {
+      for (let i = lockedMailIds.length - 1; i >= 0; i -= 1) {
+        await conn`SELECT pg_advisory_unlock(hashtextextended(${`nambox-mail:${lockedMailIds[i]}`}, 0))`.catch(() => undefined);
       }
     }
+  }
+
+  private async settleBatch(id: string, receipts: PerMailReceipt[]): Promise<keyof CleanupRunReport | null> {
 
     // 3. Short tx: record per-mail versions/audit events and settle the batch action once.
     const committedRecordIds = [...new Set(

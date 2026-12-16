@@ -115,6 +115,10 @@ async function applyWith(
       case 'untrash': {
         const dest = change.to === '[Gmail]/All Mail' ? allMail : (change.to ?? 'INBOX');
         done = await inFolder(client, trash, gmailId, async (uid) => !!(await client.messageMove(uid, dest, opts)));
+        if (done === undefined) {
+          // Idempotent retry: if a previous attempt already restored the mail before receipt save, succeed.
+          done = await inFolder(client, dest, gmailId, async () => true);
+        }
         break;
       }
       case 'delete_forever':

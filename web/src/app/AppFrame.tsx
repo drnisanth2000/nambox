@@ -3,6 +3,7 @@ import { Approvals } from '../screens/Approvals/Approvals'
 import { Cleanup } from '../screens/Cleanup/Cleanup'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Outbox } from '../screens/Outbox/Outbox'
+import { Rules } from '../screens/Rules/Rules'
 import { Placeholder } from '../screens/Placeholder'
 import { Setup } from '../screens/Setup/Setup'
 import { Today } from '../screens/Today/Today'
@@ -46,7 +47,7 @@ function Screen({ route }: { route: string }) {
     case '/cleanup':
       return <Cleanup />
     case '/rules':
-      return <Placeholder name="Rules" />
+      return <Rules />
     case '/setup':
       return <Setup />
     default:

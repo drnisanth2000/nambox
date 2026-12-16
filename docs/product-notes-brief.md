@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 126 | Owner decisions on the final 9 future profession pack rows (all "yes please", for later): 33/34 (Creator), 29 (Industry/Tile), 30–32 (Sales), 36 (Gov), 39–41 (Law), 101 (Hospital), 102 (Course), 103 (Business/Manufacturer), and 64–66 (Developer). All 226 rows in §4 are now Decided (0 Proposed, 0 Open). |
 | 2026-12-16 | 125 | Owner decisions on the 12 parked infrastructure/AI/dev rows (all "yes", kept for later): 53, 120, 122, 45–47/37, 104, 105, 20 ("MedGemma or similar"), 38, 70, 111, 143 (deferred), and 144 (deferred). Only the 9 future profession packs remain Proposed. |
 | 2026-12-16 | 124 | Owner decisions on the final 6 unparked proposals: 107 ("ok"), 108 ("ok"), 116 ("ok"), and 117 ("ok") approved; 143 (`ai-memory`, "ok differed as of now") and 144 (Pocock SOP, "differed antigravity gemini skills being used as of now") deferred/parked for later. All 205 active rows are now Decided (21 parked/deferred for later, 0 open). |
 | 2026-12-16 | 123 | Owner decisions on rows 55 ("ok"), 78 ("ok"), 84 ("ok"), 88 ("ok"), and 136 ("ok"): pack views, life-map/daily-note navigation, tag promotion, 13 facets in 3 layers, and Raycast snippets/password manager. |
@@ -464,7 +465,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-217 rows are decided by the owner, 9 are proposals awaiting your yes (all 9 future profession packs parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+226 rows are decided by the owner, 0 are proposals awaiting your yes, and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -743,15 +744,15 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
-| 33, 34 | Creator pack: ideas and media become scheduled posts; DMs, comments, fan email and brand deals share the inbox; paid-partnership label required on brand posts | Proposed | Creator studio in the first release uses part of this; Parked for later (owner, round 105) |
-| 29 | Industries set up by templates plus a few industry workers; tile retail is the first non-clinical test | Proposed | Parked for later (owner, round 105) |
-| 30, 31, 32 | Sales pack: capture, score, drip, offer, call, close; prices only from a pricing-rules engine; consent-gated voice agents | Proposed | Parked for later (owner, round 105) |
-| 36 | Gov office pack: registered letters and RTIs with deadlines and cited draft replies | Proposed | Parked for later (owner, round 105) |
-| 39, 40, 41 | Law practice pack: matter record, hearing-driven deadlines in code, conflict check, matter walls, no marketing for Indian advocates | Proposed | Parked for later (owner, round 105) |
-| 101 | Hospital: clinic pack, then a layer that connects to an existing HMIS, then a full HMIS only on proven demand | Proposed | ABDM M1–M3, FHIR R4; Parked for later (owner, round 105) |
-| 102 | Course pack: lessons as notes, checked sources, approved quizzes, SCORM/xAPI export | Proposed | Parked for later (owner, round 105) |
-| 103 | Business pack (customers, quotes, GST invoices) and Manufacturer pack (stock, batches, BOM, orders) | Proposed | Parked for later (owner, round 105) |
-| 64, 65, 66 | Developer pack: inbox items become feature cards; coding agents as adapters in their own branches; ai-memory for code, Hindsight for business | Proposed | Parked for later (owner, round 105) |
+| 33, 34 | Creator pack: ideas and media become scheduled posts; DMs, comments, fan email and brand deals share the inbox; paid-partnership label required on brand posts | Decided | Owner (round 126): "yes please" (Creator studio in the first release uses part of this; for later) |
+| 29 | Industries set up by templates plus a few industry workers; tile retail is the first non-clinical test | Decided | Owner (round 126): "yes please" (for later) |
+| 30, 31, 32 | Sales pack: capture, score, drip, offer, call, close; prices only from a pricing-rules engine; consent-gated voice agents | Decided | Owner (round 126): "yes please" (for later) |
+| 36 | Gov office pack: registered letters and RTIs with deadlines and cited draft replies | Decided | Owner (round 126): "yes please" (for later) |
+| 39, 40, 41 | Law practice pack: matter record, hearing-driven deadlines in code, conflict check, matter walls, no marketing for Indian advocates | Decided | Owner (round 126): "yes please" (for later) |
+| 101 | Hospital: clinic pack, then a layer that connects to an existing HMIS, then a full HMIS only on proven demand | Decided | Owner (round 126): "yes please" (ABDM M1–M3, FHIR R4; for later) |
+| 102 | Course pack: lessons as notes, checked sources, approved quizzes, SCORM/xAPI export | Decided | Owner (round 126): "yes please" (for later) |
+| 103 | Business pack (customers, quotes, GST invoices) and Manufacturer pack (stock, batches, BOM, orders) | Decided | Owner (round 126): "yes please" (for later) |
+| 64, 65, 66 | Developer pack: inbox items become feature cards; coding agents as adapters in their own branches; ai-memory for code, Hindsight for business | Decided | Owner (round 126): "yes please" (for later) |
 
 ## 5. Open questions, sorted
 

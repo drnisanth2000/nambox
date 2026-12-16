@@ -1,0 +1,66 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Login, type PasskeyBrowserAdapter } from './Login'
+
+afterEach(cleanup)
+
+describe('Login (A5)', () => {
+  it('signs in with a passkey when passkeys already exist', async () => {
+    const onSignedIn = vi.fn()
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/v1/auth/status') {
+        return new Response(JSON.stringify({ authenticated: false, has_passkeys: true }), { status: 200 })
+      }
+      if (url === '/api/v1/auth/login/options') {
+        return new Response(JSON.stringify({ challengeId: 'ch-1', options: { challenge: 'abc', rpId: 'nambox.example.test' } }), { status: 200 })
+      }
+      if (url === '/api/v1/auth/login/verify') {
+        return new Response(JSON.stringify({ session: { id: 's-1' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const webauthn: PasskeyBrowserAdapter = {
+      startRegistration: vi.fn(),
+      startAuthentication: vi.fn(async () => ({ id: 'cred-1', rawId: 'cred-1', type: 'public-key' as const, clientExtensionResults: {}, response: { authenticatorData: '', clientDataJSON: '', signature: '' } })),
+    }
+
+    render(<Login onSignedIn={onSignedIn} fetchImpl={fetchMock} webauthn={webauthn} />)
+    const btn = await screen.findByRole('button', { name: 'Sign in with passkey' })
+    fireEvent.click(btn)
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1))
+    expect(webauthn.startAuthentication).toHaveBeenCalledTimes(1)
+  })
+
+  it('registers the first passkey during bootstrap when no passkeys exist', async () => {
+    const onSignedIn = vi.fn()
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/v1/auth/status') {
+        return new Response(JSON.stringify({ authenticated: false, has_passkeys: false }), { status: 200 })
+      }
+      if (url === '/api/v1/auth/register/options') {
+        return new Response(JSON.stringify({ challengeId: 'ch-2', options: { challenge: 'xyz', rp: { name: 'NamBox', id: 'nambox.example.test' }, user: { id: 'u', name: 'owner', displayName: 'owner' }, pubKeyCredParams: [] } }), { status: 200 })
+      }
+      if (url === '/api/v1/auth/register/verify') {
+        return new Response(JSON.stringify({ device: { id: 'd-1' }, session: { id: 's-2' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const webauthn: PasskeyBrowserAdapter = {
+      startRegistration: vi.fn(async () => ({ id: 'cred-2', rawId: 'cred-2', type: 'public-key' as const, clientExtensionResults: {}, response: { attestationObject: '', clientDataJSON: '' } })),
+      startAuthentication: vi.fn(),
+    }
+
+    render(<Login onSignedIn={onSignedIn} fetchImpl={fetchMock} webauthn={webauthn} />)
+    const btn = await screen.findByRole('button', { name: 'Set up passkey' })
+    fireEvent.click(btn)
+
+    await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1))
+    expect(webauthn.startRegistration).toHaveBeenCalledTimes(1)
+  })
+})

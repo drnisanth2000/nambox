@@ -506,11 +506,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.post('/helper/jobs/claim', async (c) => {
     if (!deps.devices) return notBuiltResponse(c);
     await requireHelperAccess(c);
-    await readJsonObject(c);
     const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
     if (!device) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
     }
+    await readJsonObject(c);
     const job = await deps.devices.claimNextJob(device.id);
     return c.json({ job });
   });
@@ -518,11 +518,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.post('/helper/jobs/:id/result', async (c) => {
     if (!deps.devices) return notBuiltResponse(c);
     await requireHelperAccess(c);
-    const body = await readJsonObject(c);
     const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
     if (!device) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
     }
+    const body = await readJsonObject(c);
     if (typeof body.ok !== 'boolean') {
       throw new DeviceAuthError(400, 'invalid_params', 'Job result must include ok: true or false');
     }

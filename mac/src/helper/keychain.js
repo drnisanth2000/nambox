@@ -24,6 +24,10 @@ function isNotFoundError(err) {
 
 function defaultRunSecurity(file, args, stdinText) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (val) => { if (!settled) { settled = true; resolve(val); } };
+    const finishReject = (err) => { if (!settled) { settled = true; reject(err); } };
+
     const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
@@ -31,15 +35,16 @@ function defaultRunSecurity(file, args, stdinText) {
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', reject);
+    child.stdin.on('error', () => {});
+    child.on('error', finishReject);
     child.on('close', (code) => {
       if (code === 0) {
-        resolve({ stdout, stderr });
+        finishResolve({ stdout, stderr });
       } else {
         const err = new Error(`Keychain command exited with code ${code}`);
         err.code = code;
         err.stderr = stderr;
-        reject(err);
+        finishReject(err);
       }
     });
     if (stdinText !== undefined) {
@@ -55,6 +60,9 @@ function sanitizeSecurityError(action, err) {
 }
 
 function quoteInteractiveArg(value) {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error('Keychain argument contains forbidden control characters');
+  }
   return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
 }
 
@@ -76,7 +84,9 @@ export class MacKeychain {
    * }} [opts]
    */
   constructor(opts = {}) {
-    this.service = opts.service ?? KEYCHAIN_SERVICE;
+    const service = opts.service ?? KEYCHAIN_SERVICE;
+    assertValidAccount(service);
+    this.service = service;
     this.execFile = opts.execFile ?? defaultRunSecurity;
   }
 
@@ -98,10 +108,15 @@ export class MacKeychain {
       hexSecret,
     ].join(' ') + '\n';
 
+    let result;
     try {
-      await this.execFile(SECURITY_BIN, ['-i'], command);
+      result = await this.execFile(SECURITY_BIN, ['-i'], command);
     } catch (err) {
       throw sanitizeSecurityError('save', err);
+    }
+    // `security -i` exits 0 at EOF even when a subcommand fails and prints to stderr.
+    if (result && typeof result.stderr === 'string' && result.stderr.trim().length > 0) {
+      throw sanitizeSecurityError('save', { code: 'stderr' });
     }
   }
 

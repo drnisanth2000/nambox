@@ -159,10 +159,28 @@ describe('Cleanup', () => {
 
   it('surfaces an error and keeps mails ticked when provider execution fails', async () => {
     const api = await renderCleanup()
-    const origApprove = api.approveAction.bind(api)
-    vi.spyOn(api, 'approveAction').mockImplementation(async (id, hash, key) => {
-      const result = await origApprove(id, hash, key)
-      return { ...result, outcome: 'failed' }
+    vi.spyOn(api, 'approveAction').mockImplementation(async (id, hash) => {
+      const waiting = await api.listActionProposals({ include: 'waiting' })
+      const proposal = waiting.find((a) => a.id === id)
+      return {
+        ...(proposal ?? {
+          id,
+          action_type: 'mail.trash_batch' as const,
+          params: { mail_ids: ['mail-1', 'mail-2', 'mail-3'] },
+          action_hash: hash,
+          origin: 'owner' as const,
+          on_behalf_of: null,
+          rationale: 'Clean up',
+          expires_at: '2026-12-15T09:00:00Z',
+          about_record_id: null,
+          created_at: '2026-12-14T09:00:00Z',
+          owner_note: null,
+        }),
+        state: 'approved',
+        decided_at: '2026-12-14T09:00:00Z',
+        outcome: 'failed',
+        receipt: { error: 'provider_failed' },
+      }
     })
 
     const expectedHash = await actionHash('mail.trash_batch', { mail_ids: ['mail-1', 'mail-2', 'mail-3'] })

@@ -14,6 +14,7 @@ import { changeRecord, createRecord, type VersionContent } from '../db/records.j
 import { withTenant } from '../db/tenant.js';
 
 export const DEFAULT_BUDGET_LIMIT_USD = 50;
+export const MAX_BUDGET_LIMIT_USD = 1_000_000;
 export const BUDGET_WARN_AT = 0.8;
 
 const STATE_KIND = 'ai_budget_state';
@@ -38,6 +39,7 @@ export interface QueuedAiCall {
   mail_id: string;
   model: string;
   attempt: number;
+  cost_usd: number;
   queued_at: string;
 }
 
@@ -137,8 +139,8 @@ export class BudgetService {
   async changeBudgetLimit(budget: BudgetName, limitUsd: number, idempotencyKey: string): Promise<Budgets> {
     return this._idempotent(idempotencyKey, 'changeBudgetLimit', async (tx) => {
       assertBudgetName(budget);
-      if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || roundUsd(limitUsd) <= 0) {
-        throw new ApiError(422, 'invalid_params', 'Budget limit must be greater than zero');
+      if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || roundUsd(limitUsd) <= 0 || roundUsd(limitUsd) > MAX_BUDGET_LIMIT_USD) {
+        throw new ApiError(422, 'invalid_params', `Budget limit must be greater than zero and at most ${MAX_BUDGET_LIMIT_USD}`);
       }
       const row = await this.load(tx, true);
       const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now()))).fields;
@@ -180,8 +182,13 @@ export class BudgetService {
       const target = fields[budget];
       const nowIso = this.now().toISOString();
       if (keys[0] === 'spend_more_usd' && 'spend_more_usd' in answer) {
-        if (typeof answer.spend_more_usd !== 'number' || !Number.isFinite(answer.spend_more_usd) || roundUsd(answer.spend_more_usd) <= 0) {
-          throw new ApiError(422, 'invalid_params', 'Additional budget amount must be greater than zero');
+        if (
+          typeof answer.spend_more_usd !== 'number'
+          || !Number.isFinite(answer.spend_more_usd)
+          || roundUsd(answer.spend_more_usd) <= 0
+          || roundUsd(target.limit_usd + roundUsd(answer.spend_more_usd)) > MAX_BUDGET_LIMIT_USD
+        ) {
+          throw new ApiError(422, 'invalid_params', `Additional budget amount must be greater than zero and keep limit at most ${MAX_BUDGET_LIMIT_USD}`);
         }
         target.limit_usd = roundUsd(target.limit_usd + roundUsd(answer.spend_more_usd));
         target.declined_until_month = null;
@@ -255,9 +262,22 @@ export class BudgetService {
               reason: 'budget_declined',
               recorded_at: nowIso,
             });
+            await this.save(tx, row, fields, 'budget.pause', SYSTEM);
+            return { allowed: false, warning: this.isWarning(target), paused: true };
           }
+          // Ordinary calls arriving during a paused month stay queued for next month's rollover.
+          const queuedId = uuidv7();
+          fields.queued_calls.push({
+            id: queuedId,
+            budget: input.budget,
+            mail_id: input.mailId,
+            model: input.model,
+            attempt: input.attempt ?? 1,
+            cost_usd: roundUsd(input.costUsd),
+            queued_at: nowIso,
+          });
           await this.save(tx, row, fields, 'budget.pause', SYSTEM);
-          return { allowed: false, warning: this.isWarning(target), paused: true };
+          return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId };
         }
 
         if (!fields.questions.some((q) => q.budget === input.budget)) {
@@ -270,6 +290,7 @@ export class BudgetService {
           mail_id: input.mailId,
           model: input.model,
           attempt: input.attempt ?? 1,
+          cost_usd: roundUsd(input.costUsd),
           queued_at: nowIso,
         });
         await this.save(tx, row, fields, 'budget.pause', SYSTEM);
@@ -291,79 +312,107 @@ export class BudgetService {
 
   /**
    * Drains queued paused calls one-by-one in arrival order when their budget is unpaused (e.g. at
-   * month start or after the owner adds budget). Removes each call only after `runCall(call)`
-   * succeeds and stops draining a budget if it re-pauses. Any study call still unsent at or after
-   * `studyEnd` is recorded as a protocol deviation instead of running.
+   * month start or after the owner adds budget). Atomically claims and charges each call before
+   * running `runCall(call)` so concurrent drains cannot double-run or overspend, and re-queues/refunds
+   * if `runCall` throws. Any study call still unsent at or after `studyEnd` is recorded as a protocol
+   * deviation instead of running.
    */
   async drainPausedCalls(runCall: (call: QueuedAiCall) => Promise<void>): Promise<{
     ran: QueuedAiCall[];
     deviations: ProtocolDeviation[];
   }> {
-    const newDeviations = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      const row = await this.load(tx, true);
-      const rolled = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now())));
-      const fields = rolled.fields;
-      const now = this.now();
-      const nowIso = now.toISOString();
-      const studyEnded = this.o.studyEnd !== undefined && now.getTime() >= this.o.studyEnd.getTime();
-
-      const keepQueued: QueuedAiCall[] = [];
-      const deviations: ProtocolDeviation[] = [];
-      for (const call of fields.queued_calls) {
-        if (call.budget === 'study' && studyEnded) {
-          const dev: ProtocolDeviation = {
-            id: uuidv7(),
-            mail_id: call.mail_id,
-            reason: 'study_window_ended',
-            recorded_at: nowIso,
-          };
-          fields.protocol_deviations.push(dev);
-          deviations.push(dev);
-        } else {
-          keepQueued.push(call);
-        }
-      }
-
-      if (deviations.length > 0 || (row && rolled.changed)) {
-        fields.queued_calls = keepQueued;
-        await this.save(tx, row, fields, 'budget.drain', SYSTEM);
-      }
-      return deviations;
-    });
-
+    const allDeviations: ProtocolDeviation[] = [];
     const ran: QueuedAiCall[] = [];
+
     for (;;) {
-      const nextCall = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-        const row = await this.load(tx);
-        if (!row) return null;
-        const fields = row.fields;
-        const now = this.now();
-        const studyEnded = this.o.studyEnd !== undefined && now.getTime() >= this.o.studyEnd.getTime();
-        for (const call of fields.queued_calls) {
-          if (call.budget === 'study' && studyEnded) continue;
-          const b = fields[call.budget];
-          if (!b.paused && b.spent_usd < b.limit_usd) return call;
-        }
-        return null;
-      });
-      if (!nextCall) break;
-
-      await runCall(nextCall);
-      ran.push(nextCall);
-
-      await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const step = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
         const row = await this.load(tx, true);
-        if (!row) return;
-        const fields = structuredClone(row.fields);
-        const beforeLen = fields.queued_calls.length;
-        fields.queued_calls = fields.queued_calls.filter((c) => c.id !== nextCall.id);
-        if (fields.queued_calls.length !== beforeLen) {
+        if (!row) return { nextCall: null as QueuedAiCall | null, deviations: [] as ProtocolDeviation[] };
+        const rolled = this.applyMonthRollover(row.fields);
+        const fields = rolled.fields;
+        const now = this.now();
+        const nowIso = now.toISOString();
+        const studyEnded = this.o.studyEnd !== undefined && now.getTime() >= this.o.studyEnd.getTime();
+
+        const deviations: ProtocolDeviation[] = [];
+        if (studyEnded) {
+          const keepQueued: QueuedAiCall[] = [];
+          for (const call of fields.queued_calls) {
+            if (call.budget === 'study') {
+              const dev: ProtocolDeviation = {
+                id: uuidv7(),
+                mail_id: call.mail_id,
+                reason: 'study_window_ended',
+                recorded_at: nowIso,
+              };
+              fields.protocol_deviations.push(dev);
+              deviations.push(dev);
+            } else {
+              keepQueued.push(call);
+            }
+          }
+          fields.queued_calls = keepQueued;
+        }
+
+        let claimed: QueuedAiCall | null = null;
+        for (let i = 0; i < fields.queued_calls.length; i += 1) {
+          const call = fields.queued_calls[i]!;
+          const b = fields[call.budget];
+          const cost = typeof call.cost_usd === 'number' && Number.isFinite(call.cost_usd) ? call.cost_usd : 0;
+          if (b.paused || b.spent_usd >= b.limit_usd) continue;
+          if (roundUsd(b.spent_usd + cost) > b.limit_usd) {
+            b.paused = true;
+            if (b.declined_until_month !== fields.month && !fields.questions.some((q) => q.budget === call.budget)) {
+              fields.questions.push({ budget: call.budget, asked_at: nowIso });
+            }
+            continue;
+          }
+          // Atomically claim the call and charge its cost before releasing the lock.
+          fields.queued_calls.splice(i, 1);
+          b.spent_usd = roundUsd(b.spent_usd + cost);
+          if (b.spent_usd >= b.limit_usd) {
+            b.paused = true;
+            if (b.declined_until_month !== fields.month && !fields.questions.some((q) => q.budget === call.budget)) {
+              fields.questions.push({ budget: call.budget, asked_at: nowIso });
+            }
+          }
+          claimed = call;
+          break;
+        }
+
+        if (claimed || deviations.length > 0 || rolled.changed) {
           await this.save(tx, row, fields, 'budget.drain', SYSTEM);
         }
+        return { nextCall: claimed, deviations };
       });
+
+      allDeviations.push(...step.deviations);
+      if (!step.nextCall) break;
+
+      try {
+        await runCall(step.nextCall);
+        ran.push(step.nextCall);
+      } catch (err) {
+        // Restore the claimed call and refund its cost so a transient failure is not lost.
+        const failed = step.nextCall;
+        await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+          const row = await this.load(tx, true);
+          if (!row) return;
+          const fields = structuredClone(row.fields);
+          const b = fields[failed.budget];
+          const cost = typeof failed.cost_usd === 'number' && Number.isFinite(failed.cost_usd) ? failed.cost_usd : 0;
+          b.spent_usd = Math.max(0, roundUsd(b.spent_usd - cost));
+          if (b.spent_usd < b.limit_usd && b.declined_until_month !== fields.month) {
+            b.paused = false;
+          }
+          fields.queued_calls.unshift(failed);
+          await this.save(tx, row, fields, 'budget.drain_rollback', SYSTEM);
+        });
+        throw err;
+      }
     }
 
-    return { ran, deviations: newDeviations };
+    return { ran, deviations: allDeviations };
   }
 
   /** Lists recorded protocol deviations (skipped or expired study calls). */

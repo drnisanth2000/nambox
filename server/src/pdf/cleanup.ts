@@ -125,7 +125,7 @@ export async function proposeFolderCleanup(
     action_proposal_id: string;
     saved_path: string;
   }[]>`
-    SELECT f.action_proposal_id, f.receipt->>'path' AS saved_path
+    SELECT f.action_proposal_id, ltrim(replace(f.receipt->>'path', '\', '/'), '/') AS saved_path
       FROM helper_jobs f
      WHERE f.action_type = 'pdf.file'
        AND f.state = 'succeeded'
@@ -136,13 +136,21 @@ export async function proposeFolderCleanup(
            FROM helper_jobs c
           WHERE c.action_type = 'file.cleanup'
             AND c.state = 'succeeded'
-            AND c.created_at > f.created_at
             AND (
-              (c.receipt->'removed') ? (f.receipt->>'path')
-              OR (c.receipt->'missing') ? (f.receipt->>'path')
+              COALESCE(c.completed_at, c.created_at) > COALESCE(f.completed_at, f.created_at)
+              OR (
+                COALESCE(c.completed_at, c.created_at) = COALESCE(f.completed_at, f.created_at)
+                AND c.id > f.id
+              )
+            )
+            AND (
+              (jsonb_typeof(c.receipt->'removed') = 'array'
+                AND (c.receipt->'removed') ? ltrim(replace(f.receipt->>'path', '\', '/'), '/'))
+              OR (jsonb_typeof(c.receipt->'missing') = 'array'
+                AND (c.receipt->'missing') ? ltrim(replace(f.receipt->>'path', '\', '/'), '/'))
             )
        )
-     ORDER BY f.created_at ASC, f.id ASC
+     ORDER BY COALESCE(f.completed_at, f.created_at) DESC, f.id DESC
   `);
 
   const diskSet = opts.diskFiles
@@ -154,7 +162,7 @@ export async function proposeFolderCleanup(
   const candidates: CleanupCandidate[] = [];
 
   for (const row of filedRows) {
-    const savedPath = row.saved_path.replaceAll('\\', '/').replace(/^\/+/, '');
+    const savedPath = row.saved_path;
     if (!savedPath.startsWith(folderPrefix)) continue;
     // Stay directly inside this folder (no accidental nested subfolder sweep)
     const relative = savedPath.slice(folderPrefix.length);
@@ -174,6 +182,8 @@ export async function proposeFolderCleanup(
       financial_year_start: indianFinancialYearStart(parsed.year, parsed.month),
     });
   }
+
+  candidates.sort((a, b) => a.path.localeCompare(b.path));
 
   if (candidates.length === 0) {
     return { proposal: null, candidates: [] };

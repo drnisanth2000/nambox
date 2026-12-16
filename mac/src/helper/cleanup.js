@@ -1,8 +1,9 @@
 // D5: Mac helper executor for approved `file.cleanup` jobs.
 // Deletes ONLY the exact files listed in the approved proposal (each carrying its
 // `filed_by_action_id`) inside the approved folder beneath `rootDir`.
-// Validates all entries upfront, resolves symlinks via realpath + lstat, and never
-// silently mutates filenames.
+// Walks directory segments with lstat (blocking internal and external symlinks),
+// checks exact on-disk casing via readdir (APFS safety), runs two-pass lstat before
+// deleting any file, and never silently mutates filenames.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { normalizeFilingFolder } from './filing.js';
@@ -57,7 +58,8 @@ export function createFolderCleanupHandler(deps) {
       throw new Error('Clean-up job must list at least one approved file');
     }
 
-    // Validate EVERY entry upfront before touching the filesystem.
+    // Validate EVERY entry upfront (and reject duplicates) before touching the filesystem.
+    const seen = new Set();
     const validatedNames = [];
     for (const entry of params.files) {
       if (
@@ -68,40 +70,58 @@ export function createFolderCleanupHandler(deps) {
       ) {
         throw new Error('Every clean-up entry must name the NamBox filing action that created it');
       }
-      validatedNames.push(assertExactApprovedFileName(entry.path));
+      const exactName = assertExactApprovedFileName(entry.path);
+      if (seen.has(exactName)) {
+        throw new Error('Clean-up job contains duplicate file paths');
+      }
+      seen.add(exactName);
+      validatedNames.push(exactName);
     }
 
     const rootReal = await fs.realpath(path.resolve(deps.rootDir));
-    const targetLexical = path.resolve(rootReal, safeFolder);
-    if (targetLexical !== rootReal && !targetLexical.startsWith(rootReal + path.sep)) {
-      throw new Error('Clean-up folder escapes the configured root');
-    }
-
-    let targetReal;
-    try {
-      targetReal = await fs.realpath(targetLexical);
-    } catch (err) {
-      if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
-        return {
-          ok: true,
-          receipt: {
-            folder: safeFolder,
-            removed: [],
-            missing: validatedNames.map((n) => `${safeFolder}/${n}`),
-          },
-        };
+    // Walk each directory segment with lstat so neither internal nor external symlinks are followed.
+    let current = rootReal;
+    for (const seg of safeFolder.split('/')) {
+      current = path.join(current, seg);
+      let segStat;
+      try {
+        segStat = await fs.lstat(current);
+      } catch (err) {
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+          return {
+            ok: true,
+            receipt: {
+              folder: safeFolder,
+              removed: [],
+              missing: validatedNames.map((n) => `${safeFolder}/${n}`),
+            },
+          };
+        }
+        throw err;
       }
-      throw err;
+      if (segStat.isSymbolicLink() || !segStat.isDirectory()) {
+        throw new Error('Clean-up folder contains a symlink or non-directory segment');
+      }
     }
 
-    if (targetReal !== rootReal && !targetReal.startsWith(rootReal + path.sep)) {
-      throw new Error('Clean-up folder symlink escapes the configured root');
+    const targetReal = await fs.realpath(current);
+    if (!targetReal.startsWith(rootReal + path.sep)) {
+      throw new Error('Clean-up folder must sit strictly inside the configured root');
     }
 
-    const removed = [];
+    // Exact on-disk filename set prevents case-insensitive APFS mismatch deletion.
+    const exactDiskEntries = new Set(await fs.readdir(targetReal));
+
+    // Pass 1: lstat EVERY target upfront so a symlink/non-file rejects before ANY file is deleted.
+    /** @type {Array<{ safeName: string, fullPath: string }>} */
+    const toRemove = [];
     const missing = [];
 
     for (const safeName of validatedNames) {
+      if (!exactDiskEntries.has(safeName)) {
+        missing.push(`${safeFolder}/${safeName}`);
+        continue;
+      }
       const fullPath = path.resolve(targetReal, safeName);
       if (!fullPath.startsWith(targetReal + path.sep)) {
         throw new Error('Clean-up file path escapes the approved folder');
@@ -119,8 +139,22 @@ export function createFolderCleanupHandler(deps) {
       if (st.isSymbolicLink() || !st.isFile()) {
         throw new Error('Clean-up target is not a regular file');
       }
-      await removeFile(fullPath);
-      removed.push(`${safeFolder}/${safeName}`);
+      toRemove.push({ safeName, fullPath });
+    }
+
+    // Pass 2: remove only verified regular files, treating concurrent ENOENT as missing.
+    const removed = [];
+    for (const { safeName, fullPath } of toRemove) {
+      try {
+        await removeFile(fullPath);
+        removed.push(`${safeFolder}/${safeName}`);
+      } catch (err) {
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+          missing.push(`${safeFolder}/${safeName}`);
+        } else {
+          throw err;
+        }
+      }
     }
 
     return { ok: true, receipt: { folder: safeFolder, removed, missing } };

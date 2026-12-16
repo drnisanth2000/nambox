@@ -3,8 +3,8 @@
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
 import { Hono, type Context } from 'hono';
 import type {
-  ActionType, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi, ProposalIntent, RecordQuery,
-  RefusalReason, RuleInput, RulePatch, SetupInput,
+  ActionType, BudgetAnswer, BudgetName, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi,
+  ProposalIntent, RecordQuery, RefusalReason, RuleInput, RulePatch, SetupInput,
 } from '../../../web/src/api/contract.js';
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
@@ -12,6 +12,7 @@ import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
+import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
 
 export type ApiMethodName = (typeof API_METHODS)[number];
@@ -122,6 +123,7 @@ export interface ApiRouterDeps {
   decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
   rules?: Pick<RulesService, 'listRules' | 'createRule' | 'editRule' | 'removeRule'>;
   study?: Pick<StudyService, 'getStudyCard' | 'decideStudyMail'>;
+  budgets?: Pick<BudgetService, 'getBudgets' | 'changeBudgetLimit' | 'answerBudgetQuestion'>;
 }
 
 /**
@@ -349,9 +351,21 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const body = await readJsonObject(c);
     return c.json(await deps.decode.resolveDecodeMismatch(c.req.param('id'), body as unknown as DecodeResolution, idempotencyKey(c)));
   });
-  api.get('/budgets', notBuiltResponse);
-  api.post('/budgets/:budget/limit', notBuiltResponse);
-  api.post('/budgets/:budget/answer', notBuiltResponse);
+  api.get('/budgets', async (c) => {
+    if (!deps.budgets) return notBuiltResponse(c);
+    return c.json(await deps.budgets.getBudgets());
+  });
+  api.post('/budgets/:budget/limit', async (c) => {
+    if (!deps.budgets) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const limitUsd = typeof body.limit_usd === 'number' ? body.limit_usd : Number.NaN;
+    return c.json(await deps.budgets.changeBudgetLimit(c.req.param('budget') as BudgetName, limitUsd, idempotencyKey(c)));
+  });
+  api.post('/budgets/:budget/answer', async (c) => {
+    if (!deps.budgets) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.budgets.answerBudgetQuestion(c.req.param('budget') as BudgetName, body as unknown as BudgetAnswer, idempotencyKey(c)));
+  });
   api.get('/devices', notBuiltResponse);
   api.post('/devices/:id/revoke', notBuiltResponse);
   api.post('/records/:id/tags', notBuiltResponse);

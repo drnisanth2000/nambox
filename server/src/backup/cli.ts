@@ -1,5 +1,6 @@
 // F3: CLI used by deploy/backup.sh and deploy/restore-check.sh.
 // All keys and database URLs come from environment variables so secrets never appear in CLI args.
+import { realpathSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
@@ -39,10 +40,14 @@ function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
   if (backend === 'oci') {
     const bucketName = env.NAMBOX_OCI_BUCKET;
     if (!bucketName) throw new Error('NAMBOX_OCI_BUCKET is required when NAMBOX_BACKUP_STORAGE=oci');
-    const authRaw = env.NAMBOX_OCI_AUTH;
-    const auth = authRaw === 'instance_principal' || authRaw === 'api_key' || authRaw === 'security_token'
-      ? authRaw
-      : undefined;
+    const authRaw = env.NAMBOX_OCI_AUTH?.trim();
+    let auth: 'instance_principal' | 'api_key' | 'security_token' | undefined;
+    if (authRaw) {
+      if (authRaw !== 'instance_principal' && authRaw !== 'api_key' && authRaw !== 'security_token') {
+        throw new Error(`invalid NAMBOX_OCI_AUTH: ${authRaw}`);
+      }
+      auth = authRaw;
+    }
     return new OciCliBackupStorage({
       bucketName,
       ...(env.NAMBOX_OCI_NAMESPACE ? { namespace: env.NAMBOX_OCI_NAMESPACE } : {}),
@@ -63,6 +68,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const keyring = backupKeyringFromEnv();
       const storage = storageFromEnv();
       const plaintext = await readFile(inputPath);
+      if (plaintext.length === 0) {
+        throw new Error('refusing to upload empty backup dump');
+      }
       const uploadedKeys: string[] = [];
 
       const nightlyKey = backupObjectKey('nightly', now);
@@ -90,8 +98,13 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       const outputPath = readFlag(args, '--output');
       if (!outputPath) throw new Error('--output is required');
       const tierRaw = readFlag(args, '--tier');
-      const tier: BackupTier | undefined =
-        tierRaw === 'nightly' || tierRaw === 'weekly' ? tierRaw : undefined;
+      let tier: BackupTier | undefined;
+      if (tierRaw !== undefined) {
+        if (tierRaw !== 'nightly' && tierRaw !== 'weekly') {
+          throw new Error(`invalid --tier: ${tierRaw} (expected nightly or weekly)`);
+        }
+        tier = tierRaw;
+      }
       const keyring = backupKeyringFromEnv();
       const storage = storageFromEnv();
       const latest = pickLatestBackup(await storage.list(), tier);
@@ -114,6 +127,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       try {
         const expected = await collectTableRowCounts(sourceSql);
         const actual = await collectTableRowCounts(scratchSql);
+        if (Object.keys(actual).length === 0) {
+          throw new Error('scratch database contains 0 tables (failing closed)');
+        }
         const mismatches = diffTableRowCounts(expected, actual);
         if (mismatches.length > 0) {
           console.error(JSON.stringify({ ok: false, mismatches }));
@@ -138,7 +154,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main().catch((err: unknown) => {
     console.error(err instanceof Error ? err.message : String(err));
     process.exit(1);

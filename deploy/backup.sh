@@ -5,18 +5,23 @@
 set -euo pipefail
 umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="${NAMBOX_COMPOSE_FILE:-$SCRIPT_DIR/compose.yml}"
-SERVER_DIR="${NAMBOX_SERVER_DIR:-$REPO_ROOT/server}"
-BACKUP_CLI="${NAMBOX_BACKUP_CLI:-$SERVER_DIR/dist/server/src/backup/cli.js}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
-if [[ -n "${NAMBOX_ENV_FILE:-}" && -f "${NAMBOX_ENV_FILE}" ]]; then
+if [[ -n "${NAMBOX_ENV_FILE:-}" ]]; then
+  if [[ ! -r "${NAMBOX_ENV_FILE}" ]]; then
+    echo "error: NAMBOX_ENV_FILE is not readable: ${NAMBOX_ENV_FILE}" >&2
+    exit 1
+  fi
   set -a
   # shellcheck disable=SC1090
   source "${NAMBOX_ENV_FILE}"
   set +a
 fi
+
+COMPOSE_FILE="${NAMBOX_COMPOSE_FILE:-$SCRIPT_DIR/compose.yml}"
+SERVER_DIR="${NAMBOX_SERVER_DIR:-$REPO_ROOT/server}"
+BACKUP_CLI="${NAMBOX_BACKUP_CLI:-$SERVER_DIR/dist/server/src/backup/cli.js}"
 
 POSTGRES_USER="${POSTGRES_USER:-postgres}"
 POSTGRES_DB="${POSTGRES_DB:-nambox}"
@@ -36,6 +41,8 @@ cleanup() {
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 DUMP_FILE="$WORK_DIR/nambox.sql"
 

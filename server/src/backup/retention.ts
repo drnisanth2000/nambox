@@ -61,7 +61,8 @@ export function isWeeklyBackupDay(at: Date, weeklyDayUtc = 0): boolean {
 }
 
 function backupSortTime(obj: BackupObject): number {
-  return parseBackupObjectKey(obj.key)?.createdAt.getTime() ?? obj.createdAt.getTime();
+  const t = parseBackupObjectKey(obj.key)?.createdAt.getTime() ?? obj.createdAt.getTime();
+  return Number.isFinite(t) ? t : 0;
 }
 
 function compareNewestFirst(a: BackupObject, b: BackupObject): number {

@@ -2,7 +2,8 @@
 // Tests use InMemoryBackupStorage or LocalDirBackupStorage; production uses OciCliBackupStorage
 // (Oracle Cloud Infrastructure CLI with instance principals or configured credentials).
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -80,8 +81,16 @@ export class LocalDirBackupStorage implements BackupStorage {
   async put(key: string, data: Buffer): Promise<void> {
     assertSafeBackupKey(key);
     const target = this.#resolveKey(key);
-    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-    await writeFile(target, data, { mode: 0o600 });
+    const dir = dirname(target);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tmp = join(dir, `.tmp-${randomBytes(8).toString('hex')}`);
+    try {
+      await writeFile(tmp, data, { mode: 0o600 });
+      await rename(tmp, target);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      throw err;
+    }
   }
 
   async get(key: string): Promise<Buffer> {
@@ -154,14 +163,14 @@ export class OciCliBackupStorage implements BackupStorage {
   readonly #prefix: string;
 
   constructor(private readonly options: OciCliStorageOptions) {
-    if (!/^[A-Za-z0-9._-]+$/.test(options.bucketName)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(options.bucketName)) {
       throw new Error('invalid Oracle Object Storage bucket name');
     }
-    if (options.namespace && !/^[A-Za-z0-9._-]+$/.test(options.namespace)) {
+    if (options.namespace && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(options.namespace)) {
       throw new Error('invalid Oracle Object Storage namespace');
     }
     this.#prefix = options.prefix ? options.prefix.replace(/^\/+|\/+$/g, '') : '';
-    if (this.#prefix && !/^[A-Za-z0-9/_-]+$/.test(this.#prefix)) {
+    if (this.#prefix && !/^[A-Za-z0-9][A-Za-z0-9/_-]*$/.test(this.#prefix)) {
       throw new Error('invalid Oracle Object Storage key prefix');
     }
     this.#ociBin = options.ociBin ?? 'oci';
@@ -203,6 +212,9 @@ export class OciCliBackupStorage implements BackupStorage {
   }
 
   async list(prefix = ''): Promise<BackupObject[]> {
+    if (prefix && !/^[A-Za-z0-9][A-Za-z0-9/_.-]*$/.test(prefix)) {
+      throw new Error('invalid Oracle Object Storage list prefix');
+    }
     const fullPrefix = this.#remoteName(prefix);
     const args = [
       'os', 'object', 'list',

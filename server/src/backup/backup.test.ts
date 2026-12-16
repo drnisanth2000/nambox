@@ -427,4 +427,44 @@ describe('encrypted backups and weekly restore test (F3)', () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('rejects empty dumps, live-DB restore clobbering, leading-hyphen OCI args, and invalid dates safely', async () => {
+    const { LocalPgCommandRunner, pgEnvFromUrl } = await import('./postgres.js');
+    const { OciCliBackupStorage } = await import('./storage.js');
+
+    const storage = new InMemoryBackupStorage();
+    await expect(
+      runBackup({
+        dump: async () => Buffer.alloc(0),
+        storage,
+        keyring: new Keyring([keyV1]),
+      }),
+    ).rejects.toThrow(/empty backup dump/);
+    expect(await storage.list()).toEqual([]);
+
+    const sameUrl = 'postgres://user:pass@localhost:5432/nambox?sslmode=require';
+    expect(pgEnvFromUrl(sameUrl).PGSSLMODE).toBe('require');
+    const runnerSame = new LocalPgCommandRunner({ sourceUrl: sameUrl, scratchUrl: sameUrl });
+    await expect(runnerSame.restore(Buffer.from('SELECT 1;'))).rejects.toThrow(/live source database/);
+
+    const runnerSys = new LocalPgCommandRunner({
+      sourceUrl: sameUrl,
+      scratchUrl: 'postgres://user:pass@localhost:5432/postgres',
+    });
+    await expect(runnerSys.restore(Buffer.from('SELECT 1;'))).rejects.toThrow(/system postgres database/);
+
+    expect(() => new OciCliBackupStorage({ bucketName: '--auth' })).toThrow(/bucket name/);
+    expect(() => new OciCliBackupStorage({ bucketName: 'nambox', namespace: '-ns' })).toThrow(/namespace/);
+    expect(() => new OciCliBackupStorage({ bucketName: 'nambox', prefix: '-p' })).toThrow(/prefix/);
+    const oci = new OciCliBackupStorage({ bucketName: 'nambox' });
+    await expect(oci.list('--evil')).rejects.toThrow(/list prefix/);
+
+    // Invalid Date on a generic-key backup object sorts deterministically without NaN.
+    const plan = planRetention([
+      { key: 'nightly/custom-a.pgdump.enc', sizeBytes: 10, createdAt: new Date('invalid') },
+      { key: 'nightly/custom-b.pgdump.enc', sizeBytes: 10, createdAt: new Date('2026-12-15T00:00:00Z') },
+    ], { nightlyKeep: 1, weeklyKeep: 1 });
+    expect(plan.keep.map((o) => o.key)).toEqual(['nightly/custom-b.pgdump.enc']);
+    expect(plan.delete.map((o) => o.key)).toEqual(['nightly/custom-a.pgdump.enc']);
+  });
 });

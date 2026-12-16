@@ -79,17 +79,29 @@ export interface LocalPgToolsOptions {
   readonly psqlBin?: string;
 }
 
-function pgEnvFromUrl(connectionUrl: string): NodeJS.ProcessEnv {
+function parseTarget(connectionUrl: string): { host: string; port: string; database: string; sslmode: string | null; parsed: URL } {
   const parsed = new URL(connectionUrl);
-  const database = parsed.pathname.replace(/^\//, '');
+  const database = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
   if (!database) throw new Error('Postgres connection URL must include a database name');
+  return {
+    host: parsed.hostname.toLowerCase(),
+    port: parsed.port || '5432',
+    database,
+    sslmode: parsed.searchParams.get('sslmode'),
+    parsed,
+  };
+}
+
+export function pgEnvFromUrl(connectionUrl: string): NodeJS.ProcessEnv {
+  const { port, database, sslmode, parsed } = parseTarget(connectionUrl);
   return {
     ...process.env,
     PGHOST: parsed.hostname,
-    PGPORT: parsed.port || '5432',
+    PGPORT: port,
     PGUSER: decodeURIComponent(parsed.username),
     PGPASSWORD: decodeURIComponent(parsed.password),
-    PGDATABASE: decodeURIComponent(database),
+    PGDATABASE: database,
+    ...(sslmode ? { PGSSLMODE: sslmode } : {}),
   };
 }
 
@@ -124,6 +136,14 @@ export class LocalPgCommandRunner implements PgCommandRunner {
   async restore(sqlDump: Buffer): Promise<void> {
     if (!this.options.scratchUrl) {
       throw new Error('scratchUrl is required for restore');
+    }
+    const src = parseTarget(this.options.sourceUrl);
+    const dst = parseTarget(this.options.scratchUrl);
+    if (dst.database === 'postgres') {
+      throw new Error('refusing to restore backup into the system postgres database');
+    }
+    if (src.host === dst.host && src.port === dst.port && src.database === dst.database) {
+      throw new Error('refusing to restore backup onto the live source database');
     }
     const dir = await mkdtemp(join(tmpdir(), 'nambox-pgrestore-'));
     const dumpPath = join(dir, 'restore.sql');

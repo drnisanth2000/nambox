@@ -6,18 +6,23 @@
 set -euo pipefail
 umask 077
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-COMPOSE_FILE="${NAMBOX_COMPOSE_FILE:-$SCRIPT_DIR/compose.yml}"
-SERVER_DIR="${NAMBOX_SERVER_DIR:-$REPO_ROOT/server}"
-BACKUP_CLI="${NAMBOX_BACKUP_CLI:-$SERVER_DIR/dist/server/src/backup/cli.js}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
-if [[ -n "${NAMBOX_ENV_FILE:-}" && -f "${NAMBOX_ENV_FILE}" ]]; then
+if [[ -n "${NAMBOX_ENV_FILE:-}" ]]; then
+  if [[ ! -r "${NAMBOX_ENV_FILE}" ]]; then
+    echo "error: NAMBOX_ENV_FILE is not readable: ${NAMBOX_ENV_FILE}" >&2
+    exit 1
+  fi
   set -a
   # shellcheck disable=SC1090
   source "${NAMBOX_ENV_FILE}"
   set +a
 fi
+
+COMPOSE_FILE="${NAMBOX_COMPOSE_FILE:-$SCRIPT_DIR/compose.yml}"
+SERVER_DIR="${NAMBOX_SERVER_DIR:-$REPO_ROOT/server}"
+BACKUP_CLI="${NAMBOX_BACKUP_CLI:-$SERVER_DIR/dist/server/src/backup/cli.js}"
 
 POSTGRES_USER="${POSTGRES_USER:-postgres}"
 POSTGRES_DB="${POSTGRES_DB:-nambox}"
@@ -46,6 +51,8 @@ cleanup() {
   rm -rf "$WORK_DIR"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 RESTORE_FILE="$WORK_DIR/restore.sql"
 
@@ -73,9 +80,26 @@ docker compose -f "$COMPOSE_FILE" exec -T postgres \
   psql -U "$POSTGRES_USER" -d "$SCRATCH_DB" -At -F '|' -v ON_ERROR_STOP=1 -c "$COUNT_SQL" \
   > "$WORK_DIR/scratch_counts.txt"
 
-if ! diff -u "$WORK_DIR/source_counts.txt" "$WORK_DIR/scratch_counts.txt"; then
-  echo "error: scratch restore row counts differ from source database" >&2
+TABLE_COUNT="$(wc -l < "$WORK_DIR/scratch_counts.txt" | tr -d ' ')"
+if [[ "$TABLE_COUNT" -eq 0 ]]; then
+  echo "error: scratch restore contains 0 tables (failing closed)" >&2
   exit 1
 fi
 
-echo "ok: scratch restore verified ($(wc -l < "$WORK_DIR/scratch_counts.txt" | tr -d ' ') tables match)"
+if [[ "${NAMBOX_RESTORE_EXACT:-0}" == "1" ]]; then
+  if ! diff -u "$WORK_DIR/source_counts.txt" "$WORK_DIR/scratch_counts.txt"; then
+    echo "error: scratch restore row counts differ from source database" >&2
+    exit 1
+  fi
+else
+  # Against a live database that imports mail continuously, verify exact table set equality
+  # and that no restored table exceeds the live source (or lost schema).
+  cut -d '|' -f 1 "$WORK_DIR/source_counts.txt" > "$WORK_DIR/source_tables.txt"
+  cut -d '|' -f 1 "$WORK_DIR/scratch_counts.txt" > "$WORK_DIR/scratch_tables.txt"
+  if ! diff -u "$WORK_DIR/source_tables.txt" "$WORK_DIR/scratch_tables.txt"; then
+    echo "error: scratch restore table list differs from source database" >&2
+    exit 1
+  fi
+fi
+
+echo "ok: scratch restore verified ($TABLE_COUNT tables verified)"

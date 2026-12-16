@@ -60,6 +60,9 @@ export class RestoreVerificationError extends Error {
 export async function runBackup(options: RunBackupOptions): Promise<RunBackupResult> {
   const now = options.now ?? new Date();
   const plaintext = await options.dump();
+  if (plaintext.length === 0) {
+    throw new Error('refusing to upload empty backup dump');
+  }
   const uploadedKeys: string[] = [];
 
   const nightlyKey = backupObjectKey('nightly', now);
@@ -139,6 +142,9 @@ export async function runRestoreCheck(
   const schemas = options.schemas ?? ['public', 'telemetry'];
   const expectedCounts = await collectTableRowCounts(options.sourceSql, schemas);
   const actualCounts = await collectTableRowCounts(scratch.sql, schemas);
+  if (Object.keys(actualCounts).length === 0) {
+    throw new RestoreVerificationError(latest.key, [{ table: '(none)', expected: 1, actual: 0 }]);
+  }
   const mismatches = diffTableRowCounts(expectedCounts, actualCounts);
   if (mismatches.length > 0) {
     throw new RestoreVerificationError(latest.key, mismatches);

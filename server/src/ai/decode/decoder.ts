@@ -7,7 +7,9 @@
 import type { Codebook } from '../encode/encoder.js';
 
 /** Matches code-like tokens: PERSON_..., ORG_..., or spaced/hyphenated spellings like "org 1", "person 3". */
-const CODE_TOKEN = /\b(PERSON|ORG)[\s_-]+([A-Z0-9]{1,12})\b/gi;
+const CODE_TOKEN = /(?<![A-Za-z0-9])(PERSON|ORG)([\s_-]+)([A-Z0-9]{1,12})(?![A-Za-z0-9])/gi;
+
+const DEFAULT_MAX_SPELLING_ENTRIES = 1000;
 
 export type DecodeResult =
   | { ok: true; text: string }
@@ -19,13 +21,29 @@ export type DecodeResult =
  */
 export class CodeSpellingMemory {
   private readonly variants = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = DEFAULT_MAX_SPELLING_ENTRIES) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
 
   remember(spelling: string, canonicalCode: string): void {
-    this.variants.set(spelling.trim().toLowerCase(), canonicalCode.trim().toUpperCase());
+    const key = spelling.trim().toLowerCase();
+    const val = canonicalCode.trim().toUpperCase();
+    if (this.variants.has(key)) this.variants.delete(key);
+    else if (this.variants.size >= this.maxEntries) {
+      const oldest = this.variants.keys().next().value;
+      if (oldest !== undefined) this.variants.delete(oldest);
+    }
+    this.variants.set(key, val);
   }
 
   resolve(token: string): string | undefined {
     return this.variants.get(token.trim().toLowerCase());
+  }
+
+  get size(): number {
+    return this.variants.size;
   }
 }
 
@@ -44,7 +62,7 @@ export function decodeText(
   }
 
   let unmatched: string | null = null;
-  const decoded = text.replace(CODE_TOKEN, (raw, prefix: string, suffix: string) => {
+  const decoded = text.replace(CODE_TOKEN, (raw, prefix: string, sep: string, suffix: string) => {
     if (unmatched !== null) return raw;
     const canonical = `${prefix.toUpperCase()}_${suffix.toUpperCase()}`;
     const direct = byUpper.get(canonical);
@@ -56,6 +74,12 @@ export function decodeText(
     if (remembered) {
       const fromMem = byUpper.get(remembered);
       if (fromMem !== undefined) return fromMem;
+    }
+    // Space-separated ordinary English (e.g. "person who", "org admin") with no digit in the
+    // suffix and no match in the codebook/memory is prose, not a hallucinated code.
+    const isSpaceOnly = !sep.includes('_') && !sep.includes('-');
+    if (isSpaceOnly && !/\d/.test(suffix)) {
+      return raw;
     }
     unmatched = canonical;
     return raw;

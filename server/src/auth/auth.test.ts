@@ -297,9 +297,62 @@ describe('A5: Passkey login & sessions', () => {
     // Revoked device's session now gets 401 immediately.
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie2 } })).status).toBe(401);
 
+    // 8. Revoking the sole passkey MUST NOT re-open unauthenticated first-passkey bootstrap.
+    const statusAfterRevoke = await webApp.request('/api/v1/auth/status');
+    expect(await statusAfterRevoke.json()).toMatchObject({ authenticated: false, has_passkeys: true });
+    const rebootstrapOpts = await webApp.request('/api/v1/auth/register/options', {
+      method: 'POST',
+      headers: JSON_POST_HEADERS,
+      body: '{}',
+    });
+    expect(rebootstrapOpts.status).toBe(401);
+
     // Audit chain is intact and contains auth events.
     const chain = await withTenant(appSql, tenant, (tx) => verifyAuditChain(tx));
     expect(chain.ok).toBe(true);
+  });
+
+  it('burns challenges on failed verification, rejects duplicate credential_id with 400, and validates constructor options', async () => {
+    const tenant = await newTenant();
+    const auth = new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN });
+
+    // Constructor validation
+    expect(() => new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN, sessionTtlMs: 0 })).toThrow(RangeError);
+    expect(() => new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN, challengeTtlMs: -1 })).toThrow(RangeError);
+    expect(() => new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: [] })).toThrow(RangeError);
+
+    // Register first passkey
+    const authenticator = new SimulatedAuthenticator();
+    const regOpts = await auth.beginRegistration({ rawSessionToken: null });
+    const reg = await auth.finishRegistration({
+      challengeId: regOpts.challengeId,
+      response: authenticator.register(regOpts.options.challenge),
+      deviceName: 'Primary Key',
+      rawSessionToken: null,
+    });
+
+    // Re-registering the same credential_id while authenticated returns 400 (not 500)
+    const dupOpts = await auth.beginRegistration({ rawSessionToken: reg.sessionToken });
+    await expect(auth.finishRegistration({
+      challengeId: dupOpts.challengeId,
+      response: authenticator.register(dupOpts.options.challenge),
+      deviceName: 'Duplicate Key',
+      rawSessionToken: reg.sessionToken,
+    })).rejects.toMatchObject({ status: 400, code: 'invalid_params' });
+
+    // Failed login burns the challenge permanently so a subsequent valid assertion on the same challengeId fails
+    const loginOpts = await auth.beginAuthentication();
+    const badAssertion = authenticator.authenticate(loginOpts.options.challenge, RP_ID, 'https://wrong-origin.example.test');
+    await expect(auth.finishAuthentication({
+      challengeId: loginOpts.challengeId,
+      response: badAssertion,
+    })).rejects.toMatchObject({ status: 401 });
+
+    const validAssertion = authenticator.authenticate(loginOpts.options.challenge);
+    await expect(auth.finishAuthentication({
+      challengeId: loginOpts.challengeId,
+      response: validAssertion,
+    })).rejects.toMatchObject({ status: 401 });
   });
 
   it('isolates passkeys and sessions across tenants under Postgres RLS and never stores raw session tokens', async () => {
@@ -309,12 +362,12 @@ describe('A5: Passkey login & sessions', () => {
     const authB = new AuthService({ sql: appSql, tenantId: tenantB, rpID: RP_ID, expectedOrigin: ORIGIN });
 
     const authenticator = new SimulatedAuthenticator();
-    const regOpts = await authA.beginRegistration({ callerSession: null });
+    const regOpts = await authA.beginRegistration({ rawSessionToken: null });
     const reg = await authA.finishRegistration({
       challengeId: regOpts.challengeId,
       response: authenticator.register(regOpts.options.challenge),
       deviceName: 'Tenant A Key',
-      callerSession: null,
+      rawSessionToken: null,
     });
 
     // Tenant A session is valid for Tenant A, invisible to Tenant B.

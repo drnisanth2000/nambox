@@ -83,6 +83,7 @@ interface StoredError {
 
 interface IdempotencyEnvelope {
   method: string;
+  targetId?: string;
   value?: Device;
   error?: StoredError;
 }
@@ -143,8 +144,8 @@ export class AuthService {
     this.sessionTtlMs = o.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.challengeTtlMs = o.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS;
     this.maxPendingChallenges = o.maxPendingChallenges ?? DEFAULT_MAX_PENDING_CHALLENGES;
-    if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs <= 0) {
-      throw new RangeError('sessionTtlMs must be a finite positive number');
+    if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs < 1000) {
+      throw new RangeError('sessionTtlMs must be a finite number of at least 1000 ms');
     }
     if (!Number.isFinite(this.challengeTtlMs) || this.challengeTtlMs <= 0) {
       throw new RangeError('challengeTtlMs must be a finite positive number');
@@ -486,7 +487,9 @@ export class AuthService {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:${idempotencyKey}`}, 0))`;
       const [seen] = await tx<{ ok: boolean; response: IdempotencyEnvelope }[]>`
         SELECT ok, response FROM idempotency_keys WHERE key = ${idempotencyKey}`;
-      if (seen && seen.response.method !== 'revokeDevice') throw keyReused();
+      if (seen && (seen.response.method !== 'revokeDevice' || (seen.response.targetId !== undefined && seen.response.targetId !== id))) {
+        throw keyReused();
+      }
       if (seen) {
         return seen.ok
           ? { ok: true as const, value: seen.response.value! }
@@ -527,7 +530,7 @@ export class AuthService {
         });
 
         const device = toDevice({ ...passkey, revoked_at: now });
-        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', value: device };
+        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', targetId: id, value: device };
         await tx`
           INSERT INTO idempotency_keys (tenant_id, key, ok, response)
           VALUES (${this.o.tenantId}, ${idempotencyKey}, true, ${JSON.stringify(envelope)}::text::jsonb)`;
@@ -539,7 +542,7 @@ export class AuthService {
           if (error[k] !== undefined) extra[k] = error[k];
         }
         const storedErr: StoredError = { status: error.status, code: error.code, message: error.message, extra };
-        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', error: storedErr };
+        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', targetId: id, error: storedErr };
         await tx`
           INSERT INTO idempotency_keys (tenant_id, key, ok, response)
           VALUES (${this.o.tenantId}, ${idempotencyKey}, false, ${JSON.stringify(envelope)}::text::jsonb)`;
@@ -557,12 +560,12 @@ export class AuthService {
     challenge: string,
     now: Date,
   ): Promise<string> {
-    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_challenges`}, 0))`;
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_challenges:${kind}`}, 0))`;
     await tx`DELETE FROM auth_challenges WHERE expires_at <= ${now} OR used_at IS NOT NULL`;
     const [pending] = await tx<{ n: number }[]>`
       SELECT count(*)::int AS n
       FROM auth_challenges
-      WHERE used_at IS NULL AND expires_at > ${now}`;
+      WHERE kind = ${kind} AND used_at IS NULL AND expires_at > ${now}`;
     if ((pending?.n ?? 0) >= this.maxPendingChallenges) {
       throw new AuthError(429, 'rate_limited', 'Too many pending sign-in challenges; try again shortly');
     }

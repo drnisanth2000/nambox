@@ -31,13 +31,16 @@ const DEFAULT_WEBAUTHN: PasskeyBrowserAdapter = {
 }
 
 export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUTHN }: LoginProps) {
-  const [status, setStatus] = useState<'loading' | 'signin' | 'bootstrap'>('loading')
+  const [status, setStatus] = useState<'loading' | 'signin' | 'bootstrap' | 'error'>('loading')
+  const [statusCheckAttempt, setStatusCheckAttempt] = useState(0)
   const [deviceName, setDeviceName] = useState('This Mac')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
+    setStatus('loading')
+    setError(null)
     fetchImpl('/api/v1/auth/status', { credentials: 'same-origin' })
       .then(async (res) => {
         if (!res.ok) throw new Error('Could not check sign-in status.')
@@ -52,12 +55,12 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
       .catch(() => {
         if (!active) return
         setError('Could not reach NamBox. Check your connection and try again.')
-        setStatus('signin')
+        setStatus('error')
       })
     return () => {
       active = false
     }
-  }, [fetchImpl, onSignedIn])
+  }, [fetchImpl, onSignedIn, statusCheckAttempt])
 
   async function postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
     const res = await fetchImpl(path, {
@@ -143,6 +146,14 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
 
         {status === 'loading' ? (
           <p className={css.lead}>Checking session…</p>
+        ) : status === 'error' ? (
+          <button
+            type="button"
+            className={css.button}
+            onClick={() => setStatusCheckAttempt((n) => n + 1)}
+          >
+            Retry connection
+          </button>
         ) : status === 'bootstrap' ? (
           <>
             <label className={css.field}>

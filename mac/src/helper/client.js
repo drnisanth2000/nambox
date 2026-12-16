@@ -132,7 +132,6 @@ export class HelperClient {
     });
 
     if (claimRes.status === 401 || claimRes.status === 403) {
-      this.stop();
       return { status: 'unauthorized', statusCode: claimRes.status };
     }
     if (!claimRes.ok) {
@@ -190,7 +189,6 @@ export class HelperClient {
     );
 
     if (reportRes.status === 401 || reportRes.status === 403) {
-      this.stop();
       return { status: 'unauthorized', statusCode: reportRes.status };
     }
     if (!reportRes.ok) {

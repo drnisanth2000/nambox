@@ -47,7 +47,8 @@ export function normalizeFilingFolder(folder) {
 }
 
 /**
- * Validates a single file name (no directory separators, traversal, or control chars).
+ * Validates a single file name (no directory separators, traversal, hidden leading dot,
+ * control chars, or invisible/BiDi spoofing characters).
  * @param {string} fileName
  * @returns {string}
  */
@@ -55,17 +56,22 @@ export function assertSafeFileName(fileName) {
   if (typeof fileName !== 'string' || CONTROL_OR_NULL.test(fileName)) {
     throw new Error('Filing file name is invalid');
   }
-  const trimmed = fileName.trim();
+  const cleaned = fileName.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim();
   if (
-    !trimmed
-    || trimmed === '.'
-    || trimmed === '..'
-    || trimmed.includes('/')
-    || trimmed.includes('\\')
+    !cleaned
+    || CONTROL_OR_NULL.test(cleaned)
+    || cleaned.startsWith('.')
+    || cleaned.includes('/')
+    || cleaned.includes('\\')
   ) {
     throw new Error('Filing file name must be a plain file name without path separators');
   }
-  return trimmed.toLowerCase().endsWith('.pdf') ? trimmed : `${trimmed}.pdf`;
+  const withExt = cleaned.toLowerCase().endsWith('.pdf') ? cleaned : `${cleaned}.pdf`;
+  const stem = withExt.slice(0, -4).trim();
+  if (!stem || stem.startsWith('.')) {
+    throw new Error('Filing file name must have a non-empty stem');
+  }
+  return withExt;
 }
 
 /**
@@ -118,7 +124,18 @@ async function ensureSafeDirectoryUnderRoot(rootDir, folder) {
       }
     } catch (err) {
       if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
-        await fs.mkdir(current, { mode: 0o700 });
+        try {
+          await fs.mkdir(current, { mode: 0o700 });
+        } catch (mkErr) {
+          if (mkErr && typeof mkErr === 'object' && 'code' in mkErr && mkErr.code === 'EEXIST') {
+            const st2 = await fs.lstat(current);
+            if (st2.isSymbolicLink() || !st2.isDirectory()) {
+              throw new Error('Filing folder contains a symlink or non-directory segment');
+            }
+          } else {
+            throw mkErr;
+          }
+        }
       } else {
         throw err;
       }

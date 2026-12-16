@@ -178,6 +178,12 @@ export class DevicePairingService {
     this.tenantId = opts.tenantId;
     this.pairingCodeTtlMs = opts.pairingCodeTtlMs ?? DEFAULT_PAIRING_CODE_TTL_MS;
     this.jobLeaseMs = opts.jobLeaseMs ?? DEFAULT_JOB_LEASE_MS;
+    if (!Number.isFinite(this.pairingCodeTtlMs) || this.pairingCodeTtlMs <= 0) {
+      throw new RangeError('pairingCodeTtlMs must be a finite positive number');
+    }
+    if (!Number.isFinite(this.jobLeaseMs) || this.jobLeaseMs <= 0) {
+      throw new RangeError('jobLeaseMs must be a finite positive number');
+    }
     this.now = opts.now ?? (() => new Date());
   }
 
@@ -568,6 +574,7 @@ export class DevicePairingService {
          WHERE id = ${jobId}
            AND claimed_by_device_id = ${deviceId}
            AND state = 'claimed'
+           AND lease_expires_at > ${now}
         RETURNING id, action_proposal_id, action_type, params, state,
                   claimed_by_device_id, claimed_at, lease_expires_at,
                   completed_at, receipt, error_message, created_at

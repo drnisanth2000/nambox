@@ -1,10 +1,10 @@
 // D4: Server-side coordination for Mac PDF filing receipts.
-// - Validates receipt.sha256, receipt.path, and job action_type BEFORE marking succeeded.
+// - Validates receipt.sha256, receipt.path (exact folder depth, NFKC/invisible/forbidden checks),
+//   and job action_type BEFORE marking succeeded.
 // - Checks the tenant kill switch before executing any dependent mail.delete_forever.
-// - A delete-the-mail proposal runs ONLY after the Mac helper confirms a hash-verified save.
-// - On hash mismatch or filing failure, the mail is kept and the waiting delete never runs.
+// - Surfaces any dependent delete failures in FinalizeFilingOutcome instead of swallowing them.
 // - On folder mismatch after unlocking a password PDF, nothing was saved and NamBox creates
-//   a fresh pending pdf.file proposal targeting the new folder for owner approval.
+//   a fresh pending pdf.file proposal targeting the validated new folder for owner approval.
 import type { ActionProposal } from '../../../web/src/api/contract.js';
 import type { DevicePairingService, HelperJob } from '../devices/index.js';
 import type { ServerApi } from '../records/ServerApi.js';
@@ -34,24 +34,66 @@ export interface FinalizeFilingOptions {
   executeMailDelete?: (mailId: string, deleteProposal: ActionProposal) => Promise<void>;
 }
 
+export interface FailedMailDelete {
+  proposalId: string;
+  mailId: string;
+  error: string;
+}
+
 export interface FinalizeFilingOutcome {
   job: HelperJob;
   deletedMailIds: string[];
+  failedDeletes: FailedMailDelete[];
   followUpProposal: ActionProposal | null;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
+const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
+const INVISIBLE_FORMAT = /\p{Cf}/gu;
 const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i;
 
-function isSafePathUnderFolder(savedPath: string, approvedFolder: string): boolean {
-  const normFolder = approvedFolder.replaceAll('\\', '/').trim().replace(/^\/+|\/+$/g, '');
-  const normSaved = savedPath.replaceAll('\\', '/').trim().replace(/^\/+/, '');
-  if (!normFolder || !normSaved.startsWith(`${normFolder}/`)) return false;
-  const segments = normSaved.split('/');
+function normalizeFolderSegments(raw: string): string[] | null {
+  if (typeof raw !== 'string' || CONTROL_OR_NULL.test(raw)) return null;
+  const cleaned = raw.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim();
+  if (!cleaned || CONTROL_OR_NULL.test(cleaned)) return null;
+  const segments = cleaned
+    .replaceAll('\\', '/')
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) return null;
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg)) return false;
+    if (seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg)) return null;
+  }
+  return segments;
+}
+
+function isSafePathUnderFolder(savedPath: string, approvedFolder: string): boolean {
+  const folderSegs = normalizeFolderSegments(approvedFolder);
+  const savedSegs = normalizeFolderSegments(savedPath);
+  if (!folderSegs || !savedSegs) return false;
+  // Exact depth: saved file must sit directly inside approvedFolder (no nested subdirectory drift).
+  if (savedSegs.length !== folderSegs.length + 1) return false;
+  for (let i = 0; i < folderSegs.length; i += 1) {
+    if (savedSegs[i] !== folderSegs[i]) return false;
+  }
+  const fileName = savedSegs[savedSegs.length - 1]!;
+  if (fileName.startsWith('.') || !fileName.toLowerCase().endsWith('.pdf') || fileName.length <= 4) {
+    return false;
   }
   return true;
+}
+
+function sanitizeLabel(raw: unknown, maxLen = 160): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .normalize('NFKC')
+    .replace(INVISIBLE_FORMAT, '')
+    .replace(CONTROL_OR_NULL, '')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, maxLen);
 }
 
 /**
@@ -70,7 +112,7 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
   const approvedHash = typeof claimedJob.params.attachment_hash === 'string' ? claimedJob.params.attachment_hash : '';
   const isPasswordProtected = claimedJob.params.password_protected === true;
 
-  // Verify saved flag, path under approved folder, and SHA-256 hash BEFORE marking succeeded.
+  // Verify saved flag, exact path under approved folder, and SHA-256 hash BEFORE marking succeeded.
   const hashValid = isPasswordProtected
     ? (receipt.unlocked === true && typeof receipt.sha256 === 'string' && SHA256_HEX.test(receipt.sha256))
     : (typeof receipt.sha256 === 'string' && approvedHash.length > 0 && receipt.sha256 === approvedHash);
@@ -89,13 +131,14 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
   });
 
   const deletedMailIds: string[] = [];
+  const failedDeletes: FailedMailDelete[] = [];
   let followUpProposal: ActionProposal | null = null;
 
   if (verifiedSave) {
     // Respect the tenant kill switch: never run outside mail deletes while kill switch is ON.
     const killSwitch = await records.getKillSwitch();
     if (killSwitch.on) {
-      return { job, deletedMailIds, followUpProposal };
+      return { job, deletedMailIds, failedDeletes, followUpProposal };
     }
 
     const allActions = await records.listActionProposals({ include: 'all' });
@@ -115,42 +158,54 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
         try {
           await opts.executeMailDelete(mailId, del);
           deletedMailIds.push(mailId);
-        } catch {
-          // One failed delete must not hide prior completed deletes or crash receipt recording.
+        } catch (err) {
+          failedDeletes.push({
+            proposalId: del.id,
+            mailId,
+            error: err instanceof Error ? err.message : 'Mail deletion failed',
+          });
         }
       }
     }
-    return { job, deletedMailIds, followUpProposal };
+    return { job, deletedMailIds, failedDeletes, followUpProposal };
   }
 
   // Folder mismatch after unlocking a password PDF: nothing was saved on the Mac;
-  // propose a fresh pdf.file action targeting the new folder for owner approval.
-  if (receipt.folder_mismatch === true && typeof receipt.actual_folder === 'string' && receipt.actual_folder.trim()) {
+  // propose a fresh pdf.file action targeting the validated new folder for owner approval.
+  if (isPasswordProtected && receipt.folder_mismatch === true && typeof receipt.actual_folder === 'string') {
+    const actualSegs = normalizeFolderSegments(receipt.actual_folder);
+    const approvedSegs = normalizeFolderSegments(approvedFolder);
+    const actualFolder = actualSegs ? actualSegs.join('/') : null;
+    const normalizedApproved = approvedSegs ? approvedSegs.join('/') : null;
     const orig = job.params;
-    const actualFolder = receipt.actual_folder.trim();
-    const suggestedName = typeof receipt.suggested_file_name === 'string'
-      ? receipt.suggested_file_name
+    const mailId = typeof orig.mail_id === 'string' && orig.mail_id.trim() ? orig.mail_id : null;
+    const attachmentHash = typeof orig.attachment_hash === 'string' && orig.attachment_hash.trim()
+      ? orig.attachment_hash
       : null;
-    const rationale = suggestedName
-      ? `After unlocking on your Mac, this PDF matched folder "${actualFolder}" (suggested name: ${suggestedName}). Approve to file it there.`
-      : `After unlocking on your Mac, this PDF matched folder "${actualFolder}". Approve to file it there.`;
 
-    followUpProposal = await records.createActionProposal(
-      'pdf.file',
-      {
-        mail_id: String(orig.mail_id ?? ''),
-        attachment_name: String(orig.attachment_name ?? 'document.pdf'),
-        attachment_hash: String(orig.attachment_hash ?? ''),
-        folder: actualFolder,
-        naming: (typeof orig.naming === 'string' ? orig.naming : 'iso_date_content') as 'iso_date_content',
-        file_name: null,
-        password_protected: true,
-      },
-      rationale,
-      null,
-      `d4-repropose-${job.id}`,
-    );
+    if (actualFolder && actualFolder !== normalizedApproved && mailId && attachmentHash) {
+      const suggestedName = sanitizeLabel(receipt.suggested_file_name);
+      const rationale = suggestedName
+        ? `After unlocking on your Mac, this PDF matched folder "${actualFolder}" (suggested name: ${suggestedName}). Approve to file it there.`
+        : `After unlocking on your Mac, this PDF matched folder "${actualFolder}". Approve to file it there.`;
+
+      followUpProposal = await records.createActionProposal(
+        'pdf.file',
+        {
+          mail_id: mailId,
+          attachment_name: sanitizeLabel(orig.attachment_name) ?? 'document.pdf',
+          attachment_hash: attachmentHash,
+          folder: actualFolder,
+          naming: (typeof orig.naming === 'string' ? orig.naming : 'iso_date_content') as 'iso_date_content',
+          file_name: null,
+          password_protected: true,
+        },
+        rationale,
+        null,
+        `d4-repropose-${job.id}`,
+      );
+    }
   }
 
-  return { job, deletedMailIds, followUpProposal };
+  return { job, deletedMailIds, failedDeletes, followUpProposal };
 }

@@ -192,11 +192,7 @@ test('password PDF unlocks locally via Keychain, refuses folder mismatch without
       const client = new HelperClient({
         serverUrl: `http://127.0.0.1:${port}`,
         keychain,
-        handler: async (job) => {
-          const r = await okHandler(job);
-          if (!r.ok) throw new Error(r.error ?? 'filing failed');
-          return r.receipt;
-        },
+        handler: okHandler,
       });
 
       const polled = await client.pollOnce();
@@ -217,27 +213,82 @@ test('password PDF unlocks locally via Keychain, refuses folder mismatch without
   });
 });
 
-test('refuses Downloads, Desktop, and path traversal folders', async () => {
+test('refuses Downloads, Desktop, traversal, symlinks, arbitrary password_key, and sanitizes unlock errors', async () => {
   await withTempRoot(async (rootDir) => {
-    const keychain = new InMemoryKeychain();
-    const pdf = Buffer.from('%PDF-1.4\nsynthetic\n%%EOF');
-    const handle = createPdfFilingHandler({
-      rootDir,
-      keychain,
-      fetchAttachment: async () => pdf,
-    });
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d4-outside-'));
+    try {
+      const keychain = new InMemoryKeychain();
+      await keychain.set('device_token', 'SECRET_DEVICE_TOKEN_DO_NOT_READ');
+      await keychain.set('pdf_password:Clinic/Locked', 'SECRET_PDF_PASS_999');
 
-    for (const badFolder of ['Downloads', 'Desktop', '../outside', 'Clinic/Downloads/2026']) {
+      const pdf = Buffer.from('%PDF-1.4\nsynthetic\n%%EOF');
+      const handle = createPdfFilingHandler({
+        rootDir,
+        keychain,
+        fetchAttachment: async () => pdf,
+        unlockPdf: async () => {
+          throw new Error('qpdf --password=SECRET_PDF_PASS_999 failed: PRIVATE_PATIENT_TEXT');
+        },
+        resolveAfterUnlock: async () => ({ folder: 'Clinic/Locked', fileName: 'x.pdf' }),
+      });
+
+      for (const badFolder of ['Downloads', 'Desktop', '../outside', 'Clinic/Downloads/2026']) {
+        await assert.rejects(() => handle({
+          id: 'job-bad',
+          action_type: 'pdf.file',
+          params: {
+            folder: badFolder,
+            file_name: '2026-11-30_doc.pdf',
+            attachment_hash: sha256Hex(pdf),
+            password_protected: false,
+          },
+        }));
+      }
+
+      // Symlink escape inside rootDir -> rejected, outsideDir untouched
+      await fs.symlink(outsideDir, path.join(rootDir, 'ClinicLink'));
       await assert.rejects(() => handle({
-        id: 'job-bad',
+        id: 'job-symlink',
         action_type: 'pdf.file',
         params: {
-          folder: badFolder,
+          folder: 'ClinicLink/Sub',
           file_name: '2026-11-30_doc.pdf',
           attachment_hash: sha256Hex(pdf),
           password_protected: false,
         },
       }));
+      assert.deepEqual(await fs.readdir(outsideDir), []);
+
+      // Arbitrary password_key trying to read device_token -> rejected
+      await assert.rejects(() => handle({
+        id: 'job-key-abuse',
+        action_type: 'pdf.file',
+        params: {
+          folder: 'Clinic/Locked',
+          file_name: null,
+          attachment_hash: sha256Hex(pdf),
+          password_protected: true,
+          password_key: 'device_token',
+        },
+      }));
+
+      // Unlock error is sanitized (never leaks password or patient text)
+      const unlockErrRes = await handle({
+        id: 'job-unlock-fail',
+        action_type: 'pdf.file',
+        params: {
+          folder: 'Clinic/Locked',
+          file_name: null,
+          attachment_hash: sha256Hex(pdf),
+          password_protected: true,
+        },
+      });
+      assert.equal(unlockErrRes.ok, false);
+      assert.equal(unlockErrRes.receipt.unlock_failed, true);
+      assert.equal(unlockErrRes.error.includes('SECRET_PDF_PASS_999'), false);
+      assert.equal(unlockErrRes.error.includes('PRIVATE_PATIENT_TEXT'), false);
+    } finally {
+      await fs.rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

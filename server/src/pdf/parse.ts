@@ -116,9 +116,31 @@ function isPasswordError(error: unknown): boolean {
   return false;
 }
 
-export async function parsePdfBytes(bytes: Buffer, fallbackAttachmentName: string): Promise<PdfParseResult> {
+export const DEFAULT_MAX_PDF_BYTES = 25 * 1024 * 1024;
+export const DEFAULT_MAX_PDF_PAGES = 10;
+export const DEFAULT_MAX_TEXT_CHARS = 64 * 1024;
+
+export interface ParsePdfOptions {
+  maxBytes?: number;
+  maxPages?: number;
+  maxTextChars?: number;
+}
+
+export async function parsePdfBytes(
+  bytes: Buffer,
+  fallbackAttachmentName: string,
+  options: ParsePdfOptions = {},
+): Promise<PdfParseResult> {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_PDF_BYTES;
+  const maxPages = options.maxPages ?? DEFAULT_MAX_PDF_PAGES;
+  const maxTextChars = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
+  if (bytes.length > maxBytes) {
+    throw new Error(`PDF exceeds maximum allowed size (${maxBytes} bytes)`);
+  }
+
+  const dataCopy = new Uint8Array(bytes);
   const task = getDocument({
-    data: new Uint8Array(bytes),
+    data: dataCopy,
     verbosity: VerbosityLevel.ERRORS,
     useSystemFonts: false,
     disableFontFace: true,
@@ -128,30 +150,40 @@ export async function parsePdfBytes(bytes: Buffer, fallbackAttachmentName: strin
     const doc = await task.promise;
     try {
       const pages: string[] = [];
-      for (let p = 1; p <= doc.numPages; p += 1) {
+      let totalChars = 0;
+      const limit = Math.min(doc.numPages, maxPages);
+      for (let p = 1; p <= limit && totalChars < maxTextChars; p += 1) {
         const page = await doc.getPage(p);
-        const content = await page.getTextContent();
-        const lines: string[] = [];
-        let current = '';
-        let lastY: number | null = null;
-        for (const item of content.items) {
-          if (!('str' in item) || typeof item.str !== 'string') continue;
-          const y = Array.isArray(item.transform) && typeof item.transform[5] === 'number' ? item.transform[5] : null;
-          if (lastY !== null && y !== null && Math.abs(y - lastY) > 2 && current.trim()) {
-            lines.push(current.trim());
-            current = '';
+        try {
+          const content = await page.getTextContent();
+          const lines: string[] = [];
+          let current = '';
+          let lastY: number | null = null;
+          for (const item of content.items) {
+            if (!('str' in item) || typeof item.str !== 'string') continue;
+            const y = Array.isArray(item.transform) && typeof item.transform[5] === 'number' ? item.transform[5] : null;
+            if (lastY !== null && y !== null && Math.abs(y - lastY) > 2 && current.trim()) {
+              lines.push(current.trim());
+              current = '';
+            }
+            if (item.str) {
+              current += (current && !current.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '') + item.str;
+            }
+            if ('hasEOL' in item && item.hasEOL && current.trim()) {
+              lines.push(current.trim());
+              current = '';
+            }
+            if (y !== null) lastY = y;
           }
-          if (item.str) {
-            current += (current && !current.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '') + item.str;
+          if (current.trim()) lines.push(current.trim());
+          if (lines.length > 0) {
+            const pageText = lines.join('\n').slice(0, maxTextChars - totalChars);
+            pages.push(pageText);
+            totalChars += pageText.length;
           }
-          if ('hasEOL' in item && item.hasEOL && current.trim()) {
-            lines.push(current.trim());
-            current = '';
-          }
-          if (y !== null) lastY = y;
+        } finally {
+          page.cleanup();
         }
-        if (current.trim()) lines.push(current.trim());
-        if (lines.length > 0) pages.push(lines.join('\n'));
       }
       const text = pages.join('\n');
       const documentDate = extractDocumentDate(text);
@@ -181,6 +213,7 @@ export async function parsePdfBytes(bytes: Buffer, fallbackAttachmentName: strin
     }
     throw error;
   } finally {
-    await task.destroy();
+    if (dataCopy.byteLength > 0) dataCopy.fill(0);
+    await task.destroy().catch(() => undefined);
   }
 }

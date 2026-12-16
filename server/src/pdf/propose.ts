@@ -21,13 +21,23 @@ export interface AttachmentMeta {
 }
 
 export interface AttachmentFetcher {
-  fetchAttachment(location: GmailLocation, attachmentName: string): Promise<Buffer>;
+  fetchAttachment(location: GmailLocation, attachmentName: string, occurrenceIndex?: number): Promise<Buffer>;
+}
+
+function sanitizeAttachmentName(raw: unknown): string {
+  if (typeof raw !== 'string') return 'attachment.pdf';
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/[\\/]+/g, '_')
+    .replace(/\.\./g, '')
+    .trim();
+  return cleaned || 'attachment.pdf';
 }
 
 /** Reads one attachment from Gmail read-only (`EXAMINE`) without persisting the message or bytes. */
 export function createGmailAttachmentFetcher(client: MailClient): AttachmentFetcher {
   return {
-    async fetchAttachment(location: GmailLocation, attachmentName: string): Promise<Buffer> {
+    async fetchAttachment(location: GmailLocation, attachmentName: string, occurrenceIndex = 0): Promise<Buffer> {
       const folder = await client.openReadOnly(location.folder);
       try {
         if (folder.state.uidValidity !== location.uid_validity) {
@@ -35,9 +45,12 @@ export function createGmailAttachmentFetcher(client: MailClient): AttachmentFetc
         }
         for await (const fetched of folder.fetch([location.uid])) {
           const parsed = await simpleParser(fetched.source);
-          const match = parsed.attachments.find(
-            (att) => (att.filename ?? '').trim().toLowerCase() === attachmentName.trim().toLowerCase(),
-          ) ?? parsed.attachments.find((att) => /pdf/i.test(att.contentType));
+          const wanted = attachmentName.trim().toLowerCase();
+          const matches = parsed.attachments.filter(
+            (att) => sanitizeAttachmentName(att.filename).toLowerCase() === wanted
+              || (att.filename ?? '').trim().toLowerCase() === wanted,
+          );
+          const match = matches[occurrenceIndex];
           if (!match) {
             throw new Error(`PDF attachment not found: ${attachmentName}`);
           }
@@ -57,7 +70,7 @@ function pdfAttachmentsOf(mail: RecordView): AttachmentMeta[] {
   return raw
     .filter((a): a is Record<string, unknown> => Boolean(a) && typeof a === 'object')
     .map((a) => ({
-      name: typeof a.name === 'string' ? a.name : 'attachment.pdf',
+      name: sanitizeAttachmentName(a.name),
       size: typeof a.size === 'number' ? a.size : 0,
       type: typeof a.type === 'string' ? a.type : 'application/octet-stream',
     }))
@@ -72,6 +85,18 @@ function gmailLocationOf(mail: RecordView): GmailLocation | null {
     return null;
   }
   return { folder: o.folder, uid: o.uid, uid_validity: o.uid_validity };
+}
+
+function mailFallbackDateOf(mail: RecordView): string {
+  const candidates = [mail.current.fields.date, mail.current.fields.received_at, mail.current.created_at];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const iso = /^(\d{4}-\d{2}-\d{2})/.exec(raw.trim());
+    if (iso) return iso[1]!;
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().slice(0, 10);
+  }
+  return new Date().toISOString().slice(0, 10);
 }
 
 export interface ProposePdfOptions {
@@ -89,6 +114,11 @@ export interface ProposedPdfCard {
 }
 
 export async function proposePdfFiling(o: ProposePdfOptions): Promise<ProposedPdfCard[]> {
+  // Fail closed on patient/held/PHI mail: never extract plaintext PDF content into plaintext proposals.
+  if (typeof o.mail.current.fields.held === 'string' || o.mail.current.fields.sensitivity === 'phi') {
+    return [];
+  }
+
   const pdfs = pdfAttachmentsOf(o.mail);
   if (pdfs.length === 0) return [];
   const location = gmailLocationOf(o.mail);
@@ -98,16 +128,22 @@ export async function proposePdfFiling(o: ProposePdfOptions): Promise<ProposedPd
 
   const sender = typeof o.mail.current.fields.sender === 'string' ? o.mail.current.fields.sender : '';
   const subject = typeof o.mail.current.fields.title === 'string' ? o.mail.current.fields.title : '';
+  const fallbackDate = mailFallbackDateOf(o.mail);
+  const seenNames = new Map<string, number>();
   const created: ProposedPdfCard[] = [];
 
   for (const [index, att] of pdfs.entries()) {
+    const key = att.name.toLowerCase();
+    const occurrence = seenNames.get(key) ?? 0;
+    seenNames.set(key, occurrence + 1);
+
     const { folder, matchedRule } = pickPdfFolder(
       { sender, subject, attachmentName: att.name },
       o.rules,
       o.defaultFolder,
     );
 
-    let bytes: Buffer | null = await o.fetcher.fetchAttachment(location, att.name);
+    let bytes: Buffer | null = await o.fetcher.fetchAttachment(location, att.name, occurrence);
     let attachmentHash: string;
     let parsed: PdfParseResult;
     try {
@@ -118,6 +154,10 @@ export async function proposePdfFiling(o: ProposePdfOptions): Promise<ProposedPd
       bytes.fill(0);
       bytes = null;
     }
+
+    const resolvedFileName = parsed.passwordProtected
+      ? null
+      : (parsed.fileName ?? `${fallbackDate}_${parsed.contentName}.pdf`);
 
     const rationale = parsed.passwordProtected
       ? `Password-protected PDF (${att.name}): date set after unlock${matchedRule ? ` (rule: ${matchedRule})` : ''}.`
@@ -131,7 +171,7 @@ export async function proposePdfFiling(o: ProposePdfOptions): Promise<ProposedPd
         attachment_hash: attachmentHash,
         folder,
         naming: 'iso_date_content',
-        file_name: parsed.passwordProtected ? null : parsed.fileName,
+        file_name: resolvedFileName,
         password_protected: parsed.passwordProtected,
       },
       rationale,

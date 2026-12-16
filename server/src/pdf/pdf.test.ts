@@ -30,7 +30,11 @@ afterAll(async () => {
   await db?.stop();
 });
 
-async function seedWorld(attachment: { name: string; bytes: Buffer }, subject = 'Monthly bank statement') {
+async function seedWorld(
+  attachment: { name: string; bytes: Buffer },
+  subject = 'Monthly bank statement',
+  gate: () => 'ordinary' | 'patient' | 'unsure' = () => 'ordinary',
+) {
   tenants += 1;
   const tenant = `0190d300-0000-7000-8000-${tenants.toString(16).padStart(12, '0')}`;
   const owner = db.as('nambox_migrate');
@@ -49,7 +53,7 @@ async function seedWorld(attachment: { name: string; bytes: Buffer }, subject = 
     }),
   );
 
-  await new MailImporter({ sql: app, tenantId: tenant, client: box, gate: () => 'ordinary' }).importUnread();
+  await new MailImporter({ sql: app, tenantId: tenant, client: box, gate }).importUnread();
   const [row] = await withTenant(app, tenant, (tx) => tx<{ id: string }[]>`
     SELECT id FROM records WHERE kind = 'mail' LIMIT 1`);
   const api = new ServerApi({ sql: app, tenantId: tenant, clock: systemClock });
@@ -175,6 +179,66 @@ describe('PDF proposals and server-side parsing (D3)', () => {
       file_name: null,
       password_protected: true,
     });
+    expect(typeof proposal.params.attachment_hash).toBe('string');
+    expect((proposal.params.attachment_hash as string)).toHaveLength(64);
     expect(proposal.rationale).toContain('date set after unlock');
+  });
+
+  it('fails closed on held/patient mail without fetching or creating plaintext PDF proposals', async () => {
+    const pdfBytes = makeSyntheticPdf(['Lab Report 2026-11-30', 'Sensitive clinical detail']);
+    const w = await seedWorld({ name: 'report.pdf', bytes: pdfBytes }, 'Patient report', () => 'patient');
+
+    const fetchSpy = { fetchAttachment: async () => { throw new Error('must not fetch held mail PDF'); } };
+    const cards = await proposePdfFiling({
+      api: w.api,
+      mail: w.mail,
+      fetcher: fetchSpy,
+      rules: [],
+      defaultFolder: 'Finance/Inbox',
+      idempotencyKeyPrefix: 'pdf-held-1',
+    });
+    expect(cards).toEqual([]);
+    expect(await w.api.listActionProposals({ include: 'all' })).toHaveLength(0);
+  });
+
+  it('falls back to mail date for undated PDFs, rejects unsafe folder paths and empty rules, and enforces byte cap', async () => {
+    const { pickPdfFolder } = await import('./rules.js');
+    const { parsePdfBytes } = await import('./parse.js');
+
+    for (const bad of [
+      '..',
+      'Finance/../../etc',
+      'Finance/../Secret',
+      'Downloads\0',
+      'Finance/\uFF24ownloads',
+      'Finance/Downloads\u200B',
+      'Finance/ Downloads /Sub',
+      'C:\\Users\\owner\\Downloads',
+    ]) {
+      expect(isForbiddenPdfFolder(bad)).toBe(true);
+    }
+
+    const picked = pickPdfFolder(
+      { sender: 'billing@example.test', subject: 'Invoice', attachmentName: 'bill.pdf' },
+      [{ name: 'Empty rule', folder: 'Wrong/Folder', match: {} }],
+      'Company/Default',
+    );
+    expect(picked).toEqual({ folder: 'Company/Default', matchedRule: null });
+
+    await expect(parsePdfBytes(Buffer.alloc(1024), 'big.pdf', { maxBytes: 100 })).rejects.toThrow(/exceeds maximum/);
+
+    // Undated PDF succeeds by falling back to the mail's date.
+    const undatedPdf = makeSyntheticPdf(['Annual Membership Receipt', 'No date printed here']);
+    const w = await seedWorld({ name: 'receipt.pdf', bytes: undatedPdf }, 'Membership receipt');
+    const cards = await proposePdfFiling({
+      api: w.api,
+      mail: w.mail,
+      fetcher: createGmailAttachmentFetcher(w.box),
+      rules: [],
+      defaultFolder: 'Company/Receipts',
+      idempotencyKeyPrefix: 'pdf-undated-1',
+    });
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.proposal.params.file_name).toMatch(/^\d{4}-\d{2}-\d{2}_annual-membership-receipt\.pdf$/);
   });
 });

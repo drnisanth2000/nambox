@@ -47,25 +47,54 @@ function extractHostname(rawHostHeader: string): string | null {
   }
 }
 
-async function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
   const rawLen = req.headers['content-length'];
   if (rawLen !== undefined) {
     const declared = Number(rawLen);
     if (Number.isFinite(declared) && declared > maxBytes) {
-      throw new RequestLimitError(413, 'payload_too_large', 'Request body is too large');
+      return Promise.reject(new RequestLimitError(413, 'payload_too_large', 'Request body is too large'));
     }
   }
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer);
-    total += buf.length;
-    if (total > maxBytes) {
-      throw new RequestLimitError(413, 'payload_too_large', 'Request body is too large');
-    }
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks, total);
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        cleanup();
+        req.pause();
+        reject(new RequestLimitError(413, 'payload_too_large', 'Request body is too large'));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, total));
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
 }
 
 async function toWebRequest(
@@ -122,12 +151,15 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
     throw new RangeError('maxBodyBytes must be a positive integer');
   }
 
-  // Default Host allowlist prevents DNS rebinding on loopback binds while allowing explicit hosts.
+  // Always derive a non-empty Host allowlist so DNS rebinding is blocked on every bind address.
   const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const defaultHosts = isLoopback
+    ? ['127.0.0.1', 'localhost', '[::1]']
+    : [formatHostForUrl(host).toLowerCase()];
   const allowedHostnames = new Set<string>(
     opts.allowedHosts
       ? opts.allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean)
-      : (isLoopback ? ['127.0.0.1', 'localhost', '[::1]'] : []),
+      : defaultHosts,
   );
 
   const server = createServer((req, res) => {
@@ -141,11 +173,21 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
           if (!res.headersSent) {
             res.statusCode = err.status;
             res.setHeader('content-type', 'application/json; charset=utf-8');
+            if (err.status === 413) res.setHeader('connection', 'close');
           }
           res.end(JSON.stringify({ code: err.code, message: err.message }));
           return;
         }
-        opts.onError?.(err, req.url ?? '/');
+        try {
+          if (opts.onError) {
+            opts.onError(err, req.url ?? '/');
+          } else {
+            const name = err instanceof Error ? err.name : 'UnknownError';
+            console.error(`[nambox] HTTP bridge error (${name}) on ${req.url ?? '/'}`);
+          }
+        } catch {
+          // A failing error logger must never prevent returning the 500 response.
+        }
         if (!res.headersSent) {
           res.statusCode = 500;
           res.setHeader('content-type', 'application/json; charset=utf-8');

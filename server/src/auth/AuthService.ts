@@ -316,7 +316,7 @@ export class AuthService {
         actorKind: 'owner',
         action: 'auth.passkey_register',
         outcome: 'committed',
-        detail: { passkey_id: passkeyId, device_name: deviceName },
+        detail: { contract: true, passkey_id: passkeyId, device_name: deviceName },
       });
 
       return {
@@ -430,7 +430,7 @@ export class AuthService {
         actorKind: 'owner',
         action: 'auth.login',
         outcome: 'committed',
-        detail: { passkey_id: passkey.id, session_id: session.id },
+        detail: { contract: true, passkey_id: passkey.id, session_id: session.id },
       });
       return { session, sessionToken };
     });
@@ -459,7 +459,7 @@ export class AuthService {
           actorKind: 'owner',
           action: 'auth.logout',
           outcome: 'committed',
-          detail: { session_id: revoked.id },
+          detail: { contract: true, session_id: revoked.id },
         });
       }
     });
@@ -523,7 +523,7 @@ export class AuthService {
           actorKind: 'owner',
           action: 'auth.device_revoke',
           outcome: 'committed',
-          detail: { passkey_id: id, device_name: passkey.device_name },
+          detail: { contract: true, passkey_id: id, device_name: passkey.device_name },
         });
 
         const device = toDevice({ ...passkey, revoked_at: now });

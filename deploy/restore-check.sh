@@ -86,20 +86,36 @@ if [[ "$TABLE_COUNT" -eq 0 ]]; then
   exit 1
 fi
 
-if [[ "${NAMBOX_RESTORE_EXACT:-0}" == "1" ]]; then
+if [[ "${NAMBOX_RESTORE_EXACT:-1}" == "1" ]]; then
   if ! diff -u "$WORK_DIR/source_counts.txt" "$WORK_DIR/scratch_counts.txt"; then
     echo "error: scratch restore row counts differ from source database" >&2
     exit 1
   fi
 else
-  # Against a live database that imports mail continuously, verify exact table set equality
-  # and that no restored table exceeds the live source (or lost schema).
+  # Live-write tolerance mode: verify exact table set equality, no restored table exceeds live
+  # source, and no populated source table was restored empty (catches truncated dumps).
   cut -d '|' -f 1 "$WORK_DIR/source_counts.txt" > "$WORK_DIR/source_tables.txt"
   cut -d '|' -f 1 "$WORK_DIR/scratch_counts.txt" > "$WORK_DIR/scratch_tables.txt"
   if ! diff -u "$WORK_DIR/source_tables.txt" "$WORK_DIR/scratch_tables.txt"; then
     echo "error: scratch restore table list differs from source database" >&2
     exit 1
   fi
+  if ! awk -F '|' '
+    NR == FNR { src[$1] = $2 + 0; next }
+    {
+      tbl = $1; dst = $2 + 0; s = src[tbl];
+      if (dst > s) { print "error: restored table " tbl " (" dst ") exceeds live source (" s ")" > "/dev/stderr"; bad = 1 }
+      if (s > 0 && dst == 0) { print "error: restored table " tbl " is empty while source has " s " rows" > "/dev/stderr"; bad = 1 }
+    }
+    END { exit bad }
+  ' "$WORK_DIR/source_counts.txt" "$WORK_DIR/scratch_counts.txt"; then
+    exit 1
+  fi
 fi
+
+# Drop scratch DB explicitly so a failed drop fails the job instead of leaving plaintext data behind.
+docker compose -f "$COMPOSE_FILE" exec -T postgres \
+  psql -U "$POSTGRES_USER" -d postgres -v ON_ERROR_STOP=1 \
+  -c "DROP DATABASE IF EXISTS ${SCRATCH_DB} WITH (FORCE);" >/dev/null
 
 echo "ok: scratch restore verified ($TABLE_COUNT tables verified)"

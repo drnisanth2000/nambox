@@ -40,19 +40,15 @@ function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
   if (backend === 'oci') {
     const bucketName = env.NAMBOX_OCI_BUCKET;
     if (!bucketName) throw new Error('NAMBOX_OCI_BUCKET is required when NAMBOX_BACKUP_STORAGE=oci');
-    const authRaw = env.NAMBOX_OCI_AUTH?.trim();
-    let auth: 'instance_principal' | 'api_key' | 'security_token' | undefined;
-    if (authRaw) {
-      if (authRaw !== 'instance_principal' && authRaw !== 'api_key' && authRaw !== 'security_token') {
-        throw new Error(`invalid NAMBOX_OCI_AUTH: ${authRaw}`);
-      }
-      auth = authRaw;
+    const authRaw = env.NAMBOX_OCI_AUTH?.trim() || 'instance_principal';
+    if (authRaw !== 'instance_principal' && authRaw !== 'api_key' && authRaw !== 'security_token') {
+      throw new Error(`invalid NAMBOX_OCI_AUTH: ${authRaw}`);
     }
     return new OciCliBackupStorage({
       bucketName,
       ...(env.NAMBOX_OCI_NAMESPACE ? { namespace: env.NAMBOX_OCI_NAMESPACE } : {}),
       ...(env.NAMBOX_OCI_PREFIX ? { prefix: env.NAMBOX_OCI_PREFIX } : {}),
-      ...(auth ? { auth } : {}),
+      auth: authRaw,
     });
   }
   throw new Error(`unsupported NAMBOX_BACKUP_STORAGE: ${backend}`);

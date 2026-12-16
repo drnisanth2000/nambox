@@ -142,7 +142,11 @@ export class LocalPgCommandRunner implements PgCommandRunner {
     if (dst.database === 'postgres') {
       throw new Error('refusing to restore backup into the system postgres database');
     }
-    if (src.host === dst.host && src.port === dst.port && src.database === dst.database) {
+    const normHost = (h: string) => {
+      const lower = h.trim().toLowerCase();
+      return (lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '[::1]') ? 'loopback' : lower;
+    };
+    if (normHost(src.host) === normHost(dst.host) && src.port === dst.port && src.database === dst.database) {
       throw new Error('refusing to restore backup onto the live source database');
     }
     const dir = await mkdtemp(join(tmpdir(), 'nambox-pgrestore-'));

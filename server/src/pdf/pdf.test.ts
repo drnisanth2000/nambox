@@ -241,4 +241,23 @@ describe('PDF proposals and server-side parsing (D3)', () => {
     expect(cards).toHaveLength(1);
     expect(cards[0]!.proposal.params.file_name).toMatch(/^\d{4}-\d{2}-\d{2}_annual-membership-receipt\.pdf$/);
   });
+
+  it('prefers labeled invoice date over due date, handles US dates, and skips clinical PDFs on ordinary mail', async () => {
+    const { extractDocumentDate } = await import('./parse.js');
+    expect(extractDocumentDate('Due Date: 2026-12-15\nInvoice Date: 30 November 2026')).toBe('2026-11-30');
+    expect(extractDocumentDate('Statement 12/31/2026')).toBe('2026-12-31');
+
+    // Ordinary mail carrying a clinical PDF must NOT produce a plaintext proposal.
+    const clinicalPdf = makeSyntheticPdf(['Discharge Summary', 'Patient Name: Sample Patient', 'Diagnosis: Fever']);
+    const w = await seedWorld({ name: 'attachment.pdf', bytes: clinicalPdf }, 'Forwarded file');
+    const cards = await proposePdfFiling({
+      api: w.api,
+      mail: w.mail,
+      fetcher: createGmailAttachmentFetcher(w.box),
+      rules: [],
+      defaultFolder: 'Finance/Inbox',
+      idempotencyKeyPrefix: 'pdf-clinical-1',
+    });
+    expect(cards).toEqual([]);
+  });
 });

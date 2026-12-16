@@ -48,35 +48,63 @@ function validYmd(year: number, month: number, day: number): string | null {
   return `${year}-${pad2(month)}-${pad2(day)}`;
 }
 
-/** Extracts the first plausible document date in ISO `yyyy-mm-dd` form. */
-export function extractDocumentDate(text: string): string | null {
-  const iso = /\b(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/.exec(text);
+function extractFirstDateFrom(segment: string): string | null {
+  const iso = /\b(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/.exec(segment);
   if (iso) {
     const found = validYmd(Number(iso[1]), Number(iso[2]), Number(iso[3]));
     if (found) return found;
   }
 
-  const dmyWord = /\b([0-3]?\d)\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2}|19\d{2})\b/i.exec(text);
+  const dmyWord = /\b([0-3]?\d)\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2}|19\d{2})\b/i.exec(segment);
   if (dmyWord) {
     const month = MONTHS[dmyWord[2]!.toLowerCase()];
     const found = month ? validYmd(Number(dmyWord[3]), Number(month), Number(dmyWord[1])) : null;
     if (found) return found;
   }
 
-  const mdyWord = /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d),?\s+(20\d{2}|19\d{2})\b/i.exec(text);
+  const mdyWord = /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d),?\s+(20\d{2}|19\d{2})\b/i.exec(segment);
   if (mdyWord) {
     const month = MONTHS[mdyWord[1]!.toLowerCase()];
     const found = month ? validYmd(Number(mdyWord[3]), Number(month), Number(mdyWord[2])) : null;
     if (found) return found;
   }
 
-  const dmySlash = /\b(0?[1-9]|[12]\d|3[01])[/-](0?[1-9]|1[0-2])[/-](20\d{2}|19\d{2})\b/.exec(text);
-  if (dmySlash) {
-    const found = validYmd(Number(dmySlash[3]), Number(dmySlash[2]), Number(dmySlash[1]));
+  const slash = /\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2}|19\d{2})\b/.exec(segment);
+  if (slash) {
+    const first = Number(slash[1]);
+    const second = Number(slash[2]);
+    const year = Number(slash[3]);
+    // Support both DD/MM/YYYY (default) and unambiguous US MM/DD/YYYY (e.g. 12/31/2026).
+    const found = (first <= 12 && second > 12)
+      ? validYmd(year, first, second)
+      : validYmd(year, second, first);
     if (found) return found;
   }
 
   return null;
+}
+
+const LABELED_DOC_DATE_RE = /\b(?:invoice|statement|bill|document|issue|receipt|tax\s+invoice)\s+date\s*[:#-]\s*([^\r\n]{6,40})/gi;
+const DUE_DATE_LINE_RE = /\b(?:due\s+date|payment\s+due|pay\s+by)\b/i;
+
+/** Extracts the document's own date in ISO `yyyy-mm-dd` form, preferring labeled document dates over due dates. */
+export function extractDocumentDate(text: string): string | null {
+  LABELED_DOC_DATE_RE.lastIndex = 0;
+  let labeled: RegExpExecArray | null;
+  while ((labeled = LABELED_DOC_DATE_RE.exec(text)) !== null) {
+    const found = extractFirstDateFrom(labeled[1] ?? '');
+    if (found) return found;
+  }
+
+  // Prefer dates on non-due-date lines before falling back to any date in the document.
+  const nonDueLines = text
+    .split(/\r?\n/)
+    .filter((line) => !DUE_DATE_LINE_RE.test(line))
+    .join('\n');
+  const fromNonDue = extractFirstDateFrom(nonDueLines);
+  if (fromNonDue) return fromNonDue;
+
+  return extractFirstDateFrom(text);
 }
 
 /** Turns a heading/filename into a safe lowercase `content-name` slug. */
@@ -159,15 +187,29 @@ export async function parsePdfBytes(
           const lines: string[] = [];
           let current = '';
           let lastY: number | null = null;
+          let pageChars = 0;
+          const remainingBudget = maxTextChars - totalChars;
           for (const item of content.items) {
+            if (pageChars >= remainingBudget) break;
             if (!('str' in item) || typeof item.str !== 'string') continue;
             const y = Array.isArray(item.transform) && typeof item.transform[5] === 'number' ? item.transform[5] : null;
             if (lastY !== null && y !== null && Math.abs(y - lastY) > 2 && current.trim()) {
               lines.push(current.trim());
+              pageChars += current.trim().length + 1;
               current = '';
             }
             if (item.str) {
-              current += (current && !current.endsWith(' ') && !item.str.startsWith(' ') ? ' ' : '') + item.str;
+              const noSpaceNeeded =
+                !current ||
+                current.endsWith(' ') ||
+                current.endsWith('-') ||
+                current.endsWith('/') ||
+                item.str.startsWith(' ') ||
+                item.str.startsWith('-') ||
+                item.str.startsWith('/');
+              const chunk = item.str.slice(0, Math.max(0, remainingBudget - pageChars));
+              current += (noSpaceNeeded ? '' : ' ') + chunk;
+              pageChars += chunk.length;
             }
             if ('hasEOL' in item && item.hasEOL && current.trim()) {
               lines.push(current.trim());
@@ -177,7 +219,7 @@ export async function parsePdfBytes(
           }
           if (current.trim()) lines.push(current.trim());
           if (lines.length > 0) {
-            const pageText = lines.join('\n').slice(0, maxTextChars - totalChars);
+            const pageText = lines.join('\n').slice(0, remainingBudget);
             pages.push(pageText);
             totalChars += pageText.length;
           }

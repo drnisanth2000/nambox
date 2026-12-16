@@ -501,6 +501,7 @@ export class StandInApi implements NamBoxApi {
    * Every approved, ready Gmail change gets a done outcome and receipt.
    */
   _finishGmailChanges(): number {
+    if (this.store.killSwitch.on) return 0;
     let done = 0;
     for (const a of this.store.actionProposals.values()) {
       if (a.state !== 'approved' || a.outcome !== null || !isGmailChange(a.action_type)) continue;

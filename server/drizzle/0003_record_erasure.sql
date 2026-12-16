@@ -90,12 +90,13 @@ BEGIN
   END IF;
   IF OLD.erased_at IS NOT NULL
      OR NEW.erased_at IS NULL
+     OR EXISTS (SELECT 1 FROM proposals p WHERE p.id = OLD.proposal_id AND p.state = 'pending')
      OR NEW.fields <> '{}'::jsonb OR NEW.fields_enc IS NOT NULL
      OR NEW.body <> '' OR NEW.attachments <> '[]'::jsonb OR NEW.changes <> '[]'::jsonb
      OR (to_jsonb(NEW) - 'fields' - 'fields_enc' - 'body' - 'attachments' - 'changes' - 'erased_at')
         IS DISTINCT FROM
         (to_jsonb(OLD) - 'fields' - 'fields_enc' - 'body' - 'attachments' - 'changes' - 'erased_at') THEN
-    RAISE EXCEPTION 'an erasure only empties a snapshot''s content, once'
+    RAISE EXCEPTION 'an erasure only empties a settled snapshot''s content, once'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;
@@ -117,10 +118,11 @@ BEGIN
   IF target IS NOT NULL AND EXISTS (
        SELECT 1 FROM proposal_items i WHERE i.proposal_id = OLD.id AND i.record_id = target) THEN
     IF OLD.erased_at IS NOT NULL OR NEW.erased_at IS NULL
+       OR OLD.state = 'pending'
        OR NEW.rationale <> '[erased]' OR NEW.owner_note IS NOT NULL
        OR (to_jsonb(NEW) - 'rationale' - 'owner_note' - 'erased_at')
           IS DISTINCT FROM (to_jsonb(OLD) - 'rationale' - 'owner_note' - 'erased_at') THEN
-      RAISE EXCEPTION 'an erasure only empties a proposal''s text, once' USING ERRCODE = 'insufficient_privilege';
+      RAISE EXCEPTION 'an erasure only empties a settled proposal''s text, once' USING ERRCODE = 'insufficient_privilege';
     END IF;
     RETURN NEW;
   END IF;

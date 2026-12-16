@@ -477,6 +477,7 @@ export class RulesService {
         RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
                   correction_count, offer_state, rule_id`;
       const row = upserted!;
+      await this._audit(tx, 'rule.correction');
 
       return {
         correction_count: row.correction_count,
@@ -557,6 +558,7 @@ export class RulesService {
         UPDATE rule_corrections
            SET offer_state = 'dismissed', updated_at = ${this.clock.now()}
          WHERE id = ${offer.id}`;
+      await this._audit(tx, 'rule.offer_dismiss');
     });
   }
 

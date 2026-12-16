@@ -7,7 +7,7 @@ import type {
 /** Extracts a lowercased email address from forms like "Name <addr@example.test>" or "addr@example.test". */
 export function normalizeAddress(raw: string): string {
   const trimmed = raw.trim();
-  const angled = /<([^<>]+)>/.exec(trimmed);
+  const angled = /<([^<>]+)>\s*$/.exec(trimmed);
   return (angled ? angled[1]! : trimmed).trim().toLowerCase();
 }
 

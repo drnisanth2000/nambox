@@ -42,8 +42,11 @@ export class InMemoryBlockLog implements BlockLog {
 //   spaced:  lower-case, lookalikes folded (NFKC), invisible characters removed, any run of
 //            spaces or punctuation made one space;
 //   compact: the same with every space and punctuation removed;
-//   digits:  the original with spaces, dots and dashes between digits removed.
+//   clean:   lookalikes folded and invisible characters removed, with separate JSON fields
+//            delimited by ASCII Record Separator (\u001e) so intra-field line breaks match
+//            without merging across distinct fields.
 const INVISIBLE = /[\u00ad\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g;
+const FIELD_SEP = '\u001e';
 
 function spaced(text: string): string {
   return ` ${text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}@]+/gu, ' ').trim()} `;
@@ -51,11 +54,6 @@ function spaced(text: string): string {
 function compact(text: string): string {
   return text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
-function joinDigits(text: string): string {
-  // Collapse separators inside a single number, never across newlines or slashes that separate distinct numbers.
-  return text.normalize('NFKC').replace(INVISIBLE, '').replace(/(?<=\d)[ \t.\-–—()]+(?=\d)/g, '');
-}
-
 function cleaned(text: string): string {
   return text.normalize('NFKC').replace(INVISIBLE, '');
 }
@@ -63,6 +61,8 @@ function cleaned(text: string): string {
 // Run on the cleaned text (lookalikes folded, invisible characters removed). Any case, and a space,
 // dot or dash may sit between the groups ("ABCPK 1234 F"), so these do not slip through either.
 const SEP = '[\\s.\\-–—]*';
+// Separators allowed within a single numeric ID/phone (includes intra-field line breaks, excludes FIELD_SEP and '/').
+const DSEP = '[\\s.\\-–—()]*';
 const PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   // Bounded local part (1..64) prevents quadratic backtracking on long runs without '@'.
   ['email', /[\w.+-]{1,64}\s*@\s*[\w-]+(?:\s*\.\s*[\w-]+)+/i],
@@ -72,9 +72,9 @@ const PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['ifsc', new RegExp(`(?<![A-Z0-9])[A-Z]{4}${SEP}0${SEP}[A-Z0-9]{6}(?![A-Z0-9])`, 'i')],
 ];
 const DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
-  ['aadhaar', /(?<!\d)[2-9]\d{11}(?!\d)/],
-  ['phone', /(?<!\d)(?:\+?91|0)?[6-9]\d{9}(?!\d)/],
-  ['account_number', /(?<!\d)\d{9,18}(?!\d)/],
+  ['aadhaar', new RegExp(`(?<!\\d)[2-9](?:${DSEP}\\d){11}(?!\\d)`)],
+  ['phone', new RegExp(`(?<!\\d)(?:\\+?91${DSEP}|0${DSEP})?[6-9](?:${DSEP}\\d){9}(?!\\d)`)],
+  ['account_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){8,17}(?!\\d)`)],
 ];
 /** Added for patient requests. */
 const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
@@ -84,7 +84,7 @@ const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['doctor_name', /\bdr(?:\.\s*|\s+)\p{L}/iu],
 ];
 const STRICT_DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
-  ['long_number', /(?<!\d)\d{5,}(?!\d)/],
+  ['long_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){4,}(?!\\d)`)],
 ];
 
 /** Checks one outgoing request. Any problem, including an error in the check, is a block. */
@@ -94,7 +94,6 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
     const hits = new Set<HitKind>();
     const spacedText = spaced(text);
     const compactText = compact(text);
-    const digitText = joinDigits(text);
     const cleanText = cleaned(text);
 
     for (const name of context.names) {
@@ -105,14 +104,13 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
       if (a !== '' && (spacedText.includes(spaced(a).trim()) || compactText.includes(compact(a)))) hits.add('address');
     }
     for (const [kind, pattern] of PATTERNS) if (pattern.test(cleanText)) hits.add(kind);
-    // Check both the original cleaned text (so two adjacent numbers stay separate) and the digit-joined text.
     for (const [kind, pattern] of DIGIT_PATTERNS) {
-      if (pattern.test(cleanText) || pattern.test(digitText)) hits.add(kind);
+      if (pattern.test(cleanText)) hits.add(kind);
     }
     if (context.strict) {
       for (const [kind, pattern] of STRICT_PATTERNS) if (pattern.test(cleanText)) hits.add(kind);
       for (const [kind, pattern] of STRICT_DIGIT_PATTERNS) {
-        if (pattern.test(cleanText) || pattern.test(digitText)) hits.add(kind);
+        if (pattern.test(cleanText)) hits.add(kind);
       }
     }
     return hits.size === 0 ? { ok: true } : { ok: false, hits: [...hits].sort() };
@@ -163,11 +161,11 @@ function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
     for (const key of Object.getOwnPropertyNames(value)) {
       const desc = Object.getOwnPropertyDescriptor(value, key);
       if (!desc || desc.get || desc.set || !desc.enumerable) throw new Error('accessor or non-enumerable property');
-      parts.push(`${key}\n${flatten(desc.value, depth + 1, seen)}`);
+      parts.push(`${key}${FIELD_SEP}${flatten(desc.value, depth + 1, seen)}`);
     }
   }
   seen.delete(value);
-  return parts.join('\n');
+  return parts.join(FIELD_SEP);
 }
 
 /**

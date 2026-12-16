@@ -109,18 +109,28 @@ export async function buildPatientCaseQuestion(
 
   scrubbedBody = normalizePresidioPlaceholders(scrubbedBody);
 
-  // Step 3: Extract age band & sex (never exact age/DOB) and convert dates to relative expressions.
-  const demographics = extractDemographicsAndScrubAges(scrubbedBody, meta, referenceDate);
-  const relativeText = relativizeDates(demographics.text, referenceDate);
+  // Step 3: Scrub ages/DOBs and relativize dates, then isolate clinical sentences.
+  const scrubbedDemo = extractDemographicsAndScrubAges(scrubbedBody, meta, referenceDate);
+  const relativeText = relativizeDates(scrubbedDemo.text, referenceDate);
 
   // Step 4: Isolate clinical sentences; fail closed if none remain.
   const clinicalSentences = isolateClinicalSentences(relativeText);
   if (clinicalSentences.length === 0) return fail(['no_clinical_sentences']);
 
+  // Derive demographics from retained clinical sentences first so excluded boilerplate
+  // (e.g. an appointment request for a different person) cannot overwrite the subject's demographics.
+  const clinicalDemo = extractDemographicsAndScrubAges(
+    clinicalSentences.join(' '),
+    { cleanedText: '', sexConflict: false, detectedIds: new Set() },
+    referenceDate,
+  );
+  const ageBand = clinicalDemo.ageBand !== 'unspecified' ? clinicalDemo.ageBand : scrubbedDemo.ageBand;
+  const sex = clinicalDemo.sex !== 'unspecified' ? clinicalDemo.sex : scrubbedDemo.sex;
+
   const question: GenericCaseQuestion = {
     kind: 'generic_case_question',
-    ageBand: demographics.ageBand,
-    sex: demographics.sex,
+    ageBand,
+    sex,
     clinicalSentences,
     question: CASE_QUESTION_PROMPT,
     label: CLINICAL_DISCLAIMER,
@@ -174,18 +184,21 @@ export async function sendPatientQuestionIfClean<T>(
   const now = options.now ?? (() => new Date());
   const built = await buildPatientCaseQuestion(mail, options);
   if (!built.ok) {
-    if (built.leakHits && built.leakHits.length > 0) {
-      await blockLog.record({
-        at: now().toISOString(),
-        strict: true,
-        hits: built.leakHits,
-      });
-    } else if (built.causes.includes('residual_identifier')) {
-      await blockLog.record({
-        at: now().toISOString(),
-        strict: true,
-        hits: ['health_id'],
-      });
+    const recordHits: HitKind[] | null = built.leakHits && built.leakHits.length > 0
+      ? built.leakHits
+      : built.causes.includes('residual_identifier')
+        ? ['name']
+        : null;
+    if (recordHits) {
+      try {
+        await blockLog.record({
+          at: now().toISOString(),
+          strict: true,
+          hits: recordHits,
+        });
+      } catch (err) {
+        options.onBlockLogError?.(err);
+      }
     }
     return {
       sent: false,

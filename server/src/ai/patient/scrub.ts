@@ -416,21 +416,23 @@ export function extractDemographicsAndScrubAges(
     return `patient (${band}, ${s})`;
   });
 
-  // Extract & scrub explicit age phrases ("a 34-year-old", "34 years of age", "62 years old", "45yo", "age 52").
-  out = out.replace(/\b(?:an?\s+)?(\d{1,3})\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|years?\s+of\s+age|yrs?\s+of\s+age|y\/o|yo|years?-old|yrs?-old)\b/gi, (full, ageStr: string) => {
-    const band = ageToBand(Number(ageStr));
-    addAge(Number(ageStr));
+  // Extract & scrub explicit age phrases ("a 34-year-old", "34 years of age", "19.5 years old", "45yo", "age 52").
+  out = out.replace(/\b(?:an?\s+)?(\d{1,3}(?:\.\d+)?)\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|years?\s+of\s+age|yrs?\s+of\s+age|y\/o|yo|years?-old|yrs?-old)\b/gi, (full, ageStr: string) => {
+    const parsedAge = Math.floor(Number(ageStr));
+    const band = ageToBand(parsedAge);
+    addAge(parsedAge);
     const hasArticle = /^an?\s+/i.test(full);
     if (band === 'unspecified') return hasArticle ? 'a patient' : 'patient';
     return hasArticle ? `a patient (${band})` : `in ${band}`;
   });
-  out = out.replace(/\b(?:age(?:d)?)\s*[:=]?\s*(\d{1,3})\b/gi, (_m, ageStr: string) => {
-    const band = ageToBand(Number(ageStr));
-    addAge(Number(ageStr));
+  out = out.replace(/\b(?:age(?:d)?)\s*[:=]?\s*(\d{1,3}(?:\.\d+)?)\b/gi, (_m, ageStr: string) => {
+    const parsedAge = Math.floor(Number(ageStr));
+    const band = ageToBand(parsedAge);
+    addAge(parsedAge);
     return band === 'unspecified' ? '' : `in ${band}`;
   });
-  out = out.replace(/\b(i\s+am|i'm)\s+(\d{1,3})(?=\s*(?:[,.;]|\band\b|\bwith\b|\bmale\b|\bfemale\b|\bman\b|\bwoman\b|\bgirl\b|\bboy\b))/gi, (_m, prefix: string, ageStr: string) => {
-    const age = Number(ageStr);
+  out = out.replace(/\b(i\s+am|i'm)\s+(\d{1,3}(?:\.\d+)?)(?=\s*(?:[,.;]|\band\b|\bwith\b|\bmale\b|\bfemale\b|\bman\b|\bwoman\b|\bgirl\b|\bboy\b))/gi, (_m, prefix: string, ageStr: string) => {
+    const age = Math.floor(Number(ageStr));
     if (age < 1 || age > 110) return _m;
     const band = ageToBand(age);
     addAge(age);
@@ -482,7 +484,7 @@ export function parseAbsoluteDate(raw: string): Date | null {
     return makeUtcDate(year, b - 1, a);
   }
 
-  const dayMonYear = s.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]+)\.?,?\s+(\d{2,4})$/i);
+  const dayMonYear = s.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([a-z]+)\.?,?\s+(\d{2,4})$/i);
   if (dayMonYear) {
     const month = MONTHS[(dayMonYear[2] ?? '').toLowerCase()];
     if (month === undefined) return null;
@@ -622,6 +624,8 @@ const CLINICAL_SIGNAL_RE = new RegExp(
   'i',
 );
 
+const STANDALONE_MATERIAL_REQUEST_RE = /^\s*(?:please\s+|could\s+you\s+|can\s+you\s+)?(?:send|share|email|mail|forward|give|provide)\s+(?:me\s+|us\s+)?(?:a|an|the|your)?\s*[^.?!]*\b(?:leaflet|brochure|pamphlet|handout|flyer|guide|sheet|form)\b/i;
+
 export function isolateClinicalSentences(text: string): string[] {
   const sentences = splitSentences(text);
   const clinical: string[] = [];
@@ -629,10 +633,12 @@ export function isolateClinicalSentences(text: string): string[] {
   for (const raw of sentences) {
     if (NON_CLINICAL_BOILERPLATE_RE.test(raw)) continue;
     if (BILLING_SENTENCE_RE.test(raw)) continue;
+    if (STANDALONE_MATERIAL_REQUEST_RE.test(raw)) continue;
     const stripped = raw.replace(LEADING_BOILERPLATE_PREFIX_RE, '').trim();
     const sentence = stripped.length >= 6 ? stripped : raw;
     if (sentence.length < 6) continue;
     if (LEADING_BOILERPLATE_PREFIX_RE.test(raw) && stripped.length < 6) continue;
+    if (STANDALONE_MATERIAL_REQUEST_RE.test(sentence)) continue;
     if (!CLINICAL_SIGNAL_RE.test(sentence)) continue;
     clinical.push(sentence);
   }
@@ -668,6 +674,11 @@ const SAFE_CAPITALIZED_WORDS = new Set([
   'after', 'before', 'during', 'no', 'not', 'none', 'history', 'family', 'medical', 'drug',
   'allergy', 'penicillin', 'paracetamol', 'ibuprofen', 'metformin', 'insulin', 'aspirin',
   'covid', 'dengue', 'malaria', 'typhoid', 'asthma', 'diabetes', 'hypertension',
+  'pulmonary', 'embolism', 'myocardial', 'infarction', 'atrial', 'fibrillation', 'pneumonia',
+  'bronchitis', 'appendicitis', 'gastritis', 'hepatitis', 'arthritis', 'migraine', 'sepsis',
+  'stroke', 'angina', 'syndrome', 'disease', 'disorder', 'failure', 'carcinoma', 'lymphoma',
+  'leukemia', 'thyroid', 'renal', 'hepatic', 'cardiac', 'coronary', 'cerebral', 'deep',
+  'vein', 'thrombosis', 'anemia', 'anaemia', 'ulcer', 'reflux',
 ]);
 const MAX_TRACKED_IDS = 200;
 

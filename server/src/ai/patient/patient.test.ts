@@ -108,9 +108,9 @@ describe('ai/patient: builds generic case questions cleanly', () => {
         return {
           text: text
             .replace(/Dr\.\s*Subramanian/g, 'Dr. <PERSON>')
-            .replace(/Apollo Hospital/g, '<ORGANIZATION>')
+            .replace(/Northwind Hospital/g, '<ORGANIZATION>')
             .replace(/Priya Sen/g, '<PERSON>'),
-          detectedNames: ['Dr. Subramanian', 'Apollo Hospital', 'Priya Sen'],
+          detectedNames: ['Dr. Subramanian', 'Northwind Hospital', 'Priya Sen'],
         };
       },
     };
@@ -118,7 +118,7 @@ describe('ai/patient: builds generic case questions cleanly', () => {
     const result = await buildPatientCaseQuestion(
       {
         referenceDate: REF_DATE,
-        body: 'I visited Apollo Hospital yesterday for severe abdominal pain and Dr. Subramanian prescribed antacids.',
+        body: 'I visited Northwind Hospital yesterday for severe abdominal pain and Dr. Subramanian prescribed antacids.',
       },
       { deidentifier: fakePresidio },
     );
@@ -267,9 +267,9 @@ describe('ai/patient: fails closed on unclear, non-clinical, or leaky mails', ()
   it('catches hospital acronyms, lowercase, punctuation, plurals, stripped UHIDs, numbered placeholders, and Unicode names', async () => {
     for (const badFacility of [
       'I visited AIIMS Hospital yesterday for chest pain and fever.',
-      'I visited apollo hospital yesterday for chest pain and fever.',
+      'I visited northwind hospital yesterday for chest pain and fever.',
       "I visited St. John's Hospital yesterday for chest pain and fever.",
-      'I visited Apollo Hospitals yesterday for chest pain and fever.',
+      'I visited Northwind Hospitals yesterday for chest pain and fever.',
     ]) {
       const res = await buildPatientCaseQuestion({ body: badFacility, referenceDate: '2027-01-16T00:00:00Z' });
       expect(res.ok).toBe(false);

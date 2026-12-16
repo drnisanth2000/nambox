@@ -59,6 +59,8 @@ export interface Deidentifier {
 export interface BuildPatientQuestionOptions {
   deidentifier?: Deidentifier | undefined;
   now?: (() => Date) | undefined;
+  /** Optional hook to surface blockLog write failures without masking a blocked patient-mail result. */
+  onBlockLogError?: ((error: unknown) => void) | undefined;
 }
 
 /**

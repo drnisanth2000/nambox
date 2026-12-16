@@ -143,7 +143,7 @@ export const SYNTHETIC_LEAKY_UHID_AND_DOCTOR_IN_CLINICAL: PatientMailInput = {
 
 export const SYNTHETIC_LEAKY_HOSPITAL_IN_CLINICAL: PatientMailInput = {
   referenceDate: REF_DATE,
-  body: 'I visited Apollo Hospital yesterday for severe abdominal pain and vomiting.',
+  body: 'I visited Northwind Hospital yesterday for severe abdominal pain and vomiting.',
 };
 
 export const SYNTHETIC_LEAKY_UNPARSED_DATE_IN_CLINICAL: PatientMailInput = {

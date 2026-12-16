@@ -113,10 +113,9 @@ export async function buildPatientCaseQuestion(
   const demographics = extractDemographicsAndScrubAges(scrubbedBody, meta, referenceDate);
   const relativeText = relativizeDates(demographics.text, referenceDate);
 
-  // Step 4: Isolate clinical sentences; fail closed if none remain or residual identifiers exist.
+  // Step 4: Isolate clinical sentences; fail closed if none remain.
   const clinicalSentences = isolateClinicalSentences(relativeText);
   if (clinicalSentences.length === 0) return fail(['no_clinical_sentences']);
-  if (hasResidualIdentifiers(clinicalSentences, meta.detectedIds)) return fail(['residual_identifier']);
 
   const question: GenericCaseQuestion = {
     kind: 'generic_case_question',
@@ -127,15 +126,19 @@ export async function buildPatientCaseQuestion(
     label: CLINICAL_DISCLAIMER,
   };
 
-  // Step 5: Strict C3 leak check before anything leaves.
+  // Step 5: Strict C3 leak check first (preserves structured leakHits), then residual-identifier backstop.
   const leakContext = {
     names: [...detectedNames],
     addresses: [...detectedAddresses],
     strict: true as const,
   };
   const leakResult = checkLeak(question, leakContext);
-  if (!leakResult.ok) {
-    return fail(['leak_detected'], leakResult.hits);
+  const hasResidual = hasResidualIdentifiers(clinicalSentences, meta.detectedIds);
+  if (!leakResult.ok || hasResidual) {
+    const causes: PatientFailCause[] = [];
+    if (!leakResult.ok) causes.push('leak_detected');
+    if (hasResidual) causes.push('residual_identifier');
+    return fail(causes, leakResult.ok ? undefined : leakResult.hits);
   }
 
   return {
@@ -176,6 +179,12 @@ export async function sendPatientQuestionIfClean<T>(
         at: now().toISOString(),
         strict: true,
         hits: built.leakHits,
+      });
+    } else if (built.causes.includes('residual_identifier')) {
+      await blockLog.record({
+        at: now().toISOString(),
+        strict: true,
+        hits: ['health_id'],
       });
     }
     return {

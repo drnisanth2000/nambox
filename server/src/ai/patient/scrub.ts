@@ -134,8 +134,22 @@ export function stripGreetings(text: string, detectedNames: Set<string>): string
       start++;
       continue;
     }
+    const inlineMatch = trimmed.match(INLINE_GREETING_RE);
+    if (inlineMatch) {
+      addDetectedName(
+        detectedNames,
+        inlineMatch[0].replace(/^(?:dear|hi|hello|hey|respected|namaste|good\s+(?:morning|afternoon|evening))\b/i, ''),
+      );
+      const remainder = trimmed.slice(inlineMatch[0].length).trim();
+      if (remainder === '') {
+        start++;
+        continue;
+      }
+      lines[start] = remainder;
+      break;
+    }
     const greetingMatch = trimmed.match(GREETING_LINE_RE);
-    if (greetingMatch && trimmed.length <= 80 && /[,!.:]$/.test(trimmed)) {
+    if (greetingMatch && trimmed.length <= 80 && /[,!:]$/.test(trimmed)) {
       addDetectedName(detectedNames, greetingMatch[1]);
       start++;
       continue;
@@ -313,8 +327,23 @@ function extractInlineAgeSex(text: string): { ageYears?: number | undefined; sex
     return { ageYears, sex };
   }
 
-  const ageMatch = text.match(/\b(\d{1,3})\s*(?:years?|yrs?|y\/o|yo)?\b/i);
-  if (ageMatch) ageYears = Number(ageMatch[1]);
+  const monthsMatch = text.match(/\b(\d{1,2})\s*(?:months?|mos?)\b/i);
+  if (monthsMatch) {
+    ageYears = Number(monthsMatch[1]) / 12;
+  } else {
+    const weeksMatch = text.match(/\b(\d{1,2})\s*(?:weeks?|wks?)\b/i);
+    if (weeksMatch) {
+      ageYears = Number(weeksMatch[1]) / 52;
+    } else {
+      const daysMatch = text.match(/\b(\d{1,2})\s*(?:days?)\b/i);
+      if (daysMatch) {
+        ageYears = Number(daysMatch[1]) / 365;
+      } else {
+        const ageMatch = text.match(/\b(\d{1,3})\s*(?:years?|yrs?|y\/o|yo)?\b/i);
+        if (ageMatch) ageYears = Number(ageMatch[1]);
+      }
+    }
+  }
   if (/\bmale\b/i.test(text)) sex = 'male';
   else if (/\bfemale\b/i.test(text)) sex = 'female';
 
@@ -387,8 +416,8 @@ export function extractDemographicsAndScrubAges(
     return `patient (${band}, ${s})`;
   });
 
-  // Extract & scrub explicit age phrases ("a 34-year-old", "34-years-old", "62 years old", "45yo", "age 52").
-  out = out.replace(/\b(?:an?\s+)?(\d{1,3})\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y\/o|yo|years?-old|yrs?-old)\b/gi, (full, ageStr: string) => {
+  // Extract & scrub explicit age phrases ("a 34-year-old", "34 years of age", "62 years old", "45yo", "age 52").
+  out = out.replace(/\b(?:an?\s+)?(\d{1,3})\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|years?\s+of\s+age|yrs?\s+of\s+age|y\/o|yo|years?-old|yrs?-old)\b/gi, (full, ageStr: string) => {
     const band = ageToBand(Number(ageStr));
     addAge(Number(ageStr));
     const hasArticle = /^an?\s+/i.test(full);
@@ -400,7 +429,7 @@ export function extractDemographicsAndScrubAges(
     addAge(Number(ageStr));
     return band === 'unspecified' ? '' : `in ${band}`;
   });
-  out = out.replace(/\b(i\s+am)\s+(\d{1,3})(?=\s*(?:[,.;]|\band\b|\bwith\b))/gi, (_m, prefix: string, ageStr: string) => {
+  out = out.replace(/\b(i\s+am|i'm)\s+(\d{1,3})(?=\s*(?:[,.;]|\band\b|\bwith\b|\bmale\b|\bfemale\b|\bman\b|\bwoman\b|\bgirl\b|\bboy\b))/gi, (_m, prefix: string, ageStr: string) => {
     const age = Number(ageStr);
     if (age < 1 || age > 110) return _m;
     const band = ageToBand(age);
@@ -462,7 +491,7 @@ export function parseAbsoluteDate(raw: string): Date | null {
     return makeUtcDate(year, month, Number(dayMonYear[1]));
   }
 
-  const monDayYear = s.match(/^([a-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{2,4})$/i);
+  const monDayYear = s.match(/^([a-z]+)\.?\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{2,4})$/i);
   if (monDayYear) {
     const month = MONTHS[(monDayYear[1] ?? '').toLowerCase()];
     if (month === undefined) return null;
@@ -499,8 +528,8 @@ export function formatRelativeDate(target: Date, reference: Date): string {
 const MONTH_PATTERN = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
 const DATE_PATTERNS: RegExp[] = [
   /(?<!\d)\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?(?!\d)/g,
-  new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_PATTERN}\\.?,?\\s+\\d{2,4}\\b`, 'gi'),
-  new RegExp(`\\b${MONTH_PATTERN}\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{2,4}\\b`, 'gi'),
+  new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?${MONTH_PATTERN}\\.?,?\\s+\\d{2,4}\\b`, 'gi'),
+  new RegExp(`\\b${MONTH_PATTERN}\\.?\\s+(?:the\\s+)?\\d{1,2}(?:st|nd|rd|th)?,?\\s+\\d{2,4}\\b`, 'gi'),
   /\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b/g,
 ];
 
@@ -555,7 +584,9 @@ export function splitSentences(text: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-const NON_CLINICAL_BOILERPLATE_RE = /^(?:(?:please\s+)?(?:find\s+attached|see\s+attached|attached\s+(?:is|are|please\s+find))|(?:can|could|may)\s+i\s+(?:book|schedule|reschedule|cancel|confirm)\s+(?:an?\s+)?appointment|please\s+(?:confirm|send|share|provide)\s+(?:my\s+)?(?:appointment|slot|timing|receipt|invoice|bill|fee)|hope\s+(?:you\s+are|this\s+finds\s+you)|looking\s+forward\s+to|please\s+(?:advise|let\s+me\s+know|reply|call\s+me|get\s+back)|thank\s+you\s+in\s+advance|kindly\s+(?:do\s+the\s+needful|check\s+and\s+revert))\b/i;
+const LEADING_BOILERPLATE_PREFIX_RE = /^(?:(?:please\s+)?(?:find\s+attached|see\s+attached|attached\s+(?:is|are|please\s+find))|please\s+(?:advise|let\s+me\s+know|reply|call\s+me|get\s+back)|kindly\s+(?:advise|check\s+and\s+revert))\s*[:,;-]?\s*/i;
+const NON_CLINICAL_BOILERPLATE_RE = /^(?:(?:can|could|may)\s+i\s+(?:book|schedule|reschedule|cancel|confirm)\s+(?:an?\s+)?appointment|please\s+(?:confirm|send|share|provide)\s+(?:my\s+)?(?:appointment|slot|timing|receipt|invoice|bill|fee)|hope\s+(?:you\s+are|this\s+finds\s+you)|looking\s+forward\s+to|thank\s+you\s+in\s+advance|kindly\s+do\s+the\s+needful)\b/i;
+const BILLING_SENTENCE_RE = /\b(?:invoice|receipt|bill(?:ing)?|fee|fees|payment|paid|rupees|rs\.?|inr|usd)\b|\$\s*\d/i;
 
 const CLINICAL_SIGNAL_RE = new RegExp(
   '\\b(?:' +
@@ -567,7 +598,7 @@ const CLINICAL_SIGNAL_RE = new RegExp(
       'chest\\s+tightness', 'fatigue', 'weakness', 'tiredness', 'numbness', 'tingling', 'bleeding',
       'discharge', 'infection', 'ulcer', 'sweating', 'insomnia', 'weight\\s+(?:loss|gain)',
       'blurr(?:ed|y)\\s+vision', 'stiffness', 'cramps', 'spasm', 'seizure', 'fainting', 'syncope',
-      'burning', 'fracture', 'sprain', 'wound', 'lump', 'nodule',
+      'burning', 'fracture', 'sprain', 'wound', 'lump', 'nodule', 'anaphylaxis', 'reaction',
       'bp', 'blood\\s+pressure', 'sugar', 'glucose', 'hba1c', 'cholesterol', 'triglycerides',
       'h(?:a)?emoglobin', 'hb', 'wbc', 'platelet', 'creatinine', 'urea', 'tsh', 'thyroid',
       'lft', 'kft', 'cbc', 'ecg', 'ekg', 'echo', 'x-?ray', 'mri', 'ct\\s+scan', 'ultrasound', 'spo2',
@@ -581,8 +612,8 @@ const CLINICAL_SIGNAL_RE = new RegExp(
       'inhaler', 'insulin', 'injection', 'vaccine', 'antibiotic', 'steroid', 'painkiller', 'antacid',
       'dose', 'dosage', 'prescribed', 'prescription', 'medication', 'medicine', 'meds',
       'paracetamol', 'ibuprofen', 'metformin', 'amlodipine', 'atorvastatin', 'omeprazole',
-      'pantoprazole', 'azithromycin', 'amoxicillin', 'cetirizine', 'levothyroxine', 'aspirin',
-      'side\\s+effect', 'missed\\s+dose', 'symptom', 'symptoms', 'diagnosis', 'allergic',
+      'pantoprazole', 'azithromycin', 'amoxicillin', 'penicillin', 'cetirizine', 'levothyroxine', 'aspirin',
+      'side\\s+effect', 'missed\\s+dose', 'symptom', 'symptoms', 'diagnosis', 'worsening',
       'chest', 'abdomen', 'abdominal', 'stomach', 'back', 'neck', 'shoulder', 'knee', 'ankle',
       'wrist', 'joint', 'joints', 'throat', 'ear', 'eye', 'nose', 'sinus', 'skin', 'urine', 'urinary',
       'stool', 'bowel', 'lungs', 'breathing', 'respiratory', 'blood',
@@ -595,9 +626,13 @@ export function isolateClinicalSentences(text: string): string[] {
   const sentences = splitSentences(text);
   const clinical: string[] = [];
 
-  for (const sentence of sentences) {
+  for (const raw of sentences) {
+    if (NON_CLINICAL_BOILERPLATE_RE.test(raw)) continue;
+    if (BILLING_SENTENCE_RE.test(raw)) continue;
+    const stripped = raw.replace(LEADING_BOILERPLATE_PREFIX_RE, '').trim();
+    const sentence = stripped.length >= 6 ? stripped : raw;
     if (sentence.length < 6) continue;
-    if (NON_CLINICAL_BOILERPLATE_RE.test(sentence)) continue;
+    if (LEADING_BOILERPLATE_PREFIX_RE.test(raw) && stripped.length < 6) continue;
     if (!CLINICAL_SIGNAL_RE.test(sentence)) continue;
     clinical.push(sentence);
   }
@@ -608,16 +643,33 @@ export function isolateClinicalSentences(text: string): string[] {
 const RESIDUAL_URL_RE = /https?:\/\/|www\./i;
 const RESIDUAL_PLACEHOLDER_RE = /<[A-Z][A-Z0-9_-]{1,}>|\[[A-Z][A-Z0-9_-]{1,}\]/;
 const RESIDUAL_FACILITY_NOUN_RE = /\b([A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,3})\s+(?:hospitals?|clinics?|medical\s+cent(?:er|re)s?|nursing\s+homes?|diagnostics|pathology|institutes?)\b/gi;
+const FACILITY_PREPOSITIONS = new Set([
+  'to', 'at', 'in', 'from', 'into', 'of', 'for', 'with', 'near', 'by', 'on',
+  'was', 'were', 'is', 'are', 'been', 'be', 'am', 'admitted', 'discharged',
+  'visited', 'visit', 'went', 'go', 'going', 'patient', 'brought', 'taken', 'referred',
+]);
 const GENERIC_FACILITY_MODIFIERS = new Set([
   'a', 'an', 'the', 'my', 'our', 'their', 'his', 'her', 'your', 'this', 'that',
-  'local', 'nearby', 'nearest', 'nearest', 'private', 'government', 'public', 'general',
-  'at', 'to', 'in', 'from', 'of', 'for', 'with', 'visit', 'visited', 'went', 'go', 'going',
-  'near', 'any', 'other', 'another', 'same', 'outpatient', 'emergency', 'eye', 'dental',
+  'local', 'nearby', 'nearest', 'private', 'government', 'public', 'general',
+  'any', 'other', 'another', 'same', 'outpatient', 'emergency', 'eye', 'dental',
   'skin', 'heart', 'ent', 'pediatric', 'paediatric', 'orthopedic', 'orthopaedic',
 ]);
 const RESIDUAL_STREET_RE = /\b\d{1,5}\s+[A-Za-z.\s]{2,25}\s+(?:Road|Rd|Street|St|Avenue|Ave|Lane|Ln|Nagar|Colony|Layout|Sector)\b/i;
 const RESIDUAL_PINCODE_RE = /\bpin\s*(?:code)?\s*[:\-]?\s*\d{6}\b/i;
-const RESIDUAL_EXACT_AGE_RE = /\b(?:dob|date\s+of\s+birth|born\s+(?:on|in\s+(?:19|20)\d{2}))\b|\b\d{1,3}\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y\/o|yo|years?-old|yrs?-old)\b/i;
+const RESIDUAL_EXACT_AGE_RE = /\b(?:dob|date\s+of\s+birth|born\s+(?:on|in\s+(?:19|20)\d{2}))\b|\b\d{1,3}\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|years?\s+of\s+age|yrs?\s+of\s+age|y\/o|yo|years?-old|yrs?-old)\b|\bi(?:\s+am|'m)\s+\d{1,3}\b/i;
+const RESIDUAL_LOCATION_RE = /\b(?:live|lives|living|reside|resides|residing|stay|staying|located|born|from)\s+(?:in|at|near)\s+[A-Z][A-Za-z.'-]{2,}\b/;
+const RESIDUAL_CASE_CODE_RE = /\b(?:case|patient|file|record|ref(?:erence)?|token|reg(?:istration)?|op|ip|uhid|mrn)\s*(?:code|id|no\.?|number|#)\s*(?:is|:|#|-)?\s*[A-Za-z0-9-]{3,}\b/i;
+const RESIDUAL_PROPER_NAME_PAIR_RE = /\b([A-Z][a-z]{1,20})\s+([A-Z][a-z]{1,20})\b/g;
+const SAFE_CAPITALIZED_WORDS = new Set([
+  'a', 'an', 'the', 'my', 'our', 'his', 'her', 'their', 'this', 'that', 'these', 'those',
+  'patient', 'doctor', 'clinician', 'mild', 'moderate', 'severe', 'acute', 'chronic',
+  'high', 'low', 'left', 'right', 'upper', 'lower', 'blood', 'pressure', 'heart', 'rate',
+  'chest', 'pain', 'fever', 'cough', 'type', 'vitamin', 'daily', 'twice', 'once', 'since',
+  'after', 'before', 'during', 'no', 'not', 'none', 'history', 'family', 'medical', 'drug',
+  'allergy', 'penicillin', 'paracetamol', 'ibuprofen', 'metformin', 'insulin', 'aspirin',
+  'covid', 'dengue', 'malaria', 'typhoid', 'asthma', 'diabetes', 'hypertension',
+]);
+const MAX_TRACKED_IDS = 200;
 
 function hasNamedFacility(sentence: string): boolean {
   RESIDUAL_FACILITY_NOUN_RE.lastIndex = 0;
@@ -625,11 +677,31 @@ function hasNamedFacility(sentence: string): boolean {
   while ((match = RESIDUAL_FACILITY_NOUN_RE.exec(sentence)) !== null) {
     const prefix = (match[1] ?? '').trim();
     const tokens = prefix.split(/\s+/).filter(Boolean);
-    const hasSpecificToken = tokens.some((t) => {
+    // Only inspect tokens after the last preposition/verb ("admitted to hospital" -> []).
+    let startIdx = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const lower = (tokens[i] ?? '').toLowerCase().replace(/^['.]+|['.]+$/g, '');
+      if (FACILITY_PREPOSITIONS.has(lower)) startIdx = i + 1;
+    }
+    const candidateTokens = tokens.slice(startIdx);
+    const hasSpecificToken = candidateTokens.some((t) => {
       const lower = t.toLowerCase().replace(/^['.]+|['.]+$/g, '');
       return lower.length >= 2 && !GENERIC_FACILITY_MODIFIERS.has(lower);
     });
     if (hasSpecificToken) return true;
+  }
+  return false;
+}
+
+function hasResidualProperName(sentence: string): boolean {
+  RESIDUAL_PROPER_NAME_PAIR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = RESIDUAL_PROPER_NAME_PAIR_RE.exec(sentence)) !== null) {
+    const first = (match[1] ?? '').toLowerCase();
+    const second = (match[2] ?? '').toLowerCase();
+    if (!SAFE_CAPITALIZED_WORDS.has(first) && !SAFE_CAPITALIZED_WORDS.has(second)) {
+      return true;
+    }
   }
   return false;
 }
@@ -643,9 +715,10 @@ export function hasResidualIdentifiers(
   sentences: readonly string[],
   detectedIds?: ReadonlySet<string>,
 ): boolean {
-  const idPatterns = detectedIds && detectedIds.size > 0
-    ? [...detectedIds].map((id) => new RegExp(`(?<![A-Za-z0-9])${escapeRegex(id)}(?![A-Za-z0-9])`, 'i'))
-    : [];
+  if (detectedIds && detectedIds.size > MAX_TRACKED_IDS) return true;
+  const combinedIdPattern = detectedIds && detectedIds.size > 0
+    ? new RegExp(`(?<![A-Za-z0-9])(?:${[...detectedIds].map(escapeRegex).join('|')})(?![A-Za-z0-9])`, 'i')
+    : null;
 
   for (const s of sentences) {
     if (/^\s*>/.test(s)) return true;
@@ -655,9 +728,10 @@ export function hasResidualIdentifiers(
     if (RESIDUAL_STREET_RE.test(s)) return true;
     if (RESIDUAL_PINCODE_RE.test(s)) return true;
     if (RESIDUAL_EXACT_AGE_RE.test(s)) return true;
-    for (const re of idPatterns) {
-      if (re.test(s)) return true;
-    }
+    if (RESIDUAL_LOCATION_RE.test(s)) return true;
+    if (RESIDUAL_CASE_CODE_RE.test(s)) return true;
+    if (hasResidualProperName(s)) return true;
+    if (combinedIdPattern && combinedIdPattern.test(s)) return true;
   }
   return false;
 }

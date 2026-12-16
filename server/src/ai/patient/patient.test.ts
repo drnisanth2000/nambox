@@ -366,4 +366,78 @@ describe('ai/patient: records are typed and stored as phi', () => {
     });
     expect(failedRecord.phi.case_question).toBeNull();
   });
+
+  it('handles exact-age variants, infant months metadata, inline greetings, Month-the-DD dates, and clinical/billing isolation', async () => {
+    const ref = '2027-01-16T00:00:00Z';
+
+    const ageSex = await buildPatientCaseQuestion({ body: 'I am 34 female with fever.', referenceDate: ref });
+    expect(ageSex.ok).toBe(true);
+    if (ageSex.ok) {
+      expect(ageSex.question.ageBand).toBe('30s');
+      expect(ageSex.question.sex).toBe('female');
+      expect(ageSex.question.clinicalSentences.join(' ')).not.toContain('34');
+    }
+
+    const yearsOfAge = await buildPatientCaseQuestion({ body: 'I am 34 years of age and have persistent cough.', referenceDate: ref });
+    expect(yearsOfAge.ok).toBe(true);
+    if (yearsOfAge.ok) {
+      expect(yearsOfAge.question.ageBand).toBe('30s');
+      expect(yearsOfAge.question.clinicalSentences.join(' ')).not.toContain('34');
+    }
+
+    const infant = await buildPatientCaseQuestion({ body: 'Age: 8 months\nPersistent fever and cough since yesterday.', referenceDate: ref });
+    expect(infant.ok).toBe(true);
+    if (infant.ok) expect(infant.question.ageBand).toBe('infant');
+
+    const hiChest = await buildPatientCaseQuestion({ body: 'Hi, I have chest pain.', referenceDate: ref });
+    expect(hiChest.ok).toBe(true);
+    if (hiChest.ok) expect(hiChest.question.clinicalSentences[0]).toContain('chest pain');
+
+    const dearChest = await buildPatientCaseQuestion({ body: 'Dear Dr Smith, I have chest pain.', referenceDate: ref });
+    expect(dearChest.ok).toBe(true);
+    if (dearChest.ok) expect(dearChest.question.clinicalSentences[0]).toContain('chest pain');
+
+    const monthTheDay = await buildPatientCaseQuestion({ body: 'I had pain on January the 2nd, 2027.', referenceDate: ref });
+    expect(monthTheDay.ok).toBe(true);
+    if (monthTheDay.ok) expect(monthTheDay.question.clinicalSentences.join(' ')).not.toMatch(/January|2027/);
+
+    const genericHospital = await buildPatientCaseQuestion({ body: 'Patient was admitted to hospital for fever.', referenceDate: ref });
+    expect(genericHospital.ok).toBe(true);
+
+    const billing = await buildPatientCaseQuestion({ body: 'The blood test invoice is 500 rupees.', referenceDate: ref });
+    expect(billing.ok).toBe(false);
+
+    const allergy = await buildPatientCaseQuestion({ body: 'I have fever and a rash. Penicillin causes anaphylaxis.', referenceDate: ref });
+    expect(allergy.ok).toBe(true);
+    if (allergy.ok) expect(allergy.question.clinicalSentences.join(' ')).toContain('anaphylaxis');
+
+    const adviseWorsening = await buildPatientCaseQuestion({ body: 'Please advise, the chest pain is worsening.', referenceDate: ref });
+    expect(adviseWorsening.ok).toBe(true);
+
+    const attachedHistory = await buildPatientCaseQuestion({ body: 'Please find attached my fever history.', referenceDate: ref });
+    expect(attachedHistory.ok).toBe(true);
+  });
+
+  it('fails closed on mid-sentence proper names, locations, short case codes, and records residual_identifier blocks in BlockLog', async () => {
+    const ref = '2027-01-16T00:00:00Z';
+
+    const nameLeak = await buildPatientCaseQuestion({ body: 'My wife Priya Sen has high fever and severe headache since yesterday.', referenceDate: ref });
+    expect(nameLeak.ok).toBe(false);
+
+    const locationLeak = await buildPatientCaseQuestion({ body: 'I live in London and have fever.', referenceDate: ref });
+    expect(locationLeak.ok).toBe(false);
+
+    const caseCodeLeak = await buildPatientCaseQuestion({ body: 'I have fever and my case code is 1234.', referenceDate: ref });
+    expect(caseCodeLeak.ok).toBe(false);
+
+    const blockLog = new InMemoryBlockLog();
+    const res = await sendPatientQuestionIfClean(
+      { body: 'I live in London and have fever.', referenceDate: ref },
+      async () => 'never',
+      blockLog,
+      { deidentifier: { deidentify: async (t) => ({ text: t }) } },
+    );
+    expect(res.sent).toBe(false);
+    expect(blockLog.blocks.length).toBeGreaterThanOrEqual(1);
+  });
 });

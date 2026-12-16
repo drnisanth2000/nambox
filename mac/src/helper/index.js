@@ -1,5 +1,11 @@
 export { HelperClient, HelperClientError } from './client.js';
 export {
+  assertSafeFileName,
+  createPdfFilingHandler,
+  normalizeFilingFolder,
+  sha256Hex,
+} from './filing.js';
+export {
   InMemoryKeychain,
   KEYCHAIN_ACCOUNTS,
   KEYCHAIN_SERVICE,

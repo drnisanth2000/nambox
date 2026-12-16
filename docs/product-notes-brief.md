@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 125 | Owner decisions on the 12 parked infrastructure/AI/dev rows (all "yes", kept for later): 53, 120, 122, 45–47/37, 104, 105, 20 ("MedGemma or similar"), 38, 70, 111, 143 (deferred), and 144 (deferred). Only the 9 future profession packs remain Proposed. |
 | 2026-12-16 | 124 | Owner decisions on the final 6 unparked proposals: 107 ("ok"), 108 ("ok"), 116 ("ok"), and 117 ("ok") approved; 143 (`ai-memory`, "ok differed as of now") and 144 (Pocock SOP, "differed antigravity gemini skills being used as of now") deferred/parked for later. All 205 active rows are now Decided (21 parked/deferred for later, 0 open). |
 | 2026-12-16 | 123 | Owner decisions on rows 55 ("ok"), 78 ("ok"), 84 ("ok"), 88 ("ok"), and 136 ("ok"): pack views, life-map/daily-note navigation, tag promotion, 13 facets in 3 layers, and Raycast snippets/password manager. |
 | 2026-12-16 | 122 | Owner decisions on rows 50 ("AGPL parts REQUIRES owner approval after thorough r & d"), 43 ("ok"), 49 ("ok"), 35 ("ok"), and 110 ("ok"). |
@@ -463,7 +464,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-205 rows are decided by the owner, 21 are proposals awaiting your yes (all 21 parked/deferred for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+217 rows are decided by the owner, 9 are proposals awaiting your yes (all 9 future profession packs parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -480,7 +481,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 130 | Switch from OneOS piece by piece if selling to others is a real goal; checkpoint after the email slice | Decided | Owner (round 114): "yes" (depends on Q80) |
 | 51 | One platform, one codebase, one login; each profession is a pack switched on per workspace | Decided | Owner (round 114): "yes" (editions are marketing only) |
 | 52 | Pack contract: a manifest of data types, screens, workflows, rules, templates, adapters, AI skills, roles, compliance; core never depends on a pack | Decided | Owner (round 117): "yes it has its own work flow agents skills as custom desigen by the user" (turning a pack off hides it and keeps its data) |
-| 53 | Packs that need stricter hosting (Clinic, Gov office) run on a dedicated or India-hosted copy of the same code | Proposed | Parked for later (owner, round 105) |
+| 53 | Packs that need stricter hosting (Clinic, Gov office) run on a dedicated or India-hosted copy of the same code | Decided | Owner (round 125): "yes" (for later) |
 
 ### B. Year one: your setup and what comes first
 
@@ -494,9 +495,9 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 75 | Email cleanup and PDF autopilot (unlock, file, dedupe), carried over from OneOS Phase 3; AI suggests, never deletes | Decided | Owner (round 114): "yes" (conflict C2) |
 | 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Decided | Owner (round 117): "yes" (answers Q67) |
 | 124, 125 | Dropped: no email bridge through Hermes; NamBox email comes first (conflict C5) | Decided | Owner, round 105: "no". Was: Hermes bridge for digest, drafts and cleanup saving verdicts, rules and memory in NamBox formats |
-| 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Proposed | Sensitive letters drafted only by our own models; Parked for later (owner, round 105) |
+| 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Decided | Owner (round 125): "yes" (sensitive letters drafted only by our own models; for later) |
 | 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Decided | Owner (round 119): "ok" (NMC medical-advertising and AI-label checks) |
-| 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Proposed | Astra or Astro is Q76; Parked for later (owner, round 105) |
+| 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Decided | Owner (round 125): "yes" (Astra or Astro is Q76; for later) |
 | 99, 123 | The Agent finance tool and eVesh become the Finance and Wealth packs; statements and CAS arrive in the inbox; Zoho pushes go through the outbox | Decided | Both keep running until their slice; Agent tool backup is a separate session |
 | 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Decided | Owner (round 123): "ok" (no building needed now) |
 | 23 | Whether the job inbox is allowed under the employer's IT policy | Decided | Owner: "no restrictions i can use all emails" |
@@ -567,10 +568,10 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 135 | Presidio is the main tool for hiding personal details, plus our own Indian ID detectors | Decided |  |
 | 97 | Graduation (Cascade Learning, CL): AI decisions logged with your verdict, then a small model, then a rule; shadow-tested, owner-approved, falls back on accuracy loss. A rule that breaks asks the owner for a fix; it is never silently weakened | Decided | Owner, round 106: "yes", noting the Cascade Learning name and that broken rules prompt the owner |
 | 106 | AI engineering rules: Zod-checked outputs, all calls through the gateway, golden-set evals in CI run with the existing test tool (Vitest), full traces, guardrails. Promptfoo and Langfuse are not added now; each comes back as its own proposal only if needed | Decided | Owner, round 107: "change" as recommended, to keep the server within its ~2 GB memory share (214). Was: self-hosted Promptfoo and Langfuse |
-| 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Proposed | Threshold is Q41; Parked for later (owner, round 107) |
-| 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Proposed | Later; Parked for later (owner, round 105) |
-| 105 | Knowledge packs: a professional's own books answer with checked page citations | Proposed | Later; Parked for later (owner, round 105) |
-| 20 | MedGemma for drafting only; regulator-cleared models for detection | Proposed | Clinic pack; Parked for later (owner, round 105) |
+| 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Decided | Owner (round 125): "yes" (threshold is Q41; for later) |
+| 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Decided | Owner (round 125): "yes" (for later) |
+| 105 | Knowledge packs: a professional's own books answer with checked page citations | Decided | Owner (round 125): "yes" (for later) |
+| 20 | MedGemma or similar for drafting only; regulator-cleared models for detection | Decided | Owner (round 125): "yes" (MedGemma or similar; Clinic pack, for later) |
 | 142 | Apple's on-device model is an optional extra local model through the Mac app, later, not in the first release; it stays out of the study's AI arm. Apple Mail's own summaries are fine for personal reading; it cannot run on the VPS | Decided | Owner, round 107: "yes, optional extra for later". Challenges noted: the Mac must be awake, a small model (sorting and summaries, weak at drafting), a small Swift helper beside the Electron app, Apple-chip Macs with Apple Intelligence only |
 
 ### F. Agents, assistants and the desktop
@@ -606,7 +607,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 15 | The app only proposes; the doctor reads, edits and signs every clinical output | Decided |  |
 | 19 | HIPAA and DPDP as per-tenant compliance profiles on one core | Decided | Owner (round 113): "Yes. #19" |
 | 28 | Compliance-ready core now (isolation, keys, audit, roles, consent table); heavy modules later | Decided | Owner (round 112): "ok" |
-| 38 | Government tenants: Indian hosting, self-hosted models only, on-premise option | Proposed | Parked for later (owner, round 105) |
+| 38 | Government tenants: Indian hosting, self-hosted models only, on-premise option | Decided | Owner (round 125): "yes" (for later) |
 | 148 | Sessions: the app is served from the same origin as its API, with httpOnly, Secure, SameSite cookie sessions set by the server. No tokens held in the browser and no CORS | Decided | Passkeys and patient data make browser-held tokens the wrong default (139) |
 | 149 | Row-level security is enforced, not conventional: the app connects as a NOBYPASSRLS role, every tenant table carries FORCE ROW LEVEL SECURITY, and the tenant context is set with SET LOCAL inside the transaction so a pooled connection cannot leak it. A cross-tenant isolation test runs in CI from the first slice | Decided | Days of work, not an afternoon; a policy per migration is part of the review. The policy set is spelled out in 11.5 |
 | 150 | A receipt for an outside action goes in audit\_events, never in a version. Any local state change that action causes writes an ordinary record\_version linked to that audit\_event\_id | Decided | External side effects are not revertible, so they are logged rather than versioned (section 11) |
@@ -625,7 +626,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Decided | Owner (round 117): "ok" |
 | 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Decided | Owner (round 116): "yes" |
 | 71, 63 | Clients: React web app; phone as a PWA first (capture, approve, today), Expo app later; Tauri desktop companion | Decided | Owner (round 116): "sure" (answers Q9 and Q49; Electron used for first release, portable to Tauri 3) |
-| 70 | Billing: Zoho Payments and Billing plus RevenueCat, one entitlement table that also switches packs | Proposed | Before SaaS; Parked for later (owner, round 105) |
+| 70 | Billing: Zoho Payments and Billing plus RevenueCat, one entitlement table that also switches packs | Decided | Owner (round 125): "yes" (before SaaS, for later) |
 | 147 | React with TypeScript and Vite for the web client, served same-origin. Chosen for the view engine — five views over one record set (table, board, calendar, timeline, page) with saved filters, sort, group and inline editing — not for any grid library | Decided | Carries 54 and 57; tightens the client half of 71 and 63 |
 | 158 | The API has no endpoint that mutates a record. Every write is a proposal; an owner's own edit creates and approves one inside a single transaction; an agent session can propose but has no approve capability at all | Decided | Hermes proposing and never approving becomes a missing permission rather than a remembered rule (11.7) |
 | 159 | Outside actions live in their own action\_proposals table, not a widened proposals, bound by an action\_hash over the canonicalised {action\_type, params} and checked at approval beside the pending state and the expiry | Decided | Carries S7's exact-bytes rule into the world without exempting half of proposals from the invariants that make the rest trustworthy (11.8) |
@@ -662,9 +663,9 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Decided | Owner (round 120): "ok" |
 | 116 | Goal-based development on top of task contracts; /goal only for testable goals | Decided | Owner (round 124): "ok" |
 | 117 | Also: AI budget dashboard, protected CI files, made-up data generator, safe migrations, dependency bot, pipeline numbers, repo mirror, weekly use session | Decided | Owner (round 124): "ok" |
-| 111 | Dev kit plugin: build for our own repos first, publish free later | Proposed | After Q42 and Q75; Parked for later (owner, round 105) |
-| 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Proposed | Owner (round 124): "ok differed as of now" (parked/deferred for later; MIT, v3.7) |
-| 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Proposed | Owner (round 124): "differed antigravity gemini skills being used as of now" (parked/deferred for later) |
+| 111 | Dev kit plugin: build for our own repos first, publish free later | Decided | Owner (round 125): "yes" (after Q42 and Q75, for later) |
+| 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Decided | Owner (round 125): "yes" (deferred as of now, MIT, v3.7) |
+| 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Decided | Owner (round 125): "yes" (deferred while using Antigravity/Gemini skills) |
 
 ### K. First release (MVP), grilled 2026-12-14
 

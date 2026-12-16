@@ -4,6 +4,7 @@ import { Cleanup } from '../screens/Cleanup/Cleanup'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Outbox } from '../screens/Outbox/Outbox'
 import { Placeholder } from '../screens/Placeholder'
+import { Setup } from '../screens/Setup/Setup'
 import { Today } from '../screens/Today/Today'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
@@ -37,7 +38,7 @@ function Screen({ route }: { route: string }) {
       return <Outbox />
     case '/settings':
       return <Placeholder name="Settings" />
-    // First-release screens (A7). Each is filled in by its own ticket (E6, E8); E1–E3 and E5 are built.
+    // First-release screens (A7). Each is filled in by its own ticket (E6, E7); E1–E5 and E8 are built.
     case '/inbox':
       return <Inbox />
     case '/approvals':
@@ -47,7 +48,7 @@ function Screen({ route }: { route: string }) {
     case '/rules':
       return <Placeholder name="Rules" />
     case '/setup':
-      return <Placeholder name="First-run setup" />
+      return <Setup />
     default:
       return (
         <div>

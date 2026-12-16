@@ -38,17 +38,25 @@ export class LiveMail {
 
   /** Runs until the signal aborts. A failed round is reported and the next one still runs. */
   async run(signal: AbortSignal): Promise<void> {
+    const notify = (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => {
+      try {
+        this.o.onRound?.(round);
+      } catch {
+        // Reporting errors must never stop the live mail loop.
+      }
+    };
     while (!signal.aborted) {
       let failed = false;
       try {
-        this.o.onRound?.({ ...(await this.round()), failed: false });
+        const result = await this.round();
+        notify({ ...result, failed: false });
       } catch {
         failed = true;
-        this.o.onRound?.({ failed: true }); // no detail: an error here may quote a mail
+        notify({ failed: true }); // no detail: an error here may quote a mail
       }
       if (signal.aborted) break;
       if (this.o.idle && !failed) {
-        const waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal).then(() => true, () => false);
+        const waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal).catch(() => false);
         if (!waited && !signal.aborted) await sleep(this.pollMs, signal);
       } else {
         await sleep(this.pollMs, signal);

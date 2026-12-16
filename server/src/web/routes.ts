@@ -118,6 +118,8 @@ export interface ApiRouterDeps {
   > | ServerApi;
   setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
   decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
+  /** Optional hook called on unexpected 500 errors (defaults to logging error name and route path only). */
+  onError?: (err: unknown, path: string) => void;
 }
 
 /**
@@ -132,6 +134,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     if (err instanceof HttpRequestError) {
       return c.json({ code: err.code, message: err.message }, err.status);
+    }
+    if (deps.onError) {
+      deps.onError(err, c.req.path);
+    } else {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      console.error(`[nambox] unexpected API error (${name}) on ${c.req.path}`);
     }
     return c.json({ code: 'internal_error', message: 'Something went wrong on the server' }, 500);
   });
@@ -350,7 +358,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function validateRecordQuery(body: Record<string, unknown>): void {
-  if (!Array.isArray(body.kinds) || body.kinds.length === 0 || !body.kinds.every((k) => typeof k === 'string')) {
+  if (!Array.isArray(body.kinds) || body.kinds.length !== 1 || typeof body.kinds[0] !== 'string') {
     throw new ApiError(422, 'unsupported_query', 'This query is not supported');
   }
   if (body.where !== undefined) {
@@ -406,10 +414,10 @@ function validateProposalIntent(body: Record<string, unknown>): void {
     if (!isPlainObject(item)) {
       throw new ApiError(422, 'invalid_params', 'Each proposal item must be an object');
     }
-    if (item.record_id !== undefined && item.record_id !== null && typeof item.record_id !== 'string') {
+    if (!('record_id' in item) || (item.record_id !== null && typeof item.record_id !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'Invalid record reference in proposal item');
     }
-    if (item.base_version_id !== undefined && item.base_version_id !== null && typeof item.base_version_id !== 'string') {
+    if (!('base_version_id' in item) || (item.base_version_id !== null && typeof item.base_version_id !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'Invalid base version in proposal item');
     }
     if (item.kind !== undefined && typeof item.kind !== 'string') {

@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 110 | Owner decision on row 23: no IT policy restrictions on connecting work/job email ("no restrictions i can use all emails"), closing the last Open row. |
 | 2026-12-15 | 109 | Owner review, batch 4: agents. 59 approved; 127, 128 and 129 dropped: in the owner's words, NamBox doesn't need Hermes, and any outside assistant connects later through NamBox's own connection point (60); 42 approved, with browser automation after the first release |
 | 2026-12-15 | 108 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) approved as an optional extra for later, outside the study |
 | 2026-12-15 | 107 | Owner review, batch 2: AI and privacy. 69 approved for codebook / de-identified requests, with cost per customer later and fixed-monthly Gemini and Grok sign-in plans added as gateway providers (tokens and estimated API cost logged, monthly fees counted, separate from the OpenRouter caps, zero-retention calls kept on OpenRouter); 132 rewritten to match the codebook and to move own models to later; 133 rewritten: rules first plus one AI suggestion per mail during the study; 97 approved and named Cascade Learning, with broken rules sent to the owner; 141 approved for the first release, with browser reading of other accounts later |
@@ -448,7 +449,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-152 rows are decided by the owner, 73 are proposals awaiting your yes (19 of them parked for later), and 1 is open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+153 rows are decided by the owner, 73 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -484,7 +485,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Proposed | Astra or Astro is Q76; Parked for later (owner, round 105) |
 | 99, 123 | The Agent finance tool and eVesh become the Finance and Wealth packs; statements and CAS arrive in the inbox; Zoho pushes go through the outbox | Decided | Both keep running until their slice; Agent tool backup is a separate session |
 | 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Proposed | No building needed now |
-| 23 | Whether the job inbox is allowed under the employer's IT policy | Open | Owner to check |
+| 23 | Whether the job inbox is allowed under the employer's IT policy | Decided | Owner: "no restrictions i can use all emails" |
 | 145 | From Life OS Dashboard: renewal and subscription tracker fed by email (first release); then review rituals (daily to yearly) built from your data, goals linked to projects and habits with streaks, ICE scoring for ideas and projects, a limit on active projects, scores worked out by code; skip personality and astrology profiles, AI reading all your data in the cloud, and Notion lock-in | Proposed | Round 51; extends 78, 94, 121 and 140; owner kept the Yes ideas (round 52), timing and details to deliberate later |
 
 ### C. Data, notes, fields and views

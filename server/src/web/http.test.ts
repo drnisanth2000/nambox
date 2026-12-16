@@ -148,8 +148,6 @@ describe('HTTP API + HttpApi (A4)', () => {
       ['getBudgets', () => api.getBudgets()],
       ['changeBudgetLimit', () => api.changeBudgetLimit('ordinary', 60, 'k6')],
       ['answerBudgetQuestion', () => api.answerBudgetQuestion('study', { spend_more_usd: 10 }, 'k7')],
-      ['listDevices', () => api.listDevices()],
-      ['revokeDevice', () => api.revokeDevice('device-1', 'k8')],
       ['tagMail', () => api.tagMail(h.id('mail-1'), 'v1', 'h1', ['Company'], 'k9')],
     ];
 

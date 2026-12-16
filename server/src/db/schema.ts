@@ -254,6 +254,42 @@ export const authSessions = pgTable('auth_sessions', {
   revokedAt: timestamp('revoked_at', tz),
 });
 
+export const helperPairingCodes = pgTable('helper_pairing_codes', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  codeHash: text('code_hash').notNull(),
+  deviceName: text('device_name').notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  usedAt: timestamp('used_at', tz),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
+export const helperDevices = pgTable('helper_devices', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  name: text('name').notNull(),
+  tokenHash: text('token_hash').notNull(),
+  pairedAt: timestamp('paired_at', tz).notNull(),
+  lastSeenAt: timestamp('last_seen_at', tz),
+  revokedAt: timestamp('revoked_at', tz),
+});
+
+export const helperJobs = pgTable('helper_jobs', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  actionProposalId: uuid('action_proposal_id').notNull(),
+  actionType: text('action_type').notNull(),
+  params: jsonb('params').notNull(),
+  state: text('state').notNull(),
+  claimedByDeviceId: uuid('claimed_by_device_id'),
+  claimedAt: timestamp('claimed_at', tz),
+  leaseExpiresAt: timestamp('lease_expires_at', tz),
+  completedAt: timestamp('completed_at', tz),
+  receipt: jsonb('receipt'),
+  errorMessage: text('error_message'),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
@@ -276,4 +312,7 @@ export const ALL_TABLES = {
   'public.auth_passkeys': authPasskeys,
   'public.auth_challenges': authChallenges,
   'public.auth_sessions': authSessions,
+  'public.helper_pairing_codes': helperPairingCodes,
+  'public.helper_devices': helperDevices,
+  'public.helper_jobs': helperJobs,
 } as const;

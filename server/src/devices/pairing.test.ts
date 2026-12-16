@@ -1,0 +1,312 @@
+// D2 acceptance:
+// - an unpaired helper gets nothing (401);
+// - a pairing code is single-use and expires;
+// - only approved action proposals can be queued as helper jobs (§11.3, §11.8);
+// - a job is handed out once even with two helpers polling concurrently (FOR UPDATE SKIP LOCKED);
+// - revoking either the device token or the Cloudflare Access service token returns 401;
+// - every pairing / revocation / job event is audited and tenant-isolated under RLS (§11.4, §11.5).
+import type { Sql } from 'postgres';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { systemClock } from '../../../web/src/api/clock.js';
+import { createApp } from '../app.js';
+import { verifyAuditChain } from '../db/audit.js';
+import { createTenant, withTenant } from '../db/tenant.js';
+import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
+import { ServerApi } from '../records/ServerApi.js';
+import { DevicePairingService } from './DevicePairingService.js';
+
+let db: TestDatabase;
+let appSql: Sql;
+let tenants = 0;
+
+beforeAll(async () => {
+  db = await startTestDatabase();
+  appSql = db.as('nambox_app');
+}, 180_000);
+
+afterAll(async () => {
+  await db?.stop();
+});
+
+async function newTenant(): Promise<string> {
+  tenants += 1;
+  const id = `0190e000-0000-7000-8000-${(0xd2000 + tenants).toString(16).padStart(12, '0')}`;
+  await createTenant(db.as('nambox_migrate'), id, `Devices tenant ${tenants}`);
+  return id;
+}
+
+const VALID_PDF_FILE = {
+  mail_id: '0190e000-0000-7000-8000-000000000001',
+  attachment_name: 'statement.pdf',
+  attachment_hash: 'sha256-synthetic-abc123',
+  folder: '[STATEMENTS FOLDER]',
+  naming: 'iso_date_content',
+  file_name: '2026-11-30_vendor_invoice.pdf',
+  password_protected: false,
+} as const;
+
+async function createApprovedPdfJob(records: ServerApi, devices: DevicePairingService, suffix: string) {
+  const created = await records.createActionProposal(
+    'pdf.file',
+    { ...VALID_PDF_FILE, file_name: `2026-11-30_report_${suffix}.pdf` },
+    `File lab report ${suffix}`,
+    null,
+    `create-pdf-${suffix}`,
+  );
+  await records.approveAction(created.id, created.action_hash, `approve-pdf-${suffix}`);
+  return devices.enqueueApprovedJob(created.id);
+}
+
+describe('D2 pairing and helper job channel', () => {
+  it('refuses unpaired helpers with 401 and hands out nothing', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+    await createApprovedPdfJob(records, devices, 'unpaired');
+
+    const app = createApp({ records, devices });
+
+    // Missing Authorization header
+    const noAuth = await app.request('/api/v1/helper/jobs/claim', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(noAuth.status).toBe(401);
+
+    // Unknown Bearer token
+    const badAuth = await app.request('/api/v1/helper/jobs/claim', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer not-a-paired-helper-token-000000',
+      },
+      body: '{}',
+    });
+    expect(badAuth.status).toBe(401);
+  });
+
+  it('refuses to queue an unapproved action proposal (nothing leaves without the person)', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+
+    const pending = await records.createActionProposal(
+      'pdf.file',
+      { ...VALID_PDF_FILE, file_name: '2026-11-30_unapproved.pdf' },
+      'Unapproved filing',
+      null,
+      'create-unapproved-1',
+    );
+    await expect(devices.enqueueApprovedJob(pending.id)).rejects.toMatchObject({
+      status: 409,
+      code: 'not_approved',
+    });
+  });
+
+  it('pairs via single-use code, claims once under concurrent polling, and records receipt', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+    const app = createApp({ records, devices });
+
+    // Owner creates two pairing codes for two Mac helpers
+    const code1Res = await app.request('/api/v1/devices/pair-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ device_name: 'Clinic MacBook' }),
+    });
+    expect(code1Res.status).toBe(200);
+    const code1 = (await code1Res.json()) as { code: string };
+
+    const code2 = await devices.createPairingCode({ deviceName: 'Home Mac Mini' });
+
+    // Pair helper 1
+    const pair1Res = await app.request('/api/v1/helper/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code1.code }),
+    });
+    expect(pair1Res.status).toBe(200);
+    const pair1 = (await pair1Res.json()) as { device: { id: string; name: string }; device_token: string };
+    expect(pair1.device.name).toBe('Clinic MacBook');
+
+    // Replaying the same pairing code fails with 401
+    const replayRes = await app.request('/api/v1/helper/pair', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code1.code }),
+    });
+    expect(replayRes.status).toBe(401);
+
+    // Pair helper 2
+    const pair2 = await devices.exchangePairingCode({ code: code2.code });
+
+    // Queue a single approved job
+    const queued = await createApprovedPdfJob(records, devices, 'concurrent');
+
+    // Both helpers poll concurrently — job MUST be handed out exactly once!
+    const [claim1Res, claim2Res] = await Promise.all([
+      app.request('/api/v1/helper/jobs/claim', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${pair1.device_token}`,
+        },
+        body: '{}',
+      }),
+      app.request('/api/v1/helper/jobs/claim', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${pair2.device_token}`,
+        },
+        body: '{}',
+      }),
+    ]);
+
+    expect(claim1Res.status).toBe(200);
+    expect(claim2Res.status).toBe(200);
+    const body1 = (await claim1Res.json()) as { job: { id: string } | null };
+    const body2 = (await claim2Res.json()) as { job: { id: string } | null };
+
+    const claimed = [
+      { token: pair1.device_token, job: body1.job },
+      { token: pair2.device_token, job: body2.job },
+    ].filter((x) => x.job !== null);
+    const idle = [
+      { token: pair1.device_token, job: body1.job },
+      { token: pair2.device_token, job: body2.job },
+    ].filter((x) => x.job === null);
+
+    expect(claimed).toHaveLength(1);
+    expect(idle).toHaveLength(1);
+    expect(claimed[0]!.job!.id).toBe(queued.id);
+
+    // The other helper cannot report a result for a job it did not claim (409)
+    const wrongReporter = await app.request(`/api/v1/helper/jobs/${queued.id}/result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idle[0]!.token}`,
+      },
+      body: JSON.stringify({ ok: true, receipt: { filed: true } }),
+    });
+    expect(wrongReporter.status).toBe(409);
+
+    // The claiming helper reports completion
+    const okReport = await app.request(`/api/v1/helper/jobs/${queued.id}/result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${claimed[0]!.token}`,
+      },
+      body: JSON.stringify({ ok: true, receipt: { path: 'Clinic/2026/report-concurrent.pdf' } }),
+    });
+    expect(okReport.status).toBe(200);
+    const completed = (await okReport.json()) as { job: { state: string; receipt: Record<string, unknown> } };
+    expect(completed.job.state).toBe('succeeded');
+    expect(completed.job.receipt).toEqual({ path: 'Clinic/2026/report-concurrent.pdf' });
+
+    // Audit chain is intact
+    const chain = await withTenant(appSql, tenantId, (tx) => verifyAuditChain(tx));
+    expect(chain.ok).toBe(true);
+  });
+
+  it('revoking either the device token or Cloudflare Access service token cuts the helper off (401)', async () => {
+    const tenantId = await newTenant();
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+
+    let cfSecret = 'cf-secret-active-synthetic';
+    const app = createApp({
+      devices,
+      verifyCloudflareAccess: ({ clientId, clientSecret }) =>
+        clientId === 'cf-id-synthetic' && clientSecret === cfSecret,
+    });
+
+    const cfHeaders = {
+      'Content-Type': 'application/json',
+      'CF-Access-Client-Id': 'cf-id-synthetic',
+      'CF-Access-Client-Secret': 'cf-secret-active-synthetic',
+    };
+
+    const code1 = await devices.createPairingCode({ deviceName: 'Revokable Mac' });
+    const pair1 = await devices.exchangePairingCode({ code: code1.code });
+
+    // Active helper with valid CF Access token succeeds
+    const okPoll = await app.request('/api/v1/helper/jobs/claim', {
+      method: 'POST',
+      headers: { ...cfHeaders, Authorization: `Bearer ${pair1.device_token}` },
+      body: '{}',
+    });
+    expect(okPoll.status).toBe(200);
+
+    // Owner revokes the helper device via /api/v1/devices/:id/revoke
+    const revokeRes = await app.request(`/api/v1/devices/${pair1.device.id}/revoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        'Idempotency-Key': 'revoke-helper-1',
+      },
+      body: '{}',
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(((await revokeRes.json()) as { revoked_at: string | null }).revoked_at).not.toBeNull();
+
+    // Repeat revoke with new key -> 409 already_revoked
+    const repeatRevoke = await app.request(`/api/v1/devices/${pair1.device.id}/revoke`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        'Idempotency-Key': 'revoke-helper-2',
+      },
+      body: '{}',
+    });
+    expect(repeatRevoke.status).toBe(409);
+
+    // Revoked device token is immediately cut off (401)
+    const afterDeviceRevoke = await app.request('/api/v1/helper/jobs/claim', {
+      method: 'POST',
+      headers: { ...cfHeaders, Authorization: `Bearer ${pair1.device_token}` },
+      body: '{}',
+    });
+    expect(afterDeviceRevoke.status).toBe(401);
+
+    // Pair a second helper, then revoke the Cloudflare Access service token -> 401
+    const code2 = await devices.createPairingCode({ deviceName: 'Second Mac' });
+    const pair2 = await devices.exchangePairingCode({ code: code2.code });
+    const beforeCfRevoke = await app.request('/api/v1/helper/jobs/claim', {
+      method: 'POST',
+      headers: { ...cfHeaders, Authorization: `Bearer ${pair2.device_token}` },
+      body: '{}',
+    });
+    expect(beforeCfRevoke.status).toBe(200);
+
+    cfSecret = 'cf-secret-rotated-synthetic';
+    const afterCfRevoke = await app.request('/api/v1/helper/jobs/claim', {
+      method: 'POST',
+      headers: { ...cfHeaders, Authorization: `Bearer ${pair2.device_token}` },
+      body: '{}',
+    });
+    expect(afterCfRevoke.status).toBe(401);
+  });
+
+  it('enforces tenant isolation under RLS across helper tables', async () => {
+    const tenantA = await newTenant();
+    const tenantB = await newTenant();
+    const devicesA = new DevicePairingService({ sql: appSql, tenantId: tenantA });
+    const devicesB = new DevicePairingService({ sql: appSql, tenantId: tenantB });
+
+    const codeA = await devicesA.createPairingCode({ deviceName: 'Tenant A Mac' });
+    const pairA = await devicesA.exchangePairingCode({ code: codeA.code });
+
+    // Tenant B cannot see or authenticate Tenant A's helper device
+    expect(await devicesB.listDevices()).toEqual([]);
+    expect(await devicesB.authenticateHelper(pairA.device_token)).toBeNull();
+
+    const rowsInB = await withTenant(appSql, tenantB, (tx) => tx`SELECT id FROM helper_devices`);
+    expect(rowsInB).toHaveLength(0);
+  });
+});

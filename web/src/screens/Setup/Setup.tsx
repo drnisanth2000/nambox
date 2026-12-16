@@ -198,7 +198,7 @@ export function Setup() {
     }
   }
 
-  const liveFolderForbidden = newFolderPath.trim() !== '' && isForbiddenFolder(newFolderPath)
+  const liveFolderForbidden = newFolderPath.trim() !== '' && isForbiddenFolder(newFolderPath.trim())
   const devices: Device[] = devicesQuery.data ?? []
   const activeDevices = devices.filter((d) => d.revoked_at === null)
 
@@ -206,14 +206,22 @@ export function Setup() {
     <div>
       <ScreenHeader eyebrow="FIRST-RUN SETUP" title="First-run setup" />
 
-      {setupQuery.status === 'error' ? (
-        <p role="alert" className={css.error}>Could not load setup.</p>
-      ) : null}
-
-      {setupQuery.status === 'loading' && !initialized.current ? (
+      {setupQuery.status === 'error' && !initialized.current ? (
+        <div className={css.page}>
+          <p role="alert" className={css.error}>Could not load setup. Retry before making changes.</p>
+          <div className={css.actions}>
+            <button type="button" className={css.button} onClick={() => setupQuery.reload()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      ) : setupQuery.status === 'loading' && !initialized.current ? (
         <p className={css.note}>Loading setup...</p>
       ) : (
         <div className={css.page}>
+          {setupQuery.status === 'error' ? (
+            <p role="alert" className={css.error}>Could not refresh setup.</p>
+          ) : null}
           <section className={css.section} aria-labelledby="setup-workspaces-heading">
             <div className={css.cardLabel}>WORKSPACES</div>
             <h2 id="setup-workspaces-heading" className={css.sectionHeading}>Workspaces and addresses</h2>

@@ -183,4 +183,42 @@ describe('Setup', () => {
     expect(screen.getByRole('alert').textContent).toContain('Save or cancel your workspace edit first.')
     expect(submitSpy).not.toHaveBeenCalled()
   })
+
+  it('blocks saving and offers Retry when initial getSetup fails', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    let failOnce = true
+    const wrapped = new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop === 'getSetup') {
+          return async () => {
+            if (failOnce) {
+              failOnce = false
+              throw new Error('offline')
+            }
+            return target.getSetup()
+          }
+        }
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    })
+
+    render(
+      <ApiProvider api={wrapped}>
+        <Setup />
+      </ApiProvider>,
+    )
+
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Save setup' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByLabelText('Workspace name')).toBeTruthy()
+  })
+
+  it('shows live forbidden warning for Downloads path with trailing whitespace', async () => {
+    await renderSetup()
+    fireEvent.change(screen.getByLabelText('Folder path'), { target: { value: '/Users/[YOU]/Downloads   ' } })
+    expect(screen.getByRole('alert').textContent).toContain('Downloads and Desktop cannot be used')
+  })
 })

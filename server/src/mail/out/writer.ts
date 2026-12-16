@@ -49,15 +49,41 @@ const ALL_MAIL = '[Gmail]/All Mail';
 const TRASH = '[Gmail]/Trash';
 export const DRAFTS = '[Gmail]/Drafts';
 
-/** The real writer: its own connection, folders opened for writing. */
-export async function connectGmailWriter(login: MailLogin): Promise<GmailWriter & { logout(): Promise<void> }> {
-  const client = new ImapFlow({ ...(await login.imapOptions()), logger: false });
-  await client.connect();
+/** Exported for unit tests; use connectGmailWriter. */
+export function wrapGmailWriter(client: ImapFlow): GmailWriter & { logout(): Promise<void> } {
+  let specialFolders: { allMail: string; trash: string } | null = null;
+  const resolveFolders = async () => {
+    if (specialFolders) return specialFolders;
+    let allMail = ALL_MAIL;
+    let trash = TRASH;
+    if (typeof client.list === 'function') {
+      try {
+        const boxes = await client.list();
+        for (const box of boxes) {
+          if (box.specialUse === '\\All' && box.path) allMail = box.path;
+          if (box.specialUse === '\\Trash' && box.path) trash = box.path;
+        }
+      } catch {
+        // Fall back to standard Gmail folder names if LIST is unavailable.
+      }
+    }
+    specialFolders = { allMail, trash };
+    return specialFolders;
+  };
   return {
-    apply: (id, change) => applyWith(client, id, change),
+    apply: (id, change) => applyWith(client, id, change, resolveFolders),
     saveDraft: (draft) => saveDraftWith(client, draft),
     logout: () => client.logout(),
   };
+}
+
+/** The real writer: its own connection, folders opened for writing. */
+export async function connectGmailWriter(login: MailLogin): Promise<GmailWriter & { logout(): Promise<void> }> {
+  const client = new ImapFlow({ ...(await login.imapOptions()), logger: false });
+  // Prevent unhandled EventEmitter 'error' crashes when Gmail drops an idle socket.
+  client.on('error', () => {});
+  await client.connect();
+  return wrapGmailWriter(client);
 }
 
 async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
@@ -72,34 +98,44 @@ async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
   }
 }
 
-async function applyWith(client: ImapFlow, gmailId: string, change: GmailChange): Promise<void> {
+async function applyWith(
+  client: ImapFlow,
+  gmailId: string,
+  change: GmailChange,
+  resolveFolders: () => Promise<{ allMail: string; trash: string }>,
+): Promise<void> {
   const opts = { uid: true } as const;
   const labels = { uid: true, useLabels: true } as const;
   try {
+    const { allMail, trash } = await resolveFolders();
     let done: boolean | undefined;
     switch (change.kind) {
       case 'archive':
-        done = await inFolder(client, ALL_MAIL, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
         break;
       case 'label_add':
-        done = await inFolder(client, ALL_MAIL, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
         break;
       case 'label_remove':
-        done = await inFolder(client, ALL_MAIL, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
         break;
       case 'mark_read':
-        done = await inFolder(client, ALL_MAIL, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
         break;
       case 'mark_unread':
-        done = await inFolder(client, ALL_MAIL, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
         break;
       case 'trash':
-        done = await inFolder(client, ALL_MAIL, gmailId, async (uid) => !!(await client.messageMove(uid, TRASH, opts)));
+        done = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
+        if (done === undefined) {
+          // Idempotent: Gmail excludes Trash from All Mail, so check if it is already in Trash.
+          done = await inFolder(client, trash, gmailId, async () => true);
+        }
         break;
       case 'delete_forever':
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
-        await inFolder(client, ALL_MAIL, gmailId, (uid) => client.messageMove(uid, TRASH, opts));
-        done = await inFolder(client, TRASH, gmailId, (uid) => client.messageDelete(uid, opts));
+        await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));
+        done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
         break;
     }
     if (done === undefined) throw new GmailRefused('not_found');

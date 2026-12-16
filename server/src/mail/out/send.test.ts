@@ -343,11 +343,56 @@ describe('sending: reply, new mail, forward and drafts (B4)', () => {
     const sender = createGmailSender({ login, verifiedSendAs: ['owner@example.test'] });
     expect(sender.isSendAsVerified('OWNER@example.test')).toBe(true);
     expect(sender.isSendAsVerified('other@example.test')).toBe(false);
+    expect(sender.isSendAsVerified('owner@example.test\r\n')).toBe(false);
+    expect(() => createGmailSender({ login, verifiedSendAs: ['owner@example.test'], sentLookupAttempts: Number.NaN })).toThrow(RangeError);
+    expect(() => createGmailSender({ login, verifiedSendAs: ['owner@example.test'], sentLookupDelayMs: -1 })).toThrow(RangeError);
     await expect(sender.send({
       from: 'other@example.test',
       to: ['vendor@example.test'],
       subject: 'Test',
       text: 'Body',
     })).rejects.toMatchObject({ name: 'SmtpRefused', code: 'send_as_unverified' } satisfies Partial<SmtpRefused>);
+  });
+
+  it('rejects CRLF/comma header smuggling, extracts bare replyFromAddress, and reconciles existing Sent copies without double-sending', async () => {
+    const { replyFromAddress, sanitizeMessageId } = await import('./send.js');
+    expect(replyFromAddress(['Clinic Desk <clinic@example.test>'], 'owner@example.test', ['clinic@example.test'])).toBe('clinic@example.test');
+    expect(sanitizeMessageId('<ok-1@example.test>')).toBe('<ok-1@example.test>');
+    expect(sanitizeMessageId('<bad@evil.test>\r\nBcc: spy@evil.test')).toBeUndefined();
+
+    const w = await world();
+    await expect(
+      w.api.createActionProposal('mail.new', {
+        from_address: 'owner@example.test',
+        to: ['vendor@example.test, hidden@evil.example.test'],
+        subject: 'Clean',
+        body: 'Hi',
+      }, 'Smuggled recipient', null, 'smug-1'),
+    ).rejects.toMatchObject({ status: 422, code: 'invalid_params' });
+
+    await expect(
+      w.api.createActionProposal('mail.new', {
+        from_address: 'owner@example.test',
+        to: ['vendor@example.test'],
+        subject: 'Line1\r\nBcc: spy@evil.example.test',
+        body: 'Hi',
+      }, 'CRLF subject', null, 'smug-2'),
+    ).rejects.toMatchObject({ status: 422, code: 'invalid_params' });
+
+    // Crash-safe reconciliation: if Sent already holds the deterministic Message-ID, runner reconciles without sending again.
+    const msg = await w.api.createActionProposal('mail.new', {
+      from_address: 'owner@example.test',
+      to: ['vendor@example.test'],
+      subject: 'Idempotent send',
+      body: 'Already sent before crash.',
+    }, 'Crash test', null, 'crash-1');
+    await w.api.approveAction(msg.id, msg.action_hash, 'crash-approve');
+
+    const detId = `<${msg.id}@nambox.local>`;
+    await w.box.send({ from: 'owner@example.test', to: ['vendor@example.test'], subject: 'Idempotent send', text: 'Already sent before crash.', messageId: detId });
+    expect(w.box.sent).toHaveLength(1);
+
+    expect(await w.runner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    expect(w.box.sent).toHaveLength(1); // Not sent a second time!
   });
 });

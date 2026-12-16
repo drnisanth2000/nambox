@@ -62,38 +62,68 @@ export interface GmailSenderOptions {
   sentLookupDelayMs?: number;
 }
 
+const SAFE_MSG_ID = /^<[^\s<>@]+@[^\s<>@]+>$/;
+const UNSAFE_HEADER = /[\r\n\u0000-\u001f\u007f]/;
+
+export function sanitizeMessageId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return SAFE_MSG_ID.test(trimmed) ? trimmed : undefined;
+}
+
+function extractBareAddress(raw: string): string {
+  const trimmed = raw.trim();
+  const angled = /<([^<>]+)>\s*$/.exec(trimmed);
+  return (angled ? angled[1]! : trimmed).trim();
+}
+
 /** Real SMTP sender over nodemailer, paired with read-only Sent folder confirmation over IMAP. */
 export function createGmailSender(o: GmailSenderOptions): MailSender {
   const verified = new Set([...o.verifiedSendAs].map((a) => a.trim().toLowerCase()).filter(Boolean));
   const sentFolder = o.sentFolder ?? SENT_FOLDER;
-  const attempts = Math.max(1, o.sentLookupAttempts ?? 3);
+  const attempts = o.sentLookupAttempts ?? 3;
   const delayMs = o.sentLookupDelayMs ?? 500;
+  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 100) {
+    throw new RangeError('sentLookupAttempts must be an integer between 1 and 100');
+  }
+  if (!Number.isFinite(delayMs) || delayMs < 0 || delayMs > 60_000) {
+    throw new RangeError('sentLookupDelayMs must be a finite number between 0 and 60000');
+  }
+
+  const checkVerified = (address: string): boolean => {
+    if (UNSAFE_HEADER.test(address) || address !== address.trim()) return false;
+    return verified.has(address.toLowerCase());
+  };
 
   return {
     isSendAsVerified(address: string): boolean {
-      return verified.has(address.trim().toLowerCase());
+      return checkVerified(address);
     },
 
     async send(message: OutgoingMessage): Promise<{ messageId: string }> {
-      if (!verified.has(message.from.trim().toLowerCase())) {
+      if (!checkVerified(message.from)) {
         throw new SmtpRefused('send_as_unverified');
       }
       if (!o.login.smtpOptions) {
         throw new SmtpRefused('unreachable');
       }
       const smtp = await o.login.smtpOptions();
-      const messageId = message.messageId ?? `<${randomUUID()}@nambox.local>`;
+      const messageId = sanitizeMessageId(message.messageId) ?? `<${randomUUID()}@nambox.local>`;
+      const inReplyTo = sanitizeMessageId(message.inReplyTo);
+      const references = (message.references ?? [])
+        .map((r) => sanitizeMessageId(r))
+        .filter((r): r is string => r !== undefined);
       const transporter = nodemailer.createTransport({ ...smtp, logger: false, debug: false });
       try {
         const info = await transporter.sendMail({
-          from: message.from,
+          from: message.from.trim(),
           to: message.to,
           ...(message.cc && message.cc.length > 0 ? { cc: message.cc } : {}),
           subject: message.subject,
           text: message.text,
           messageId,
-          ...(message.inReplyTo ? { inReplyTo: message.inReplyTo } : {}),
-          ...(message.references && message.references.length > 0 ? { references: message.references } : {}),
+          ...(inReplyTo ? { inReplyTo } : {}),
+          ...(references.length > 0 ? { references } : {}),
         });
         return { messageId: info.messageId || messageId };
       } catch (error) {
@@ -109,6 +139,7 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
 
     async findSentCopy(messageId: string): Promise<SentCopy | null> {
       const client = new ImapFlow({ ...(await o.login.imapOptions()), logger: false });
+      client.on('error', () => {});
       await client.connect();
       try {
         for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -140,7 +171,7 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
         }
         return null;
       } finally {
-        await client.logout();
+        await client.logout().catch(() => client.close());
       }
     },
   };
@@ -153,14 +184,17 @@ export function replyFromAddress(
   ownedAddresses?: Iterable<string>,
 ): string {
   const list = Array.isArray(toAddresses)
-    ? toAddresses.filter((a): a is string => typeof a === 'string' && a.trim() !== '')
+    ? toAddresses
+        .filter((a): a is string => typeof a === 'string' && a.trim() !== '')
+        .map(extractBareAddress)
+        .filter(Boolean)
     : [];
   if (ownedAddresses) {
-    const owned = new Set([...ownedAddresses].map((a) => a.trim().toLowerCase()));
-    const match = list.find((a) => owned.has(a.trim().toLowerCase()));
+    const owned = new Set([...ownedAddresses].map((a) => extractBareAddress(a).toLowerCase()));
+    const match = list.find((a) => owned.has(a.toLowerCase()));
     if (match) return match;
   }
-  return list[0] ?? personalAddress;
+  return list[0] ?? extractBareAddress(personalAddress);
 }
 
 export function replySubject(originalSubject: string): string {

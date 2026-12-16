@@ -59,8 +59,28 @@ export interface MailClient {
 export async function connectGmail(login: MailLogin): Promise<MailClient> {
   const options = await login.imapOptions();
   const client = new ImapFlow({ ...options, logger: false });
-  await client.connect();
-  return wrapImapFlow(client);
+  return connectClient(client);
+}
+
+/** Exported for testing; registers an error listener before connecting. */
+export async function connectClient(client: ImapFlow): Promise<MailClient> {
+  let connectionError: Error | null = null;
+  client.on('error', (err: unknown) => {
+    connectionError = sanitizeConnectionError(err);
+  });
+  try {
+    await client.connect();
+  } catch (err) {
+    throw connectionError ?? sanitizeConnectionError(err);
+  }
+  return new ImapFlowClient(client, () => connectionError);
+}
+
+function sanitizeConnectionError(err: unknown): Error {
+  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : '';
+  return new Error(code ? `Gmail connection failed (${code})` : 'Gmail connection failed');
 }
 
 /** Exported for the read-only test; use connectGmail. */
@@ -76,9 +96,35 @@ export function ownLabels(labels: Iterable<string> | undefined): string[] {
 }
 
 class ImapFlowClient implements MailClient {
-  constructor(private readonly client: ImapFlow) {}
+  private specialFolders: { trash: string; allMail: string } | null = null;
+
+  constructor(
+    private readonly client: ImapFlow,
+    private readonly connectionError: () => Error | null = () => null,
+  ) {}
+
+  private async resolveSpecialFolders(): Promise<{ trash: string; allMail: string }> {
+    if (this.specialFolders) return this.specialFolders;
+    let trash = TRASH;
+    let allMail = ALL_MAIL;
+    if (typeof this.client.list === 'function') {
+      try {
+        const boxes = await this.client.list();
+        for (const box of boxes) {
+          if (box.specialUse === '\\Trash' && box.path) trash = box.path;
+          if (box.specialUse === '\\All' && box.path) allMail = box.path;
+        }
+      } catch {
+        // Fall back to standard Gmail folder names if LIST is unavailable.
+      }
+    }
+    this.specialFolders = { trash, allMail };
+    return this.specialFolders;
+  }
 
   async openReadOnly(folder: string): Promise<ReadOnlyFolder> {
+    const err = this.connectionError();
+    if (err) throw err;
     const lock = await this.client.getMailboxLock(folder, { readOnly: true });
     const box = this.client.mailbox;
     if (!box || !box.readOnly) {
@@ -122,8 +168,14 @@ class ImapFlowClient implements MailClient {
   }
 
   async locate(gmailId: string): Promise<Whereabouts> {
-    for (const [folder, where] of [[TRASH, 'trash'], [ALL_MAIL, 'archived']] as const) {
-      const lock = await this.client.getMailboxLock(folder, { readOnly: true });
+    const { trash, allMail } = await this.resolveSpecialFolders();
+    for (const [folder, where] of [[trash, 'trash'], [allMail, 'archived']] as const) {
+      let lock: Awaited<ReturnType<ImapFlow['getMailboxLock']>>;
+      try {
+        lock = await this.client.getMailboxLock(folder, { readOnly: true });
+      } catch {
+        continue;
+      }
       try {
         const found = await this.client.search({ emailId: gmailId }, { uid: true });
         if (found && found.length > 0) return where;
@@ -135,21 +187,29 @@ class ImapFlowClient implements MailClient {
   }
 
   async waitForNews(folder: string, ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
     const lock = await this.client.getMailboxLock(folder, { readOnly: true });
     try {
+      if (signal?.aborted) return false;
       return await new Promise<boolean>((resolve) => {
+        let settled = false;
         const done = (news: boolean) => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
           for (const e of EVENTS) this.client.off(e, onNews);
+          this.client.off('close', onClose);
           resolve(news);
         };
         const onNews = () => done(true);
         const onAbort = () => done(false);
+        const onClose = () => done(false);
         const timer = setTimeout(() => done(false), ms);
         signal?.addEventListener('abort', onAbort, { once: true });
         for (const e of EVENTS) this.client.on(e, onNews);
-        void this.client.idle().catch(() => done(false));
+        this.client.on('close', onClose);
+        void this.client.idle().then(() => done(false), () => done(false));
       });
     } finally {
       lock.release(); // the next command ends IDLE

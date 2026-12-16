@@ -16,7 +16,8 @@ import { changeRecord, createRecord, type VersionContent } from '../../db/record
 import { withTenant } from '../../db/tenant.js';
 import type { GmailState } from '../in/import.js';
 import {
-  forwardSubject, messageKeyOf, SmtpRefused, type MailSender, type OutgoingMessage, type SentCopy,
+  forwardSubject, messageKeyOf, sanitizeMessageId, SmtpRefused,
+  type MailSender, type OutgoingMessage, type SentCopy,
 } from './send.js';
 import {
   GmailRefused, type DraftMessage, type DraftSaved, type GmailChange, type GmailWriter,
@@ -51,6 +52,7 @@ interface MailRow {
   fields: { [key: string]: Json };
   body: string;
   attachments: VersionContent['attachments'];
+  trashed: boolean;
 }
 
 const SYSTEM = { id: null, kind: 'system' } as const;
@@ -82,8 +84,13 @@ export class MailActionRunner {
   async runApproved(): Promise<RunReport> {
     const report: RunReport = { committed: 0, failed: 0, heldByKillSwitch: 0 };
     for (const id of await this.ready()) {
-      const result = await this.runOne(id);
-      if (result) report[result] += 1;
+      try {
+        const result = await this.runOne(id);
+        if (result) report[result] += 1;
+      } catch {
+        // Isolate unexpected per-action errors so one bad row does not abort subsequent approved actions.
+        report.failed += 1;
+      }
     }
     return report;
   }
@@ -106,16 +113,30 @@ export class MailActionRunner {
   }
 
   private async runOne(id: string): Promise<keyof RunReport | null> {
-    // One runner per action, across processes: a session lock held while Gmail is changed.
+    // One runner per mail and per action, across processes: session locks held while Gmail is changed
+    // so two actions on the same mail (e.g. label_add and delete_forever) never race.
+    const mailId = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const [row] = await tx<{ mail_id: string | null }[]>`
+        SELECT params->>'mail_id' AS mail_id FROM action_proposals WHERE id = ${id}`;
+      return row?.mail_id && UUID.test(row.mail_id) ? row.mail_id : null;
+    });
+
     const conn = await this.o.sql.reserve();
     try {
-      const [got] = await conn<{ ok: boolean }[]>`
-        SELECT pg_try_advisory_lock(hashtextextended(${`nambox-action:${id}`}, 0)) AS ok`;
-      if (!got?.ok) return null;
+      const lockKeys = mailId ? [`nambox-mail:${mailId}`, `nambox-action:${id}`] : [`nambox-action:${id}`];
+      const acquired: string[] = [];
       try {
+        for (const key of lockKeys) {
+          const [got] = await conn<{ ok: boolean }[]>`
+            SELECT pg_try_advisory_lock(hashtextextended(${key}, 0)) AS ok`;
+          if (!got?.ok) return null;
+          acquired.push(key);
+        }
         return await this.carryOut(id);
       } finally {
-        await conn`SELECT pg_advisory_unlock(hashtextextended(${`nambox-action:${id}`}, 0))`;
+        for (const key of acquired.reverse()) {
+          await conn`SELECT pg_advisory_unlock(hashtextextended(${key}, 0))`;
+        }
       }
     } finally {
       conn.release();
@@ -130,11 +151,12 @@ export class MailActionRunner {
       const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
       if (kill?.is_on) return { held: true as const };
       if (a.after_failed) return { a, refusal: 'the action it waited for did not succeed' };
-
       if (isGmailChange(a.action_type)) {
         const mail = await this.mail(tx, a);
         const ref = mail?.fields.gmail as { gmail_id?: string | null } | undefined;
-        if (!mail || !ref?.gmail_id) return { a, refusal: 'this record is not a mail NamBox can find in Gmail' };
+        if (!mail || mail.fields.deleted_for_good === true || !ref?.gmail_id) {
+          return { a, refusal: 'this record is not a mail NamBox can find in Gmail' };
+        }
         return { a, kind: 'change' as const, gmailId: ref.gmail_id };
       }
 
@@ -146,7 +168,8 @@ export class MailActionRunner {
           if (!mail) return { a, refusal: 'this record is not a mail NamBox can answer or forward' };
         }
         const message = outgoingOf(a, mail);
-        return { a, kind: 'send' as const, message };
+        const heldReason = typeof mail?.fields.held === 'string' ? mail.fields.held : null;
+        return { a, kind: 'send' as const, message, heldReason };
       }
 
       if (a.action_type === 'mail.save_draft') {
@@ -172,9 +195,17 @@ export class MailActionRunner {
           if (!(await this.o.sender!.isSendAsVerified(prep.message.from))) {
             throw new SmtpRefused('send_as_unverified');
           }
-          const { messageId } = await this.o.sender!.send(prep.message);
-          const copy = await this.o.sender!.findSentCopy(messageId).catch(() => null);
-          sent = { messageId, copy };
+          // Crash-safe reconciliation: if a prior attempt already sent this deterministic Message-ID
+          // before Step 3 committed, reconcile the existing Sent copy instead of sending twice.
+          const deterministicId = prep.message.messageId!;
+          const existingCopy = await this.o.sender!.findSentCopy(deterministicId).catch(() => null);
+          if (existingCopy) {
+            sent = { messageId: existingCopy.messageId, copy: existingCopy };
+          } else {
+            const { messageId } = await this.o.sender!.send(prep.message);
+            const copy = await this.o.sender!.findSentCopy(messageId).catch(() => null);
+            sent = { messageId, copy };
+          }
         } else if (prep.kind === 'draft') {
           draftSaved = await this.o.writer.saveDraft!(prep.draft);
         }
@@ -187,143 +218,183 @@ export class MailActionRunner {
       }
     }
 
-    // 3. Write the result once.
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.o.tenantId} FOR UPDATE`;
-      const a = await this.action(tx, id);
-      if (!a || a.outcome !== null) return null;
-      const at = this.now().toISOString();
-      const recordId = typeof a.params.mail_id === 'string' && UUID.test(a.params.mail_id) ? a.params.mail_id : null;
-      const detail = { contract: true, actor: 'owner', record_ids: recordId ? [recordId] : [], action_proposal_id: a.id };
+    // 3. Write the result once. Retry once on transient serialization/deadlock so a completed write is not lost.
+    const recordId = typeof prep.a.params.mail_id === 'string' && UUID.test(prep.a.params.mail_id)
+      ? prep.a.params.mail_id : null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+          // Canonical lock order: records -> audit_heads -> action_proposals (matches changeRecord & ServerApi).
+          if (recordId && error === null && isGmailChange(prep.a.action_type)) {
+            await tx`SELECT 1 FROM records WHERE id = ${recordId} FOR NO KEY UPDATE`;
+          }
+          await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.o.tenantId} FOR UPDATE`;
+          const a = await this.action(tx, id);
+          if (!a || a.outcome !== null) return null;
+          const at = this.now().toISOString();
+          const detail = { contract: true, actor: 'owner', record_ids: recordId ? [recordId] : [], action_proposal_id: a.id };
 
-      if (error !== null) {
-        const receipt = { provider: 'gmail', at, response: error };
-        await appendAuditEvent(tx, this.o.tenantId, {
-          actorId: null, actorKind: 'system', action: a.action_type, outcome: 'failed',
-          reason: error, detail, receipt,
-        });
-        await tx`UPDATE action_proposals SET outcome = 'failed', receipt = ${JSON.stringify(receipt)}::text::jsonb
-                 WHERE id = ${a.id}`;
-        return 'failed';
-      }
+          if (error !== null) {
+            const receipt = { provider: 'gmail', at, response: error };
+            await appendAuditEvent(tx, this.o.tenantId, {
+              actorId: null, actorKind: 'system', action: a.action_type, outcome: 'failed',
+              reason: error, detail, receipt,
+            });
+            await tx`UPDATE action_proposals SET outcome = 'failed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+                     WHERE id = ${a.id}`;
+            return 'failed';
+          }
 
-      if (isGmailChange(a.action_type)) {
-        const receipt = { provider: 'gmail', at };
-        const mail = (await this.mail(tx, a))!;
-        await changeRecord(tx, this.o.tenantId, {
-          recordId: mail.record_id, baseVersionId: mail.version_id,
-          content: after(a, mail), actor: SYSTEM, source: 'approval', action: a.action_type,
-          audit: { detail, receipt },
-        });
-        await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
-                 WHERE id = ${a.id}`;
-        if (a.action_type === 'mail.delete_forever') {
-          // Decision 246: the older copies go too, through the one audited erasure path; the tombstone stays.
-          await eraseRecordHistory(tx, this.o.tenantId, {
-            recordId: mail.record_id, actor: SYSTEM, keepCurrent: true, reason: 'deleted_for_good',
-          });
-        }
-        return 'committed';
-      }
-
-      if (isMailSend(a.action_type) && sent) {
-        const orig = (a.action_type === 'mail.reply' || a.action_type === 'mail.forward')
-          ? await this.mail(tx, a)
-          : undefined;
-        // Design §2 & B4: a reply inherits the answered mail's workspace tags.
-        const tags = a.action_type === 'mail.reply' && Array.isArray(orig?.fields.workspace_tags)
-          ? orig.fields.workspace_tags.filter((t): t is string => typeof t === 'string')
-          : [];
-        const sentRecordId = uuidv7();
-        const message = outgoingOf(a, orig);
-        const sentCopyReceipt: Json = sent.copy
-          ? {
-              folder: sent.copy.folder,
-              uid: sent.copy.uid,
-              uid_validity: sent.copy.uidValidity,
-              gmail_id: sent.copy.gmailId,
-              message_id: sent.copy.messageId,
+          if (isGmailChange(a.action_type)) {
+            const receipt = { provider: 'gmail', at };
+            const mail = await this.mail(tx, a);
+            if (!mail || (a.action_type !== 'mail.delete_forever' && mail.fields.deleted_for_good === true)) {
+              await appendAuditEvent(tx, this.o.tenantId, {
+                actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
+                detail, receipt,
+              });
+              await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+                       WHERE id = ${a.id}`;
+              return 'committed';
             }
-          : null;
-        const receipt = {
-          provider: 'gmail',
-          at,
-          message_id: sent.messageId,
-          sent_record_id: sentRecordId,
-          sent_copy: sentCopyReceipt,
-        };
-        const sentDetail = {
-          contract: true,
-          actor: 'owner',
-          record_ids: orig ? [orig.record_id, sentRecordId] : [sentRecordId],
-          action_proposal_id: a.id,
-        };
-        const gmailField: Json = {
-          message_key: sent.copy?.messageKey ?? messageKeyOf(sent.messageId),
-          message_id: sent.messageId,
-          gmail_id: sent.copy?.gmailId ?? null,
-          folder: sent.copy?.folder ?? '[Gmail]/Sent Mail',
-          uid: sent.copy?.uid ?? null,
-          uid_validity: sent.copy?.uidValidity ?? null,
-        };
-        const gmailState: Json = {
-          read: true,
-          starred: false,
-          labels: tags,
-          location: 'in_folder',
-        };
-        await createRecord(tx, this.o.tenantId, {
-          recordId: sentRecordId,
-          kind: 'mail',
-          actor: SYSTEM,
-          source: 'approval',
-          action: a.action_type,
-          audit: { detail: sentDetail, receipt },
-          content: {
-            fields: {
-              title: message.subject,
-              sender: message.from,
-              to: message.to,
-              ...(message.cc && message.cc.length > 0 ? { cc: message.cc } : {}),
-              sent_at: at,
-              attachments: [],
-              workspace_tags: tags,
-              ...(orig ? { in_reply_to_record_id: orig.record_id } : {}),
-              gmail: gmailField,
-              gmail_state: gmailState,
-            },
-            body: message.text,
-            attachments: [],
-            trashed: false,
-          },
-        });
-        await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
-                 WHERE id = ${a.id}`;
-        return 'committed';
-      }
+            await changeRecord(tx, this.o.tenantId, {
+              recordId: mail.record_id, baseVersionId: mail.version_id,
+              content: after(a, mail), actor: SYSTEM, source: 'approval', action: a.action_type,
+              audit: { detail, receipt },
+            });
+            await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+                     WHERE id = ${a.id}`;
+            if (a.action_type === 'mail.delete_forever') {
+              // Decision 246: the older copies go too, through the one audited erasure path; the tombstone stays.
+              await eraseRecordHistory(tx, this.o.tenantId, {
+                recordId: mail.record_id, actor: SYSTEM, keepCurrent: true, reason: 'deleted_for_good',
+              });
+            }
+            return 'committed';
+          }
 
-      if (a.action_type === 'mail.save_draft' && draftSaved) {
-        const receipt = {
-          provider: 'gmail',
-          at,
-          draft: {
-            folder: draftSaved.folder,
-            uid: draftSaved.uid,
-            uid_validity: draftSaved.uidValidity,
-            gmail_id: draftSaved.gmailId,
-          },
-        };
-        await appendAuditEvent(tx, this.o.tenantId, {
-          actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
-          contentHash: a.action_hash, detail, receipt,
-        });
-        await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
-                 WHERE id = ${a.id}`;
-        return 'committed';
-      }
+          if (isMailSend(a.action_type) && sent && 'message' in prep) {
+            const orig = (a.action_type === 'mail.reply' || a.action_type === 'mail.forward')
+              ? await this.mail(tx, a)
+              : undefined;
+            const heldReason = prep.heldReason ?? (typeof orig?.fields.held === 'string' ? orig.fields.held : null);
+            // Design §2 & B4: a reply inherits the answered mail's workspace tags.
+            const tags = a.action_type === 'mail.reply' && Array.isArray(orig?.fields.workspace_tags)
+              ? orig.fields.workspace_tags.filter((t): t is string => typeof t === 'string')
+              : [];
+            const sentRecordId = uuidv7();
+            const message = prep.message;
+            const sentCopyReceipt: Json = sent.copy
+              ? {
+                  folder: sent.copy.folder,
+                  uid: sent.copy.uid,
+                  uid_validity: sent.copy.uidValidity,
+                  gmail_id: sent.copy.gmailId,
+                  message_id: sent.copy.messageId,
+                }
+              : null;
+            const receipt = {
+              provider: 'gmail',
+              at,
+              message_id: sent.messageId,
+              sent_record_id: sentRecordId,
+              sent_copy: sentCopyReceipt,
+            };
+            const sentDetail = {
+              contract: true,
+              actor: 'owner',
+              record_ids: orig ? [orig.record_id, sentRecordId] : [sentRecordId],
+              action_proposal_id: a.id,
+            };
+            const gmailField: Json = {
+              message_key: sent.copy?.messageKey ?? messageKeyOf(sent.messageId),
+              message_id: sent.messageId,
+              gmail_id: sent.copy?.gmailId ?? null,
+              folder: sent.copy?.folder ?? '[Gmail]/Sent Mail',
+              uid: sent.copy?.uid ?? null,
+              uid_validity: sent.copy?.uidValidity ?? null,
+            };
+            const gmailState: Json = heldReason
+              ? { read: true, starred: false, location: 'in_folder' }
+              : { read: true, starred: false, labels: tags, location: 'in_folder' };
+            // Never write plaintext patient reply/forward content into plaintext record_versions columns.
+            const content: VersionContent = heldReason
+              ? {
+                  fields: {
+                    title: 'Sent reply (held)',
+                    held: heldReason,
+                    sender: message.from,
+                    sent_at: at,
+                    attachments: [],
+                    workspace_tags: tags,
+                    ...(orig ? { in_reply_to_record_id: orig.record_id } : {}),
+                    gmail: gmailField,
+                    gmail_state: gmailState,
+                  },
+                  body: '',
+                  attachments: [],
+                  trashed: false,
+                }
+              : {
+                  fields: {
+                    title: message.subject,
+                    sender: message.from,
+                    to: message.to,
+                    ...(message.cc && message.cc.length > 0 ? { cc: message.cc } : {}),
+                    sent_at: at,
+                    attachments: [],
+                    workspace_tags: tags,
+                    ...(orig ? { in_reply_to_record_id: orig.record_id } : {}),
+                    gmail: gmailField,
+                    gmail_state: gmailState,
+                  },
+                  body: message.text,
+                  attachments: [],
+                  trashed: false,
+                };
+            await createRecord(tx, this.o.tenantId, {
+              recordId: sentRecordId,
+              kind: 'mail',
+              actor: SYSTEM,
+              source: 'approval',
+              action: a.action_type,
+              audit: { detail: sentDetail, receipt },
+              content,
+            });
+            await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+                     WHERE id = ${a.id}`;
+            return 'committed';
+          }
 
-      return null;
-    });
+          if (a.action_type === 'mail.save_draft' && draftSaved) {
+            const receipt = {
+              provider: 'gmail',
+              at,
+              draft: {
+                folder: draftSaved.folder,
+                uid: draftSaved.uid,
+                uid_validity: draftSaved.uidValidity,
+                gmail_id: draftSaved.gmailId,
+              },
+            };
+            await appendAuditEvent(tx, this.o.tenantId, {
+              actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
+              contentHash: a.action_hash, detail, receipt,
+            });
+            await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+                     WHERE id = ${a.id}`;
+            return 'committed';
+          }
+
+          return null;
+        });
+      } catch (err) {
+        const pgCode = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined;
+        if (attempt === 0 && (pgCode === '40P01' || pgCode === '40001')) continue;
+        throw err;
+      }
+    }
+    return null;
   }
 
   private async action(tx: TransactionSql, id: string): Promise<ActionRow | undefined> {
@@ -341,7 +412,7 @@ export class MailActionRunner {
     const id = a.params.mail_id;
     if (typeof id !== 'string' || !UUID.test(id)) return undefined;
     const [row] = await tx<MailRow[]>`
-      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments
+      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ${id} AND r.kind = 'mail'`;
     return row;
@@ -358,13 +429,16 @@ function outgoingOf(a: ActionRow, orig?: MailRow): OutgoingMessage {
   const cc = stringList(a.params.cc);
   const text = String(a.params.body);
   const subject = a.action_type === 'mail.forward'
-    ? forwardSubject(typeof orig?.fields.title === 'string' ? orig.fields.title : '')
+    ? (typeof a.params.subject === 'string' && a.params.subject.trim() !== ''
+        ? a.params.subject
+        : forwardSubject(typeof orig?.fields.title === 'string' ? orig.fields.title : ''))
     : String(a.params.subject);
   const gmailRef = orig?.fields.gmail as { message_id?: string | null } | undefined;
-  const inReplyTo = a.action_type === 'mail.reply' && typeof gmailRef?.message_id === 'string'
-    ? gmailRef.message_id
+  const inReplyTo = a.action_type === 'mail.reply'
+    ? sanitizeMessageId(gmailRef?.message_id)
     : undefined;
   return {
+    messageId: `<${a.id}@nambox.local>`,
     from,
     to,
     ...(cc.length > 0 ? { cc } : {}),
@@ -425,5 +499,5 @@ function after(a: ActionRow, mail: MailRow): VersionContent {
     state.labels = [...labels].sort();
   }
   return { fields: { ...fields, gmail_state: state as unknown as Json }, body: mail.body,
-    attachments: mail.attachments, trashed: false };
+    attachments: mail.attachments, trashed: mail.trashed };
 }

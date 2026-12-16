@@ -33,19 +33,22 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
   const from = addresses(mail.from)[0] ?? '';
   const sentAt = mail.date && !Number.isNaN(mail.date.getTime()) ? mail.date.toISOString() : null;
   const subject = (mail.subject ?? '').trim();
-  // A mail with no Message-ID is recognised by what it says about itself instead.
-  const id = mail.messageId?.trim() || `no-message-id|${from}|${sentAt ?? ''}|${subject}`;
+  const text = (mail.text ?? '').trim();
+  const attachments = mail.attachments.map((a) => ({
+    name: a.filename ?? 'unnamed attachment',
+    size: a.size,
+    type: a.contentType || 'application/octet-stream',
+  }));
+  // A mail with no Message-ID is recognised by its headers plus a digest of its content.
+  const contentDigest = sha256(JSON.stringify({ text, attachments }));
+  const id = mail.messageId?.trim() || `no-message-id|${from}|${sentAt ?? ''}|${subject}|${contentDigest}`;
   return {
     messageKey: sha256(id.toLowerCase()),
     subject,
     from,
     to: [...addresses(mail.to), ...addresses(mail.cc)],
     sentAt,
-    text: (mail.text ?? '').trim(),
-    attachments: mail.attachments.map((a) => ({
-      name: a.filename ?? 'unnamed attachment',
-      size: a.size,
-      type: a.contentType || 'application/octet-stream',
-    })),
+    text,
+    attachments,
   };
 }

@@ -278,4 +278,43 @@ describe('approved changes to Gmail (B3)', () => {
     expect(r1.committed + r2.committed).toBe(1);
     expect(w.box.writes).toHaveLength(1);
   });
+
+  it('wrapGmailWriter resolves [Gmail]/Bin and treats mail already in Trash as idempotent success', async () => {
+    const { wrapGmailWriter } = await import('./writer.js');
+    const searched: string[] = [];
+    const fake = {
+      list: async () => [
+        { path: '[Gmail]/Bin', specialUse: '\\Trash' },
+        { path: '[Gmail]/All Mail', specialUse: '\\All' },
+      ],
+      getMailboxLock: async () => ({ release: () => {} }),
+      search: async (_q: unknown) => {
+        const idx = searched.length;
+        searched.push(idx === 0 ? 'all' : 'bin');
+        // Absent from All Mail (already trashed), present in [Gmail]/Bin.
+        return idx === 0 ? [] : [99];
+      },
+      messageMove: async () => true,
+      logout: async () => undefined,
+    };
+    const writer = wrapGmailWriter(fake as never);
+    await expect(writer.apply('gm-1', { kind: 'trash' })).resolves.toBeUndefined();
+    expect(searched).toEqual(['all', 'bin']);
+  });
+
+  it('serializes concurrent actions on the same mail so delete_forever tombstone is never overwritten', async () => {
+    const w = await world(1);
+    const id = w.mails[0]!.recordId;
+    await action(w, 'mail.delete_forever', { mail_id: id }, 'approved');
+    await action(w, 'mail.label_add', { mail_id: id, label: 'Company' }, 'approved');
+    const twin = new MailActionRunner({ sql: app, tenantId: w.tenant, writer: w.box });
+
+    await Promise.all([w.runner.runApproved(), twin.runApproved()]);
+    await w.runner.runApproved();
+
+    const [cur] = await withTenant(app, w.tenant, (tx) => tx<{ fields: Record<string, unknown> }[]>`
+      SELECT v.fields FROM records r JOIN record_versions v ON v.id = r.current_version_id WHERE r.id = ${id}`);
+    expect(cur!.fields.deleted_for_good).toBe(true);
+    expect(cur!.fields.gmail_state).toEqual({ location: 'gone' });
+  });
 });

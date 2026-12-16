@@ -42,6 +42,7 @@ interface Known {
   fields: { [key: string]: Json };
   body: string;
   attachments: VersionContent['attachments'];
+  trashed: boolean;
 }
 
 interface GmailRef {
@@ -88,10 +89,12 @@ export class GmailSync {
       let nextRef = ref;
       if (now) {
         state = stateOf(now, 'in_folder', held);
-        if (now.uid !== ref.uid || ref.uid_validity !== uidValidity) {
-          nextRef = { ...ref, uid: now.uid, uid_validity: uidValidity };
+        if (now.uid !== ref.uid || ref.uid_validity !== uidValidity || (now.gmailId && ref.gmail_id !== now.gmailId)) {
+          nextRef = { ...ref, gmail_id: now.gmailId ?? ref.gmail_id, uid: now.uid, uid_validity: uidValidity };
         }
       } else {
+        // Without a gmail_id we cannot tell a UIDVALIDITY renumber from a deletion; avoid falsely marking gone.
+        if (!ref.gmail_id && ref.uid_validity !== uidValidity) continue;
         // Gone from the folder. Ask Gmail where, once: after that it is no longer in this folder.
         if (before && before.location !== 'in_folder') continue;
         const location: MailLocation = ref.gmail_id ? await this.o.client.locate(ref.gmail_id) : 'gone';
@@ -102,6 +105,14 @@ export class GmailSync {
       if (before && sameState(before, state) && nextRef === ref) continue;
       if (before && !sameState(before, state) && await this.ownWrites.isOwnEcho(ref.message_key, state)) {
         report.echoes += 1;
+        if (nextRef !== ref) {
+          try {
+            await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, before));
+          } catch (error) {
+            if (error instanceof RecordConflict) report.conflicts += 1;
+            else throw error;
+          }
+        }
         continue;
       }
       try {
@@ -118,7 +129,7 @@ export class GmailSync {
   /** Mail imported from this folder that NamBox still thinks is somewhere in Gmail. */
   private async known(): Promise<Known[]> {
     return withTenant(this.o.sql, this.o.tenantId, (tx) => tx<Known[]>`
-      SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments
+      SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments, v.trashed
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.kind = 'mail' AND v.fields->'gmail'->>'folder' = ${this.folder}
         AND coalesce(v.fields->'gmail_state'->>'location', 'in_folder') <> 'gone'
@@ -133,8 +144,8 @@ export class GmailSync {
         fields: { ...rec.fields, gmail: ref as unknown as Json, gmail_state: state as unknown as Json },
         body: rec.body,
         attachments: rec.attachments,
-        // Decision 244: a delete in Gmail is only noted (gmail_state.location); Trash lives in Gmail alone.
-        trashed: false,
+        // Decision 244: a delete in Gmail is only noted (gmail_state.location); preserve existing trashed flag.
+        trashed: rec.trashed,
       },
       actor: IMPORTER,
       source: 'import',

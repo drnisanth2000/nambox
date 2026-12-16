@@ -48,9 +48,10 @@ interface ActionRow {
 /** A refusal the caller gets back, stored with its idempotency key like any answer. */
 interface StoredError { status: ApiError['status']; code: ApiError['code']; message: string; extra: Record<string, unknown> }
 
+/** Synchronous in-memory send-as check so approveAction never holds the audit_heads lock across network I/O. */
 export type SendAsChecker =
-  | ((address: string) => boolean | Promise<boolean>)
-  | { isSendAsVerified(address: string): boolean | Promise<boolean> };
+  | ((address: string) => boolean)
+  | { isSendAsVerified(address: string): boolean };
 
 export interface ServerApiOptions {
   /** A pool connected as nambox_app. */

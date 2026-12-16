@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 113 | Owner decision on row 19: HIPAA and DPDP as per-tenant compliance profiles on one core ("Yes. #19"). |
 | 2026-12-16 | 112 | Owner decision on row 28: build the compliance-ready core now (isolation, keys, audit, roles, consent table) and heavy modules later ("ok"). |
 | 2026-12-16 | 111 | Owner decision on row 242: add direct logins to AI providers (such as Gemini or Grok) alongside OpenRouter so work files can move between them ("yes"). |
 | 2026-12-16 | 110 | Owner decision on row 23: no IT policy restrictions on connecting work/job email ("no restrictions i can use all emails"), closing the last Open row. |
@@ -451,7 +452,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-155 rows are decided by the owner, 71 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+156 rows are decided by the owner, 70 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -592,7 +593,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 138 | Eighteen AI guards: least access, schema checks, rate limits, kill switch, anomaly alerts, tamper-evident audit log, second check on risky items, prompt-injection guard, daily digest, exact-detail approvals, scope walls, no duplicates, check before retry, allow lists, receipts for outside actions, spending caps, owner-held secrets | Decided | Propose-only is guard 1 (conflict C6) |
 | 139 | Security baseline: year one passkeys, encryption, secrets manager, private network, tested backups, patching, code scanning, agent sandboxes, OWASP LLM tests, device encryption; before SaaS monitoring, breach plan, data rules, pen tests, SOC 2 then ISO 27001, vendor agreements | Decided |  |
 | 15 | The app only proposes; the doctor reads, edits and signs every clinical output | Decided |  |
-| 19 | HIPAA and DPDP as per-tenant compliance profiles on one core | Proposed |  |
+| 19 | HIPAA and DPDP as per-tenant compliance profiles on one core | Decided | Owner (round 113): "Yes. #19" |
 | 28 | Compliance-ready core now (isolation, keys, audit, roles, consent table); heavy modules later | Decided | Owner (round 112): "ok" |
 | 38 | Government tenants: Indian hosting, self-hosted models only, on-premise option | Proposed | Parked for later (owner, round 105) |
 | 148 | Sessions: the app is served from the same origin as its API, with httpOnly, Secure, SameSite cookie sessions set by the server. No tokens held in the browser and no CORS | Decided | Passkeys and patient data make browser-held tokens the wrong default (139) |

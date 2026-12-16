@@ -411,4 +411,110 @@ describe('PresidioQueue (F1)', () => {
     delete runner.stopHook;
     await queue.shutdown();
   });
+
+  it('rejects a timed-out caller promptly even if runner.stop() hangs and bounds queued/shutdown waits', async () => {
+    const runner = new FakePresidioRunner();
+    const stopGate = deferred();
+    let analyzeCalls = 0;
+
+    runner.stopHook = () => stopGate.promise;
+    runner.analyze = async () => {
+      analyzeCalls += 1;
+      return new Promise<never>(() => {}); // hangs forever
+    };
+
+    const queue = new PresidioQueue(runner, {
+      idleTimeoutMs: 5_000,
+      analyzeTimeoutMs: 25,
+      stopTimeoutMs: 40,
+    });
+
+    const first = queue.analyze({ text: 'Hung mail' });
+    const second = queue.analyze({ text: 'Queued behind hung stop' });
+
+    await expect(first).rejects.toThrow('Presidio analysis timed out');
+    await expect(second).rejects.toThrow('Presidio stop timed out');
+    // Second request must NEVER have been dispatched onto the wedged instance.
+    expect(analyzeCalls).toBe(1);
+
+    await expect(queue.shutdown()).rejects.toThrow('Presidio stop timed out');
+
+    // Clean up hung stop promise for test teardown.
+    stopGate.resolve();
+  });
+
+  it('keeps the instance unavailable after a failed timeout reset until stop() succeeds', async () => {
+    const runner = new FakePresidioRunner();
+    const origAnalyze = runner.analyze.bind(runner);
+    let hangFirst = true;
+    let failStopOnce = true;
+    let analyzeCalls = 0;
+
+    runner.stopHook = async () => {
+      if (failStopOnce) {
+        failStopOnce = false;
+        throw new Error('reset stop failed');
+      }
+    };
+    runner.analyze = async (req, signal) => {
+      analyzeCalls += 1;
+      if (hangFirst) {
+        hangFirst = false;
+        return new Promise<never>(() => {});
+      }
+      return origAnalyze(req, signal);
+    };
+
+    const errors: unknown[] = [];
+    const queue = new PresidioQueue(runner, {
+      idleTimeoutMs: 5_000,
+      analyzeTimeoutMs: 25,
+      stopTimeoutMs: 500,
+      onError: (e) => errors.push(e),
+    });
+
+    const first = queue.analyze({ text: 'Times out' });
+    await expect(first).rejects.toThrow('Presidio analysis timed out');
+
+    // First background reset stop failed; wait a tick so it settles, then send another request.
+    // The next request retries stop() (which now succeeds), restarts a fresh instance, and succeeds
+    // without ever overlapping on the wedged instance.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(errors.length).toBeGreaterThanOrEqual(1);
+    expect(analyzeCalls).toBe(1);
+
+    const recovered = await queue.analyze({ text: 'After successful reset' });
+    expect(recovered.spans).toHaveLength(1);
+    expect(runner.startCount).toBe(2);
+    expect(runner.maxActiveInstances).toBe(1);
+
+    await queue.shutdown();
+  });
+
+  it('cleans up an instance allocated by a failed start() so retry never creates a second instance', async () => {
+    const runner = new FakePresidioRunner();
+    const origStart = runner.start.bind(runner);
+    let failAfterAllocate = true;
+    runner.start = async () => {
+      if (failAfterAllocate) {
+        failAfterAllocate = false;
+        // Simulate container started, then readiness check failed before start() resolved.
+        await origStart();
+        throw new Error('readiness check failed');
+      }
+      await origStart();
+    };
+
+    const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000 });
+    await expect(queue.analyze({ text: 'First mail' })).rejects.toThrow('readiness check failed');
+    expect(runner.activeInstances).toBe(1);
+
+    // Retry must stop the leaked instance before calling start() again -> maxActiveInstances stays 1.
+    const ok = await queue.analyze({ text: 'Retry mail' });
+    expect(ok.spans).toHaveLength(1);
+    expect(runner.maxActiveInstances).toBe(1);
+    expect(runner.stopCount).toBeGreaterThanOrEqual(1);
+
+    await queue.shutdown();
+  });
 });

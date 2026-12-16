@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 124 | Owner decisions on the final 6 unparked proposals: 107 ("ok"), 108 ("ok"), 116 ("ok"), and 117 ("ok") approved; 143 (`ai-memory`, "ok differed as of now") and 144 (Pocock SOP, "differed antigravity gemini skills being used as of now") deferred/parked for later. All 205 active rows are now Decided (21 parked/deferred for later, 0 open). |
 | 2026-12-16 | 123 | Owner decisions on rows 55 ("ok"), 78 ("ok"), 84 ("ok"), 88 ("ok"), and 136 ("ok"): pack views, life-map/daily-note navigation, tag promotion, 13 facets in 3 layers, and Raycast snippets/password manager. |
 | 2026-12-16 | 122 | Owner decisions on rows 50 ("AGPL parts REQUIRES owner approval after thorough r & d"), 43 ("ok"), 49 ("ok"), 35 ("ok"), and 110 ("ok"). |
 | 2026-12-16 | 121 | Owner decisions on rows 76 ("ok"), 80 ("ok"), 83 ("ok"), 98 ("ok"), and 82 ("ok"): typed/faceted tags, field types, universal view action bar, and read-only folder export with per-entity encryption. |
@@ -462,7 +463,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-201 rows are decided by the owner, 25 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+205 rows are decided by the owner, 21 are proposals awaiting your yes (all 21 parked/deferred for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -653,17 +654,17 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
 | 21, 112, 114 | Build with coding agents on GitHub: protected main, task-contract issues, cloud agents, preview per PR; GitHub Projects is the board (with Roadmap view) | Decided | Owner (round 120): "ok" (Hermes dropped per round 109; answers Q70 and Q72) |
-| 107 | Team of agents: orchestrator, planner, 2–3 builders, cross-model reviewer, tester, eval keeper, compliance checker, librarian, shared ai-memory | Proposed | You stay the only approver |
-| 108 | Eight skills to write: doc-sync, pack-scaffold, schema-change, eval-author, connector-author, compliance-check, adr-writer, release-notes | Proposed |  |
+| 107 | Team of agents: orchestrator, planner, 2–3 builders, cross-model reviewer, tester, eval keeper, compliance checker, librarian, shared ai-memory | Decided | Owner (round 124): "ok" (you stay the only approver) |
+| 108 | Eight skills to write: doc-sync, pack-scaffold, schema-change, eval-author, connector-author, compliance-check, adr-writer, release-notes | Decided | Owner (round 124): "ok" |
 | 109 | Card to production: spec, task contract, tests first, CI with evals, cross-model review, owner merge, staging, owner-approved production | Decided | Owner (round 120): "ok" (at most 3 open agent PRs) |
 | 110 | Project Sync as a process: small on every PR, full every 5 merges or weekly, audit at each gate | Decided | Owner (round 122): "ok" |
 | 113 | Review layers: CI hard checks, CodeRabbit line review, cross-model agent against the spec, `pr-review-orchestrator` adversarial review, owner decides | Decided | Owner (round 120): "ok we are also using the pr-review-orchestrator adversarial review" |
 | 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Decided | Owner (round 120): "ok" |
-| 116 | Goal-based development on top of task contracts; /goal only for testable goals | Proposed |  |
-| 117 | Also: AI budget dashboard, protected CI files, made-up data generator, safe migrations, dependency bot, pipeline numbers, repo mirror, weekly use session | Proposed |  |
+| 116 | Goal-based development on top of task contracts; /goal only for testable goals | Decided | Owner (round 124): "ok" |
+| 117 | Also: AI budget dashboard, protected CI files, made-up data generator, safe migrations, dependency bot, pipeline numbers, repo mirror, weekly use session | Decided | Owner (round 124): "ok" |
 | 111 | Dev kit plugin: build for our own repos first, publish free later | Proposed | After Q42 and Q75; Parked for later (owner, round 105) |
-| 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Proposed | Round 46; MIT, v3.7; set up only after the build plan is approved; refines 66 and 107 |
-| 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Proposed | Round 49; refines 107–117; grill-with-docs replaces our planned adr-writer; router later ships in the dev kit (111); round 50 adds twelve rules; lock after one Tiny and one One-session task have run through it |
+| 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Proposed | Owner (round 124): "ok differed as of now" (parked/deferred for later; MIT, v3.7) |
+| 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Proposed | Owner (round 124): "differed antigravity gemini skills being used as of now" (parked/deferred for later) |
 
 ### K. First release (MVP), grilled 2026-12-14
 

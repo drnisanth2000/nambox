@@ -1,0 +1,134 @@
+# NamBox hosting stack (ticket F1, Part of #70).
+#
+# Runs alongside CloudPanel/MySQL/Hermes/n8n on the owner's Oracle Cloud Arm64
+# server without disturbing existing services or publishing any host ports.
+#
+# Memory limits below (~1.9 GB total: 512M + 512M + 768M + 128M) are initial
+# targets from docs/superpowers/specs/2026-12-14-mvp-design.md §9. Tune these
+# limits once the owner pastes Oracle server measurements (`free -h`, `nproc`,
+# `uname -m`, `docker stats --no-stream`) into issue #70.
+#
+# All secrets and deployment values MUST be supplied via an untracked `.env`
+# file (or Oracle vault at runtime in F2). Required secrets fail closed (`:?`)
+# so Postgres never initializes with a placeholder password; validate structure
+# without `.env` via `docker compose -f deploy/compose.yml config --no-interpolate`.
+
+name: nambox
+
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nambox}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in untracked .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-nambox}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - nambox_db
+    deploy:
+      resources:
+        limits:
+          # Tune after owner measurements in #70.
+          memory: 512M
+
+  nambox:
+    # Arm64 image built and pinned in F2 once server + web packaging lands.
+    image: ${NAMBOX_IMAGE:-nambox-server:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: ${NAMBOX_PORT:-3000}
+      # Connects as nambox_app (no RLS bypass, owns nothing; F2 wires the one-shot
+      # role bootstrap + migration step via server/src/db/roles.ts before startup).
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in untracked .env}
+      PRESIDIO_URL: ${PRESIDIO_URL:-http://presidio:5001}
+      PRESIDIO_IDLE_TIMEOUT_MS: ${PRESIDIO_IDLE_TIMEOUT_MS:-60000}
+      # Oracle Vault secret OCID/name read at startup (wired in F2).
+      NAMBOX_VAULT_SECRET_ID: ${NAMBOX_VAULT_SECRET_ID:-}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '3000') + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - nambox_edge
+      - nambox_db
+      - nambox_presidio
+    deploy:
+      resources:
+        limits:
+          # Tune after owner measurements in #70.
+          memory: 512M
+
+  presidio:
+    # Python Presidio analyzer + Indian ID detectors (C2); Arm64 build checked in F2.
+    # On-demand only: started by the server's single-instance queue when needed and
+    # stopped after an idle spell, so a burst of mail never launches a second copy.
+    # Isolated on nambox_presidio so ONLY the NamBox server can reach it (spec §9).
+    image: ${PRESIDIO_IMAGE:-nambox-presidio:local}
+    profiles:
+      - on-demand
+    restart: "no"
+    environment:
+      PRESIDIO_PORT: ${PRESIDIO_PORT:-5001}
+    networks:
+      - nambox_presidio
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          # spaCy small English model + Presidio analyzer; tune after #70 measurements.
+          memory: 768M
+
+  cloudflared:
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.11.1}
+    restart: unless-stopped
+    depends_on:
+      nambox:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run
+    environment:
+      # REQUIRED in server .env; token stays out of CLI args and tracked files.
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in untracked .env}
+      TUNNEL_URL: ${CLOUDFLARE_TUNNEL_TARGET:-http://nambox:3000}
+    networks:
+      - nambox_edge
+    deploy:
+      resources:
+        limits:
+          # Tune after owner measurements in #70.
+          memory: 128M
+
+networks:
+  nambox_edge:
+    # Outbound-capable bridge connecting only cloudflared and nambox (so cloudflared
+    # reaches Cloudflare Tunnel edge and nambox reaches Gmail/OpenRouter/Vault, while
+    # postgres and presidio remain completely unreachable from outside).
+    driver: bridge
+  nambox_db:
+    # Database network connecting only nambox and postgres.
+    driver: bridge
+    internal: true
+  nambox_presidio:
+    # Presidio network connecting only nambox and presidio (spec §9).
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:

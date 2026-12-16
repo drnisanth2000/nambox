@@ -117,4 +117,30 @@ describe('erasure is the only way to change history (decision 246)', () => {
       await tx`DELETE FROM audit_events WHERE record_id = ${rec}`;
     })).rejects.toThrow();
   });
+
+  it('leaves pending proposals and their items intact so content_hash stays valid', async () => {
+    const rec = await twoVersions();
+    const propId = '0190e000-0000-7000-8000-00000000aa01';
+    const hash64 = 'a'.repeat(64);
+    await withTenant(app, TENANT, async (tx) => {
+      await tx`
+        INSERT INTO proposals (id, tenant_id, state, origin, rationale, created_at, expires_at)
+        VALUES (${propId}, ${TENANT}, 'pending', 'agent', 'Keep me intact', now(), now() + interval '1 day')`;
+      await tx`
+        INSERT INTO proposal_items (proposal_id, tenant_id, position, record_id, kind, fields, body, attachments, changes, content_hash)
+        VALUES (${propId}, ${TENANT}, 0, ${rec}, 'mail', '{"title":"Pending"}'::jsonb, 'Pending body', '[]'::jsonb, '[]'::jsonb, ${hash64})`;
+    });
+
+    const counts = await withTenant(app, TENANT, (tx) => eraseRecordHistory(tx, TENANT, {
+      recordId: rec, actor: SYSTEM, keepCurrent: true, reason: 'deleted_for_good' }));
+    expect(counts.proposals).toBe(0);
+    expect(counts.proposalItems).toBe(0);
+
+    await withTenant(app, TENANT, async (tx) => {
+      const [p] = await tx<{ rationale: string; erased_at: Date | null }[]>`
+        SELECT rationale, erased_at FROM proposals WHERE id = ${propId}`;
+      expect(p!.rationale).toBe('Keep me intact');
+      expect(p!.erased_at).toBeNull();
+    });
+  });
 });

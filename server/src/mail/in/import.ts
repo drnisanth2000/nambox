@@ -290,7 +290,7 @@ export class MailImporter {
 type FetchedMailLike = Omit<ObservedMail, 'uid'> & { source: Buffer };
 
 function gmail(mail: ParsedMail, at: Location, gmailId: string | null): Json {
-  return { message_key: mail.messageKey, gmail_id: gmailId, folder: at.folder, uid: at.uid,
+  return { message_key: mail.messageKey, message_id: mail.messageId, gmail_id: gmailId, folder: at.folder, uid: at.uid,
     uid_validity: at.uid_validity };
 }
 

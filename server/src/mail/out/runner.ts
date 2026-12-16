@@ -197,8 +197,14 @@ export class MailActionRunner {
           }
           // Crash-safe reconciliation: if a prior attempt already sent this deterministic Message-ID
           // before Step 3 committed, reconcile the existing Sent copy instead of sending twice.
+          // If the lookup itself fails (IMAP error), leave the action uncommitted and retryable rather than double-sending.
           const deterministicId = prep.message.messageId!;
-          const existingCopy = await this.o.sender!.findSentCopy(deterministicId).catch(() => null);
+          let existingCopy: SentCopy | null;
+          try {
+            existingCopy = await this.o.sender!.findSentCopy(deterministicId);
+          } catch {
+            return null;
+          }
           if (existingCopy) {
             sent = { messageId: existingCopy.messageId, copy: existingCopy };
           } else {
@@ -451,6 +457,7 @@ function outgoingOf(a: ActionRow, orig?: MailRow): OutgoingMessage {
 function draftOf(a: ActionRow): DraftMessage {
   const cc = stringList(a.params.cc);
   return {
+    messageId: `<draft-${a.id}@nambox.local>`,
     from: String(a.params.from_address),
     to: stringList(a.params.to),
     ...(cc.length > 0 ? { cc } : {}),

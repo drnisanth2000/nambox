@@ -19,6 +19,8 @@ export interface StandInOptions {
   store?: Store;
   latencyMs?: number;
   loseResponseAfterWrite?: (method: string) => boolean;
+  /** Optional set of verified send-as addresses; when provided, StandInApi enforces send_as_unverified like ServerApi. */
+  verifiedSendAs?: Iterable<string>;
 }
 
 /** The in-browser stand-in for the server. Everything lives in memory; a reload resets it. */
@@ -27,12 +29,16 @@ export class StandInApi implements NamBoxApi {
   protected readonly store: Store;
   protected readonly latencyMs: number;
   protected readonly loseResponseAfterWrite: (method: string) => boolean;
+  private readonly verifiedSendAs: Set<string> | null;
 
   constructor(opts: StandInOptions & { store: Store }) {
     this.clock = opts.clock ?? systemClock;
     this.store = opts.store;
     this.latencyMs = opts.latencyMs ?? 0;
     this.loseResponseAfterWrite = opts.loseResponseAfterWrite ?? (() => false);
+    this.verifiedSendAs = opts.verifiedSendAs
+      ? new Set([...opts.verifiedSendAs].map((a) => a.trim().toLowerCase()).filter(Boolean))
+      : null;
     this._simulateNetwork();
   }
 
@@ -446,6 +452,13 @@ export class StandInApi implements NamBoxApi {
     // PROVISIONAL: 422 hash_mismatch
     if (a.action_hash !== shownActionHash) {
       throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the action holds');
+    }
+    if (this.verifiedSendAs && (a.action_type === 'mail.reply' || a.action_type === 'mail.new' || a.action_type === 'mail.forward')) {
+      const from = typeof a.params.from_address === 'string' ? a.params.from_address.trim().toLowerCase() : '';
+      if (!from || !this.verifiedSendAs.has(from)) {
+        this._record({ ...about, outcome: 'refused', reason: 'send_as_unverified' });
+        throw new ApiError(422, 'send_as_unverified', 'This address is not set up as a send-as in Gmail');
+      }
     }
     a.state = 'approved';
     a.decided_at = this.clock.now().toISOString();

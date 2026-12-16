@@ -55,7 +55,7 @@ export const messageKeyOf = (messageId: string): string =>
 
 export interface GmailSenderOptions {
   login: MailLogin;
-  verifiedSendAs: Iterable<string>;
+  verifiedSendAs: Iterable<string> | (() => Iterable<string> | Promise<Iterable<string>>);
   sentFolder?: string;
   /** How long to wait/retry for Gmail to index the sent copy in Sent Mail. */
   sentLookupAttempts?: number;
@@ -64,6 +64,10 @@ export interface GmailSenderOptions {
 
 const SAFE_MSG_ID = /^<[^\s<>@]+@[^\s<>@]+>$/;
 const UNSAFE_HEADER = /[\r\n\u0000-\u001f\u007f]/;
+
+export function sanitizeHeaderText(raw: string): string {
+  return raw.replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ').trim();
+}
 
 export function sanitizeMessageId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -79,8 +83,10 @@ function extractBareAddress(raw: string): string {
 
 /** Real SMTP sender over nodemailer, paired with read-only Sent folder confirmation over IMAP. */
 export function createGmailSender(o: GmailSenderOptions): MailSender {
-  const verified = new Set([...o.verifiedSendAs].map((a) => a.trim().toLowerCase()).filter(Boolean));
-  const sentFolder = o.sentFolder ?? SENT_FOLDER;
+  const staticVerified = typeof o.verifiedSendAs === 'function'
+    ? null
+    : new Set([...o.verifiedSendAs].map((a) => a.trim().toLowerCase()).filter(Boolean));
+  const configuredSentFolder = o.sentFolder;
   const attempts = o.sentLookupAttempts ?? 3;
   const delayMs = o.sentLookupDelayMs ?? 500;
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 100) {
@@ -90,19 +96,30 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
     throw new RangeError('sentLookupDelayMs must be a finite number between 0 and 60000');
   }
 
-  const checkVerified = (address: string): boolean => {
+  const checkVerified = (address: string): boolean | Promise<boolean> => {
     if (UNSAFE_HEADER.test(address) || address !== address.trim()) return false;
-    return verified.has(address.toLowerCase());
+    const normalized = address.toLowerCase();
+    if (staticVerified) return staticVerified.has(normalized);
+    const dynamic = (o.verifiedSendAs as () => Iterable<string> | Promise<Iterable<string>>)();
+    if (dynamic && typeof (dynamic as Promise<Iterable<string>>).then === 'function') {
+      return (dynamic as Promise<Iterable<string>>).then((list) =>
+        new Set([...list].map((a) => a.trim().toLowerCase()).filter(Boolean)).has(normalized),
+      );
+    }
+    return new Set([...(dynamic as Iterable<string>)].map((a) => a.trim().toLowerCase()).filter(Boolean)).has(normalized);
   };
 
   return {
-    isSendAsVerified(address: string): boolean {
+    isSendAsVerified(address: string): boolean | Promise<boolean> {
       return checkVerified(address);
     },
 
     async send(message: OutgoingMessage): Promise<{ messageId: string }> {
-      if (!checkVerified(message.from)) {
+      if (!(await checkVerified(message.from))) {
         throw new SmtpRefused('send_as_unverified');
+      }
+      if (UNSAFE_HEADER.test(message.subject)) {
+        throw new SmtpRefused('refused');
       }
       if (!o.login.smtpOptions) {
         throw new SmtpRefused('unreachable');
@@ -125,6 +142,9 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
           ...(inReplyTo ? { inReplyTo } : {}),
           ...(references.length > 0 ? { references } : {}),
         });
+        if (Array.isArray(info.rejected) && info.rejected.length > 0) {
+          throw new SmtpRefused('refused');
+        }
         return { messageId: info.messageId || messageId };
       } catch (error) {
         if (error instanceof SmtpRefused) throw error;
@@ -142,6 +162,16 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
       client.on('error', () => {});
       await client.connect();
       try {
+        let sentFolder = configuredSentFolder ?? SENT_FOLDER;
+        if (!configuredSentFolder && typeof client.list === 'function') {
+          try {
+            const boxes = await client.list();
+            const foundBox = boxes.find((b) => b.specialUse === '\\Sent' && b.path);
+            if (foundBox?.path) sentFolder = foundBox.path;
+          } catch {
+            // Fall back to standard Gmail Sent Mail path if LIST is unavailable.
+          }
+        }
         for (let attempt = 0; attempt < attempts; attempt += 1) {
           const lock = await client.getMailboxLock(sentFolder, { readOnly: true });
           try {
@@ -192,19 +222,19 @@ export function replyFromAddress(
   if (ownedAddresses) {
     const owned = new Set([...ownedAddresses].map((a) => extractBareAddress(a).toLowerCase()));
     const match = list.find((a) => owned.has(a.toLowerCase()));
-    if (match) return match;
+    return match ?? extractBareAddress(personalAddress);
   }
   return list[0] ?? extractBareAddress(personalAddress);
 }
 
 export function replySubject(originalSubject: string): string {
-  const trimmed = originalSubject.trim();
+  const trimmed = sanitizeHeaderText(originalSubject);
   if (!trimmed) return 'Re: (no subject)';
   return /^re:/i.test(trimmed) ? trimmed : `Re: ${trimmed}`;
 }
 
 export function forwardSubject(originalSubject: string): string {
-  const trimmed = originalSubject.trim();
+  const trimmed = sanitizeHeaderText(originalSubject);
   if (!trimmed) return 'Fwd: (no subject)';
   return /^fwd?:/i.test(trimmed) ? trimmed : `Fwd: ${trimmed}`;
 }

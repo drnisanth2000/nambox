@@ -25,6 +25,7 @@ export class GmailRefused extends Error {
 }
 
 export interface DraftMessage {
+  messageId?: string;
   from: string;
   to: string[];
   cc?: string[];
@@ -51,28 +52,30 @@ export const DRAFTS = '[Gmail]/Drafts';
 
 /** Exported for unit tests; use connectGmailWriter. */
 export function wrapGmailWriter(client: ImapFlow): GmailWriter & { logout(): Promise<void> } {
-  let specialFolders: { allMail: string; trash: string } | null = null;
+  let specialFolders: { allMail: string; trash: string; drafts: string } | null = null;
   const resolveFolders = async () => {
     if (specialFolders) return specialFolders;
     let allMail = ALL_MAIL;
     let trash = TRASH;
+    let drafts = DRAFTS;
     if (typeof client.list === 'function') {
       try {
         const boxes = await client.list();
         for (const box of boxes) {
           if (box.specialUse === '\\All' && box.path) allMail = box.path;
           if (box.specialUse === '\\Trash' && box.path) trash = box.path;
+          if (box.specialUse === '\\Drafts' && box.path) drafts = box.path;
         }
       } catch {
         // Fall back to standard Gmail folder names if LIST is unavailable.
       }
     }
-    specialFolders = { allMail, trash };
+    specialFolders = { allMail, trash, drafts };
     return specialFolders;
   };
   return {
     apply: (id, change) => applyWith(client, id, change, resolveFolders),
-    saveDraft: (draft) => saveDraftWith(client, draft),
+    saveDraft: (draft) => saveDraftWith(client, draft, resolveFolders),
     logout: () => client.logout(),
   };
 }
@@ -148,22 +151,50 @@ async function applyWith(
   }
 }
 
-async function saveDraftWith(client: ImapFlow, draft: DraftMessage): Promise<DraftSaved> {
+async function saveDraftWith(
+  client: ImapFlow,
+  draft: DraftMessage,
+  resolveFolders: () => Promise<{ allMail: string; trash: string; drafts: string }>,
+): Promise<DraftSaved> {
   try {
+    const { drafts } = await resolveFolders();
+    const messageId = draft.messageId ?? `<${randomUUID()}@nambox.local>`;
+    if (draft.messageId) {
+      const lock = await client.getMailboxLock(drafts, { readOnly: true });
+      try {
+        const box = client.mailbox;
+        const found = await client.search({ header: { 'message-id': messageId } }, { uid: true });
+        const existingUid = found ? found[0] : undefined;
+        if (existingUid !== undefined) {
+          let gmailId: string | null = null;
+          for await (const m of client.fetch(String(existingUid), { uid: true, emailId: true }, { uid: true })) {
+            gmailId = m.emailId ?? null;
+          }
+          return {
+            folder: drafts,
+            uid: existingUid,
+            uidValidity: box ? box.uidValidity.toString() : null,
+            gmailId,
+          };
+        }
+      } finally {
+        lock.release();
+      }
+    }
     const raw = await new MailComposer({
       from: draft.from,
       to: draft.to,
       ...(draft.cc && draft.cc.length > 0 ? { cc: draft.cc } : {}),
       subject: draft.subject,
       text: draft.text,
-      messageId: `<${randomUUID()}@nambox.local>`,
+      messageId,
       ...(draft.inReplyTo ? { inReplyTo: draft.inReplyTo } : {}),
     }).compile().build();
-    const res = await client.append(DRAFTS, raw, ['\\Draft']);
+    const res = await client.append(drafts, raw, ['\\Draft']);
     if (res === false) throw new GmailRefused('refused');
     let gmailId: string | null = null;
     if (res.uid !== undefined) {
-      const lock = await client.getMailboxLock(DRAFTS, { readOnly: true });
+      const lock = await client.getMailboxLock(drafts, { readOnly: true });
       try {
         for await (const m of client.fetch(String(res.uid), { uid: true, emailId: true }, { uid: true })) {
           gmailId = m.emailId ?? null;
@@ -173,7 +204,7 @@ async function saveDraftWith(client: ImapFlow, draft: DraftMessage): Promise<Dra
       }
     }
     return {
-      folder: res.destination || DRAFTS,
+      folder: res.destination || drafts,
       uid: res.uid ?? null,
       uidValidity: res.uidValidity !== undefined ? res.uidValidity.toString() : null,
       gmailId,

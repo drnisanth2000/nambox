@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 114 | Owner decisions on rows 130 ("yes"), 51 ("yes"), 72 ("ok"), and 75 ("yes"): piece-by-piece switch from OneOS, one platform with profession packs, server/personal modes with tenant IDs from day one, and email cleanup + PDF autopilot (AI suggests, never deletes). |
 | 2026-12-16 | 113 | Owner decision on row 19: HIPAA and DPDP as per-tenant compliance profiles on one core ("Yes. #19"). |
 | 2026-12-16 | 112 | Owner decision on row 28: build the compliance-ready core now (isolation, keys, audit, roles, consent table) and heavy modules later ("ok"). |
 | 2026-12-16 | 111 | Owner decision on row 242: add direct logins to AI providers (such as Gemini or Grok) alongside OpenRouter so work files can move between them ("yes"). |
@@ -452,7 +453,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-156 rows are decided by the owner, 70 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+160 rows are decided by the owner, 66 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -466,8 +467,8 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 13 | Workspaces: personal, professional, company, client | Decided |  |
 | 14 | Agency account with client sub-accounts (GoHighLevel style) | Decided | Agency level in the database from day one |
 | 10 | Clinical work is the first business use case | Decided | Comes after the owner's own year one (conflict C9) |
-| 130 | Switch from OneOS piece by piece if selling to others is a real goal; checkpoint after the email slice | Proposed | Depends on Q80 |
-| 51 | One platform, one codebase, one login; each profession is a pack switched on per workspace | Proposed | Editions are marketing only |
+| 130 | Switch from OneOS piece by piece if selling to others is a real goal; checkpoint after the email slice | Decided | Owner (round 114): "yes" (depends on Q80) |
+| 51 | One platform, one codebase, one login; each profession is a pack switched on per workspace | Decided | Owner (round 114): "yes" (editions are marketing only) |
 | 52 | Pack contract: a manifest of data types, screens, workflows, rules, templates, adapters, AI skills, roles, compliance; core never depends on a pack | Proposed | Turning a pack off hides it and keeps its data |
 | 53 | Packs that need stricter hosting (Clinic, Gov office) run on a dedicated or India-hosted copy of the same code | Proposed | Parked for later (owner, round 105) |
 
@@ -477,10 +478,10 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | --- | --- | --- | --- |
 | 73, 16 | Year one is mostly the owner; selling to others (server mode for many) comes after | Decided | Wording 'on the owner's Mac' replaced by decision 74 (conflict C3) |
 | 74 | The always-on machine is the owner's VPS: inbox, agents, schedules, database, backups; the Mac uses the app in the browser, later the companion | Decided | VPS size and region in Q64 |
-| 72 | Same code, two modes: server (VPS, SaaS) and personal (all on one Mac); tenant IDs and permissions from day one | Proposed | Year one runs server mode for one user (conflict C3) |
+| 72 | Same code, two modes: server (VPS, SaaS) and personal (all on one Mac); tenant IDs and permissions from day one | Decided | Owner (round 114): "ok" (year one runs server mode for one user, conflict C3) |
 | 118 | First slices in the owner's order: Inbox, Letters with memory, Content pipeline, Website, Finance and Wealth | Decided | Decision 137 proposes Creator studio before Letters (conflict C2) |
 | 137 | Dropped: the quick start (Email plus Creator studio in 5–6 weeks) is replaced by the First release milestone (219) | Decided | Owner, round 105: "no". Was: thin core plus Email and Creator studio; versions and audit in the database; thorough tests only on the approval and version core |
-| 75 | Email cleanup and PDF autopilot (unlock, file, dedupe), carried over from OneOS Phase 3; AI suggests, never deletes | Proposed | Proposed as email step 2 (conflict C2) |
+| 75 | Email cleanup and PDF autopilot (unlock, file, dedupe), carried over from OneOS Phase 3; AI suggests, never deletes | Decided | Owner (round 114): "yes" (conflict C2) |
 | 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Proposed | Answers Q67 |
 | 124, 125 | Dropped: no email bridge through Hermes; NamBox email comes first (conflict C5) | Decided | Owner, round 105: "no". Was: Hermes bridge for digest, drafts and cleanup saving verdicts, rules and memory in NamBox formats |
 | 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Proposed | Sensitive letters drafted only by our own models; Parked for later (owner, round 105) |

@@ -40,8 +40,11 @@ services:
           memory: 512M
 
   nambox:
-    # Arm64 image built and pinned in F2 once server + web packaging lands.
+    # Arm64 image built from deploy/Dockerfile (F2, #71).
     image: ${NAMBOX_IMAGE:-nambox-server:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
@@ -49,13 +52,15 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: ${NAMBOX_PORT:-3000}
-      # Connects as nambox_app (no RLS bypass, owns nothing; F2 wires the one-shot
-      # role bootstrap + migration step via server/src/db/roles.ts before startup).
+      # Connects as nambox_app (no RLS bypass, owns nothing; F2 runbook covers
+      # the one-shot role bootstrap + migration step before startup).
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in untracked .env}
       PRESIDIO_URL: ${PRESIDIO_URL:-http://presidio:5001}
       PRESIDIO_IDLE_TIMEOUT_MS: ${PRESIDIO_IDLE_TIMEOUT_MS:-60000}
-      # Oracle Vault secret OCID/name read at startup (wired in F2).
+      # Oracle Vault secret OCID/name and in-memory keyring read at startup (F2).
       NAMBOX_VAULT_SECRET_ID: ${NAMBOX_VAULT_SECRET_ID:-}
+      NAMBOX_SECRET_KEYS: ${NAMBOX_SECRET_KEYS:-}
+      NAMBOX_ALLOWED_HOSTS: ${NAMBOX_ALLOWED_HOSTS:-}
     healthcheck:
       test:
         [
@@ -82,6 +87,9 @@ services:
     # stopped after an idle spell, so a burst of mail never launches a second copy.
     # Isolated on nambox_presidio so ONLY the NamBox server can reach it (spec §9).
     image: ${PRESIDIO_IMAGE:-nambox-presidio:local}
+    build:
+      context: ../presidio
+      dockerfile: Dockerfile
     profiles:
       - on-demand
     restart: "no"

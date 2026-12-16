@@ -1,10 +1,12 @@
 export { HelperClient, HelperClientError } from './client.js';
+export { countNewDownloadsPdfs } from './downloadsCounter.js';
 export {
   assertSafeFileName,
   createPdfFilingHandler,
   normalizeFilingFolder,
   sha256Hex,
 } from './filing.js';
+export { assertLocalAgentUrl, createAgentHandoffHandler } from './handoff.js';
 export {
   InMemoryKeychain,
   KEYCHAIN_ACCOUNTS,

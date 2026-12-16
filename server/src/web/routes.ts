@@ -314,7 +314,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.post('/budgets/:budget/answer', notBuiltResponse);
   api.get('/devices', notBuiltResponse);
   api.post('/devices/:id/revoke', notBuiltResponse);
-  api.post('/records/:id/tags', notBuiltResponse);
+  api.post('/records/:id/tags', async (c) => {
+    const records = requireRecords();
+    if (!('tagMail' in records) || typeof records.tagMail !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const baseVersionId = typeof body.base_version_id === 'string' ? body.base_version_id : '';
+    const baseContentHash = typeof body.base_content_hash === 'string' ? body.base_content_hash : '';
+    const tags = Array.isArray(body.tags) ? body.tags.filter((x): x is string => typeof x === 'string') : [];
+    return c.json(await records.tagMail(c.req.param('id'), baseVersionId, baseContentHash, tags, idempotencyKey(c)));
+  });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

@@ -6,7 +6,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import type {
   Account, ActionProposal, ActionType, AuditEvent, FacetChange, Fields, IntentItem, KillSwitchState,
   ListOptions, NamBoxApi, Proposal, ProposalIntent, ProposalItem, QueryPage, RecordQuery, RecordView,
-  RefusalReason, Registry, Version,
+  RefusalReason, Registry, TagClickResult, Version,
 } from '../../../web/src/api/contract.js';
 import type { Clock } from '../../../web/src/api/clock.js';
 import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/errors.js';
@@ -800,6 +800,83 @@ export class ServerApi implements NamBoxApi {
     });
   }
 
+  /**
+   * B6, owner's workspace tag click (design §2): commits `workspace_tags` at once as an `owner_edit`,
+   * then creates matching `mail.label_add` / `mail.label_remove` action proposals. With the kill
+   * switch off, the same click approves each label proposal (waiting for MailActionRunner); with
+   * the kill switch on, each stays pending ("Waiting: kill switch") and is never approved on its own.
+   */
+  async tagMail(recordId: string, baseVersionId: string, baseContentHash: string, tags: string[],
+    key: string): Promise<TagClickResult> {
+    return this._idempotent(key, 'tagMail', async (tx) => {
+      await this._lockAuditHead(tx);
+      if (isUuid(recordId)) await tx`SELECT id FROM records WHERE id = ${recordId} FOR NO KEY UPDATE`;
+      const rec = await this._record(tx, recordId);
+      if (!rec) throw new ApiError(404, 'not_found', 'No such record');
+      if (rec.kind !== 'mail') throw new ApiError(422, 'invalid_params', 'Only mail carries workspace tags');
+      const [base] = isUuid(baseVersionId) ? await this._versionRows(tx, { versionId: baseVersionId }) : [];
+      if (base && base.record_id === recordId && rec.current_version_id !== baseVersionId) {
+        const [cur] = await this._versionRows(tx, { versionId: rec.current_version_id });
+        await this._audit(tx, { action: 'record.edit', outcome: 'conflicted', reason: 'record_moved', recordIds: [recordId] });
+        throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+          record_id: recordId, current: { current_version_id: cur!.id, current_content_hash: cur!.content_hash },
+        });
+      }
+      const before = Array.isArray(base?.fields.workspace_tags)
+        ? (base!.fields.workspace_tags as string[]).filter((x): x is string => typeof x === 'string')
+        : [];
+      const next = [...new Set(tags)].sort();
+      const { proposal, attachmentsOf } = await this._build(tx, {
+        origin: 'owner_edit', rationale: '',
+        items: [{ record_id: recordId, base_version_id: baseVersionId, set: { workspace_tags: next } }],
+      }, 'record.edit');
+      const item = proposal.items[0]!;
+      await this._insertProposal(tx, proposal, attachmentsOf);
+      const [version] = await this._commit(tx, proposal.id, [item.content_hash], item.content_hash, baseContentHash);
+
+      const added = next.filter((t) => !before.includes(t));
+      const removed = before.filter((t) => !next.includes(t));
+      const [ks] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+      const killOn = ks?.is_on ?? false;
+      const now = this.clock.now();
+      const labelActions: ActionProposal[] = [];
+
+      for (const [type, label] of [
+        ...added.map((l) => ['mail.label_add', l] as const),
+        ...removed.map((l) => ['mail.label_remove', l] as const),
+      ]) {
+        const checked = checkActionParams(type, { mail_id: recordId, label });
+        const hash = await actionHash(type, checked);
+        const rationale = killOn
+          ? 'Gmail label for your tag change. Waiting: kill switch.'
+          : 'Gmail label for your tag change.';
+        const id = uuidv7();
+        const state: ActionProposal['state'] = killOn ? 'pending' : 'approved';
+        const decidedAt = killOn ? null : now.toISOString();
+        const action: ActionProposal = {
+          id, action_type: type, params: checked, action_hash: hash, state,
+          origin: 'owner', on_behalf_of: null, rationale,
+          expires_at: new Date(now.getTime() + DAY).toISOString(), about_record_id: recordId,
+          created_at: now.toISOString(), decided_at: decidedAt, outcome: null, receipt: null, owner_note: null,
+        };
+        await tx`
+          INSERT INTO action_proposals (id, tenant_id, action_type, params, action_hash, state, origin, on_behalf_of,
+                                        rationale, expires_at, about_record_id, created_at, decided_at)
+          VALUES (${action.id}, ${this.tenantId}, ${action.action_type}, ${JSON.stringify(action.params)}::text::jsonb,
+                  ${action.action_hash}, ${action.state}, 'owner', null, ${rationale}, ${action.expires_at},
+                  ${recordId}, ${action.created_at}, ${decidedAt})`;
+        if (!killOn) {
+          await this._audit(tx, {
+            action: 'action.approve', outcome: 'committed', actionProposalId: action.id,
+            recordIds: [recordId], contentHash: action.action_hash,
+          });
+        }
+        labelActions.push(action);
+      }
+      return { version: version!, label_actions: labelActions };
+    });
+  }
+
   // ------------------------------------------------------------------ not built on the server yet
   // The first-release screen methods belong to their own tickets: rules C6, study C7, decode C5,
   // budgets C8, setup A4, devices D2, tag click B6.
@@ -808,7 +885,7 @@ export class ServerApi implements NamBoxApi {
   listDecodeMismatches = notBuilt; resolveDecodeMismatch = notBuilt;
   getBudgets = notBuilt; changeBudgetLimit = notBuilt; answerBudgetQuestion = notBuilt;
   getSetup = notBuilt; submitSetup = notBuilt; finishSetup = notBuilt;
-  listDevices = notBuilt; revokeDevice = notBuilt; tagMail = notBuilt;
+  listDevices = notBuilt; revokeDevice = notBuilt;
 }
 
 async function notBuilt(): Promise<never> {

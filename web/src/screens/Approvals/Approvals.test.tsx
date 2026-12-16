@@ -314,4 +314,45 @@ describe('Approvals', () => {
     const alert = await within(propCard).findByRole('alert')
     expect(alert.textContent).toMatch(/Conflict/i)
   })
+
+  it('shows human-readable email subject and sender on delete/trash cards and hides raw agent ids', async () => {
+    const actions = [
+      makeAction('a-del-named', 'mail.delete_forever', { mail_id: 'mail-1' }),
+      makeAction('a-batch-named', 'mail.trash_batch', { mail_ids: ['mail-2', 'mail-3'] }),
+    ]
+
+    await renderApprovals(undefined, (api) => new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop === 'listActionProposals') return async () => actions
+        if (prop === 'listProposals') return async () => []
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    }))
+
+    const deleteCard = await screen.findByTestId('action-card-a-del-named')
+    await waitFor(() => {
+      expect(deleteCard.textContent).toContain('Invoice for November')
+      expect(deleteCard.textContent).toContain('billing@vendor.example.test')
+    })
+    expect(deleteCard.textContent).not.toContain('triage.assistant')
+
+    const batchCard = screen.getByTestId('action-card-a-batch-named')
+    expect(batchCard.textContent).toContain('Timetable change')
+    expect(batchCard.textContent).toContain('Weekly newsletter')
+  })
+
+  it('fails closed and disables Approve when kill switch fails to load', async () => {
+    await renderApprovals(undefined, (api) => new Proxy(api, {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver) as unknown
+        if (prop === 'getKillSwitch') return async () => { throw new Error('network down') }
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    }))
+
+    const actCard = await screen.findByTestId('action-card-action-1')
+    expect((within(actCard).getByRole('button', { name: 'Approve' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByRole('alert').textContent).toMatch(/kill switch/i)
+  })
 })

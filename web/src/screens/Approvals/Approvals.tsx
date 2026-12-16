@@ -1,9 +1,9 @@
 // E3: Approval cards screen (#76).
 // Reviews pending content proposals and pending outside action proposals.
 // Nothing leaves without explicit approval against the exact shown hash.
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import type {
-  ActionProposal, ActionType, FacetChange, FacetDef, Proposal, ProposalItem, RefusalReason, Registry,
+  ActionProposal, ActionType, FacetChange, FacetDef, NamBoxApi, Proposal, ProposalItem, RecordView, RefusalReason, Registry,
 } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { callWrite } from '../../api/write'
@@ -11,6 +11,20 @@ import { useApi } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import css from './Approvals.module.css'
+
+async function loadMail(api: NamBoxApi): Promise<RecordView[]> {
+  const rows: RecordView[] = []
+  const seen = new Set<string>()
+  let cursor: string | null = null
+  do {
+    const result = await api.queryRecords({ kinds: ['mail'], limit: 100, cursor })
+    rows.push(...result.rows)
+    cursor = result.next_cursor
+    if (cursor !== null && seen.has(cursor)) break
+    if (cursor !== null) seen.add(cursor)
+  } while (cursor)
+  return rows
+}
 
 export const ACTION_LABELS: Record<ActionType, string> = {
   'mail.reply': 'Reply to email',
@@ -62,9 +76,20 @@ function strList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
 }
 
+function describeMail(id: string, mailById: ReadonlyMap<string, RecordView>): string {
+  const rec = id ? mailById.get(id) : undefined
+  if (!rec) return 'Selected email in Gmail'
+  const subject = str(rec.current.fields.title).trim()
+  const sender = str(rec.current.fields.sender).trim()
+  if (subject && sender) return `${subject} — ${sender}`
+  if (subject) return subject
+  if (sender) return `Email from ${sender}`
+  return 'Selected email in Gmail'
+}
+
 function formatOrigin(origin: string, onBehalfOf: string | null): string {
   if (origin === 'rule') return onBehalfOf ? `From the rule "${onBehalfOf}"` : 'From a rule'
-  if (origin === 'agent') return onBehalfOf ? `From the AI (${onBehalfOf})` : 'From the AI'
+  if (origin === 'agent') return 'From the AI'
   if (origin === 'revert') return 'An undo'
   if (origin === 'owner_edit') return 'Your own edit'
   return 'Your request'
@@ -147,10 +172,13 @@ export function Approvals() {
   const actions = useApiData((api) => api.listActionProposals(), [])
   const registry = useApiData((api) => api.getRegistry(), [])
   const killSwitch = useApiData((api) => api.getKillSwitch(), [])
+  const mails = useApiData(loadMail, [])
 
+  const mailById = useMemo(() => new Map((mails.data ?? []).map((m) => [m.id, m])), [mails.data])
   const pendingProposals = proposals.data ?? []
   const pendingActions = actions.data ?? []
   const killSwitchOn = killSwitch.data?.on === true
+  const killSwitchReady = killSwitch.status === 'ready'
   const totalPending = pendingProposals.length + pendingActions.length
 
   const summaryText =
@@ -176,7 +204,7 @@ export function Approvals() {
       ) : null}
 
       {killSwitch.status === 'error' ? (
-        <p role="alert" className={css.error}>Could not read the kill switch state.</p>
+        <p role="alert" className={css.error}>Could not read the kill switch state. Outside actions are disabled until it loads.</p>
       ) : null}
 
       <section className={css.section} aria-label="Outside action proposals">
@@ -197,7 +225,13 @@ export function Approvals() {
 
         <div className={css.cards}>
           {pendingActions.map((action) => (
-            <ActionCard key={action.id} action={action} killSwitchOn={killSwitchOn} />
+            <ActionCard
+              key={action.id}
+              action={action}
+              killSwitchOn={killSwitchOn}
+              killSwitchReady={killSwitchReady}
+              mailById={mailById}
+            />
           ))}
         </div>
       </section>
@@ -408,7 +442,13 @@ function ProposalCard({ proposal, registry }: { proposal: Proposal; registry: Re
   )
 }
 
-function ActionParams({ action }: { action: ActionProposal }) {
+function ActionParams({
+  action,
+  mailById,
+}: {
+  action: ActionProposal
+  mailById: ReadonlyMap<string, RecordView>
+}) {
   const p = action.params
   const rows: { label: string; value: ReactNode }[] = []
 
@@ -434,7 +474,8 @@ function ActionParams({ action }: { action: ActionProposal }) {
     case 'mail.mark_unread':
     case 'mail.trash':
     case 'mail.delete_forever': {
-      rows.push({ label: 'Email', value: 'Selected email in Gmail' })
+      const targetId = str(p.mail_id) || action.about_record_id || ''
+      rows.push({ label: 'Email', value: describeMail(targetId, mailById) })
       if (str(p.after_action_id)) {
         rows.push({ label: 'Order', value: 'Waits for the linked filing action to finish first' })
       }
@@ -442,19 +483,50 @@ function ActionParams({ action }: { action: ActionProposal }) {
     }
     case 'mail.label_add':
     case 'mail.label_remove': {
+      const targetId = str(p.mail_id) || action.about_record_id || ''
       rows.push({ label: 'Label', value: str(p.label) })
-      rows.push({ label: 'Email', value: 'Selected email in Gmail' })
+      rows.push({ label: 'Email', value: describeMail(targetId, mailById) })
       break
     }
     case 'mail.trash_batch': {
       const ids = strList(p.mail_ids)
-      rows.push({ label: 'Emails', value: `${ids.length} ${ids.length === 1 ? 'email' : 'emails'} in this exact list` })
+      const labels = ids.map((id) => describeMail(id, mailById))
+      rows.push({
+        label: 'Emails',
+        value: (
+          <div>
+            <div>{ids.length} {ids.length === 1 ? 'email' : 'emails'} in this exact list</div>
+            {labels.length > 0 ? (
+              <ul className={css.fileList}>
+                {labels.map((label, idx) => (
+                  <li key={`${ids[idx]}-${idx}`}>{label}</li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        ),
+      })
       rows.push({ label: 'Scope', value: 'Only these emails are moved; newly arrived mail is never swept in.' })
       break
     }
     case 'mail.untrash_batch': {
       const ids = strList(p.mail_ids)
-      rows.push({ label: 'Emails', value: `${ids.length} ${ids.length === 1 ? 'email' : 'emails'} to restore from Trash` })
+      const labels = ids.map((id) => describeMail(id, mailById))
+      rows.push({
+        label: 'Emails',
+        value: (
+          <div>
+            <div>{ids.length} {ids.length === 1 ? 'email' : 'emails'} to restore from Trash</div>
+            {labels.length > 0 ? (
+              <ul className={css.fileList}>
+                {labels.map((label, idx) => (
+                  <li key={`${ids[idx]}-${idx}`}>{label}</li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        ),
+      })
       break
     }
     case 'pdf.file': {
@@ -525,7 +597,17 @@ function ActionParams({ action }: { action: ActionProposal }) {
   )
 }
 
-function ActionCard({ action, killSwitchOn }: { action: ActionProposal; killSwitchOn: boolean }) {
+function ActionCard({
+  action,
+  killSwitchOn,
+  killSwitchReady,
+  mailById,
+}: {
+  action: ActionProposal
+  killSwitchOn: boolean
+  killSwitchReady: boolean
+  mailById: ReadonlyMap<string, RecordView>
+}) {
   const api = useApi()
   const [busy, setBusy] = useState(false)
   const [refusing, setRefusing] = useState(false)
@@ -536,9 +618,10 @@ function ActionCard({ action, killSwitchOn }: { action: ActionProposal; killSwit
   const isDeleteForever = action.action_type === 'mail.delete_forever'
   const isTrash = TRASH_TYPES.has(action.action_type)
   const sendAsBlocked = hasSendAsProblem(action)
-  const approveDisabled = busy || killSwitchOn || sendAsBlocked
+  const approveDisabled = busy || killSwitchOn || !killSwitchReady || sendAsBlocked
 
   async function onApprove() {
+    if (killSwitchOn || !killSwitchReady) return
     setBusy(true)
     setError(null)
     try {
@@ -601,7 +684,7 @@ function ActionCard({ action, killSwitchOn }: { action: ActionProposal; killSwit
         </div>
       ) : null}
 
-      <ActionParams action={action} />
+      <ActionParams action={action} mailById={mailById} />
 
       <div className={css.hashRow}>
         <span className={css.hashLabel}>Action hash</span>

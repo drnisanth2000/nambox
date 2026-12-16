@@ -200,6 +200,17 @@ export const killSwitches = pgTable('kill_switches', {
   changedAt: timestamp('changed_at', tz),
 });
 
+export const secrets = pgTable('secrets', {
+  tenantId: uuid('tenant_id').notNull(),
+  name: text('name').notNull(),
+  keyVersion: integer('key_version').notNull(),
+  nonce: bytea('nonce').notNull(),
+  ciphertext: bytea('ciphertext').notNull(),
+  authTag: bytea('auth_tag').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
@@ -217,4 +228,5 @@ export const ALL_TABLES = {
   'public.action_proposals': actionProposals,
   'public.idempotency_keys': idempotencyKeys,
   'public.kill_switches': killSwitches,
+  'public.secrets': secrets,
 } as const;

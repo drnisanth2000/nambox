@@ -320,4 +320,51 @@ describe('RulesService (C6)', () => {
     await expect(rulesB.removeRule(tenantRule.id, 'b-del')).rejects.toMatchObject({ status: 404 });
     expect((await rulesB.evaluateMail({ sender: 'a-only@example.test', subject: 'Hi' })).choice.tags).toEqual([]);
   });
+
+  it('blocks display-name <addr> spoofing, handles concurrent recordCorrection, audits offers, and exposes learned actions', async () => {
+    const { normalizeAddress, extractAddresses } = await import('./matcher.js');
+    expect(normalizeAddress('"Fake <trusted@clinic.example.test>" <attacker@evil.example.test>')).toBe('attacker@evil.example.test');
+    expect(extractAddresses('"Doe, Jane" <jane@example.test>, other@example.test')).toEqual(['jane@example.test', 'other@example.test']);
+
+    const { rules, records, appSql, tenantId } = await makeRulesEnv();
+    await rules.createRule({
+      name: 'Trusted clinic rule',
+      when: { sender: 'trusted@clinic.example.test' },
+      then: { add_tags: ['Clinic'] },
+    }, 'spoof-rule');
+    const spoofed = await rules.evaluateMail({
+      sender: '"Fake <trusted@clinic.example.test>" <attacker@evil.example.test>',
+      subject: 'Spoofed',
+    });
+    expect(spoofed.choice.tags).toEqual([]);
+
+    // Concurrent recordCorrection for same pattern/target uses atomic upsert with no 23505.
+    const corrInput = {
+      pattern_kind: 'subject_has' as const,
+      pattern_value: 'Invoice',
+      target_kind: 'action' as const,
+      target_value: 'archive',
+    };
+    const [r1, r2] = await Promise.all([
+      rules.recordCorrection(corrInput, 'conc-1'),
+      rules.recordCorrection({ ...corrInput, pattern_value: 'invoice' }, 'conc-2'),
+    ]);
+    const counts = [r1.correction_count, r2.correction_count].sort((x, y) => x - y);
+    expect(counts).toEqual([1, 2]);
+    const offer = r1.offer ?? r2.offer;
+    expect(offer).not.toBeNull();
+
+    // Learned action rule exposes its action in listRules() and can be edited.
+    const learned = await rules.acceptRuleOffer(offer!.id, 'accept-conc');
+    expect(learned.then.action).toBe('archive');
+    const edited = await rules.editRule(learned.id, { name: 'Archive invoices', then: { add_tags: [], action: 'archive' } }, 'edit-learned');
+    expect(edited.then.action).toBe('archive');
+
+    // Audit chain includes rule.correction and verifies cleanly.
+    const audit = await records.getAudit();
+    expect(audit.some((e) => e.action === 'rule.correction')).toBe(true);
+    await withTenant(appSql, tenantId, async (tx) => {
+      expect((await verifyAuditChain(tx)).ok).toBe(true);
+    });
+  });
 });

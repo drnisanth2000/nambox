@@ -80,7 +80,10 @@ function toContractRule(row: RuleRow): Rule {
     source: row.source,
     enabled: row.enabled,
     when: row.when_clause,
-    then: { add_tags: [...row.then_clause.add_tags] },
+    then: {
+      add_tags: [...row.then_clause.add_tags],
+      ...(row.then_clause.action !== undefined ? { action: row.then_clause.action } : {}),
+    },
     created_at: row.created_at.toISOString(),
   };
 }
@@ -176,6 +179,14 @@ function toRuleOffer(row: CorrectionRow): RuleOffer {
 function normalizePatternValue(kind: PatternKind, raw: string): string {
   const trimmed = raw.trim();
   if (kind === 'sender' || kind === 'recipient') return normalizeAddress(trimmed);
+  return trimmed.toLowerCase();
+}
+
+function normalizeCaseKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase().startsWith('sender:')) {
+    return `sender:${normalizeAddress(trimmed.slice('sender:'.length))}`;
+  }
   return trimmed;
 }
 
@@ -245,8 +256,10 @@ export class RulesService {
   private async _validateRuleFields(
     tx: TransactionSql,
     candidate: { name: unknown; when: unknown; then: unknown },
-    allowActionOnly = false,
+    opts: { allowActionOnly?: boolean; validateTags?: boolean } = {},
   ): Promise<{ name: string; when: Rule['when']; then: RuleThen }> {
+    const allowActionOnly = opts.allowActionOnly ?? false;
+    const validateTags = opts.validateTags ?? true;
     if (typeof candidate.name !== 'string' || candidate.name.trim() === '') {
       throw new ApiError(422, 'invalid_params', 'A rule needs a name');
     }
@@ -254,18 +267,29 @@ export class RulesService {
     if (!isPlainObject(candidate.then)) {
       throw new ApiError(422, 'invalid_params', 'A rule adds one or more of your workspace tags');
     }
+    for (const key of Object.keys(candidate.then)) {
+      if (key !== 'add_tags' && key !== 'action') {
+        throw new ApiError(422, 'invalid_params', 'Unknown rule action field');
+      }
+    }
     const rawTags = candidate.then.add_tags;
     const rawAction = candidate.then.action;
     if (!Array.isArray(rawTags) || rawTags.some((t) => typeof t !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'A rule adds one or more of your workspace tags');
     }
-    const hasAction = allowActionOnly && typeof rawAction === 'string' && VALID_ACTIONS.has(rawAction);
+    if (rawAction !== undefined && (typeof rawAction !== 'string' || !VALID_ACTIONS.has(rawAction))) {
+      throw new ApiError(422, 'invalid_params', 'Unsupported rule action');
+    }
+    const hasAction = (allowActionOnly || rawAction !== undefined)
+      && typeof rawAction === 'string' && VALID_ACTIONS.has(rawAction);
     if (rawTags.length === 0 && !hasAction) {
       throw new ApiError(422, 'invalid_params', 'A rule adds one or more of your workspace tags');
     }
-    const validTags = await this._workspaceTags(tx);
-    if (rawTags.some((t) => !validTags.includes(t))) {
-      throw new ApiError(422, 'invalid_params', 'A rule adds one or more of your workspace tags');
+    if (validateTags) {
+      const validTags = await this._workspaceTags(tx);
+      if (rawTags.some((t) => !validTags.includes(t))) {
+        throw new ApiError(422, 'invalid_params', 'A rule adds one or more of your workspace tags');
+      }
     }
     const then: RuleThen = {
       add_tags: [...new Set(rawTags)],
@@ -331,7 +355,10 @@ export class RulesService {
           when: patch.when !== undefined ? patch.when : existing.when_clause,
           then: nextThen,
         },
-        existing.then_clause.action !== undefined && patch.then === undefined,
+        {
+          allowActionOnly: existing.then_clause.action !== undefined,
+          validateTags: patch.then !== undefined,
+        },
       );
       const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
       const now = this.clock.now();
@@ -446,47 +473,28 @@ export class RulesService {
       }
 
       const now = this.clock.now();
-      const [existing] = await tx<CorrectionRow[]>`
-        SELECT id, pattern_kind, pattern_value, target_kind, target_value,
-               correction_count, offer_state, rule_id
-          FROM rule_corrections
-         WHERE pattern_kind = ${input.pattern_kind}
-           AND pattern_value = ${patternValue}
-           AND target_kind = ${input.target_kind}
-           AND target_value = ${targetValue}
-         FOR UPDATE`;
-
-      let row: CorrectionRow;
-      if (!existing) {
-        const [inserted] = await tx<CorrectionRow[]>`
-          INSERT INTO rule_corrections
-            (id, tenant_id, pattern_kind, pattern_value, target_kind, target_value,
-             correction_count, offer_state, rule_id, created_at, updated_at)
-          VALUES
-            (${uuidv7(now.getTime())}, ${this.tenantId}, ${input.pattern_kind}, ${patternValue},
-             ${input.target_kind}, ${targetValue}, 1, 'none', null, ${now}, ${now})
-          RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
-                    correction_count, offer_state, rule_id`;
-        row = inserted!;
-      } else {
-        const nextCount = existing.correction_count + 1;
-        const nextState = existing.offer_state === 'none' && nextCount >= 2
-          ? 'offered'
-          : existing.offer_state;
-        const [updated] = await tx<CorrectionRow[]>`
-          UPDATE rule_corrections
-             SET correction_count = ${nextCount},
-                 offer_state = ${nextState},
-                 updated_at = ${now}
-           WHERE id = ${existing.id}
-           RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
-                     correction_count, offer_state, rule_id`;
-        row = updated!;
-      }
+      const [row] = await tx<CorrectionRow[]>`
+        INSERT INTO rule_corrections
+          (id, tenant_id, pattern_kind, pattern_value, target_kind, target_value,
+           correction_count, offer_state, rule_id, created_at, updated_at)
+        VALUES
+          (${uuidv7(now.getTime())}, ${this.tenantId}, ${input.pattern_kind}, ${patternValue},
+           ${input.target_kind}, ${targetValue}, 1, 'none', null, ${now}, ${now})
+        ON CONFLICT (tenant_id, pattern_kind, pattern_value, target_kind, target_value) DO UPDATE
+           SET correction_count = rule_corrections.correction_count + 1,
+               offer_state = CASE
+                 WHEN rule_corrections.offer_state = 'none' AND rule_corrections.correction_count + 1 >= 2
+                 THEN 'offered'
+                 ELSE rule_corrections.offer_state
+               END,
+               updated_at = EXCLUDED.updated_at
+        RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
+                  correction_count, offer_state, rule_id`;
+      await this._audit(tx, 'rule.correction');
 
       return {
-        correction_count: row.correction_count,
-        offer: row.offer_state === 'offered' ? toRuleOffer(row) : null,
+        correction_count: row!.correction_count,
+        offer: row!.offer_state === 'offered' ? toRuleOffer(row!) : null,
       };
     });
   }
@@ -563,6 +571,7 @@ export class RulesService {
         UPDATE rule_corrections
            SET offer_state = 'dismissed', updated_at = ${this.clock.now()}
          WHERE id = ${offer.id}`;
+      await this._audit(tx, 'rule.offer_dismiss');
     });
   }
 
@@ -583,7 +592,7 @@ export class RulesService {
         throw new ApiError(422, 'invalid_params', 'Unsupported suggestion source');
       }
 
-      const caseKey = input.case_key.trim();
+      const caseKey = normalizeCaseKey(input.case_key);
       const value = input.value.trim();
       const now = this.clock.now();
       const [row] = await tx<OverrideRow[]>`
@@ -605,7 +614,7 @@ export class RulesService {
         ? await tx<OverrideRow[]>`
             SELECT id, case_key, suggestion_kind, suggestion_value, source, created_at
               FROM suggestion_overrides
-             WHERE case_key = ${caseKey.trim()}
+             WHERE case_key = ${normalizeCaseKey(caseKey)}
              ORDER BY created_at ASC, id ASC`
         : await tx<OverrideRow[]>`
             SELECT id, case_key, suggestion_kind, suggestion_value, source, created_at

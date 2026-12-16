@@ -1,6 +1,7 @@
 // D6: Weekly Downloads PDF counter.
 // Counts new PDFs in the Mac's Downloads folder each week — COUNT ONLY.
-// Never opens, reads, renames, copies, or moves any file in Downloads.
+// Never opens, reads, renames, copies, or moves any file in Downloads, and never leaks
+// raw Downloads file names in error messages.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -14,7 +15,7 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
  *   downloadsDir: string,
  *   since?: Date,
  *   now?: Date,
- *   fsImpl?: { readdir: typeof fs.readdir, stat: typeof fs.stat },
+ *   fsImpl?: { readdir: typeof fs.readdir, lstat?: typeof fs.lstat, stat?: typeof fs.stat },
  * }} opts
  * @returns {Promise<{ count: number, since: string, counted_at: string }>}
  */
@@ -22,6 +23,10 @@ export async function countNewDownloadsPdfs(opts) {
   const now = opts.now ?? new Date();
   const since = opts.since ?? new Date(now.getTime() - SEVEN_DAYS_MS);
   const fsImpl = opts.fsImpl ?? fs;
+  const statFn = fsImpl.lstat ?? fsImpl.stat;
+  if (typeof statFn !== 'function') {
+    throw new TypeError('fsImpl must provide lstat or stat');
+  }
   const sinceMs = since.getTime();
 
   const entries = await fsImpl.readdir(opts.downloadsDir, { withFileTypes: true });
@@ -30,7 +35,17 @@ export async function countNewDownloadsPdfs(opts) {
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     if (!entry.name.toLowerCase().endsWith('.pdf')) continue;
-    const stats = await fsImpl.stat(path.join(opts.downloadsDir, entry.name));
+    let stats;
+    try {
+      stats = await statFn(path.join(opts.downloadsDir, entry.name));
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? err.code : null;
+      if (code === 'ENOENT' || code === 'EACCES') {
+        continue;
+      }
+      throw new Error('Could not inspect Downloads folder');
+    }
+    if (!stats.isFile()) continue;
     if (stats.mtimeMs >= sinceMs) {
       count += 1;
     }

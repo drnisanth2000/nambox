@@ -5,6 +5,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 const ALLOWED_DOCUMENTS = new Set(['bank_statement', 'invoice']);
+const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
+const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i;
 
 /**
  * Verifies the Agent page URL is a local loopback HTTP address (never an external host).
@@ -26,13 +28,18 @@ export function assertLocalAgentUrl(rawUrl) {
 }
 
 /**
- * Checks whether the Agent local page responds 2xx on its health path.
+ * Checks whether the Agent local page responds 2xx on its health path without following redirects.
  * @param {string} healthUrl
  * @param {typeof fetch} fetchImpl
+ * @param {number} timeoutMs
  */
-async function isAgentReachable(healthUrl, fetchImpl) {
+async function isAgentReachable(healthUrl, fetchImpl, timeoutMs) {
   try {
-    const res = await fetchImpl(healthUrl, { method: 'GET' });
+    const res = await fetchImpl(healthUrl, {
+      method: 'GET',
+      redirect: 'error',
+      signal: AbortSignal.timeout(Math.max(100, Math.min(timeoutMs || 1000, 1000))),
+    });
     return res.ok;
   } catch {
     return false;
@@ -57,9 +64,25 @@ async function isAgentReachable(healthUrl, fetchImpl) {
 export function createAgentHandoffHandler(deps) {
   const baseUrl = assertLocalAgentUrl(deps.agentUrl);
   const healthPath = deps.healthPath ?? '/health';
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  if (typeof healthPath !== 'string' || !healthPath.startsWith('/') || healthPath.startsWith('//')) {
+    throw new Error('Agent healthPath must be a root-relative path starting with a single "/"');
+  }
+  const healthUrlObj = new URL(healthPath, baseUrl);
+  if (healthUrlObj.origin !== baseUrl.origin) {
+    throw new Error('Agent healthPath must remain on the same local loopback origin');
+  }
+  const healthUrl = healthUrlObj.toString();
+
   const pollTimeoutMs = deps.pollTimeoutMs ?? 3000;
   const pollStepMs = deps.pollStepMs ?? 50;
+  if (typeof pollTimeoutMs !== 'number' || !Number.isFinite(pollTimeoutMs) || pollTimeoutMs < 0) {
+    throw new RangeError('pollTimeoutMs must be a finite non-negative number');
+  }
+  if (typeof pollStepMs !== 'number' || !Number.isFinite(pollStepMs) || pollStepMs <= 0) {
+    throw new RangeError('pollStepMs must be a finite positive number');
+  }
+
+  const fetchImpl = deps.fetchImpl ?? fetch;
   const rootResolved = path.resolve(deps.rootDir);
 
   /**
@@ -80,26 +103,37 @@ export function createAgentHandoffHandler(deps) {
     }
 
     const relativeFiledPath = await deps.resolveFiledPath(filedActionId);
-    if (!relativeFiledPath) {
+    if (typeof relativeFiledPath !== 'string' || !relativeFiledPath.trim() || CONTROL_OR_NULL.test(relativeFiledPath)) {
       throw new Error('Could not find the filed PDF for this hand-off');
     }
-    const absolutePdfPath = path.resolve(rootResolved, relativeFiledPath);
-    if (!absolutePdfPath.startsWith(rootResolved + path.sep)) {
+    for (const seg of relativeFiledPath.replaceAll('\\', '/').split('/')) {
+      if (seg === '..' || FORBIDDEN_SEGMENT.test(seg.trim())) {
+        throw new Error('Filed PDF path contains a forbidden segment');
+      }
+    }
+
+    const rootReal = await fs.realpath(rootResolved);
+    const lexicalPath = path.resolve(rootReal, relativeFiledPath);
+    const pdfReal = await fs.realpath(lexicalPath);
+    const rel = path.relative(rootReal, pdfReal);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
       throw new Error('Filed PDF path escapes the configured filing root');
     }
-    await fs.access(absolutePdfPath);
+    const st = await fs.stat(pdfReal);
+    if (!st.isFile() || !pdfReal.toLowerCase().endsWith('.pdf')) {
+      throw new Error('Hand-off target must be a regular PDF file');
+    }
 
-    const healthUrl = new URL(healthPath, baseUrl).toString();
     let startedAgent = false;
-
-    if (!(await isAgentReachable(healthUrl, fetchImpl))) {
+    if (!(await isAgentReachable(healthUrl, fetchImpl, pollTimeoutMs))) {
       await deps.startAgent();
       startedAgent = true;
 
       const deadline = Date.now() + pollTimeoutMs;
       let ready = false;
       while (Date.now() <= deadline) {
-        if (await isAgentReachable(healthUrl, fetchImpl)) {
+        const remaining = Math.max(100, deadline - Date.now());
+        if (await isAgentReachable(healthUrl, fetchImpl, remaining)) {
           ready = true;
           break;
         }
@@ -112,15 +146,15 @@ export function createAgentHandoffHandler(deps) {
 
     const targetUrl = new URL('/', baseUrl);
     targetUrl.searchParams.set('document', document);
-    targetUrl.searchParams.set('pdf', absolutePdfPath);
-    const openedUrl = targetUrl.toString();
+    targetUrl.searchParams.set('pdf', pdfReal);
 
-    await deps.openBrowser(openedUrl);
+    await deps.openBrowser(targetUrl.toString());
 
+    // Keep the receipt free of local OS usernames / absolute filesystem paths.
     return {
       ok: true,
       receipt: {
-        opened_url: openedUrl,
+        agent_origin: baseUrl.origin,
         started_agent: startedAgent,
         document,
         pdf_path: relativeFiledPath,

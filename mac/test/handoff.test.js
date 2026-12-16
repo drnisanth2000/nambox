@@ -10,7 +10,7 @@ import {
   createAgentHandoffHandler,
 } from '../src/helper/index.js';
 
-test('agent hand-off starts the fake local Agent page if needed and opens it in the browser with the PDF', async () => {
+test('agent hand-off starts the fake local Agent page if needed, opens it with the PDF, and keeps local paths out of receipt', async () => {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d6-'));
   let agentServer = null;
 
@@ -20,7 +20,6 @@ test('agent hand-off starts the fake local Agent page if needed and opens it in 
     await fs.mkdir(path.dirname(fullPdf), { recursive: true });
     await fs.writeFile(fullPdf, '%PDF-1.4\nsynthetic statement\n%%EOF');
 
-    // Reserve an unused loopback port, then close it so the Agent page starts "stopped"
     const probe = http.createServer();
     await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
     const port = probe.address().port;
@@ -49,7 +48,6 @@ test('agent hand-off starts the fake local Agent page if needed and opens it in 
       openBrowser: async (url) => { openedUrls.push(url); },
     });
 
-    // First call: Agent is stopped -> starts Agent, waits for /health, opens browser
     const r1 = await handle({
       id: 'job-handoff-1',
       action_type: 'agent.handoff',
@@ -57,15 +55,17 @@ test('agent hand-off starts the fake local Agent page if needed and opens it in 
     });
     assert.equal(r1.ok, true);
     assert.equal(r1.receipt.started_agent, true);
+    assert.equal(r1.receipt.agent_origin, `http://127.0.0.1:${port}`);
+    // Receipt must never leak absolute local filesystem paths
+    assert.equal(JSON.stringify(r1.receipt).includes(rootDir), false);
     assert.equal(startCalls, 1);
     assert.equal(openedUrls.length, 1);
 
     const parsedUrl = new URL(openedUrls[0]);
     assert.equal(parsedUrl.origin, `http://127.0.0.1:${port}`);
     assert.equal(parsedUrl.searchParams.get('document'), 'bank_statement');
-    assert.equal(parsedUrl.searchParams.get('pdf'), fullPdf);
+    assert.equal(parsedUrl.searchParams.get('pdf'), await fs.realpath(fullPdf));
 
-    // Second call: Agent is already running -> does NOT restart, opens browser directly
     const r2 = await handle({
       id: 'job-handoff-2',
       action_type: 'agent.handoff',
@@ -83,13 +83,54 @@ test('agent hand-off starts the fake local Agent page if needed and opens it in 
   }
 });
 
-test('agent hand-off refuses non-localhost URLs', () => {
+test('agent hand-off refuses non-localhost URLs, SSRF healthPath, invalid timeouts, symlinks, and non-PDFs', async () => {
   assert.throws(() => assertLocalAgentUrl('https://evil.example.test'));
   assert.throws(() => assertLocalAgentUrl('http://192.168.1.50:3000'));
   assert.equal(assertLocalAgentUrl('http://127.0.0.1:4123').hostname, '127.0.0.1');
+
+  const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d6-sec-'));
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d6-out-'));
+  try {
+    const baseOpts = {
+      agentUrl: 'http://127.0.0.1:4123',
+      rootDir,
+      resolveFiledPath: async () => null,
+      startAgent: async () => {},
+      openBrowser: async () => {},
+    };
+
+    // SSRF healthPath and invalid timeout options rejected at construction time
+    assert.throws(() => createAgentHandoffHandler({ ...baseOpts, healthPath: 'https://evil.example.test/health' }));
+    assert.throws(() => createAgentHandoffHandler({ ...baseOpts, healthPath: '//169.254.169.254/latest' }));
+    assert.throws(() => createAgentHandoffHandler({ ...baseOpts, pollTimeoutMs: -1 }), RangeError);
+    assert.throws(() => createAgentHandoffHandler({ ...baseOpts, pollTimeoutMs: Infinity }), RangeError);
+    assert.throws(() => createAgentHandoffHandler({ ...baseOpts, pollStepMs: 0 }), RangeError);
+
+    // Symlink to outside PDF, directory, and non-PDF file all rejected
+    const outsidePdf = path.join(outsideDir, 'secret.pdf');
+    await fs.writeFile(outsidePdf, '%PDF-1.4\noutside\n%%EOF');
+    await fs.mkdir(path.join(rootDir, 'Clinic'), { recursive: true });
+    await fs.symlink(outsidePdf, path.join(rootDir, 'Clinic/escape.pdf'));
+    await fs.writeFile(path.join(rootDir, 'Clinic/notes.txt'), 'not a pdf');
+
+    for (const target of ['Clinic/escape.pdf', 'Clinic', 'Clinic/notes.txt']) {
+      const handle = createAgentHandoffHandler({
+        ...baseOpts,
+        resolveFiledPath: async () => target,
+      });
+      await assert.rejects(() => handle({
+        id: 'job-bad-target',
+        action_type: 'agent.handoff',
+        params: { filed_action_id: 'act-1', document: 'invoice' },
+      }));
+    }
+  } finally {
+    await fs.rm(rootDir, { recursive: true, force: true });
+    await fs.rm(outsideDir, { recursive: true, force: true });
+  }
 });
 
-test('Downloads PDF counter counts new weekly PDFs and never opens, reads, or moves any file', async () => {
+test('Downloads PDF counter counts new weekly PDFs, tolerates transient ENOENT, never leaks filenames, and never opens or moves files', async () => {
   const downloadsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d6-dl-'));
   try {
     const now = new Date('2026-12-16T12:00:00Z');
@@ -110,11 +151,10 @@ test('Downloads PDF counter counts new weekly PDFs and never opens, reads, or mo
     await fs.utimes(pOld, twentyDaysAgo, twentyDaysAgo);
     await fs.utimes(pNonPdf, twoDaysAgo, twoDaysAgo);
 
-    // Instrumented fs wrapper that throws if anything tries to open, read, rename, or delete a file
     const forbid = (name) => () => { throw new Error(`Forbidden fs.${name} called during Downloads count`); };
     const safeFs = {
       readdir: fs.readdir.bind(fs),
-      stat: fs.stat.bind(fs),
+      lstat: fs.lstat.bind(fs),
       open: forbid('open'),
       readFile: forbid('readFile'),
       rename: forbid('rename'),
@@ -126,11 +166,38 @@ test('Downloads PDF counter counts new weekly PDFs and never opens, reads, or mo
 
     const result = await countNewDownloadsPdfs({ downloadsDir, now, fsImpl: safeFs });
     assert.equal(result.count, 2);
-    // Result is count-only: no file names or paths are returned
     assert.deepEqual(Object.keys(result).sort(), ['count', 'counted_at', 'since']);
-    // All files remain untouched in Downloads
-    const remaining = (await fs.readdir(downloadsDir)).sort();
-    assert.deepEqual(remaining, ['NEW-INVOICE.PDF', 'new-statement.pdf', 'old-report.pdf', 'photo.png']);
+
+    // Transient ENOENT on one entry is skipped without aborting; unexpected error never leaks filename
+    const enoentFs = {
+      readdir: async () => [
+        { name: 'Secret_Patient_File.pdf', isFile: () => true },
+        { name: 'surviving.pdf', isFile: () => true },
+      ],
+      lstat: async (p) => {
+        if (p.includes('Secret_Patient_File.pdf')) {
+          const e = new Error("ENOENT: no such file, lstat '/tmp/Secret_Patient_File.pdf'");
+          e.code = 'ENOENT';
+          throw e;
+        }
+        return { isFile: () => true, mtimeMs: twoDaysAgo.getTime() };
+      },
+    };
+    const partialRes = await countNewDownloadsPdfs({ downloadsDir, now, fsImpl: enoentFs });
+    assert.equal(partialRes.count, 1);
+
+    const ioErrFs = {
+      readdir: async () => [{ name: 'Secret_Patient_File.pdf', isFile: () => true }],
+      lstat: async () => {
+        const e = new Error("EIO: i/o error, lstat '/tmp/Secret_Patient_File.pdf'");
+        e.code = 'EIO';
+        throw e;
+      },
+    };
+    await assert.rejects(
+      () => countNewDownloadsPdfs({ downloadsDir, now, fsImpl: ioErrFs }),
+      (err) => !err.message.includes('Secret_Patient_File.pdf'),
+    );
   } finally {
     await fs.rm(downloadsDir, { recursive: true, force: true });
   }

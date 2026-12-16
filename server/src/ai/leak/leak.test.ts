@@ -221,5 +221,65 @@ describe('ai/leak: review fixes', () => {
       if (!res.ok) expect(res.hits, sample).toContain('date');
     }
   });
+
+  it('blocks Unicode invisibles/marks, clinical ID/date/doctor variants, grouped IFSC/PAN/GSTIN, DAG/sparse DoS, and nullish context', async () => {
+    const empty = { names: [], addresses: [], strict: false };
+    const strict = { names: [], addresses: [], strict: true };
+
+    // Unicode invisibles, combining marks, and literal FIELD_SEP cannot split phones/IDs.
+    for (const t of ['Call 98765\u034f43210', 'Call 98765\u061c43210', 'Call 98765\ufe0f43210', 'Call 98765\u030143210', 'Call 98765\u001e43210']) {
+      const r = checkLeak({ t }, empty);
+      expect(r.ok, t).toBe(false);
+      if (!r.ok) expect(r.hits, t).toContain('phone');
+    }
+
+    // Clinical health_id variants with underscore/digit/punctuation boundaries.
+    for (const t of ['Patient UHID_1234', 'Chart MRN_42', 'Patient UHID1234', 'IP#1234', 'CR No 1234', 'Ward 4 Bed 12']) {
+      const r = checkLeak({ t }, strict);
+      expect(r.ok, t).toBe(false);
+      if (!r.ok) expect(r.hits, t).toContain('health_id');
+    }
+
+    // Clinical & ISO date variants without false positives on normal clinical text.
+    for (const t of ['Admitted 14-Mar-2024', 'Admitted 14/Mar/2024', 'Admitted 2024/03/14', 'Date: 14 / 03 / 2024', 'DOB_14/03/2024', 'Admitted on March 14', 'Visit in Mar 2024']) {
+      const r = checkLeak({ t }, strict);
+      expect(r.ok, t).toBe(false);
+      if (!r.ok) expect(r.hits, t).toContain('date');
+    }
+    expect(checkLeak({ t: 'Adult in fifties with chronic cough for two weeks. BP 120/80. May need spirometry.' }, strict)).toEqual({ ok: true });
+
+    // Doctor name variants.
+    for (const t of ['Seen by Dr.(Mrs.) Rao', 'Seen by Doctor Rao', 'Dr_Rao reviewed', 'Signed Rao, M.D.']) {
+      const r = checkLeak({ t }, strict);
+      expect(r.ok, t).toBe(false);
+      if (!r.ok) expect(r.hits, t).toContain('doctor_name');
+    }
+
+    // Grouped IFSC, PAN, GSTIN, and 19+-digit account numbers.
+    expect(checkLeak({ t: 'IFSC UTIB 000 1234' }, empty)).toEqual({ ok: false, hits: ['ifsc'] });
+    expect(checkLeak({ t: 'PAN ABCPK 12 34 F' }, empty)).toEqual({ ok: false, hits: ['pan'] });
+    expect(checkLeak({ t: 'GSTIN 29/ABCDE/1234/F/1Z5' }, empty)).toEqual({ ok: false, hits: ['gstin'] });
+    expect(checkLeak({ t: 'Ref 1234567890123456789' }, empty)).toEqual({ ok: false, hits: ['account_number'] });
+
+    // Name diacritics, @-splitting, and reversed short names.
+    expect(checkLeak({ t: 'Regards, Renee' }, { names: ['Renée'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Regards, M@e@e@r@a' }, { names: ['Meera Iyer'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'Regards, Wu Li' }, { names: ['Li Wu'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+
+    // Exponential DAG and sparse array fail closed quickly with checker_error.
+    let dag: Record<string, unknown> = { a: 'clean' };
+    for (let i = 0; i < 18; i++) dag = { l: dag, r: dag };
+    expect(checkLeak(dag, empty)).toEqual({ ok: false, hits: ['checker_error'] });
+    // eslint-disable-next-line no-sparse-arrays
+    expect(checkLeak([1, , 3], empty)).toEqual({ ok: false, hits: ['checker_error'] });
+
+    // sendIfClean handles nullish context without throwing.
+    const log = new InMemoryBlockLog();
+    let called = false;
+    const out = await sendIfClean({ t: 'clean' }, null as unknown as LeakContext, async () => { called = true; return 'ok'; }, log);
+    expect(out).toEqual({ sent: false, hits: ['checker_error'] });
+    expect(called).toBe(false);
+    expect(log.blocks).toHaveLength(1);
+  });
 });
 

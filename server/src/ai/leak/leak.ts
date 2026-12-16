@@ -39,20 +39,28 @@ export class InMemoryBlockLog implements BlockLog {
 }
 
 // The text is checked in three forms, so spacing and lookalike tricks do not slip through:
-//   spaced:  lower-case, lookalikes folded (NFKC), invisible characters removed, any run of
+//   spaced:  lower-case, lookalikes folded (NFKC), diacritics/invisible characters removed, any run of
 //            spaces or punctuation made one space;
 //   compact: the same with every space and punctuation removed;
-//   clean:   lookalikes folded and invisible characters removed, with separate JSON fields
-//            delimited by ASCII Record Separator (\u001e) so intra-field line breaks match
-//            without merging across distinct fields.
-const INVISIBLE = /[\u00ad\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]/g;
+//   clean:   lookalikes folded, diacritics/invisible characters removed, Unicode decimal digits folded,
+//            with separate JSON fields delimited by ASCII Record Separator (\u001e) so intra-field
+//            line breaks match without merging across distinct fields.
+const INVISIBLE = /[\p{Cf}\u034f\u180e\u2028\u2029\u3164\ufe00-\ufe0f\uffa0]/gu;
 const FIELD_SEP = '\u001e';
+const MAX_NODES = 10_000;
+
+function stripMarks(text: string): string {
+  return text.normalize('NFKC').normalize('NFD').replace(/\p{Mn}/gu, '').replace(INVISIBLE, '');
+}
 
 function spaced(text: string): string {
-  return ` ${text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}@]+/gu, ' ').trim()} `;
+  return ` ${stripMarks(text).toLowerCase().replace(/[^\p{L}\p{N}@]+/gu, ' ').trim()} `;
+}
+function spacedWords(text: string): string {
+  return ` ${stripMarks(text).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
 }
 function compact(text: string): string {
-  return text.normalize('NFKC').replace(INVISIBLE, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  return stripMarks(text).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }
 function foldUnicodeDigits(text: string): string {
   return text.replace(/\p{Nd}/gu, (ch) => {
@@ -67,33 +75,41 @@ function foldUnicodeDigits(text: string): string {
 }
 
 function cleaned(text: string): string {
-  return foldUnicodeDigits(text.normalize('NFKC').replace(INVISIBLE, ''));
+  return foldUnicodeDigits(stripMarks(text));
 }
 
 // Run on the cleaned text (lookalikes folded, invisible characters removed). Any case, and a space,
 // dot or dash may sit between the groups ("ABCPK 1234 F"), so these do not slip through either.
 const SEP = '[\\s.\\-–—]*';
+const GSEP = '[\\s./\\-–—]*';
 // Separators allowed within a single numeric ID/phone (includes intra-field line breaks, excludes FIELD_SEP and '/').
 const DSEP = '[\\s.\\-–—()]*';
+const MON = '(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
 const PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   // Bounded local part (1..64) prevents quadratic backtracking on long runs without '@'.
   ['email', /[\w.+-]{1,64}\s*@\s*[\w-]+(?:\s*\.\s*[\w-]+)+/i],
   // Lookarounds exclude only letters/digits so underscore-prefixed IDs (PAN_ABCPK1234F) are caught.
-  ['pan', new RegExp(`(?<![A-Z0-9])[A-Z]{3}${SEP}[ABCFGHLJPT]${SEP}[A-Z]${SEP}\\d{4}${SEP}[A-Z](?![A-Z0-9])`, 'i')],
-  ['gstin', new RegExp(`(?<![A-Z0-9])\\d{2}${SEP}[A-Z]{5}${SEP}\\d{4}${SEP}[A-Z]${SEP}[1-9A-Z]${SEP}Z${SEP}[0-9A-Z](?![A-Z0-9])`, 'i')],
-  ['ifsc', new RegExp(`(?<![A-Z0-9])[A-Z]{4}${SEP}0${SEP}[A-Z0-9]{6}(?![A-Z0-9])`, 'i')],
+  ['pan', new RegExp(`(?<![A-Z0-9])(?:[A-Z]${SEP}){3}[ABCFGHLJPT]${SEP}[A-Z](?:${SEP}\\d){4}${SEP}[A-Z](?![A-Z0-9])`, 'i')],
+  ['gstin', new RegExp(`(?<![A-Z0-9])\\d{2}${GSEP}[A-Z]{5}${GSEP}\\d{4}${GSEP}[A-Z]${GSEP}[1-9A-Z]${GSEP}Z${GSEP}[0-9A-Z](?![A-Z0-9])`, 'i')],
+  ['ifsc', new RegExp(`(?<![A-Z0-9])[A-Z]{4}${SEP}0(?:${SEP}[A-Z0-9]){6}(?![A-Z0-9])`, 'i')],
 ];
 const DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['aadhaar', new RegExp(`(?<!\\d)[2-9](?:${DSEP}\\d){11}(?!\\d)`)],
   ['phone', new RegExp(`(?<!\\d)(?:\\+?91${DSEP}|0${DSEP})?[6-9](?:${DSEP}\\d){9}(?!\\d)`)],
-  ['account_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){8,17}(?!\\d)`)],
+  ['account_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){8,}(?!\\d)`)],
 ];
 /** Added for patient requests. */
 const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
-  ['health_id', /\b(abha|uhid|mrn|ip\s*no|op\s*no|patient\s*id|hospital\s*no|bed\s*no)\b/i],
-  ['date', /\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?,?\s+'?\d{2,4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+'?\d{2,4}\b|\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/i],
-  // Any case and a lone initial too: "Dr. A. Rao", "DR RAO", "dr rao".
-  ['doctor_name', /\bdr(?:\.\s*|\s+)\p{L}/iu],
+  ['health_id', /(?<![A-Z0-9])(abha|uhid|mrn|ip[\s.#]*no|ip#|op[\s.#]*no|op#|cr[\s.#]*no|reg[\s.#]*no|patient[\s._-]*id|hospital[\s.#]*no|bed[\s.#]*no|ward[\s.#]*\d+|bed[\s.#]*\d+)(?![A-Z])/i],
+  ['date', new RegExp(
+    `(?<![A-Z0-9])(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?[\\s/-]+${MON}\\.?(?:[\\s.,/-]+'?\\d{2,4})?(?![A-Z0-9])`
+    + `|(?<![A-Z0-9])${MON}\\.?[\\s/-]+(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?(?:[\\s.,/-]+'?\\d{2,4})?(?![A-Z0-9])`
+    + `|(?<![A-Z0-9])${MON}\\.?[\\s.,/-]+\\d{4}(?![A-Z0-9])`
+    + `|(?<!\\d)(?:\\d{1,2}\\s*[/.-]\\s*\\d{1,2}\\s*[/.-]\\s*\\d{2,4}|\\d{4}\\s*[/.-]\\s*\\d{1,2}\\s*[/.-]\\s*\\d{1,2})(?!\\d)`,
+    'i',
+  )],
+  // Any case and a lone initial too: "Dr. A. Rao", "DR RAO", "Doctor Rao", "Dr.(Mrs.) Rao", "M.D.", "MBBS".
+  ['doctor_name', /(?<![\p{L}\p{N}])(?:dr\.?|doctor)(?:[\s._-]+|\s*\([^)]*\)\s*)\p{L}|(?<![\p{L}\p{N}])(?:m\.?d\.?|m\.?b\.?b\.?s\.?)(?![\p{L}\p{N}])/iu],
 ];
 const STRICT_DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['long_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){4,}(?!\\d)`)],
@@ -105,11 +121,12 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
     const text = flatten(request);
     const hits = new Set<HitKind>();
     const spacedText = spaced(text);
+    const spacedWordText = spacedWords(text);
     const compactText = compact(text);
     const cleanText = cleaned(text);
 
     for (const name of context.names) {
-      if (nameFound(name, spacedText, compactText)) hits.add('name');
+      if (nameFound(name, spacedWordText, compactText)) hits.add('name');
     }
     for (const address of context.addresses) {
       const a = address.trim();
@@ -132,14 +149,22 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
 }
 
 /**
- * Every key and value of the request as plain text, one per line. Not JSON: JSON writes a line break
- * as "\\n", which would glue the "n" to the next word and hide a short name from the word check.
- * Anything that is not plain data, has custom serialization (`toJSON`), has accessors/getters, has
- * non-index own properties on an array, or has a loop throws, and the caller blocks.
+ * Every key and value of the request as plain text, delimited by FIELD_SEP. Not JSON: JSON writes
+ * a line break as "\\n", which would glue the "n" to the next word and hide a short name from the
+ * word check. Anything that is not plain data, has custom serialization (`toJSON`), has
+ * accessors/getters, has non-index own properties or holes on an array, exceeds the node budget,
+ * or has a loop throws, and the caller blocks.
  */
-function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
+function flatten(
+  value: unknown,
+  depth = 0,
+  seen = new Set<object>(),
+  budget = { nodes: 0 },
+): string {
   if (depth > 50) throw new Error('too deep');
-  if (typeof value === 'string') return value;
+  budget.nodes += 1;
+  if (budget.nodes > MAX_NODES) throw new Error('too large');
+  if (typeof value === 'string') return value.replace(/\u001e/g, ' ');
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   if (value === null || value === undefined) return '';
   if (typeof value !== 'object') throw new Error('not plain data');
@@ -157,7 +182,11 @@ function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
   seen.add(value);
   const parts: string[] = [];
   if (isArr) {
-    for (const key of Object.getOwnPropertyNames(value)) {
+    const ownNames = Object.getOwnPropertyNames(value);
+    if (ownNames.length - 1 !== value.length) {
+      throw new Error('sparse array is not allowed');
+    }
+    for (const key of ownNames) {
       if (key === 'length') continue;
       const idx = Number(key);
       if (!Number.isInteger(idx) || idx < 0 || idx >= value.length || String(idx) !== key) {
@@ -167,13 +196,13 @@ function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
       if (!desc || desc.get || desc.set) throw new Error('accessor on array');
     }
     for (let i = 0; i < value.length; i++) {
-      parts.push(flatten(value[i], depth + 1, seen));
+      parts.push(flatten(value[i], depth + 1, seen, budget));
     }
   } else {
     for (const key of Object.getOwnPropertyNames(value)) {
       const desc = Object.getOwnPropertyDescriptor(value, key);
       if (!desc || desc.get || desc.set || !desc.enumerable) throw new Error('accessor or non-enumerable property');
-      parts.push(`${key}${FIELD_SEP}${flatten(desc.value, depth + 1, seen)}`);
+      parts.push(`${key.replace(/\u001e/g, ' ')}${FIELD_SEP}${flatten(desc.value, depth + 1, seen, budget)}`);
     }
   }
   seen.delete(value);
@@ -182,15 +211,18 @@ function flatten(value: unknown, depth = 0, seen = new Set<object>()): string {
 
 /**
  * A name is found if the whole name appears with any spacing or punctuation ("Meera-Iyer"), if any
- * part of three letters or more appears as a word on its own ("Iyer"), if two or more of its words
- * appear run together ("SunriseTraders"), or if the name or a part is spelt out ("M e e r a", "R am").
+ * part of three letters or more appears as a word on its own ("Iyer"), if all words of a multi-word
+ * name appear in any order ("Wu Li"), if two or more of its words appear run together
+ * ("SunriseTraders"), or if the name or a part is spelt out ("M e e r a", "R am").
  */
 function nameFound(name: string, spacedText: string, compactText: string): boolean {
   const whole = compact(name);
   if (whole.length === 0) return false;
   if (whole.length >= 4 && compactText.includes(whole)) return true;
-  const words = spaced(name).trim().split(' ').filter((w) => w.length > 0);
+  const words = spacedWords(name).trim().split(' ').filter((w) => w.length > 0);
+  if (words.length === 0) return false;
   if (spacedText.includes(` ${words.join(' ')} `)) return true;
+  if (words.length >= 2 && words.every((w) => spacedText.includes(` ${w} `))) return true;
   if (words.some((w) => w.length >= 3 && spacedText.includes(` ${w} `))) return true;
   // Two or more of the name's words run together, in any spacing: "SunriseTraders", "meera.iyer".
   for (let i = 0; i < words.length; i++) {
@@ -226,7 +258,7 @@ export async function sendIfClean<T>(
 ): Promise<{ sent: true; answer: T } | { sent: false; hits: HitKind[] }> {
   const result = checkLeak(request, context);
   if (!result.ok) {
-    await log.record({ at: now().toISOString(), strict: context.strict, hits: result.hits });
+    await log.record({ at: now().toISOString(), strict: Boolean(context?.strict), hits: result.hits });
     return { sent: false, hits: result.hits };
   }
   return { sent: true, answer: await send() };

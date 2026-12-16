@@ -37,6 +37,7 @@ interface ActionRow {
   params: Record<string, unknown>;
   state: string;
   outcome: string | null;
+  receipt: Record<string, unknown> | null;
 }
 
 interface MailRow {
@@ -118,22 +119,33 @@ export class MailCleanupRunner {
       if (!a || a.state !== 'approved' || a.outcome !== null) return { skip: true as const };
       const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
       if (kill?.is_on) return { held: true as const };
-      let mailIds = Array.isArray(a.params.mail_ids)
+      const mailIds = Array.isArray(a.params.mail_ids)
         ? a.params.mail_ids.filter((x): x is string => typeof x === 'string')
         : [];
       if (a.action_type === 'mail.untrash_batch') {
         const undoesId = typeof a.params.undoes_action_id === 'string' ? a.params.undoes_action_id : null;
-        if (!undoesId || !UUID.test(undoesId)) return { skip: true as const };
+        if (!undoesId || !UUID.test(undoesId)) {
+          return { a, invalidReason: 'undo references an invalid batch Trash action' as const };
+        }
         const orig = await this.action(tx, undoesId);
         if (!orig || orig.action_type !== 'mail.trash_batch' || orig.outcome === null) {
-          return { skip: true as const };
+          return { a, invalidReason: 'undo references an invalid or unsettled batch Trash action' as const };
         }
-        const origMailIds = new Set(
-          Array.isArray(orig.params.mail_ids)
-            ? orig.params.mail_ids.filter((x): x is string => typeof x === 'string')
-            : [],
+        const origReceipts = Array.isArray(orig.receipt?.receipts)
+          ? (orig.receipt!.receipts as Array<{ mail_id?: unknown; status?: unknown }>)
+          : null;
+        const origMovedIds = new Set(
+          origReceipts
+            ? origReceipts
+                .filter((r) => r.status === 'committed' && typeof r.mail_id === 'string')
+                .map((r) => r.mail_id as string)
+            : Array.isArray(orig.params.mail_ids)
+              ? orig.params.mail_ids.filter((x): x is string => typeof x === 'string')
+              : [],
         );
-        mailIds = mailIds.filter((mid) => origMailIds.has(mid));
+        if (mailIds.length === 0 || mailIds.some((mid) => !origMovedIds.has(mid))) {
+          return { a, invalidReason: 'undo includes mail not moved by the referenced batch' as const };
+        }
       }
       const targets: PreparedMail[] = [];
       for (const mailId of mailIds) {
@@ -150,11 +162,17 @@ export class MailCleanupRunner {
     });
     if ('skip' in prep) return null;
     if ('held' in prep) return 'heldByKillSwitch';
+    if ('invalidReason' in prep) {
+      return await this.failBatch(id, prep.invalidReason);
+    }
 
     // Acquire shared per-mail advisory locks in sorted order across Gmail writes and settlement
     // so overlapping batches or single-mail actions cannot race on the same mail.
     const lockedMailIds: string[] = [];
     const uniqueSortedMailIds = [...new Set(prep.targets.map((t) => t.mailId))].sort();
+    const restoreToByMailId = new Map<string, 'INBOX' | '[Gmail]/All Mail'>(
+      prep.targets.map((t) => [t.mailId, t.restoreTo]),
+    );
     try {
       for (const mid of uniqueSortedMailIds) {
         const [gotMail] = await conn<{ ok: boolean }[]>`
@@ -194,7 +212,7 @@ export class MailCleanupRunner {
         }
       }
 
-      return await this.settleBatch(id, receipts);
+      return await this.settleBatch(id, receipts, restoreToByMailId);
     } finally {
       for (let i = lockedMailIds.length - 1; i >= 0; i -= 1) {
         await conn`SELECT pg_advisory_unlock(hashtextextended(${`nambox-mail:${lockedMailIds[i]}`}, 0))`.catch(() => undefined);
@@ -202,7 +220,33 @@ export class MailCleanupRunner {
     }
   }
 
-  private async settleBatch(id: string, receipts: PerMailReceipt[]): Promise<keyof CleanupRunReport | null> {
+  private async failBatch(id: string, reason: string): Promise<'failed' | null> {
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.o.tenantId} FOR UPDATE`;
+      const a = await this.action(tx, id);
+      if (!a || a.outcome !== null) return null;
+      const at = this.now().toISOString();
+      const receipt = { provider: 'gmail', at, response: reason, receipts: [] as Json[] };
+      await appendAuditEvent(tx, this.o.tenantId, {
+        actorId: null,
+        actorKind: 'system',
+        action: a.action_type,
+        outcome: 'failed',
+        reason,
+        detail: { contract: true, actor: 'owner', record_ids: [], action_proposal_id: a.id },
+        receipt,
+      });
+      await tx`UPDATE action_proposals SET outcome = 'failed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+               WHERE id = ${a.id}`;
+      return 'failed';
+    });
+  }
+
+  private async settleBatch(
+    id: string,
+    receipts: PerMailReceipt[],
+    restoreToByMailId: Map<string, 'INBOX' | '[Gmail]/All Mail'>,
+  ): Promise<keyof CleanupRunReport | null> {
 
     // 3. Short tx: record per-mail versions/audit events and settle the batch action once.
     const committedRecordIds = [...new Set(
@@ -240,7 +284,7 @@ export class MailCleanupRunner {
             await changeRecord(tx, this.o.tenantId, {
               recordId: mail.record_id,
               baseVersionId: mail.version_id,
-              content: afterBatch(a.action_type, mail),
+              content: afterBatch(a.action_type, mail, restoreToByMailId.get(item.mail_id)),
               actor: SYSTEM,
               source: 'approval',
               action: a.action_type,
@@ -285,7 +329,7 @@ export class MailCleanupRunner {
 
   private async action(tx: TransactionSql, id: string): Promise<ActionRow | undefined> {
     const [row] = await tx<ActionRow[]>`
-      SELECT id, action_type, params, state, outcome
+      SELECT id, action_type, params, state, outcome, receipt
       FROM action_proposals
       WHERE id = ${id} FOR UPDATE`;
     return row;
@@ -301,7 +345,11 @@ export class MailCleanupRunner {
   }
 }
 
-function afterBatch(type: CleanupActionType, mail: MailRow): VersionContent {
+function afterBatch(
+  type: CleanupActionType,
+  mail: MailRow,
+  restoreTo?: 'INBOX' | '[Gmail]/All Mail',
+): VersionContent {
   const fields = mail.fields;
   const prev = (fields.gmail_state as unknown as (GmailState & { prior_location?: string }) | undefined)
     ?? { read: false, starred: false, location: 'in_folder' };
@@ -310,7 +358,9 @@ function afterBatch(type: CleanupActionType, mail: MailRow): VersionContent {
     if (prev.location !== 'trash') next.prior_location = prev.location;
     next.location = 'trash';
   } else {
-    next.location = prev.prior_location === 'archived' ? 'archived' : 'in_folder';
+    next.location = restoreTo
+      ? (restoreTo === '[Gmail]/All Mail' ? 'archived' : 'in_folder')
+      : (prev.prior_location === 'archived' ? 'archived' : 'in_folder');
     delete next.prior_location;
   }
   return {

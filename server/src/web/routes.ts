@@ -1,0 +1,419 @@
+// A4: the §11.7 API over HTTP on Hono.
+// Every method in API_METHODS has a route under /api/v1; core routes call ServerApi,
+// setup routes call SetupService, and later tickets replace the 501 not_built routes.
+import { Hono, type Context } from 'hono';
+import type {
+  ActionType, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
+  SetupInput,
+} from '../../../web/src/api/contract.js';
+import { API_METHODS } from '../../../web/src/api/contract.js';
+import { ApiError } from '../../../web/src/api/errors.js';
+import type { ServerApi } from '../records/ServerApi.js';
+import type { SetupService } from '../setup/SetupService.js';
+
+export type ApiMethodName = (typeof API_METHODS)[number];
+
+export interface RouteSpec {
+  method: 'GET' | 'POST';
+  path: string;
+  owner: 'A4' | 'A3' | 'B6' | 'C5' | 'C6' | 'C7' | 'C8' | 'D2';
+  built: boolean;
+}
+
+/** Complete route table covering every method in API_METHODS (§11.7 + A7). */
+export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
+  getAccount: { method: 'GET', path: '/api/v1/account', owner: 'A3', built: true },
+  getRegistry: { method: 'GET', path: '/api/v1/registry', owner: 'A3', built: true },
+  queryRecords: { method: 'POST', path: '/api/v1/records/query', owner: 'A3', built: true },
+  getRecord: { method: 'GET', path: '/api/v1/records/:id', owner: 'A3', built: true },
+  getVersions: { method: 'GET', path: '/api/v1/records/:id/versions', owner: 'A3', built: true },
+  getVersion: { method: 'GET', path: '/api/v1/records/:id/versions/:vid', owner: 'A3', built: true },
+  listProposals: { method: 'GET', path: '/api/v1/proposals', owner: 'A3', built: true },
+  createProposal: { method: 'POST', path: '/api/v1/proposals', owner: 'A3', built: true },
+  approveProposal: { method: 'POST', path: '/api/v1/proposals/:id/approve', owner: 'A3', built: true },
+  refuseProposal: { method: 'POST', path: '/api/v1/proposals/:id/refuse', owner: 'A3', built: true },
+  editRecord: { method: 'POST', path: '/api/v1/records/:id/edit', owner: 'A3', built: true },
+  listActionProposals: { method: 'GET', path: '/api/v1/actions', owner: 'A3', built: true },
+  createActionProposal: { method: 'POST', path: '/api/v1/actions', owner: 'A3', built: true },
+  approveAction: { method: 'POST', path: '/api/v1/actions/:id/approve', owner: 'A3', built: true },
+  refuseAction: { method: 'POST', path: '/api/v1/actions/:id/refuse', owner: 'A3', built: true },
+  getAudit: { method: 'GET', path: '/api/v1/audit', owner: 'A3', built: true },
+  getKillSwitch: { method: 'GET', path: '/api/v1/kill-switch', owner: 'A3', built: true },
+  setKillSwitch: { method: 'POST', path: '/api/v1/kill-switch', owner: 'A3', built: true },
+  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: false },
+  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: false },
+  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: false },
+  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: false },
+  getStudyCard: { method: 'GET', path: '/api/v1/study/:mailId', owner: 'C7', built: false },
+  decideStudyMail: { method: 'POST', path: '/api/v1/study/:mailId/decide', owner: 'C7', built: false },
+  listDecodeMismatches: { method: 'GET', path: '/api/v1/decode-mismatches', owner: 'C5', built: false },
+  resolveDecodeMismatch: { method: 'POST', path: '/api/v1/decode-mismatches/:id/resolve', owner: 'C5', built: false },
+  getBudgets: { method: 'GET', path: '/api/v1/budgets', owner: 'C8', built: false },
+  changeBudgetLimit: { method: 'POST', path: '/api/v1/budgets/:budget/limit', owner: 'C8', built: false },
+  answerBudgetQuestion: { method: 'POST', path: '/api/v1/budgets/:budget/answer', owner: 'C8', built: false },
+  getSetup: { method: 'GET', path: '/api/v1/setup', owner: 'A4', built: true },
+  submitSetup: { method: 'POST', path: '/api/v1/setup', owner: 'A4', built: true },
+  finishSetup: { method: 'POST', path: '/api/v1/setup/finish', owner: 'A4', built: true },
+  listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: false },
+  revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: false },
+  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: false },
+};
+
+class HttpRequestError extends Error {
+  readonly status: 400 | 403 | 415 | 501;
+  readonly code: string;
+
+  constructor(status: 400 | 403 | 415 | 501, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function errorEnvelope(err: ApiError): Record<string, unknown> {
+  return {
+    code: err.code,
+    message: err.message,
+    ...(err.facet !== undefined ? { facet: err.facet } : {}),
+    ...(err.record_id !== undefined ? { record_id: err.record_id } : {}),
+    ...(err.kind !== undefined ? { kind: err.kind } : {}),
+    ...(err.current !== undefined ? { current: err.current } : {}),
+  };
+}
+
+async function readJsonObject(c: Context): Promise<Record<string, unknown>> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new HttpRequestError(400, 'invalid_json', 'The request body must be valid JSON');
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError(422, 'invalid_params', 'The request body must be a JSON object');
+  }
+  return raw as Record<string, unknown>;
+}
+
+function listOptions(c: Context): ListOptions {
+  const include = c.req.query('include');
+  return include === undefined ? {} : { include: include as NonNullable<ListOptions['include']> };
+}
+
+function idempotencyKey(c: Context): string {
+  return c.req.header('idempotency-key') ?? '';
+}
+
+function notBuiltResponse(c: Context) {
+  return c.json({ code: 'not_built', message: 'This part of NamBox is not built yet' }, 501);
+}
+
+export interface ApiRouterDeps {
+  records?: Pick<
+    NamBoxApi,
+    | 'getAccount' | 'getRegistry' | 'queryRecords' | 'getRecord' | 'getVersions' | 'getVersion'
+    | 'listProposals' | 'createProposal' | 'approveProposal' | 'refuseProposal' | 'editRecord'
+    | 'listActionProposals' | 'createActionProposal' | 'approveAction' | 'refuseAction'
+    | 'getAudit' | 'getKillSwitch' | 'setKillSwitch'
+  > | ServerApi;
+  setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
+  /** Optional hook called on unexpected 500 errors (defaults to logging error name and route path only). */
+  onError?: (err: unknown, path: string) => void;
+}
+
+/**
+ * Creates the /api/v1 Hono sub-app with §11.7 boundary enforcement and every API_METHODS route.
+ */
+export function createApiRouter(deps: ApiRouterDeps): Hono {
+  const api = new Hono();
+
+  api.onError((err, c) => {
+    if (err instanceof ApiError) {
+      return c.json(errorEnvelope(err), err.status);
+    }
+    if (err instanceof HttpRequestError) {
+      return c.json({ code: err.code, message: err.message }, err.status);
+    }
+    if (deps.onError) {
+      deps.onError(err, c.req.path);
+    } else {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      console.error(`[nambox] unexpected API error (${name}) on ${c.req.path}`);
+    }
+    return c.json({ code: 'internal_error', message: 'Something went wrong on the server' }, 500);
+  });
+
+  // §11.7 HTTP boundary checks on every state-changing / JSON-body request under /api/v1:
+  // 1. Sec-Fetch-Site must be `same-origin` (rejects cross-site, same-site, and absent).
+  // 2. Content-Type must be `application/json`.
+  api.use('*', async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      const secFetchSite = c.req.header('sec-fetch-site');
+      if (secFetchSite !== 'same-origin') {
+        return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
+      }
+      const contentType = c.req.header('content-type') ?? '';
+      const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase();
+      if (mediaType !== 'application/json') {
+        return c.json({ code: 'unsupported_media_type', message: 'Requests must send JSON' }, 415);
+      }
+    }
+    await next();
+  });
+
+  const requireRecords = () => {
+    if (!deps.records) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
+    return deps.records;
+  };
+  const requireSetup = () => {
+    if (!deps.setup) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
+    return deps.setup;
+  };
+
+  // --- Core §11.7 reads & writes (ServerApi) ---
+
+  api.get('/account', async (c) => c.json(await requireRecords().getAccount()));
+  api.get('/registry', async (c) => c.json(await requireRecords().getRegistry()));
+
+  api.post('/records/query', async (c) => {
+    const body = await readJsonObject(c);
+    validateRecordQuery(body);
+    return c.json(await requireRecords().queryRecords(body as unknown as RecordQuery));
+  });
+
+  api.get('/records/:id', async (c) => c.json(await requireRecords().getRecord(c.req.param('id'))));
+  api.get('/records/:id/versions', async (c) => c.json(await requireRecords().getVersions(c.req.param('id'))));
+  api.get('/records/:id/versions/:vid', async (c) =>
+    c.json(await requireRecords().getVersion(c.req.param('id'), c.req.param('vid'))));
+
+  api.get('/proposals', async (c) => c.json(await requireRecords().listProposals(listOptions(c))));
+
+  api.post('/proposals', async (c) => {
+    const body = await readJsonObject(c);
+    validateProposalIntent(body);
+    return c.json(await requireRecords().createProposal(body as unknown as ProposalIntent, idempotencyKey(c)));
+  });
+
+  api.post('/proposals/:id/approve', async (c) => {
+    const body = await readJsonObject(c);
+    const hashes = body.shown_content_hashes;
+    if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === 'string')) {
+      throw new ApiError(422, 'invalid_params', 'Shown content hashes must be a list of text hashes');
+    }
+    return c.json(await requireRecords().approveProposal(c.req.param('id'), hashes, idempotencyKey(c)));
+  });
+
+  api.post('/proposals/:id/refuse', async (c) => {
+    const body = await readJsonObject(c);
+    if (typeof body.reason !== 'string' || !REFUSAL_REASONS.has(body.reason as RefusalReason)
+      || typeof body.note !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Refusing requires a valid reason and a note');
+    }
+    return c.json(await requireRecords().refuseProposal(
+      c.req.param('id'),
+      body.reason as RefusalReason,
+      body.note,
+      idempotencyKey(c),
+    ));
+  });
+
+  api.post('/records/:id/edit', async (c) => {
+    const body = await readJsonObject(c);
+    if (typeof body.base_version_id !== 'string' || typeof body.base_content_hash !== 'string'
+      || !isPlainObject(body.intent)) {
+      throw new ApiError(422, 'invalid_params', 'Editing requires a base version, hash, and change');
+    }
+    validateIntentChangeFields(body.intent);
+    return c.json(await requireRecords().editRecord(
+      c.req.param('id'),
+      body.base_version_id,
+      body.base_content_hash,
+      body.intent as Omit<IntentItem, 'record_id' | 'base_version_id'>,
+      idempotencyKey(c),
+    ));
+  });
+
+  api.get('/actions', async (c) => c.json(await requireRecords().listActionProposals(listOptions(c))));
+
+  api.post('/actions', async (c) => {
+    const body = await readJsonObject(c);
+    if (typeof body.action_type !== 'string' || !KNOWN_ACTION_TYPES.has(body.action_type as ActionType)
+      || !isPlainObject(body.params)
+      || typeof body.rationale !== 'string'
+      || (body.about_record_id !== null && typeof body.about_record_id !== 'string')) {
+      throw new ApiError(422, 'invalid_params', 'An action requires a valid type, parameters, and rationale');
+    }
+    return c.json(await (requireRecords().createActionProposal as (
+      type: ActionType,
+      params: Record<string, unknown>,
+      rationale: string,
+      about: string | null,
+      key: string,
+    ) => Promise<unknown>)(
+      body.action_type as ActionType,
+      body.params as Record<string, unknown>,
+      body.rationale,
+      body.about_record_id,
+      idempotencyKey(c),
+    ));
+  });
+
+  api.post('/actions/:id/approve', async (c) => {
+    const body = await readJsonObject(c);
+    if (typeof body.shown_action_hash !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Approving an action requires the shown action hash');
+    }
+    return c.json(await requireRecords().approveAction(
+      c.req.param('id'),
+      body.shown_action_hash,
+      idempotencyKey(c),
+    ));
+  });
+
+  api.post('/actions/:id/refuse', async (c) => {
+    const body = await readJsonObject(c);
+    if (typeof body.reason !== 'string' || !REFUSAL_REASONS.has(body.reason as RefusalReason)
+      || typeof body.note !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Refusing requires a valid reason and a note');
+    }
+    return c.json(await requireRecords().refuseAction(
+      c.req.param('id'),
+      body.reason as RefusalReason,
+      body.note,
+      idempotencyKey(c),
+    ));
+  });
+
+  api.get('/audit', async (c) => c.json(await requireRecords().getAudit()));
+  api.get('/kill-switch', async (c) => c.json(await requireRecords().getKillSwitch()));
+
+  api.post('/kill-switch', async (c) => {
+    const body = await readJsonObject(c);
+    if (typeof body.on !== 'boolean') {
+      throw new ApiError(422, 'invalid_params', 'Kill switch state must be true or false');
+    }
+    return c.json(await requireRecords().setKillSwitch(body.on, idempotencyKey(c)));
+  });
+
+  // --- First-run setup (A4) ---
+
+  api.get('/setup', async (c) => c.json(await requireSetup().getSetup()));
+
+  api.post('/setup', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireSetup().submitSetup(body as unknown as SetupInput, idempotencyKey(c)));
+  });
+
+  api.post('/setup/finish', async (c) => {
+    await readJsonObject(c);
+    return c.json(await requireSetup().finishSetup(idempotencyKey(c)));
+  });
+
+  // --- Unbuilt first-release routes (replaced by C5, C6, C7, C8, D2, B6) ---
+
+  api.get('/rules', notBuiltResponse);
+  api.post('/rules', notBuiltResponse);
+  api.post('/rules/:id', notBuiltResponse);
+  api.post('/rules/:id/remove', notBuiltResponse);
+  api.get('/study/:mailId', notBuiltResponse);
+  api.post('/study/:mailId/decide', notBuiltResponse);
+  api.get('/decode-mismatches', notBuiltResponse);
+  api.post('/decode-mismatches/:id/resolve', notBuiltResponse);
+  api.get('/budgets', notBuiltResponse);
+  api.post('/budgets/:budget/limit', notBuiltResponse);
+  api.post('/budgets/:budget/answer', notBuiltResponse);
+  api.get('/devices', notBuiltResponse);
+  api.post('/devices/:id/revoke', notBuiltResponse);
+  api.post('/records/:id/tags', notBuiltResponse);
+
+  api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
+
+  return api;
+}
+
+const REFUSAL_REASONS = new Set<RefusalReason>(['not_wanted', 'wrong', 'not_now']);
+
+const KNOWN_ACTION_TYPES = new Set<ActionType>([
+  'browser.open', 'email.send', 'archive.copy', 'trash.move',
+  'mail.reply', 'mail.new', 'mail.forward', 'mail.archive',
+  'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
+  'mail.save_draft', 'mail.trash', 'mail.delete_forever',
+  'mail.trash_batch', 'mail.untrash_batch',
+  'pdf.file', 'file.cleanup', 'agent.handoff',
+]);
+
+const PROPOSAL_ORIGINS = new Set(['rule', 'agent', 'owner_edit', 'revert', 'import']);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function validateRecordQuery(body: Record<string, unknown>): void {
+  if (!Array.isArray(body.kinds) || body.kinds.length !== 1 || typeof body.kinds[0] !== 'string') {
+    throw new ApiError(422, 'unsupported_query', 'This query is not supported');
+  }
+  if (body.where !== undefined) {
+    if (!isPlainObject(body.where)) {
+      throw new ApiError(422, 'unsupported_query', 'This query filter is not supported');
+    }
+    if (body.where.all !== undefined) {
+      if (!Array.isArray(body.where.all) || !body.where.all.every((c) =>
+        isPlainObject(c) && typeof c.facet === 'string' && typeof c.op === 'string')) {
+        throw new ApiError(422, 'unsupported_query', 'This query filter is not supported');
+      }
+    }
+  }
+  if (body.sort !== undefined) {
+    if (!Array.isArray(body.sort) || !body.sort.every((s) =>
+      isPlainObject(s) && typeof s.facet === 'string' && (s.dir === 'asc' || s.dir === 'desc'))) {
+      throw new ApiError(422, 'unsupported_query', 'This query sort is not supported');
+    }
+  }
+  if (body.limit !== undefined && (typeof body.limit !== 'number' || !Number.isInteger(body.limit) || body.limit < 1)) {
+    throw new ApiError(422, 'unsupported_query', 'This query limit is not supported');
+  }
+  if (body.cursor !== undefined && body.cursor !== null && typeof body.cursor !== 'string') {
+    throw new ApiError(422, 'unsupported_query', 'This query cursor is not supported');
+  }
+}
+
+function validateIntentChangeFields(item: Record<string, unknown>): void {
+  if (item.set !== undefined && !isPlainObject(item.set)) {
+    throw new ApiError(422, 'invalid_params', 'Field changes must be an object');
+  }
+  if (item.unset !== undefined && (!Array.isArray(item.unset) || !item.unset.every((u) => typeof u === 'string'))) {
+    throw new ApiError(422, 'invalid_params', 'Removed fields must be a list of names');
+  }
+  if (item.body !== undefined) {
+    if (!isPlainObject(item.body) || item.body.op !== 'replace' || typeof item.body.text !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Body change must specify replace and text');
+    }
+  }
+  if (item.trashed !== undefined && typeof item.trashed !== 'boolean') {
+    throw new ApiError(422, 'invalid_params', 'Trashed must be true or false');
+  }
+}
+
+function validateProposalIntent(body: Record<string, unknown>): void {
+  if (typeof body.origin !== 'string' || !PROPOSAL_ORIGINS.has(body.origin)
+    || typeof body.rationale !== 'string'
+    || (body.on_behalf_of !== undefined && body.on_behalf_of !== null && typeof body.on_behalf_of !== 'string')
+    || !Array.isArray(body.items)) {
+    throw new ApiError(422, 'invalid_params', 'A proposal requires a valid origin, rationale, and items list');
+  }
+  for (const item of body.items) {
+    if (!isPlainObject(item)) {
+      throw new ApiError(422, 'invalid_params', 'Each proposal item must be an object');
+    }
+    if (!('record_id' in item) || (item.record_id !== null && typeof item.record_id !== 'string')) {
+      throw new ApiError(422, 'invalid_params', 'Invalid record reference in proposal item');
+    }
+    if (!('base_version_id' in item) || (item.base_version_id !== null && typeof item.base_version_id !== 'string')) {
+      throw new ApiError(422, 'invalid_params', 'Invalid base version in proposal item');
+    }
+    if (item.kind !== undefined && typeof item.kind !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Invalid record kind in proposal item');
+    }
+    validateIntentChangeFields(item);
+  }
+}

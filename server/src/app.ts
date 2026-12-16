@@ -1,11 +1,51 @@
 import { Hono } from 'hono';
 import { health } from './health.js';
+import { createApiRouter, type ApiRouterDeps } from './web/routes.js';
+import { mountStaticClient } from './web/static.js';
 
-// The NamBox server's web layer. Later tickets add the §11.7 API (A4) and the
-// sections (mail, AI, rules, records) behind it; A1 only proves the shape.
-export function createApp(): Hono {
+export interface AppOptions extends ApiRouterDeps {
+  /** Directory containing the built React client (web/dist). Omit for API-only mode. */
+  staticDir?: string;
+}
+
+// The NamBox server's web layer: /health, the §11.7 API under /api/v1, and the built web client
+// served from the same origin when staticDir is provided.
+export function createApp(opts: AppOptions = {}): Hono {
   const app = new Hono();
+
+  app.onError((err, c) => {
+    if (opts.onError) {
+      opts.onError(err, c.req.path);
+    } else {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      console.error(`[nambox] unexpected server error (${name}) on ${c.req.path}`);
+    }
+    if (c.req.path === '/api/v1' || c.req.path.startsWith('/api/v1/')) {
+      return c.json({ code: 'internal_error', message: 'Something went wrong on the server' }, 500);
+    }
+    return c.json({ error: 'internal_error' }, 500);
+  });
+
   app.get('/health', (c) => c.json(health()));
-  app.notFound((c) => c.json({ error: 'not_found' }, 404));
+
+  if (opts.records !== undefined || opts.setup !== undefined) {
+    app.route('/api/v1', createApiRouter({
+      ...(opts.records !== undefined ? { records: opts.records } : {}),
+      ...(opts.setup !== undefined ? { setup: opts.setup } : {}),
+      ...(opts.onError !== undefined ? { onError: opts.onError } : {}),
+    }));
+  }
+
+  if (opts.staticDir !== undefined) {
+    mountStaticClient(app, opts.staticDir);
+  }
+
+  app.notFound((c) => {
+    if (c.req.path === '/api/v1' || c.req.path.startsWith('/api/v1/')) {
+      return c.json({ code: 'not_found', message: 'No such endpoint' }, 404);
+    }
+    return c.json({ error: 'not_found' }, 404);
+  });
+
   return app;
 }

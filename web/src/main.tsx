@@ -1,6 +1,8 @@
 import { createRoot } from 'react-dom/client'
 import './theme/tokens.css'
 import { systemClock } from './api/clock'
+import type { NamBoxApi } from './api/contract'
+import { HttpApi } from './api/http/HttpApi'
 import { StandInApi } from './api/standin/StandInApi'
 import { ApiProvider } from './app/ApiContext'
 import { AppFrame } from './app/AppFrame'
@@ -14,7 +16,13 @@ if (!root) throw new Error('The page has no #root element')
 const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
 applyPreferences(loadPreferences(browserStorage()), document.documentElement, prefersDark)
 
-void StandInApi.create({ clock: systemClock }).then((api) => {
+// Build setting picks the server API (`VITE_API=http`) vs the in-browser stand-in (default).
+const apiPromise: Promise<NamBoxApi> =
+  import.meta.env.VITE_API === 'http'
+    ? Promise.resolve(new HttpApi())
+    : StandInApi.create({ clock: systemClock })
+
+void apiPromise.then((api) => {
   createRoot(root).render(
     <ApiProvider api={api}>
       <AppFrame />

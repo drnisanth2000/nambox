@@ -48,6 +48,7 @@ interface Location {
   uid_validity: string;
 }
 
+
 /** Where a mail is, as NamBox last saw it in Gmail (B2 keeps this up to date). */
 export type MailLocation = 'in_folder' | 'archived' | 'trash' | 'gone';
 
@@ -74,7 +75,6 @@ interface ExistingMail {
   attachments: Attachment[];
   trashed: boolean;
 }
-
 export class MailImporter {
   private readonly folder: string;
   private readonly batchSize: number;
@@ -231,13 +231,16 @@ export class MailImporter {
 
   private async checkpointUid(state: FolderState): Promise<number | null> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      const [row] = await tx<{ last_uid: number | null }[]>`
-        SELECT (v.fields->>'last_uid')::bigint::int AS last_uid
+      const [row] = await tx<{ last_uid: string | null }[]>`
+        SELECT (v.fields->>'last_uid')::bigint::text AS last_uid
         FROM records r JOIN record_versions v ON v.id = r.current_version_id
         WHERE r.kind = 'mail_sync' AND v.fields->>'folder' = ${this.folder}
           AND v.fields->>'uid_validity' = ${state.uidValidity}
         LIMIT 1`;
-      return row?.last_uid ?? null;
+      if (row?.last_uid == null) return null;
+      const uid = Number(row.last_uid);
+      if (!Number.isSafeInteger(uid) || uid < 0) return null;
+      return uid;
     });
   }
 

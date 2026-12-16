@@ -215,6 +215,14 @@ export const secrets = pgTable('secrets', {
   updatedAt: timestamp('updated_at', tz).notNull(),
 });
 
+export const setups = pgTable('setups', {
+  tenantId: uuid('tenant_id').primaryKey(),
+  done: boolean('done').notNull(),
+  workspaces: jsonb('workspaces').notNull(),
+  pdfFolders: jsonb('pdf_folders').notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
@@ -233,4 +241,5 @@ export const ALL_TABLES = {
   'public.idempotency_keys': idempotencyKeys,
   'public.kill_switches': killSwitches,
   'public.secrets': secrets,
+  'public.setups': setups,
 } as const;

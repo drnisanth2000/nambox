@@ -6,6 +6,7 @@
   "exclude": [
     "src/**/*.test.ts",
     "src/**/testDatabase.ts",
+    "src/**/fixtures/**",
     "../web/src/api/contract-suite",
     "src/**/serverHarness.ts",
     "../web/src/api/standin"

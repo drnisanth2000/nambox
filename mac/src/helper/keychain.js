@@ -1,10 +1,10 @@
-// D2: macOS Keychain wrapper using the built-in `security` CLI (zero external packages),
+// D2: macOS Keychain wrapper using the built-in `/usr/bin/security` CLI (zero external packages),
 // plus an in-memory fake for automated tests.
-import { execFile as nodeExecFile } from 'node:child_process';
-import { promisify } from 'node:util';
+// Secrets are passed to `/usr/bin/security -i` over stdin (hex-encoded with `-X`) so plaintext
+// tokens never appear in process `argv` or error messages.
+import { spawn } from 'node:child_process';
 
-const execFileAsync = promisify(nodeExecFile);
-
+export const SECURITY_BIN = '/usr/bin/security';
 export const KEYCHAIN_SERVICE = 'app.nambox.mac.helper';
 
 export const KEYCHAIN_ACCOUNTS = Object.freeze({
@@ -22,43 +22,94 @@ function isNotFoundError(err) {
   return stderr.includes('could not be found in the keychain');
 }
 
+function defaultRunSecurity(file, args, stdinText) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const err = new Error(`Keychain command exited with code ${code}`);
+        err.code = code;
+        err.stderr = stderr;
+        reject(err);
+      }
+    });
+    if (stdinText !== undefined) {
+      child.stdin.write(stdinText);
+    }
+    child.stdin.end();
+  });
+}
+
+function sanitizeSecurityError(action, err) {
+  const code = err && typeof err === 'object' && 'code' in err ? err.code : 'unknown';
+  return new Error(`macOS Keychain ${action} failed (code ${code})`);
+}
+
+function quoteInteractiveArg(value) {
+  return `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+}
+
+function assertValidAccount(account) {
+  if (typeof account !== 'string' || account.length === 0 || /[\r\n\0]/.test(account) || account.startsWith('-')) {
+    throw new Error('Keychain account name is invalid');
+  }
+}
+
 /**
  * macOS Keychain backed by `/usr/bin/security`.
- * Uses `execFile` (never a shell) so secret values are never shell-interpreted.
+ * Uses absolute binary path and `security -i` stdin for `set()` so secrets never appear in `argv`.
  */
 export class MacKeychain {
   /**
-   * @param {{ service?: string, execFile?: (file: string, args: string[]) => Promise<{ stdout: string, stderr: string }> }} [opts]
+   * @param {{
+   *   service?: string,
+   *   execFile?: (file: string, args: string[], stdinText?: string) => Promise<{ stdout: string, stderr: string }>,
+   * }} [opts]
    */
   constructor(opts = {}) {
     this.service = opts.service ?? KEYCHAIN_SERVICE;
-    this.execFile = opts.execFile ?? ((file, args) => execFileAsync(file, args, { encoding: 'utf8' }));
+    this.execFile = opts.execFile ?? defaultRunSecurity;
   }
 
   /** @param {string} account @param {string} secret */
   async set(account, secret) {
-    if (typeof account !== 'string' || account.length === 0) {
-      throw new Error('Keychain account name is required');
-    }
+    assertValidAccount(account);
     if (typeof secret !== 'string' || secret.length === 0) {
       throw new Error('Keychain secret value must be a non-empty string');
     }
-    await this.execFile('security', [
+    const hexSecret = Buffer.from(secret, 'utf8').toString('hex');
+    const command = [
       'add-generic-password',
       '-U',
       '-s',
-      this.service,
+      quoteInteractiveArg(this.service),
       '-a',
-      account,
-      '-w',
-      secret,
-    ]);
+      quoteInteractiveArg(account),
+      '-X',
+      hexSecret,
+    ].join(' ') + '\n';
+
+    try {
+      await this.execFile(SECURITY_BIN, ['-i'], command);
+    } catch (err) {
+      throw sanitizeSecurityError('save', err);
+    }
   }
 
   /** @param {string} account @returns {Promise<string | null>} */
   async get(account) {
+    assertValidAccount(account);
     try {
-      const { stdout } = await this.execFile('security', [
+      const { stdout } = await this.execFile(SECURITY_BIN, [
         'find-generic-password',
         '-s',
         this.service,
@@ -70,14 +121,15 @@ export class MacKeychain {
       return value.length > 0 ? value : null;
     } catch (err) {
       if (isNotFoundError(err)) return null;
-      throw err;
+      throw sanitizeSecurityError('read', err);
     }
   }
 
   /** @param {string} account */
   async delete(account) {
+    assertValidAccount(account);
     try {
-      await this.execFile('security', [
+      await this.execFile(SECURITY_BIN, [
         'delete-generic-password',
         '-s',
         this.service,
@@ -86,7 +138,7 @@ export class MacKeychain {
       ]);
     } catch (err) {
       if (isNotFoundError(err)) return;
-      throw err;
+      throw sanitizeSecurityError('delete', err);
     }
   }
 }
@@ -100,9 +152,7 @@ export class InMemoryKeychain {
 
   /** @param {string} account @param {string} secret */
   async set(account, secret) {
-    if (typeof account !== 'string' || account.length === 0) {
-      throw new Error('Keychain account name is required');
-    }
+    assertValidAccount(account);
     if (typeof secret !== 'string' || secret.length === 0) {
       throw new Error('Keychain secret value must be a non-empty string');
     }
@@ -111,11 +161,13 @@ export class InMemoryKeychain {
 
   /** @param {string} account @returns {Promise<string | null>} */
   async get(account) {
+    assertValidAccount(account);
     return this.store.get(account) ?? null;
   }
 
   /** @param {string} account */
   async delete(account) {
+    assertValidAccount(account);
     this.store.delete(account);
   }
 }

@@ -45,14 +45,22 @@ export class HelperClient {
     if (!checked.ok) {
       throw new Error(checked.reason);
     }
+    if (typeof opts.handler !== 'function') {
+      throw new TypeError('HelperClient requires a handler function');
+    }
+    const pollIntervalMs = opts.pollIntervalMs ?? 5000;
+    if (typeof pollIntervalMs !== 'number' || !Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+      throw new RangeError('pollIntervalMs must be a finite positive number');
+    }
     this.baseUrl = checked.url.origin;
     this.keychain = opts.keychain;
     this.handler = opts.handler;
     this.fetchImpl = opts.fetchImpl ?? fetch;
-    this.pollIntervalMs = opts.pollIntervalMs ?? 5000;
+    this.pollIntervalMs = pollIntervalMs;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.timer = null;
     this.running = false;
+    this.runId = 0;
   }
 
   /**
@@ -102,6 +110,8 @@ export class HelperClient {
   /**
    * Performs one outbound poll cycle: claims at most one approved job, runs the local handler,
    * and reports the receipt or failure back to the server.
+   * Handlers may return either a plain receipt object (treated as ok: true) or a structured
+   * `{ ok: boolean, receipt?: Record<string, unknown>, error?: string }` result.
    * @returns {Promise<
    *   | { status: 'unpaired' }
    *   | { status: 'unauthorized', statusCode: number }
@@ -149,7 +159,17 @@ export class HelperClient {
     try {
       const result = await this.handler(job);
       if (result && typeof result === 'object' && !Array.isArray(result)) {
-        receipt = result;
+        if (typeof result.ok === 'boolean') {
+          ok = result.ok;
+          if (result.receipt && typeof result.receipt === 'object' && !Array.isArray(result.receipt)) {
+            receipt = result.receipt;
+          }
+          if (!ok && typeof result.error === 'string' && result.error.length > 0) {
+            errorMessage = result.error;
+          }
+        } else {
+          receipt = result;
+        }
       }
     } catch (err) {
       ok = false;
@@ -195,20 +215,23 @@ export class HelperClient {
   start(onEvent) {
     if (this.running) return;
     this.running = true;
+    const myRunId = ++this.runId;
 
     const tick = async () => {
-      if (!this.running) return;
+      if (!this.running || this.runId !== myRunId) return;
       try {
         const result = await this.pollOnce();
+        if (this.runId !== myRunId) return;
         if (onEvent) onEvent(result);
         if (result.status === 'unauthorized' || result.status === 'unpaired') {
           this.stop();
           return;
         }
       } catch (err) {
+        if (this.runId !== myRunId) return;
         if (onEvent) onEvent({ status: 'error', error: err });
       }
-      if (this.running) {
+      if (this.running && this.runId === myRunId) {
         this.timer = setTimeout(tick, this.pollIntervalMs);
       }
     };
@@ -218,6 +241,7 @@ export class HelperClient {
 
   stop() {
     this.running = false;
+    this.runId += 1;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;

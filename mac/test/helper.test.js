@@ -101,14 +101,16 @@ async function startFakeHelperServer() {
   };
 }
 
-test('MacKeychain invokes macOS security CLI via execFile with exact arguments', async () => {
+test('MacKeychain invokes /usr/bin/security via -i stdin hex so secrets never appear in argv or error messages', async () => {
   const calls = [];
   const fakeStore = new Map();
   const kc = new MacKeychain({
-    execFile: async (file, args) => {
-      calls.push({ file, args });
-      if (args[0] === 'add-generic-password') {
-        fakeStore.set(args[args.indexOf('-a') + 1], args[args.indexOf('-w') + 1]);
+    execFile: async (file, args, stdinText) => {
+      calls.push({ file, args, stdinText });
+      if (args[0] === '-i' && typeof stdinText === 'string' && stdinText.startsWith('add-generic-password')) {
+        const acctMatch = /-a\s+"([^"]+)"/.exec(stdinText);
+        const hexMatch = /-X\s+([0-9a-f]+)/i.exec(stdinText);
+        fakeStore.set(acctMatch[1], Buffer.from(hexMatch[1], 'hex').toString('utf8'));
         return { stdout: '', stderr: '' };
       }
       if (args[0] === 'find-generic-password') {
@@ -134,17 +136,37 @@ test('MacKeychain invokes macOS security CLI via execFile with exact arguments',
   await kc.delete(KEYCHAIN_ACCOUNTS.deviceToken);
   assert.equal(await kc.get(KEYCHAIN_ACCOUNTS.deviceToken), null);
 
-  assert.equal(calls[1].file, 'security');
-  assert.deepEqual(calls[1].args, [
-    'add-generic-password',
-    '-U',
-    '-s',
-    KEYCHAIN_SERVICE,
-    '-a',
-    KEYCHAIN_ACCOUNTS.deviceToken,
-    '-w',
-    'tok-synthetic-abc',
-  ]);
+  // Verify absolute binary path and that the secret never appeared in argv
+  assert.equal(calls[1].file, '/usr/bin/security');
+  assert.deepEqual(calls[1].args, ['-i']);
+  assert.equal(calls[1].args.join(' ').includes('tok-synthetic-abc'), false);
+  assert.ok(calls[1].stdinText.includes(KEYCHAIN_SERVICE));
+
+  // Verify errors thrown by security are sanitized and never leak secret text
+  const failingKc = new MacKeychain({
+    execFile: async () => {
+      const err = new Error('Command failed: /usr/bin/security -w TOP_SECRET_TOKEN_XYZ');
+      err.code = 36;
+      throw err;
+    },
+  });
+  await assert.rejects(
+    () => failingKc.set(KEYCHAIN_ACCOUNTS.deviceToken, 'TOP_SECRET_TOKEN_XYZ'),
+    (err) => !err.message.includes('TOP_SECRET_TOKEN_XYZ'),
+  );
+
+  // HelperClient constructor validates pollIntervalMs and handler
+  assert.throws(() => new HelperClient({
+    serverUrl: 'http://127.0.0.1:3000',
+    keychain: new InMemoryKeychain(),
+    handler: async () => ({}),
+    pollIntervalMs: 0,
+  }), RangeError);
+  assert.throws(() => new HelperClient({
+    serverUrl: 'http://127.0.0.1:3000',
+    keychain: new InMemoryKeychain(),
+    handler: 'not-a-fn',
+  }), TypeError);
 });
 
 test('unpaired helper gets nothing and never executes jobs', async () => {

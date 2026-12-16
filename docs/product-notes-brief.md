@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 120 | Owner decisions on rows 21/112/114 ("ok", without Hermes per round 109), 113 ("ok", adding `pr-review-orchestrator` adversarial review), 109 ("ok"), 115 ("ok"), and 27 ("ok"). |
 | 2026-12-16 | 119 | Owner decisions on rows 140 ("ok"), 44 ("ok"), 48 ("ok"), 121 ("ok"), and 145 ("ok"): urgent-action cards, isolated browser agent (no PHI), typed MCP adapters, 12-stage content pipeline SOP, and Life OS renewal tracker/rituals. |
 | 2026-12-16 | 118 | Owner decisions on rows 56 ("ok"), 81 ("ok"), 86/96 ("ok"), 61 ("ok"), and 62 ("ok"): record pages & Today home, privacy-up-only tagging, hybrid search with pre-ranking privacy filter, and desktop companion + safety rules. |
 | 2026-12-16 | 117 | Owner decisions on rows 67 ("ok"), 52 ("yes", noting packs include custom workflows, agents, and skills designed by the user), 119 ("yes"), 100 ("yes"), and 54 ("yes"). |
@@ -458,7 +459,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-181 rows are decided by the owner, 45 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+186 rows are decided by the owner, 40 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -545,7 +546,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 133 | Email handled by rules and code first (small classifiers, parsers, OCR, patterns, templates, local search), plus one recorded AI suggestion on every mail during the study (197, 228); once rules graduate after the study, repeats skip the AI (97) | Decided | Owner, round 106: "change", in the owner's words. Was: AI for new replies and odd documents only |
 | 24 | Personal WhatsApp and iPhone SMS by copy-paste or share, plus WhatsApp's chat export | Decided | No automation of WhatsApp Web |
 | 26 | Web capture through a small browser extension | Decided |  |
-| 27 | Customers and patients use messaging; secure one-time links for consent, uploads and signatures | Proposed |  |
+| 27 | Customers and patients use messaging; secure one-time links for consent, uploads and signatures | Decided | Owner (round 120): "ok" |
 | 9 | No paid Zernio; free social posting | Decided | Postiz proposed |
 | 35 | Newsletters through self-hosted Listmonk and an email provider | Proposed | Run unmodified (AGPL) |
 | 141 | For the first release and the study, mail is read only through IMAP or the official API, never by an AI reading webmail in a browser. Later, once browser tabs ship in the Mac app, an occasional account that does not land in the IMAP-connected Gmail may be read in the browser, on rows the person selects | Decided | Owner, round 106: "yes" for the first release and the study, with the later browser-tab case added. Round 45: webmail scraping is fragile, slow, costly, needs a browser open and holds full-account cookies |

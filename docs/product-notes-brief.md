@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 115 | Owner decision on row 17: TypeScript and Postgres, with Python only for machine learning and documents, not Rust ("yes"). |
 | 2026-12-16 | 114 | Owner decisions on rows 130 ("yes"), 51 ("yes"), 72 ("ok"), and 75 ("yes"): piece-by-piece switch from OneOS, one platform with profession packs, server/personal modes with tenant IDs from day one, and email cleanup + PDF autopilot (AI suggests, never deletes). |
 | 2026-12-16 | 113 | Owner decision on row 19: HIPAA and DPDP as per-tenant compliance profiles on one core ("Yes. #19"). |
 | 2026-12-16 | 112 | Owner decision on row 28: build the compliance-ready core now (isolation, keys, audit, roles, consent table) and heavy modules later ("ok"). |
@@ -453,7 +454,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-160 rows are decided by the owner, 66 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+161 rows are decided by the owner, 65 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -610,7 +611,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
-| 17 | TypeScript and Postgres, with Python only for machine learning and documents; not Rust | Proposed |  |
+| 17 | TypeScript and Postgres, with Python only for machine learning and documents; not Rust | Decided | Owner (round 115): "yes" |
 | 18 | Modular monolith with adapters, not microservices | Proposed |  |
 | 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Proposed |  |
 | 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Proposed |  |

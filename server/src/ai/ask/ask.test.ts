@@ -8,12 +8,14 @@ import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTenant, withTenant } from '../../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../../db/testDatabase.js';
+import { createApp } from '../../app.js';
 import { Keyring } from '../../secrets/keyring.js';
 import { createApiRouter } from '../../web/routes.js';
+import { CodeSpellingMemory, decodeText } from '../decode/decoder.js';
 import type { PresidioClient } from '../encode/presidio.js';
 import { InMemoryBlockLog } from '../leak/leak.js';
 import { AiAsker, type AskInput, type BudgetGate } from './ask.js';
-import { FakeOpenRouterTransport } from './openrouter.js';
+import { FakeOpenRouterTransport, HttpOpenRouterTransport } from './openrouter.js';
 
 let db: TestDatabase;
 let app: Sql;
@@ -300,5 +302,122 @@ describe('OpenRouter: ask, validate, decode (C5)', () => {
     expect(transport.sent[0]!.messages[1]!.content).not.toBe(transport.sent[1]!.messages[1]!.content);
     // Wire payload always pins ZDR.
     expect(transport.payloads[0]!.provider).toEqual({ data_collection: 'deny', zdr: true });
+  });
+
+  it('seals PHI decode mismatches, enforces idempotency without leaking PHI, and wires decode routes in createApp', async () => {
+    const tenant = await newTenant();
+    const keyring = makeKeyring();
+    const transport = new FakeOpenRouterTransport(() => JSON.stringify({
+      tags: ['Clinic'],
+      action: 'keep',
+      summary: 'Follow up with PERSON_UNKNOWN1 about lab.',
+    }));
+    const asker = new AiAsker({
+      sql: app, tenantId: tenant, presidio: emptyPresidio, transport,
+      blockLog: new InMemoryBlockLog(), keyring, now: () => FIXED_NOW,
+    });
+
+    const res = await asker.ask(sampleInput({
+      phi: true,
+      encodeInput: {
+        parties: [{ kind: 'person', role: 'patient', names: ['Mira Rao'] }],
+        fields: { caseQuestion: 'Mira Rao has mild cough.' },
+      },
+    }));
+    expect(res.ok).toBe(false);
+    if (res.ok || res.reason !== 'unmatched_code') throw new Error(`expected unmatched_code, got ${res.ok ? 'ok' : res.reason}`);
+
+    // Raw DB rows (record_versions and idempotency_keys) must not contain plaintext candidate names.
+    const rawBefore = await withTenant(app, tenant, (tx) => tx<{ dump: string }[]>`
+      SELECT coalesce(string_agg(v::text, ' '), '') AS dump FROM record_versions v`);
+    expect(rawBefore[0]!.dump).not.toContain('Mira Rao');
+
+    // Listing decrypts the sealed mismatch card.
+    const listed = await asker.decodeMismatches.listDecodeMismatches();
+    expect(listed[0]?.candidates).toContain('Mira Rao');
+
+    // Ambiguous multi-key resolution is rejected 422.
+    await expect(asker.decodeMismatches.resolveDecodeMismatch(
+      res.mismatch.id,
+      { made_up: true, retry_model: 'model-b' } as never,
+      'ambiguous-1',
+    )).rejects.toMatchObject({ status: 422 });
+
+    // Resolving with the same idempotency key replays cleanly without 409 and never leaks PHI into idempotency_keys.
+    const r1 = await asker.decodeMismatches.resolveDecodeMismatch(
+      res.mismatch.id, { map_to: 'Mira Rao' }, 'resolve-idem-1',
+    );
+    const r2 = await asker.decodeMismatches.resolveDecodeMismatch(
+      res.mismatch.id, { map_to: 'Mira Rao' }, 'resolve-idem-1',
+    );
+    expect(r1.state).toBe('mapped');
+    expect(r2).toEqual(r1);
+
+    const idemDump = await withTenant(app, tenant, (tx) => tx<{ dump: string }[]>`
+      SELECT coalesce(string_agg(response::text, ' '), '') AS dump FROM idempotency_keys`);
+    expect(idemDump[0]!.dump).not.toContain('Mira Rao');
+
+    // createApp forwards opts.decode to /api/v1/decode-mismatches.
+    const webApp = createApp({ decode: asker.decodeMismatches });
+    const httpRes = await webApp.request('/api/v1/decode-mismatches');
+    expect(httpRes.status).toBe(200);
+    const body = await httpRes.json() as { id: string }[];
+    expect(body[0]?.id).toBe(res.mismatch.id);
+  });
+
+  it('decodes newSuggestions, handles markdown-wrapped codes without false-positives on prose, fails fast without PHI keyring, and validates HttpOpenRouterTransport', async () => {
+    // Decoder: markdown underscores and non-alphanumeric boundaries decode; ordinary English prose is untouched.
+    const codebook = new Map([['PERSON_K7Q2M', 'Asha Rao']]);
+    const memory = new CodeSpellingMemory(2);
+    expect(decodeText('Ask _PERSON_K7Q2M_ and the person who replied from org admin.', codebook, memory)).toEqual({
+      ok: true,
+      text: 'Ask _Asha Rao_ and the person who replied from org admin.',
+    });
+    expect(decodeText('ref_PERSON_999', codebook, memory)).toEqual({
+      ok: false,
+      unmatchedCode: 'PERSON_999',
+    });
+    memory.remember('person a', 'PERSON_A');
+    memory.remember('person b', 'PERSON_B');
+    memory.remember('person c', 'PERSON_C');
+    expect(memory.size).toBe(2);
+
+    // Fail fast on phi without keyring before touching OpenRouter; also check non-UUID store.get().
+    const tenant = await newTenant();
+    const transport = new FakeOpenRouterTransport(() => JSON.stringify({
+      tags: ['Clinic', 'Followup PERSON_UNKNOWN2'],
+      action: 'keep',
+      summary: 'Routine update.',
+    }));
+    const noKeyringAsker = new AiAsker({
+      sql: app, tenantId: tenant, presidio: emptyPresidio, transport,
+      blockLog: new InMemoryBlockLog(), now: () => FIXED_NOW,
+    });
+    await expect(noKeyringAsker.ask(sampleInput({ phi: true }))).rejects.toThrow(/Keyring/);
+    expect(transport.sent).toHaveLength(0);
+    expect(await noKeyringAsker.exchanges.get('not-a-uuid')).toBeNull();
+
+    // Unmatched code inside newSuggestions triggers DecodeMismatch.
+    const badTagRes = await noKeyringAsker.ask(sampleInput({ phi: false }));
+    expect(badTagRes.ok).toBe(false);
+    if (badTagRes.ok) throw new Error('expected unmatched_code');
+    expect(badTagRes.reason).toBe('unmatched_code');
+
+    // HttpOpenRouterTransport: blank API key, malformed JSON, and happy path with timeout signal.
+    const blankKeyTransport = new HttpOpenRouterTransport({ getApiKey: async () => '   ' });
+    await expect(blankKeyTransport.send({ model: 'm', messages: [], zeroDataRetention: true }))
+      .rejects.toThrow(/API key/);
+
+    let sawSignal = false;
+    const malformedTransport = new HttpOpenRouterTransport({
+      getApiKey: async () => 'sk-synthetic',
+      fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+        sawSignal = init?.signal instanceof AbortSignal;
+        return new Response('not-json', { status: 200 });
+      }) as typeof fetch,
+    });
+    await expect(malformedTransport.send({ model: 'm', messages: [], zeroDataRetention: true }))
+      .rejects.toThrow(/malformed JSON/);
+    expect(sawSignal).toBe(true);
   });
 });

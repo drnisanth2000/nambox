@@ -85,7 +85,7 @@ export class HttpApi implements NamBoxApi {
       headers['Content-Type'] = 'application/json';
     }
     if (idempotencyKey !== undefined) {
-      if (/[\r\n]/.test(idempotencyKey)) {
+      if (/[^\x20-\x7e]/.test(idempotencyKey)) {
         throw new ApiError(422, 'invalid_key', 'The request key must be 1 to 200 characters');
       }
       headers['Idempotency-Key'] = idempotencyKey;

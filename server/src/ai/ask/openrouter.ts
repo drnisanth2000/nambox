@@ -58,13 +58,16 @@ export class HttpOpenRouterTransport implements OpenRouterTransport {
     getApiKey: () => Promise<string | null>;
     baseUrl?: string;
     fetchImpl?: typeof fetch;
+    timeoutMs?: number;
   }) {}
 
   async send(request: OpenRouterRequest): Promise<OpenRouterResponse> {
     const payload = buildOpenRouterPayload(request);
-    const apiKey = await this.o.getApiKey();
+    const rawKey = await this.o.getApiKey();
+    const apiKey = rawKey?.trim() ?? '';
     if (!apiKey) throw new Error('OpenRouter API key is not configured');
     const url = `${(this.o.baseUrl ?? 'https://openrouter.ai/api/v1').replace(/\/+$/, '')}/chat/completions`;
+    const timeoutMs = this.o.timeoutMs ?? 30_000;
     const res = await (this.o.fetchImpl ?? fetch)(url, {
       method: 'POST',
       headers: {
@@ -72,13 +75,19 @@ export class HttpOpenRouterTransport implements OpenRouterTransport {
         authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) throw new Error(`OpenRouter request failed with status ${res.status}`);
-    const body = await res.json() as {
+    let body: {
       choices?: { message?: { content?: string } }[];
       usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
     };
-    const content = body.choices?.[0]?.message?.content;
+    try {
+      body = await res.json() as typeof body;
+    } catch {
+      throw new Error('OpenRouter returned malformed JSON');
+    }
+    const content = body?.choices?.[0]?.message?.content;
     if (typeof content !== 'string') throw new Error('OpenRouter returned no message content');
     const usage: NonNullable<OpenRouterResponse['usage']> = {};
     if (typeof body.usage?.prompt_tokens === 'number') usage.promptTokens = body.usage.prompt_tokens;

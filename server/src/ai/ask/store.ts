@@ -92,6 +92,7 @@ export class AiExchangeStore {
 
   /** Reads back a stored exchange, decrypting if it was sealed as patient (`phi`). */
   async get(id: string): Promise<StoredAiExchange | null> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return null;
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const [row] = await tx<{ id: string; fields: Record<string, unknown> }[]>`
         SELECT r.id, v.fields

@@ -146,5 +146,40 @@ describe('ai/leak: review fixes', () => {
     expect(blocks('Please draft a reply', true)).not.toContain('doctor_name');
     expect(blocks('Visit at 2027-01-12T10:30:00Z', true)).toContain('date');
   });
+
+  it('blocks two phone numbers separated by a slash without merging them into one 20-digit run', () => {
+    expect(blocks('Call 9876543210 / 9123456789')).toContain('phone');
+    expect(blocks('Call 98765 43210')).toContain('phone');
+  });
+
+  it('blocks PAN, GSTIN and IFSC preceded by an underscore', () => {
+    expect(blocks('PAN_ABCPK1234F')).toContain('pan');
+    expect(blocks('GSTIN_29ABCDE1234F1Z5')).toContain('gstin');
+    expect(blocks('IFSC_UTIB0001234')).toContain('ifsc');
+  });
+
+  it('handles a long run of letters without @ quickly (no ReDoS)', () => {
+    const start = Date.now();
+    expect(blocks('a'.repeat(32_000))).toEqual([]);
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  it('rejects custom toJSON, non-index array properties, and accessor getters', () => {
+    const arrayWithToJson = Object.assign(['fine'], { toJSON: () => 'Meera Iyer' });
+    const objWithToJson = { a: 'fine', toJSON: () => 'Meera Iyer' };
+    const arrayWithExtra = Object.assign(['fine'], { extra: 'hidden' });
+    const objWithGetter = Object.defineProperty({}, 'a', { enumerable: true, get: () => 'Meera Iyer' });
+    for (const bad of [arrayWithToJson, objWithToJson, arrayWithExtra, objWithGetter]) {
+      expect(checkLeak(bad, CONTEXT)).toEqual({ ok: false, hits: ['checker_error'] });
+    }
+  });
+
+  it('blocks partially spaced short names without false-matching inside longer words', () => {
+    const ctx = { names: ['Ram'], addresses: [], strict: false };
+    expect(checkLeak(clean('Regards, R am'), ctx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak(clean('Regards, Ra m'), ctx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak(clean('Regards, R a m'), ctx)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak(clean('The program is ready'), ctx)).toEqual({ ok: true });
+  });
 });
 

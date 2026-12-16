@@ -291,7 +291,7 @@ export class AuthService {
       const [totalCount] = await tx<{ n: number }[]>`
         SELECT count(*)::int AS n FROM auth_passkeys`;
       const verifiedSession = opts.rawSessionToken !== undefined
-        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
+        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken, true) : null)
         : (opts.callerSession ?? null);
       if ((totalCount?.n ?? 0) > 0 && !verifiedSession) {
         throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
@@ -601,18 +601,33 @@ export class AuthService {
     };
   }
 
-  private async _verifySessionTx(tx: TransactionSql, rawToken: string): Promise<AuthSession | null> {
+  private async _verifySessionTx(
+    tx: TransactionSql,
+    rawToken: string,
+    lockForShare = false,
+  ): Promise<AuthSession | null> {
     const now = this.now();
     const tokenHash = sha256Hex(rawToken);
-    const [row] = await tx<SessionRow[]>`
-      SELECT s.id, s.passkey_id, s.device_name, s.created_at, s.expires_at
-      FROM auth_sessions s
-      JOIN auth_passkeys p ON p.id = s.passkey_id
-      WHERE s.token_hash = ${tokenHash}
-        AND s.revoked_at IS NULL
-        AND p.revoked_at IS NULL
-        AND s.expires_at > ${now}
-      LIMIT 1`;
+    const [row] = lockForShare
+      ? await tx<SessionRow[]>`
+          SELECT s.id, s.passkey_id, s.device_name, s.created_at, s.expires_at
+          FROM auth_sessions s
+          JOIN auth_passkeys p ON p.id = s.passkey_id
+          WHERE s.token_hash = ${tokenHash}
+            AND s.revoked_at IS NULL
+            AND p.revoked_at IS NULL
+            AND s.expires_at > ${now}
+          LIMIT 1
+          FOR SHARE OF s, p`
+      : await tx<SessionRow[]>`
+          SELECT s.id, s.passkey_id, s.device_name, s.created_at, s.expires_at
+          FROM auth_sessions s
+          JOIN auth_passkeys p ON p.id = s.passkey_id
+          WHERE s.token_hash = ${tokenHash}
+            AND s.revoked_at IS NULL
+            AND p.revoked_at IS NULL
+            AND s.expires_at > ${now}
+          LIMIT 1`;
     if (!row) return null;
     return {
       id: row.id,

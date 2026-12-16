@@ -93,16 +93,24 @@ async function applyWith(
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
         break;
       case 'label_add':
+        if (change.label.trim().startsWith('\\')) throw new GmailRefused('refused');
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
         break;
       case 'label_remove':
+        if (change.label.trim().startsWith('\\')) throw new GmailRefused('refused');
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
         break;
       case 'mark_read':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
+        if (done === undefined) {
+          done = await inFolder(client, trash, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
+        }
         break;
       case 'mark_unread':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
+        if (done === undefined) {
+          done = await inFolder(client, trash, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
+        }
         break;
       case 'trash':
         done = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
@@ -115,6 +123,10 @@ async function applyWith(
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
         await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));
         done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
+        if (done === undefined) {
+          // Idempotent: already deleted from Gmail (e.g. crash retry or deleted in Gmail); still run erasure.
+          done = true;
+        }
         break;
     }
     if (done === undefined) throw new GmailRefused('not_found');

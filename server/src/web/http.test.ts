@@ -1,6 +1,7 @@
 // A4 acceptance: the §11.7 API over HTTP + HttpApi against a running Hono server and Postgres,
 // plus first-run setup, route coverage (35 API_METHODS), §11.7 boundary checks, and static serving.
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -324,5 +325,70 @@ describe('HTTP API + HttpApi (A4)', () => {
       status: 422,
       code: 'invalid_key',
     });
+
+    // Multi-kind query must return 422 instead of silently dropping extra kinds.
+    const multiKind = await fetch(`${url}/api/v1/records/query`, {
+      method: 'POST', headers, body: JSON.stringify({ kinds: ['matter', 'mail'] }),
+    });
+    expect(multiKind.status).toBe(422);
+
+    // Proposal item missing record_id/base_version_id keys must return 422.
+    const missingRecordId = await fetch(`${url}/api/v1/proposals`, {
+      method: 'POST', headers: { ...headers, 'idempotency-key': 'prop-missing-id' },
+      body: JSON.stringify({ origin: 'agent', rationale: 'r', items: [{ intent: { set: {} } }] }),
+    });
+    expect(missingRecordId.status).toBe(422);
+  });
+
+  it('enforces body size cap (413), Host header allowlist (421), and static symlink confinement (404)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'nambox-sec-dist-'));
+    const outside = mkdtempSync(join(tmpdir(), 'nambox-sec-out-'));
+    try {
+      mkdirSync(join(dir, 'assets'));
+      writeFileSync(join(dir, 'index.html'), '<!doctype html><html><body>NamBox</body></html>');
+      writeFileSync(join(outside, 'secret.txt'), 'not-for-serving');
+      symlinkSync(join(outside, 'secret.txt'), join(dir, 'assets', 'leak.txt'));
+
+      const app = createApp({ staticDir: dir });
+      const running = await listen(app, { maxBodyBytes: 128 });
+      servers.push(running);
+
+      // Symlink escaping staticDir must never be served.
+      const symlinkRes = await fetch(`${running.url}/assets/leak.txt`);
+      expect(symlinkRes.status).toBe(404);
+
+      // Request body exceeding maxBodyBytes must be rejected with 413.
+      const tooLarge = await fetch(`${running.url}/api/v1/kill-switch`, {
+        method: 'POST',
+        headers: {
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ padding: 'x'.repeat(256) }),
+      });
+      expect(tooLarge.status).toBe(413);
+      expect(await tooLarge.json()).toMatchObject({ code: 'payload_too_large' });
+
+      // Unexpected Host header (DNS rebinding) must be rejected with 421.
+      const parsed = new URL(running.url);
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          hostname: parsed.hostname,
+          port: Number(parsed.port),
+          path: '/health',
+          method: 'GET',
+          headers: { Host: 'rebind.example.test' },
+        }, (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      expect(badHostStatus).toBe(421);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

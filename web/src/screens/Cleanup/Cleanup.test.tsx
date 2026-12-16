@@ -194,7 +194,7 @@ describe('Cleanup', () => {
     await waitFor(async () => {
       const all = await api.listActionProposals({ include: 'all' })
       expect(all.filter((a) => a.action_type === 'mail.trash_batch')).toHaveLength(1)
-      expect(all[0].outcome).toBe('committed')
+      expect(all[0]?.outcome).toBe('committed')
     })
     expect(createSpy).not.toHaveBeenCalled()
   })

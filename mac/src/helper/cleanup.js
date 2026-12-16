@@ -143,6 +143,7 @@ export function createFolderCleanupHandler(deps) {
     }
 
     // Pass 2: remove only verified regular files, treating concurrent ENOENT as missing.
+    // On a non-ENOENT error, return ok: false with the partial receipt so already-removed files are recorded.
     const removed = [];
     for (const { safeName, fullPath } of toRemove) {
       try {
@@ -152,7 +153,11 @@ export function createFolderCleanupHandler(deps) {
         if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
           missing.push(`${safeFolder}/${safeName}`);
         } else {
-          throw err;
+          return {
+            ok: false,
+            error: 'Clean-up failed before all files were removed',
+            receipt: { folder: safeFolder, removed, missing },
+          };
         }
       }
     }

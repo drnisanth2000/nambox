@@ -169,8 +169,12 @@ export function checkLeak(request: unknown, context: LeakContext): LeakResult {
 function checkFlattened(text: string, context: LeakContext): LeakResult {
   const hits = new Set<HitKind>();
   const spacedWordText = spacedWords(text);
-  const leetSpacedText = spacedWords(foldLeetWords(text));
+  const leetFolded = foldLeetWords(text);
+  const leetSpacedText = spacedWords(leetFolded);
   const alphaSpacedText = alphaSpacedWords(text);
+  const compactText = compact(text);
+  const leetCompactText = compact(leetFolded);
+  const alphaCompactText = alphaSpacedText.replace(/ /g, '');
   const addrUnobfuscated = unobfuscateAddress(text);
   const addrSpacedText = spaced(addrUnobfuscated);
   const addrCompactText = compact(addrUnobfuscated);
@@ -178,7 +182,9 @@ function checkFlattened(text: string, context: LeakContext): LeakResult {
   const addrCleanText = cleaned(addrUnobfuscated);
 
   for (const name of context.names) {
-    if (nameFound(name, spacedWordText, leetSpacedText, alphaSpacedText)) hits.add('name');
+    if (nameFound(name, spacedWordText, leetSpacedText, alphaSpacedText, compactText, leetCompactText, alphaCompactText)) {
+      hits.add('name');
+    }
   }
   for (const address of context.addresses) {
     const a = address.trim();
@@ -271,17 +277,21 @@ function snapshotAndFlatten<R>(
 }
 
 /**
- * A name is found if the whole name appears as a word or with spacing/punctuation ("Meera-Iyer",
- * "SunriseTraders"), if any part of three letters or more appears as a word on its own ("Iyer"),
- * if all words of a multi-word name appear in any order ("Wu Li"), if two or more of its words
- * appear run together ("SunriseTraders"), or if the name or a part is spelt out, leet-substituted,
- * or digit-interleaved ("M e e r a", "R am", "L.i", "M33ra", "M1e2e3r4a") — always word-bounded.
+ * A name is found if:
+ * - the whole name, any 3+ char part, or any consecutive multi-word run appears word-bounded
+ *   (including reordered words, spaced-out letters "M e e r a"/"L.i", leet, or digit-interleaving); OR
+ * - a multi-word run or 5+ char part appears glued inside a compound/prefixed/suffixed token
+ *   ("xMeeraIyerx", "MeeraIyerReport", "XSunriseTradersY", "qM33raq") — short <=4-char parts
+ *   ("Li", "Anil") remain strictly word-bounded so "clinical" and "vanilla" are not flagged.
  */
 function nameFound(
   name: string,
   spacedText: string,
   leetSpacedText: string,
   alphaSpacedText: string,
+  compactText: string,
+  leetCompactText: string,
+  alphaCompactText: string,
 ): boolean {
   const whole = compact(name);
   if (whole.length === 0) return false;
@@ -302,6 +312,13 @@ function nameFound(
   if (words.length >= 2 && words.every((w) => matchWordBounded(compact(w), spacedText))) return true;
   if (words.some((w) => w.length >= 3 && spacedText.includes(` ${w} `))) return true;
   for (const candidate of candidates) {
+    if (candidate.length >= 5 && (
+      compactText.includes(candidate)
+      || leetCompactText.includes(candidate)
+      || alphaCompactText.includes(candidate)
+    )) {
+      return true;
+    }
     if (candidate.length >= 4 && matchWordBounded(candidate, spacedText)) return true;
     if (candidate.length >= 3 && (matchWordBounded(candidate, leetSpacedText) || matchWordBounded(candidate, alphaSpacedText))) {
       return true;

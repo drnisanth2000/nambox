@@ -324,6 +324,13 @@ describe('ai/leak: review fixes', () => {
     expect(checkLeak({ t: 'M1e2e3r4a' }, { names: ['Meera'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
     expect(checkLeak({ t: 'Use vanilla settings' }, { names: ['Anil'], addresses: [], strict: false })).toEqual({ ok: true });
 
+    // Glued/affixed names and multi-word runs (without spaces) still trigger a leak hit.
+    expect(checkLeak({ t: 'xMeeraIyerx' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'MeeraIyerReport' }, strict)).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'qM33raq' }, { names: ['Meera'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'XSunriseTradersY' }, { names: ['Sunrise Traders'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+    expect(checkLeak({ t: 'aSunriseTradersb' }, { names: ['Sunrise Traders Pvt Ltd'], addresses: [], strict: false })).toEqual({ ok: false, hits: ['name'] });
+
     // Obfuscated addresses with [at]/[dot] or (at)/(dot), with or without known addresses.
     const obfAddr = checkLeak({ t: 'Write to accounts [at] sunrise [dot] example' }, strict);
     expect(obfAddr.ok).toBe(false);

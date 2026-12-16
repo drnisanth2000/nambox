@@ -169,9 +169,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/records/query', async (c) => {
     const body = await readJsonObject(c);
-    if (!Array.isArray(body.kinds) || typeof body.kinds[0] !== 'string') {
-      throw new ApiError(422, 'unsupported_query', 'This query is not supported');
-    }
+    validateRecordQuery(body);
     return c.json(await requireRecords().queryRecords(body as unknown as RecordQuery));
   });
 
@@ -184,6 +182,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/proposals', async (c) => {
     const body = await readJsonObject(c);
+    validateProposalIntent(body);
     return c.json(await requireRecords().createProposal(body as unknown as ProposalIntent, idempotencyKey(c)));
   });
 
@@ -198,8 +197,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/proposals/:id/refuse', async (c) => {
     const body = await readJsonObject(c);
-    if (typeof body.reason !== 'string' || typeof body.note !== 'string') {
-      throw new ApiError(422, 'invalid_params', 'Refusing requires a reason and a note');
+    if (typeof body.reason !== 'string' || !REFUSAL_REASONS.has(body.reason as RefusalReason)
+      || typeof body.note !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Refusing requires a valid reason and a note');
     }
     return c.json(await requireRecords().refuseProposal(
       c.req.param('id'),
@@ -212,9 +212,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.post('/records/:id/edit', async (c) => {
     const body = await readJsonObject(c);
     if (typeof body.base_version_id !== 'string' || typeof body.base_content_hash !== 'string'
-      || body.intent === null || typeof body.intent !== 'object' || Array.isArray(body.intent)) {
+      || !isPlainObject(body.intent)) {
       throw new ApiError(422, 'invalid_params', 'Editing requires a base version, hash, and change');
     }
+    validateIntentChangeFields(body.intent);
     return c.json(await requireRecords().editRecord(
       c.req.param('id'),
       body.base_version_id,
@@ -228,11 +229,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/actions', async (c) => {
     const body = await readJsonObject(c);
-    if (typeof body.action_type !== 'string'
-      || body.params === null || typeof body.params !== 'object' || Array.isArray(body.params)
+    if (typeof body.action_type !== 'string' || !KNOWN_ACTION_TYPES.has(body.action_type as ActionType)
+      || !isPlainObject(body.params)
       || typeof body.rationale !== 'string'
       || (body.about_record_id !== null && typeof body.about_record_id !== 'string')) {
-      throw new ApiError(422, 'invalid_params', 'An action requires a type, parameters, and rationale');
+      throw new ApiError(422, 'invalid_params', 'An action requires a valid type, parameters, and rationale');
     }
     return c.json(await (requireRecords().createActionProposal as (
       type: ActionType,
@@ -263,8 +264,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/actions/:id/refuse', async (c) => {
     const body = await readJsonObject(c);
-    if (typeof body.reason !== 'string' || typeof body.note !== 'string') {
-      throw new ApiError(422, 'invalid_params', 'Refusing requires a reason and a note');
+    if (typeof body.reason !== 'string' || !REFUSAL_REASONS.has(body.reason as RefusalReason)
+      || typeof body.note !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Refusing requires a valid reason and a note');
     }
     return c.json(await requireRecords().refuseAction(
       c.req.param('id'),
@@ -319,4 +321,91 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 
   return api;
+}
+
+const REFUSAL_REASONS = new Set<RefusalReason>(['not_wanted', 'wrong', 'not_now']);
+
+const KNOWN_ACTION_TYPES = new Set<ActionType>([
+  'browser.open', 'email.send', 'archive.copy', 'trash.move',
+  'mail.reply', 'mail.new', 'mail.forward', 'mail.archive',
+  'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
+  'mail.save_draft', 'mail.trash', 'mail.delete_forever',
+  'mail.trash_batch', 'mail.untrash_batch',
+  'pdf.file', 'file.cleanup', 'agent.handoff',
+]);
+
+const PROPOSAL_ORIGINS = new Set(['rule', 'agent', 'owner_edit', 'revert', 'import']);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function validateRecordQuery(body: Record<string, unknown>): void {
+  if (!Array.isArray(body.kinds) || body.kinds.length === 0 || !body.kinds.every((k) => typeof k === 'string')) {
+    throw new ApiError(422, 'unsupported_query', 'This query is not supported');
+  }
+  if (body.where !== undefined) {
+    if (!isPlainObject(body.where)) {
+      throw new ApiError(422, 'unsupported_query', 'This query filter is not supported');
+    }
+    if (body.where.all !== undefined) {
+      if (!Array.isArray(body.where.all) || !body.where.all.every((c) =>
+        isPlainObject(c) && typeof c.facet === 'string' && typeof c.op === 'string')) {
+        throw new ApiError(422, 'unsupported_query', 'This query filter is not supported');
+      }
+    }
+  }
+  if (body.sort !== undefined) {
+    if (!Array.isArray(body.sort) || !body.sort.every((s) =>
+      isPlainObject(s) && typeof s.facet === 'string' && (s.dir === 'asc' || s.dir === 'desc'))) {
+      throw new ApiError(422, 'unsupported_query', 'This query sort is not supported');
+    }
+  }
+  if (body.limit !== undefined && (typeof body.limit !== 'number' || !Number.isInteger(body.limit) || body.limit < 1)) {
+    throw new ApiError(422, 'unsupported_query', 'This query limit is not supported');
+  }
+  if (body.cursor !== undefined && body.cursor !== null && typeof body.cursor !== 'string') {
+    throw new ApiError(422, 'unsupported_query', 'This query cursor is not supported');
+  }
+}
+
+function validateIntentChangeFields(item: Record<string, unknown>): void {
+  if (item.set !== undefined && !isPlainObject(item.set)) {
+    throw new ApiError(422, 'invalid_params', 'Field changes must be an object');
+  }
+  if (item.unset !== undefined && (!Array.isArray(item.unset) || !item.unset.every((u) => typeof u === 'string'))) {
+    throw new ApiError(422, 'invalid_params', 'Removed fields must be a list of names');
+  }
+  if (item.body !== undefined) {
+    if (!isPlainObject(item.body) || item.body.op !== 'replace' || typeof item.body.text !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Body change must specify replace and text');
+    }
+  }
+  if (item.trashed !== undefined && typeof item.trashed !== 'boolean') {
+    throw new ApiError(422, 'invalid_params', 'Trashed must be true or false');
+  }
+}
+
+function validateProposalIntent(body: Record<string, unknown>): void {
+  if (typeof body.origin !== 'string' || !PROPOSAL_ORIGINS.has(body.origin)
+    || typeof body.rationale !== 'string'
+    || (body.on_behalf_of !== undefined && body.on_behalf_of !== null && typeof body.on_behalf_of !== 'string')
+    || !Array.isArray(body.items)) {
+    throw new ApiError(422, 'invalid_params', 'A proposal requires a valid origin, rationale, and items list');
+  }
+  for (const item of body.items) {
+    if (!isPlainObject(item)) {
+      throw new ApiError(422, 'invalid_params', 'Each proposal item must be an object');
+    }
+    if (item.record_id !== undefined && item.record_id !== null && typeof item.record_id !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Invalid record reference in proposal item');
+    }
+    if (item.base_version_id !== undefined && item.base_version_id !== null && typeof item.base_version_id !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Invalid base version in proposal item');
+    }
+    if (item.kind !== undefined && typeof item.kind !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Invalid record kind in proposal item');
+    }
+    validateIntentChangeFields(item);
+  }
 }

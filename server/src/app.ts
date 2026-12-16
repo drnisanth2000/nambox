@@ -22,10 +22,11 @@ export function createApp(opts: AppOptions = {}): Hono {
 
   app.get('/health', (c) => c.json(health()));
 
-  if (opts.records !== undefined || opts.setup !== undefined) {
+  if (opts.records !== undefined || opts.setup !== undefined || opts.rules !== undefined) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
       ...(opts.setup !== undefined ? { setup: opts.setup } : {}),
+      ...(opts.rules !== undefined ? { rules: opts.rules } : {}),
     }));
   }
 

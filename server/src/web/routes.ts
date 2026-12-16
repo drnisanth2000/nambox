@@ -4,12 +4,13 @@
 import { Hono, type Context } from 'hono';
 import type {
   ActionType, DecodeResolution, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
-  SetupInput,
+  RuleInput, RulePatch, SetupInput,
 } from '../../../web/src/api/contract.js';
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import type { ServerApi } from '../records/ServerApi.js';
+import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 
 export type ApiMethodName = (typeof API_METHODS)[number];
@@ -41,10 +42,10 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   getAudit: { method: 'GET', path: '/api/v1/audit', owner: 'A3', built: true },
   getKillSwitch: { method: 'GET', path: '/api/v1/kill-switch', owner: 'A3', built: true },
   setKillSwitch: { method: 'POST', path: '/api/v1/kill-switch', owner: 'A3', built: true },
-  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: false },
-  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: false },
-  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: false },
-  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: false },
+  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: true },
+  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: true },
+  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: true },
+  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: true },
   getStudyCard: { method: 'GET', path: '/api/v1/study/:mailId', owner: 'C7', built: false },
   decideStudyMail: { method: 'POST', path: '/api/v1/study/:mailId/decide', owner: 'C7', built: false },
   listDecodeMismatches: { method: 'GET', path: '/api/v1/decode-mismatches', owner: 'C5', built: false },
@@ -118,6 +119,7 @@ export interface ApiRouterDeps {
   > | ServerApi;
   setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
   decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
+  rules?: Pick<RulesService, 'listRules' | 'createRule' | 'editRule' | 'removeRule'>;
 }
 
 /**
@@ -162,6 +164,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   const requireSetup = () => {
     if (!deps.setup) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
     return deps.setup;
+  };
+  const requireRules = () => {
+    if (!deps.rules) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
+    return deps.rules;
   };
 
   // --- Core §11.7 reads & writes (ServerApi) ---
@@ -301,12 +307,28 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json(await requireSetup().finishSetup(idempotencyKey(c)));
   });
 
-  // --- Unbuilt first-release routes (replaced by C5, C6, C7, C8, D2, B6) ---
+  // --- Rules (C6) ---
 
-  api.get('/rules', notBuiltResponse);
-  api.post('/rules', notBuiltResponse);
-  api.post('/rules/:id', notBuiltResponse);
-  api.post('/rules/:id/remove', notBuiltResponse);
+  api.get('/rules', async (c) => c.json(await requireRules().listRules()));
+
+  api.post('/rules', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireRules().createRule(body as unknown as RuleInput, idempotencyKey(c)));
+  });
+
+  api.post('/rules/:id', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireRules().editRule(c.req.param('id'), body as unknown as RulePatch, idempotencyKey(c)));
+  });
+
+  api.post('/rules/:id/remove', async (c) => {
+    await readJsonObject(c);
+    await requireRules().removeRule(c.req.param('id'), idempotencyKey(c));
+    return c.json(null);
+  });
+
+  // --- Unbuilt first-release routes (replaced by C5, C7, C8, D2, B6) ---
+
   api.get('/study/:mailId', notBuiltResponse);
   api.post('/study/:mailId/decide', notBuiltResponse);
   api.get('/decode-mismatches', async (c) => {

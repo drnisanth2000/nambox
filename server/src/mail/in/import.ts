@@ -178,6 +178,7 @@ export class MailImporter {
       if (existing) {
         const prev = existing.fields.gmail as { folder?: string; uid?: number; uid_validity?: string } | undefined;
         if (!prev || prev.folder !== at.folder || prev.uid !== at.uid || prev.uid_validity !== at.uid_validity) {
+          const keepHeld = held || typeof existing.fields.held === 'string';
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
@@ -185,7 +186,7 @@ export class MailImporter {
               fields: {
                 ...existing.fields,
                 gmail: gmail(mail, at, fetched.gmailId),
-                gmail_state: stateOf(fetched, 'in_folder', held) as unknown as Json,
+                gmail_state: stateOf(fetched, 'in_folder', keepHeld) as unknown as Json,
               },
               body: existing.body,
               attachments: existing.attachments,

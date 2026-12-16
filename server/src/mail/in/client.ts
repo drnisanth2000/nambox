@@ -213,7 +213,12 @@ class ImapFlowClient implements MailClient {
       });
     } finally {
       if (idleRunning) {
-        await this.client.noop().catch(() => undefined);
+        let noopTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.client.noop().catch(() => undefined),
+          new Promise<void>((r) => { noopTimer = setTimeout(r, 2_000); }),
+        ]);
+        if (noopTimer) clearTimeout(noopTimer);
       }
       lock.release();
     }

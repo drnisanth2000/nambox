@@ -56,8 +56,12 @@ export class LiveMail {
       }
       if (signal.aborted) break;
       if (this.o.idle && !failed) {
+        const started = Date.now();
         const waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal).catch(() => false);
-        if (!waited && !signal.aborted) await sleep(this.pollMs, signal);
+        const elapsed = Date.now() - started;
+        if (!waited && !signal.aborted && elapsed < Math.floor(this.pollMs / 2)) {
+          await sleep(Math.max(0, this.pollMs - elapsed), signal);
+        }
       } else {
         await sleep(this.pollMs, signal);
       }

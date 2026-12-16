@@ -4,7 +4,7 @@ import { Cleanup } from '../screens/Cleanup/Cleanup'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Outbox } from '../screens/Outbox/Outbox'
 import { Rules } from '../screens/Rules/Rules'
-import { Placeholder } from '../screens/Placeholder'
+import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { Today } from '../screens/Today/Today'
 import { Sidebar } from './Sidebar'
@@ -31,15 +31,23 @@ function useNarrow(): boolean {
   return narrow
 }
 
-function Screen({ route }: { route: string }) {
+function Screen({
+  route,
+  preferences,
+  onPreferences,
+}: {
+  route: string
+  preferences: UiPreferences
+  onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
+}) {
   switch (route) {
     case '/today':
       return <Today />
     case '/outbox':
       return <Outbox />
     case '/settings':
-      return <Placeholder name="Settings" />
-    // First-release screens (A7). Each is filled in by its own ticket (E6, E7); E1–E5 and E8 are built.
+      return <Settings preferences={preferences} onPreferences={onPreferences} />
+    // First-release screens (A7): all E1–E8 screens are built.
     case '/inbox':
       return <Inbox />
     case '/approvals':
@@ -110,7 +118,9 @@ export function AppFrame() {
   return (
     <div className={css.frame}>
       <Sidebar collapsed={collapsed} preferences={preferences} onPreferences={change} onToggleCollapsed={toggleCollapsed} />
-      <main className={css.main}>{route === '/' ? null : <Screen route={route} />}</main>
+      <main className={css.main}>
+        {route === '/' ? null : <Screen route={route} preferences={preferences} onPreferences={change} />}
+      </main>
     </div>
   )
 }

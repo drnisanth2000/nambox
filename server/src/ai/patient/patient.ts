@@ -1,6 +1,7 @@
 import type { Attachment } from '../../db/records.js';
 import { checkLeak, sendIfClean, type BlockLog, type HitKind } from '../leak/index.js';
 import {
+  addDetectedName,
   extractAndStripMetadata,
   extractDemographicsAndScrubAges,
   hasResidualIdentifiers,
@@ -96,7 +97,10 @@ export async function buildPatientCaseQuestion(
       scrubbedBody = normalizeText(deidentified.text);
       for (const n of deidentified.detectedNames ?? []) {
         const trimmed = n.trim();
-        if (trimmed) detectedNames.add(trimmed);
+        if (trimmed) {
+          detectedNames.add(trimmed);
+          addDetectedName(detectedNames, trimmed);
+        }
       }
     } catch {
       return fail(['presidio_error']);
@@ -112,7 +116,7 @@ export async function buildPatientCaseQuestion(
   // Step 4: Isolate clinical sentences; fail closed if none remain or residual identifiers exist.
   const clinicalSentences = isolateClinicalSentences(relativeText);
   if (clinicalSentences.length === 0) return fail(['no_clinical_sentences']);
-  if (hasResidualIdentifiers(clinicalSentences)) return fail(['residual_identifier']);
+  if (hasResidualIdentifiers(clinicalSentences, meta.detectedIds)) return fail(['residual_identifier']);
 
   const question: GenericCaseQuestion = {
     kind: 'generic_case_question',
@@ -147,8 +151,9 @@ export type SendPatientQuestionResult<T> =
   | { sent: false; reason: typeof NO_AI_HELP_REASON; causes: PatientFailCause[]; leakHits?: HitKind[] | undefined };
 
 /**
- * Builds the generic case question and sends it ONLY if it passes both clinical isolation and C3's
- * `sendIfClean` strict patient check. Any leak block is recorded in `blockLog`.
+ * Builds the generic case question and sends it ONLY if Presidio/de-identification ran and it
+ * passes both clinical isolation and C3's `sendIfClean` strict patient check. Fails closed if
+ * `options.deidentifier` is omitted. Any leak block is recorded in `blockLog`.
  */
 export async function sendPatientQuestionIfClean<T>(
   mail: PatientMailInput,
@@ -156,6 +161,13 @@ export async function sendPatientQuestionIfClean<T>(
   blockLog: BlockLog,
   options: BuildPatientQuestionOptions = {},
 ): Promise<SendPatientQuestionResult<T>> {
+  if (!options.deidentifier) {
+    return {
+      sent: false,
+      reason: NO_AI_HELP_REASON,
+      causes: ['presidio_error'],
+    };
+  }
   const now = options.now ?? (() => new Date());
   const built = await buildPatientCaseQuestion(mail, options);
   if (!built.ok) {

@@ -26,13 +26,13 @@ export function normalizeText(text: string): string {
   return text.normalize('NFKC').replace(INVISIBLE_CHARS, '').replace(/\r\n?/g, '\n');
 }
 
-function addDetectedName(target: Set<string>, raw: string | undefined): void {
+export function addDetectedName(target: Set<string>, raw: string | undefined): void {
   if (!raw) return;
   const cleaned = raw.replace(/\s+/g, ' ').trim().replace(/^[,;:\s-]+|[,;:\s-]+$/g, '');
   if (!cleaned) return;
   const tokens = cleaned
     .split(/\s+/)
-    .map((t) => t.replace(/[^A-Za-z0-9'.-]/g, ''))
+    .map((t) => t.replace(/[^\p{L}\p{N}'.-]/gu, ''))
     .filter((t) => t.length > 0 && !GENERIC_TITLES.has(t.toLowerCase().replace(/\.$/, '')));
   if (tokens.length === 0) return;
   target.add(tokens.join(' '));
@@ -67,11 +67,11 @@ export function stripQuotedThreads(text: string): string {
   return kept.join('\n');
 }
 
-const STANDALONE_SIGNOFF_RE = /^(?:(?:warm|best|kind|many|sincere|with)?\s*(?:regards|wishes|thanks|gratitude)|thank\s+you(?:\s+(?:very|so)\s+much)?|thanks(?:\s*(?:&|and)\s*regards)?|sincerely|yours\s+(?:sincerely|truly|faithfully)|cheers|best|take\s+care|respectfully|warmly)\s*[,!.:;-]*\s*$/i;
+const STANDALONE_SIGNOFF_RE = /^(?:(?:warm|best|kind|many|sincere|with)?\s*(?:regards|wishes|thanks|gratitude)|thank\s+you(?:\s+(?:very|so)\s+much)?|thanks(?:\s*(?:&|and)\s*regards)?|sincerely|yours\s+(?:sincerely|truly|faithfully)|cheers|best|take\s+care|respectfully|warmly)\s*[,!.:;-]*$/i;
 const SIGNOFF_WITH_NAME_RE = /^(?:warm\s+regards|best\s+regards|kind\s+regards|thanks\s*(?:&|and)\s*regards|regards|sincerely|yours\s+(?:sincerely|truly|faithfully)|cheers|warmly|take\s+care|respectfully)\s*,\s*(.+)$/i;
 const THANKS_WITH_NAME_RE = /^(?:thanks|thank\s+you|many\s+thanks)\s*,\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})\s*$/;
 const CLIENT_FOOTER_RE = /^(?:sent from my (?:iphone|ipad|android|galaxy|pixel|mac|mail|outlook)|get outlook for |confidentiality notice:|disclaimer:|this e-?mail and any attachments)/i;
-const INLINE_SIGNOFF_RE = /(?:^|[.!?]\s+)(?:(?:[Ww]arm|[Bb]est|[Kk]ind)\s+[Rr]egards|[Rr]egards|[Tt]hanks\s*(?:&|and)\s*[Rr]egards|[Ss]incerely|[Yy]ours\s+(?:sincerely|truly)|[Ww]armly|[Tt]hanks|[Tt]hank\s+you)\s*,\s*([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,3})\s*[.!]?\s*$/;
+const INLINE_SIGNOFF_RE = /(?:^|[.!?]\s+)(?:(?:[Ww]arm|[Bb]est|[Kk]ind)\s+[Rr]egards|[Rr]egards|[Tt]hanks\s*(?:&|and)\s*[Rr]egards|[Ss]incerely|[Yy]ours\s+(?:sincerely|truly)|[Ww]armly|[Tt]hanks|[Tt]hank\s+you)\s*,\s*([A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){0,3})[.!]?$/;
 
 /** Strips sign-offs, signatures, and client/legal footers, recording any spotted names. */
 export function stripSignOffAndSignature(text: string, detectedNames: Set<string>): string {
@@ -103,11 +103,11 @@ export function stripSignOffAndSignature(text: string, detectedNames: Set<string
       break;
     }
 
-    const inline = line.match(INLINE_SIGNOFF_RE);
+    const inline = trimmed.match(INLINE_SIGNOFF_RE);
     if (inline) {
       addDetectedName(detectedNames, inline[1]);
-      const cutIndex = inline.index ?? line.length;
-      const before = line.slice(0, cutIndex).trim();
+      const cutIndex = inline.index ?? trimmed.length;
+      const before = trimmed.slice(0, cutIndex).trim();
       if (before) kept.push(before);
       break;
     }
@@ -120,8 +120,8 @@ export function stripSignOffAndSignature(text: string, detectedNames: Set<string
 
 const GREETING_LINE_RE = /^(?:dear|hi|hello|hey|respected|namaste|good\s+(?:morning|afternoon|evening))\b(.*)$/i;
 const INLINE_GREETING_RE = /^(?:dear|hi|hello|hey|respected|namaste|good\s+(?:morning|afternoon|evening))(?:\s+(?:dr\.?|doctor|sir|madam|ma'am|clinic|team|[A-Z][A-Za-z.'-]+)){0,6}\s*[,!:]\s*/i;
-const SELF_INTRO_LINE_RE = /^(?:my\s+name\s+is|i\s+am|this\s+is)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})(?:\s*(?:[,.;!]|here|writing)\b.*)?$/i;
-const INLINE_SELF_INTRO_RE = /\b(?:my\s+name\s+is|this\s+is)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})(?:\s+(?:here|writing))?\s*[.,;!]?\s*/gi;
+const SELF_INTRO_LINE_RE = /^(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Ii]\s+[Aa]m|[Tt]his\s+[Ii]s)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})(?:\s*(?:[,.;!]|(?:[Hh]ere|[Ww]riting))\b.*)?$/;
+const INLINE_SELF_INTRO_RE = /\b(?:[Mm]y\s+[Nn]ame\s+[Ii]s|[Tt]his\s+[Ii]s)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3})(?:\s+(?:[Hh]ere|[Ww]riting))?\s*[.,;!]?\s*/g;
 
 /** Strips leading greetings, inline salutations, and self-introductions. */
 export function stripGreetings(text: string, detectedNames: Set<string>): string {
@@ -170,6 +170,7 @@ export interface MetadataExtraction {
   dobDate?: Date | undefined;
   sex?: BiologicalSex | undefined;
   sexConflict: boolean;
+  detectedIds: Set<string>;
 }
 
 const STANDALONE_CONTACT_LINE_RE = /^(?:(?:\+?91|0)?[\s().-]*[6-9](?:[\s().-]*\d){9}|[\w.+-]+\s*@\s*[\w-]+(?:\s*\.\s*[\w-]+)+|https?:\/\/\S+|www\.\S+|(?:uhid|mrn|abha(?:\s+id)?|ip\s*no|op\s*no|patient\s*id|hospital\s*no|bed\s*no|reg(?:istration)?\s*no)\b[\s:#-]*[A-Za-z0-9/-]+)$/i;
@@ -186,6 +187,14 @@ export function extractAndStripMetadata(
   let dobDate: Date | undefined;
   let sex: BiologicalSex | undefined;
   let sexConflict = false;
+  const detectedIds = new Set<string>();
+
+  const recordId = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed.length >= 4) detectedIds.add(trimmed);
+    const digitsOnly = trimmed.replace(/\D/g, '');
+    if (digitsOnly.length >= 4) detectedIds.add(digitsOnly);
+  };
 
   const recordSex = (candidate: BiologicalSex) => {
     if (candidate === 'unspecified') return;
@@ -199,7 +208,11 @@ export function extractAndStripMetadata(
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (STANDALONE_CONTACT_LINE_RE.test(trimmed)) continue;
+    if (STANDALONE_CONTACT_LINE_RE.test(trimmed)) {
+      if (trimmed.includes('@')) detectedAddresses.add(trimmed);
+      else recordId(trimmed);
+      continue;
+    }
 
     const kv = trimmed.match(/^([A-Za-z][A-Za-z\s./-]{1,24})\s*:\s*(.+)$/);
     if (kv) {
@@ -230,9 +243,11 @@ export function extractAndStripMetadata(
         continue;
       }
       if (/^(?:uhid|mrn|abha(?:\s+id)?|ip\s*no|op\s*no|patient\s*id|hospital\s*no|bed\s*no|reg(?:istration)?\s*no|case\s*no|file\s*no|token\s*no|id)$/.test(label)) {
+        recordId(val);
         continue;
       }
       if (/^(?:phone|mobile|mob|tel|telephone|whatsapp|contact(?:\s+no)?)$/.test(label)) {
+        recordId(val);
         continue;
       }
       if (/^(?:e-?mail|mail)$/.test(label)) {
@@ -255,7 +270,7 @@ export function extractAndStripMetadata(
     kept.push(line);
   }
 
-  return { cleanedText: kept.join('\n'), ageYears, dobDate, sex, sexConflict };
+  return { cleanedText: kept.join('\n'), ageYears, dobDate, sex, sexConflict, detectedIds };
 }
 
 export function ageToBand(ageYears: number): AgeBand {
@@ -337,10 +352,15 @@ export function extractDemographicsAndScrubAges(
   let out = text;
 
   // Scrub inline DOB phrases after computing age band.
-  out = out.replace(/,?\s*\b(?:dob|date\s+of\s+birth|born(?:\s+on)?)\s*[:=]?\s*(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}(?:st|nd|rd|th)?\s+[a-z]+\.?,?\s+\d{2,4}|[a-z]+\.?\s+\d{1,2},?\s+\d{4})\b/gi, (match) => {
-    const datePart = match.replace(/^,?\s*\b(?:dob|date\s+of\s+birth|born(?:\s+on)?)\s*[:=]?\s*/i, '');
+  out = out.replace(/(?:,\s+)?\b(?:dob|date\s+of\s+birth|born(?:\s+on)?)\s*[:=]?\s*(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}|\d{1,2}(?:st|nd|rd|th)?\s+[a-z]+\.?,?\s+\d{2,4}|[a-z]+\.?\s+\d{1,2},?\s+\d{4})\b/gi, (match) => {
+    const datePart = match.replace(/^(?:,\s+)?\b(?:dob|date\s+of\s+birth|born(?:\s+on)?)\s*[:=]?\s*/i, '');
     const parsed = parseAbsoluteDate(datePart);
     if (parsed) addAge(computeAgeYears(parsed, referenceDate));
+    return '';
+  });
+  out = out.replace(/(?:,\s+)?\bborn\s+in\s+((?:19|20)\d{2})\b/gi, (_m, yr: string) => {
+    const approxAge = referenceDate.getUTCFullYear() - Number(yr);
+    if (approxAge >= 0 && approxAge <= 120) addAge(approxAge);
     return '';
   });
 
@@ -367,8 +387,8 @@ export function extractDemographicsAndScrubAges(
     return `patient (${band}, ${s})`;
   });
 
-  // Extract & scrub explicit age phrases ("a 34-year-old", "62 years old", "45yo", "age 52").
-  out = out.replace(/\b(?:an?\s+)?(\d{1,3})\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y\/o|yo|year-old|yr-old)\b/gi, (full, ageStr: string) => {
+  // Extract & scrub explicit age phrases ("a 34-year-old", "34-years-old", "62 years old", "45yo", "age 52").
+  out = out.replace(/\b(?:an?\s+)?(\d{1,3})\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y\/o|yo|years?-old|yrs?-old)\b/gi, (full, ageStr: string) => {
     const band = ageToBand(Number(ageStr));
     addAge(Number(ageStr));
     const hasArticle = /^an?\s+/i.test(full);
@@ -586,22 +606,58 @@ export function isolateClinicalSentences(text: string): string[] {
 }
 
 const RESIDUAL_URL_RE = /https?:\/\/|www\./i;
-const RESIDUAL_PLACEHOLDER_RE = /<[A-Z_]{2,}>|\[[A-Z_]{2,}\]/;
-const RESIDUAL_HOSPITAL_RE = /\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,3}\s+(?:Hospital|Clinic|Medical\s+Cent(?:er|re)|Nursing\s+Home|Diagnostics|Pathology|Institute)\b/;
+const RESIDUAL_PLACEHOLDER_RE = /<[A-Z][A-Z0-9_-]{1,}>|\[[A-Z][A-Z0-9_-]{1,}\]/;
+const RESIDUAL_FACILITY_NOUN_RE = /\b([A-Za-z0-9.'-]+(?:\s+[A-Za-z0-9.'-]+){0,3})\s+(?:hospitals?|clinics?|medical\s+cent(?:er|re)s?|nursing\s+homes?|diagnostics|pathology|institutes?)\b/gi;
+const GENERIC_FACILITY_MODIFIERS = new Set([
+  'a', 'an', 'the', 'my', 'our', 'their', 'his', 'her', 'your', 'this', 'that',
+  'local', 'nearby', 'nearest', 'nearest', 'private', 'government', 'public', 'general',
+  'at', 'to', 'in', 'from', 'of', 'for', 'with', 'visit', 'visited', 'went', 'go', 'going',
+  'near', 'any', 'other', 'another', 'same', 'outpatient', 'emergency', 'eye', 'dental',
+  'skin', 'heart', 'ent', 'pediatric', 'paediatric', 'orthopedic', 'orthopaedic',
+]);
 const RESIDUAL_STREET_RE = /\b\d{1,5}\s+[A-Za-z.\s]{2,25}\s+(?:Road|Rd|Street|St|Avenue|Ave|Lane|Ln|Nagar|Colony|Layout|Sector)\b/i;
 const RESIDUAL_PINCODE_RE = /\bpin\s*(?:code)?\s*[:\-]?\s*\d{6}\b/i;
-const RESIDUAL_EXACT_AGE_RE = /\b(?:dob|date\s+of\s+birth|born\s+on)\b|\b\d{1,3}\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y\/o|yo|year-old|yr-old)\b/i;
+const RESIDUAL_EXACT_AGE_RE = /\b(?:dob|date\s+of\s+birth|born\s+(?:on|in\s+(?:19|20)\d{2}))\b|\b\d{1,3}\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y\/o|yo|years?-old|yrs?-old)\b/i;
 
-/** Fails closed if any non-clinical identifier pattern or leftover placeholder survived scrubbing. */
-export function hasResidualIdentifiers(sentences: readonly string[]): boolean {
+function hasNamedFacility(sentence: string): boolean {
+  RESIDUAL_FACILITY_NOUN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = RESIDUAL_FACILITY_NOUN_RE.exec(sentence)) !== null) {
+    const prefix = (match[1] ?? '').trim();
+    const tokens = prefix.split(/\s+/).filter(Boolean);
+    const hasSpecificToken = tokens.some((t) => {
+      const lower = t.toLowerCase().replace(/^['.]+|['.]+$/g, '');
+      return lower.length >= 2 && !GENERIC_FACILITY_MODIFIERS.has(lower);
+    });
+    if (hasSpecificToken) return true;
+  }
+  return false;
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Fails closed if any non-clinical identifier pattern, stripped ID, or leftover placeholder survived scrubbing. */
+export function hasResidualIdentifiers(
+  sentences: readonly string[],
+  detectedIds?: ReadonlySet<string>,
+): boolean {
+  const idPatterns = detectedIds && detectedIds.size > 0
+    ? [...detectedIds].map((id) => new RegExp(`(?<![A-Za-z0-9])${escapeRegex(id)}(?![A-Za-z0-9])`, 'i'))
+    : [];
+
   for (const s of sentences) {
     if (/^\s*>/.test(s)) return true;
     if (RESIDUAL_URL_RE.test(s)) return true;
     if (RESIDUAL_PLACEHOLDER_RE.test(s)) return true;
-    if (RESIDUAL_HOSPITAL_RE.test(s)) return true;
+    if (hasNamedFacility(s)) return true;
     if (RESIDUAL_STREET_RE.test(s)) return true;
     if (RESIDUAL_PINCODE_RE.test(s)) return true;
     if (RESIDUAL_EXACT_AGE_RE.test(s)) return true;
+    for (const re of idPatterns) {
+      if (re.test(s)) return true;
+    }
   }
   return false;
 }

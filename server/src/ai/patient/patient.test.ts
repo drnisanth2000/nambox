@@ -210,6 +210,23 @@ describe('ai/patient: fails closed on unclear, non-clinical, or leaky mails', ()
     const log = new InMemoryBlockLog();
     let sends = 0;
     const now = () => new Date('2027-01-16T10:00:00Z');
+    const passthroughDeid = { deidentify: async (text: string) => ({ text }) };
+
+    // Fails closed if deidentifier is omitted.
+    const noDeid = await sendPatientQuestionIfClean(
+      SYNTHETIC_CLEAN_WITH_ENVELOPE,
+      async () => {
+        sends++;
+        return 'should-not-send';
+      },
+      log,
+      { now },
+    );
+    expect(noDeid.sent).toBe(false);
+    if (!noDeid.sent) {
+      expect(noDeid.causes).toContain('presidio_error');
+    }
+    expect(sends).toBe(0);
 
     const blocked = await sendPatientQuestionIfClean(
       SYNTHETIC_LEAKY_PHONE_IN_CLINICAL,
@@ -218,7 +235,7 @@ describe('ai/patient: fails closed on unclear, non-clinical, or leaky mails', ()
         return 'should-not-send';
       },
       log,
-      { now },
+      { now, deidentifier: passthroughDeid },
     );
 
     expect(blocked.sent).toBe(false);
@@ -238,13 +255,83 @@ describe('ai/patient: fails closed on unclear, non-clinical, or leaky mails', ()
         return q.ageBand;
       },
       log,
-      { now },
+      { now, deidentifier: passthroughDeid },
     );
 
     expect(clean.sent).toBe(true);
     if (clean.sent) expect(clean.answer).toBe('30s');
     expect(sends).toBe(1);
     expect(log.blocks).toHaveLength(1);
+  });
+
+  it('catches hospital acronyms, lowercase, punctuation, plurals, stripped UHIDs, numbered placeholders, and Unicode names', async () => {
+    for (const badFacility of [
+      'I visited AIIMS Hospital yesterday for chest pain and fever.',
+      'I visited apollo hospital yesterday for chest pain and fever.',
+      "I visited St. John's Hospital yesterday for chest pain and fever.",
+      'I visited Apollo Hospitals yesterday for chest pain and fever.',
+    ]) {
+      const res = await buildPatientCaseQuestion({ body: badFacility, referenceDate: '2027-01-16T00:00:00Z' });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.causes).toContain('residual_identifier');
+    }
+
+    const genericClinic = await buildPatientCaseQuestion({
+      body: 'I visited a local clinic yesterday for chest pain and fever.',
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(genericClinic.ok).toBe(true);
+
+    const uhidLeak = await buildPatientCaseQuestion({
+      body: 'UHID: 44712\n\nMy report 44712 shows high blood sugar and fever since yesterday.',
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(uhidLeak.ok).toBe(false);
+    if (!uhidLeak.ok) expect(uhidLeak.causes).toContain('residual_identifier');
+
+    const numberedPlaceholder = await buildPatientCaseQuestion({
+      body: 'Patient <PERSON_1> has persistent fever and cough for 3 days.',
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(numberedPlaceholder.ok).toBe(false);
+    if (!numberedPlaceholder.ok) expect(numberedPlaceholder.causes).toContain('residual_identifier');
+
+    const unicodeName = await buildPatientCaseQuestion({
+      body: 'Patient: José García\n\nJosé García has fever and headache since yesterday.',
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(unicodeName.ok).toBe(false);
+    if (!unicodeName.ok) expect(unicodeName.leakHits).toContain('name');
+  });
+
+  it('preserves lowercase clinical prose on self-intro, scrubs 34-years-old and born in YYYY, and avoids sign-off ReDoS', async () => {
+    const prose = await buildPatientCaseQuestion({
+      body: 'I am vomiting blood since morning.\nI have had a rash since yesterday, this is very itchy and spreading.',
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(prose.ok).toBe(true);
+    if (prose.ok) {
+      expect(prose.question.clinicalSentences.join(' ')).toContain('vomiting blood');
+      expect(prose.question.clinicalSentences.join(' ')).toContain('very itchy and spreading');
+    }
+
+    const hyphenAge = await buildPatientCaseQuestion({
+      body: 'I am a 34-years-old female born in 1992 with persistent fever and cough.',
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(hyphenAge.ok).toBe(true);
+    if (hyphenAge.ok) {
+      expect(hyphenAge.question.ageBand).toBe('30s');
+      expect(hyphenAge.question.clinicalSentences.join(' ')).not.toContain('34');
+      expect(hyphenAge.question.clinicalSentences.join(' ')).not.toContain('1992');
+    }
+
+    const t0 = performance.now();
+    await buildPatientCaseQuestion({
+      body: `Persistent fever and cough for 2 days.\nRegards${' '.repeat(50_000)}x\nRegards, A${' '.repeat(50_000)}x`,
+      referenceDate: '2027-01-16T00:00:00Z',
+    });
+    expect(performance.now() - t0).toBeLessThan(200);
   });
 });
 

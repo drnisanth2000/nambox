@@ -112,9 +112,11 @@ async function applyWith(
           done = await inFolder(client, trash, gmailId, async () => true);
         }
         break;
-      case 'untrash':
-        done = await inFolder(client, TRASH, gmailId, async (uid) => !!(await client.messageMove(uid, change.to ?? 'INBOX', opts)));
+      case 'untrash': {
+        const dest = change.to === '[Gmail]/All Mail' ? allMail : (change.to ?? 'INBOX');
+        done = await inFolder(client, trash, gmailId, async (uid) => !!(await client.messageMove(uid, dest, opts)));
         break;
+      }
       case 'delete_forever':
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
         await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));

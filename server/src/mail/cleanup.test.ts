@@ -244,4 +244,49 @@ describe('Clean-up list: batch Trash and undo (B5)', () => {
     const r3 = await w.prefs.recordFeedback([{ sender: alwaysBinned, ticked: true }]);
     expect(r3.offeredRules).toEqual([]);
   });
+
+  it('aggregates duplicate senders in one batch, validates thresholds, rejects unsettled undo, and stops mid-batch on kill switch', async () => {
+    const w = await world(3);
+
+    // Threshold validation.
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => new CleanupPreferenceStore({ sql: app, tenantId: w.tenant, offerThreshold: bad })).toThrow(RangeError);
+      expect(() => new CleanupPreferenceStore({ sql: app, tenantId: w.tenant, suppressThreshold: bad })).toThrow(RangeError);
+    }
+
+    // Multiple mails from the same sender in a single batch commit cleanly (no deferred trigger failure).
+    const dupRes = await w.prefs.recordFeedback([
+      { sender: 'bulk@vendor.example.test', ticked: true },
+      { sender: 'BULK@vendor.example.test', ticked: true },
+    ]);
+    expect(dupRes.offeredRules).toHaveLength(1);
+
+    // proposeUndoBatchTrash rejects pending/unsettled actions.
+    const batch = await w.api.createActionProposal(
+      'mail.trash_batch',
+      { mail_ids: w.mails.map((m) => m.recordId) },
+      'Batch trash',
+      null,
+      'mid-ks-1',
+    );
+    await expect(proposeUndoBatchTrash(w.api, batch.id, 'undo-too-early')).rejects.toThrow(/has not run yet/);
+
+    // Mid-batch kill switch stops remaining mails immediately.
+    await w.api.approveAction(batch.id, batch.action_hash, 'mid-ks-approve');
+    let applied = 0;
+    const origApply = w.box.apply.bind(w.box);
+    w.box.apply = async (gmailId, change) => {
+      await origApply(gmailId, change);
+      applied += 1;
+      if (applied === 1) await w.api.setKillSwitch(true, 'mid-ks-flip');
+    };
+
+    const report = await w.runner.runApproved();
+    expect(report).toEqual({ committed: 0, failed: 1, heldByKillSwitch: 0 });
+    expect(applied).toBe(1);
+    const settled = (await w.api.listActionProposals({ include: 'all' })).find((a) => a.id === batch.id)!;
+    const perMail = (settled.receipt as { receipts: Array<{ status: string; response?: string }> }).receipts;
+    expect(perMail.map((r) => r.status)).toEqual(['committed', 'failed', 'failed']);
+    expect(perMail[1]!.response).toBe('stopped by kill switch');
+  });
 });

@@ -46,6 +46,7 @@ interface MailRow {
   fields: { [key: string]: Json };
   body: string;
   attachments: VersionContent['attachments'];
+  trashed: boolean;
 }
 
 interface PreparedMail {
@@ -100,6 +101,13 @@ export class MailCleanupRunner {
     }
   }
 
+  private async isKillSwitchOn(): Promise<boolean> {
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+      return kill?.is_on === true;
+    });
+  }
+
   private async carryOut(id: string): Promise<keyof CleanupRunReport | null> {
     // 1. Short tx: verify approved + kill switch off, and resolve the exact approved mail_ids.
     const prep = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
@@ -126,10 +134,16 @@ export class MailCleanupRunner {
     if ('skip' in prep) return null;
     if ('held' in prep) return 'heldByKillSwitch';
 
-    // 2. Apply Gmail changes mail-by-mail outside any transaction. One failure never stops the rest.
+    // 2. Apply Gmail changes mail-by-mail outside any transaction. Re-check kill switch before each mail.
     const receipts: PerMailReceipt[] = [];
+    let stoppedByKillSwitch = false;
     for (const target of prep.targets) {
       const at = this.now().toISOString();
+      if (stoppedByKillSwitch || (receipts.length > 0 && await this.isKillSwitchOn())) {
+        stoppedByKillSwitch = true;
+        receipts.push({ mail_id: target.mailId, status: 'failed', at, response: 'stopped by kill switch' });
+        continue;
+      }
       if (!target.gmailId) {
         receipts.push({ mail_id: target.mailId, status: 'already_gone', at, response: 'already gone' });
         continue;
@@ -152,11 +166,20 @@ export class MailCleanupRunner {
     }
 
     // 3. Short tx: record per-mail versions/audit events and settle the batch action once.
+    const committedRecordIds = [...new Set(
+      receipts.filter((r) => r.status === 'committed' && UUID.test(r.mail_id)).map((r) => r.mail_id),
+    )].sort();
+
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      // Canonical lock order: records (sorted) -> audit_heads -> action_proposals.
+      if (committedRecordIds.length > 0) {
+        await tx`SELECT id FROM records WHERE id = ANY(${committedRecordIds}::uuid[]) ORDER BY id FOR NO KEY UPDATE`;
+      }
       await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.o.tenantId} FOR UPDATE`;
       const a = await this.action(tx, id);
       if (!a || a.outcome !== null) return null;
 
+      const settledReceipts: PerMailReceipt[] = [];
       for (const item of receipts) {
         const recordId = UUID.test(item.mail_id) ? item.mail_id : null;
         const detail = {
@@ -184,31 +207,36 @@ export class MailCleanupRunner {
               action: a.action_type,
               audit: { detail, receipt: perMailReceipt },
             });
+            settledReceipts.push(item);
           } else {
+            const goneItem: PerMailReceipt = { mail_id: item.mail_id, status: 'already_gone', at: item.at, response: 'already gone' };
             await appendAuditEvent(tx, this.o.tenantId, {
               actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
               reason: 'already gone', detail, receipt: { ...perMailReceipt, status: 'already_gone', response: 'already gone' },
             });
+            settledReceipts.push(goneItem);
           }
         } else if (item.status === 'already_gone') {
           await appendAuditEvent(tx, this.o.tenantId, {
             actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
             reason: 'already gone', detail, receipt: perMailReceipt,
           });
+          settledReceipts.push(item);
         } else {
           await appendAuditEvent(tx, this.o.tenantId, {
             actorId: null, actorKind: 'system', action: a.action_type, outcome: 'failed',
             reason: item.response ?? 'Gmail refused the change', detail, receipt: perMailReceipt,
           });
+          settledReceipts.push(item);
         }
       }
 
-      const anyFailed = receipts.some((r) => r.status === 'failed');
+      const anyFailed = settledReceipts.some((r) => r.status === 'failed');
       const outcome: 'committed' | 'failed' = anyFailed ? 'failed' : 'committed';
       const batchReceipt = {
         provider: 'gmail',
         at: this.now().toISOString(),
-        receipts,
+        receipts: settledReceipts,
       };
       await tx`UPDATE action_proposals SET outcome = ${outcome}, receipt = ${JSON.stringify(batchReceipt)}::text::jsonb
                WHERE id = ${a.id}`;
@@ -227,7 +255,7 @@ export class MailCleanupRunner {
   private async mail(tx: TransactionSql, mailId: string): Promise<MailRow | undefined> {
     if (!UUID.test(mailId)) return undefined;
     const [row] = await tx<MailRow[]>`
-      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments
+      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ${mailId} AND r.kind = 'mail'`;
     return row;
@@ -250,7 +278,7 @@ function afterBatch(type: CleanupActionType, mail: MailRow): VersionContent {
     fields: { ...fields, gmail_state: next },
     body: mail.body,
     attachments: mail.attachments,
-    trashed: false,
+    trashed: mail.trashed,
   };
 }
 
@@ -267,9 +295,10 @@ export async function proposeUndoBatchTrash(
   const trash = actions.find((a) => a.id === trashActionId && a.action_type === 'mail.trash_batch');
   if (!trash) throw new Error('batch Trash action not found');
   const receipt = trash.receipt as { receipts?: PerMailReceipt[] } | null;
-  const trashedIds = Array.isArray(receipt?.receipts)
-    ? receipt.receipts.filter((r) => r.status === 'committed').map((r) => r.mail_id)
-    : (Array.isArray(trash.params.mail_ids) ? (trash.params.mail_ids as string[]) : []);
+  if (trash.state !== 'approved' || trash.outcome === null || !Array.isArray(receipt?.receipts)) {
+    throw new Error('batch Trash action has not run yet');
+  }
+  const trashedIds = receipt.receipts.filter((r) => r.status === 'committed').map((r) => r.mail_id);
   if (trashedIds.length === 0) throw new Error('no trashed mails to undo');
   return api.createActionProposal(
     'mail.untrash_batch',

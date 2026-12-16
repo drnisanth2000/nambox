@@ -649,13 +649,13 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
-| 21, 112, 114 | Build with coding agents on GitHub: protected main, task-contract issues, cloud agents, preview per PR; GitHub Projects is the board (with Roadmap view); Hermes is the assistant | Proposed | Answers Q70 and Q72 if accepted |
+| 21, 112, 114 | Build with coding agents on GitHub: protected main, task-contract issues, cloud agents, preview per PR; GitHub Projects is the board (with Roadmap view) | Decided | Owner (round 120): "ok" (Hermes dropped per round 109; answers Q70 and Q72) |
 | 107 | Team of agents: orchestrator, planner, 2–3 builders, cross-model reviewer, tester, eval keeper, compliance checker, librarian, shared ai-memory | Proposed | You stay the only approver |
 | 108 | Eight skills to write: doc-sync, pack-scaffold, schema-change, eval-author, connector-author, compliance-check, adr-writer, release-notes | Proposed |  |
-| 109 | Card to production: spec, task contract, tests first, CI with evals, cross-model review, owner merge, staging, owner-approved production | Proposed | At most 3 open agent PRs |
+| 109 | Card to production: spec, task contract, tests first, CI with evals, cross-model review, owner merge, staging, owner-approved production | Decided | Owner (round 120): "ok" (at most 3 open agent PRs) |
 | 110 | Project Sync as a process: small on every PR, full every 5 merges or weekly, audit at each gate | Proposed |  |
-| 113 | Review layers: CI hard checks, CodeRabbit line review, cross-model agent against the spec, owner decides | Proposed |  |
-| 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Proposed |  |
+| 113 | Review layers: CI hard checks, CodeRabbit line review, cross-model agent against the spec, `pr-review-orchestrator` adversarial review, owner decides | Decided | Owner (round 120): "ok we are also using the pr-review-orchestrator adversarial review" |
+| 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Decided | Owner (round 120): "ok" |
 | 116 | Goal-based development on top of task contracts; /goal only for testable goals | Proposed |  |
 | 117 | Also: AI budget dashboard, protected CI files, made-up data generator, safe migrations, dependency bot, pipeline numbers, repo mirror, weekly use session | Proposed |  |
 | 111 | Dev kit plugin: build for our own repos first, publish free later | Proposed | After Q42 and Q75; Parked for later (owner, round 105) |

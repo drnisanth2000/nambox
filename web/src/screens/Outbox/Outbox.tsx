@@ -125,13 +125,20 @@ function receiptLabel(key: string): string {
 }
 
 function statusOf(action: ActionProposal, killSwitchOn: boolean): {
-  kind: 'committed' | 'failed' | 'refused' | 'expired' | 'waiting'
+  kind: 'committed' | 'failed' | 'queued' | 'refused' | 'expired' | 'superseded' | 'waiting'
   label: string
 } {
   if (action.outcome === 'committed') return { kind: 'committed', label: 'Done' }
   if (action.outcome === 'failed') return { kind: 'failed', label: 'Failed' }
+  if (action.state === 'approved') {
+    return {
+      kind: 'queued',
+      label: killSwitchOn ? 'Approved: paused by kill switch' : 'Approved — waiting to run',
+    }
+  }
   if (action.state === 'refused') return { kind: 'refused', label: 'Refused' }
   if (action.state === 'expired') return { kind: 'expired', label: 'Expired' }
+  if (action.state === 'superseded') return { kind: 'superseded', label: 'Superseded' }
   return {
     kind: 'waiting',
     label: killSwitchOn ? 'Waiting: kill switch' : 'Waiting',
@@ -140,7 +147,7 @@ function statusOf(action: ActionProposal, killSwitchOn: boolean): {
 
 function formatOrigin(origin: ActionProposal['origin'], onBehalfOf: string | null): string {
   if (origin === 'rule') return onBehalfOf ? `From the rule "${onBehalfOf}"` : 'From a rule'
-  if (origin === 'agent') return onBehalfOf ? `From the AI (${onBehalfOf})` : 'From the AI'
+  if (origin === 'agent') return 'From the AI'
   return 'Your request'
 }
 
@@ -153,6 +160,7 @@ export function Outbox() {
   const all = actions.data ?? []
   const auditByActionId = new Map<string, AuditEvent>()
   for (const event of audit.data ?? []) {
+    if (event.outcome === 'conflicted') continue
     if (event.action_proposal_id && !auditByActionId.has(event.action_proposal_id)) {
       auditByActionId.set(event.action_proposal_id, event)
     }
@@ -258,9 +266,18 @@ function ReceiptCard({
       ? `${css.badge} ${css.badgeOk}`
       : status.kind === 'failed' || status.kind === 'refused'
         ? `${css.badge} ${css.badgeDanger}`
-        : status.kind === 'waiting'
+        : status.kind === 'waiting' || status.kind === 'queued'
           ? `${css.badge} ${css.badgeWarn}`
           : css.badge
+
+  const eyebrowLabel =
+    status.kind === 'waiting'
+      ? 'WAITING APPROVAL'
+      : status.kind === 'queued'
+        ? 'APPROVED'
+        : status.kind === 'superseded'
+          ? 'SUPERSEDED'
+          : 'RECEIPT'
 
   const when = action.decided_at ?? auditEvent?.at ?? action.created_at
   const failureReason = status.kind === 'failed' ? auditEvent?.reason ?? null : null
@@ -270,7 +287,7 @@ function ReceiptCard({
       <div className={css.cardHead}>
         <div className={css.cardTitleGroup}>
           <div className={css.eyebrow}>
-            {status.kind === 'waiting' ? 'WAITING APPROVAL' : 'RECEIPT'} · {formatOrigin(action.origin, action.on_behalf_of)}
+            {eyebrowLabel} · {formatOrigin(action.origin, action.on_behalf_of)}
           </div>
           <h2 className={css.cardTitle}>{describeAction(action)}</h2>
         </div>
@@ -321,6 +338,8 @@ function ReceiptCard({
           <Link to="/approvals" className={css.linkButton}>
             Review in Approvals
           </Link>
+        ) : status.kind === 'queued' ? (
+          <p className={css.footerNote}>Approved and waiting for the outside action to finish.</p>
         ) : (
           <p className={css.footerNote}>Recorded in the audit log as a receipt; no record version was written.</p>
         )}

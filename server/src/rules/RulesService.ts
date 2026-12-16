@@ -321,18 +321,30 @@ export class RulesService {
       if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') {
         throw new ApiError(422, 'invalid_params', 'Enabled must be true or false');
       }
-      const nextThen = patch.then !== undefined
-        ? patch.then
+      const onlyTogglingOff =
+        patch.enabled === false &&
+        patch.name === undefined &&
+        patch.when === undefined &&
+        patch.then === undefined;
+      const mergedThen = patch.then !== undefined
+        ? (existing.then_clause.action !== undefined &&
+            isPlainObject(patch.then) &&
+            !('action' in patch.then)
+          ? { ...patch.then, action: existing.then_clause.action }
+          : patch.then)
         : existing.then_clause;
-      const checked = await this._validateRuleFields(
-        tx,
-        {
-          name: patch.name !== undefined ? patch.name : existing.name,
-          when: patch.when !== undefined ? patch.when : existing.when_clause,
-          then: nextThen,
-        },
-        existing.then_clause.action !== undefined && patch.then === undefined,
-      );
+      const checked = onlyTogglingOff
+        ? { name: existing.name, when: existing.when_clause, then: existing.then_clause }
+        : await this._validateRuleFields(
+            tx,
+            {
+              name: patch.name !== undefined ? patch.name : existing.name,
+              when: patch.when !== undefined ? patch.when : existing.when_clause,
+              then: mergedThen,
+            },
+            existing.then_clause.action !== undefined &&
+              (!isPlainObject(mergedThen) || (mergedThen as { action?: unknown }).action !== undefined),
+          );
       const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
       const now = this.clock.now();
       const [row] = await tx<RuleRow[]>`
@@ -446,43 +458,25 @@ export class RulesService {
       }
 
       const now = this.clock.now();
-      const [existing] = await tx<CorrectionRow[]>`
-        SELECT id, pattern_kind, pattern_value, target_kind, target_value,
-               correction_count, offer_state, rule_id
-          FROM rule_corrections
-         WHERE pattern_kind = ${input.pattern_kind}
-           AND pattern_value = ${patternValue}
-           AND target_kind = ${input.target_kind}
-           AND target_value = ${targetValue}
-         FOR UPDATE`;
-
-      let row: CorrectionRow;
-      if (!existing) {
-        const [inserted] = await tx<CorrectionRow[]>`
-          INSERT INTO rule_corrections
-            (id, tenant_id, pattern_kind, pattern_value, target_kind, target_value,
-             correction_count, offer_state, rule_id, created_at, updated_at)
-          VALUES
-            (${uuidv7(now.getTime())}, ${this.tenantId}, ${input.pattern_kind}, ${patternValue},
-             ${input.target_kind}, ${targetValue}, 1, 'none', null, ${now}, ${now})
-          RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
-                    correction_count, offer_state, rule_id`;
-        row = inserted!;
-      } else {
-        const nextCount = existing.correction_count + 1;
-        const nextState = existing.offer_state === 'none' && nextCount >= 2
-          ? 'offered'
-          : existing.offer_state;
-        const [updated] = await tx<CorrectionRow[]>`
-          UPDATE rule_corrections
-             SET correction_count = ${nextCount},
-                 offer_state = ${nextState},
-                 updated_at = ${now}
-           WHERE id = ${existing.id}
-           RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
-                     correction_count, offer_state, rule_id`;
-        row = updated!;
-      }
+      const [upserted] = await tx<CorrectionRow[]>`
+        INSERT INTO rule_corrections
+          (id, tenant_id, pattern_kind, pattern_value, target_kind, target_value,
+           correction_count, offer_state, rule_id, created_at, updated_at)
+        VALUES
+          (${uuidv7(now.getTime())}, ${this.tenantId}, ${input.pattern_kind}, ${patternValue},
+           ${input.target_kind}, ${targetValue}, 1, 'none', null, ${now}, ${now})
+        ON CONFLICT (tenant_id, pattern_kind, pattern_value, target_kind, target_value)
+        DO UPDATE SET
+          correction_count = rule_corrections.correction_count + 1,
+          offer_state = CASE
+            WHEN rule_corrections.offer_state = 'none' AND rule_corrections.correction_count + 1 >= 2
+              THEN 'offered'
+            ELSE rule_corrections.offer_state
+          END,
+          updated_at = ${now}
+        RETURNING id, pattern_kind, pattern_value, target_kind, target_value,
+                  correction_count, offer_state, rule_id`;
+      const row = upserted!;
 
       return {
         correction_count: row.correction_count,

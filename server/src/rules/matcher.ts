@@ -11,11 +11,38 @@ export function normalizeAddress(raw: string): string {
   return (angled ? angled[1]! : trimmed).trim().toLowerCase();
 }
 
-/** Splits a header address list into normalized email addresses. */
+/** Splits a header address list into normalized email addresses, ignoring commas inside quoted display names. */
 export function extractAddresses(raw: string | undefined): string[] {
   if (!raw || raw.trim() === '') return [];
-  return raw
-    .split(',')
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let escaped = false;
+  for (const ch of raw) {
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inQuotes) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (ch === ',' && !inQuotes) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current) parts.push(current);
+  return parts
     .map((part) => normalizeAddress(part))
     .filter((addr) => addr !== '');
 }

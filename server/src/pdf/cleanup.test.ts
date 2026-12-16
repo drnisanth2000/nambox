@@ -95,17 +95,32 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
     // 2026-03-31 (FY 2025-26) is OLDER; 2026-04-01 (FY 2026-27) is KEPT
     expect(isOlderThanFinancialYears(parseFileNameDate('2026-03-31_end.pdf')!, 1, today)).toBe(true);
     expect(isOlderThanFinancialYears(parseFileNameDate('2026-04-01_start.pdf')!, 1, today)).toBe(false);
+
+    // IST midnight boundary (31 March 23:59:59 IST = 18:29:59Z vs 1 April 00:00:00 IST = 18:30:00Z):
+    const fy25File = parseFileNameDate('2026-03-31_closing.pdf')!;
+    expect(isOlderThanFinancialYears(fy25File, 1, new Date('2026-03-31T18:29:59Z'))).toBe(false);
+    expect(isOlderThanFinancialYears(fy25File, 1, new Date('2026-03-31T18:30:00Z'))).toBe(true);
   });
 
-  it('never lists a file NamBox did not file, and creates one pending proposal naming every eligible file', async () => {
+  it('never lists a file NamBox did not file, excludes already-cleaned files, and refuses forbidden folders', async () => {
     const tenantId = await newTenant();
     const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
     const devices = new DevicePairingService({ sql: appSql, tenantId });
     const code = await devices.createPairingCode({ deviceName: 'Clinic Mac' });
     const paired = await devices.exchangePairingCode({ code: code.code });
 
+    // Forbidden folders are refused
+    for (const bad of ['Downloads', 'Desktop', 'Clinic/../Statements', 'Clinic/.']) {
+      await expect(proposeFolderCleanup({
+        sql: appSql,
+        tenantId,
+        records,
+        rule: { folder: bad, keepFinancialYears: 2 },
+        idempotencyKey: `d5-bad-${bad}`,
+      })).rejects.toThrow();
+    }
+
     const folder = 'Clinic/Statements';
-    // 1. Old file filed by NamBox (FY 2024-25, March 31) -> SHOULD be listed
     const oldActionId = await recordFiledPdf(
       records,
       devices,
@@ -114,7 +129,6 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
       '2025-03-31_bank_statement.pdf',
       'old-mar31',
     );
-    // 2. Kept file filed by NamBox (FY 2025-26, April 1) -> SHOULD NOT be listed
     await recordFiledPdf(
       records,
       devices,
@@ -124,7 +138,6 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
       'kept-apr01',
     );
 
-    // Disk also contains an ancient file the owner placed manually (NOT filed by NamBox!)
     const diskFiles = [
       `${folder}/2025-03-31_bank_statement.pdf`,
       `${folder}/2025-04-01_bank_statement.pdf`,
@@ -159,5 +172,26 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
 
     // No helper job was queued yet because the proposal has NOT been approved
     expect(await devices.claimNextJob(paired.device.id)).toBeNull();
+
+    // Once approved and cleaned up by the helper, a later run NEVER re-proposes the same path
+    await records.approveAction(result.proposal!.id, result.proposal!.action_hash, 'd5-cleanup-approve-1');
+    const cleanupJob = await devices.enqueueApprovedJob(result.proposal!.id);
+    await devices.claimNextJob(paired.device.id);
+    await devices.reportJobResult(paired.device.id, cleanupJob.id, {
+      ok: true,
+      receipt: { folder, removed: [`${folder}/2025-03-31_bank_statement.pdf`], missing: [] },
+    });
+
+    const afterCleanup = await proposeFolderCleanup({
+      sql: appSql,
+      tenantId,
+      records,
+      rule: { folder, keepFinancialYears: 2 },
+      diskFiles, // even if the owner later manually places a file with the same name!
+      now: new Date('2026-12-16T00:00:00Z'),
+      idempotencyKey: 'd5-cleanup-prop-2',
+    });
+    expect(afterCleanup.candidates).toEqual([]);
+    expect(afterCleanup.proposal).toBeNull();
   });
 });

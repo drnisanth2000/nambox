@@ -1,8 +1,8 @@
-// D5: Folder clean-up rule (Indian financial years, April to March).
+// D5: Folder clean-up rule (Indian financial years, April to March in IST UTC+05:30).
 // Each folder keeps 1 or 2 Indian financial years by file-name date. NamBox proposes older
-// files *it filed* (verified against succeeded pdf.file helper receipts) as one pending
-// `file.cleanup` action proposal naming every file. Files NamBox did not file are never
-// listed or touched, and nothing is deleted without owner approval.
+// files *it filed* (verified against succeeded pdf.file helper receipts that have not already
+// been cleaned up) as one pending `file.cleanup` action proposal naming every file. Files
+// NamBox did not file are never listed or touched, and nothing is deleted without owner approval.
 import type { Sql } from 'postgres';
 import type { ActionProposal } from '../../../web/src/api/contract.js';
 import { withTenant } from '../db/tenant.js';
@@ -33,10 +33,14 @@ export interface ProposeCleanupOptions {
 }
 
 const ISO_DATE_PREFIX = /^(\d{4})-(\d{2})-(\d{2})(?:[^0-9]|$)/;
+const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
+const INVISIBLE_FORMAT = /\p{Cf}/gu;
+const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i;
+const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30 (India Standard Time)
 
 /**
  * Returns the starting calendar year of the Indian financial year (1 April – 31 March)
- * containing `(year, month 1..12, day)`.
+ * containing `(year, month 1..12)`.
  * Example: 2025-03-31 -> 2024 (FY 2024-25); 2025-04-01 -> 2025 (FY 2025-26).
  */
 export function indianFinancialYearStart(year: number, month: number): number {
@@ -69,52 +73,76 @@ export function parseFileNameDate(filePath: string): { year: number; month: numb
 
 /**
  * Determines whether a file-name date is older than the retention window of `keepFinancialYears`
- * Indian financial years (April–March) relative to `now`.
+ * Indian financial years (April–March, evaluated in IST UTC+05:30) relative to `now`.
  */
 export function isOlderThanFinancialYears(
   fileDate: { year: number; month: number },
   keepFinancialYears: 1 | 2,
   now: Date,
 ): boolean {
-  const currentFy = indianFinancialYearStart(now.getUTCFullYear(), now.getUTCMonth() + 1);
+  const ist = new Date(now.getTime() + IST_OFFSET_MS);
+  const currentFy = indianFinancialYearStart(ist.getUTCFullYear(), ist.getUTCMonth() + 1);
   const oldestKeptFy = currentFy - (keepFinancialYears - 1);
   const fileFy = indianFinancialYearStart(fileDate.year, fileDate.month);
   return fileFy < oldestKeptFy;
 }
 
-function normalizeFolderPrefix(folder: string): string {
-  return folder.replaceAll('\\', '/').trim().replace(/^\/+|\/+$/g, '');
+function normalizeAndValidateFolder(folder: string): string {
+  if (typeof folder !== 'string' || CONTROL_OR_NULL.test(folder)) {
+    throw new Error('Folder clean-up path is invalid');
+  }
+  const cleaned = folder.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim();
+  const normalizedSlashes = cleaned.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+  const segments = normalizedSlashes.split('/').map((s) => s.trim()).filter(Boolean);
+  if (segments.length === 0) {
+    throw new Error('Folder clean-up requires a non-empty folder path');
+  }
+  for (const seg of segments) {
+    if (seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg)) {
+      throw new Error('Downloads, Desktop, and traversal segments are never allowed for folder clean-up');
+    }
+  }
+  return segments.join('/');
 }
 
 /**
  * Finds older files in `rule.folder` that NamBox itself filed (confirmed by a succeeded
- * `pdf.file` helper job receipt) and creates ONE pending `file.cleanup` action proposal
- * listing every file by name. Returns `null` when nothing is eligible.
+ * `pdf.file` helper job receipt that has not already been cleaned up) and creates ONE pending
+ * `file.cleanup` action proposal listing every file by name. Returns `null` when nothing is eligible.
  */
 export async function proposeFolderCleanup(
   opts: ProposeCleanupOptions,
 ): Promise<{ proposal: ActionProposal | null; candidates: CleanupCandidate[] }> {
   const now = opts.now ?? new Date();
-  const folder = normalizeFolderPrefix(opts.rule.folder);
-  if (!folder) {
-    throw new Error('Folder clean-up requires a non-empty folder path');
-  }
+  const folder = normalizeAndValidateFolder(opts.rule.folder);
   if (opts.rule.keepFinancialYears !== 1 && opts.rule.keepFinancialYears !== 2) {
     throw new Error('keepFinancialYears must be 1 or 2');
   }
 
-  // Query ONLY files that NamBox itself filed and verified (succeeded pdf.file jobs).
+  // Query ONLY files that NamBox itself filed and verified (succeeded pdf.file jobs)
+  // AND have not already been removed/reported missing by a later succeeded file.cleanup job.
   const filedRows = await withTenant(opts.sql, opts.tenantId, (tx) => tx<{
     action_proposal_id: string;
     saved_path: string;
   }[]>`
-    SELECT action_proposal_id, receipt->>'path' AS saved_path
-      FROM helper_jobs
-     WHERE action_type = 'pdf.file'
-       AND state = 'succeeded'
-       AND (receipt->>'saved')::boolean = true
-       AND receipt->>'path' IS NOT NULL
-     ORDER BY created_at ASC, id ASC
+    SELECT f.action_proposal_id, f.receipt->>'path' AS saved_path
+      FROM helper_jobs f
+     WHERE f.action_type = 'pdf.file'
+       AND f.state = 'succeeded'
+       AND f.receipt->'saved' = 'true'::jsonb
+       AND f.receipt->>'path' IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1
+           FROM helper_jobs c
+          WHERE c.action_type = 'file.cleanup'
+            AND c.state = 'succeeded'
+            AND c.created_at > f.created_at
+            AND (
+              (c.receipt->'removed') ? (f.receipt->>'path')
+              OR (c.receipt->'missing') ? (f.receipt->>'path')
+            )
+       )
+     ORDER BY f.created_at ASC, f.id ASC
   `);
 
   const diskSet = opts.diskFiles

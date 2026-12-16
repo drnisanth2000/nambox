@@ -34,27 +34,67 @@ test('folder clean-up removes only explicitly approved NamBox-filed files and le
   }
 });
 
-test('folder clean-up refuses entries missing filed_by_action_id or traversal paths', async () => {
+test('folder clean-up validates upfront, refuses symlinks, and never silently appends .pdf', async () => {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d5-bad-'));
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d5-out-'));
   try {
+    const dir = path.join(rootDir, 'Clinic/Statements');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, '2025-03-31_valid.pdf'), 'keep-on-partial-error');
+    await fs.writeFile(path.join(outsideDir, '2025-03-31_outside.pdf'), 'outside');
+    await fs.symlink(outsideDir, path.join(rootDir, 'Clinic/LinkOut'));
+
     const handle = createFolderCleanupHandler({ rootDir });
+
+    // Upfront validation: [valid, invalid] rejects AND leaves valid file untouched on disk!
+    await assert.rejects(() => handle({
+      id: 'job-partial',
+      action_type: 'file.cleanup',
+      params: {
+        folder: 'Clinic/Statements',
+        files: [
+          { path: '2025-03-31_valid.pdf', filed_by_action_id: 'action-1' },
+          { path: '../outside.pdf', filed_by_action_id: 'action-2' },
+        ],
+      },
+    }));
+    assert.equal(await fs.readFile(path.join(dir, '2025-03-31_valid.pdf'), 'utf8'), 'keep-on-partial-error');
+
+    // Missing filed_by_action_id -> rejected
     await assert.rejects(() => handle({
       id: 'job-bad-1',
       action_type: 'file.cleanup',
       params: {
         folder: 'Clinic/Statements',
-        files: [{ path: '2025-03-31_old.pdf', filed_by_action_id: '' }],
+        files: [{ path: '2025-03-31_valid.pdf', filed_by_action_id: '' }],
       },
     }));
+
+    // Symlink escape -> rejected and outside file untouched
     await assert.rejects(() => handle({
-      id: 'job-bad-2',
+      id: 'job-symlink',
+      action_type: 'file.cleanup',
+      params: {
+        folder: 'Clinic/LinkOut',
+        files: [{ path: '2025-03-31_outside.pdf', filed_by_action_id: 'action-1' }],
+      },
+    }));
+    assert.equal(await fs.readFile(path.join(outsideDir, '2025-03-31_outside.pdf'), 'utf8'), 'outside');
+
+    // No silent .pdf appending: passing '2025-03-31_valid' does NOT delete '2025-03-31_valid.pdf'
+    const noMutate = await handle({
+      id: 'job-nomutate',
       action_type: 'file.cleanup',
       params: {
         folder: 'Clinic/Statements',
-        files: [{ path: '../outside.pdf', filed_by_action_id: 'action-1' }],
+        files: [{ path: '2025-03-31_valid', filed_by_action_id: 'action-1' }],
       },
-    }));
+    });
+    assert.deepEqual(noMutate.receipt.removed, []);
+    assert.deepEqual(noMutate.receipt.missing, ['Clinic/Statements/2025-03-31_valid']);
+    assert.equal(await fs.readFile(path.join(dir, '2025-03-31_valid.pdf'), 'utf8'), 'keep-on-partial-error');
   } finally {
     await fs.rm(rootDir, { recursive: true, force: true });
+    await fs.rm(outsideDir, { recursive: true, force: true });
   }
 });

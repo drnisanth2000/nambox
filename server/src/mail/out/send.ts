@@ -44,7 +44,7 @@ export class SmtpRefused extends Error {
 
 export interface MailSender {
   isSendAsVerified(address: string): boolean | Promise<boolean>;
-  send(message: OutgoingMessage): Promise<{ messageId: string }>;
+  send(message: OutgoingMessage): Promise<{ messageId: string; accepted?: string[]; rejected?: string[] }>;
   findSentCopy(messageId: string): Promise<SentCopy | null>;
 }
 
@@ -114,7 +114,7 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
       return checkVerified(address);
     },
 
-    async send(message: OutgoingMessage): Promise<{ messageId: string }> {
+    async send(message: OutgoingMessage): Promise<{ messageId: string; accepted?: string[]; rejected?: string[] }> {
       if (!(await checkVerified(message.from))) {
         throw new SmtpRefused('send_as_unverified');
       }
@@ -142,10 +142,20 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
           ...(inReplyTo ? { inReplyTo } : {}),
           ...(references.length > 0 ? { references } : {}),
         });
-        if (Array.isArray(info.rejected) && info.rejected.length > 0) {
+        const toAddrList = (list: unknown): string[] =>
+          Array.isArray(list)
+            ? list.map((item) => (typeof item === 'string' ? item : String((item as { address?: unknown })?.address ?? ''))).filter(Boolean)
+            : [];
+        const accepted = toAddrList(info.accepted);
+        const rejected = toAddrList(info.rejected);
+        if (rejected.length > 0 && accepted.length === 0) {
           throw new SmtpRefused('refused');
         }
-        return { messageId: info.messageId || messageId };
+        return {
+          messageId: info.messageId || messageId,
+          ...(accepted.length > 0 ? { accepted } : {}),
+          ...(rejected.length > 0 ? { rejected } : {}),
+        };
       } catch (error) {
         if (error instanceof SmtpRefused) throw error;
         const code = (error as { code?: string }).code;
@@ -177,7 +187,10 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
           try {
             const box = client.mailbox;
             const found = await client.search({ header: { 'message-id': messageId } }, { uid: true });
-            const uid = found ? found[0] : undefined;
+            if (!found) {
+              throw new Error('IMAP SEARCH rejected while checking Gmail Sent Mail');
+            }
+            const uid = found[0];
             if (uid !== undefined && box) {
               let gmailId: string | null = null;
               for await (const m of client.fetch(String(uid), { uid: true, emailId: true }, { uid: true })) {

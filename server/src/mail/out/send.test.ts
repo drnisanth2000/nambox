@@ -327,6 +327,7 @@ describe('sending: reply, new mail, forward and drafts (B4)', () => {
     const done = (await w.api.listActionProposals({ include: 'all' })).find((a) => a.id === msg.id)!;
     expect(done.outcome).toBe('failed');
     expect(done.receipt).toMatchObject({ provider: 'gmail', response: 'Gmail refused to send the mail' });
+    expect(w.box.sent).toHaveLength(0);
     expect(await recordCount(w.tenant)).toBe(before);
   });
 

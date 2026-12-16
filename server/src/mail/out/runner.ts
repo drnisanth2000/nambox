@@ -184,7 +184,7 @@ export class MailActionRunner {
 
     // 2. Contact Gmail / SMTP outside any transaction.
     let error: string | null = 'refusal' in prep ? prep.refusal : null;
-    let sent: { messageId: string; copy: SentCopy | null } | undefined;
+    let sent: { messageId: string; copy: SentCopy | null; rejected?: string[] } | undefined;
     let draftSaved: DraftSaved | undefined;
 
     if (error === null) {
@@ -192,12 +192,9 @@ export class MailActionRunner {
         if (prep.kind === 'change') {
           await this.o.writer.apply(prep.gmailId, changeOf(prep.a));
         } else if (prep.kind === 'send') {
-          if (!(await this.o.sender!.isSendAsVerified(prep.message.from))) {
-            throw new SmtpRefused('send_as_unverified');
-          }
-          // Crash-safe reconciliation: if a prior attempt already sent this deterministic Message-ID
-          // before Step 3 committed, reconcile the existing Sent copy instead of sending twice.
-          // If the lookup itself fails (IMAP error), leave the action uncommitted and retryable rather than double-sending.
+          // Crash-safe reconciliation: check for an already-sent copy with this deterministic Message-ID
+          // BEFORE re-verifying send-as, so an alias revoked after SMTP accepted still reconciles cleanly.
+          // If the lookup itself fails (IMAP error or rejected SEARCH), leave uncommitted and retryable.
           const deterministicId = prep.message.messageId!;
           let existingCopy: SentCopy | null;
           try {
@@ -208,11 +205,29 @@ export class MailActionRunner {
           if (existingCopy) {
             sent = { messageId: existingCopy.messageId, copy: existingCopy };
           } else {
-            const { messageId } = await this.o.sender!.send(prep.message);
-            const copy = await this.o.sender!.findSentCopy(messageId).catch(() => null);
-            sent = { messageId, copy };
+            if (!(await this.o.sender!.isSendAsVerified(prep.message.from))) {
+              throw new SmtpRefused('send_as_unverified');
+            }
+            // Re-check the kill switch immediately before SMTP dispatch so a toggle during lookup holds the send.
+            const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+              const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+              return Boolean(kill?.is_on);
+            });
+            if (heldNow) return 'heldByKillSwitch';
+            const res = await this.o.sender!.send(prep.message);
+            const copy = await this.o.sender!.findSentCopy(res.messageId).catch(() => null);
+            sent = {
+              messageId: res.messageId,
+              copy,
+              ...(res.rejected && res.rejected.length > 0 ? { rejected: res.rejected } : {}),
+            };
           }
         } else if (prep.kind === 'draft') {
+          const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+            const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+            return Boolean(kill?.is_on);
+          });
+          if (heldNow) return 'heldByKillSwitch';
           draftSaved = await this.o.writer.saveDraft!(prep.draft);
         }
       } catch (e) {
@@ -305,6 +320,7 @@ export class MailActionRunner {
               message_id: sent.messageId,
               sent_record_id: sentRecordId,
               sent_copy: sentCopyReceipt,
+              ...(sent.rejected && sent.rejected.length > 0 ? { rejected_recipients: sent.rejected } : {}),
             };
             const sentDetail = {
               contract: true,

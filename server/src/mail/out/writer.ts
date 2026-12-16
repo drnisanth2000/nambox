@@ -164,7 +164,8 @@ async function saveDraftWith(
       try {
         const box = client.mailbox;
         const found = await client.search({ header: { 'message-id': messageId } }, { uid: true });
-        const existingUid = found ? found[0] : undefined;
+        if (!found) throw new GmailRefused('refused');
+        const existingUid = found[0];
         if (existingUid !== undefined) {
           let gmailId: string | null = null;
           for await (const m of client.fetch(String(existingUid), { uid: true, emailId: true }, { uid: true })) {
@@ -194,13 +195,18 @@ async function saveDraftWith(
     if (res === false) throw new GmailRefused('refused');
     let gmailId: string | null = null;
     if (res.uid !== undefined) {
-      const lock = await client.getMailboxLock(drafts, { readOnly: true });
       try {
-        for await (const m of client.fetch(String(res.uid), { uid: true, emailId: true }, { uid: true })) {
-          gmailId = m.emailId ?? null;
+        const lock = await client.getMailboxLock(drafts, { readOnly: true });
+        try {
+          for await (const m of client.fetch(String(res.uid), { uid: true, emailId: true }, { uid: true })) {
+            gmailId = m.emailId ?? null;
+          }
+        } finally {
+          lock.release();
         }
-      } finally {
-        lock.release();
+      } catch {
+        // APPEND already succeeded; keep folder/UID/UIDVALIDITY with gmailId: null rather than failing a saved draft.
+        gmailId = null;
       }
     }
     return {

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Approvals } from '../screens/Approvals/Approvals'
 import { Cleanup } from '../screens/Cleanup/Cleanup'
 import { Inbox } from '../screens/Inbox/Inbox'
+import { Outbox } from '../screens/Outbox/Outbox'
 import { Placeholder } from '../screens/Placeholder'
 import { Today } from '../screens/Today/Today'
 import { Sidebar } from './Sidebar'
@@ -33,7 +34,7 @@ function Screen({ route }: { route: string }) {
     case '/today':
       return <Today />
     case '/outbox':
-      return <Placeholder name="Outbox" />
+      return <Outbox />
     case '/settings':
       return <Placeholder name="Settings" />
     // First-release screens (A7). Each is filled in by its own ticket (E6, E8); E1–E3 and E5 are built.

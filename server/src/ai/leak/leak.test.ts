@@ -285,15 +285,20 @@ describe('ai/leak: review fixes', () => {
   it('bounds repeated Dr.( scans, catches month + apostrophe 2-digit year, and catches split 2-letter known names', () => {
     const strict: LeakContext = { names: [], addresses: [], strict: true };
 
-    // Bounded doctor_name parenthetical scan: repeated "Dr.(" finishes fast and still catches "Dr.(Mrs.) Rao"
+    // Bounded doctor_name parenthetical scan: repeated "Dr.(" finishes fast and still catches multiline/long qualifiers
     const start = Date.now();
-    expect(checkLeak({ t: 'Dr.('.repeat(4000) }, strict)).toEqual({ ok: true });
+    expect(checkLeak({ t: 'Dr.('.repeat(32_000) }, strict)).toEqual({ ok: true });
+    expect(checkLeak({ t: 'Dr.   ('.repeat(16_000) }, strict)).toEqual({ ok: true });
     expect(Date.now() - start).toBeLessThan(200);
     expect(checkLeak({ t: 'Seen by Dr.(Mrs.) Rao' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
+    expect(checkLeak({ t: 'Seen by Dr.(Mrs.\n) Qex' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
+    expect(checkLeak({ t: 'Seen by Dr.(Consultant Senior Cardiologist Fellow) Rao' }, strict)).toEqual({ ok: false, hits: ['doctor_name'] });
 
-    // Month + apostrophe-prefixed 2-digit year without day, without matching relative durations
+    // Month + apostrophe-prefixed 2-digit year (with or without space) without matching relative durations
     expect(checkLeak({ t: "Visit in Mar '25" }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: "Visit in Mar'25" }, strict)).toEqual({ ok: false, hits: ['date'] });
     expect(checkLeak({ t: 'Visit in March ’25' }, strict)).toEqual({ ok: false, hits: ['date'] });
+    expect(checkLeak({ t: 'Visit in March’25' }, strict)).toEqual({ ok: false, hits: ['date'] });
     expect(checkLeak({ t: 'Symptoms for 3 months, follow up in 25 days' }, strict)).toEqual({ ok: true });
 
     // Separator-split 2-letter known name caught without matching inside unrelated words

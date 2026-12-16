@@ -104,13 +104,13 @@ const STRICT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['date', new RegExp(
     `(?<![A-Z0-9])(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?[\\s/-]+${MON}\\.?(?:[\\s.,/-]+'?\\d{2,4})?(?![A-Z0-9])`
     + `|(?<![A-Z0-9])${MON}\\.?[\\s/-]+(?:0?[1-9]|[12]\\d|3[01])(?:st|nd|rd|th)?(?:[\\s.,/-]+'?\\d{2,4})?(?![A-Z0-9])`
-    + `|(?<![A-Z0-9])${MON}\\.?[\\s.,/-]+(?:\\d{4}|['’]\\d{2})(?![A-Z0-9])`
+    + `|(?<![A-Z0-9])${MON}\\.?(?:[\\s.,/-]+\\d{4}|[\\s.,/-]*['’]\\d{2})(?![A-Z0-9])`
     + `|(?<!\\d)(?:\\d{1,2}\\s*[/.-]\\s*\\d{1,2}\\s*[/.-]\\s*\\d{2,4}|\\d{4}\\s*[/.-]\\s*\\d{1,2}\\s*[/.-]\\s*\\d{1,2})(?!\\d)`,
     'i',
   )],
   // Any case and a lone initial too: "Dr. A. Rao", "DR RAO", "Doctor Rao", "Dr.(Mrs.) Rao", "M.D.", "MBBS".
-  // Exclude '(' and '\n' and bound parenthetical length so repeated "Dr.(" never backtracks quadratically.
-  ['doctor_name', /(?<![\p{L}\p{N}])(?:dr\.?|doctor)(?:[\s._-]+|\s*\([^()\n]{1,32}\)\s*)\p{L}|(?<![\p{L}\p{N}])(?:m\.?d\.?|m\.?b\.?b\.?s\.?)(?![\p{L}\p{N}])/iu],
+  // Exclude '(', ')', and FIELD_SEP (\u001e) so repeated "Dr.(" never backtracks quadratically while multiline and longer qualifiers still match.
+  ['doctor_name', /(?<![\p{L}\p{N}])(?:dr\.?|doctor)(?:[\s._-]+|\s*\([^()\u001e]*\)\s*)\p{L}|(?<![\p{L}\p{N}])(?:m\.?d\.?|m\.?b\.?b\.?s\.?)(?![\p{L}\p{N}])/iu],
 ];
 const STRICT_DIGIT_PATTERNS: ReadonlyArray<[HitKind, RegExp]> = [
   ['long_number', new RegExp(`(?<!\\d)\\d(?:${DSEP}\\d){4,}(?!\\d)`)],

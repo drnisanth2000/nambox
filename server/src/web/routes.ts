@@ -3,8 +3,8 @@
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
 import { Hono, type Context } from 'hono';
 import type {
-  ActionType, DecodeResolution, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
-  RuleInput, RulePatch, SetupInput,
+  ActionType, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi, ProposalIntent, RecordQuery,
+  RefusalReason, RuleInput, RulePatch, SetupInput,
 } from '../../../web/src/api/contract.js';
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
@@ -12,6 +12,7 @@ import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
+import type { StudyService } from '../study/study.js';
 
 export type ApiMethodName = (typeof API_METHODS)[number];
 
@@ -120,6 +121,7 @@ export interface ApiRouterDeps {
   setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
   decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
   rules?: Pick<RulesService, 'listRules' | 'createRule' | 'editRule' | 'removeRule'>;
+  study?: Pick<StudyService, 'getStudyCard' | 'decideStudyMail'>;
 }
 
 /**
@@ -329,8 +331,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   // --- Unbuilt first-release routes (replaced by C5, C7, C8, D2, B6) ---
 
-  api.get('/study/:mailId', notBuiltResponse);
-  api.post('/study/:mailId/decide', notBuiltResponse);
+  api.get('/study/:mailId', async (c) => {
+    if (!deps.study) return notBuiltResponse(c);
+    return c.json(await deps.study.getStudyCard(c.req.param('mailId')));
+  });
+  api.post('/study/:mailId/decide', async (c) => {
+    if (!deps.study) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.study.decideStudyMail(c.req.param('mailId'), body as unknown as MailChoice, idempotencyKey(c)));
+  });
   api.get('/decode-mismatches', async (c) => {
     if (!deps.decode) return notBuiltResponse(c);
     return c.json(await deps.decode.listDecodeMismatches());

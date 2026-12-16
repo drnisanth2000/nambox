@@ -80,15 +80,23 @@ export function Cleanup() {
   }, [allActions])
 
   const pendingUntrashByTrashId = useMemo(() => {
+    const batchMailKeys = new Map<string, string>()
+    for (const batch of committedTrashes) {
+      batchMailKeys.set(batch.id, [...mailIdsOf(batch)].sort().join('\0'))
+    }
     const byTrash = new Map<string, ActionProposal>()
     for (const a of pendingActions) {
       if (a.action_type === 'mail.untrash_batch') {
         const target = undoesIdOf(a)
-        if (target && !byTrash.has(target)) byTrash.set(target, a)
+        const expectedKey = target ? batchMailKeys.get(target) : undefined
+        const actualKey = [...mailIdsOf(a)].sort().join('\0')
+        if (target && expectedKey !== undefined && actualKey === expectedKey && !byTrash.has(target)) {
+          byTrash.set(target, a)
+        }
       }
     }
     return byTrash
-  }, [pendingActions])
+  }, [committedTrashes, pendingActions])
 
   const trashedByBatchIds = useMemo(() => {
     const ids = new Set<string>()
@@ -151,6 +159,13 @@ export function Cleanup() {
 
   function untickAll() {
     setTickedIds([])
+  }
+
+  function retryLoads() {
+    mail.reload()
+    actions.reload()
+    waitingActions.reload()
+    killSwitch.reload()
   }
 
   async function moveTickedToTrash() {
@@ -252,8 +267,11 @@ export function Cleanup() {
         </div>
       ) : null}
 
-      {mail.status === 'error' || actions.status === 'error' ? (
-        <p role="alert" className={css.error}>The clean-up list could not load.</p>
+      {mail.status === 'error' || actions.status === 'error' || killSwitch.status === 'error' || waitingActions.status === 'error' ? (
+        <p role="alert" className={css.error}>
+          Some clean-up data could not load.{' '}
+          <button type="button" className={css.button} onClick={retryLoads}>Retry</button>
+        </p>
       ) : null}
 
       {error ? <p role="alert" className={css.error}>{error}</p> : null}
@@ -357,7 +375,7 @@ export function Cleanup() {
                       <button
                         type="button"
                         className={css.button}
-                        disabled={busy}
+                        disabled={busy || waitingActions.status !== 'ready'}
                         onClick={() => void proposeUndo(batch)}
                       >
                         Undo

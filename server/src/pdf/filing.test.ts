@@ -1,5 +1,7 @@
 // D4 server acceptance:
 // - hash mismatch -> failed receipt and dependent mail delete NEVER runs (mail is kept);
+// - tampered/wrong sha256 on claimed success -> server marks failed and mail is kept;
+// - kill switch ON -> dependent mail delete NEVER runs even after confirmed save;
 // - Mac offline -> job stays queued and dependent mail delete waits;
 // - folder mismatch after unlock -> nothing saved, mail kept, new pending pdf.file proposal created;
 // - confirmed save -> dependent approved mail.delete_forever runs.
@@ -81,7 +83,7 @@ describe('D4 server-side PDF filing coordination', () => {
       devices,
       records,
       deviceId: paired.device.id,
-      jobId: job.id,
+      claimedJob: claimed!,
       result: {
         ok: false,
         error: 'Written file hash mismatch',
@@ -94,6 +96,62 @@ describe('D4 server-side PDF filing coordination', () => {
     expect(outcome.deletedMailIds).toEqual([]);
     expect(deleted).toEqual([]);
     expect(outcome.followUpProposal).toBeNull();
+  });
+
+  it('rejects a claimed success whose sha256 does not match the approved attachment_hash', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+    const paired = await setupPairedHelper(devices);
+
+    const fileProp = await records.createActionProposal(
+      'pdf.file',
+      {
+        mail_id: MAIL_ID,
+        attachment_name: 'receipt.pdf',
+        attachment_hash: 'sha256-approved-999',
+        folder: 'Clinic/Receipts',
+        naming: 'iso_date_content',
+        file_name: '2026-11-30_receipt.pdf',
+        password_protected: false,
+      },
+      'File receipt',
+      null,
+      'd4-tamper-file',
+    );
+    await records.approveAction(fileProp.id, fileProp.action_hash, 'd4-tamper-file-approve');
+
+    const delProp = await records.createActionProposal(
+      'mail.delete_forever',
+      { mail_id: MAIL_ID, after_action_id: fileProp.id },
+      'Delete after filing',
+      null,
+      'd4-tamper-del',
+    );
+    await records.approveAction(delProp.id, delProp.action_hash, 'd4-tamper-del-approve');
+
+    await devices.enqueueApprovedJob(fileProp.id);
+    const claimed = await devices.claimNextJob(paired.device.id);
+
+    const deleted: string[] = [];
+    const outcome = await finalizeFilingJob({
+      devices,
+      records,
+      deviceId: paired.device.id,
+      claimedJob: claimed!,
+      result: {
+        ok: true,
+        receipt: {
+          saved: true,
+          path: 'Clinic/Receipts/2026-11-30_receipt.pdf',
+          sha256: 'sha256-WRONG-HASH',
+        },
+      },
+      executeMailDelete: async (mailId) => { deleted.push(mailId); },
+    });
+
+    expect(outcome.job.state).toBe('failed');
+    expect(deleted).toEqual([]);
   });
 
   it('Mac offline leaves the job queued and the waiting delete untouched', async () => {
@@ -128,7 +186,6 @@ describe('D4 server-side PDF filing coordination', () => {
     const waiting = await records.approveAction(delProp.id, delProp.action_hash, 'd4-offline-del-approve');
     const queued = await devices.enqueueApprovedJob(fileProp.id);
 
-    // No helper polls (Mac offline): job waits in queued state, unclaimed, and delete is never executed
     expect(queued.state).toBe('queued');
     expect(queued.claimed_by_device_id).toBeNull();
     expect(waiting.state).toBe('approved');
@@ -157,15 +214,15 @@ describe('D4 server-side PDF filing coordination', () => {
     );
     await records.approveAction(fileProp.id, fileProp.action_hash, 'd4-mismatch-file-approve');
 
-    const job = await devices.enqueueApprovedJob(fileProp.id);
-    await devices.claimNextJob(paired.device.id);
+    await devices.enqueueApprovedJob(fileProp.id);
+    const claimed = await devices.claimNextJob(paired.device.id);
 
     const deleted: string[] = [];
     const outcome = await finalizeFilingJob({
       devices,
       records,
       deviceId: paired.device.id,
-      jobId: job.id,
+      claimedJob: claimed!,
       result: {
         ok: false,
         error: 'Unlocked PDF points to a different folder than approved',
@@ -188,7 +245,7 @@ describe('D4 server-side PDF filing coordination', () => {
     expect(outcome.followUpProposal!.params.password_protected).toBe(true);
   });
 
-  it('confirmed hash-verified save runs the owner-approved waiting mail delete', async () => {
+  it('confirmed hash-verified save runs the owner-approved waiting mail delete, unless kill switch is ON', async () => {
     const tenantId = await newTenant();
     const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
     const devices = new DevicePairingService({ sql: appSql, tenantId });
@@ -220,15 +277,17 @@ describe('D4 server-side PDF filing coordination', () => {
     );
     await records.approveAction(delProp.id, delProp.action_hash, 'd4-ok-del-approve');
 
-    const job = await devices.enqueueApprovedJob(fileProp.id);
-    await devices.claimNextJob(paired.device.id);
+    await devices.enqueueApprovedJob(fileProp.id);
+    const claimed = await devices.claimNextJob(paired.device.id);
 
-    const deleted: string[] = [];
-    const outcome = await finalizeFilingJob({
+    // Enable kill switch before receipt arrives -> save is recorded, mail delete is blocked!
+    await records.setKillSwitch(true, 'd4-ks-on');
+    const deletedUnderKs: string[] = [];
+    const ksOutcome = await finalizeFilingJob({
       devices,
       records,
       deviceId: paired.device.id,
-      jobId: job.id,
+      claimedJob: claimed!,
       result: {
         ok: true,
         receipt: {
@@ -236,6 +295,57 @@ describe('D4 server-side PDF filing coordination', () => {
           path: 'Clinic/Receipts/2026-11-30_receipt-2.pdf',
           file_name: '2026-11-30_receipt-2.pdf',
           sha256: 'sha256-ok-444',
+          size_bytes: 1234,
+          unlocked: false,
+        },
+      },
+      executeMailDelete: async (mailId) => { deletedUnderKs.push(mailId); },
+    });
+    expect(ksOutcome.job.state).toBe('succeeded');
+    expect(deletedUnderKs).toEqual([]);
+
+    // With kill switch OFF -> confirmed save executes the waiting mail delete
+    await records.setKillSwitch(false, 'd4-ks-off');
+    const fileProp2 = await records.createActionProposal(
+      'pdf.file',
+      {
+        mail_id: MAIL_ID,
+        attachment_name: 'receipt2.pdf',
+        attachment_hash: 'sha256-ok-555',
+        folder: 'Clinic/Receipts',
+        naming: 'iso_date_content',
+        file_name: '2026-11-30_receipt2.pdf',
+        password_protected: false,
+      },
+      'File receipt 2',
+      null,
+      'd4-ok-file-2',
+    );
+    await records.approveAction(fileProp2.id, fileProp2.action_hash, 'd4-ok-file-2-approve');
+    const delProp2 = await records.createActionProposal(
+      'mail.delete_forever',
+      { mail_id: MAIL_ID, after_action_id: fileProp2.id },
+      'Delete after confirmed save 2',
+      null,
+      'd4-ok-del-2',
+    );
+    await records.approveAction(delProp2.id, delProp2.action_hash, 'd4-ok-del-2-approve');
+    await devices.enqueueApprovedJob(fileProp2.id);
+    const claimed2 = await devices.claimNextJob(paired.device.id);
+
+    const deleted: string[] = [];
+    const outcome = await finalizeFilingJob({
+      devices,
+      records,
+      deviceId: paired.device.id,
+      claimedJob: claimed2!,
+      result: {
+        ok: true,
+        receipt: {
+          saved: true,
+          path: 'Clinic/Receipts/2026-11-30_receipt2.pdf',
+          file_name: '2026-11-30_receipt2.pdf',
+          sha256: 'sha256-ok-555',
           size_bytes: 1234,
           unlocked: false,
         },

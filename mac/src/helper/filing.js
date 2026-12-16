@@ -1,16 +1,19 @@
 // D4: Mac helper PDF filing.
 // Saves approved PDFs under a configured root without ever overwriting an existing file
-// (atomic O_EXCL creation with -2, -3 suffixes), verifies the written file's SHA-256 hash
-// from disk, and unlocks password PDFs locally using macOS Keychain passwords without ever
-// uploading unlocked bytes back to the server.
+// (atomic O_EXCL creation with -2, -3 suffixes), guards against symlink escapes and TOCTOU
+// swaps via realpath + segment lstat + O_NOFOLLOW inode verification, verifies the written
+// file's SHA-256 hash from disk, and unlocks password PDFs locally using macOS Keychain
+// passwords without ever uploading unlocked bytes or leaking secrets in errors.
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
 import path from 'node:path';
 
 const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
 const INVISIBLE_FORMAT = /\p{Cf}/gu;
 const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i;
 const MAX_COLLISION_ATTEMPTS = 9999;
+const PDF_PASSWORD_PREFIX = 'pdf_password:';
 
 /** @param {Uint8Array | Buffer} bytes */
 export function sha256Hex(bytes) {
@@ -66,6 +69,26 @@ export function assertSafeFileName(fileName) {
 }
 
 /**
+ * Validates a PDF password Keychain account name so a job can never read helper auth
+ * credentials (`device_token`, `cf_access_client_*`) or inject CLI flags.
+ * @param {unknown} rawKey
+ * @param {string} approvedFolder
+ */
+function resolvePdfPasswordAccount(rawKey, approvedFolder) {
+  if (rawKey === undefined || rawKey === null || rawKey === '') {
+    return `${PDF_PASSWORD_PREFIX}${approvedFolder}`;
+  }
+  if (typeof rawKey !== 'string' || CONTROL_OR_NULL.test(rawKey)) {
+    throw new Error('Invalid PDF password Keychain key');
+  }
+  const trimmed = rawKey.trim();
+  if (!trimmed.startsWith(PDF_PASSWORD_PREFIX) || trimmed.length <= PDF_PASSWORD_PREFIX.length) {
+    throw new Error('PDF password Keychain key must start with "pdf_password:"');
+  }
+  return trimmed;
+}
+
+/**
  * Splits `2026-11-30_invoice.pdf` into `{ stem: '2026-11-30_invoice', ext: '.pdf' }`.
  * @param {string} fileName
  */
@@ -76,15 +99,48 @@ function splitPdfName(fileName) {
 }
 
 /**
+ * Ensures each directory segment under `realRoot` exists and is NOT a symlink, then
+ * confirms `realpath(targetDir)` stays inside `realRoot`.
+ * @param {string} rootDir
+ * @param {string} folder
+ */
+async function ensureSafeDirectoryUnderRoot(rootDir, folder) {
+  const safeRel = normalizeFilingFolder(folder);
+  const realRoot = await fs.realpath(path.resolve(rootDir));
+  let current = realRoot;
+
+  for (const seg of safeRel.split('/')) {
+    current = path.join(current, seg);
+    try {
+      const st = await fs.lstat(current);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error('Filing folder contains a symlink or non-directory segment');
+      }
+    } catch (err) {
+      if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+        await fs.mkdir(current, { mode: 0o700 });
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const realTarget = await fs.realpath(current);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    throw new Error('Filing folder escapes the configured filing root');
+  }
+  return { safeRel, targetDir: realTarget };
+}
+
+/**
  * Writes `bytes` into `targetDir` with `preferredName` using atomic exclusive creation (`wx`).
  * Never overwrites an existing file; appends `-2`, `-3`, ... on collision.
  * @param {string} targetDir
  * @param {string} preferredName
  * @param {Buffer} bytes
- * @returns {Promise<{ finalPath: string, finalFileName: string }>}
+ * @returns {Promise<{ finalPath: string, finalFileName: string, ino: number, dev: number }>}
  */
 async function writeExclusiveNoOverwrite(targetDir, preferredName, bytes) {
-  await fs.mkdir(targetDir, { recursive: true });
   const { stem, ext } = splitPdfName(preferredName);
 
   for (let attempt = 1; attempt <= MAX_COLLISION_ATTEMPTS; attempt += 1) {
@@ -95,8 +151,9 @@ async function writeExclusiveNoOverwrite(targetDir, preferredName, bytes) {
       handle = await fs.open(candidatePath, 'wx', 0o600);
       await handle.writeFile(bytes);
       await handle.sync();
+      const st = await handle.stat();
       await handle.close();
-      return { finalPath: candidatePath, finalFileName: candidateName };
+      return { finalPath: candidatePath, finalFileName: candidateName, ino: st.ino, dev: st.dev };
     } catch (err) {
       if (handle) {
         await handle.close().catch(() => {});
@@ -112,25 +169,28 @@ async function writeExclusiveNoOverwrite(targetDir, preferredName, bytes) {
 }
 
 /**
- * Resolves a folder safely beneath `rootDir`, preventing directory escape.
- * @param {string} rootDir
- * @param {string} folder
+ * Reads back a written file with `O_NOFOLLOW` and checks that its inode/dev still match
+ * the file we just created.
  */
-function resolveUnderRoot(rootDir, folder) {
-  const safeRel = normalizeFilingFolder(folder);
-  const rootResolved = path.resolve(rootDir);
-  const targetDir = path.resolve(rootResolved, safeRel);
-  if (targetDir !== rootResolved && !targetDir.startsWith(rootResolved + path.sep)) {
-    throw new Error('Filing folder escapes the configured filing root');
+async function defaultSafeReadBack(filePath, expectedIno, expectedDev) {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(filePath, flags);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.ino !== expectedIno || st.dev !== expectedDev) {
+      throw new Error('Written file changed on disk during hash verification');
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
   }
-  return { safeRel, targetDir };
 }
 
 /**
  * Executes an approved `pdf.file` job locally on the Mac.
  *
  * Returns `{ ok: true, receipt }` only after the written file's SHA-256 hash is verified
- * from disk. Never uploads unlocked PDF bytes back to the server.
+ * from disk. Never uploads unlocked PDF bytes or leaks passwords/PHI in error messages.
  *
  * @param {{
  *   rootDir: string,
@@ -142,8 +202,6 @@ function resolveUnderRoot(rootDir, folder) {
  * }} deps
  */
 export function createPdfFilingHandler(deps) {
-  const readBackFile = deps.readBackFile ?? ((p) => fs.readFile(p));
-
   /**
    * @param {{ id: string, action_type: string, params: Record<string, any> }} job
    * @returns {Promise<{ ok: boolean, receipt: Record<string, unknown>, error?: string }>}
@@ -185,10 +243,17 @@ export function createPdfFilingHandler(deps) {
           receipt: { saved: false, reason: 'unlock_not_configured' },
         };
       }
-      const passwordAccount = typeof params.password_key === 'string' && params.password_key.trim()
-        ? params.password_key.trim()
-        : `pdf_password:${approvedFolder}`;
-      const password = await deps.keychain.get(passwordAccount);
+      const passwordAccount = resolvePdfPasswordAccount(params.password_key, approvedFolder);
+      let password;
+      try {
+        password = await deps.keychain.get(passwordAccount);
+      } catch {
+        return {
+          ok: false,
+          error: 'Could not read PDF password from macOS Keychain',
+          receipt: { saved: false, password_missing: true },
+        };
+      }
       if (!password) {
         return {
           ok: false,
@@ -197,10 +262,20 @@ export function createPdfFilingHandler(deps) {
         };
       }
 
-      bytesToSave = Buffer.from(await deps.unlockPdf(rawBytes, password));
-      unlocked = true;
+      let resolved;
+      try {
+        bytesToSave = Buffer.from(await deps.unlockPdf(rawBytes, password));
+        unlocked = true;
+        resolved = await deps.resolveAfterUnlock(bytesToSave, params);
+      } catch {
+        // Never propagate raw unlock/parse error text (may contain passwords or PDF contents).
+        return {
+          ok: false,
+          error: 'Could not unlock password-protected PDF',
+          receipt: { saved: false, unlock_failed: true },
+        };
+      }
 
-      const resolved = await deps.resolveAfterUnlock(bytesToSave, params);
       const actualFolder = normalizeFilingFolder(resolved.folder);
       const suggestedFileName = assertSafeFileName(resolved.fileName);
 
@@ -224,8 +299,8 @@ export function createPdfFilingHandler(deps) {
       targetFileName = assertSafeFileName(params.file_name);
     }
 
-    const { safeRel, targetDir } = resolveUnderRoot(deps.rootDir, approvedFolder);
-    const { finalPath, finalFileName } = await writeExclusiveNoOverwrite(
+    const { safeRel, targetDir } = await ensureSafeDirectoryUnderRoot(deps.rootDir, approvedFolder);
+    const { finalPath, finalFileName, ino, dev } = await writeExclusiveNoOverwrite(
       targetDir,
       targetFileName,
       bytesToSave,
@@ -233,10 +308,15 @@ export function createPdfFilingHandler(deps) {
 
     // Read back the written file from disk and verify its SHA-256 hash.
     const expectedDiskHash = sha256Hex(bytesToSave);
-    const diskBytes = await readBackFile(finalPath);
+    const diskBytes = deps.readBackFile
+      ? await deps.readBackFile(finalPath)
+      : await defaultSafeReadBack(finalPath, ino, dev);
     const actualDiskHash = sha256Hex(diskBytes);
     if (actualDiskHash !== expectedDiskHash) {
-      await fs.unlink(finalPath).catch(() => {});
+      const currentStat = await fs.lstat(finalPath).catch(() => null);
+      if (currentStat && currentStat.ino === ino && currentStat.dev === dev) {
+        await fs.unlink(finalPath).catch(() => {});
+      }
       return {
         ok: false,
         error: 'Written file hash mismatch; partial file removed',

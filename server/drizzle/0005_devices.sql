@@ -32,6 +32,7 @@ CREATE TABLE helper_devices (
   paired_at    timestamptz NOT NULL DEFAULT now(),
   last_seen_at timestamptz,
   revoked_at   timestamptz,
+  UNIQUE (id, tenant_id),
   UNIQUE (tenant_id, token_hash)
 );
 --> statement-breakpoint
@@ -50,18 +51,20 @@ GRANT SELECT ON helper_devices TO nambox_verify;
 CREATE TABLE helper_jobs (
   id                   uuid PRIMARY KEY,
   tenant_id            uuid NOT NULL REFERENCES tenants (id),
-  action_proposal_id   uuid NOT NULL REFERENCES action_proposals (id),
+  action_proposal_id   uuid NOT NULL,
   action_type          text NOT NULL CHECK (action_type IN ('pdf.file', 'file.cleanup', 'agent.handoff')),
   params               jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(params) = 'object'),
   state                text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'claimed', 'succeeded', 'failed')),
-  claimed_by_device_id uuid REFERENCES helper_devices (id),
+  claimed_by_device_id uuid,
   claimed_at           timestamptz,
   lease_expires_at     timestamptz,
   completed_at         timestamptz,
   receipt              jsonb CHECK (receipt IS NULL OR jsonb_typeof(receipt) = 'object'),
   error_message        text,
   created_at           timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (tenant_id, action_proposal_id)
+  UNIQUE (tenant_id, action_proposal_id),
+  FOREIGN KEY (action_proposal_id, tenant_id) REFERENCES action_proposals (id, tenant_id),
+  FOREIGN KEY (claimed_by_device_id, tenant_id) REFERENCES helper_devices (id, tenant_id)
 );
 --> statement-breakpoint
 CREATE INDEX helper_jobs_claim_idx ON helper_jobs (tenant_id, state, created_at, id);

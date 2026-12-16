@@ -298,7 +298,12 @@ export class DevicePairingService {
     const now = this.now();
     const method = 'revokeHelperDevice';
 
-    return withTenant(this.sql, this.tenantId, async (tx) => {
+    const outcome = await withTenant(this.sql, this.tenantId, async (tx): Promise<
+      | { ok: true; value: Device }
+      | { ok: false; error: ApiError }
+    > => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.tenantId}:${idempotencyKey}`}, 0))`;
+
       const [existingKey] = await tx<{ response: IdempotencyEnvelope }[]>`
         SELECT response FROM idempotency_keys WHERE key = ${idempotencyKey}
       `;
@@ -306,15 +311,18 @@ export class DevicePairingService {
         const env = existingKey.response;
         if (env.method !== method) throw keyReused();
         if (env.error) {
-          throw new ApiError(env.error.status, env.error.code, env.error.message, env.error.extra);
+          return {
+            ok: false,
+            error: new ApiError(env.error.status, env.error.code, env.error.message, env.error.extra),
+          };
         }
-        return env.value!;
+        return { ok: true, value: env.value! };
       }
 
       if (!UUID.test(id)) {
         const err = new ApiError(404, 'not_found', 'Device not found');
         await this.storeIdempotentError(tx, idempotencyKey, method, err, now);
-        throw err;
+        return { ok: false, error: err };
       }
 
       const [row] = await tx<HelperDeviceRow[]>`
@@ -326,12 +334,12 @@ export class DevicePairingService {
       if (!row) {
         const err = new ApiError(404, 'not_found', 'Device not found');
         await this.storeIdempotentError(tx, idempotencyKey, method, err, now);
-        throw err;
+        return { ok: false, error: err };
       }
       if (row.revoked_at !== null) {
         const err = new ApiError(409, 'already_revoked', 'This device is already revoked');
         await this.storeIdempotentError(tx, idempotencyKey, method, err, now);
-        throw err;
+        return { ok: false, error: err };
       }
 
       const [updated] = await tx<HelperDeviceRow[]>`
@@ -355,8 +363,11 @@ export class DevicePairingService {
         INSERT INTO idempotency_keys (tenant_id, key, ok, response, created_at)
         VALUES (${this.tenantId}, ${idempotencyKey}, true, ${tx.json(envelope as never)}, ${now})
       `;
-      return device;
+      return { ok: true, value: device };
     });
+
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
   }
 
   /**
@@ -370,6 +381,9 @@ export class DevicePairingService {
     const now = this.now();
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      // Lock audit_heads BEFORE action_proposals to match ServerApi's lock order and prevent 40P01 deadlocks.
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
+
       const [proposal] = await tx<{
         id: string;
         action_type: string;
@@ -446,6 +460,7 @@ export class DevicePairingService {
   /**
    * Atomically claims the oldest queued (or lease-expired) job for the authenticated helper.
    * Uses FOR UPDATE SKIP LOCKED so concurrent helpers never receive the same job.
+   * Halts all job hand-outs while the tenant's kill switch is ON.
    */
   async claimNextJob(deviceId: string): Promise<HelperJob | null> {
     if (!UUID.test(deviceId)) {
@@ -460,6 +475,13 @@ export class DevicePairingService {
       `;
       if (!device) {
         throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is no longer paired');
+      }
+
+      const [ks] = await tx<{ is_on: boolean }[]>`
+        SELECT is_on FROM kill_switches WHERE tenant_id = ${this.tenantId}
+      `;
+      if (ks?.is_on === true) {
+        return null;
       }
 
       const [candidate] = await tx<{ id: string }[]>`

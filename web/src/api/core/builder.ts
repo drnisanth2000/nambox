@@ -1,9 +1,22 @@
 import type {
-  FacetChange, FacetDef, Fields, IntentItem, Proposal, ProposalIntent, ProposalItem, ProposalOrigin,
-} from '../contract';
-import { ApiError } from '../errors';
-import { canonicalJson, contentHash } from '../hash';
-import { newId, type Store } from './store';
+  FacetChange, FacetDef, Fields, IntentItem, Proposal, ProposalIntent, ProposalItem, ProposalOrigin, Registry,
+  Version,
+} from '../contract.js';
+import { ApiError } from '../errors.js';
+import { canonicalJson, contentHash } from '../hash.js';
+
+/**
+ * What the builder reads from a backend: the registry, records and versions by id, and new ids.
+ * Synchronous, so a server loads what an intent names before it builds (A3).
+ */
+export interface BuildContext {
+  registry: Registry;
+  record(id: string): { id: string; kind: string; current_version_id: string } | undefined;
+  version(id: string): Version | undefined;
+  newId(prefix: string): string;
+  /** The backend's content hash; the stand-in's five-key hash when left out. PROVISIONAL: 11.1 settles it. */
+  contentHash?: (item: { record_id: string; kind: string; fields: Fields; body: string; trashed: boolean }) => Promise<string>;
+}
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -14,8 +27,8 @@ function windowMs(origin: ProposalOrigin): number {
   return 7 * DAY;
 }
 
-function checkFacet(store: Store, kind: string, key: string): void {
-  const def = store.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
+function checkFacet(ctx: BuildContext, kind: string, key: string): void {
+  const def = ctx.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
   if (!def) throw new ApiError(422, 'unknown_facet', 'There is no such field', { facet: key });
 }
 
@@ -62,8 +75,8 @@ function valueFits(def: FacetDef, value: unknown): boolean {
   }
 }
 
-function checkValue(store: Store, kind: string, key: string, value: unknown): void {
-  const def = store.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
+function checkValue(ctx: BuildContext, kind: string, key: string, value: unknown): void {
+  const def = ctx.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
   if (def && !valueFits(def, value)) {
     // PROVISIONAL: invalid_value, 11.6 names no code for a value its facet cannot take
     throw new ApiError(422, 'invalid_value', `${def.label} has a value it cannot take`, { facet: key });
@@ -84,7 +97,7 @@ function changeShape(intent: IntentItem): string {
   });
 }
 
-async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem> {
+async function buildItem(ctx: BuildContext, intent: IntentItem): Promise<ProposalItem> {
   const set = intent.set ?? {};
   const unset = intent.unset ?? [];
 
@@ -100,15 +113,15 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
     // PROVISIONAL: missing_kind, 11.8 names no code for a create without a kind
     if (!intent.kind) throw new ApiError(422, 'missing_kind', 'A new record needs a kind');
     // PROVISIONAL: unknown_kind, 11.8 names no code for a create of a kind the registry lacks
-    if (!store.registry.kinds.some((k) => k.key === intent.kind)) {
+    if (!ctx.registry.kinds.some((k) => k.key === intent.kind)) {
       throw new ApiError(422, 'unknown_kind', 'There is no such kind of record', { kind: intent.kind });
     }
     kind = intent.kind;
-    recordId = newId(store, kind);
+    recordId = ctx.newId(kind);
   } else {
-    const rec = store.records.get(intent.record_id);
+    const rec = ctx.record(intent.record_id);
     if (!rec) throw new ApiError(404, 'not_found', 'No such record');
-    const base = intent.base_version_id ? store.versions.get(intent.base_version_id) : undefined;
+    const base = intent.base_version_id ? ctx.version(intent.base_version_id) : undefined;
     if (!base || base.record_id !== rec.id) {
       throw new ApiError(404, 'not_found', 'No such version of this record');
     }
@@ -120,7 +133,7 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
     baseVersionId = base.id;
     baseHash = base.content_hash;
     if (rec.current_version_id !== base.id) {
-      const cur = store.versions.get(rec.current_version_id)!;
+      const cur = ctx.version(rec.current_version_id)!;
       throw new ApiError(409, 'record_moved', 'This record has a newer version', {
         record_id: rec.id, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
       });
@@ -139,13 +152,13 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
       throw new ApiError(422, 'conflicting_change', 'A field cannot be set and cleared at once', { facet: key });
     }
   }
-  for (const key of [...Object.keys(set), ...unset]) checkFacet(store, kind, key);
-  for (const [key, value] of Object.entries(set)) checkValue(store, kind, key, value);
+  for (const key of [...Object.keys(set), ...unset]) checkFacet(ctx, kind, key);
+  for (const [key, value] of Object.entries(set)) checkValue(ctx, kind, key, value);
 
   const fields: Fields = { ...baseFields, ...structuredClone(set) };
   for (const key of unset) delete fields[key];
   // PROVISIONAL: missing_required, 11.6 says a record cannot be saved without a required facet
-  for (const def of store.registry.facets) {
+  for (const def of ctx.registry.facets) {
     if (def.required && def.applies_to.includes(kind) && isEmpty(fields[def.key])) {
       throw new ApiError(422, 'missing_required', `${def.label} is required`, { facet: def.key });
     }
@@ -162,10 +175,10 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
   if (body !== baseBody) changes.push({ facet: 'body', old: baseBody, new: body });
   if (trashed !== baseTrashed) changes.push({ facet: 'trashed', old: baseTrashed, new: trashed });
 
-  const hash = await contentHash({ record_id: recordId, kind, fields, body, trashed });
+  const hash = await (ctx.contentHash ?? contentHash)({ record_id: recordId, kind, fields, body, trashed });
   if (baseVersionId !== null) {
     // The hash was awaited: the record may have moved meanwhile.
-    const cur = store.versions.get(store.records.get(recordId)?.current_version_id ?? '');
+    const cur = ctx.version(ctx.record(recordId)?.current_version_id ?? '');
     if (cur && cur.id !== baseVersionId) {
       throw new ApiError(409, 'record_moved', 'This record has a newer version', {
         record_id: recordId, current: { current_version_id: cur.id, current_content_hash: cur.content_hash },
@@ -182,13 +195,13 @@ async function buildItem(store: Store, intent: IntentItem): Promise<ProposalItem
 }
 
 /** The five steps of 11.10, minus encryption: resolve, merge, validate, hash, set expiry. Stores nothing. */
-export async function buildProposal(store: Store, intent: ProposalIntent, now: Date): Promise<Proposal> {
+export async function buildProposal(ctx: BuildContext, intent: ProposalIntent, now: Date): Promise<Proposal> {
   // PROVISIONAL: empty_proposal, 11.8 names no code for a proposal with no items
   if (intent.items.length === 0) throw new ApiError(422, 'empty_proposal', 'A proposal needs at least one item');
   const items: ProposalItem[] = [];
   const seen = new Set<string>();
   for (const item of intent.items) {
-    const built = await buildItem(store, item);
+    const built = await buildItem(ctx, item);
     if (seen.has(built.record_id)) {
       throw new ApiError(422, 'duplicate_item', 'A proposal may change a record only once', { record_id: built.record_id });
     }
@@ -201,7 +214,7 @@ export async function buildProposal(store: Store, intent: ProposalIntent, now: D
     throw new ApiError(422, 'mixed_change_shapes', 'Items in one proposal must make the same change');
   }
   return {
-    id: newId(store, 'proposal'), state: 'pending', origin: intent.origin,
+    id: ctx.newId('proposal'), state: 'pending', origin: intent.origin,
     on_behalf_of: intent.on_behalf_of ?? null, rationale: intent.rationale,
     expires_at: new Date(now.getTime() + windowMs(intent.origin)).toISOString(),
     created_at: now.toISOString(), decided_at: null, items, owner_note: null,

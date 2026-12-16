@@ -1,5 +1,5 @@
 // PROVISIONAL: close to JCS, not JCS; the server owns canonicalisation (11.1)
-import type { ActionType, Fields } from './contract';
+import type { ActionType, Fields } from './contract.js';
 
 /** Sorted object keys at every depth, arrays in given order, no whitespace. */
 export function canonicalJson(v: unknown): string {

@@ -285,7 +285,36 @@ describe('A5: Passkey login & sessions', () => {
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie1 } })).status).toBe(401);
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie2 } })).status).toBe(200);
 
-    // 7. Revoking the passkey device invalidates cookie2 immediately -> 401 (and is idempotent).
+    // 7. Revoking the sole active passkey is refused (409 last_passkey) to prevent permanent lockout.
+    const soleRevokeRes = await webApp.request(`/api/v1/devices/${regBody.device.id}/revoke`, {
+      method: 'POST',
+      headers: { ...JSON_POST_HEADERS, cookie: cookie2, 'idempotency-key': 'revoke-sole' },
+      body: '{}',
+    });
+    expect(soleRevokeRes.status).toBe(409);
+    expect(await soleRevokeRes.json()).toMatchObject({ code: 'invalid_params' });
+
+    // Register a second backup passkey while authenticated, then revoke the first passkey -> 200.
+    const backupAuth = new SimulatedAuthenticator();
+    const reg2OptsRes = await webApp.request('/api/v1/auth/register/options', {
+      method: 'POST',
+      headers: { ...JSON_POST_HEADERS, cookie: cookie2 },
+      body: '{}',
+    });
+    expect(reg2OptsRes.status).toBe(200);
+    const reg2Opts = await reg2OptsRes.json() as { challengeId: string; options: { challenge: string } };
+    const reg2VerifyRes = await webApp.request('/api/v1/auth/register/verify', {
+      method: 'POST',
+      headers: { ...JSON_POST_HEADERS, cookie: cookie2 },
+      body: JSON.stringify({
+        challengeId: reg2Opts.challengeId,
+        response: backupAuth.register(reg2Opts.options.challenge),
+        deviceName: 'Backup Phone',
+      }),
+    });
+    expect(reg2VerifyRes.status).toBe(200);
+    const cookie3 = extractCookiePair(reg2VerifyRes);
+
     const revokeRes = await webApp.request(`/api/v1/devices/${regBody.device.id}/revoke`, {
       method: 'POST',
       headers: { ...JSON_POST_HEADERS, cookie: cookie2, 'idempotency-key': 'revoke-1' },
@@ -294,10 +323,11 @@ describe('A5: Passkey login & sessions', () => {
     expect(revokeRes.status).toBe(200);
     expect(await revokeRes.json()).toMatchObject({ id: regBody.device.id, revoked_at: expect.any(String) });
 
-    // Revoked device's session now gets 401 immediately.
+    // Revoked device's session now gets 401 immediately, while the backup device's session still works.
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie2 } })).status).toBe(401);
+    expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie3 } })).status).toBe(200);
 
-    // 8. Revoking the sole passkey MUST NOT re-open unauthenticated first-passkey bootstrap.
+    // 8. Unauthenticated registration remains permanently closed.
     const statusAfterRevoke = await webApp.request('/api/v1/auth/status');
     expect(await statusAfterRevoke.json()).toMatchObject({ authenticated: false, has_passkeys: true });
     const rebootstrapOpts = await webApp.request('/api/v1/auth/register/options', {
@@ -381,5 +411,33 @@ describe('A5: Passkey login & sessions', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.token_hash).not.toBe(reg.sessionToken);
     expect(rows[0]!.token_hash).toHaveLength(64); // SHA-256 hex
+  });
+
+  it('prunes expired/used challenges and caps pending challenges with 429 rate_limited', async () => {
+    const tenant = await newTenant();
+    let nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: tenant,
+      rpID: RP_ID,
+      expectedOrigin: ORIGIN,
+      challengeTtlMs: 60_000,
+      maxPendingChallenges: 2,
+      now: () => new Date(nowMs),
+    });
+
+    await auth.beginRegistration({ rawSessionToken: null });
+    await auth.beginRegistration({ rawSessionToken: null });
+    await expect(auth.beginRegistration({ rawSessionToken: null })).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+    });
+
+    // Advance past challenge TTL: expired rows are pruned and new challenges succeed.
+    nowMs += 61_000;
+    await auth.beginRegistration({ rawSessionToken: null });
+    const remaining = await withTenant(appSql, tenant, (tx) => tx<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM auth_challenges`);
+    expect(remaining[0]!.n).toBe(1);
   });
 });

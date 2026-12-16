@@ -21,6 +21,7 @@ import { withTenant } from '../db/tenant.js';
 
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_MAX_PENDING_CHALLENGES = 32;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DEVICE_NAME_LEN = 120;
 
@@ -34,6 +35,8 @@ export interface AuthServiceOptions {
   userName?: string;
   sessionTtlMs?: number;
   challengeTtlMs?: number;
+  /** Maximum active unexpired challenges per tenant before returning 429 rate_limited. Defaults to 32. */
+  maxPendingChallenges?: number;
   now?: () => Date;
 }
 
@@ -96,10 +99,14 @@ function cleanDeviceName(raw: unknown): string {
 }
 
 export class AuthError extends Error {
-  readonly status: 400 | 401 | 404;
-  readonly code: 'unauthenticated' | 'invalid_params' | 'not_found';
+  readonly status: 400 | 401 | 404 | 429;
+  readonly code: 'unauthenticated' | 'invalid_params' | 'not_found' | 'rate_limited';
 
-  constructor(status: 400 | 401 | 404, code: 'unauthenticated' | 'invalid_params' | 'not_found', message: string) {
+  constructor(
+    status: 400 | 401 | 404 | 429,
+    code: 'unauthenticated' | 'invalid_params' | 'not_found' | 'rate_limited',
+    message: string,
+  ) {
     super(message);
     this.name = 'AuthError';
     this.status = status;
@@ -122,6 +129,7 @@ export class AuthService {
   private readonly userName: string;
   private readonly sessionTtlMs: number;
   private readonly challengeTtlMs: number;
+  private readonly maxPendingChallenges: number;
   private readonly now: () => Date;
 
   constructor(private readonly o: AuthServiceOptions) {
@@ -134,11 +142,15 @@ export class AuthService {
     this.userName = o.userName ?? 'owner';
     this.sessionTtlMs = o.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.challengeTtlMs = o.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS;
+    this.maxPendingChallenges = o.maxPendingChallenges ?? DEFAULT_MAX_PENDING_CHALLENGES;
     if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs <= 0) {
       throw new RangeError('sessionTtlMs must be a finite positive number');
     }
     if (!Number.isFinite(this.challengeTtlMs) || this.challengeTtlMs <= 0) {
       throw new RangeError('challengeTtlMs must be a finite positive number');
+    }
+    if (!Number.isInteger(this.maxPendingChallenges) || this.maxPendingChallenges <= 0) {
+      throw new RangeError('maxPendingChallenges must be a positive integer');
     }
     this.now = o.now ?? (() => new Date());
   }
@@ -204,11 +216,7 @@ export class AuthService {
       });
 
       const now = this.now();
-      const challengeId = uuidv7();
-      const expiresAt = new Date(now.getTime() + this.challengeTtlMs);
-      await tx`
-        INSERT INTO auth_challenges (id, tenant_id, kind, challenge, expires_at, created_at)
-        VALUES (${challengeId}, ${this.o.tenantId}, 'register', ${options.challenge}, ${expiresAt}, ${now})`;
+      const challengeId = await this._insertChallengeTx(tx, 'register', options.challenge, now);
       return { challengeId, options };
     });
   }
@@ -344,11 +352,7 @@ export class AuthService {
       });
 
       const now = this.now();
-      const challengeId = uuidv7();
-      const expiresAt = new Date(now.getTime() + this.challengeTtlMs);
-      await tx`
-        INSERT INTO auth_challenges (id, tenant_id, kind, challenge, expires_at, created_at)
-        VALUES (${challengeId}, ${this.o.tenantId}, 'authenticate', ${options.challenge}, ${expiresAt}, ${now})`;
+      const challengeId = await this._insertChallengeTx(tx, 'authenticate', options.challenge, now);
       return { challengeId, options };
     });
   }
@@ -492,6 +496,7 @@ export class AuthService {
       try {
         if (!UUID.test(id)) throw new ApiError(404, 'not_found', 'Device not found');
         const now = this.now();
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
         const [passkey] = await tx<PasskeyRow[]>`
           SELECT id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at, revoked_at
           FROM auth_passkeys
@@ -500,6 +505,15 @@ export class AuthService {
         if (!passkey) throw new ApiError(404, 'not_found', 'Device not found');
         if (passkey.revoked_at) {
           throw new ApiError(409, 'already_revoked', 'This device was already revoked');
+        }
+        const [activeCount] = await tx<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM auth_passkeys WHERE revoked_at IS NULL`;
+        if ((activeCount?.n ?? 0) <= 1) {
+          throw new ApiError(
+            409,
+            'invalid_params',
+            'Cannot revoke your only active passkey — register another device first',
+          );
         }
 
         await tx`UPDATE auth_passkeys SET revoked_at = ${now} WHERE id = ${id}`;
@@ -535,6 +549,29 @@ export class AuthService {
 
     if (outcome.ok) return outcome.value;
     throw new ApiError(outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
+  }
+
+  private async _insertChallengeTx(
+    tx: TransactionSql,
+    kind: 'register' | 'authenticate',
+    challenge: string,
+    now: Date,
+  ): Promise<string> {
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_challenges`}, 0))`;
+    await tx`DELETE FROM auth_challenges WHERE expires_at <= ${now} OR used_at IS NOT NULL`;
+    const [pending] = await tx<{ n: number }[]>`
+      SELECT count(*)::int AS n
+      FROM auth_challenges
+      WHERE used_at IS NULL AND expires_at > ${now}`;
+    if ((pending?.n ?? 0) >= this.maxPendingChallenges) {
+      throw new AuthError(429, 'rate_limited', 'Too many pending sign-in challenges; try again shortly');
+    }
+    const challengeId = uuidv7();
+    const expiresAt = new Date(now.getTime() + this.challengeTtlMs);
+    await tx`
+      INSERT INTO auth_challenges (id, tenant_id, kind, challenge, expires_at, created_at)
+      VALUES (${challengeId}, ${this.o.tenantId}, ${kind}, ${challenge}, ${expiresAt}, ${now})`;
+    return challengeId;
   }
 
   private async _createSessionTx(

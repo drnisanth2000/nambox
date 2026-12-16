@@ -181,5 +181,25 @@ describe('ai/leak: review fixes', () => {
     expect(checkLeak(clean('Regards, R a m'), ctx)).toEqual({ ok: false, hits: ['name'] });
     expect(checkLeak(clean('The program is ready'), ctx)).toEqual({ ok: true });
   });
+
+  it('catches adjacent space-grouped phone numbers and multiline Aadhaar/phone within a field without merging separate fields', () => {
+    const emptyCtx = { names: [], addresses: [], strict: false };
+    // Adjacent space-separated phones must still report phone in non-strict mode.
+    const adjacent = checkLeak({ text: 'Call 98765 43210 91234 56789' }, emptyCtx);
+    expect(adjacent.ok).toBe(false);
+    if (!adjacent.ok) expect(adjacent.hits).toContain('phone');
+
+    // Multiline Aadhaar and phone within one field must be caught.
+    const multiAadhaar = checkLeak({ text: '2345\n6789\n0124' }, { names: [], addresses: [], strict: true });
+    expect(multiAadhaar.ok).toBe(false);
+    if (!multiAadhaar.ok) expect(multiAadhaar.hits).toContain('aadhaar');
+
+    const multiPhone = checkLeak({ text: '98765\n43210' }, emptyCtx);
+    expect(multiPhone.ok).toBe(false);
+    if (!multiPhone.ok) expect(multiPhone.hits).toContain('phone');
+
+    // Separate fields with short digit groups must NOT merge into an Aadhaar/phone.
+    expect(checkLeak({ a: '2345', b: '6789', c: '0124' }, emptyCtx)).toEqual({ ok: true });
+  });
 });
 

@@ -149,12 +149,14 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
         && a.params.after_action_id === job.action_proposal_id,
     );
 
+    const filedMailId = typeof job.params.mail_id === 'string' ? job.params.mail_id : null;
     const seenDeleteIds = new Set<string>();
     for (const del of waitingDeletes) {
       if (seenDeleteIds.has(del.id)) continue;
       seenDeleteIds.add(del.id);
+      if ((await records.getKillSwitch()).on) break;
       const mailId = typeof del.params.mail_id === 'string' ? del.params.mail_id : null;
-      if (mailId && opts.executeMailDelete) {
+      if (mailId && filedMailId && mailId === filedMailId && opts.executeMailDelete) {
         try {
           await opts.executeMailDelete(mailId, del);
           deletedMailIds.push(mailId);

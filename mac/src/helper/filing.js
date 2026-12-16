@@ -113,6 +113,10 @@ function splitPdfName(fileName) {
 async function ensureSafeDirectoryUnderRoot(rootDir, folder) {
   const safeRel = normalizeFilingFolder(folder);
   const realRoot = await fs.realpath(path.resolve(rootDir));
+  const rootSegs = realRoot.split(path.sep).map((s) => s.toLowerCase());
+  if (rootSegs.includes('downloads') || rootSegs.includes('desktop')) {
+    throw new Error('Filing root must not be inside Downloads or Desktop');
+  }
   let current = realRoot;
 
   for (const seg of safeRel.split('/')) {
@@ -325,9 +329,22 @@ export function createPdfFilingHandler(deps) {
 
     // Read back the written file from disk and verify its SHA-256 hash.
     const expectedDiskHash = sha256Hex(bytesToSave);
-    const diskBytes = deps.readBackFile
-      ? await deps.readBackFile(finalPath)
-      : await defaultSafeReadBack(finalPath, ino, dev);
+    let diskBytes;
+    try {
+      diskBytes = deps.readBackFile
+        ? await deps.readBackFile(finalPath)
+        : await defaultSafeReadBack(finalPath, ino, dev);
+    } catch {
+      const currentStat = await fs.lstat(finalPath).catch(() => null);
+      if (currentStat && currentStat.ino === ino && currentStat.dev === dev) {
+        await fs.unlink(finalPath).catch(() => {});
+      }
+      return {
+        ok: false,
+        error: 'Could not verify written PDF on disk; partial file removed',
+        receipt: { saved: false, stage: 'disk_verify' },
+      };
+    }
     const actualDiskHash = sha256Hex(diskBytes);
     if (actualDiskHash !== expectedDiskHash) {
       const currentStat = await fs.lstat(finalPath).catch(() => null);

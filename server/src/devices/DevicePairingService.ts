@@ -206,7 +206,7 @@ export class DevicePairingService {
         actorKind: 'owner',
         action: 'device.pair_code_created',
         outcome: 'committed',
-        detail: { pairing_code_id: id, device_name: deviceName, expires_at: expiresAt.toISOString() },
+        detail: { contract: true, pairing_code_id: id, device_name: deviceName, expires_at: expiresAt.toISOString() },
       });
     });
 
@@ -250,7 +250,7 @@ export class DevicePairingService {
         actorKind: 'system',
         action: 'device.paired',
         outcome: 'committed',
-        detail: { device_id: deviceId, device_name: name, pairing_code_id: consumed.id },
+        detail: { contract: true, device_id: deviceId, device_name: name, pairing_code_id: consumed.id },
       });
 
       return { device: toDevice(deviceRow!), device_token: deviceToken };
@@ -361,7 +361,7 @@ export class DevicePairingService {
         actorKind: 'owner',
         action: 'device.revoked',
         outcome: 'committed',
-        detail: { device_id: id, device_name: device.name },
+        detail: { contract: true, device_id: id, device_name: device.name },
       });
 
       const envelope: IdempotencyEnvelope = { method, value: device };
@@ -452,7 +452,7 @@ export class DevicePairingService {
         actorKind: 'system',
         action: 'helper.job_queued',
         outcome: 'committed',
-        detail: {
+        detail: { contract: true,
           job_id: jobId,
           action_proposal_id: actionProposalId,
           action_type: proposal.action_type,
@@ -518,7 +518,7 @@ export class DevicePairingService {
         actorKind: 'system',
         action: 'helper.job_claimed',
         outcome: 'committed',
-        detail: {
+        detail: { contract: true,
           job_id: candidate.id,
           action_proposal_id: claimed!.action_proposal_id,
           device_id: deviceId,
@@ -593,7 +593,7 @@ export class DevicePairingService {
         action: result.ok ? 'helper.job_succeeded' : 'helper.job_failed',
         outcome: result.ok ? 'committed' : 'failed',
         ...(receipt !== null ? { receipt: receipt as Json } : {}),
-        detail: {
+        detail: { contract: true,
           job_id: jobId,
           action_proposal_id: updated.action_proposal_id,
           device_id: deviceId,

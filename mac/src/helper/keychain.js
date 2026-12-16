@@ -22,13 +22,22 @@ function isNotFoundError(err) {
   return stderr.includes('could not be found in the keychain');
 }
 
+const SECURITY_TIMEOUT_MS = 10_000;
+
 function defaultRunSecurity(file, args, stdinText) {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const finishResolve = (val) => { if (!settled) { settled = true; resolve(val); } };
-    const finishReject = (err) => { if (!settled) { settled = true; reject(err); } };
+    let timer = null;
+    const finishResolve = (val) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); resolve(val); } };
+    const finishReject = (err) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); reject(err); } };
 
     const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      const err = new Error('Keychain command timed out');
+      err.code = 'ETIMEDOUT';
+      finishReject(err);
+    }, SECURITY_TIMEOUT_MS);
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');

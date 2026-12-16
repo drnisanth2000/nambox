@@ -57,6 +57,7 @@ export class HelperClient {
     this.handler = opts.handler;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.pollIntervalMs = pollIntervalMs;
+    this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.timer = null;
     this.running = false;
@@ -129,6 +130,7 @@ export class HelperClient {
       method: 'POST',
       headers: buildHeaders(creds),
       body: '{}',
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     if (claimRes.status === 401 || claimRes.status === 403) {

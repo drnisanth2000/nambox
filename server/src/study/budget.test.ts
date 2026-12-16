@@ -152,4 +152,86 @@ describe('AI budgets (C8)', () => {
     expect(ranStudy).toEqual([]);
     expect(drain2.deviations).toMatchObject([{ mail_id: 's-late', reason: 'study_window_ended' }]);
   });
+
+  it('validates costUsd/amounts, prevents concurrent overspend, drains safely on error/re-pause, enforces idempotency, guards clock/float edge cases, and serves HTTP via createApp', async () => {
+    const tenant = await newTenant();
+    let clock = new Date('2027-03-15T10:00:00Z');
+    const service = new BudgetService({ sql: app, tenantId: tenant, now: () => clock });
+
+    // Negative / NaN / Infinity costUsd rejected 422.
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(service.trySpend({ budget: 'ordinary', costUsd: bad, mailId: 'bad', model: 'm' }))
+        .rejects.toMatchObject({ status: 422 });
+    }
+    // Micro-rounded zero limit rejected 422.
+    await expect(service.changeBudgetLimit('ordinary', 0.0000001, 'lim-tiny'))
+      .rejects.toMatchObject({ status: 422 });
+
+    // Float-safe isWarning: 0.7 * 0.8 = 0.5599999999999999 vs 0.56.
+    expect(service.isWarning({ limit_usd: 0.7, spent_usd: 0.56, warn_at: 0.8, paused: false })).toBe(true);
+    expect(service.isWarning({ limit_usd: 0.7, spent_usd: 0.559999, warn_at: 0.8, paused: false })).toBe(false);
+
+    // Concurrent trySpend calls cannot exceed limit_usd ($50).
+    const [c1, c2] = await Promise.all([
+      service.trySpend({ budget: 'ordinary', costUsd: 35, mailId: 'conc-1', model: 'm' }),
+      service.trySpend({ budget: 'ordinary', costUsd: 35, mailId: 'conc-2', model: 'm' }),
+    ]);
+    expect([c1.allowed, c2.allowed].sort()).toEqual([false, true]);
+    expect((await service.getBudgets()).ordinary.spent_usd).toBe(35);
+
+    // Backward clock jump does NOT reset spent_usd.
+    clock = new Date('2027-02-01T00:00:00Z');
+    expect((await service.getBudgets()).ordinary.spent_usd).toBe(35);
+    clock = new Date('2027-03-15T10:05:00Z');
+
+    // Ambiguous answer rejected 422.
+    await expect(service.answerBudgetQuestion(
+      'ordinary',
+      { spend_more_usd: 10, pause_until_next_month: true } as never,
+      'ambig-1',
+    )).rejects.toMatchObject({ status: 422 });
+
+    // Idempotent spend_more_usd via HTTP + createApp wiring.
+    const { createApp } = await import('../app.js');
+    const webApp = createApp({ budgets: service });
+    const getRes = await webApp.request('/api/v1/budgets');
+    expect(getRes.status).toBe(200);
+
+    const ans1 = await webApp.request('/api/v1/budgets/ordinary/answer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin', 'idempotency-key': 'more-1' },
+      body: JSON.stringify({ spend_more_usd: 25 }),
+    });
+    const ans2 = await webApp.request('/api/v1/budgets/ordinary/answer', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin', 'idempotency-key': 'more-1' },
+      body: JSON.stringify({ spend_more_usd: 25 }),
+    });
+    expect(ans1.status).toBe(200);
+    expect(ans2.status).toBe(200);
+    // Limit increased once ($50 + $25 = $75), not twice!
+    expect((await ans2.json() as { ordinary: { limit_usd: number; paused: boolean } }).ordinary).toMatchObject({
+      limit_usd: 75,
+      paused: false,
+    });
+
+    // Lowering limit below spent_usd ($35) pauses the budget.
+    const limRes = await webApp.request('/api/v1/budgets/ordinary/limit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin', 'idempotency-key': 'lim-low' },
+      body: JSON.stringify({ limit_usd: 30 }),
+    });
+    expect(limRes.status).toBe(200);
+    expect((await limRes.json() as { ordinary: { paused: boolean } }).ordinary.paused).toBe(true);
+
+    // drainPausedCalls preserves failed calls in queue and stops when budget re-pauses.
+    await service.changeBudgetLimit('ordinary', 100, 'lim-100');
+    await expect(service.drainPausedCalls(async () => {
+      throw new Error('transient provider outage');
+    })).rejects.toThrow(/transient provider outage/);
+    expect(await service.listQueuedCalls()).toHaveLength(1);
+    const drained = await service.drainPausedCalls(async () => {});
+    expect(drained.ran).toHaveLength(1);
+    expect(await service.listQueuedCalls()).toHaveLength(0);
+  });
 });

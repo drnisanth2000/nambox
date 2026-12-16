@@ -7,7 +7,7 @@
 // - A study call still unsent when the study window ends is a protocol deviation, like a declined one.
 import type { Sql, TransactionSql } from 'postgres';
 import type { Budget, BudgetAnswer, BudgetName, BudgetQuestion, Budgets } from '../../../web/src/api/contract.js';
-import { ApiError } from '../../../web/src/api/errors.js';
+import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/errors.js';
 import type { BudgetGate } from '../ai/ask/ask.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import { changeRecord, createRecord, type VersionContent } from '../db/records.js';
@@ -18,6 +18,19 @@ export const BUDGET_WARN_AT = 0.8;
 
 const STATE_KIND = 'ai_budget_state';
 const SYSTEM = { id: null, kind: 'system' } as const;
+
+interface StoredError {
+  status: ApiError['status'];
+  code: ApiError['code'];
+  message: string;
+  extra: Record<string, unknown>;
+}
+
+interface IdempotencyEnvelope {
+  method: string;
+  value?: Budgets;
+  error?: StoredError;
+}
 
 export interface QueuedAiCall {
   id: string;
@@ -101,28 +114,42 @@ export class BudgetService {
       const row = await this.load(tx);
       const raw = row?.fields ?? defaultState(monthKey(this.now()));
       const rolled = this.applyMonthRollover(raw);
-      if (row && rolled.changed) await this.save(tx, row, rolled.fields, 'budget.rollover', SYSTEM);
+      if (row && rolled.changed) {
+        const locked = await this.load(tx, true);
+        if (locked) {
+          const lockedRolled = this.applyMonthRollover(locked.fields);
+          if (lockedRolled.changed) {
+            await this.save(tx, locked, lockedRolled.fields, 'budget.rollover', SYSTEM);
+          }
+          return toContract(lockedRolled.fields);
+        }
+      }
       return toContract(rolled.fields);
     });
   }
 
   /** Returns whether a budget has reached its 80% warning threshold. */
   isWarning(b: Budget): boolean {
-    return b.spent_usd >= b.limit_usd * b.warn_at;
+    return b.spent_usd >= roundUsd(b.limit_usd * b.warn_at);
   }
 
-  /** Changes a budget's monthly limit (must be > 0). */
-  async changeBudgetLimit(budget: BudgetName, limitUsd: number, _idempotencyKey: string): Promise<Budgets> {
-    assertBudgetName(budget);
-    if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || limitUsd <= 0) {
-      throw new ApiError(422, 'invalid_params', 'Budget limit must be greater than zero');
-    }
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+  /** Changes a budget's monthly limit (must be > 0 after micro-USD rounding). */
+  async changeBudgetLimit(budget: BudgetName, limitUsd: number, idempotencyKey: string): Promise<Budgets> {
+    return this._idempotent(idempotencyKey, 'changeBudgetLimit', async (tx) => {
+      assertBudgetName(budget);
+      if (typeof limitUsd !== 'number' || !Number.isFinite(limitUsd) || roundUsd(limitUsd) <= 0) {
+        throw new ApiError(422, 'invalid_params', 'Budget limit must be greater than zero');
+      }
       const row = await this.load(tx, true);
       const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now()))).fields;
       const target = fields[budget];
       target.limit_usd = roundUsd(limitUsd);
-      if (target.spent_usd < target.limit_usd && target.declined_until_month !== fields.month) {
+      if (target.spent_usd >= target.limit_usd) {
+        target.paused = true;
+        if (target.declined_until_month !== fields.month && !fields.questions.some((q) => q.budget === budget)) {
+          fields.questions.push({ budget, asked_at: this.now().toISOString() });
+        }
+      } else if (target.declined_until_month !== fields.month) {
         target.paused = false;
         fields.questions = fields.questions.filter((q) => q.budget !== budget);
       }
@@ -132,9 +159,17 @@ export class BudgetService {
   }
 
   /** Answers an open Today budget question (spend_more_usd or pause_until_next_month). */
-  async answerBudgetQuestion(budget: BudgetName, answer: BudgetAnswer, _idempotencyKey: string): Promise<Budgets> {
-    assertBudgetName(budget);
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+  async answerBudgetQuestion(budget: BudgetName, answer: BudgetAnswer, idempotencyKey: string): Promise<Budgets> {
+    return this._idempotent(idempotencyKey, 'answerBudgetQuestion', async (tx) => {
+      assertBudgetName(budget);
+      if (answer === null || typeof answer !== 'object' || Array.isArray(answer)) {
+        throw new ApiError(422, 'invalid_params', 'Invalid budget answer');
+      }
+      const keys = Object.keys(answer as unknown as Record<string, unknown>);
+      if (keys.length !== 1) {
+        throw new ApiError(422, 'invalid_params', 'Provide exactly one budget answer option');
+      }
+
       const row = await this.load(tx, true);
       const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now()))).fields;
       const hasQuestion = fields.questions.some((q) => q.budget === budget);
@@ -144,14 +179,19 @@ export class BudgetService {
 
       const target = fields[budget];
       const nowIso = this.now().toISOString();
-      if ('spend_more_usd' in answer) {
-        if (typeof answer.spend_more_usd !== 'number' || !Number.isFinite(answer.spend_more_usd) || answer.spend_more_usd <= 0) {
+      if (keys[0] === 'spend_more_usd' && 'spend_more_usd' in answer) {
+        if (typeof answer.spend_more_usd !== 'number' || !Number.isFinite(answer.spend_more_usd) || roundUsd(answer.spend_more_usd) <= 0) {
           throw new ApiError(422, 'invalid_params', 'Additional budget amount must be greater than zero');
         }
-        target.limit_usd = roundUsd(target.limit_usd + answer.spend_more_usd);
-        target.paused = false;
+        target.limit_usd = roundUsd(target.limit_usd + roundUsd(answer.spend_more_usd));
         target.declined_until_month = null;
-      } else if ('pause_until_next_month' in answer && answer.pause_until_next_month === true) {
+        if (target.spent_usd < target.limit_usd) {
+          target.paused = false;
+          fields.questions = fields.questions.filter((q) => q.budget !== budget);
+        } else {
+          target.paused = true;
+        }
+      } else if (keys[0] === 'pause_until_next_month' && 'pause_until_next_month' in answer && answer.pause_until_next_month === true) {
         target.paused = true;
         target.declined_until_month = fields.month;
         // Skipped study calls become protocol deviations when the study budget is declined.
@@ -171,11 +211,11 @@ export class BudgetService {
           }
           fields.queued_calls = remaining;
         }
+        fields.questions = fields.questions.filter((q) => q.budget !== budget);
       } else {
         throw new ApiError(422, 'invalid_params', 'Invalid budget answer');
       }
 
-      fields.questions = fields.questions.filter((q) => q.budget !== budget);
       await this.save(tx, row, fields, 'budget.answer', { id: this.o.tenantId, kind: 'owner' });
       return toContract(fields);
     });
@@ -195,6 +235,9 @@ export class BudgetService {
     attempt?: number;
   }): Promise<SpendResult> {
     assertBudgetName(input.budget);
+    if (typeof input.costUsd !== 'number' || !Number.isFinite(input.costUsd) || input.costUsd < 0) {
+      throw new ApiError(422, 'invalid_params', 'Cost must be a non-negative finite number');
+    }
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const row = await this.load(tx, true);
       const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now()))).fields;
@@ -247,15 +290,16 @@ export class BudgetService {
   }
 
   /**
-   * Drains queued paused calls in arrival order when their budget is unpaused (e.g. at month start
-   * or after the owner adds budget). Any study call still unsent at or after `studyEnd` is recorded
-   * as a protocol deviation instead of running.
+   * Drains queued paused calls one-by-one in arrival order when their budget is unpaused (e.g. at
+   * month start or after the owner adds budget). Removes each call only after `runCall(call)`
+   * succeeds and stops draining a budget if it re-pauses. Any study call still unsent at or after
+   * `studyEnd` is recorded as a protocol deviation instead of running.
    */
   async drainPausedCalls(runCall: (call: QueuedAiCall) => Promise<void>): Promise<{
     ran: QueuedAiCall[];
     deviations: ProtocolDeviation[];
   }> {
-    const { toRun, newDeviations } = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    const newDeviations = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const row = await this.load(tx, true);
       const rolled = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now())));
       const fields = rolled.fields;
@@ -263,11 +307,8 @@ export class BudgetService {
       const nowIso = now.toISOString();
       const studyEnded = this.o.studyEnd !== undefined && now.getTime() >= this.o.studyEnd.getTime();
 
-      const runnable: QueuedAiCall[] = [];
       const keepQueued: QueuedAiCall[] = [];
       const deviations: ProtocolDeviation[] = [];
-
-      // Arrival order is preserved by queued_calls array order.
       for (const call of fields.queued_calls) {
         if (call.budget === 'study' && studyEnded) {
           const dev: ProtocolDeviation = {
@@ -278,27 +319,51 @@ export class BudgetService {
           };
           fields.protocol_deviations.push(dev);
           deviations.push(dev);
-          continue;
-        }
-        if (!fields[call.budget].paused) {
-          runnable.push(call);
         } else {
           keepQueued.push(call);
         }
       }
 
-      if (runnable.length > 0 || deviations.length > 0 || (row && rolled.changed)) {
+      if (deviations.length > 0 || (row && rolled.changed)) {
         fields.queued_calls = keepQueued;
         await this.save(tx, row, fields, 'budget.drain', SYSTEM);
       }
-      return { toRun: runnable, newDeviations: deviations };
+      return deviations;
     });
 
-    // Execute outside any DB transaction, in strict arrival order.
-    for (const call of toRun) {
-      await runCall(call);
+    const ran: QueuedAiCall[] = [];
+    for (;;) {
+      const nextCall = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        const row = await this.load(tx);
+        if (!row) return null;
+        const fields = row.fields;
+        const now = this.now();
+        const studyEnded = this.o.studyEnd !== undefined && now.getTime() >= this.o.studyEnd.getTime();
+        for (const call of fields.queued_calls) {
+          if (call.budget === 'study' && studyEnded) continue;
+          const b = fields[call.budget];
+          if (!b.paused && b.spent_usd < b.limit_usd) return call;
+        }
+        return null;
+      });
+      if (!nextCall) break;
+
+      await runCall(nextCall);
+      ran.push(nextCall);
+
+      await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        const row = await this.load(tx, true);
+        if (!row) return;
+        const fields = structuredClone(row.fields);
+        const beforeLen = fields.queued_calls.length;
+        fields.queued_calls = fields.queued_calls.filter((c) => c.id !== nextCall.id);
+        if (fields.queued_calls.length !== beforeLen) {
+          await this.save(tx, row, fields, 'budget.drain', SYSTEM);
+        }
+      });
     }
-    return { ran: toRun, deviations: newDeviations };
+
+    return { ran, deviations: newDeviations };
   }
 
   /** Lists recorded protocol deviations (skipped or expired study calls). */
@@ -322,7 +387,7 @@ export class BudgetService {
     return {
       check: async (budget: BudgetName) => {
         const current = await this.getBudgets();
-        if (current[budget].paused) {
+        if (current[budget].paused || current[budget].spent_usd >= current[budget].limit_usd) {
           return { ok: false, reason: `${budget} AI budget is paused` };
         }
         return { ok: true };
@@ -330,10 +395,52 @@ export class BudgetService {
     };
   }
 
+  private async _idempotent(
+    key: string,
+    method: string,
+    run: (tx: TransactionSql) => Promise<Budgets>,
+  ): Promise<Budgets> {
+    checkIdempotencyKey(key);
+    const outcome = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:${key}`}, 0))`;
+      const [seen] = await tx<{ ok: boolean; response: IdempotencyEnvelope }[]>`
+        SELECT ok, response FROM idempotency_keys WHERE key = ${key}`;
+      if (seen && seen.response.method !== method) throw keyReused();
+      if (seen) {
+        return seen.ok
+          ? { ok: true as const, value: seen.response.value! }
+          : { ok: false as const, error: seen.response.error! };
+      }
+
+      try {
+        const value = await run(tx);
+        const envelope: IdempotencyEnvelope = { method, value };
+        await tx`
+          INSERT INTO idempotency_keys (tenant_id, key, ok, response)
+          VALUES (${this.o.tenantId}, ${key}, true, ${JSON.stringify(envelope)}::text::jsonb)`;
+        return { ok: true as const, value };
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        const extra: Record<string, unknown> = {};
+        for (const k of ['facet', 'record_id', 'kind', 'current'] as const) {
+          if (error[k] !== undefined) extra[k] = error[k];
+        }
+        const storedErr: StoredError = { status: error.status, code: error.code, message: error.message, extra };
+        const envelope: IdempotencyEnvelope = { method, error: storedErr };
+        await tx`
+          INSERT INTO idempotency_keys (tenant_id, key, ok, response)
+          VALUES (${this.o.tenantId}, ${key}, false, ${JSON.stringify(envelope)}::text::jsonb)`;
+        return { ok: false as const, error: storedErr };
+      }
+    });
+    if (outcome.ok) return outcome.value;
+    throw new ApiError(outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
+  }
+
   private applyMonthRollover(raw: BudgetStateFields): { fields: BudgetStateFields; changed: boolean } {
     const fields: BudgetStateFields = structuredClone(raw);
     const currentMonth = monthKey(this.now());
-    if (fields.month === currentMonth) return { fields, changed: false };
+    if (currentMonth <= fields.month) return { fields, changed: false };
     fields.month = currentMonth;
     for (const name of ['ordinary', 'study'] as const) {
       fields[name].spent_usd = 0;
@@ -353,7 +460,7 @@ export class BudgetService {
           SELECT r.id AS record_id, v.id AS version_id, v.fields
           FROM records r JOIN record_versions v ON v.id = r.current_version_id
           WHERE r.kind = ${STATE_KIND}
-          FOR UPDATE OF r`
+          FOR NO KEY UPDATE OF r`
       : await tx<StateRow[]>`
           SELECT r.id AS record_id, v.id AS version_id, v.fields
           FROM records r JOIN record_versions v ON v.id = r.current_version_id

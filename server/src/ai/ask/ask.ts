@@ -17,7 +17,7 @@ import {
   assertZeroDataRetention, buildOpenRouterPayload, ZeroDataRetentionRequired,
   type OpenRouterTransport,
 } from './openrouter.js';
-import { buildPromptMessages, type PromptConfig } from './prompt.js';
+import { buildPromptMessages, findUnsafeOpeningHits, type PromptConfig } from './prompt.js';
 import { validateModelAnswer, type AllowedAction } from './schema.js';
 import { AiExchangeStore } from './store.js';
 
@@ -139,13 +139,15 @@ export class AiAsker {
     ];
     const addresses = input.encodeInput.parties.flatMap((p) => p.addresses ?? []);
     const leak = checkLeak(wirePayload, { names, addresses, strict: input.phi });
-    if (!leak.ok) {
+    const openingHits = findUnsafeOpeningHits(input.promptConfig);
+    if (!leak.ok || openingHits.length > 0) {
+      const combinedHits = [...new Set([...(leak.ok ? [] : leak.hits), ...openingHits])];
       await this.o.blockLog.record({
         at: this.now().toISOString(),
         strict: input.phi,
-        hits: leak.hits,
+        hits: combinedHits,
       });
-      return { ok: false, reason: 'leak_blocked', hits: leak.hits };
+      return { ok: false, reason: 'leak_blocked', hits: combinedHits };
     }
 
     // 6. Send to OpenRouter (transport also enforces ZDR).
@@ -155,18 +157,24 @@ export class AiAsker {
       zeroDataRetention: input.zeroDataRetention,
     });
 
-    // 7. Store exact coded request and answer per tenant under RLS (encrypted for patient mail).
-    const sentSerialized = JSON.stringify(messages);
+    // 7. Store exact coded wire request (including model, response_format, provider ZDR) and bounded answer.
+    const MAX_ANSWER_CHARS = 64 * 1024;
+    const oversizedAnswer = response.content.length > MAX_ANSWER_CHARS;
+    const boundedAnswer = oversizedAnswer ? response.content.slice(0, MAX_ANSWER_CHARS) : response.content;
+    const sentSerialized = JSON.stringify(wirePayload);
     const exchangeId = await this.store.save({
       mailId: input.mailId,
       model: input.model,
       sent: sentSerialized,
-      answer: response.content,
+      answer: boundedAnswer,
       phi: input.phi,
     });
+    if (oversizedAnswer) {
+      return { ok: false, reason: 'malformed_answer', exchangeId };
+    }
 
     // 8. Validate closed-question JSON schema.
-    const validated = validateModelAnswer(response.content, input.promptConfig.workspaceTags);
+    const validated = validateModelAnswer(boundedAnswer, input.promptConfig.workspaceTags);
     if (!validated.ok) {
       return { ok: false, reason: 'malformed_answer', exchangeId };
     }

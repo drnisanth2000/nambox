@@ -20,6 +20,32 @@ export interface ChatMessage {
 
 export const ALLOWED_ACTIONS = ['keep', 'archive', 'reply', 'trash'] as const;
 
+const RULE_EMAIL_RE = /\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b/;
+const RULE_PROPER_NAME_RE = /\b[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}\b/g;
+const RULE_SAFE_CAPS = new Set([
+  'company', 'clinic', 'college', 'finance', 'family', 'personal', 'india', 'indian',
+  'general', 'default', 'inbox', 'trash', 'archive', 'reply', 'keep', 'monthly', 'weekly',
+  'annual', 'bank', 'tax', 'gst', 'invoice', 'statement', 'receipt', 'newsletter', 'newsletters',
+]);
+
+/** Detects emails or multi-word personal names in generalRules/workspaceTags so ask() fails closed. */
+export function findUnsafeOpeningHits(config: PromptConfig): ('email' | 'name')[] {
+  const hits = new Set<'email' | 'name'>();
+  for (const text of [...config.generalRules, ...config.workspaceTags]) {
+    if (RULE_EMAIL_RE.test(text)) hits.add('email');
+    RULE_PROPER_NAME_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = RULE_PROPER_NAME_RE.exec(text)) !== null) {
+      const [a, b] = m[0].toLowerCase().split(/\s+/);
+      if (a && b && !RULE_SAFE_CAPS.has(a) && !RULE_SAFE_CAPS.has(b)) {
+        hits.add('name');
+        break;
+      }
+    }
+  }
+  return [...hits];
+}
+
 /**
  * Builds the shared opening (system message). Byte-for-byte identical across different mails
  * for the same owner config (decision 241).

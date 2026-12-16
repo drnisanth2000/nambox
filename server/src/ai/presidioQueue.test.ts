@@ -517,4 +517,35 @@ describe('PresidioQueue (F1)', () => {
 
     await queue.shutdown();
   });
+
+  it('automatically retries background reset cleanup after a failed timeout stop without new requests', async () => {
+    const runner = new FakePresidioRunner();
+    let failStopOnce = true;
+    runner.stopHook = async () => {
+      if (failStopOnce) {
+        failStopOnce = false;
+        throw new Error('transient stop failure');
+      }
+    };
+    runner.analyze = async () => new Promise<never>(() => {});
+
+    const errors: unknown[] = [];
+    const queue = new PresidioQueue(runner, {
+      idleTimeoutMs: 20,
+      analyzeTimeoutMs: 25,
+      stopTimeoutMs: 500,
+      onError: (e) => errors.push(e),
+    });
+
+    await expect(queue.analyze({ text: 'Times out' })).rejects.toThrow('Presidio analysis timed out');
+
+    // First background stop failed; wait for the automatic idle cleanup retry with no further requests.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(errors).toHaveLength(1);
+    expect(runner.stopCount).toBe(2);
+    expect(runner.activeInstances).toBe(0);
+    expect(queue.state).toBe('stopped');
+
+    await queue.shutdown();
+  });
 });

@@ -179,6 +179,7 @@ export class PresidioQueue {
         this.#needsReset = true;
         void this.#stopInstance(true).catch((stopErr) => {
           this.#onError?.(stopErr);
+          this.#scheduleResetRetryIfIdle();
         });
       }
       throw error;
@@ -207,7 +208,11 @@ export class PresidioQueue {
       // Clear synchronously before #pump() settles so sequential `await analyze()` continuations
       // never see a stale #pumpPromise and deadlock.
       this.#pumpPromise = null;
-      if (!this.#shuttingDown && this.#state === 'running' && !this.#needsReset && this.#queue.length === 0) {
+      if (
+        !this.#shuttingDown
+        && (this.#state === 'running' || (this.#needsReset && this.#state !== 'stopping'))
+        && this.#queue.length === 0
+      ) {
         this.#scheduleIdleStop();
       }
     }
@@ -314,20 +319,31 @@ export class PresidioQueue {
     await pending;
   }
 
-  #scheduleIdleStop(): void {
+  #scheduleResetRetryIfIdle(): void {
+    if (!this.#shuttingDown && this.#needsReset && !this.#pumpPromise && this.#queue.length === 0) {
+      this.#scheduleIdleStop(Math.max(10, this.#idleTimeoutMs));
+    }
+  }
+
+  #scheduleIdleStop(delayMs = this.#idleTimeoutMs): void {
     this.#clearIdleTimer();
     this.#idleTimer = setTimeout(() => {
       this.#idleTimer = null;
       if (this.#shuttingDown || this.#pumpPromise || this.#queue.length > 0) {
         return;
       }
-      void this.#stopInstance().catch((error: unknown) => {
+      void this.#stopInstance(this.#needsReset).catch((error: unknown) => {
         this.#onError?.(error);
-        if (!this.#shuttingDown && this.#state === 'running' && !this.#pumpPromise && this.#queue.length === 0) {
-          this.#scheduleIdleStop();
+        if (
+          !this.#shuttingDown
+          && (this.#state === 'running' || this.#needsReset)
+          && !this.#pumpPromise
+          && this.#queue.length === 0
+        ) {
+          this.#scheduleIdleStop(Math.max(10, this.#idleTimeoutMs));
         }
       });
-    }, this.#idleTimeoutMs);
+    }, delayMs);
     this.#idleTimer.unref?.();
   }
 

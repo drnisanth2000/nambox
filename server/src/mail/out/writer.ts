@@ -71,7 +71,8 @@ async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
   const lock = await client.getMailboxLock(folder);
   try {
     const found = await client.search({ emailId: gmailId }, { uid: true });
-    const uid = found ? found[0] : undefined;
+    if (!found) throw new GmailRefused('refused');
+    const uid = found[0];
     return uid === undefined ? undefined : await work(uid);
   } finally {
     lock.release();
@@ -94,16 +95,24 @@ async function applyWith(
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
         break;
       case 'label_add':
+        if (change.label.trim().startsWith('\\')) throw new GmailRefused('refused');
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
         break;
       case 'label_remove':
+        if (change.label.trim().startsWith('\\')) throw new GmailRefused('refused');
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
         break;
       case 'mark_read':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
+        if (done === undefined) {
+          done = await inFolder(client, trash, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
+        }
         break;
       case 'mark_unread':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
+        if (done === undefined) {
+          done = await inFolder(client, trash, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
+        }
         break;
       case 'trash':
         done = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
@@ -121,11 +130,20 @@ async function applyWith(
         }
         break;
       }
-      case 'delete_forever':
+      case 'delete_forever': {
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
-        await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));
+        const moved = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
+        if (moved === false) throw new GmailRefused('refused');
         done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
+        if (done === undefined) {
+          // Re-check All Mail to guard against a concurrent restore from Trash before assuming already deleted.
+          const restoredInAllMail = await inFolder(client, allMail, gmailId, async () => true);
+          if (restoredInAllMail) throw new GmailRefused('refused');
+          // Idempotent: confirmed absent from both Trash and All Mail (e.g. crash retry); still run erasure.
+          done = true;
+        }
         break;
+      }
     }
     if (done === undefined) throw new GmailRefused('not_found');
     if (done === false) throw new GmailRefused('refused');

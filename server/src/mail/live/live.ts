@@ -24,6 +24,9 @@ export class LiveMail {
   constructor(private readonly o: LiveMailOptions) {
     this.folder = o.folder ?? 'INBOX';
     this.pollMs = o.pollMs ?? 60_000;
+    if (!Number.isInteger(this.pollMs) || this.pollMs < 1 || this.pollMs > 2_147_483_647) {
+      throw new RangeError('pollMs must be a positive 32-bit integer');
+    }
   }
 
   /** One round: new mail first, then changes made in Gmail. */
@@ -36,14 +39,17 @@ export class LiveMail {
   /** Runs until the signal aborts. A failed round is reported and the next one still runs. */
   async run(signal: AbortSignal): Promise<void> {
     while (!signal.aborted) {
+      let failed = false;
       try {
         this.o.onRound?.({ ...(await this.round()), failed: false });
       } catch {
+        failed = true;
         this.o.onRound?.({ failed: true }); // no detail: an error here may quote a mail
       }
       if (signal.aborted) break;
-      if (this.o.idle) {
-        await this.o.client.waitForNews(this.folder, this.pollMs, signal).catch(() => false);
+      if (this.o.idle && !failed) {
+        const waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal).then(() => true, () => false);
+        if (!waited && !signal.aborted) await sleep(this.pollMs, signal);
       } else {
         await sleep(this.pollMs, signal);
       }
@@ -52,8 +58,16 @@ export class LiveMail {
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }

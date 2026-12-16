@@ -89,16 +89,19 @@ describe('mail import (B1)', () => {
     box.deliver('INBOX', syntheticMail(2));
     await importer(tenant, box).importUnread();
 
-    box.move('INBOX', uid, 'Receipts');
+    const newUid = box.move('INBOX', uid, 'Receipts');
     const report = await importer(tenant, box, ordinary, 'Receipts').importUnread();
 
     expect(report).toEqual({ imported: 0, alreadyHad: 1, held: 0, failed: 0 });
-    expect(await mailRecords(tenant)).toHaveLength(2);
+    const rows = await mailRecords(tenant);
+    expect(rows).toHaveLength(2);
+    const moved = rows.find((r) => r.fields.title === 'Synthetic mail 1');
+    expect(moved?.fields.gmail).toMatchObject({ folder: 'Receipts', uid: newUid });
   });
 
   it('makes no duplicates after Gmail renumbers the folder, and still finds new mail', async () => {
     const tenant = await newTenant();
-    const box = new PretendMailbox();
+    const box = new PretendMailbox(() => new Date());
     for (let n = 1; n <= 5; n++) box.deliver('INBOX', syntheticMail(n));
     await importer(tenant, box).importUnread();
 
@@ -115,6 +118,7 @@ describe('mail import (B1)', () => {
     const box = new PretendMailbox();
     for (let n = 1; n <= 3; n++) box.deliver('INBOX', syntheticMail(n));
     await importer(tenant, box).importUnread();
+    await importer(tenant, box).importNew();
 
     box.deliver('INBOX', syntheticMail(4), { seen: true }); // read on the phone: still new to NamBox
     box.deliver('INBOX', syntheticMail(5));
@@ -185,6 +189,38 @@ describe('mail import (B1)', () => {
 
     expect(await failing.importUnread()).toEqual({ imported: 1, alreadyHad: 0, held: 0, failed: 1 });
   });
+
+  it('does not skip an earlier read UID after importUnread, and retries failed UIDs', async () => {
+    const tenant = await newTenant();
+    const box = new PretendMailbox(() => new Date());
+    box.deliver('INBOX', syntheticMail(1));
+    await importer(tenant, box).importNew(); // checkpoint at 1
+
+    box.deliver('INBOX', syntheticMail(2), { seen: true }); // read on phone
+    box.deliver('INBOX', syntheticMail(3)); // unread
+    await importer(tenant, box).importUnread(); // imports 3, must not advance checkpoint past 2
+
+    const imp = importer(tenant, box);
+    const original = (imp as unknown as { importOne: (...a: unknown[]) => Promise<string> }).importOne;
+    let failOnce = true;
+    (imp as unknown as { importOne: (...a: unknown[]) => Promise<string> }).importOne = function (...a) {
+      if (failOnce) {
+        failOnce = false;
+        return Promise.reject(new Error('transient'));
+      }
+      return original.apply(this, a);
+    };
+    // UID 2 fails, UID 3 is alreadyHad -> checkpoint stays at 1 so UID 2 is retried.
+    expect(await imp.importNew()).toEqual({ imported: 0, alreadyHad: 1, held: 0, failed: 1 });
+    expect(await importer(tenant, box).importNew()).toEqual({ imported: 1, alreadyHad: 1, held: 0, failed: 0 });
+  });
+
+  it('rejects non-positive or fractional batch sizes', () => {
+    const box = new PretendMailbox();
+    for (const bad of [0, -1, 1.5, Number.NaN]) {
+      expect(() => new MailImporter({ sql: app, tenantId: 't', client: box, gate: ordinary, batchSize: bad })).toThrow(RangeError);
+    }
+  });
 });
 
 describe('parsing', () => {
@@ -192,8 +228,10 @@ describe('parsing', () => {
     const a = await parseMail(Buffer.from(syntheticMail(7, { messageId: null })));
     const b = await parseMail(Buffer.from(syntheticMail(7, { messageId: null })));
     const c = await parseMail(Buffer.from(syntheticMail(8, { messageId: null })));
+    const d = await parseMail(Buffer.from(syntheticMail(7, { messageId: null, body: 'Different body.' })));
     expect(a.messageKey).toBe(b.messageKey);
     expect(a.messageKey).not.toBe(c.messageKey);
+    expect(a.messageKey).not.toBe(d.messageKey);
     expect(a.messageKey).toMatch(/^[0-9a-f]{64}$/);
   });
 });
@@ -211,5 +249,14 @@ describe('the Gmail connection', () => {
     await expect(wrapImapFlow(fake).openReadOnly('INBOX')).rejects.toThrow(/read-only/);
     expect(released).toBe(1);
     expect(searched).toBe(0);
+  });
+
+  it('registers an error listener before connecting and surfaces sanitized errors', async () => {
+    const { EventEmitter } = await import('node:events');
+    const { connectClient } = await import('./client.js');
+    const emitter = Object.assign(new EventEmitter(), { connect: async () => {} });
+    const client = await connectClient(emitter as unknown as ImapFlow);
+    emitter.emit('error', Object.assign(new Error('secret header leaked'), { code: 'ECONNRESET' }));
+    await expect(client.openReadOnly('INBOX')).rejects.toThrow('Gmail connection failed (ECONNRESET)');
   });
 });

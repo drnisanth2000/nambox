@@ -35,39 +35,38 @@ export async function eraseRecordHistory(
     detail: { record_id: o.recordId, keep_current: o.keepCurrent },
   });
   await tx`SELECT set_config('nambox.erase_event', ${eventId}, true)`;
-  try {
-    const versions = await tx`
-      UPDATE record_versions v
-         SET fields = '{}'::jsonb, fields_enc = NULL, body = '', body_enc = NULL,
-             attachments = '[]'::jsonb, erased_at = now()
-       WHERE v.record_id = ${o.recordId} AND v.erased_at IS NULL
-         AND (NOT ${o.keepCurrent}
-              OR v.id <> (SELECT r.current_version_id FROM records r WHERE r.id = ${o.recordId}))`;
-    const proposals = await tx`
-      UPDATE proposals p SET rationale = '[erased]', owner_note = NULL, erased_at = now()
-       WHERE p.erased_at IS NULL
-         AND p.id IN (SELECT i.proposal_id FROM proposal_items i WHERE i.record_id = ${o.recordId})`;
-    const items = await tx`
-      UPDATE proposal_items
-         SET fields = '{}'::jsonb, fields_enc = NULL, body = '', attachments = '[]'::jsonb,
-             changes = '[]'::jsonb, erased_at = now()
-       WHERE record_id = ${o.recordId} AND erased_at IS NULL`;
-    // Settled actions only: a pending or still-waiting one is left as the owner sees it.
-    const actions = await tx`
-      UPDATE action_proposals a
-         SET params = (SELECT coalesce(jsonb_object_agg(k, v), '{}'::jsonb) FROM jsonb_each(a.params) AS p(k, v)
-                        WHERE k IN ('mail_id', 'mail_ids', 'after_action_id')),
-             rationale = '[erased]', owner_note = NULL, erased_at = now()
-       WHERE a.erased_at IS NULL
-         AND (a.about_record_id = ${o.recordId} OR a.params ->> 'mail_id' = ${o.recordId})
-         AND NOT (a.state = 'pending' OR (a.state = 'approved' AND a.outcome IS NULL))`;
-    const telemetry = await tx`
-      UPDATE telemetry.engine_events SET object_id = NULL WHERE object_id = ${o.recordId}`;
-    return {
-      versions: versions.count, proposalItems: items.count, proposals: proposals.count,
-      actions: actions.count, telemetryRows: telemetry.count,
-    };
-  } finally {
-    await tx`SELECT set_config('nambox.erase_event', '', true)`;
-  }
+  const versions = await tx`
+    UPDATE record_versions v
+       SET fields = '{}'::jsonb, fields_enc = NULL, body = '', body_enc = NULL,
+           attachments = '[]'::jsonb, erased_at = now()
+     WHERE v.record_id = ${o.recordId} AND v.erased_at IS NULL
+       AND (NOT ${o.keepCurrent}
+            OR v.id <> (SELECT r.current_version_id FROM records r WHERE r.id = ${o.recordId}))`;
+  // Settled proposals only: a pending proposal is left intact so erasure never invalidates its content_hash.
+  const proposals = await tx`
+    UPDATE proposals p SET rationale = '[erased]', owner_note = NULL, erased_at = now()
+     WHERE p.erased_at IS NULL AND p.state <> 'pending'
+       AND p.id IN (SELECT i.proposal_id FROM proposal_items i WHERE i.record_id = ${o.recordId})`;
+  const items = await tx`
+    UPDATE proposal_items i
+       SET fields = '{}'::jsonb, fields_enc = NULL, body = '', attachments = '[]'::jsonb,
+           changes = '[]'::jsonb, erased_at = now()
+     WHERE i.record_id = ${o.recordId} AND i.erased_at IS NULL
+       AND EXISTS (SELECT 1 FROM proposals p WHERE p.id = i.proposal_id AND p.state <> 'pending')`;
+  // Settled actions only: a pending or still-waiting one is left as the owner sees it.
+  const actions = await tx`
+    UPDATE action_proposals a
+       SET params = (SELECT coalesce(jsonb_object_agg(k, v), '{}'::jsonb) FROM jsonb_each(a.params) AS p(k, v)
+                      WHERE k IN ('mail_id', 'mail_ids', 'after_action_id')),
+           rationale = '[erased]', owner_note = NULL, erased_at = now()
+     WHERE a.erased_at IS NULL
+       AND (a.about_record_id = ${o.recordId} OR a.params ->> 'mail_id' = ${o.recordId})
+       AND NOT (a.state = 'pending' OR (a.state = 'approved' AND a.outcome IS NULL))`;
+  const telemetry = await tx`
+    UPDATE telemetry.engine_events SET object_id = NULL WHERE object_id = ${o.recordId}`;
+  await tx`SELECT set_config('nambox.erase_event', '', true)`;
+  return {
+    versions: versions.count, proposalItems: items.count, proposals: proposals.count,
+    actions: actions.count, telemetryRows: telemetry.count,
+  };
 }

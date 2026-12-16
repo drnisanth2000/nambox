@@ -79,29 +79,48 @@ export interface LocalPgToolsOptions {
   readonly psqlBin?: string;
 }
 
-function parseTarget(connectionUrl: string): { host: string; port: string; database: string; sslmode: string | null; parsed: URL } {
+function parseTarget(connectionUrl: string): {
+  host: string;
+  rawHost: string;
+  port: string;
+  database: string;
+  sslmode: string | null;
+  sslrootcert: string | null;
+  sslcert: string | null;
+  sslkey: string | null;
+  parsed: URL;
+} {
   const parsed = new URL(connectionUrl);
   const database = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
   if (!database) throw new Error('Postgres connection URL must include a database name');
+  const rawHost = parsed.searchParams.get('host') || parsed.hostname;
+  const port = parsed.searchParams.get('port') || parsed.port || '5432';
   return {
-    host: parsed.hostname.toLowerCase(),
-    port: parsed.port || '5432',
+    host: rawHost.toLowerCase(),
+    rawHost,
+    port,
     database,
     sslmode: parsed.searchParams.get('sslmode'),
+    sslrootcert: parsed.searchParams.get('sslrootcert'),
+    sslcert: parsed.searchParams.get('sslcert'),
+    sslkey: parsed.searchParams.get('sslkey'),
     parsed,
   };
 }
 
 export function pgEnvFromUrl(connectionUrl: string): NodeJS.ProcessEnv {
-  const { port, database, sslmode, parsed } = parseTarget(connectionUrl);
+  const { rawHost, port, database, sslmode, sslrootcert, sslcert, sslkey, parsed } = parseTarget(connectionUrl);
   return {
     ...process.env,
-    PGHOST: parsed.hostname,
+    PGHOST: rawHost,
     PGPORT: port,
     PGUSER: decodeURIComponent(parsed.username),
     PGPASSWORD: decodeURIComponent(parsed.password),
     PGDATABASE: database,
     ...(sslmode ? { PGSSLMODE: sslmode } : {}),
+    ...(sslrootcert ? { PGSSLROOTCERT: sslrootcert } : {}),
+    ...(sslcert ? { PGSSLCERT: sslcert } : {}),
+    ...(sslkey ? { PGSSLKEY: sslkey } : {}),
   };
 }
 

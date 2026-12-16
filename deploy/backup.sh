@@ -8,6 +8,15 @@ umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 
+CALLER_POSTGRES_USER="${POSTGRES_USER:-}"
+CALLER_POSTGRES_DB="${POSTGRES_DB:-}"
+if [[ -r "$SCRIPT_DIR/.env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$SCRIPT_DIR/.env"
+  set +a
+fi
+
 if [[ -n "${NAMBOX_ENV_FILE:-}" ]]; then
   if [[ ! -r "${NAMBOX_ENV_FILE}" ]]; then
     echo "error: NAMBOX_ENV_FILE is not readable: ${NAMBOX_ENV_FILE}" >&2
@@ -23,8 +32,8 @@ COMPOSE_FILE="${NAMBOX_COMPOSE_FILE:-$SCRIPT_DIR/compose.yml}"
 SERVER_DIR="${NAMBOX_SERVER_DIR:-$REPO_ROOT/server}"
 BACKUP_CLI="${NAMBOX_BACKUP_CLI:-$SERVER_DIR/dist/server/src/backup/cli.js}"
 
-POSTGRES_USER="${POSTGRES_USER:-postgres}"
-POSTGRES_DB="${POSTGRES_DB:-nambox}"
+POSTGRES_USER="${CALLER_POSTGRES_USER:-${POSTGRES_USER:-postgres}}"
+POSTGRES_DB="${CALLER_POSTGRES_DB:-${POSTGRES_DB:-nambox}}"
 export NAMBOX_BACKUP_STORAGE="${NAMBOX_BACKUP_STORAGE:-oci}"
 
 if [[ -z "${NAMBOX_BACKUP_KEYS:-}" ]]; then

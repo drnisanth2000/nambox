@@ -350,12 +350,14 @@ describe('encrypted backups and weekly restore test (F3)', () => {
     expect(() => backupKeyringFromEnv({})).toThrow('NAMBOX_BACKUP_KEYS is not set');
 
     const badKey = randomBytes(8).toString('base64');
+    let caught: unknown;
     try {
       backupKeyringFromEnv({ NAMBOX_BACKUP_KEYS: `1:${badKey}` });
-      expect.unreachable('expected invalid key length error');
     } catch (err) {
-      expect(String(err)).not.toContain(badKey);
+      caught = err;
     }
+    expect(caught).toBeInstanceOf(Error);
+    expect(String(caught)).not.toContain(badKey);
   });
 
   it('prunes backups to 14 nightly and 8 weekly copies while leaving unrelated keys untouched', async () => {

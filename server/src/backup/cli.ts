@@ -1,7 +1,8 @@
 // F3: CLI used by deploy/backup.sh and deploy/restore-check.sh.
 // All keys and database URLs come from environment variables so secrets never appear in CLI args.
+import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import postgres from 'postgres';
 import { backupKeyringFromEnv, decryptBackup, encryptBackup } from './crypto.js';
@@ -107,7 +108,14 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       if (!latest) throw new Error('no encrypted backup found in object storage');
       const sealed = await storage.get(latest.key);
       const plaintext = decryptBackup(sealed, keyring);
-      await writeFile(outputPath, plaintext, { mode: 0o600 });
+      const tmpPath = `${outputPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+      try {
+        await writeFile(tmpPath, plaintext, { flag: 'wx', mode: 0o600 });
+        await rename(tmpPath, outputPath);
+      } catch (err) {
+        await unlink(tmpPath).catch(() => {});
+        throw err;
+      }
       console.log(JSON.stringify({ ok: true, key: latest.key, bytes: plaintext.length }));
       return;
     }

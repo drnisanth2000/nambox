@@ -30,7 +30,7 @@ export interface PresidioAnalyzeResult {
 export interface PresidioRunner {
   start(): Promise<void>;
   stop(): Promise<void>;
-  analyze(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult>;
+  analyze(request: PresidioAnalyzeRequest, signal?: AbortSignal): Promise<PresidioAnalyzeResult>;
 }
 
 export interface PresidioQueueOptions {
@@ -134,17 +134,36 @@ export class PresidioQueue {
   }
 
   async #analyzeWithTimeout(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult> {
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    const analyzePromise = Promise.resolve().then(() =>
+      this.#runner.analyze(request, controller.signal),
+    );
     try {
       return await Promise.race([
-        this.#runner.analyze(request),
+        analyzePromise,
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
-            reject(new Error('Presidio analysis timed out'));
+            timedOut = true;
+            const timeoutError = new Error('Presidio analysis timed out');
+            controller.abort(timeoutError);
+            reject(timeoutError);
           }, this.#analyzeTimeoutMs);
           timer.unref?.();
         }),
       ]);
+    } catch (error) {
+      if (timedOut) {
+        // Prevent late rejections from the cancelled call from surfacing as unhandled rejections.
+        void analyzePromise.catch(() => undefined);
+        // Treat a timed-out call as a wedged instance and stop it before starting the next
+        // queued request so two analyses can never overlap inside Presidio.
+        await this.#stopInstance().catch((stopErr) => {
+          this.#onError?.(stopErr);
+        });
+      }
+      throw error;
     } finally {
       if (timer !== null) {
         clearTimeout(timer);

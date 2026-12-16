@@ -74,7 +74,7 @@ class FakePresidioRunner implements PresidioRunner {
     }
   }
 
-  async analyze(request: PresidioAnalyzeRequest): Promise<PresidioAnalyzeResult> {
+  async analyze(request: PresidioAnalyzeRequest, _signal?: AbortSignal): Promise<PresidioAnalyzeResult> {
     if (this.activeInstances !== 1) {
       throw new Error(`Expected exactly 1 running instance, saw ${this.activeInstances}`);
     }
@@ -310,16 +310,39 @@ describe('PresidioQueue (F1)', () => {
     await queue.shutdown();
   });
 
-  it('times out a hung analyze() call without wedging subsequent queued requests', async () => {
+  it('times out a hung analyze() call, aborts its signal, and resets the instance so analyses never overlap', async () => {
     const runner = new FakePresidioRunner();
     const origAnalyze = runner.analyze.bind(runner);
     let hangFirst = true;
-    runner.analyze = async (req) => {
+    let firstSignalAborted = false;
+    let stopCalledBeforeSecondAnalyze = false;
+    let activeCount = 0;
+    let maxActive = 0;
+
+    const origStop = runner.stop.bind(runner);
+    runner.stop = async () => {
+      // Simulate stopping the wedged container killing the stuck in-flight analysis.
+      activeCount = 0;
+      stopCalledBeforeSecondAnalyze = true;
+      await origStop();
+    };
+
+    runner.analyze = async (req, signal) => {
+      activeCount += 1;
+      if (activeCount > maxActive) maxActive = activeCount;
       if (hangFirst) {
         hangFirst = false;
-        return new Promise<never>(() => {}); // hangs forever
+        signal?.addEventListener('abort', () => {
+          firstSignalAborted = true;
+        });
+        return new Promise<never>(() => {}); // stays hung past timeout unless killed by stop()
       }
-      return origAnalyze(req);
+      try {
+        expect(stopCalledBeforeSecondAnalyze).toBe(true);
+        return await origAnalyze(req);
+      } finally {
+        activeCount -= 1;
+      }
     };
 
     const queue = new PresidioQueue(runner, { idleTimeoutMs: 5_000, analyzeTimeoutMs: 30 });
@@ -329,6 +352,11 @@ describe('PresidioQueue (F1)', () => {
     await expect(first).rejects.toThrow('Presidio analysis timed out');
     const secondRes = await second;
     expect(secondRes.spans).toHaveLength(1);
+    expect(firstSignalAborted).toBe(true);
+    expect(stopCalledBeforeSecondAnalyze).toBe(true);
+    expect(maxActive).toBe(1);
+    expect(runner.startCount).toBe(2);
+    expect(runner.maxActiveInstances).toBe(1);
 
     await queue.shutdown();
   });

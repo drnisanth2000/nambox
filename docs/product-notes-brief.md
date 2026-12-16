@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 112 | Owner decision on row 28: build the compliance-ready core now (isolation, keys, audit, roles, consent table) and heavy modules later ("ok"). |
 | 2026-12-16 | 111 | Owner decision on row 242: add direct logins to AI providers (such as Gemini or Grok) alongside OpenRouter so work files can move between them ("yes"). |
 | 2026-12-16 | 110 | Owner decision on row 23: no IT policy restrictions on connecting work/job email ("no restrictions i can use all emails"), closing the last Open row. |
 | 2026-12-15 | 109 | Owner review, batch 4: agents. 59 approved; 127, 128 and 129 dropped: in the owner's words, NamBox doesn't need Hermes, and any outside assistant connects later through NamBox's own connection point (60); 42 approved, with browser automation after the first release |
@@ -450,7 +451,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-154 rows are decided by the owner, 72 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+155 rows are decided by the owner, 71 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -592,7 +593,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 139 | Security baseline: year one passkeys, encryption, secrets manager, private network, tested backups, patching, code scanning, agent sandboxes, OWASP LLM tests, device encryption; before SaaS monitoring, breach plan, data rules, pen tests, SOC 2 then ISO 27001, vendor agreements | Decided |  |
 | 15 | The app only proposes; the doctor reads, edits and signs every clinical output | Decided |  |
 | 19 | HIPAA and DPDP as per-tenant compliance profiles on one core | Proposed |  |
-| 28 | Compliance-ready core now (isolation, keys, audit, roles, consent table); heavy modules later | Proposed |  |
+| 28 | Compliance-ready core now (isolation, keys, audit, roles, consent table); heavy modules later | Decided | Owner (round 112): "ok" |
 | 38 | Government tenants: Indian hosting, self-hosted models only, on-premise option | Proposed | Parked for later (owner, round 105) |
 | 148 | Sessions: the app is served from the same origin as its API, with httpOnly, Secure, SameSite cookie sessions set by the server. No tokens held in the browser and no CORS | Decided | Passkeys and patient data make browser-held tokens the wrong default (139) |
 | 149 | Row-level security is enforced, not conventional: the app connects as a NOBYPASSRLS role, every tenant table carries FORCE ROW LEVEL SECURITY, and the tenant context is set with SET LOCAL inside the transaction so a pooled connection cannot leak it. A cross-tenant isolation test runs in CI from the first slice | Decided | Days of work, not an afternoon; a policy per migration is part of the review. The policy set is spelled out in 11.5 |

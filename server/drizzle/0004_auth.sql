@@ -12,6 +12,7 @@ CREATE TABLE auth_passkeys (
   created_at     timestamptz NOT NULL DEFAULT now(),
   last_used_at   timestamptz,
   revoked_at     timestamptz,
+  UNIQUE (id, tenant_id),
   UNIQUE (tenant_id, credential_id)
 );
 --> statement-breakpoint
@@ -52,14 +53,15 @@ GRANT SELECT ON auth_challenges TO nambox_verify;
 CREATE TABLE auth_sessions (
   id           uuid PRIMARY KEY,
   tenant_id    uuid NOT NULL REFERENCES tenants (id),
-  passkey_id   uuid NOT NULL REFERENCES auth_passkeys (id),
+  passkey_id   uuid NOT NULL,
   token_hash   text NOT NULL,
   device_name  text NOT NULL,
   created_at   timestamptz NOT NULL DEFAULT now(),
   last_seen_at timestamptz NOT NULL DEFAULT now(),
   expires_at   timestamptz NOT NULL,
   revoked_at   timestamptz,
-  UNIQUE (tenant_id, token_hash)
+  UNIQUE (tenant_id, token_hash),
+  FOREIGN KEY (passkey_id, tenant_id) REFERENCES auth_passkeys (id, tenant_id)
 );
 --> statement-breakpoint
 ALTER TABLE auth_sessions ENABLE ROW LEVEL SECURITY;

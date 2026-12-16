@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 123 | Owner decisions on rows 55 ("ok"), 78 ("ok"), 84 ("ok"), 88 ("ok"), and 136 ("ok"): pack views, life-map/daily-note navigation, tag promotion, 13 facets in 3 layers, and Raycast snippets/password manager. |
 | 2026-12-16 | 122 | Owner decisions on rows 50 ("AGPL parts REQUIRES owner approval after thorough r & d"), 43 ("ok"), 49 ("ok"), 35 ("ok"), and 110 ("ok"). |
 | 2026-12-16 | 121 | Owner decisions on rows 76 ("ok"), 80 ("ok"), 83 ("ok"), 98 ("ok"), and 82 ("ok"): typed/faceted tags, field types, universal view action bar, and read-only folder export with per-entity encryption. |
 | 2026-12-16 | 120 | Owner decisions on rows 21/112/114 ("ok", without Hermes per round 109), 113 ("ok", adding `pr-review-orchestrator` adversarial review), 109 ("ok"), 115 ("ok"), and 27 ("ok"). |
@@ -461,7 +462,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-196 rows are decided by the owner, 30 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+201 rows are decided by the owner, 25 are proposals awaiting your yes (19 of them parked for later), and 0 are open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -496,7 +497,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Decided | Owner (round 119): "ok" (NMC medical-advertising and AI-label checks) |
 | 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Proposed | Astra or Astro is Q76; Parked for later (owner, round 105) |
 | 99, 123 | The Agent finance tool and eVesh become the Finance and Wealth packs; statements and CAS arrive in the inbox; Zoho pushes go through the outbox | Decided | Both keep running until their slice; Agent tool backup is a separate session |
-| 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Proposed | No building needed now |
+| 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Decided | Owner (round 123): "ok" (no building needed now) |
 | 23 | Whether the job inbox is allowed under the employer's IT policy | Decided | Owner: "no restrictions i can use all emails" |
 | 145 | From Life OS Dashboard: renewal and subscription tracker fed by email (first release); then review rituals (daily to yearly) built from your data, goals linked to projects and habits with streaks, ICE scoring for ideas and projects, a limit on active projects, scores worked out by code; skip personality and astrology profiles, AI reading all your data in the cloud, and Notion lock-in | Decided | Owner (round 119): "ok" (round 51; extends 78, 94, 121 and 140) |
 
@@ -516,12 +517,12 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Decided | Owner (round 117): "yes" (Markdown inside the database; files are the export projection, C1 resolved) |
 | 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Decided | Owner (round 121): "ok" (file part is the export projection, C1 resolved) |
 | 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Decided | Owner (round 121): "ok" |
-| 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Proposed | ICOR for Life ideas |
+| 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Decided | Owner (round 123): "ok" (ICOR for Life ideas) |
 | 80 | Faceted tags: each tag belongs to a registry facet; free tags only in Topics | Decided | Owner (round 121): "ok" (prevents tag sprawl) |
 | 81 | Tags suggested by rules, a classifier and a PII detector, approved in triage; Privacy can be raised automatically, lowered only by a person | Decided | Owner (round 118): "ok" |
 | 83 | Field types: single and multi select, relation with rollups, date and range, person, text, number, money, URL, file, formula | Decided | Owner (round 121): "ok" |
-| 84 | Taxonomy from registries plus free topic tags; a popular free tag is proposed for promotion | Proposed |  |
-| 88 | Thirteen facets in three layers: automatic, per kind, optional; Importance defaults to none | Proposed | Status and Stage separate per 89 |
+| 84 | Taxonomy from registries plus free topic tags; a popular free tag is proposed for promotion | Decided | Owner (round 123): "ok" |
+| 88 | Thirteen facets in three layers: automatic, per kind, optional; Importance defaults to none | Decided | Owner (round 123): "ok" (Status and Stage separate per 89) |
 | 89 | Progress (status) and Stage stay separate fields | Decided |  |
 | 90 | Plain words everywhere: Belongs to, Kind, Progress, Stage, Importance, Next step, Came from, Where or when, Privacy, Topics, Project, People, Dates | Decided |  |
 | 91 | Users can add fields and choices; near-duplicate warning; hidden fixed keys so renames never break anything | Decided |  |
@@ -530,7 +531,7 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 94 | Dates add Remind me and Expires on; Overdue and Expired are worked out automatically as badges | Decided |  |
 | 54 | Views over one set of records: table, board, calendar, timeline, list, gallery, chart, page; saved filters, sort, group; never copy data; obey permissions | Decided | Owner (round 117): "yes" |
 | 57 | Launch views: table, board, calendar, page and Gantt timeline with dependencies; gallery and charts later | Decided | Decision 137 leaves Gantt out of the first personal release (conflict C2) |
-| 55 | Packs ship ready-made views plus a few purpose-built screens | Proposed | Avoids the blank-tool feeling |
+| 55 | Packs ship ready-made views plus a few purpose-built screens | Decided | Owner (round 123): "ok" (avoids the blank-tool feeling) |
 | 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Decided | Owner (round 118): "ok" |
 | 98 | One action bar on every table and view: sort, filter, group, copy, export, share with a person, share with AI (scoped, expiring, logged key) | Decided | Owner (round 121): "ok" |
 | 86, 96 | Search: keyword plus meaning (pgvector, own-server models), merged and reranked; privacy filters before ranking; Meilisearch only if needed | Decided | Owner (round 118): "ok" |

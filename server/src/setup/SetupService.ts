@@ -129,9 +129,9 @@ export class SetupService {
   }
 
   private async _syncWorkspaceTags(tx: TransactionSql, names: string[]): Promise<void> {
-    // Share the tenant audit_heads write lock with ServerApi proposal writes so a concurrent
-    // proposal cannot commit a tag option between reading pending proposals and updating registries.
-    await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
+    // Share the per-tenant registry advisory lock with ServerApi.createProposal and editRecord
+    // so setup cannot retire a tag option while a concurrent proposal/edit validates against it.
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.tenantId}:registry`}, 0))`;
     const [row] = await tx<{ registry: Registry }[]>`SELECT registry FROM registries FOR UPDATE`;
     if (!row) return;
     const registry = structuredClone(row.registry);

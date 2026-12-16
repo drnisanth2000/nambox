@@ -87,12 +87,16 @@ function pdfAttachmentsOf(mail: RecordView): AttachmentMeta[] {
   if (!Array.isArray(raw)) return [];
   return raw
     .filter((a): a is Record<string, unknown> => Boolean(a) && typeof a === 'object')
+    .filter((a) => {
+      const rawType = typeof a.type === 'string' ? a.type : 'application/octet-stream';
+      const rawName = typeof a.name === 'string' ? a.name : '';
+      return isPdfAttachment(rawType, rawName);
+    })
     .map((a) => ({
       name: sanitizeAttachmentName(a.name),
       size: typeof a.size === 'number' ? a.size : 0,
       type: typeof a.type === 'string' ? a.type : 'application/octet-stream',
-    }))
-    .filter((a) => isPdfAttachment(a.type, a.name));
+    }));
 }
 
 function gmailLocationOf(mail: RecordView): GmailLocation | null {

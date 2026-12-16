@@ -49,24 +49,26 @@ function validYmd(year: number, month: number, day: number): string | null {
 }
 
 function extractFirstDateFrom(segment: string): string | null {
+  const candidates: { index: number; ymd: string }[] = [];
+
   const iso = /\b(20\d{2}|19\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/.exec(segment);
   if (iso) {
     const found = validYmd(Number(iso[1]), Number(iso[2]), Number(iso[3]));
-    if (found) return found;
+    if (found) candidates.push({ index: iso.index, ymd: found });
   }
 
   const dmyWord = /\b([0-3]?\d)\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(20\d{2}|19\d{2})\b/i.exec(segment);
   if (dmyWord) {
     const month = MONTHS[dmyWord[2]!.toLowerCase()];
     const found = month ? validYmd(Number(dmyWord[3]), Number(month), Number(dmyWord[1])) : null;
-    if (found) return found;
+    if (found) candidates.push({ index: dmyWord.index, ymd: found });
   }
 
   const mdyWord = /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+([0-3]?\d),?\s+(20\d{2}|19\d{2})\b/i.exec(segment);
   if (mdyWord) {
     const month = MONTHS[mdyWord[1]!.toLowerCase()];
     const found = month ? validYmd(Number(mdyWord[3]), Number(month), Number(mdyWord[2])) : null;
-    if (found) return found;
+    if (found) candidates.push({ index: mdyWord.index, ymd: found });
   }
 
   const slash = /\b(\d{1,2})[/-](\d{1,2})[/-](20\d{2}|19\d{2})\b/.exec(segment);
@@ -78,10 +80,12 @@ function extractFirstDateFrom(segment: string): string | null {
     const found = (first <= 12 && second > 12)
       ? validYmd(year, first, second)
       : validYmd(year, second, first);
-    if (found) return found;
+    if (found) candidates.push({ index: slash.index, ymd: found });
   }
 
-  return null;
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => a.index - b.index);
+  return candidates[0]!.ymd;
 }
 
 const LABELED_DOC_DATE_RE = /\b(?:invoice|statement|bill|document|issue|receipt|tax\s+invoice)\s+date\s*[:#-]\s*([^\r\n]{6,40})/gi;

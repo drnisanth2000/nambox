@@ -170,12 +170,7 @@ class ImapFlowClient implements MailClient {
   async locate(gmailId: string): Promise<Whereabouts> {
     const { trash, allMail } = await this.resolveSpecialFolders();
     for (const [folder, where] of [[trash, 'trash'], [allMail, 'archived']] as const) {
-      let lock: Awaited<ReturnType<ImapFlow['getMailboxLock']>>;
-      try {
-        lock = await this.client.getMailboxLock(folder, { readOnly: true });
-      } catch {
-        continue;
-      }
+      const lock = await this.client.getMailboxLock(folder, { readOnly: true });
       try {
         const found = await this.client.search({ emailId: gmailId }, { uid: true });
         if (found && found.length > 0) return where;
@@ -189,6 +184,7 @@ class ImapFlowClient implements MailClient {
   async waitForNews(folder: string, ms: number, signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return false;
     const lock = await this.client.getMailboxLock(folder, { readOnly: true });
+    let idleRunning = false;
     try {
       if (signal?.aborted) return false;
       return await new Promise<boolean>((resolve) => {
@@ -209,10 +205,22 @@ class ImapFlowClient implements MailClient {
         signal?.addEventListener('abort', onAbort, { once: true });
         for (const e of EVENTS) this.client.on(e, onNews);
         this.client.on('close', onClose);
-        void this.client.idle().then(() => done(false), () => done(false));
+        idleRunning = true;
+        void this.client.idle().then(
+          () => { idleRunning = false; done(false); },
+          () => { idleRunning = false; done(false); },
+        );
       });
     } finally {
-      lock.release(); // the next command ends IDLE
+      if (idleRunning) {
+        let noopTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          this.client.noop().catch(() => undefined),
+          new Promise<void>((r) => { noopTimer = setTimeout(r, 2_000); }),
+        ]);
+        if (noopTimer) clearTimeout(noopTimer);
+      }
+      lock.release();
     }
   }
 

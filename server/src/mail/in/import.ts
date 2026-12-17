@@ -48,6 +48,14 @@ interface Location {
   uid_validity: string;
 }
 
+interface ExistingMail {
+  recordId: string;
+  versionId: string;
+  fields: Record<string, Json>;
+  body: string;
+  attachments: Attachment[];
+  trashed: boolean;
+}
 
 /** Where a mail is, as NamBox last saw it in Gmail (B2 keeps this up to date). */
 export type MailLocation = 'in_folder' | 'archived' | 'trash' | 'gone';
@@ -67,14 +75,6 @@ export function stateOf(seen: Omit<ObservedMail, 'uid' | 'gmailId'>, location: M
     : { read: seen.read, starred: seen.starred, labels: [...seen.labels].sort(), location };
 }
 
-interface ExistingMail {
-  recordId: string;
-  versionId: string;
-  fields: Record<string, Json>;
-  body: string;
-  attachments: Attachment[];
-  trashed: boolean;
-}
 export class MailImporter {
   private readonly folder: string;
   private readonly batchSize: number;
@@ -178,11 +178,16 @@ export class MailImporter {
       if (existing) {
         const prev = existing.fields.gmail as { folder?: string; uid?: number; uid_validity?: string } | undefined;
         if (!prev || prev.folder !== at.folder || prev.uid !== at.uid || prev.uid_validity !== at.uid_validity) {
+          const keepHeld = held || typeof existing.fields.held === 'string';
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
             content: {
-              fields: { ...existing.fields, gmail: gmail(mail, at, fetched.gmailId) },
+              fields: {
+                ...existing.fields,
+                gmail: gmail(mail, at, fetched.gmailId),
+                gmail_state: stateOf(fetched, 'in_folder', keepHeld) as unknown as Json,
+              },
               body: existing.body,
               attachments: existing.attachments,
               trashed: existing.trashed,

@@ -15,6 +15,7 @@ import {
 import {
   DeviceAuthError, readBearerToken, type DevicePairingService,
 } from '../devices/index.js';
+import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
@@ -616,7 +617,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       ...(body.receipt !== undefined ? { receipt: body.receipt } : {}),
       ...(typeof body.error === 'string' ? { error: body.error } : {}),
     });
-    return c.json({ job });
+    const followUpProposal = deps.records
+      ? await maybeProposePasswordPdfMismatch(deps.records, job).catch(() => null)
+      : null;
+    return c.json({
+      job,
+      ...(followUpProposal ? { follow_up_proposal: followUpProposal } : {}),
+    });
   });
   api.post('/records/:id/tags', async (c) => {
     const records = requireRecords();

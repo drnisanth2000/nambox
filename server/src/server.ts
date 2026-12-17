@@ -8,9 +8,11 @@ import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { DevicePairingService } from './devices/index.js';
+import { gmailLogin } from './mail/login/index.js';
+import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
 import { ServerApi } from './records/ServerApi.js';
 import { RulesService } from './rules/RulesService.js';
-import { keyringFromEnv } from './secrets/index.js';
+import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
 import { BudgetService, StudyService } from './study/index.js';
 import { listen } from './web/listen.js';
@@ -60,6 +62,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     : undefined;
 
   let sql: Sql | null = null;
+  let mailWorker: MailWorker | null = null;
   const appOpts: AppOptions = {
     ...(staticDir ? { staticDir } : {}),
   };
@@ -119,6 +122,22 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.verifyCloudflareAccess = ({ clientId, clientSecret }) =>
         constantTimeEquals(clientId, cfClientId) && constantTimeEquals(clientSecret, cfClientSecret);
     }
+
+    const gmailAddress = env.NAMBOX_GMAIL_ADDRESS?.trim();
+    if (gmailAddress) {
+      const secrets = new SecretStore(sql, keyring);
+      const login = gmailLogin(secrets, tenantId, gmailAddress);
+      const sender = createGmailSender({ login, verifiedSendAs });
+      mailWorker = new MailWorker({
+        sql,
+        tenantId,
+        connectWriter: () => connectGmailWriter(login),
+        sender,
+        onError: () => {
+          // Never log mail contents or secrets; transient Gmail failures retry on the next tick.
+        },
+      });
+    }
   }
 
   let running;
@@ -129,16 +148,22 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       port,
       ...(allowedHosts ? { allowedHosts } : {}),
     });
+    mailWorker?.start();
   } catch (err) {
+    if (mailWorker) await mailWorker.stop().catch(() => {});
     if (sql) await sql.end({ timeout: 5 }).catch(() => {});
     throw err;
   }
 
   const closeAll = async () => {
     try {
-      await running.close();
+      if (mailWorker) await mailWorker.stop();
     } finally {
-      if (sql) await sql.end({ timeout: 5 });
+      try {
+        await running.close();
+      } finally {
+        if (sql) await sql.end({ timeout: 5 });
+      }
     }
   };
 

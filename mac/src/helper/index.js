@@ -17,3 +17,4 @@ export {
   loadHelperCredentials,
   saveHelperCredentials,
 } from './keychain.js';
+export { assertSafeRootDir, createHelperRuntime } from './runtime.js';

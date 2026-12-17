@@ -608,7 +608,18 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       actionTypes = body.action_types as HelperActionType[];
     }
-    const job = await deps.devices.claimNextJob(device.id, actionTypes);
+    if (body.supports_password_pdf !== undefined && typeof body.supports_password_pdf !== 'boolean') {
+      throw new DeviceAuthError(400, 'invalid_params', 'supports_password_pdf must be a boolean');
+    }
+    // Never hand out pdf.file jobs to a capability-advertising helper if this server has no attachment download provider.
+    if (!deps.fetchJobAttachment && actionTypes !== undefined) {
+      actionTypes = actionTypes.filter((t) => t !== 'pdf.file');
+    }
+    const job = await deps.devices.claimNextJob(device.id, actionTypes, {
+      ...(typeof body.supports_password_pdf === 'boolean'
+        ? { supportsPasswordPdf: body.supports_password_pdf }
+        : {}),
+    });
     return c.json({ job });
   });
 

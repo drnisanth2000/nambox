@@ -139,6 +139,8 @@ export function createHelperRuntime(opts) {
   if (opts.agentHandoff) {
     supportedActionTypes.push('agent.handoff');
   }
+  const supportsPasswordPdf = typeof opts.unlockPdf === 'function'
+    && typeof opts.resolveAfterUnlock === 'function';
 
   return new HelperClient({
     serverUrl: opts.serverUrl,
@@ -146,6 +148,7 @@ export function createHelperRuntime(opts) {
     handler: dispatchJob,
     waitForPairing: true,
     supportedActionTypes,
+    supportsPasswordPdf,
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
     ...(opts.requestTimeoutMs !== undefined ? { requestTimeoutMs: opts.requestTimeoutMs } : {}),

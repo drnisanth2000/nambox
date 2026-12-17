@@ -541,7 +541,11 @@ export class DevicePairingService {
    * Serializes with kill-switch writes (audit_heads FOR SHARE) and device revocation (helper_devices FOR SHARE),
    * respects target_device_id routing, and issues a fresh per-lease claim_id on every claim.
    */
-  async claimNextJob(deviceId: string, actionTypes?: readonly HelperActionType[]): Promise<HelperJob | null> {
+  async claimNextJob(
+    deviceId: string,
+    actionTypes?: readonly HelperActionType[],
+    opts?: { supportsPasswordPdf?: boolean },
+  ): Promise<HelperJob | null> {
     if (!UUID.test(deviceId)) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
     }
@@ -556,6 +560,7 @@ export class DevicePairingService {
       }
       if (allowedTypes.length === 0) return null;
     }
+    const skipPasswordPdf = opts?.supportsPasswordPdf === false;
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       // Lock audit_heads FOR SHARE to serialize with ServerApi.setKillSwitch (which locks audit_heads FOR UPDATE),
@@ -585,6 +590,11 @@ export class DevicePairingService {
              WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
                AND (target_device_id IS NULL OR target_device_id = ${deviceId})
                AND action_type = ANY(${allowedTypes}::text[])
+               AND (
+                 NOT ${skipPasswordPdf}
+                 OR action_type <> 'pdf.file'
+                 OR coalesce((params ->> 'password_protected')::boolean, false) = false
+               )
              ORDER BY created_at ASC, id ASC
              FOR UPDATE SKIP LOCKED
              LIMIT 1
@@ -594,6 +604,11 @@ export class DevicePairingService {
               FROM helper_jobs
              WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
                AND (target_device_id IS NULL OR target_device_id = ${deviceId})
+               AND (
+                 NOT ${skipPasswordPdf}
+                 OR action_type <> 'pdf.file'
+                 OR coalesce((params ->> 'password_protected')::boolean, false) = false
+               )
              ORDER BY created_at ASC, id ASC
              FOR UPDATE SKIP LOCKED
              LIMIT 1
@@ -791,7 +806,9 @@ export class DevicePairingService {
       if (effectiveOk && claimed.action_type === 'pdf.file') {
         const SHA256_HEX = /^[0-9a-f]{64}$/i;
         const approvedFolder = typeof claimed.params.folder === 'string' ? claimed.params.folder : '';
-        const approvedHash = typeof claimed.params.attachment_hash === 'string' ? claimed.params.attachment_hash : '';
+        const approvedHash = typeof claimed.params.attachment_hash === 'string'
+          ? claimed.params.attachment_hash.trim()
+          : '';
         const passwordProtected = claimed.params.password_protected === true;
         const rec = receipt ?? {};
         const recPath = typeof rec.path === 'string' ? rec.path.replaceAll('\\', '/').replace(/^\/+/, '') : '';

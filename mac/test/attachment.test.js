@@ -190,7 +190,7 @@ test('createHelperRuntime with createAttachmentFetcher advertises pdf.file and f
     });
 
     await runtime.pollOnce();
-    assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup', 'pdf.file'] });
+    assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup', 'pdf.file'], supports_password_pdf: false });
     assert.equal(reports.length, 1);
     assert.equal(reports[0].ok, true);
     assert.equal(reports[0].receipt.sha256, pdfHash);

@@ -7,6 +7,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
+    "db:bootstrap": "npm run build && node dist/server/src/db/bootstrap.js",
     "model-test": "npm run build && node dist/server/scripts/model-test/run.js"
   },
   "engines": {

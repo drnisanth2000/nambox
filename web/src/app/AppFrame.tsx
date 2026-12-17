@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Approvals } from '../screens/Approvals/Approvals'
 import { Cleanup } from '../screens/Cleanup/Cleanup'
 import { Inbox } from '../screens/Inbox/Inbox'
+import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { Outbox } from '../screens/Outbox/Outbox'
 import { Rules } from '../screens/Rules/Rules'
 import { Settings } from '../screens/Settings/Settings'
@@ -70,7 +71,15 @@ function Screen({
   }
 }
 
-export function AppFrame() {
+export interface AppFrameProps {
+  /** When true (HTTP server mode), gates the workspace behind passkey Login until signed in. */
+  requireAuth?: boolean
+  authFetchImpl?: typeof fetch
+  webauthn?: PasskeyBrowserAdapter
+}
+
+export function AppFrame({ requireAuth = false, authFetchImpl, webauthn }: AppFrameProps = {}) {
+  const [signedIn, setSignedIn] = useState(!requireAuth)
   const route = useRoute()
   const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(browserStorage()))
   const narrow = useNarrow()
@@ -78,8 +87,8 @@ export function AppFrame() {
   const [expandedWhileNarrow, setExpandedWhileNarrow] = useState(false)
 
   useEffect(() => {
-    if (route === '/') replaceRoute('/today')
-  }, [route])
+    if (signedIn && route === '/') replaceRoute('/today')
+  }, [signedIn, route])
 
   const latest = useRef(preferences)
 
@@ -113,6 +122,16 @@ export function AppFrame() {
   function toggleCollapsed() {
     if (narrow) setExpandedWhileNarrow((v) => !v)
     else change((p) => ({ ...p, sidebarCollapsed: !p.sidebarCollapsed }))
+  }
+
+  if (requireAuth && !signedIn) {
+    return (
+      <Login
+        onSignedIn={() => setSignedIn(true)}
+        {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        {...(webauthn ? { webauthn } : {})}
+      />
+    )
   }
 
   return (

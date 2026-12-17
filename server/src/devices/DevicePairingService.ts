@@ -598,6 +598,51 @@ export class DevicePairingService {
         );
       }
 
+      const parentOutcome = result.ok ? 'committed' : 'failed';
+      const parentReceipt = {
+        provider: 'mac_helper',
+        at: now.toISOString(),
+        job_id: jobId,
+        ok: result.ok,
+      };
+      await tx`
+        UPDATE action_proposals
+           SET outcome = ${parentOutcome},
+               receipt = ${JSON.stringify(parentReceipt)}::text::jsonb
+         WHERE id = ${updated.action_proposal_id}
+           AND outcome IS NULL
+      `;
+
+      // If this helper job failed, fail any approved actions waiting on it via after_action_id
+      // so a dependent mail.delete_forever can never execute after a failed pdf.file.
+      if (!result.ok) {
+        const failReceipt = {
+          provider: 'server',
+          at: now.toISOString(),
+          response: 'the action it waited for did not succeed',
+        };
+        const failedDependents = await tx<{ id: string; action_type: string; action_hash: string }[]>`
+          UPDATE action_proposals
+             SET outcome = 'failed',
+                 receipt = ${JSON.stringify(failReceipt)}::text::jsonb
+           WHERE state = 'approved'
+             AND outcome IS NULL
+             AND params ->> 'after_action_id' = ${updated.action_proposal_id}::text
+          RETURNING id, action_type, action_hash
+        `;
+        for (const dep of failedDependents) {
+          await appendAuditEvent(tx, this.tenantId, {
+            actorId: deviceId,
+            actorKind: 'system',
+            action: dep.action_type,
+            outcome: 'failed',
+            contentHash: dep.action_hash,
+            reason: 'prerequisite did not succeed',
+            detail: { contract: true, action_proposal_id: dep.id, after_action_id: updated.action_proposal_id },
+          });
+        }
+      }
+
       // Never-purged audit_events carries ONLY structured metadata (no raw receipt or free-form error text; CWE-532).
       await appendAuditEvent(tx, this.tenantId, {
         actorId: deviceId,

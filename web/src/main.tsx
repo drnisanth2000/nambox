@@ -25,7 +25,7 @@ const apiPromise: Promise<NamBoxApi> =
 void apiPromise.then((api) => {
   createRoot(root).render(
     <ApiProvider api={api}>
-      <AppFrame />
+      <AppFrame requireAuth={import.meta.env.VITE_API === 'http'} />
     </ApiProvider>,
   )
 }).catch((error: unknown) => {

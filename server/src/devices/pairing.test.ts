@@ -374,4 +374,56 @@ describe('D2 pairing and helper job channel', () => {
     expect(r1.revoked_at).not.toBeNull();
     expect(r2.revoked_at).toBe(r1.revoked_at);
   });
+
+  it('atomically queues helper_jobs on approveAction and cascades helper failure to dependent after_action_id actions', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+
+    const code = await devices.createPairingCode({ deviceName: 'Wired Mac' });
+    const paired = await devices.exchangePairingCode({ code: code.code });
+
+    // Create a pdf.file proposal and a dependent mail.delete_forever waiting on it
+    const fileProp = await records.createActionProposal(
+      'pdf.file',
+      { ...VALID_PDF_FILE, file_name: '2026-12-01_wired.pdf' },
+      'File statement',
+      null,
+      'wired-file-1',
+    );
+    const delProp = await records.createActionProposal(
+      'mail.delete_forever',
+      { mail_id: VALID_PDF_FILE.mail_id, after_action_id: fileProp.id },
+      'Delete after filing',
+      null,
+      'wired-del-1',
+    );
+
+    // Approving pdf.file atomically queues a helper_jobs row (no manual enqueueApprovedJob needed!)
+    // and leaves action_proposals.outcome = null until the Mac helper reports back.
+    const approvedFile = await records.approveAction(fileProp.id, fileProp.action_hash, 'wired-file-approve');
+    expect(approvedFile.state).toBe('approved');
+    expect(approvedFile.outcome).toBeNull();
+
+    const approvedDel = await records.approveAction(delProp.id, delProp.action_hash, 'wired-del-approve');
+    expect(approvedDel.state).toBe('approved');
+    expect(approvedDel.outcome).toBeNull();
+
+    // Helper claims the automatically-queued job and reports failure
+    const claimed = await devices.claimNextJob(paired.device.id);
+    expect(claimed?.action_proposal_id).toBe(fileProp.id);
+
+    await devices.reportJobResult(paired.device.id, claimed!.id, {
+      ok: false,
+      error: 'Disk full',
+    });
+
+    // Both the pdf.file proposal AND the waiting mail.delete_forever settle as failed!
+    const all = await records.listActionProposals({ include: 'all' });
+    const finalFile = all.find((a) => a.id === fileProp.id)!;
+    const finalDel = all.find((a) => a.id === delProp.id)!;
+    expect(finalFile.outcome).toBe('failed');
+    expect(finalDel.outcome).toBe('failed');
+    expect(finalDel.receipt?.response).toBe('the action it waited for did not succeed');
+  });
 });

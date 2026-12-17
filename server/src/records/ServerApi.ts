@@ -13,7 +13,7 @@ import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/e
 import { actionHash, canonicalJson, sha256Hex } from '../../../web/src/api/hash.js';
 import { buildProposal, type BuildContext } from '../../../web/src/api/core/builder.js';
 import { runQuery } from '../../../web/src/api/core/query.js';
-import { checkActionParams, isMailCleanup, isMailRunnerAction, isMailSend } from '../../../web/src/api/core/actions.js';
+import { checkActionParams, isHelperAction, isMailCleanup, isMailRunnerAction, isMailSend } from '../../../web/src/api/core/actions.js';
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import { contentHash as storedContentHash, type Attachment } from '../db/records.js';
@@ -766,6 +766,41 @@ export class ServerApi implements NamBoxApi {
       reason = 'prerequisite did not succeed';
     } else if (isMailRunnerAction(a.action_type) || isMailCleanup(a.action_type)) {
       return; // B3/B4/B5: approved, and left for the mail/cleanup runner, which carries it out outside this transaction
+    } else if (isHelperAction(a.action_type)) {
+      // D2/D4/D5/D6: approved, atomically queued as a durable helper job, and left with outcome = null
+      // until the paired Mac helper reports execution via DevicePairingService.reportJobResult.
+      const jobId = uuidv7();
+      const inserted = await tx<{ id: string }[]>`
+        INSERT INTO helper_jobs (
+          id, tenant_id, action_proposal_id, action_type, params, state, created_at
+        )
+        VALUES (
+          ${jobId},
+          ${this.tenantId},
+          ${a.id},
+          ${a.action_type},
+          ${JSON.stringify(a.params)}::text::jsonb,
+          'queued',
+          ${now}
+        )
+        ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
+        RETURNING id
+      `;
+      if (inserted.length > 0) {
+        await appendAuditEvent(tx, this.tenantId, {
+          actorId: this.tenantId,
+          actorKind: 'system',
+          action: 'helper.job_queued',
+          outcome: 'committed',
+          detail: {
+            contract: true,
+            job_id: jobId,
+            action_proposal_id: a.id,
+            action_type: a.action_type,
+          },
+        });
+      }
+      return;
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';

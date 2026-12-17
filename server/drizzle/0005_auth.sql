@@ -45,7 +45,7 @@ ALTER TABLE auth_challenges FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON auth_challenges
   USING (tenant_id = app_tenant()) WITH CHECK (tenant_id = app_tenant());
 --> statement-breakpoint
-GRANT SELECT, INSERT, UPDATE ON auth_challenges TO nambox_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON auth_challenges TO nambox_app;
 --> statement-breakpoint
 GRANT SELECT ON auth_challenges TO nambox_verify;
 --> statement-breakpoint

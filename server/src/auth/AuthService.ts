@@ -1,6 +1,6 @@
 // A5: passkey login (WebAuthn via @simplewebauthn/server), opaque-token sessions, and device revocation.
 // Every table is tenant-scoped under Postgres RLS (§11.5) and every state change writes to audit_events (§11.4).
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -21,6 +21,7 @@ import { withTenant } from '../db/tenant.js';
 
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const DEFAULT_MAX_PENDING_CHALLENGES = 32;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DEVICE_NAME_LEN = 120;
 
@@ -32,8 +33,16 @@ export interface AuthServiceOptions {
   expectedOrigin: string | string[];
   rpName?: string;
   userName?: string;
+  /**
+   * One-time owner bootstrap secret (e.g. from NAMBOX_BOOTSTRAP_TOKEN) required to enroll the
+   * first passkey when 0 passkeys exist. Fails closed if omitted or blank; permanently ignored
+   * once any passkey is registered.
+   */
+  bootstrapToken?: string;
   sessionTtlMs?: number;
   challengeTtlMs?: number;
+  /** Maximum active unexpired challenges per tenant before returning 429 rate_limited. Defaults to 32. */
+  maxPendingChallenges?: number;
   now?: () => Date;
 }
 
@@ -80,6 +89,7 @@ interface StoredError {
 
 interface IdempotencyEnvelope {
   method: string;
+  targetId?: string;
   value?: Device;
   error?: StoredError;
 }
@@ -96,10 +106,14 @@ function cleanDeviceName(raw: unknown): string {
 }
 
 export class AuthError extends Error {
-  readonly status: 400 | 401 | 404;
-  readonly code: 'unauthenticated' | 'invalid_params' | 'not_found';
+  readonly status: 400 | 401 | 404 | 429;
+  readonly code: 'unauthenticated' | 'invalid_params' | 'not_found' | 'rate_limited';
 
-  constructor(status: 400 | 401 | 404, code: 'unauthenticated' | 'invalid_params' | 'not_found', message: string) {
+  constructor(
+    status: 400 | 401 | 404 | 429,
+    code: 'unauthenticated' | 'invalid_params' | 'not_found' | 'rate_limited',
+    message: string,
+  ) {
     super(message);
     this.name = 'AuthError';
     this.status = status;
@@ -122,6 +136,8 @@ export class AuthService {
   private readonly userName: string;
   private readonly sessionTtlMs: number;
   private readonly challengeTtlMs: number;
+  private readonly maxPendingChallenges: number;
+  private readonly bootstrapTokenHash: Buffer | null;
   private readonly now: () => Date;
 
   constructor(private readonly o: AuthServiceOptions) {
@@ -134,13 +150,33 @@ export class AuthService {
     this.userName = o.userName ?? 'owner';
     this.sessionTtlMs = o.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.challengeTtlMs = o.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS;
-    if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs <= 0) {
-      throw new RangeError('sessionTtlMs must be a finite positive number');
+    this.maxPendingChallenges = o.maxPendingChallenges ?? DEFAULT_MAX_PENDING_CHALLENGES;
+    const rawBootstrap = typeof o.bootstrapToken === 'string' ? o.bootstrapToken.trim() : '';
+    this.bootstrapTokenHash = rawBootstrap
+      ? createHash('sha256').update(rawBootstrap, 'utf8').digest()
+      : null;
+    // Do not retain the raw bootstrap secret on the options object.
+    const { bootstrapToken: _omitted, ...safeOpts } = o;
+    void _omitted;
+    this.o = safeOpts;
+    if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs < 1000) {
+      throw new RangeError('sessionTtlMs must be a finite number of at least 1000 ms');
     }
     if (!Number.isFinite(this.challengeTtlMs) || this.challengeTtlMs <= 0) {
       throw new RangeError('challengeTtlMs must be a finite positive number');
     }
+    if (!Number.isInteger(this.maxPendingChallenges) || this.maxPendingChallenges <= 0) {
+      throw new RangeError('maxPendingChallenges must be a positive integer');
+    }
     this.now = o.now ?? (() => new Date());
+  }
+
+  private _verifyBootstrapToken(provided: unknown): boolean {
+    if (!this.bootstrapTokenHash || typeof provided !== 'string') return false;
+    const trimmed = provided.trim();
+    if (!trimmed) return false;
+    const candidate = createHash('sha256').update(trimmed, 'utf8').digest();
+    return timingSafeEqual(candidate, this.bootstrapTokenHash);
   }
 
   get sessionMaxAgeSeconds(): number {
@@ -167,13 +203,15 @@ export class AuthService {
   }
 
   /**
-   * Starts passkey registration. Allowed without a session ONLY during first-passkey bootstrap
-   * (0 passkeys ever registered). Once any passkey exists (even if later revoked), an active
-   * authenticated session verified inside the same transaction is required.
+   * Starts passkey registration. During first-passkey bootstrap (0 passkeys ever registered),
+   * requires a valid owner bootstrap token (fail-closed if none is configured). Once any passkey
+   * exists (even if later revoked), the bootstrap token is ignored and an active authenticated
+   * session verified inside the same transaction is required.
    */
   async beginRegistration(opts: {
     rawSessionToken?: string | null;
     callerSession?: AuthSession | null;
+    bootstrapToken?: string | null;
   }): Promise<{ challengeId: string; options: PublicKeyCredentialCreationOptionsJSON }> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
@@ -182,8 +220,12 @@ export class AuthService {
       const verifiedSession = opts.rawSessionToken !== undefined
         ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
         : (opts.callerSession ?? null);
-      if (existing.length > 0 && !verifiedSession) {
-        throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+      if (existing.length > 0) {
+        if (!verifiedSession) {
+          throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+        }
+      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to register the first passkey');
       }
 
       const options = await generateRegistrationOptions({
@@ -204,11 +246,7 @@ export class AuthService {
       });
 
       const now = this.now();
-      const challengeId = uuidv7();
-      const expiresAt = new Date(now.getTime() + this.challengeTtlMs);
-      await tx`
-        INSERT INTO auth_challenges (id, tenant_id, kind, challenge, expires_at, created_at)
-        VALUES (${challengeId}, ${this.o.tenantId}, 'register', ${options.challenge}, ${expiresAt}, ${now})`;
+      const challengeId = await this._insertChallengeTx(tx, 'register', options.challenge, now);
       return { challengeId, options };
     });
   }
@@ -224,6 +262,7 @@ export class AuthService {
     deviceName?: string;
     rawSessionToken?: string | null;
     callerSession?: AuthSession | null;
+    bootstrapToken?: string | null;
   }): Promise<{ device: Device; session: AuthSession; sessionToken: string }> {
     if (!UUID.test(opts.challengeId)) {
       throw new AuthError(400, 'invalid_params', 'Invalid registration challenge');
@@ -240,8 +279,12 @@ export class AuthService {
       const verifiedSession = opts.rawSessionToken !== undefined
         ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
         : (opts.callerSession ?? null);
-      if ((totalCount?.n ?? 0) > 0 && !verifiedSession) {
-        throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+      if ((totalCount?.n ?? 0) > 0) {
+        if (!verifiedSession) {
+          throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+        }
+      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to register the first passkey');
       }
 
       const [ch] = await tx<{ challenge: string }[]>`
@@ -283,7 +326,7 @@ export class AuthService {
       const [totalCount] = await tx<{ n: number }[]>`
         SELECT count(*)::int AS n FROM auth_passkeys`;
       const verifiedSession = opts.rawSessionToken !== undefined
-        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
+        ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken, true) : null)
         : (opts.callerSession ?? null);
       if ((totalCount?.n ?? 0) > 0 && !verifiedSession) {
         throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
@@ -308,7 +351,7 @@ export class AuthService {
         actorKind: 'owner',
         action: 'auth.passkey_register',
         outcome: 'committed',
-        detail: { passkey_id: passkeyId, device_name: deviceName },
+        detail: { contract: true, passkey_id: passkeyId, device_name: deviceName },
       });
 
       return {
@@ -344,11 +387,7 @@ export class AuthService {
       });
 
       const now = this.now();
-      const challengeId = uuidv7();
-      const expiresAt = new Date(now.getTime() + this.challengeTtlMs);
-      await tx`
-        INSERT INTO auth_challenges (id, tenant_id, kind, challenge, expires_at, created_at)
-        VALUES (${challengeId}, ${this.o.tenantId}, 'authenticate', ${options.challenge}, ${expiresAt}, ${now})`;
+      const challengeId = await this._insertChallengeTx(tx, 'authenticate', options.challenge, now);
       return { challengeId, options };
     });
   }
@@ -426,7 +465,7 @@ export class AuthService {
         actorKind: 'owner',
         action: 'auth.login',
         outcome: 'committed',
-        detail: { passkey_id: passkey.id, session_id: session.id },
+        detail: { contract: true, passkey_id: passkey.id, session_id: session.id },
       });
       return { session, sessionToken };
     });
@@ -455,7 +494,7 @@ export class AuthService {
           actorKind: 'owner',
           action: 'auth.logout',
           outcome: 'committed',
-          detail: { session_id: revoked.id },
+          detail: { contract: true, session_id: revoked.id },
         });
       }
     });
@@ -482,7 +521,9 @@ export class AuthService {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:${idempotencyKey}`}, 0))`;
       const [seen] = await tx<{ ok: boolean; response: IdempotencyEnvelope }[]>`
         SELECT ok, response FROM idempotency_keys WHERE key = ${idempotencyKey}`;
-      if (seen && seen.response.method !== 'revokeDevice') throw keyReused();
+      if (seen && (seen.response.method !== 'revokeDevice' || (seen.response.targetId !== undefined && seen.response.targetId !== id))) {
+        throw keyReused();
+      }
       if (seen) {
         return seen.ok
           ? { ok: true as const, value: seen.response.value! }
@@ -492,6 +533,7 @@ export class AuthService {
       try {
         if (!UUID.test(id)) throw new ApiError(404, 'not_found', 'Device not found');
         const now = this.now();
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
         const [passkey] = await tx<PasskeyRow[]>`
           SELECT id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at, revoked_at
           FROM auth_passkeys
@@ -501,6 +543,15 @@ export class AuthService {
         if (passkey.revoked_at) {
           throw new ApiError(409, 'already_revoked', 'This device was already revoked');
         }
+        const [activeCount] = await tx<{ n: number }[]>`
+          SELECT count(*)::int AS n FROM auth_passkeys WHERE revoked_at IS NULL`;
+        if ((activeCount?.n ?? 0) <= 1) {
+          throw new ApiError(
+            409,
+            'invalid_params',
+            'Cannot revoke your only active passkey — register another device first',
+          );
+        }
 
         await tx`UPDATE auth_passkeys SET revoked_at = ${now} WHERE id = ${id}`;
         await tx`UPDATE auth_sessions SET revoked_at = ${now} WHERE passkey_id = ${id} AND revoked_at IS NULL`;
@@ -509,11 +560,11 @@ export class AuthService {
           actorKind: 'owner',
           action: 'auth.device_revoke',
           outcome: 'committed',
-          detail: { passkey_id: id, device_name: passkey.device_name },
+          detail: { contract: true, passkey_id: id, device_name: passkey.device_name },
         });
 
         const device = toDevice({ ...passkey, revoked_at: now });
-        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', value: device };
+        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', targetId: id, value: device };
         await tx`
           INSERT INTO idempotency_keys (tenant_id, key, ok, response)
           VALUES (${this.o.tenantId}, ${idempotencyKey}, true, ${JSON.stringify(envelope)}::text::jsonb)`;
@@ -525,7 +576,7 @@ export class AuthService {
           if (error[k] !== undefined) extra[k] = error[k];
         }
         const storedErr: StoredError = { status: error.status, code: error.code, message: error.message, extra };
-        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', error: storedErr };
+        const envelope: IdempotencyEnvelope = { method: 'revokeDevice', targetId: id, error: storedErr };
         await tx`
           INSERT INTO idempotency_keys (tenant_id, key, ok, response)
           VALUES (${this.o.tenantId}, ${idempotencyKey}, false, ${JSON.stringify(envelope)}::text::jsonb)`;
@@ -535,6 +586,29 @@ export class AuthService {
 
     if (outcome.ok) return outcome.value;
     throw new ApiError(outcome.error.status, outcome.error.code, outcome.error.message, outcome.error.extra);
+  }
+
+  private async _insertChallengeTx(
+    tx: TransactionSql,
+    kind: 'register' | 'authenticate',
+    challenge: string,
+    now: Date,
+  ): Promise<string> {
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_challenges:${kind}`}, 0))`;
+    await tx`DELETE FROM auth_challenges WHERE expires_at <= ${now} OR used_at IS NOT NULL`;
+    const [pending] = await tx<{ n: number }[]>`
+      SELECT count(*)::int AS n
+      FROM auth_challenges
+      WHERE kind = ${kind} AND used_at IS NULL AND expires_at > ${now}`;
+    if ((pending?.n ?? 0) >= this.maxPendingChallenges) {
+      throw new AuthError(429, 'rate_limited', 'Too many pending sign-in challenges; try again shortly');
+    }
+    const challengeId = uuidv7();
+    const expiresAt = new Date(now.getTime() + this.challengeTtlMs);
+    await tx`
+      INSERT INTO auth_challenges (id, tenant_id, kind, challenge, expires_at, created_at)
+      VALUES (${challengeId}, ${this.o.tenantId}, ${kind}, ${challenge}, ${expiresAt}, ${now})`;
+    return challengeId;
   }
 
   private async _createSessionTx(
@@ -564,18 +638,33 @@ export class AuthService {
     };
   }
 
-  private async _verifySessionTx(tx: TransactionSql, rawToken: string): Promise<AuthSession | null> {
+  private async _verifySessionTx(
+    tx: TransactionSql,
+    rawToken: string,
+    lockForShare = false,
+  ): Promise<AuthSession | null> {
     const now = this.now();
     const tokenHash = sha256Hex(rawToken);
-    const [row] = await tx<SessionRow[]>`
-      SELECT s.id, s.passkey_id, s.device_name, s.created_at, s.expires_at
-      FROM auth_sessions s
-      JOIN auth_passkeys p ON p.id = s.passkey_id
-      WHERE s.token_hash = ${tokenHash}
-        AND s.revoked_at IS NULL
-        AND p.revoked_at IS NULL
-        AND s.expires_at > ${now}
-      LIMIT 1`;
+    const [row] = lockForShare
+      ? await tx<SessionRow[]>`
+          SELECT s.id, s.passkey_id, s.device_name, s.created_at, s.expires_at
+          FROM auth_sessions s
+          JOIN auth_passkeys p ON p.id = s.passkey_id
+          WHERE s.token_hash = ${tokenHash}
+            AND s.revoked_at IS NULL
+            AND p.revoked_at IS NULL
+            AND s.expires_at > ${now}
+          LIMIT 1
+          FOR SHARE OF s, p`
+      : await tx<SessionRow[]>`
+          SELECT s.id, s.passkey_id, s.device_name, s.created_at, s.expires_at
+          FROM auth_sessions s
+          JOIN auth_passkeys p ON p.id = s.passkey_id
+          WHERE s.token_hash = ${tokenHash}
+            AND s.revoked_at IS NULL
+            AND p.revoked_at IS NULL
+            AND s.expires_at > ${now}
+          LIMIT 1`;
     if (!row) return null;
     return {
       id: row.id,

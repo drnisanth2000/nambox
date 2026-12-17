@@ -278,27 +278,37 @@ the owner.
 
 ### B3. Approved changes to Gmail
 - **Outcome:** approved action proposals for archive, labels, read state,
-  draft, Trash and delete forever run against Gmail and write a receipt; the
+  Trash and delete forever run against Gmail and write a receipt; the
   local record changes only through a version carrying that audit event id.
+  Approval leaves the action approved with no outcome; the runner writes
+  "done" or "failed" once Gmail answers (decision 245). Delete forever also
+  empties the mail's older versions, the proposal snapshots and settled
+  actions about it, and clears its telemetry link, through the one audited
+  erasure path; audit_events is never touched (decision 246). Saving a draft
+  moved to B4.
 - **Size:** Several sessions. **Depends on:** B1, A7.
 - **In scope:** `server/src/mail/out/`.
 - **Check:** `npm test -- mail/out` passes: nothing reaches the fake box
   without an approved proposal; with the kill switch on, nothing runs; a
   failed IMAP call gives a failed receipt and no local change; delete forever
-  leaves a tombstone and an audit event without content.
+  leaves a tombstone and an audit event without content, and no older copy
+  of the mail keeps its text; an ordinary update cannot change a version.
 
 ### B4. Sending: reply, new mail, forward
 - **Outcome:** approved sends go out over SMTP from the address the mail was
   sent to (send-as). If that address is not a send-as in Gmail the card cannot
   be approved until the owner fixes it or switches this reply to the personal
   address (which changes the action hash). The sent copy is found in Sent and
-  attached to the receipt. A reply takes the answered mail's tags.
+  attached to the receipt. A reply takes the answered mail's tags. Saving a
+  Gmail draft (`mail.save_draft`) is built here too, moved from B3, and stays
+  its own approved action.
 - **Size:** One session. **Depends on:** B3.
 - **In scope:** `server/src/mail/out/`.
 - **Packages:** `nodemailer`.
 - **Check:** `npm test -- mail/send` passes: missing send-as → approval
   refused; switch → new hash; the receipt links the Sent copy; the reply
-  carries the original's tags.
+  carries the original's tags; a draft reaches Gmail only after its own
+  approval.
 
 ### B5. Clean-up list: batch Trash and undo
 - **Outcome:** one approval moves exactly the ticked mails to Gmail Trash,
@@ -391,6 +401,18 @@ synthetic patient mails written for tests (no real case, ever).
 - **No lasting code map:** after a request ends, nothing stored maps a code
   to a real name. The decoder may remember spellings (`org 1` for `ORG_1`).
   A test checks the stored tables after a request for any code-to-name link.
+- **Same request shape (decision 241):** every request is built in one fixed
+  order, the parts that rarely change first (instructions, answer lists, the
+  owner's general rules) and the mail's question last, so a model that caches
+  can reuse that opening. The opening holds no name or address: a rule that
+  names a sender is applied by NamBox before the call, or sent in the mail's
+  own part under that request's fresh codes (C2, decision 198), never in the
+  shared opening. A test checks two requests for different mails share the
+  same opening, byte for byte, up to the mail's part; this proves the shape
+  is consistent, not that the provider caches it. Whether a model caches
+  (some need an explicit cache marker, some endpoints have none) is checked
+  per model, and any saving is measured from the provider's reported cached
+  tokens, not assumed.
 
 ### C6. Rules, patterns and learning
 - **Outcome:** suggestions follow the order of authority (owner rule, learned

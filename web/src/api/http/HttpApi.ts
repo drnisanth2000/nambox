@@ -80,13 +80,19 @@ export class HttpApi implements NamBoxApi {
     body?: unknown,
     idempotencyKey?: string,
   ): Promise<T> {
-    const headers: Record<string, string> = { ...this._headers };
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this._headers)) {
+      const lower = k.toLowerCase();
+      if (method === 'POST' && lower === 'content-type') continue;
+      if (idempotencyKey !== undefined && lower === 'idempotency-key') continue;
+      headers[k] = v;
+    }
     if (method === 'POST') {
       headers['Content-Type'] = 'application/json';
     }
     if (idempotencyKey !== undefined) {
-      if (/[^\x20-\x7e]/.test(idempotencyKey)) {
-        throw new ApiError(422, 'invalid_key', 'The request key must be 1 to 200 characters');
+      if (/[^\x20-\x7e]/.test(idempotencyKey) || idempotencyKey !== idempotencyKey.trim()) {
+        throw new ApiError(422, 'invalid_key', 'The request key must be 1 to 200 characters without leading or trailing spaces');
       }
       headers['Idempotency-Key'] = idempotencyKey;
     }

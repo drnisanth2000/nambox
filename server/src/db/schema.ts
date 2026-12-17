@@ -46,6 +46,7 @@ export const recordVersions = pgTable('record_versions', {
   createdBy: uuid('created_by'),
   source: text('source').notNull(),
   auditEventId: uuid('audit_event_id').notNull(),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const auditEvents = pgTable('audit_events', {
@@ -148,6 +149,7 @@ export const proposals = pgTable('proposals', {
   createdAt: timestamp('created_at', tz).notNull(),
   decidedAt: timestamp('decided_at', tz),
   ownerNote: text('owner_note'),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const proposalItems = pgTable('proposal_items', {
@@ -165,6 +167,7 @@ export const proposalItems = pgTable('proposal_items', {
   trashed: boolean('trashed').notNull(),
   contentHash: text('content_hash').notNull(),
   changes: jsonb('changes').notNull(),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const actionProposals = pgTable('action_proposals', {
@@ -184,6 +187,7 @@ export const actionProposals = pgTable('action_proposals', {
   outcome: text('outcome'),
   receipt: jsonb('receipt'),
   ownerNote: text('owner_note'),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const idempotencyKeys = pgTable('idempotency_keys', {
@@ -290,6 +294,42 @@ export const helperJobs = pgTable('helper_jobs', {
   createdAt: timestamp('created_at', tz).notNull(),
 });
 
+export const rules = pgTable('rules', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  name: text('name').notNull(),
+  source: text('source').notNull(),
+  enabled: boolean('enabled').notNull(),
+  whenClause: jsonb('when_clause').notNull(),
+  thenClause: jsonb('then_clause').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
+export const ruleCorrections = pgTable('rule_corrections', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  patternKind: text('pattern_kind').notNull(),
+  patternValue: text('pattern_value').notNull(),
+  targetKind: text('target_kind').notNull(),
+  targetValue: text('target_value').notNull(),
+  correctionCount: integer('correction_count').notNull(),
+  offerState: text('offer_state').notNull(),
+  ruleId: uuid('rule_id'),
+  createdAt: timestamp('created_at', tz).notNull(),
+  updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
+export const suggestionOverrides = pgTable('suggestion_overrides', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  caseKey: text('case_key').notNull(),
+  suggestionKind: text('suggestion_kind').notNull(),
+  suggestionValue: text('suggestion_value').notNull(),
+  source: text('source').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
@@ -309,6 +349,9 @@ export const ALL_TABLES = {
   'public.kill_switches': killSwitches,
   'public.secrets': secrets,
   'public.setups': setups,
+  'public.rules': rules,
+  'public.rule_corrections': ruleCorrections,
+  'public.suggestion_overrides': suggestionOverrides,
   'public.auth_passkeys': authPasskeys,
   'public.auth_challenges': authChallenges,
   'public.auth_sessions': authSessions,

@@ -57,10 +57,13 @@ export class HelperClient {
     this.handler = opts.handler;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.pollIntervalMs = pollIntervalMs;
+    this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.timer = null;
     this.running = false;
     this.runId = 0;
+    /** @type {{ job: any, ok: boolean, receipt?: Record<string, unknown>, errorMessage?: string } | null} */
+    this.pendingReport = null;
   }
 
   /**
@@ -85,6 +88,7 @@ export class HelperClient {
         code: input.pairingCode,
         ...(input.deviceName !== undefined ? { device_name: input.deviceName } : {}),
       }),
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     const data = await res.json().catch(() => ({}));
@@ -108,8 +112,60 @@ export class HelperClient {
   }
 
   /**
-   * Performs one outbound poll cycle: claims at most one approved job, runs the local handler,
-   * and reports the receipt or failure back to the server.
+   * Sends a completed job's result back to the server. Retains `this.pendingReport` on
+   * transient network or 5xx/429 failures so the next poll retries reporting before claiming new work.
+   * @param {{ deviceToken: string, cfClientId: string | null, cfClientSecret: string | null }} creds
+   * @param {{ job: any, ok: boolean, receipt?: Record<string, unknown>, errorMessage?: string }} entry
+   */
+  async _submitReport(creds, entry) {
+    let reportRes;
+    try {
+      reportRes = await this.fetchImpl(
+        `${this.baseUrl}/api/v1/helper/jobs/${encodeURIComponent(entry.job.id)}/result`,
+        {
+          method: 'POST',
+          headers: buildHeaders(creds),
+          body: JSON.stringify({
+            ok: entry.ok,
+            ...(entry.receipt !== undefined ? { receipt: entry.receipt } : {}),
+            ...(entry.errorMessage !== undefined ? { error: entry.errorMessage } : {}),
+          }),
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        },
+      );
+    } catch (err) {
+      this.pendingReport = entry;
+      throw err;
+    }
+
+    if (reportRes.status === 401 || reportRes.status === 403) {
+      this.pendingReport = null;
+      return { status: 'unauthorized', statusCode: reportRes.status };
+    }
+    if (!reportRes.ok) {
+      const errData = await reportRes.json().catch(() => ({}));
+      const retryable = reportRes.status >= 500 || reportRes.status === 429;
+      this.pendingReport = retryable ? entry : null;
+      throw new HelperClientError(
+        reportRes.status,
+        typeof errData.code === 'string' ? errData.code : 'report_failed',
+        typeof errData.message === 'string' ? errData.message : 'Could not report job result',
+      );
+    }
+
+    this.pendingReport = null;
+    return {
+      status: 'processed',
+      job: entry.job,
+      ok: entry.ok,
+      ...(entry.receipt !== undefined ? { receipt: entry.receipt } : {}),
+      ...(entry.errorMessage !== undefined ? { error: entry.errorMessage } : {}),
+    };
+  }
+
+  /**
+   * Performs one outbound poll cycle: retries any pending unreported result first, otherwise
+   * claims at most one approved job, runs the local handler, and reports the receipt or failure.
    * Handlers may return either a plain receipt object (treated as ok: true) or a structured
    * `{ ok: boolean, receipt?: Record<string, unknown>, error?: string }` result.
    * @returns {Promise<
@@ -125,10 +181,15 @@ export class HelperClient {
       return { status: 'unpaired' };
     }
 
+    if (this.pendingReport !== null) {
+      return this._submitReport(creds, this.pendingReport);
+    }
+
     const claimRes = await this.fetchImpl(`${this.baseUrl}/api/v1/helper/jobs/claim`, {
       method: 'POST',
       headers: buildHeaders(creds),
       body: '{}',
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     if (claimRes.status === 401 || claimRes.status === 403) {
@@ -175,38 +236,12 @@ export class HelperClient {
       errorMessage = err instanceof Error ? err.message : 'Local job execution failed';
     }
 
-    const reportRes = await this.fetchImpl(
-      `${this.baseUrl}/api/v1/helper/jobs/${encodeURIComponent(job.id)}/result`,
-      {
-        method: 'POST',
-        headers: buildHeaders(creds),
-        body: JSON.stringify({
-          ok,
-          ...(receipt !== undefined ? { receipt } : {}),
-          ...(errorMessage !== undefined ? { error: errorMessage } : {}),
-        }),
-      },
-    );
-
-    if (reportRes.status === 401 || reportRes.status === 403) {
-      return { status: 'unauthorized', statusCode: reportRes.status };
-    }
-    if (!reportRes.ok) {
-      const errData = await reportRes.json().catch(() => ({}));
-      throw new HelperClientError(
-        reportRes.status,
-        typeof errData.code === 'string' ? errData.code : 'report_failed',
-        typeof errData.message === 'string' ? errData.message : 'Could not report job result',
-      );
-    }
-
-    return {
-      status: 'processed',
+    return this._submitReport(creds, {
       job,
       ok,
       ...(receipt !== undefined ? { receipt } : {}),
-      ...(errorMessage !== undefined ? { error: errorMessage } : {}),
-    };
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+    });
   }
 
   /** Starts the background polling loop; automatically stops if credentials are revoked (401). */

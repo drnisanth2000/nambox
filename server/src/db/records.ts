@@ -67,10 +67,15 @@ export class RecordConflict extends Error {
 export async function createRecord(
   tx: TransactionSql,
   tenantId: string,
-  input: { kind: string; content: VersionContent; actor: Actor; source: VersionSource; action: string },
+  input: {
+    recordId?: string;
+    kind: string; content: VersionContent; actor: Actor; source: VersionSource; action: string;
+    /** More for the version's audit event: an approved send's receipt and contract detail (B4). */
+    audit?: { detail?: Json; receipt?: Json; reason?: string | null };
+  },
 ): Promise<{ recordId: string; versionId: string; eventId: string }> {
   refusePhi(input.content);
-  const recordId = uuidv7();
+  const recordId = input.recordId ?? uuidv7();
   const versionId = uuidv7();
   const eventId = uuidv7();
   const hash = contentHash(recordId, input.kind, input.content);
@@ -86,6 +91,9 @@ export async function createRecord(
     id: eventId, actorId: input.actor.id, actorKind: input.actor.kind,
     action: input.action, outcome: 'committed',
     recordId, versionId, contentHash: hash,
+    ...(input.audit?.detail !== undefined ? { detail: input.audit.detail } : {}),
+    ...(input.audit?.receipt !== undefined ? { receipt: input.audit.receipt } : {}),
+    ...(input.audit?.reason !== undefined ? { reason: input.audit.reason } : {}),
   });
   return { recordId, versionId, eventId };
 }
@@ -104,6 +112,8 @@ export async function changeRecord(
     actor: Actor;
     source: VersionSource;
     action: string;
+    /** More for the version's audit event: an approved action's receipt and contract detail (B3). */
+    audit?: { detail?: Json; receipt?: Json; reason?: string | null };
   },
 ): Promise<{ versionId: string; eventId: string }> {
   refusePhi(input.content);
@@ -150,6 +160,9 @@ export async function changeRecord(
     id: eventId, actorId: input.actor.id, actorKind: input.actor.kind,
     action: input.action, outcome: 'committed',
     recordId: input.recordId, versionId, contentHash: hash,
+    ...(input.audit?.detail !== undefined ? { detail: input.audit.detail } : {}),
+    ...(input.audit?.receipt !== undefined ? { receipt: input.audit.receipt } : {}),
+    ...(input.audit?.reason !== undefined ? { reason: input.audit.reason } : {}),
   });
   return { versionId, eventId };
 }

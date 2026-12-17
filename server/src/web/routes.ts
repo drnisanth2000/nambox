@@ -1,6 +1,7 @@
 // A4: the §11.7 API over HTTP on Hono.
 // Every method in API_METHODS has a route under /api/v1; core routes call ServerApi,
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
+import { createHash } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import type {
   ActionType, BudgetAnswer, BudgetName, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
@@ -13,8 +14,9 @@ import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
 import {
-  DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType,
+  DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
+import { AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from '../mail/in/index.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
@@ -135,6 +137,15 @@ export interface ApiRouterDeps {
   budgets?: Pick<BudgetService, 'getBudgets' | 'changeBudgetLimit' | 'answerBudgetQuestion'>;
   auth?: AuthService;
   devices?: DevicePairingService;
+  /**
+   * On-demand attachment fetcher for claimed `pdf.file` helper jobs.
+   * Streams raw bytes from Gmail IMAP without storing attachments on the server.
+   */
+  fetchJobAttachment?: (req: {
+    job: HelperJob;
+    mailId: string;
+    attachmentHash: string;
+  }) => Promise<Buffer | Uint8Array | null>;
   /**
    * Optional Cloudflare Access service-token verifier for /api/v1/helper/* requests.
    * In production, Cloudflare Access enforces service tokens at the tunnel edge; this hook
@@ -597,8 +608,73 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       actionTypes = body.action_types as HelperActionType[];
     }
-    const job = await deps.devices.claimNextJob(device.id, actionTypes);
+    if (body.supports_password_pdf !== undefined && typeof body.supports_password_pdf !== 'boolean') {
+      throw new DeviceAuthError(400, 'invalid_params', 'supports_password_pdf must be a boolean');
+    }
+    // Never hand out pdf.file jobs to a capability-advertising helper if this server has no attachment download provider.
+    if (!deps.fetchJobAttachment && actionTypes !== undefined) {
+      actionTypes = actionTypes.filter((t) => t !== 'pdf.file');
+    }
+    const job = await deps.devices.claimNextJob(device.id, actionTypes, {
+      ...(typeof body.supports_password_pdf === 'boolean'
+        ? { supportsPasswordPdf: body.supports_password_pdf }
+        : {}),
+    });
     return c.json({ job });
+  });
+
+  api.get('/helper/jobs/:id/attachment', async (c) => {
+    if (!deps.devices || !deps.fetchJobAttachment) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
+    if (!device) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
+    }
+    const claimId = c.req.header('x-nambox-claim-id')?.trim() ?? '';
+    if (!claimId) {
+      throw new DeviceAuthError(400, 'invalid_params', 'X-NamBox-Claim-Id header is required');
+    }
+    const job = await deps.devices.getClaimedJobForAttachment(device.id, c.req.param('id'), claimId);
+    const mailId = typeof job.params.mail_id === 'string' ? job.params.mail_id.trim().toLowerCase() : '';
+    const attachmentHash = typeof job.params.attachment_hash === 'string'
+      ? job.params.attachment_hash.trim().toLowerCase()
+      : '';
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(mailId) || !/^[0-9a-f]{64}$/.test(attachmentHash)) {
+      throw new DeviceAuthError(400, 'invalid_params', 'Claimed pdf.file job is missing a valid mail_id or attachment_hash');
+    }
+    let fetched: Buffer | Uint8Array | null;
+    try {
+      fetched = await deps.fetchJobAttachment({ job, mailId, attachmentHash });
+    } catch (err) {
+      if (err instanceof AttachmentTooLargeError) {
+        return c.json({ code: 'payload_too_large', message: 'Attachment exceeds the 25 MiB limit' }, 413);
+      }
+      throw err;
+    }
+    if (!fetched) {
+      return c.json({ code: 'not_found', message: 'Attachment not found for this job' }, 404);
+    }
+    const bytes = Buffer.isBuffer(fetched) ? fetched : Buffer.from(fetched);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      return c.json({ code: 'payload_too_large', message: 'Attachment exceeds the 25 MiB limit' }, 413);
+    }
+    const actualHash = createHash('sha256').update(bytes).digest('hex');
+    if (actualHash !== attachmentHash) {
+      return c.json({ code: 'hash_mismatch', message: 'Attachment hash did not match the approved filing hash' }, 502);
+    }
+    // Revalidate device pairing, lease, and kill switch after the external fetch so a device
+    // revoked or kill-switched mid-download never receives PDF bytes.
+    await deps.devices.getClaimedJobForAttachment(device.id, c.req.param('id'), claimId);
+    const bodyView = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return new Response(bodyView, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 
   api.post('/helper/jobs/:id/result', async (c) => {

@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+  <title>NamBox — Pair This Mac</title>
+  <style>
+    body { font: 14px/1.5 -apple-system, system-ui, sans-serif; margin: 28px; color: #1d1d1f; background: #fff; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    p.meta { color: #555; margin: 0 0 18px; word-break: break-all; }
+    label { display: block; font-weight: 600; margin: 12px 0 4px; }
+    input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #c7c7cc; border-radius: 6px; font: inherit; }
+    button { margin-top: 18px; padding: 9px 16px; border: 0; border-radius: 6px; background: #0a66c2; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    #status { margin-top: 14px; font-weight: 500; }
+    .ok { color: #0f7a3d; }
+    .err { color: #b42318; }
+  </style>
+</head>
+<body>
+  <h1>Pair this Mac with NamBox</h1>
+  <p class="meta" id="origin">Loading status…</p>
+  <form id="pair-form">
+    <label for="code">One-time pairing code (from NamBox Settings → Devices)</label>
+    <input id="code" name="code" type="text" autocomplete="off" required placeholder="e.g. ABCD-1234">
+
+    <label for="deviceName">Mac name (optional)</label>
+    <input id="deviceName" name="deviceName" type="text" autocomplete="off" placeholder="e.g. Clinic MacBook">
+
+    <label for="cfClientId">Cloudflare Access Client ID (optional)</label>
+    <input id="cfClientId" name="cfClientId" type="text" autocomplete="off">
+
+    <label for="cfClientSecret">Cloudflare Access Client Secret (optional)</label>
+    <input id="cfClientSecret" name="cfClientSecret" type="password" autocomplete="off">
+
+    <button id="submit" type="submit">Pair this Mac</button>
+  </form>
+  <div id="status" role="status"></div>
+  <script src="./pair.js"></script>
+</body>
+</html>

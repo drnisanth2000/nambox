@@ -63,10 +63,15 @@ export class HelperClient {
     this.supportedActionTypes = Array.isArray(opts.supportedActionTypes)
       ? [...opts.supportedActionTypes]
       : null;
+    /** @type {boolean | null} */
+    this.supportsPasswordPdf = typeof opts.supportsPasswordPdf === 'boolean'
+      ? opts.supportsPasswordPdf
+      : null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.timer = null;
     this.running = false;
     this.runId = 0;
+    this.credentialGeneration = 0;
     /** @type {{ job: any, ok: boolean, receipt?: Record<string, unknown>, errorMessage?: string } | null} */
     this.pendingReport = null;
   }
@@ -115,6 +120,7 @@ export class HelperClient {
       cfClientId: input.cfClientId ?? null,
       cfClientSecret: input.cfClientSecret ?? null,
     });
+    this.credentialGeneration += 1;
     return { device: data.device };
   }
 
@@ -185,27 +191,40 @@ export class HelperClient {
    * >}
    */
   async pollOnce() {
+    const gen = this.credentialGeneration;
     const creds = await loadHelperCredentials(this.keychain);
     if (!creds.deviceToken || !creds.serverOrigin || creds.serverOrigin !== this.baseUrl) {
       return { status: 'unpaired' };
     }
 
     if (this.pendingReport !== null) {
-      return this._submitReport(creds, this.pendingReport);
+      const reportOutcome = await this._submitReport(creds, this.pendingReport);
+      if (reportOutcome.status === 'unauthorized' && this.credentialGeneration !== gen) {
+        return { status: 'idle' };
+      }
+      return reportOutcome;
     }
 
-    const claimBody = this.supportedActionTypes !== null
-      ? JSON.stringify({ action_types: this.supportedActionTypes })
-      : '{}';
+    /** @type {Record<string, unknown>} */
+    const claimPayload = {};
+    if (this.supportedActionTypes !== null) {
+      claimPayload.action_types = this.supportedActionTypes;
+    }
+    if (this.supportsPasswordPdf !== null) {
+      claimPayload.supports_password_pdf = this.supportsPasswordPdf;
+    }
     const claimRes = await this.fetchImpl(`${this.baseUrl}/api/v1/helper/jobs/claim`, {
       method: 'POST',
       headers: buildHeaders(creds),
-      body: claimBody,
+      body: JSON.stringify(claimPayload),
       redirect: 'error',
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
     if (claimRes.status === 401 || claimRes.status === 403) {
+      if (this.credentialGeneration !== gen) {
+        return { status: 'idle' };
+      }
       return { status: 'unauthorized', statusCode: claimRes.status };
     }
     if (!claimRes.ok) {

@@ -65,7 +65,8 @@ export class DeviceAuthError extends Error {
     | 'invalid_params'
     | 'not_found'
     | 'job_not_claimed'
-    | 'not_approved';
+    | 'not_approved'
+    | 'kill_switch';
 
   constructor(
     status: 400 | 401 | 404 | 409,
@@ -75,7 +76,8 @@ export class DeviceAuthError extends Error {
       | 'invalid_params'
       | 'not_found'
       | 'job_not_claimed'
-      | 'not_approved',
+      | 'not_approved'
+      | 'kill_switch',
     message: string,
   ) {
     super(message);
@@ -539,7 +541,11 @@ export class DevicePairingService {
    * Serializes with kill-switch writes (audit_heads FOR SHARE) and device revocation (helper_devices FOR SHARE),
    * respects target_device_id routing, and issues a fresh per-lease claim_id on every claim.
    */
-  async claimNextJob(deviceId: string, actionTypes?: readonly HelperActionType[]): Promise<HelperJob | null> {
+  async claimNextJob(
+    deviceId: string,
+    actionTypes?: readonly HelperActionType[],
+    opts?: { supportsPasswordPdf?: boolean },
+  ): Promise<HelperJob | null> {
     if (!UUID.test(deviceId)) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
     }
@@ -554,6 +560,7 @@ export class DevicePairingService {
       }
       if (allowedTypes.length === 0) return null;
     }
+    const skipPasswordPdf = opts?.supportsPasswordPdf === false;
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       // Lock audit_heads FOR SHARE to serialize with ServerApi.setKillSwitch (which locks audit_heads FOR UPDATE),
@@ -583,6 +590,11 @@ export class DevicePairingService {
              WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
                AND (target_device_id IS NULL OR target_device_id = ${deviceId})
                AND action_type = ANY(${allowedTypes}::text[])
+               AND (
+                 NOT ${skipPasswordPdf}
+                 OR action_type <> 'pdf.file'
+                 OR coalesce((params ->> 'password_protected')::boolean, false) = false
+               )
              ORDER BY created_at ASC, id ASC
              FOR UPDATE SKIP LOCKED
              LIMIT 1
@@ -592,6 +604,11 @@ export class DevicePairingService {
               FROM helper_jobs
              WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
                AND (target_device_id IS NULL OR target_device_id = ${deviceId})
+               AND (
+                 NOT ${skipPasswordPdf}
+                 OR action_type <> 'pdf.file'
+                 OR coalesce((params ->> 'password_protected')::boolean, false) = false
+               )
              ORDER BY created_at ASC, id ASC
              FOR UPDATE SKIP LOCKED
              LIMIT 1
@@ -632,6 +649,67 @@ export class DevicePairingService {
       });
 
       return toJob(claimed!);
+    });
+  }
+
+  /**
+   * Verifies that `deviceId` currently holds an active lease (`claim_id` match, unexpired)
+   * on a `pdf.file` helper job so the server can safely stream its approved attachment bytes.
+   */
+  async getClaimedJobForAttachment(
+    deviceId: string,
+    jobId: string,
+    claimId: string,
+  ): Promise<HelperJob> {
+    if (!UUID.test(deviceId)) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
+    }
+    if (!UUID.test(jobId)) {
+      throw new DeviceAuthError(404, 'not_found', 'Job not found');
+    }
+    if (!UUID.test(claimId)) {
+      throw new DeviceAuthError(400, 'invalid_params', 'X-NamBox-Claim-Id must be a valid UUID');
+    }
+
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR SHARE`;
+
+      const [device] = await tx<{ id: string }[]>`
+        SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL FOR SHARE
+      `;
+      if (!device) {
+        throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is no longer paired');
+      }
+
+      const [ks] = await tx<{ is_on: boolean }[]>`
+        SELECT is_on FROM kill_switches WHERE tenant_id = ${this.tenantId}
+      `;
+      if (ks?.is_on === true) {
+        throw new DeviceAuthError(409, 'kill_switch', 'The kill switch is on');
+      }
+
+      const now = this.now();
+      const [claimed] = await tx<HelperJobRow[]>`
+        SELECT id, action_proposal_id, action_type, params, state,
+               target_device_id, claim_id,
+               claimed_by_device_id, claimed_at, lease_expires_at,
+               completed_at, receipt, error_message, created_at
+          FROM helper_jobs
+         WHERE id = ${jobId}
+           AND action_type = 'pdf.file'
+           AND claimed_by_device_id = ${deviceId}
+           AND state = 'claimed'
+           AND lease_expires_at > ${now}
+           AND claim_id = ${claimId}::uuid
+      `;
+      if (!claimed) {
+        throw new DeviceAuthError(
+          409,
+          'job_not_claimed',
+          'This PDF filing job is not currently claimed by this helper',
+        );
+      }
+      return toJob(claimed);
     });
   }
 
@@ -728,7 +806,9 @@ export class DevicePairingService {
       if (effectiveOk && claimed.action_type === 'pdf.file') {
         const SHA256_HEX = /^[0-9a-f]{64}$/i;
         const approvedFolder = typeof claimed.params.folder === 'string' ? claimed.params.folder : '';
-        const approvedHash = typeof claimed.params.attachment_hash === 'string' ? claimed.params.attachment_hash : '';
+        const approvedHash = typeof claimed.params.attachment_hash === 'string'
+          ? claimed.params.attachment_hash.trim()
+          : '';
         const passwordProtected = claimed.params.password_protected === true;
         const rec = receipt ?? {};
         const recPath = typeof rec.path === 'string' ? rec.path.replaceAll('\\', '/').replace(/^\/+/, '') : '';

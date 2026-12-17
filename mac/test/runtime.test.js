@@ -251,7 +251,7 @@ test('createHelperRuntime stays alive while unpaired, resumes after pairing, and
     assert.ok(statuses.includes('unpaired'));
     assert.ok(statuses.includes('idle'));
     assert.equal(claimBodies.length, 1);
-    assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup'] });
+    assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup'], supports_password_pdf: false });
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

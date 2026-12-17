@@ -95,7 +95,8 @@ export interface Account { display_name: string; initials: string }
 
 /** A rule the owner set, or a learned rule the owner approved (design §4). */
 export interface Rule { id: string; name: string; source: 'owner' | 'learned'; enabled: boolean;
-  when: { sender?: string; recipient?: string; subject_has?: string }; then: { add_tags: string[] };
+  when: { sender?: string; recipient?: string; subject_has?: string };
+  then: { add_tags: string[]; action?: Exclude<MailChoice['action'], null> };
   created_at: string }
 export type RuleInput = Pick<Rule, 'name' | 'when' | 'then'>;
 export type RulePatch = Partial<Pick<Rule, 'name' | 'when' | 'then' | 'enabled'>>;

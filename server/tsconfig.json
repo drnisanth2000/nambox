@@ -20,6 +20,7 @@
   },
   "include": [
     "src",
+    "scripts/model-test",
     "../web/src/api/core",
     "../web/src/api/contract.ts",
     "../web/src/api/errors.ts",

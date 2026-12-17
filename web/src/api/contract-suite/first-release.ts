@@ -4,6 +4,7 @@ import type { ActionProposal, ActionType } from '../contract.js';
 import { ApiError } from '../errors.js';
 import type { NamBoxApi } from '../contract.js';
 import type { MakeHarness } from './harness.js';
+import { rulesSuite } from './rules.js';
 
 /** Runs against any backend the harness builds (A3). */
 export function firstReleaseSuite(make: MakeHarness): void {
@@ -134,30 +135,7 @@ export function firstReleaseSuite(make: MakeHarness): void {
     });
   });
 
-  describe('rules', () => {
-    it('lists, creates, edits, switches off and removes a rule', async () => {
-      const api = await makeApi();
-      expect((await api.listRules()).map((r) => r.source)).toEqual(['owner', 'learned']);
-      const r = await api.createRule({ name: 'Clinic letters', when: { sender: 'desk@clinic.example.test' },
-        then: { add_tags: ['Clinic'] } }, 'c');
-      expect(r).toMatchObject({ source: 'owner', enabled: true });
-      expect((await api.editRule(r.id, { enabled: false }, 'e')).enabled).toBe(false);
-      await api.removeRule(r.id, 'd');
-      expect((await api.listRules()).some((x) => x.id === r.id)).toBe(false);
-    });
-
-    it('refuses a rule without a condition or with a tag not in your list', async () => {
-      const api = await makeApi();
-      const e1 = await rejection(api.createRule({ name: 'Empty', when: {}, then: { add_tags: ['Clinic'] } }, 'a'));
-      const e2 = await rejection(api.createRule({ name: 'Odd', when: { sender: 'x@example.test' }, then: { add_tags: ['Holiday'] } }, 'b'));
-      expect([e1.code, e2.code]).toEqual(['invalid_params', 'invalid_params']);
-    });
-
-    it('an unknown rule is not found', async () => {
-      const api = await makeApi();
-      expect((await rejection(api.editRule(id('rule-99'), { enabled: false }, 'k'))).status).toBe(404);
-    });
-  });
+  rulesSuite(make);
 
   describe('the side-by-side study card', () => {
     it('shows both proposals with neutral labels and no source before the decision', async () => {

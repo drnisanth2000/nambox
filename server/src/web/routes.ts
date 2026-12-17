@@ -504,8 +504,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.get('/devices', async (c) => {
     if (!deps.auth && !deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to manage devices');
+    }
     const [passkeys, helpers] = await Promise.all([
-      deps.auth ? deps.auth.listDevices() : Promise.resolve([]),
+      deps.auth.listDevices(),
       deps.devices ? deps.devices.listDevices() : Promise.resolve([]),
     ]);
     return c.json([...passkeys, ...helpers]);
@@ -513,6 +516,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/devices/pair-code', async (c) => {
     if (!deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to create a pairing code');
+    }
     const body = await readJsonObject(c);
     const deviceName = typeof body.device_name === 'string' ? body.device_name : undefined;
     return c.json(await deps.devices.createPairingCode(
@@ -522,13 +528,16 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/devices/:id/revoke', async (c) => {
     if (!deps.auth && !deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to revoke a device');
+    }
     await readJsonObject(c);
     const id = c.req.param('id');
     const key = idempotencyKey(c);
-    if (deps.devices && (!deps.auth || await deps.devices.hasDevice(id))) {
+    if (deps.devices && await deps.devices.hasDevice(id)) {
       return c.json(await deps.devices.revokeDevice(id, key));
     }
-    return c.json(await deps.auth!.revokeDevice(id, key));
+    return c.json(await deps.auth.revokeDevice(id, key));
   });
 
   // --- D2: Mac helper outbound channel (pairing + single-claim job polling) ---

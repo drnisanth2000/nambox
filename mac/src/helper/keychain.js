@@ -8,6 +8,7 @@ export const SECURITY_BIN = '/usr/bin/security';
 export const KEYCHAIN_SERVICE = 'app.nambox.mac.helper';
 
 export const KEYCHAIN_ACCOUNTS = Object.freeze({
+  credentials: 'helper_credentials',
   deviceToken: 'device_token',
   cfClientId: 'cf_access_client_id',
   cfClientSecret: 'cf_access_client_secret',
@@ -197,30 +198,42 @@ export class InMemoryKeychain {
 }
 
 /**
- * Saves the helper's paired device token and optional Cloudflare Access service token in Keychain.
+ * Saves the helper's paired device token and optional Cloudflare Access service token
+ * atomically as a single Keychain record so a partial write can never mix credentials.
  * @param {MacKeychain | InMemoryKeychain} keychain
  * @param {{ deviceToken: string, cfClientId?: string | null, cfClientSecret?: string | null }} creds
  */
 export async function saveHelperCredentials(keychain, creds) {
-  await keychain.set(KEYCHAIN_ACCOUNTS.deviceToken, creds.deviceToken);
-  if (creds.cfClientId) {
-    await keychain.set(KEYCHAIN_ACCOUNTS.cfClientId, creds.cfClientId);
-  } else {
-    await keychain.delete(KEYCHAIN_ACCOUNTS.cfClientId);
-  }
-  if (creds.cfClientSecret) {
-    await keychain.set(KEYCHAIN_ACCOUNTS.cfClientSecret, creds.cfClientSecret);
-  } else {
-    await keychain.delete(KEYCHAIN_ACCOUNTS.cfClientSecret);
-  }
+  const bundle = JSON.stringify({
+    deviceToken: creds.deviceToken,
+    cfClientId: creds.cfClientId || null,
+    cfClientSecret: creds.cfClientSecret || null,
+  });
+  await keychain.set(KEYCHAIN_ACCOUNTS.credentials, bundle);
 }
 
 /**
- * Loads the helper's paired credentials from Keychain.
+ * Loads the helper's paired credentials from Keychain (preferring the atomic bundle,
+ * with fallback to legacy individual items).
  * @param {MacKeychain | InMemoryKeychain} keychain
  * @returns {Promise<{ deviceToken: string | null, cfClientId: string | null, cfClientSecret: string | null }>}
  */
 export async function loadHelperCredentials(keychain) {
+  const raw = await keychain.get(KEYCHAIN_ACCOUNTS.credentials);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          deviceToken: typeof parsed.deviceToken === 'string' && parsed.deviceToken.length > 0 ? parsed.deviceToken : null,
+          cfClientId: typeof parsed.cfClientId === 'string' && parsed.cfClientId.length > 0 ? parsed.cfClientId : null,
+          cfClientSecret: typeof parsed.cfClientSecret === 'string' && parsed.cfClientSecret.length > 0 ? parsed.cfClientSecret : null,
+        };
+      }
+    } catch {
+      // Fall through to legacy keys if the bundle was corrupted.
+    }
+  }
   const [deviceToken, cfClientId, cfClientSecret] = await Promise.all([
     keychain.get(KEYCHAIN_ACCOUNTS.deviceToken),
     keychain.get(KEYCHAIN_ACCOUNTS.cfClientId),
@@ -235,6 +248,7 @@ export async function loadHelperCredentials(keychain) {
  */
 export async function clearHelperCredentials(keychain) {
   await Promise.all([
+    keychain.delete(KEYCHAIN_ACCOUNTS.credentials),
     keychain.delete(KEYCHAIN_ACCOUNTS.deviceToken),
     keychain.delete(KEYCHAIN_ACCOUNTS.cfClientId),
     keychain.delete(KEYCHAIN_ACCOUNTS.cfClientSecret),

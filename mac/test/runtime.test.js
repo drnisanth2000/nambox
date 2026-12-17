@@ -19,10 +19,14 @@ test('assertSafeRootDir refuses Downloads, Desktop, relative, Unicode, and symli
   assert.throws(() => assertSafeRootDir('/Users/owner/Desktop'), /Downloads or Desktop/);
   assert.throws(() => assertSafeRootDir('/Users/owner/Downloads\u200B/NamBox'), /Downloads or Desktop/);
   assert.throws(() => assertSafeRootDir('/Users/owner/Desktop./NamBox'), /Downloads or Desktop/);
-  assert.equal(assertSafeRootDir('/tmp/nambox-test-root'), path.resolve('/tmp/nambox-test-root'));
 
   const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-symlink-'));
   try {
+    const safeDir = path.join(tmpBase, 'nambox-test-root');
+    await fs.mkdir(safeDir);
+    const realSafeDir = await fs.realpath(safeDir);
+    assert.equal(assertSafeRootDir(safeDir), realSafeDir);
+
     const downloadsDir = path.join(tmpBase, 'Downloads');
     await fs.mkdir(downloadsDir);
     const linkDir = path.join(tmpBase, 'SafeAlias');
@@ -38,6 +42,7 @@ test('createHelperRuntime routes pdf.file and file.cleanup jobs end-to-end', asy
   try {
     const keychain = new InMemoryKeychain();
     await saveHelperCredentials(keychain, {
+      serverOrigin: 'https://nambox.example.test',
       deviceToken: 'dev-token-synthetic',
       cfClientId: 'cf-id-synthetic',
       cfClientSecret: 'cf-secret-synthetic',
@@ -121,6 +126,7 @@ test('createHelperRuntime passes unlockPdf and resolveAfterUnlock for password-p
   try {
     const keychain = new InMemoryKeychain();
     await saveHelperCredentials(keychain, {
+      serverOrigin: 'https://nambox.example.test',
       deviceToken: 'dev-token-synthetic',
       cfClientId: 'cf-id-synthetic',
       cfClientSecret: 'cf-secret-synthetic',
@@ -229,6 +235,7 @@ test('createHelperRuntime stays alive while unpaired, resumes after pairing, and
         if (evt.status === 'unpaired' && !paired) {
           paired = true;
           void saveHelperCredentials(keychain, {
+            serverOrigin: 'https://nambox.example.test',
             deviceToken: 'dev-token-late-pair',
             cfClientId: 'cf-id-synthetic',
             cfClientSecret: 'cf-secret-synthetic',
@@ -245,6 +252,48 @@ test('createHelperRuntime stays alive while unpaired, resumes after pairing, and
     assert.ok(statuses.includes('idle'));
     assert.equal(claimBodies.length, 1);
     assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup'] });
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createHelperRuntime never sends credentials to a different origin or for legacy unbound credentials', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-runtime-origin-'));
+  try {
+    const keychain = new InMemoryKeychain();
+    let fetchCalls = 0;
+    const fetchImpl = async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify({ job: null }), { status: 200 });
+    };
+
+    // 1. Credentials paired for origin A must never be sent to origin B.
+    await saveHelperCredentials(keychain, {
+      serverOrigin: 'https://origin-a.example.test',
+      deviceToken: 'dev-token-origin-a',
+      cfClientId: 'cf-id-a',
+      cfClientSecret: 'cf-secret-a',
+    });
+    const runtimeB = createHelperRuntime({
+      serverUrl: 'https://origin-b.example.test',
+      rootDir: tmpRoot,
+      keychain,
+      fetchImpl,
+    });
+    assert.deepEqual(await runtimeB.pollOnce(), { status: 'unpaired' });
+    assert.equal(fetchCalls, 0);
+
+    // 2. Legacy credentials with no serverOrigin must also never be sent.
+    const legacyKeychain = new InMemoryKeychain();
+    await legacyKeychain.set('device_token', 'legacy-token-without-origin');
+    const runtimeLegacy = createHelperRuntime({
+      serverUrl: 'https://origin-a.example.test',
+      rootDir: tmpRoot,
+      keychain: legacyKeychain,
+      fetchImpl,
+    });
+    assert.deepEqual(await runtimeLegacy.pollOnce(), { status: 'unpaired' });
+    assert.equal(fetchCalls, 0);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

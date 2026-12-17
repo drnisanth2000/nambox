@@ -109,6 +109,7 @@ export class HelperClient {
     }
 
     await saveHelperCredentials(this.keychain, {
+      serverOrigin: this.baseUrl,
       deviceToken: data.device_token,
       cfClientId: input.cfClientId ?? null,
       cfClientSecret: input.cfClientSecret ?? null,
@@ -183,7 +184,7 @@ export class HelperClient {
    */
   async pollOnce() {
     const creds = await loadHelperCredentials(this.keychain);
-    if (!creds.deviceToken) {
+    if (!creds.deviceToken || !creds.serverOrigin || creds.serverOrigin !== this.baseUrl) {
       return { status: 'unpaired' };
     }
 

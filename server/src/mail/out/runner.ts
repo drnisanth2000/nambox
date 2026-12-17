@@ -43,6 +43,8 @@ interface ActionRow {
   state: string;
   outcome: string | null;
   after_failed: boolean;
+  after_action_type: string | null;
+  after_mail_id: string | null;
 }
 
 interface MailRow {
@@ -151,6 +153,13 @@ export class MailActionRunner {
       const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
       if (kill?.is_on) return { held: true as const };
       if (a.after_failed) return { a, refusal: 'the action it waited for did not succeed' };
+      if (
+        a.action_type === 'mail.delete_forever'
+        && a.after_action_type === 'pdf.file'
+        && a.after_mail_id !== a.params.mail_id
+      ) {
+        return { a, refusal: 'the filing action it waited for was for a different mail' };
+      }
       if (isGmailChange(a.action_type)) {
         const mail = await this.mail(tx, a);
         const ref = mail?.fields.gmail as { gmail_id?: string | null } | undefined;
@@ -423,7 +432,9 @@ export class MailActionRunner {
     const [row] = await tx<ActionRow[]>`
       SELECT a.id, a.action_type, a.params, a.action_hash, a.state, a.outcome,
              coalesce(b.outcome = 'failed' OR b.state IN ('refused', 'expired', 'superseded')
-                      OR (b.state = 'pending' AND b.expires_at <= ${this.now()}), false) AS after_failed
+                      OR (b.state = 'pending' AND b.expires_at <= ${this.now()}), false) AS after_failed,
+             b.action_type AS after_action_type,
+             b.params->>'mail_id' AS after_mail_id
       FROM action_proposals a
       LEFT JOIN action_proposals b ON b.id::text = a.params->>'after_action_id'
       WHERE a.id = ${id} FOR UPDATE OF a`;

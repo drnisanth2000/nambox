@@ -130,13 +130,19 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         const secrets = new SecretStore(sql, keyring);
         const login = gmailLogin(secrets, tenantId, gmailAddress);
         const sender = createGmailSender({ login, verifiedSendAs });
+        let lastMailWorkerErr = '';
         mailWorker = new MailWorker({
           sql,
           tenantId,
           connectWriter: () => connectGmailWriter(login),
           sender,
-          onError: () => {
-            // Never log mail contents or secrets; transient Gmail failures retry on the next tick.
+          onError: (err) => {
+            // Never log mail contents or secrets; log only the non-sensitive error class name on transitions.
+            const kind = err instanceof Error ? err.name : 'Error';
+            if (kind !== lastMailWorkerErr) {
+              lastMailWorkerErr = kind;
+              console.error(`NamBox mail worker error (${kind}); approved mail actions will retry on the next tick`);
+            }
           },
         });
       } else {

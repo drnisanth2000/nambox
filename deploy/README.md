@@ -103,6 +103,13 @@ NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
 ```
 
 > `NAMBOX_GMAIL_ADDRESS` enables the background Gmail worker that carries out approved mail changes and sends. Leaving it unset disables outbound Gmail execution while keeping the web app usable.
+>
+> Before approved Gmail actions can run on a fresh install, save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
+>
+> ```bash
+> printf '%s' '<gmail-app-password>' | docker compose -f deploy/compose.yml exec -T server \
+>   npm --prefix server run secret:put -- gmail_app_password
+> ```
 
 Validate the compose configuration without leaking secrets:
 

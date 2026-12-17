@@ -155,6 +155,11 @@ async function applyWith(
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
         await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));
         done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
+        if (done === undefined) {
+          // Idempotent retry: if a previous attempt already expunged the message in Gmail before
+          // NamBox committed the tombstone and history erasure, treat deletion as complete.
+          done = true;
+        }
         break;
     }
     if (done === undefined) throw new GmailRefused('not_found');

@@ -1,8 +1,8 @@
 # NamBox for Mac
 
-An Electron app, ad-hoc signed (free, no Apple Developer account), that opens the NamBox web client in its own window
-(design §8, ticket D1). The local helper (PDF filing, Keychain, pairing) comes
-in D2–D6.
+An Electron app, ad-hoc signed (free, no Apple Developer account), that opens
+the NamBox web client in its own sandboxed window and runs the local Mac helper
+runtime (design §7–§8, tickets D1–D6).
 
 ## Install (owner)
 
@@ -17,6 +17,27 @@ in D2–D6.
    `~/Library/Application Support/NamBox/nambox.json` containing
    `{ "address": "https://[YOUR NAMBOX ADDRESS]" }`, then reopen the app.
    Until then it shows a page with these steps.
+5. **Pair this Mac:** generate a one-time pairing code in NamBox Settings →
+   Devices, then open **NamBox → Pair This Mac…** from the menu bar, enter the
+   code (plus your Cloudflare Access Service Token ID & Secret if configured),
+   and click **Pair this Mac**. Credentials are stored in macOS Keychain bound
+   to your NamBox server origin (never sent to a different origin or over
+   redirects).
+
+## Local helper capabilities
+
+- **PDF filing (`pdf.file`):** downloads approved non-password PDFs from
+  `GET /api/v1/helper/jobs/:id/attachment` (streaming 25 MiB cap), verifies
+  SHA-256 before and after writing to disk, and never overwrites existing files.
+  *(Password-protected PDF unlock via `createQpdfUnlocker` is implemented in
+  `mac/src/helper/attachment.js`; Electron does not claim `password_protected`
+  jobs until `resolveAfterUnlock` is wired.)*
+- **Folder clean-up (`file.cleanup`):** removes only files previously filed by
+  NamBox (verified by server-side `pdf.file` receipt + SHA-256).
+- **Filing root (`NAMBOX_FILING_ROOT`):** defaults to `~/Documents/NamBox`.
+  Paths inside `Downloads` or `Desktop` (including symlinks) are refused.
+- **Agent hand-off & Downloads counter (`mac/src/helper/handoff.js`,
+  `downloadsCounter.js`):** local modules ready for Agent hand-off wiring.
 
 ## What the window allows
 
@@ -27,8 +48,10 @@ in D2–D6.
   example a Google sign-in), every https link on that page stays in the app,
   including links unrelated to the login, so the login can finish and return
   to NamBox. Plain http links from such a page still open in the browser.
-- Files, scripts and other kinds of link are blocked. The page has no access
-  to the Mac beyond what a browser tab has.
+- Files, scripts and other kinds of link are blocked. The main web window runs
+  sandboxed with no preload and no Node.js access; the local **Pair This Mac…**
+  modal runs in a separate locked-down window with `script-src 'self'` CSP and
+  strict IPC sender verification.
 
 ## Develop
 

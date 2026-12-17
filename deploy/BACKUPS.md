@@ -42,7 +42,12 @@ or via Oracle Vault injection at runtime — **never** commit keys, tokens, or b
 | `NAMBOX_R2_SECRET_ACCESS_KEY` | Cloudflare R2 S3 API secret access key (when `r2`) |
 | `NAMBOX_R2_PREFIX` | Optional object key prefix inside the R2 bucket |
 | `NAMBOX_R2_ENDPOINT` | Optional S3-compatible endpoint override (defaults to `https://<accountId>.r2.cloudflarestorage.com`) |
+| `NAMBOX_R2_TIMEOUT_MS` | Optional HTTP timeout in ms for R2 requests (`server/src/backup/cli.ts`) |
 | `NAMBOX_BACKUP_LOCAL_DIR` | Local directory path (when `NAMBOX_BACKUP_STORAGE=local`) |
+| `NAMBOX_FORCE_WEEKLY` | Set to `1` to also upload a `weekly/` snapshot outside Sunday UTC |
+| `NAMBOX_BACKUP_TIER` | Optional tier (`nightly` or `weekly`) for `deploy/restore-check.sh` |
+| `NAMBOX_RESTORE_EXACT` | Defaults to `1` (exact row-count match); set to `0` to allow live-write tolerance |
+| `NAMBOX_ENV_FILE` | Path to the untracked `0600` host env file sourced by `backup.sh` and `restore-check.sh` |
 
 ## Host scheduling (example cron / systemd)
 

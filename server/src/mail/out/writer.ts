@@ -13,6 +13,7 @@ export type GmailChange =
   | { kind: 'mark_read' }
   | { kind: 'mark_unread' }
   | { kind: 'trash' }
+  | { kind: 'untrash'; to?: string }
   | { kind: 'delete_forever' };
 
 /** A refusal from Gmail, in words safe to keep: never the mail's content. */
@@ -135,6 +136,15 @@ async function applyWith(
           done = await inFolder(client, trash, gmailId, async () => true);
         }
         break;
+      case 'untrash': {
+        const dest = change.to === '[Gmail]/All Mail' ? allMail : (change.to ?? 'INBOX');
+        done = await inFolder(client, trash, gmailId, async (uid) => !!(await client.messageMove(uid, dest, opts)));
+        if (done === undefined) {
+          // Idempotent retry: if a previous attempt already restored the mail before receipt save, succeed.
+          done = await inFolder(client, dest, gmailId, async () => true);
+        }
+        break;
+      }
       case 'delete_forever':
         // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
         await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));

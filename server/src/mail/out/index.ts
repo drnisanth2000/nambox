@@ -2,6 +2,10 @@ export {
   GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MailActionRunner, type RunReport,
 } from './runner.js';
 export {
+  MAIL_CLEANUP_TYPES, MailCleanupRunner, proposeUndoBatchTrash,
+  type CleanupRunReport, type PerMailReceipt,
+} from './cleanup.js';
+export {
   createGmailSender, forwardSubject, messageKeyOf, proposeReply, replyFromAddress, replySubject,
   SENT_FOLDER, SmtpRefused, switchReplyFromAddress,
   type GmailSenderOptions, type MailSender, type OutgoingMessage, type ProposeReplyOptions,

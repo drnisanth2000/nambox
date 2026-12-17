@@ -13,6 +13,15 @@ export const GMAIL_CHANGE_TYPES: readonly ActionType[] = [
   'mail.trash', 'mail.delete_forever',
 ];
 
+/** Batch Clean-up Trash and its undo (B5): wait approved for MailCleanupRunner. */
+export const MAIL_CLEANUP_TYPES: readonly ActionType[] = [
+  'mail.trash_batch', 'mail.untrash_batch',
+];
+
+export function isMailCleanup(type: ActionType): boolean {
+  return MAIL_CLEANUP_TYPES.includes(type);
+}
+
 export const MAIL_SEND_TYPES: readonly ActionType[] = ['mail.reply', 'mail.new', 'mail.forward'];
 export const MAIL_DRAFT_TYPES: readonly ActionType[] = ['mail.save_draft'];
 

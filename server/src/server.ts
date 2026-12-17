@@ -9,7 +9,8 @@ import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
-import { fetchGmailAttachment } from './mail/in/index.js';
+import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
+import { MailSyncWorker } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
 import { ServerApi } from './records/ServerApi.js';
@@ -65,6 +66,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
+  let mailSyncWorker: MailSyncWorker | null = null;
   let running;
   const appOpts: AppOptions = {
     ...(staticDir ? { staticDir } : {}),
@@ -162,6 +164,19 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             }
           },
         });
+        let lastMailSyncErr = '';
+        mailSyncWorker = new MailSyncWorker({
+          sql,
+          tenantId,
+          connectClient: () => connectGmail(login),
+          onError: (err) => {
+            const kind = err instanceof Error ? err.name : 'Error';
+            if (kind !== lastMailSyncErr) {
+              lastMailSyncErr = kind;
+              console.error(`NamBox inbound mail sync error (${kind}); will retry automatically`);
+            }
+          },
+        });
       } else {
         console.info('NamBox mail worker disabled (NAMBOX_GMAIL_ADDRESS not set)');
       }
@@ -174,7 +189,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       ...(allowedHosts ? { allowedHosts } : {}),
     });
     mailWorker?.start();
+    mailSyncWorker?.start();
   } catch (err) {
+    if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     if (sql) await sql.end({ timeout: 5 }).catch(() => {});
     throw err;
@@ -182,7 +199,10 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
   const closeAll = async () => {
     try {
-      if (mailWorker) await mailWorker.stop();
+      await Promise.allSettled([
+        mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
+        mailWorker ? mailWorker.stop() : Promise.resolve(),
+      ]);
     } finally {
       try {
         await running.close();

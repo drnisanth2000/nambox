@@ -15,7 +15,12 @@ import {
   pickLatestBackup,
   planRetention,
 } from './retention.js';
-import { type BackupStorage, LocalDirBackupStorage, OciCliBackupStorage } from './storage.js';
+import {
+  type BackupStorage,
+  LocalDirBackupStorage,
+  OciCliBackupStorage,
+  R2BackupStorage,
+} from './storage.js';
 
 function readFlag(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -31,7 +36,7 @@ function hasFlag(args: readonly string[], name: string): boolean {
   return args.includes(name);
 }
 
-function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
+export function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
   const backend = env.NAMBOX_BACKUP_STORAGE ?? 'oci';
   if (backend === 'local') {
     const dir = env.NAMBOX_BACKUP_LOCAL_DIR;
@@ -50,6 +55,39 @@ function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
       ...(env.NAMBOX_OCI_NAMESPACE ? { namespace: env.NAMBOX_OCI_NAMESPACE } : {}),
       ...(env.NAMBOX_OCI_PREFIX ? { prefix: env.NAMBOX_OCI_PREFIX } : {}),
       auth: authRaw,
+    });
+  }
+  if (backend === 'r2') {
+    const accountId = env.NAMBOX_R2_ACCOUNT_ID?.trim();
+    if (!accountId) throw new Error('NAMBOX_R2_ACCOUNT_ID is required when NAMBOX_BACKUP_STORAGE=r2');
+    const bucketName = env.NAMBOX_R2_BUCKET?.trim();
+    if (!bucketName) throw new Error('NAMBOX_R2_BUCKET is required when NAMBOX_BACKUP_STORAGE=r2');
+    const accessKeyId = env.NAMBOX_R2_ACCESS_KEY_ID?.trim();
+    if (!accessKeyId) {
+      throw new Error('NAMBOX_R2_ACCESS_KEY_ID is required when NAMBOX_BACKUP_STORAGE=r2');
+    }
+    const secretAccessKey = env.NAMBOX_R2_SECRET_ACCESS_KEY?.trim();
+    if (!secretAccessKey) {
+      throw new Error('NAMBOX_R2_SECRET_ACCESS_KEY is required when NAMBOX_BACKUP_STORAGE=r2');
+    }
+    const prefix = env.NAMBOX_R2_PREFIX?.trim();
+    const endpoint = env.NAMBOX_R2_ENDPOINT?.trim();
+    const timeoutRaw = env.NAMBOX_R2_TIMEOUT_MS?.trim();
+    let timeoutMs: number | undefined;
+    if (timeoutRaw) {
+      timeoutMs = Number(timeoutRaw);
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+        throw new Error('NAMBOX_R2_TIMEOUT_MS must be an integer between 1 and 2147483647');
+      }
+    }
+    return new R2BackupStorage({
+      accountId,
+      bucketName,
+      accessKeyId,
+      secretAccessKey,
+      ...(prefix ? { prefix } : {}),
+      ...(endpoint ? { endpoint } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
   }
   throw new Error(`unsupported NAMBOX_BACKUP_STORAGE: ${backend}`);
@@ -80,7 +118,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         uploadedKeys.push(weeklyKey);
       }
 
-      const plan = planRetention(await storage.list(), DEFAULT_RETENTION_POLICY);
+      const [nightlyObjs, weeklyObjs] = await Promise.all([
+        storage.list('nightly/'),
+        storage.list('weekly/'),
+      ]);
+      const plan = planRetention([...nightlyObjs, ...weeklyObjs], DEFAULT_RETENTION_POLICY);
       const deletedKeys: string[] = [];
       for (const expired of plan.delete) {
         await storage.delete(expired.key);
@@ -104,7 +146,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       }
       const keyring = backupKeyringFromEnv();
       const storage = storageFromEnv();
-      const latest = pickLatestBackup(await storage.list(), tier);
+      const objects = tier
+        ? await storage.list(`${tier}/`)
+        : [...(await storage.list('nightly/')), ...(await storage.list('weekly/'))];
+      const latest = pickLatestBackup(objects, tier);
       if (!latest) throw new Error('no encrypted backup found in object storage');
       const sealed = await storage.get(latest.key);
       const plaintext = decryptBackup(sealed, keyring);

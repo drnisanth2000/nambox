@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Weekly encrypted backup restore verification (ticket F3, #72).
-# Downloads the latest encrypted dump, decrypts it in a private temp directory,
+# Downloads the latest encrypted dump from Oracle Object Storage or Cloudflare R2,
+# decrypts it in a private temp directory,
 # restores into an ephemeral scratch database, verifies exact row counts match
 # the source database across all public and telemetry tables, and drops scratch.
 set -euo pipefail

@@ -227,6 +227,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                       model: openrouterModel,
                       study,
                       budgets,
+                      hasApiKey: async () => Boolean((await secrets.get(tenantId, 'openrouter_api_key'))?.trim()),
                     }),
                   }
                   : {}),

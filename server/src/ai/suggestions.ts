@@ -7,6 +7,7 @@
 //   - Sanitized `AuditBlockLog` on leak blocks (hit kinds + strict flag only; zero mail content).
 //   - Study blinding: enrolls in StudyService first and suppresses unblinded duplicate Approvals cards for study mails.
 //   - Outside Study: deduplicates against RulesService proposals; never auto-approves or sends.
+import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
 import type { BudgetName, NamBoxApi, RecordView } from '../../../web/src/api/contract.js';
 import { appendAuditEvent } from '../db/audit.js';
@@ -105,6 +106,8 @@ export interface SuggestForMailOptions {
   model: string;
   study?: Pick<StudyService, 'enrollMail'>;
   budgets?: Pick<BudgetService, 'trySpend'>;
+  /** Optional pre-flight check that an OpenRouter API key is configured before charging budget. */
+  hasApiKey?: () => Promise<boolean>;
   /** Conservative per-call USD estimate charged atomically before OpenRouter (default 0.002). */
   estimatedCostUsd?: number;
 }
@@ -137,8 +140,7 @@ function knownPartiesOf(mail: RecordView): KnownParty[] {
 }
 
 function arrivedAtOf(mail: RecordView): Date {
-  const raw = asString(mail.current.fields.sent_at) || mail.current.created_at;
-  const parsed = new Date(raw);
+  const parsed = new Date(mail.current.created_at);
   return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
 }
 
@@ -154,12 +156,18 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
   }
 
+  if (o.hasApiKey && !(await o.hasApiKey())) {
+    return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
+  }
+
+  const estimatedCostUsd = o.estimatedCostUsd ?? 0.002;
+
   // Reserve/charge atomically BEFORE calling Presidio/OpenRouter so cap boundaries,
   // budget pauses, Today questions, and queued_calls logging happen under the budget lock.
   if (o.budgets) {
     const spend = await o.budgets.trySpend({
       budget: 'ordinary',
-      costUsd: o.estimatedCostUsd ?? 0.002,
+      costUsd: estimatedCostUsd,
       mailId: o.mail.id,
       model: o.model,
     });
@@ -207,7 +215,9 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
   }
 
   const { suggestion } = askResult;
-  const rationale = suggestion.summary.trim() || 'AI suggestion';
+  const rationale = suggestion.summary.trim()
+    ? `AI suggestion: ${suggestion.summary.trim()}`
+    : 'AI suggestion';
 
   // 1. Enroll ordinary mail into the blind side-by-side Study (Rules vs AI) first.
   // When enrolled, keep the Study blind by suppressing separate unblinded AI Approvals cards.
@@ -229,6 +239,7 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
         action: aiAction,
       },
       model: o.model,
+      costMicros: Math.round(estimatedCostUsd * 1_000_000),
     });
     studyEnrolled = card.in_study;
   }
@@ -244,7 +255,8 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
   const aiNewTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
   if (aiNewTags.length > 0 && !sameSortedStrings(aiNewTags, ruleNewTags)) {
     const mergedTags = [...new Set([...currentTags, ...aiNewTags])].sort();
-    const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${aiNewTags.join(',')}`;
+    const tagHash = createHash('sha256').update(aiNewTags.join(',')).digest('hex').slice(0, 16);
+    const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${tagHash}`;
     await o.api.createProposal(
       {
         origin: 'agent',

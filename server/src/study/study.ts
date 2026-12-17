@@ -360,17 +360,31 @@ export class StudyService {
   }
 
   private async loadByMailId(tx: TransactionSql, mailId: string, forUpdate = false): Promise<EntryRow | undefined> {
-    const [row] = forUpdate
-      ? await tx<EntryRow[]>`
-          SELECT r.id AS record_id, v.id AS version_id, v.fields
-          FROM records r JOIN record_versions v ON v.id = r.current_version_id
-          WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
-          FOR NO KEY UPDATE OF r`
-      : await tx<EntryRow[]>`
-          SELECT r.id AS record_id, v.id AS version_id, v.fields
-          FROM records r JOIN record_versions v ON v.id = r.current_version_id
-          WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
-          LIMIT 1`;
+    if (forUpdate) {
+      // Lock the record row first (without joining current_version_id) so a concurrent decide()
+      // advancing current_version_id still resolves the record and hits 409 instead of 404.
+      const [locked] = await tx<{ id: string; current_version_id: string }[]>`
+        SELECT r.id, r.current_version_id
+        FROM records r
+        WHERE r.kind = ${ENTRY_KIND}
+          AND EXISTS (
+            SELECT 1 FROM record_versions v
+            WHERE v.record_id = r.id AND v.fields->>'mail_id' = ${mailId}
+          )
+        LIMIT 1
+        FOR NO KEY UPDATE OF r`;
+      if (!locked) return undefined;
+      const [row] = await tx<EntryRow[]>`
+        SELECT ${locked.id}::uuid AS record_id, v.id AS version_id, v.fields
+        FROM record_versions v
+        WHERE v.id = ${locked.current_version_id}`;
+      return row;
+    }
+    const [row] = await tx<EntryRow[]>`
+      SELECT r.id AS record_id, v.id AS version_id, v.fields
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
+      LIMIT 1`;
     return row;
   }
 }
@@ -398,7 +412,10 @@ function validateAndNormalizeChoice(c: unknown): MailChoice {
 }
 
 function sameChoice(a: MailChoice, b: MailChoice): boolean {
-  return a.action === b.action && [...a.tags].sort().join('\u0000') === [...b.tags].sort().join('\u0000');
+  if (a.action !== b.action) return false;
+  const aTags = [...a.tags].sort();
+  const bTags = [...b.tags].sort();
+  return aTags.length === bTags.length && aTags.every((t, i) => t === bTags[i]);
 }
 
 function toCard(f: EntryFields): StudyCard {

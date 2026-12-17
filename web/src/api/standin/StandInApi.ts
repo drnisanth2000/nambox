@@ -4,7 +4,7 @@ import type {
   ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Rule, RuleInput, RulePatch,
   SetupInput, SetupState, StudyCard, StudyOutcome, StudyProposal, TagClickResult, Version,
 } from '../contract';
-import { checkActionParams, isForbiddenFolder } from '../core/actions';
+import { checkActionParams, isForbiddenFolder, isGmailChange } from '../core/actions';
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS, WRITE_METHODS } from '../contract';
 import { ApiError, checkIdempotencyKey, keyReused, NetworkError } from '../errors';
@@ -454,7 +454,7 @@ export class StandInApi implements NamBoxApi {
       // The approval is a decision of its own: record it now, even though the action waits (§11.4).
       // PROVISIONAL: audit action name action.approve, 11.4 does not list it
       this._record({ ...about, action: 'action.approve', outcome: 'committed', content_hash: a.action_hash,
-        reason: 'approved; waits for the action it depends on' });
+        reason: waitReason(a) });
     }
     return structuredClone(a);
   }
@@ -481,6 +481,8 @@ export class StandInApi implements NamBoxApi {
       this._runWaiting(a.id);
       return;
     }
+    // B3: a Gmail change waits, approved, for the mail runner; the stand-in has none (see _finishGmailChanges).
+    if (isGmailChange(a.action_type)) return;
     const failed = a.params.fail === true;
     a.outcome = failed ? 'failed' : 'committed';
     // 11.8: the error text (no PHI) goes in the audit reason, the provider response in the receipt.
@@ -492,6 +494,28 @@ export class StandInApi implements NamBoxApi {
       reason: failed ? 'simulated failure' : null,
     });
     this._runWaiting(a.id);
+  }
+
+  /**
+   * Stand-in only: plays the mail runner, so a screen can show an approved Gmail change becoming done.
+   * Every approved, ready Gmail change gets a done outcome and receipt.
+   */
+  _finishGmailChanges(): number {
+    if (this.store.killSwitch.on) return 0;
+    let done = 0;
+    for (const a of this.store.actionProposals.values()) {
+      if (a.state !== 'approved' || a.outcome !== null || !isGmailChange(a.action_type)) continue;
+      const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
+      if (afterId && this.store.actionProposals.get(afterId)?.outcome !== 'committed') continue;
+      a.outcome = 'committed';
+      a.receipt = { provider: 'stand-in', at: this.clock.now().toISOString() };
+      this._record({ action: a.action_type, action_proposal_id: a.id,
+        record_ids: a.about_record_id ? [a.about_record_id] : [], outcome: 'committed',
+        content_hash: a.action_hash, receipt: structuredClone(a.receipt), reason: null });
+      this._runWaiting(a.id);
+      done += 1;
+    }
+    return done;
   }
 
   /**
@@ -866,4 +890,11 @@ function outcomeOf(e: StudyEntry): StudyOutcome {
   const rules = sameChoice(e.decided!, e.rules_choice);
   const ai = sameChoice(e.decided!, e.ai_choice);
   return rules && ai ? 'both_agreed' : rules ? 'only_rules' : ai ? 'only_ai' : 'neither';
+}
+
+/** Why an approved action has no outcome yet (§11.4: the approval is recorded on its own). */
+function waitReason(a: ActionProposal): string {
+  return typeof a.params.after_action_id === 'string'
+    ? 'approved; waits for the action it depends on'
+    : 'approved; the mail runner carries it out';
 }

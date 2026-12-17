@@ -3,6 +3,19 @@ import type { ActionType, FirstReleaseActionType } from '../contract.js';
 import { ApiError } from '../errors.js';
 
 type Params = Record<string, unknown>;
+
+/**
+ * Approved changes to Gmail that the mail runner carries out (B3). Approving one leaves it approved with
+ * no outcome yet; the runner changes Gmail outside the approval and then writes done or failed.
+ */
+export const GMAIL_CHANGE_TYPES: readonly ActionType[] = [
+  'mail.archive', 'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
+  'mail.trash', 'mail.delete_forever',
+];
+
+export function isGmailChange(type: ActionType): boolean {
+  return GMAIL_CHANGE_TYPES.includes(type);
+}
 type Check = (v: unknown) => boolean;
 
 const text: Check = (v) => typeof v === 'string' && v.trim() !== '';

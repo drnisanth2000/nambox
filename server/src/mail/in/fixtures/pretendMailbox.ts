@@ -3,6 +3,7 @@
 // show that importing left every mail unread; it moves mail, archives, trashes and renumbers the way
 // Gmail does; and it can tell a waiting reader that something changed (IDLE).
 import type { FetchedMail, MailClient, ObservedMail, ReadOnlyFolder, Whereabouts } from '../client.js';
+import { GmailRefused, type GmailChange, type GmailWriter } from '../../out/writer.js';
 
 interface StoredMail {
   uid: number;
@@ -23,12 +24,16 @@ interface Folder {
 export const TRASH = '[Gmail]/Trash';
 export const ALL_MAIL = '[Gmail]/All Mail';
 
-export class PretendMailbox implements MailClient {
+export class PretendMailbox implements MailClient, GmailWriter {
   private readonly folders = new Map<string, Folder>();
   private nextGmailId = 1;
   private waiters: (() => void)[] = [];
   /** Every open, so a test can show the reader never asked for write access. */
   readonly opens: { folder: string; readOnly: boolean }[] = [];
+  /** Every change NamBox made, in order: what reached the pretend Gmail. */
+  readonly writes: { gmailId: string; change: GmailChange }[] = [];
+  /** The next write fails, as a refused or broken IMAP call. */
+  failNextWrite = false;
   /** On by default; a polling test turns it off, as a server without IDLE.  */
   idleWorks = true;
 
@@ -159,6 +164,41 @@ export class PretendMailbox implements MailClient {
       signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(false); }, { once: true });
       this.waiters.push(() => { clearTimeout(timer); resolve(true); });
     });
+  }
+
+  /** Where a mail is now, by its Gmail id: the folder and the mail. */
+  private byGmailId(gmailId: string): { folder: string; mail: StoredMail } | undefined {
+    for (const [folder, f] of this.folders) {
+      const mail = f.mails.find((m) => m.gmailId === gmailId);
+      if (mail) return { folder, mail };
+    }
+    return undefined;
+  }
+
+  async apply(gmailId: string, change: GmailChange): Promise<void> {
+    if (this.failNextWrite) {
+      this.failNextWrite = false;
+      throw new GmailRefused('refused');
+    }
+    const found = this.byGmailId(gmailId);
+    if (!found) throw new GmailRefused('not_found');
+    this.writes.push({ gmailId, change });
+    const { folder, mail } = found;
+    switch (change.kind) {
+      case 'archive': if (folder === 'INBOX') this.archive(folder, mail.uid); break;
+      case 'trash': if (folder !== TRASH) this.trash(folder, mail.uid); break;
+      case 'delete_forever': this.deleteForever(folder, mail.uid); break;
+      case 'mark_read': mail.seen = true; this.changed(); break;
+      case 'mark_unread': mail.seen = false; this.changed(); break;
+      case 'label_add': mail.labels.add(change.label); this.changed(); break;
+      case 'label_remove': mail.labels.delete(change.label); this.changed(); break;
+    }
+  }
+
+  /** A mail's flags and labels, by Gmail id, for assertions. */
+  peek(gmailId: string): { folder: string; read: boolean; labels: string[] } | undefined {
+    const found = this.byGmailId(gmailId);
+    return found && { folder: found.folder, read: found.mail.seen, labels: [...found.mail.labels].sort() };
   }
 
   async logout(): Promise<void> {}

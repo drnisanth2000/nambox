@@ -13,7 +13,7 @@ import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/e
 import { actionHash, canonicalJson, sha256Hex } from '../../../web/src/api/hash.js';
 import { buildProposal, type BuildContext } from '../../../web/src/api/core/builder.js';
 import { runQuery } from '../../../web/src/api/core/query.js';
-import { checkActionParams } from '../../../web/src/api/core/actions.js';
+import { checkActionParams, isGmailChange } from '../../../web/src/api/core/actions.js';
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import { contentHash as storedContentHash, type Attachment } from '../db/records.js';
@@ -704,7 +704,9 @@ export class ServerApi implements NamBoxApi {
         // The approval is a decision of its own: record it now, even though the action waits (§11.4).
         // PROVISIONAL: audit action name action.approve, 11.4 does not list it
         await this._audit(tx, { ...this._about(a), action: 'action.approve', outcome: 'committed',
-          contentHash: a.action_hash, reason: 'approved; waits for the action it depends on' });
+          contentHash: a.action_hash,
+          reason: typeof a.params.after_action_id === 'string'
+            ? 'approved; waits for the action it depends on' : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -714,7 +716,8 @@ export class ServerApi implements NamBoxApi {
    * Records the outcome of an approved action. One that names `after_action_id` waits, approved but with
    * no outcome, until that action succeeded (design §7: delete waits for the filing); if that action failed,
    * was refused or expired, this one fails too and nothing is deleted.
-   * PROVISIONAL: nothing is carried out yet; the receipt says so. The mail tickets replace this.
+   * Gmail changes are left approved for the mail runner (B3). PROVISIONAL: other types are not carried
+   * out yet; the receipt says so. Their tickets replace this.
    */
   private async _run(tx: TransactionSql, id: string): Promise<void> {
     const a = await this._actionOf(tx, id);
@@ -733,6 +736,8 @@ export class ServerApi implements NamBoxApi {
       outcome = 'failed';
       receipt = { provider: 'server', at, response: 'the action it waited for did not succeed' };
       reason = 'prerequisite did not succeed';
+    } else if (isGmailChange(a.action_type)) {
+      return; // B3: approved, and left for the mail runner, which changes Gmail outside this transaction
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';

@@ -14,6 +14,27 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-16 | 126 | Owner decisions on the final 9 future profession pack rows (all "yes please", for later): 33/34 (Creator), 29 (Industry/Tile), 30–32 (Sales), 36 (Gov), 39–41 (Law), 101 (Hospital), 102 (Course), 103 (Business/Manufacturer), and 64–66 (Developer). All 229 rows in §4 are now Decided (0 Proposed, 0 Open). |
+| 2026-12-16 | 125 | Owner decisions on the 12 parked infrastructure/AI/dev rows (all "yes", kept for later): 53, 120, 122, 45–47/37, 104, 105, 20 ("MedGemma or similar"), 38, 70, 111, 143 (deferred), and 144 (deferred). Only the 9 future profession packs remain Proposed. |
+| 2026-12-16 | 124 | Owner decisions on the final 6 unparked proposals: 107 ("ok"), 108 ("ok"), 116 ("ok"), and 117 ("ok") approved; 143 (`ai-memory`, "ok differed as of now") and 144 (Pocock SOP, "differed antigravity gemini skills being used as of now") deferred/parked for later. All 205 active rows are now Decided (21 parked/deferred for later, 0 open). |
+| 2026-12-16 | 123 | Owner decisions on rows 55 ("ok"), 78 ("ok"), 84 ("ok"), 88 ("ok"), and 136 ("ok"): pack views, life-map/daily-note navigation, tag promotion, 13 facets in 3 layers, and Raycast snippets/password manager. |
+| 2026-12-16 | 122 | Owner decisions on rows 50 ("AGPL parts REQUIRES owner approval after thorough r & d"), 43 ("ok"), 49 ("ok"), 35 ("ok"), and 110 ("ok"). |
+| 2026-12-16 | 121 | Owner decisions on rows 76 ("ok"), 80 ("ok"), 83 ("ok"), 98 ("ok"), and 82 ("ok"): typed/faceted tags, field types, universal view action bar, and read-only folder export with per-entity encryption. |
+| 2026-12-16 | 120 | Owner decisions on rows 21/112/114 ("ok", without Hermes per round 109), 113 ("ok", adding `pr-review-orchestrator` adversarial review), 109 ("ok"), 115 ("ok"), and 27 ("ok"). |
+| 2026-12-16 | 119 | Owner decisions on rows 140 ("ok"), 44 ("ok"), 48 ("ok"), 121 ("ok"), and 145 ("ok"): urgent-action cards, isolated browser agent (no PHI), typed MCP adapters, 12-stage content pipeline SOP, and Life OS renewal tracker/rituals. |
+| 2026-12-16 | 118 | Owner decisions on rows 56 ("ok"), 81 ("ok"), 86/96 ("ok"), 61 ("ok"), and 62 ("ok"): record pages & Today home, privacy-up-only tagging, hybrid search with pre-ranking privacy filter, and desktop companion + safety rules. |
+| 2026-12-16 | 117 | Owner decisions on rows 67 ("ok"), 52 ("yes", noting packs include custom workflows, agents, and skills designed by the user), 119 ("yes"), 100 ("yes"), and 54 ("yes"). |
+| 2026-12-16 | 116 | Owner decisions on rows 18 ("yes"), 68 ("yes"), 71/63 ("sure"), 95 ("ok"), and 85 ("ok"): modular monolith, portable Postgres/RLS backend, React web + PWA first + Tauri desktop (Electron for first release), Postgres from day one, and JSONB + generated columns. |
+| 2026-12-16 | 115 | Owner decision on row 17: TypeScript and Postgres, with Python only for machine learning and documents, not Rust ("yes"). |
+| 2026-12-16 | 114 | Owner decisions on rows 130 ("yes"), 51 ("yes"), 72 ("ok"), and 75 ("yes"): piece-by-piece switch from OneOS, one platform with profession packs, server/personal modes with tenant IDs from day one, and email cleanup + PDF autopilot (AI suggests, never deletes). |
+| 2026-12-16 | 113 | Owner decision on row 19: HIPAA and DPDP as per-tenant compliance profiles on one core ("Yes. #19"). |
+| 2026-12-16 | 112 | Owner decision on row 28: build the compliance-ready core now (isolation, keys, audit, roles, consent table) and heavy modules later ("ok"). |
+| 2026-12-16 | 111 | Owner decision on row 242: add direct logins to AI providers (such as Gemini or Grok) alongside OpenRouter so work files can move between them ("yes"). |
+| 2026-12-16 | 110 | Owner decision on row 23: no IT policy restrictions on connecting work/job email ("no restrictions i can use all emails"), closing the last Open row. |
+| 2026-12-15 | 109 | Owner review, batch 4: agents. 59 approved; 127, 128 and 129 dropped: in the owner's words, NamBox doesn't need Hermes, and any outside assistant connects later through NamBox's own connection point (60); 42 approved, with browser automation after the first release |
+| 2026-12-15 | 108 | Owner review, batch 3: AI tools and agents. 106 rewritten: the AI rules stand, evals run in Vitest, and Promptfoo and Langfuse are not added now; the research module (45–47, 37) parked for later; 58 and 60 approved. 142 (Apple's on-device model) approved as an optional extra for later, outside the study |
+| 2026-12-15 | 107 | Owner review, batch 2: AI and privacy. 69 approved for codebook / de-identified requests, with cost per customer later and fixed-monthly Gemini and Grok sign-in plans added as gateway providers (tokens and estimated API cost logged, monthly fees counted, separate from the OpenRouter caps, zero-retention calls kept on OpenRouter); 132 rewritten to match the codebook and to move own models to later; 133 rewritten: rules first plus one AI suggestion per mail during the study; 97 approved and named Cascade Learning, with broken rules sent to the owner; 141 approved for the first release, with browser reading of other accounts later |
+| 2026-12-15 | 106 | Owner review of the Proposed rows, batch 1: rows already overtaken. 77, 137 and 124–125 dropped ("no"); 25 rewritten to match 179 and 208 ("change"); 134 approved with wording matching the codebook rules of 198–200, so patient mail goes as a generic case question. The owner parked 18 rows that only later work needs (Letters, Website, later packs, billing, model workshop and others): they stay Proposed and are marked parked |
 | 2026-12-15 | 108 | "Delete forever" now wipes the mail's older copies, proposal snapshots and telemetry link through one audited erasure path; saving drafts moves to B4 (246). |
 | 2026-12-15 | 107 | Approved Gmail changes stay "approved" until the mail runner makes them in Gmail, then show "done" or "failed" (245). |
 | 2026-12-15 | 106 | A mail deleted in Gmail is not put in NamBox's Trash; NamBox only notes that it was deleted (244). |
@@ -447,7 +468,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-136 rows are decided by the owner, 92 are proposals awaiting your yes, and 1 is open. Rows cover all 246 decisions; merged duplicates share a row. Change a status with its dropdown.
+229 rows are decided by the owner, 0 are proposals awaiting your yes, and 0 are open. Rows cover all 246 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -461,10 +482,10 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | 13 | Workspaces: personal, professional, company, client | Decided |  |
 | 14 | Agency account with client sub-accounts (GoHighLevel style) | Decided | Agency level in the database from day one |
 | 10 | Clinical work is the first business use case | Decided | Comes after the owner's own year one (conflict C9) |
-| 130 | Switch from OneOS piece by piece if selling to others is a real goal; checkpoint after the email slice | Proposed | Depends on Q80 |
-| 51 | One platform, one codebase, one login; each profession is a pack switched on per workspace | Proposed | Editions are marketing only |
-| 52 | Pack contract: a manifest of data types, screens, workflows, rules, templates, adapters, AI skills, roles, compliance; core never depends on a pack | Proposed | Turning a pack off hides it and keeps its data |
-| 53 | Packs that need stricter hosting (Clinic, Gov office) run on a dedicated or India-hosted copy of the same code | Proposed |  |
+| 130 | Switch from OneOS piece by piece if selling to others is a real goal; checkpoint after the email slice | Decided | Owner (round 114): "yes" (depends on Q80) |
+| 51 | One platform, one codebase, one login; each profession is a pack switched on per workspace | Decided | Owner (round 114): "yes" (editions are marketing only) |
+| 52 | Pack contract: a manifest of data types, screens, workflows, rules, templates, adapters, AI skills, roles, compliance; core never depends on a pack | Decided | Owner (round 117): "yes it has its own work flow agents skills as custom desigen by the user" (turning a pack off hides it and keeps its data) |
+| 53 | Packs that need stricter hosting (Clinic, Gov office) run on a dedicated or India-hosted copy of the same code | Decided | Owner (round 125): "yes" (for later) |
 
 ### B. Year one: your setup and what comes first
 
@@ -472,19 +493,19 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 | --- | --- | --- | --- |
 | 73, 16 | Year one is mostly the owner; selling to others (server mode for many) comes after | Decided | Wording 'on the owner's Mac' replaced by decision 74 (conflict C3) |
 | 74 | The always-on machine is the owner's VPS: inbox, agents, schedules, database, backups; the Mac uses the app in the browser, later the companion | Decided | VPS size and region in Q64 |
-| 72 | Same code, two modes: server (VPS, SaaS) and personal (all on one Mac); tenant IDs and permissions from day one | Proposed | Year one runs server mode for one user (conflict C3) |
+| 72 | Same code, two modes: server (VPS, SaaS) and personal (all on one Mac); tenant IDs and permissions from day one | Decided | Owner (round 114): "ok" (year one runs server mode for one user, conflict C3) |
 | 118 | First slices in the owner's order: Inbox, Letters with memory, Content pipeline, Website, Finance and Wealth | Decided | Decision 137 proposes Creator studio before Letters (conflict C2) |
-| 137 | Quick start: thin core plus two features, Email (reads, suggests actions, you choose) and Creator studio; versions and audit in the database; thorough tests only on the approval and version core | Proposed | About 5–6 weeks (range 4–8); email usable in 3–4 (conflict C2) |
-| 75 | Email cleanup and PDF autopilot (unlock, file, dedupe), carried over from OneOS Phase 3; AI suggests, never deletes | Proposed | Proposed as email step 2 (conflict C2) |
-| 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Proposed | Answers Q67 |
-| 124, 125 | Email bridge through Hermes (digest, drafts, cleanup) that saves verdicts, rules and memory in NamBox formats | Proposed | May no longer be needed (conflict C5) |
-| 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Proposed | Sensitive letters drafted only by our own models |
-| 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Proposed | NMC medical-advertising and AI-label checks |
-| 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Proposed | Astra or Astro is Q76 |
+| 137 | Dropped: the quick start (Email plus Creator studio in 5–6 weeks) is replaced by the First release milestone (219) | Decided | Owner, round 105: "no". Was: thin core plus Email and Creator studio; versions and audit in the database; thorough tests only on the approval and version core |
+| 75 | Email cleanup and PDF autopilot (unlock, file, dedupe), carried over from OneOS Phase 3; AI suggests, never deletes | Decided | Owner (round 114): "yes" (conflict C2) |
+| 119 | Two tracks: existing tools keep running with simple SOPs; NamBox absorbs them slice by slice; no new building in OneOS | Decided | Owner (round 117): "yes" (answers Q67) |
+| 124, 125 | Dropped: no email bridge through Hermes; NamBox email comes first (conflict C5) | Decided | Owner, round 105: "no". Was: Hermes bridge for digest, drafts and cleanup saving verdicts, rules and memory in NamBox formats |
+| 120 | Letters with memory: intake by email or scan, context from past letters and promises, sourced draft in your style, outbox approval, memory updated | Decided | Owner (round 125): "yes" (sensitive letters drafted only by our own models; for later) |
+| 121 | Content pipeline SOP: 12 stages from idea bank to weekly review, two approval gates, repurposing, Postiz scheduling | Decided | Owner (round 119): "ok" (NMC medical-advertising and AI-label checks) |
+| 122 | Website: WordPress Astra, posts from the pipeline, SEO checks and weekly report, backlink tracker with approved outreach | Decided | Owner (round 125): "yes" (Astra or Astro is Q76; for later) |
 | 99, 123 | The Agent finance tool and eVesh become the Finance and Wealth packs; statements and CAS arrive in the inbox; Zoho pushes go through the outbox | Decided | Both keep running until their slice; Agent tool backup is a separate session |
-| 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Proposed | No building needed now |
-| 23 | Whether the job inbox is allowed under the employer's IT policy | Open | Owner to check |
-| 145 | From Life OS Dashboard: renewal and subscription tracker fed by email (first release); then review rituals (daily to yearly) built from your data, goals linked to projects and habits with streaks, ICE scoring for ideas and projects, a limit on active projects, scores worked out by code; skip personality and astrology profiles, AI reading all your data in the cloud, and Notion lock-in | Proposed | Round 51; extends 78, 94, 121 and 140; owner kept the Yes ideas (round 52), timing and details to deliberate later |
+| 136 | Snippets: everyday text in Raycast Snippets (sync off); secrets only in a password manager; later a vault in the desktop companion | Decided | Owner (round 123): "ok" (no building needed now) |
+| 23 | Whether the job inbox is allowed under the employer's IT policy | Decided | Owner: "no restrictions i can use all emails" |
+| 145 | From Life OS Dashboard: renewal and subscription tracker fed by email (first release); then review rituals (daily to yearly) built from your data, goals linked to projects and habits with streaks, ICE scoring for ideas and projects, a limit on active projects, scores worked out by code; skip personality and astrology profiles, AI reading all your data in the cloud, and Notion lock-in | Decided | Owner (round 119): "ok" (round 51; extends 78, 94, 121 and 140) |
 
 ### C. Data, notes, fields and views
 
@@ -495,31 +516,31 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
 | 3 | Everything in related tables (Notion and GoHighLevel style), including PII, PHI and transactions | Decided |  |
-| 95 | Postgres from day one, also for one user; SQLite only as the desktop app's offline cache | Proposed | pgvector, row-level security, many writers |
-| 77 | Markdown files as the source of truth with a rebuildable database index | Proposed | Was in conflict with 95 and 137; C1 resolved in favour of Postgres |
+| 95 | Postgres from day one, also for one user; SQLite only as the desktop app's offline cache | Decided | Owner (round 116): "ok" (pgvector, row-level security, many writers) |
+| 77 | Dropped: Markdown files are not the source of truth; the database is (146) | Decided | Owner, round 105: "no". Was: Markdown files as the source of truth with a rebuildable database index |
 | 79 | Folders for protection and storage, tags for meaning: stable IDs that never move, an encrypted area for sensitive data, attachments stored by SHA-256 fingerprint | Decided | File-layout wording now describes the export projection (C1 resolved) |
-| 85 | Fields stored once and indexed in Postgres JSONB, hot fields as generated columns; no EAV tables | Proposed | Original said 'front-matter is the truth'; fields are now columns (C1 resolved) |
-| 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Proposed | Markdown inside the database; files are the export projection (C1 resolved) |
-| 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Proposed | File part is the export projection (C1 resolved) |
-| 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Proposed |  |
-| 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Proposed | ICOR for Life ideas |
-| 80 | Faceted tags: each tag belongs to a registry facet; free tags only in Topics | Proposed | Prevents tag sprawl |
-| 81 | Tags suggested by rules, a classifier and a PII detector, approved in triage; Privacy can be raised automatically, lowered only by a person | Proposed |  |
-| 83 | Field types: single and multi select, relation with rollups, date and range, person, text, number, money, URL, file, formula | Proposed |  |
-| 84 | Taxonomy from registries plus free topic tags; a popular free tag is proposed for promotion | Proposed |  |
-| 88 | Thirteen facets in three layers: automatic, per kind, optional; Importance defaults to none | Proposed | Status and Stage separate per 89 |
+| 85 | Fields stored once and indexed in Postgres JSONB, hot fields as generated columns; no EAV tables | Decided | Owner (round 116): "ok" (original said 'front-matter is the truth'; fields are now columns, C1 resolved) |
+| 100 | Notes and articles saved as Markdown text with a field header; Notion-like editor; HTML only for output | Decided | Owner (round 117): "yes" (Markdown inside the database; files are the export projection, C1 resolved) |
+| 82 | Saved views as small files; read-only folder export for Finder and Obsidian; one encryption key per entity | Decided | Owner (round 121): "ok" (file part is the export projection, C1 resolved) |
+| 76 | Typed tags from a registry replace module folders; entity becomes a field; status replaces active/archive folders; stable IDs | Decided | Owner (round 121): "ok" |
+| 78 | Navigation by life map, typed-tag lists and saved views; daily note and quick capture; weekly planner | Decided | Owner (round 123): "ok" (ICOR for Life ideas) |
+| 80 | Faceted tags: each tag belongs to a registry facet; free tags only in Topics | Decided | Owner (round 121): "ok" (prevents tag sprawl) |
+| 81 | Tags suggested by rules, a classifier and a PII detector, approved in triage; Privacy can be raised automatically, lowered only by a person | Decided | Owner (round 118): "ok" |
+| 83 | Field types: single and multi select, relation with rollups, date and range, person, text, number, money, URL, file, formula | Decided | Owner (round 121): "ok" |
+| 84 | Taxonomy from registries plus free topic tags; a popular free tag is proposed for promotion | Decided | Owner (round 123): "ok" |
+| 88 | Thirteen facets in three layers: automatic, per kind, optional; Importance defaults to none | Decided | Owner (round 123): "ok" (Status and Stage separate per 89) |
 | 89 | Progress (status) and Stage stay separate fields | Decided |  |
 | 90 | Plain words everywhere: Belongs to, Kind, Progress, Stage, Importance, Next step, Came from, Where or when, Privacy, Topics, Project, People, Dates | Decided |  |
 | 91 | Users can add fields and choices; near-duplicate warning; hidden fixed keys so renames never break anything | Decided |  |
 | 92 | Next step adds Edit and Delete; Delete only marks, then confirm, then Trash with recovery | Decided |  |
 | 93 | Project and People are separate fields, each a link to its own page | Decided |  |
 | 94 | Dates add Remind me and Expires on; Overdue and Expired are worked out automatically as badges | Decided |  |
-| 54 | Views over one set of records: table, board, calendar, timeline, list, gallery, chart, page; saved filters, sort, group; never copy data; obey permissions | Proposed |  |
+| 54 | Views over one set of records: table, board, calendar, timeline, list, gallery, chart, page; saved filters, sort, group; never copy data; obey permissions | Decided | Owner (round 117): "yes" |
 | 57 | Launch views: table, board, calendar, page and Gantt timeline with dependencies; gallery and charts later | Decided | Decision 137 leaves Gantt out of the first personal release (conflict C2) |
-| 55 | Packs ship ready-made views plus a few purpose-built screens | Proposed | Avoids the blank-tool feeling |
-| 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Proposed |  |
-| 98 | One action bar on every table and view: sort, filter, group, copy, export, share with a person, share with AI (scoped, expiring, logged key) | Proposed |  |
-| 86, 96 | Search: keyword plus meaning (pgvector, own-server models), merged and reranked; privacy filters before ranking; Meilisearch only if needed | Proposed |  |
+| 55 | Packs ship ready-made views plus a few purpose-built screens | Decided | Owner (round 123): "ok" (avoids the blank-tool feeling) |
+| 56 | Every record opens as a page: fields, body, related records, activity timeline; Home is a Today view | Decided | Owner (round 118): "ok" |
+| 98 | One action bar on every table and view: sort, filter, group, copy, export, share with a person, share with AI (scoped, expiring, logged key) | Decided | Owner (round 121): "ok" |
+| 86, 96 | Search: keyword plus meaning (pgvector, own-server models), merged and reranked; privacy filters before ranking; Meilisearch only if needed | Decided | Owner (round 118): "ok" |
 | 87 | Tables and views: @tanstack/react-table pinned to v8 (headless) with TanStack Virtual for long lists, React Query Builder for saved filters; AG Grid dropped — TanStack Table has grouping, aggregation, expansion, selection and pinning built in, and AG Grid keeps all of those behind Enterprise. No live-sync engine until several people edit at once | Decided | OneOS part dropped; AG Grid dropped, so no Enterprise licence wall; v8 pinned because v9 makes sorting, filtering, pagination, selection and sizing opt-in |
 | 146 | Postgres is the record; Markdown is the body format and an export projection. Note bodies live as Markdown text in a column; the folder export is written on demand from the database and is never the truth | Decided | Resolves conflict C1. Replaces 77 and the file-as-truth part of 82; 100 and the export in 82 stand |
 | 154 | The facet registry has three tiers: core and pack facets defined in typed code, custom facets as policy-protected rows. The three merge into one runtime registry per tenant and nothing downstream distinguishes them. The type list is closed | Decided | Core facets stay out of the database so a schema change is not a per-tenant migration (11.6) |
@@ -530,14 +551,14 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
 | 4 | One inbox and one outbox, with categories, tags and labels | Decided |  |
-| 25 | Email read by IMAP (app password) or a forwarding rule; sent by SMTP from our own domain | Proposed | Avoids Google's paid security review. For the first release, superseded by 179 and 208: IMAP and SMTP to Gmail with a locked app password, OAuth before selling |
-| 133 | Email handled mostly without a chat AI: rules, small classifiers, parsers, OCR, patterns, templates, local search | Proposed | AI for new replies and odd documents only |
+| 25 | Email read by IMAP and sent by SMTP through Gmail, with an app password stored encrypted (179, 208); Google sign-in (OAuth) with Google's review before the first paying doctor | Decided | Owner, round 105: "change" to match 179 and 208. Was: IMAP or a forwarding rule, sent by SMTP from our own domain |
+| 133 | Email handled by rules and code first (small classifiers, parsers, OCR, patterns, templates, local search), plus one recorded AI suggestion on every mail during the study (197, 228); once rules graduate after the study, repeats skip the AI (97) | Decided | Owner, round 106: "change", in the owner's words. Was: AI for new replies and odd documents only |
 | 24 | Personal WhatsApp and iPhone SMS by copy-paste or share, plus WhatsApp's chat export | Decided | No automation of WhatsApp Web |
 | 26 | Web capture through a small browser extension | Decided |  |
-| 27 | Customers and patients use messaging; secure one-time links for consent, uploads and signatures | Proposed |  |
+| 27 | Customers and patients use messaging; secure one-time links for consent, uploads and signatures | Decided | Owner (round 120): "ok" |
 | 9 | No paid Zernio; free social posting | Decided | Postiz proposed |
-| 35 | Newsletters through self-hosted Listmonk and an email provider | Proposed | Run unmodified (AGPL) |
-| 141 | Mail is read through IMAP, forwarding or the official API, never by an AI reading webmail in a browser | Proposed | Round 45: webmail scraping is fragile, slow, costly, needs a browser open and holds full-account cookies |
+| 35 | Newsletters through self-hosted Listmonk and an email provider | Decided | Owner (round 122): "ok" (run unmodified, AGPL) |
+| 141 | For the first release and the study, mail is read only through IMAP or the official API, never by an AI reading webmail in a browser. Later, once browser tabs ship in the Mac app, an occasional account that does not land in the IMAP-connected Gmail may be read in the browser, on rows the person selects | Decided | Owner, round 106: "yes" for the first release and the study, with the later browser-tab case added. Round 45: webmail scraping is fragile, slow, costly, needs a browser open and holds full-account cookies |
 
 ### E. AI, privacy and learning
 
@@ -545,17 +566,17 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | --- | --- | --- | --- |
 | 5 | Code and machine learning first; LLMs sparingly, for decisions only | Decided |  |
 | 6 | Long-term memory layer | Decided | Hindsight proposed |
-| 69 | Own AI gateway: usage ledger, quota, spend caps, cost per customer; OpenRouter as one provider for non-sensitive work | Proposed | Which cloud provider (conflict C4) |
-| 132 | Privacy in five layers: rules first; sensitive items only on our models; identifiers hidden before any cloud call; one paid zero-retention provider; gateway routes by Privacy and logs every call | Proposed | Named Vertex AI Gemini (conflict C4) |
-| 134 | OpenRouter with zero retention, training opt-out and prompt logging off is fine for ordinary mail after hiding personal details | Proposed | Owner has zero retention on (conflict C4) |
+| 69 | Own AI gateway: usage ledger, quota and spend caps; OpenRouter as a provider for codebook / de-identified requests (198–200); cost per customer later. Fixed-monthly Gemini and Grok sign-in (OAuth) plans can be providers too: the gateway logs their tokens and an estimated equivalent API cost for usage tracking, and their fixed monthly fees count in the cost calculation, kept separate from the OpenRouter $50 + $50 metered caps (222). Patient mail and any call that needs zero retention stay on OpenRouter unless the other provider guarantees zero retention | Decided | Owner, round 106: "yes", with the wording changed to codebook / de-identified requests, per-customer tracking moved to later, and the Gemini and Grok plans added in the owner's words (conflict C4) |
+| 132 | Privacy in layers: rules first; identifiers hidden by the codebook before any cloud call (198); zero-retention OpenRouter for calls that need it (199); patient mail only as an anonymous generic case question (200); the gateway routes by Privacy and logs every call. The first release has no model of our own; sensitive work on our own models comes later | Decided | Owner, round 106: "change": Vertex replaced by OpenRouter, and "sensitive items only on our models" moved to later since the first release has no own model (conflict C4) |
+| 134 | OpenRouter with zero retention, training opt-out and prompt logging off is used for all mail, always through the codebook: identities never leave the server, and patient mail goes only as a generic case question (198–200) | Decided | Owner, round 105: "yes", with the wording changed to match 198–200 rather than ordinary mail only (conflict C4) |
 | 135 | Presidio is the main tool for hiding personal details, plus our own Indian ID detectors | Decided |  |
-| 97 | Graduation: AI decisions logged with your verdict, then a small model, then a rule; shadow-tested, owner-approved, falls back on accuracy loss | Proposed |  |
-| 106 | AI engineering rules: Zod-checked outputs, all calls through the gateway, golden-set evals in CI, full traces, guardrails | Proposed | Self-hosted Promptfoo and Langfuse |
-| 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Proposed | Threshold is Q41 |
-| 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Proposed | Later |
-| 105 | Knowledge packs: a professional's own books answer with checked page citations | Proposed | Later |
-| 20 | MedGemma for drafting only; regulator-cleared models for detection | Proposed | Clinic pack |
-| 142 | Apple's on-device model is an optional local model through the Mac companion, beside Ollama and MLX; Apple Mail's own summaries are fine for personal reading; it cannot run on the VPS | Proposed | Round 45: small model, Mac must be on; good for sorting and summaries, weak for drafting |
+| 97 | Graduation (Cascade Learning, CL): AI decisions logged with your verdict, then a small model, then a rule; shadow-tested, owner-approved, falls back on accuracy loss. A rule that breaks asks the owner for a fix; it is never silently weakened | Decided | Owner, round 106: "yes", noting the Cascade Learning name and that broken rules prompt the owner |
+| 106 | AI engineering rules: Zod-checked outputs, all calls through the gateway, golden-set evals in CI run with the existing test tool (Vitest), full traces, guardrails. Promptfoo and Langfuse are not added now; each comes back as its own proposal only if needed | Decided | Owner, round 107: "change" as recommended, to keep the server within its ~2 GB memory share (214). Was: self-hosted Promptfoo and Langfuse |
+| 45, 46, 47, 37 | One research module: AI cites only passages in our store; code checks every citation; accuracy test set gates releases | Decided | Owner (round 125): "yes" (threshold is Q41; for later) |
+| 104 | Model workshop: train small models on approved, de-identified examples with MLX on the Mac or a rented GPU | Decided | Owner (round 125): "yes" (for later) |
+| 105 | Knowledge packs: a professional's own books answer with checked page citations | Decided | Owner (round 125): "yes" (for later) |
+| 20 | MedGemma or similar for drafting only; regulator-cleared models for detection | Decided | Owner (round 125): "yes" (MedGemma or similar; Clinic pack, for later) |
+| 142 | Apple's on-device model is an optional extra local model through the Mac app, later, not in the first release; it stays out of the study's AI arm. Apple Mail's own summaries are fine for personal reading; it cannot run on the VPS | Decided | Owner, round 107: "yes, optional extra for later". Challenges noted: the Mac must be awake, a small model (sorting and summaries, weak at drafting), a small Swift helper beside the Electron app, Apple-chip Macs with Apple Intelligence only |
 
 ### F. Agents, assistants and the desktop
 
@@ -564,22 +585,22 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 7 | Agents work in tandem, with tool calling and outside connectors | Decided |  |
 | 131 | Keep tool calls, browser use (sites with no API) and computer use (desktop companion) | Decided | Timing per 48–50 and 61–62 |
 | 126 | Test OpenWorker Harness against Mastra on one real task before choosing the agent engine; keep the engine behind our own interface | Decided |  |
-| 58 | Agents are workspace members you assign work to; results come back as proposals | Proposed |  |
-| 59 | Each agent has a job description: skills, tools, data scope, schedule, budget, approval level | Proposed | Kill switch and caps now in 138 |
-| 60 | Outside assistants (Hermes, Claude and others) connect through our MCP server with a scoped token; never approval authority | Proposed |  |
-| 127 | One personal assistant: Hermes, self-hosted on the VPS; skip Nous Portal and OpenWorker Desktop | Proposed |  |
-| 128 | Hermes setup: no email channel on the real mailbox; read-only mail skill; Telegram locked to you; Docker; private dashboard; Hindsight memory | Proposed |  |
-| 129 | Keep OneOS's eight Hermes rules; approvals recorded only in the system of record, never in Telegram | Proposed |  |
-| 42 | Outside tools are orchestrated, not rebuilt: official API, then MCP, then aggregator, browser agent last | Proposed |  |
-| 43 | Media pipeline: durable job, two approval gates, cost estimate per paid step, budget cap | Proposed | Used by Creator studio |
-| 44 | Browser agent in an isolated browser on our server; user signs in; screenshots logged; never PHI | Proposed |  |
-| 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Proposed |  |
-| 49 | Sites with no API: record once, replay without AI; AI only proposes repairs | Proposed |  |
-| 50 | Prefer MIT/Apache parts; AGPL parts only after the licence decision | Proposed | Depends on Q42 |
-| 61 | Desktop companion (Tauri, Mac first): open apps and files, organise folders, watch intake folders, capture, computer use | Proposed | Phase 2 |
-| 62 | Companion safety: paired device token, outbound only, approved actions, chosen folders, audited, kill switch | Proposed |  |
+| 58 | Agents are workspace members you assign work to; results come back as proposals | Decided | Owner, round 107: "yes". Consistent with 158 |
+| 59 | Each agent has a job description: skills, tools, data scope, schedule, budget, approval level | Decided | Owner, round 108: "yes". Kill switch and caps now in 138 |
+| 60 | Outside assistants (Hermes, Claude and others) connect through our MCP server with a scoped token; never approval authority | Decided | Owner, round 107: "yes". Consistent with 158 |
+| 127 | Dropped: NamBox does not name a personal assistant; Hermes is not part of the spec | Decided | Owner, round 108: "NamBox doesn't need Hermes; any outside assistant connects later through NamBox's own connection point (60)". Was: one personal assistant, Hermes, self-hosted on the VPS; skip Nous Portal and OpenWorker Desktop |
+| 128 | Dropped: no Hermes setup in the spec | Decided | Owner, round 108: dropped with 127. Was: no email channel on the real mailbox; read-only mail skill; Telegram locked to you; Docker; private dashboard; Hindsight memory |
+| 129 | Dropped: OneOS's eight Hermes rules are not carried into NamBox. Approvals are recorded only in NamBox, as 158 and 60 already require | Decided | Owner, round 108: dropped with 127. Was: keep OneOS's eight Hermes rules; approvals never in Telegram |
+| 42 | Outside tools are orchestrated, not rebuilt: official API, then MCP, then aggregator, browser agent last; browser automation comes after the first release | Decided | Owner, round 108: "yes", with browser automation kept for later |
+| 43 | Media pipeline: durable job, two approval gates, cost estimate per paid step, budget cap | Decided | Owner (round 122): "ok" (used by Creator studio) |
+| 44 | Browser agent in an isolated browser on our server; user signs in; screenshots logged; never PHI | Decided | Owner (round 119): "ok" |
+| 48 | Every outside tool is one adapter with a typed contract and tests, reached through our own MCP server | Decided | Owner (round 119): "ok" |
+| 49 | Sites with no API: record once, replay without AI; AI only proposes repairs | Decided | Owner (round 122): "ok" |
+| 50 | Prefer MIT/Apache parts; AGPL parts require owner approval after thorough R&D | Decided | Owner (round 122): "AGPL parts REQUIRES owner approval after thorough r & d" |
+| 61 | Desktop companion (Tauri, Mac first): open apps and files, organise folders, watch intake folders, capture, computer use | Decided | Owner (round 118): "ok" (Phase 2; Electron for first release) |
+| 62 | Companion safety: paired device token, outbound only, approved actions, chosen folders, audited, kill switch | Decided | Owner (round 118): "ok" |
 | 8 | Reuse open-source projects | Decided | Mind AGPL licences |
-| 140 | Urgent-action emails (renewals, cancellations): first release shows a deadline card with the direct link; later the browser agent prepares the steps and stops before sign-in, payment or the final confirm, which you do; it never types passwords, card numbers or one-time codes; auto-renew or an official API first | Proposed | Round 45; extends 44 and 131; page content seen by a cloud model leaves our server, so the browser agent uses a local model where it can |
+| 140 | Urgent-action emails (renewals, cancellations): first release shows a deadline card with the direct link; later the browser agent prepares the steps and stops before sign-in, payment or the final confirm, which you do; it never types passwords, card numbers or one-time codes; auto-renew or an official API first | Decided | Owner (round 119): "ok" (round 45; extends 44 and 131; uses local model where it can) |
 
 ### G. Security and compliance
 
@@ -588,9 +609,9 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 | 138 | Eighteen AI guards: least access, schema checks, rate limits, kill switch, anomaly alerts, tamper-evident audit log, second check on risky items, prompt-injection guard, daily digest, exact-detail approvals, scope walls, no duplicates, check before retry, allow lists, receipts for outside actions, spending caps, owner-held secrets | Decided | Propose-only is guard 1 (conflict C6) |
 | 139 | Security baseline: year one passkeys, encryption, secrets manager, private network, tested backups, patching, code scanning, agent sandboxes, OWASP LLM tests, device encryption; before SaaS monitoring, breach plan, data rules, pen tests, SOC 2 then ISO 27001, vendor agreements | Decided |  |
 | 15 | The app only proposes; the doctor reads, edits and signs every clinical output | Decided |  |
-| 19 | HIPAA and DPDP as per-tenant compliance profiles on one core | Proposed |  |
-| 28 | Compliance-ready core now (isolation, keys, audit, roles, consent table); heavy modules later | Proposed |  |
-| 38 | Government tenants: Indian hosting, self-hosted models only, on-premise option | Proposed |  |
+| 19 | HIPAA and DPDP as per-tenant compliance profiles on one core | Decided | Owner (round 113): "Yes. #19" |
+| 28 | Compliance-ready core now (isolation, keys, audit, roles, consent table); heavy modules later | Decided | Owner (round 112): "ok" |
+| 38 | Government tenants: Indian hosting, self-hosted models only, on-premise option | Decided | Owner (round 125): "yes" (for later) |
 | 148 | Sessions: the app is served from the same origin as its API, with httpOnly, Secure, SameSite cookie sessions set by the server. No tokens held in the browser and no CORS | Decided | Passkeys and patient data make browser-held tokens the wrong default (139) |
 | 149 | Row-level security is enforced, not conventional: the app connects as a NOBYPASSRLS role, every tenant table carries FORCE ROW LEVEL SECURITY, and the tenant context is set with SET LOCAL inside the transaction so a pooled connection cannot leak it. A cross-tenant isolation test runs in CI from the first slice | Decided | Days of work, not an afternoon; a policy per migration is part of the review. The policy set is spelled out in 11.5 |
 | 150 | A receipt for an outside action goes in audit\_events, never in a version. Any local state change that action causes writes an ordinary record\_version linked to that audit\_event\_id | Decided | External side effects are not revertible, so they are logged rather than versioned (section 11) |
@@ -604,12 +625,12 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
-| 17 | TypeScript and Postgres, with Python only for machine learning and documents; not Rust | Proposed |  |
-| 18 | Modular monolith with adapters, not microservices | Proposed |  |
-| 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Proposed |  |
-| 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Proposed |  |
-| 71, 63 | Clients: React web app; phone as a PWA first (capture, approve, today), Expo app later; Tauri desktop companion | Proposed | Answers Q9 and Q49 if accepted |
-| 70 | Billing: Zoho Payments and Billing plus RevenueCat, one entitlement table that also switches packs | Proposed | Before SaaS |
+| 17 | TypeScript and Postgres, with Python only for machine learning and documents; not Rust | Decided | Owner (round 115): "yes" |
+| 18 | Modular monolith with adapters, not microservices | Decided | Owner (round 116): "yes" |
+| 67 | TypeScript monorepo, Zod at trust boundaries, generated DB types, Vitest, Playwright, GitHub Actions, Sentry and PostHog without PHI | Decided | Owner (round 117): "ok" |
+| 68 | Portable backend: plain Postgres with RLS, our own API, Temporal workers, runnable on our VPS; Supabase optional | Decided | Owner (round 116): "yes" |
+| 71, 63 | Clients: React web app; phone as a PWA first (capture, approve, today), Expo app later; Tauri desktop companion | Decided | Owner (round 116): "sure" (answers Q9 and Q49; Electron used for first release, portable to Tauri 3) |
+| 70 | Billing: Zoho Payments and Billing plus RevenueCat, one entitlement table that also switches packs | Decided | Owner (round 125): "yes" (before SaaS, for later) |
 | 147 | React with TypeScript and Vite for the web client, served same-origin. Chosen for the view engine — five views over one record set (table, board, calendar, timeline, page) with saved filters, sort, group and inline editing — not for any grid library | Decided | Carries 54 and 57; tightens the client half of 71 and 63 |
 | 158 | The API has no endpoint that mutates a record. Every write is a proposal; an owner's own edit creates and approves one inside a single transaction; an agent session can propose but has no approve capability at all | Decided | Hermes proposing and never approving becomes a missing permission rather than a remembered rule (11.7) |
 | 159 | Outside actions live in their own action\_proposals table, not a widened proposals, bound by an action\_hash over the canonicalised {action\_type, params} and checked at approval beside the pending state and the expiry | Decided | Carries S7's exact-bytes rule into the world without exempting half of proposals from the invariants that make the rest trustworthy (11.8) |
@@ -637,18 +658,18 @@ The fourteen core tables are fixed; anything a user defines lands in the custom-
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
-| 21, 112, 114 | Build with coding agents on GitHub: protected main, task-contract issues, cloud agents, preview per PR; GitHub Projects is the board (with Roadmap view); Hermes is the assistant | Proposed | Answers Q70 and Q72 if accepted |
-| 107 | Team of agents: orchestrator, planner, 2–3 builders, cross-model reviewer, tester, eval keeper, compliance checker, librarian, shared ai-memory | Proposed | You stay the only approver |
-| 108 | Eight skills to write: doc-sync, pack-scaffold, schema-change, eval-author, connector-author, compliance-check, adr-writer, release-notes | Proposed |  |
-| 109 | Card to production: spec, task contract, tests first, CI with evals, cross-model review, owner merge, staging, owner-approved production | Proposed | At most 3 open agent PRs |
-| 110 | Project Sync as a process: small on every PR, full every 5 merges or weekly, audit at each gate | Proposed |  |
-| 113 | Review layers: CI hard checks, CodeRabbit line review, cross-model agent against the spec, owner decides | Proposed |  |
-| 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Proposed |  |
-| 116 | Goal-based development on top of task contracts; /goal only for testable goals | Proposed |  |
-| 117 | Also: AI budget dashboard, protected CI files, made-up data generator, safe migrations, dependency bot, pipeline numbers, repo mirror, weekly use session | Proposed |  |
-| 111 | Dev kit plugin: build for our own repos first, publish free later | Proposed | After Q42 and Q75 |
-| 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Proposed | Round 46; MIT, v3.7; set up only after the build plan is approved; refines 66 and 107 |
-| 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Proposed | Round 49; refines 107–117; grill-with-docs replaces our planned adr-writer; router later ships in the dev kit (111); round 50 adds twelve rules; lock after one Tiny and one One-session task have run through it |
+| 21, 112, 114 | Build with coding agents on GitHub: protected main, task-contract issues, cloud agents, preview per PR; GitHub Projects is the board (with Roadmap view) | Decided | Owner (round 120): "ok" (Hermes dropped per round 109; answers Q70 and Q72) |
+| 107 | Team of agents: orchestrator, planner, 2–3 builders, cross-model reviewer, tester, eval keeper, compliance checker, librarian, shared ai-memory | Decided | Owner (round 124): "ok" (you stay the only approver) |
+| 108 | Eight skills to write: doc-sync, pack-scaffold, schema-change, eval-author, connector-author, compliance-check, adr-writer, release-notes | Decided | Owner (round 124): "ok" |
+| 109 | Card to production: spec, task contract, tests first, CI with evals, cross-model review, owner merge, staging, owner-approved production | Decided | Owner (round 120): "ok" (at most 3 open agent PRs) |
+| 110 | Project Sync as a process: small on every PR, full every 5 merges or weekly, audit at each gate | Decided | Owner (round 122): "ok" |
+| 113 | Review layers: CI hard checks, CodeRabbit line review, cross-model agent against the spec, `pr-review-orchestrator` adversarial review, owner decides | Decided | Owner (round 120): "ok we are also using the pr-review-orchestrator adversarial review" |
+| 115 | No babysitting: testable goal per card, time and cost caps, 3 automatic CI fixes, stop conditions to owner, daily digest | Decided | Owner (round 120): "ok" |
+| 116 | Goal-based development on top of task contracts; /goal only for testable goals | Decided | Owner (round 124): "ok" |
+| 117 | Also: AI budget dashboard, protected CI files, made-up data generator, safe migrations, dependency bot, pipeline numbers, repo mirror, weekly use session | Decided | Owner (round 124): "ok" |
+| 111 | Dev kit plugin: build for our own repos first, publish free later | Decided | Owner (round 125): "yes" (after Q42 and Q75, for later) |
+| 143 | ai-memory setup: one server on the VPS (private network, TLS); one API key per agent and machine; NamBox as its own project with grants; no AI calls at first; secrets and real-data paths never captured; changes it suggests to itself need approval; handoffs on; wiki pushed to a private backup repo; repo docs stay the truth | Decided | Owner (round 125): "yes" (deferred as of now, MIT, v3.7) |
+| 144 | Development SOP: Pocock's seven phases as the spine; superpowers stays the main skill set; add four Pocock skills (research, grill-with-docs, to-tickets, two-axis code-review) as editable copies, not his whole plugin; three task sizes; one router skill (nambox-sop) that sizes each task and runs the right steps with our gates | Decided | Owner (round 125): "yes" (deferred while using Antigravity/Gemini skills) |
 
 ### K. First release (MVP), grilled 2026-12-14
 
@@ -719,7 +740,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 239 | Version sources use the names in the client contract, the latest: `create` (a record's first version), `approval` (an approved proposal) and `owner_edit` (the owner's own edit). The database also keeps `import`, `revert` and `system` for the tickets that will write them. This replaces the list in §11.1 | Decided | Owner, round 102: "A naming mismatch - use the latest" |
 | 240 | Secrets (the Gmail app password, the AI key) are sealed by the server with AES-256-GCM, Node's built-in crypto, before they reach the database: a fresh nonce each write, and the tenant, the name and the key version bound in so a sealed value cannot be moved. One row per secret per tenant, with row-level security. The master key is read once at start-up: made up in tests, from Oracle's vault on the server, how it is read there settled in F2. Keys are versioned so they can be rotated. Nothing logs a secret. The industry step up, envelope encryption (Oracle Vault holds the master key and only wraps per-secret keys), stays open for F2 | Decided | Owner, round 103: "yes, store the passwords that way for A6" |
 | 241 | Keeping the AI's memory when switching models: NamBox keeps the memory, not the AI company. Each piece of long work (a script in the Creator studio, say) gets a short **work file**, a normal NamBox record with versions, history and owner approval: the goal and style rules, decisions so far, a running summary and the latest draft. Any model reads it at the start, so a switch loses nothing that matters. Like every request, it holds codes, never real patient details. With it: every request puts the parts that rarely change first and the new question last, so each model reuses its cache (built now, in C5); one model per task, switched between tasks, not in the middle; and the summary kept short. The work file is built with the Creator studio (Phase 3) | Decided | Owner, round 104: "yes, record it with the work file as main" |
-| 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Proposed | Raised by the owner, round 104; OpenRouter stays the route until the owner decides |
+| 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Decided | Owner (round 111): add direct Gemini/Grok logins alongside OpenRouter |
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
 | 244 | A mail deleted in Gmail stays out of NamBox's own Trash: Trash lives in one place, Gmail. NamBox keeps the record and shows a small note that the mail was moved to Gmail's Trash or deleted for good. | Decided | Owner, round 106: "deleting a mail in Gmail is deleted from gmail and a small mention in nambox that it has been deleted why keep trash at two places" |
 | 245 | An approved Gmail change shows as "approved" first and "done" (or "failed", with the reason) only once Gmail confirms it. The mail runner carries it out a few seconds after approval; the kill switch holds anything not yet sent. | Decided | Owner, round 107: "yes, connect approvals to Gmail" |
@@ -729,15 +750,15 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 
 | # | Decision | Status | Note |
 | --- | --- | --- | --- |
-| 33, 34 | Creator pack: ideas and media become scheduled posts; DMs, comments, fan email and brand deals share the inbox; paid-partnership label required on brand posts | Proposed | Creator studio in the first release uses part of this |
-| 29 | Industries set up by templates plus a few industry workers; tile retail is the first non-clinical test | Proposed |  |
-| 30, 31, 32 | Sales pack: capture, score, drip, offer, call, close; prices only from a pricing-rules engine; consent-gated voice agents | Proposed |  |
-| 36 | Gov office pack: registered letters and RTIs with deadlines and cited draft replies | Proposed |  |
-| 39, 40, 41 | Law practice pack: matter record, hearing-driven deadlines in code, conflict check, matter walls, no marketing for Indian advocates | Proposed |  |
-| 101 | Hospital: clinic pack, then a layer that connects to an existing HMIS, then a full HMIS only on proven demand | Proposed | ABDM M1–M3, FHIR R4 |
-| 102 | Course pack: lessons as notes, checked sources, approved quizzes, SCORM/xAPI export | Proposed |  |
-| 103 | Business pack (customers, quotes, GST invoices) and Manufacturer pack (stock, batches, BOM, orders) | Proposed |  |
-| 64, 65, 66 | Developer pack: inbox items become feature cards; coding agents as adapters in their own branches; ai-memory for code, Hindsight for business | Proposed |  |
+| 33, 34 | Creator pack: ideas and media become scheduled posts; DMs, comments, fan email and brand deals share the inbox; paid-partnership label required on brand posts | Decided | Owner (round 126): "yes please" (Creator studio in the first release uses part of this; for later) |
+| 29 | Industries set up by templates plus a few industry workers; tile retail is the first non-clinical test | Decided | Owner (round 126): "yes please" (for later) |
+| 30, 31, 32 | Sales pack: capture, score, drip, offer, call, close; prices only from a pricing-rules engine; consent-gated voice agents | Decided | Owner (round 126): "yes please" (for later) |
+| 36 | Gov office pack: registered letters and RTIs with deadlines and cited draft replies | Decided | Owner (round 126): "yes please" (for later) |
+| 39, 40, 41 | Law practice pack: matter record, hearing-driven deadlines in code, conflict check, matter walls, no marketing for Indian advocates | Decided | Owner (round 126): "yes please" (for later) |
+| 101 | Hospital: clinic pack, then a layer that connects to an existing HMIS, then a full HMIS only on proven demand | Decided | Owner (round 126): "yes please" (ABDM M1–M3, FHIR R4; for later) |
+| 102 | Course pack: lessons as notes, checked sources, approved quizzes, SCORM/xAPI export | Decided | Owner (round 126): "yes please" (for later) |
+| 103 | Business pack (customers, quotes, GST invoices) and Manufacturer pack (stock, batches, BOM, orders) | Decided | Owner (round 126): "yes please" (for later) |
+| 64, 65, 66 | Developer pack: inbox items become feature cards; coding agents as adapters in their own branches; ai-memory for code, Hindsight for business | Decided | Owner (round 126): "yes please" (for later) |
 
 ## 5. Open questions, sorted
 

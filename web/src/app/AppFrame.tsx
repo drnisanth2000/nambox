@@ -126,6 +126,13 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn }: AppFr
 
   const handleSignedIn = useCallback(() => setSignedIn(true), [])
 
+  useEffect(() => {
+    if (!requireAuth) return
+    const onUnauthorized = () => setSignedIn(false)
+    window.addEventListener('nambox:unauthorized', onUnauthorized)
+    return () => window.removeEventListener('nambox:unauthorized', onUnauthorized)
+  }, [requireAuth])
+
   if (requireAuth && !signedIn) {
     return (
       <Login

@@ -3,7 +3,8 @@
 // approved jobs atomically (FOR UPDATE SKIP LOCKED), and posts back receipts.
 import { createHash, randomBytes } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
-import type { Device } from '../../../web/src/api/contract.js';
+import type { ActionType, Device } from '../../../web/src/api/contract.js';
+import { isForbiddenFolder, isMailCleanup, isMailRunnerAction } from '../../../web/src/api/core/actions.js';
 import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/errors.js';
 import { appendAuditEvent } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
@@ -559,15 +560,13 @@ export class DevicePairingService {
     if (result.receipt !== undefined && Buffer.byteLength(JSON.stringify(result.receipt), 'utf8') > 16_384) {
       throw new DeviceAuthError(400, 'invalid_params', 'Job receipt exceeds the 16 KiB limit');
     }
-    const errorMessage = result.ok
-      ? null
-      : (typeof result.error === 'string' && result.error.trim().length > 0
-        ? result.error.trim().slice(0, MAX_ERROR_MESSAGE_LEN)
-        : 'The Mac helper could not finish this job');
     const receipt = result.receipt ?? null;
-    const nextState = result.ok ? 'succeeded' : 'failed';
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      // Lock the tenant audit head FIRST so lock ordering matches ServerApi.approveAction
+      // and DevicePairingService.revokeDevice (prevents 40P01 deadlocks on concurrent settlement).
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
+
       const [device] = await tx<{ id: string }[]>`
         SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL FOR SHARE
       `;
@@ -576,21 +575,18 @@ export class DevicePairingService {
       }
 
       const now = this.now();
-      const [updated] = await tx<HelperJobRow[]>`
-        UPDATE helper_jobs
-           SET state = ${nextState},
-               completed_at = ${now},
-               receipt = ${receipt !== null ? tx.json(receipt as never) : null},
-               error_message = ${errorMessage}
+      const [claimed] = await tx<HelperJobRow[]>`
+        SELECT id, action_proposal_id, action_type, params, state,
+               claimed_by_device_id, claimed_at, lease_expires_at,
+               completed_at, receipt, error_message, created_at
+          FROM helper_jobs
          WHERE id = ${jobId}
            AND claimed_by_device_id = ${deviceId}
            AND state = 'claimed'
            AND lease_expires_at > ${now}
-        RETURNING id, action_proposal_id, action_type, params, state,
-                  claimed_by_device_id, claimed_at, lease_expires_at,
-                  completed_at, receipt, error_message, created_at
+         FOR UPDATE
       `;
-      if (!updated) {
+      if (!claimed) {
         throw new DeviceAuthError(
           409,
           'job_not_claimed',
@@ -598,30 +594,76 @@ export class DevicePairingService {
         );
       }
 
-      const parentOutcome = result.ok ? 'committed' : 'failed';
+      // For pdf.file, a claimed success MUST carry a verified save receipt (saved === true,
+      // safe path under the approved folder, and matching 64-hex SHA-256) so an unverified
+      // report can never commit the filing action or release a dependent mail.delete_forever.
+      let effectiveOk = result.ok;
+      let effectiveError = result.ok
+        ? null
+        : (typeof result.error === 'string' && result.error.trim().length > 0
+          ? result.error.trim().slice(0, MAX_ERROR_MESSAGE_LEN)
+          : 'The Mac helper could not finish this job');
+
+      if (effectiveOk && claimed.action_type === 'pdf.file') {
+        const SHA256_HEX = /^[0-9a-f]{64}$/i;
+        const approvedFolder = typeof claimed.params.folder === 'string' ? claimed.params.folder : '';
+        const approvedHash = typeof claimed.params.attachment_hash === 'string' ? claimed.params.attachment_hash : '';
+        const passwordProtected = claimed.params.password_protected === true;
+        const rec = receipt ?? {};
+        const recPath = typeof rec.path === 'string' ? rec.path.replaceAll('\\', '/').replace(/^\/+/, '') : '';
+        const normFolder = approvedFolder.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+        const safePath = normFolder.length > 0
+          && !isForbiddenFolder(normFolder)
+          && !isForbiddenFolder(recPath)
+          && recPath.startsWith(`${normFolder}/`)
+          && !recPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+        const recHash = typeof rec.sha256 === 'string' ? rec.sha256 : '';
+        const validHash = passwordProtected
+          ? SHA256_HEX.test(recHash)
+          : (SHA256_HEX.test(recHash) && SHA256_HEX.test(approvedHash) && recHash.toLowerCase() === approvedHash.toLowerCase());
+        if (rec.saved !== true || !safePath || !validHash) {
+          effectiveOk = false;
+          effectiveError = 'PDF filing receipt did not establish a verified save';
+        }
+      }
+
+      const nextState = effectiveOk ? 'succeeded' : 'failed';
+      const [updated] = await tx<HelperJobRow[]>`
+        UPDATE helper_jobs
+           SET state = ${nextState},
+               completed_at = ${now},
+               receipt = ${receipt !== null ? tx.json(receipt as never) : null},
+               error_message = ${effectiveError}
+         WHERE id = ${jobId}
+        RETURNING id, action_proposal_id, action_type, params, state,
+                  claimed_by_device_id, claimed_at, lease_expires_at,
+                  completed_at, receipt, error_message, created_at
+      `;
+
+      const parentOutcome = effectiveOk ? 'committed' : 'failed';
       const parentReceipt = {
         provider: 'mac_helper',
         at: now.toISOString(),
         job_id: jobId,
-        ok: result.ok,
+        ok: effectiveOk,
       };
       await tx`
         UPDATE action_proposals
            SET outcome = ${parentOutcome},
                receipt = ${JSON.stringify(parentReceipt)}::text::jsonb
-         WHERE id = ${updated.action_proposal_id}
+         WHERE id = ${updated!.action_proposal_id}
            AND outcome IS NULL
       `;
 
       // If this helper job failed, transitively fail any approved actions waiting on it via
       // after_action_id so a dependent mail.delete_forever (or chained step) never executes.
-      if (!result.ok) {
+      if (!effectiveOk) {
         const failReceipt = {
           provider: 'server',
           at: now.toISOString(),
           response: 'the action it waited for did not succeed',
         };
-        const queue = [updated.action_proposal_id];
+        const queue = [updated!.action_proposal_id];
         while (queue.length > 0) {
           const parentId = queue.shift()!;
           const failedDependents = await tx<{ id: string; action_type: string; action_hash: string }[]>`
@@ -647,45 +689,66 @@ export class DevicePairingService {
           }
         }
       } else {
-        // If this helper job succeeded, enqueue any approved waiting helper actions depending on it.
-        const waitingHelpers = await tx<{ id: string; action_type: string; params: Record<string, unknown> }[]>`
-          SELECT id, action_type, params
+        // If this helper job succeeded, settle approved waiting dependents:
+        // - helper actions -> enqueue into helper_jobs
+        // - mail runner / mail cleanup actions -> stay outcome = NULL for their runner
+        // - other legacy/non-runner actions -> settle as committed
+        const waiting = await tx<{ id: string; action_type: ActionType; action_hash: string; params: Record<string, unknown> }[]>`
+          SELECT id, action_type, action_hash, params
             FROM action_proposals
            WHERE state = 'approved'
              AND outcome IS NULL
-             AND params ->> 'after_action_id' = ${updated.action_proposal_id}::text
+             AND params ->> 'after_action_id' = ${updated!.action_proposal_id}::text
         `;
-        for (const dep of waitingHelpers) {
-          if (!HELPER_ACTION_TYPES.has(dep.action_type as HelperActionType)) continue;
-          const depJobId = uuidv7();
-          const inserted = await tx<{ id: string }[]>`
-            INSERT INTO helper_jobs (
-              id, tenant_id, action_proposal_id, action_type, params, state, created_at
-            )
-            VALUES (
-              ${depJobId},
-              ${this.tenantId},
-              ${dep.id},
-              ${dep.action_type},
-              ${JSON.stringify(dep.params)}::text::jsonb,
-              'queued',
-              ${now}
-            )
-            ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
-            RETURNING id
-          `;
-          if (inserted.length > 0) {
+        for (const dep of waiting) {
+          if (HELPER_ACTION_TYPES.has(dep.action_type as HelperActionType)) {
+            const depJobId = uuidv7();
+            const inserted = await tx<{ id: string }[]>`
+              INSERT INTO helper_jobs (
+                id, tenant_id, action_proposal_id, action_type, params, state, created_at
+              )
+              VALUES (
+                ${depJobId},
+                ${this.tenantId},
+                ${dep.id},
+                ${dep.action_type},
+                ${JSON.stringify(dep.params)}::text::jsonb,
+                'queued',
+                ${now}
+              )
+              ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
+              RETURNING id
+            `;
+            if (inserted.length > 0) {
+              await appendAuditEvent(tx, this.tenantId, {
+                actorId: deviceId,
+                actorKind: 'system',
+                action: 'helper.job_queued',
+                outcome: 'committed',
+                detail: {
+                  contract: true,
+                  job_id: depJobId,
+                  action_proposal_id: dep.id,
+                  action_type: dep.action_type,
+                },
+              });
+            }
+          } else if (!isMailRunnerAction(dep.action_type) && !isMailCleanup(dep.action_type)) {
+            const depReceipt = { provider: 'server', at: now.toISOString(), response: 'approved; carried out by server' };
+            await tx`
+              UPDATE action_proposals
+                 SET outcome = 'committed',
+                     receipt = ${JSON.stringify(depReceipt)}::text::jsonb
+               WHERE id = ${dep.id} AND outcome IS NULL
+            `;
             await appendAuditEvent(tx, this.tenantId, {
               actorId: deviceId,
               actorKind: 'system',
-              action: 'helper.job_queued',
+              action: dep.action_type,
               outcome: 'committed',
-              detail: {
-                contract: true,
-                job_id: depJobId,
-                action_proposal_id: dep.id,
-                action_type: dep.action_type,
-              },
+              contentHash: dep.action_hash,
+              reason: 'prerequisite succeeded',
+              detail: { contract: true, action_proposal_id: dep.id, after_action_id: updated!.action_proposal_id },
             });
           }
         }
@@ -695,19 +758,19 @@ export class DevicePairingService {
       await appendAuditEvent(tx, this.tenantId, {
         actorId: deviceId,
         actorKind: 'system',
-        action: result.ok ? 'helper.job_succeeded' : 'helper.job_failed',
-        outcome: result.ok ? 'committed' : 'failed',
+        action: effectiveOk ? 'helper.job_succeeded' : 'helper.job_failed',
+        outcome: effectiveOk ? 'committed' : 'failed',
         detail: {
           contract: true,
           job_id: jobId,
-          action_proposal_id: updated.action_proposal_id,
+          action_proposal_id: updated!.action_proposal_id,
           device_id: deviceId,
-          action_type: updated.action_type,
-          ok: result.ok,
+          action_type: updated!.action_type,
+          ok: effectiveOk,
         },
       });
 
-      return toJob(updated);
+      return toJob(updated!);
     });
   }
 

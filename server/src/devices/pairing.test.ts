@@ -51,7 +51,7 @@ async function newTenant(): Promise<string> {
 const VALID_PDF_FILE = {
   mail_id: '0190e000-0000-7000-8000-000000000001',
   attachment_name: 'statement.pdf',
-  attachment_hash: 'sha256-synthetic-abc123',
+  attachment_hash: 'a'.repeat(64),
   folder: '[STATEMENTS FOLDER]',
   naming: 'iso_date_content',
   file_name: '2026-11-30_vendor_invoice.pdf',
@@ -221,19 +221,30 @@ describe('D2 pairing and helper job channel', () => {
     });
     expect(wrongReporter.status).toBe(409);
 
-    // The claiming helper reports completion
+    // The claiming helper reports completion with a verified filing receipt
     const okReport = await app.request(`/api/v1/helper/jobs/${queued.id}/result`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${claimed[0]!.token}`,
       },
-      body: JSON.stringify({ ok: true, receipt: { path: 'Clinic/2026/report-concurrent.pdf' } }),
+      body: JSON.stringify({
+        ok: true,
+        receipt: {
+          saved: true,
+          path: `${VALID_PDF_FILE.folder}/report-concurrent.pdf`,
+          sha256: VALID_PDF_FILE.attachment_hash,
+        },
+      }),
     });
     expect(okReport.status).toBe(200);
     const completed = (await okReport.json()) as { job: { state: string; receipt: Record<string, unknown> } };
     expect(completed.job.state).toBe('succeeded');
-    expect(completed.job.receipt).toEqual({ path: 'Clinic/2026/report-concurrent.pdf' });
+    expect(completed.job.receipt).toEqual({
+      saved: true,
+      path: `${VALID_PDF_FILE.folder}/report-concurrent.pdf`,
+      sha256: VALID_PDF_FILE.attachment_hash,
+    });
 
     // CWE-532: never-purged audit_events carries metadata only, not raw helper receipt content
     const auditRows = await withTenant(appSql, tenantId, (tx) => tx<{ receipt: unknown; detail: Record<string, unknown> }[]>`
@@ -425,5 +436,44 @@ describe('D2 pairing and helper job channel', () => {
     expect(finalFile.outcome).toBe('failed');
     expect(finalDel.outcome).toBe('failed');
     expect(finalDel.receipt?.response).toBe('the action it waited for did not succeed');
+  });
+
+  it('refuses to commit pdf.file or release mail.delete_forever on an unverified helper receipt', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+
+    const code = await devices.createPairingCode({ deviceName: 'Unverified Mac' });
+    const paired = await devices.exchangePairingCode({ code: code.code });
+
+    const fileProp = await records.createActionProposal(
+      'pdf.file',
+      { ...VALID_PDF_FILE, file_name: '2026-12-01_unverified.pdf' },
+      'File statement',
+      null,
+      'unverified-file-1',
+    );
+    const delProp = await records.createActionProposal(
+      'mail.delete_forever',
+      { mail_id: VALID_PDF_FILE.mail_id, after_action_id: fileProp.id },
+      'Delete after filing',
+      null,
+      'unverified-del-1',
+    );
+
+    await records.approveAction(fileProp.id, fileProp.action_hash, 'unverified-file-approve');
+    await records.approveAction(delProp.id, delProp.action_hash, 'unverified-del-approve');
+
+    const claimed = await devices.claimNextJob(paired.device.id);
+    // Helper claims ok: true, but omits saved: true and valid sha256 -> server MUST fail it!
+    const settled = await devices.reportJobResult(paired.device.id, claimed!.id, {
+      ok: true,
+      receipt: { path: 'Clinic/2026/2026-12-01_unverified.pdf' },
+    });
+    expect(settled.state).toBe('failed');
+
+    const all = await records.listActionProposals({ include: 'all' });
+    expect(all.find((a) => a.id === fileProp.id)!.outcome).toBe('failed');
+    expect(all.find((a) => a.id === delProp.id)!.outcome).toBe('failed');
   });
 });

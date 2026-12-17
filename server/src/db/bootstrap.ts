@@ -78,7 +78,13 @@ export async function bootstrapDatabase(env: NodeJS.ProcessEnv = process.env): P
   parsed.password = passwords.nambox_migrate;
   parsed.pathname = `/${database}`;
 
-  const migrator = postgres(parsed.toString(), { max: 1, onnotice: () => {} });
+  const migrator = postgres(parsed.toString(), {
+    username: 'nambox_migrate',
+    password: passwords.nambox_migrate,
+    database,
+    max: 1,
+    onnotice: () => {},
+  });
   try {
     await runMigrations(migrator);
     const tenantId = env.NAMBOX_TENANT_ID?.trim();
@@ -91,6 +97,30 @@ export async function bootstrapDatabase(env: NodeJS.ProcessEnv = process.env): P
       if (!exists) {
         await createTenant(migrator, tenantId, env.NAMBOX_TENANT_NAME?.trim() || 'Owner');
       }
+      // Ensure the tenant has an initial registry with the workspace_tags facet (preserving any existing registry).
+      const defaultRegistry = {
+        kinds: [],
+        facets: [
+          {
+            key: 'workspace_tags',
+            label: 'Workspaces',
+            type: 'multi_select',
+            cardinality: 'many',
+            required: false,
+            sensitivity: 'normal',
+            applies_to: ['mail'],
+            origin: 'core',
+            retired_at: null,
+            options: [],
+          },
+        ],
+        packs: [],
+      };
+      await withTenant(migrator, tenantId, (tx) => tx`
+        INSERT INTO registries (tenant_id, registry)
+        VALUES (${tenantId}, ${JSON.stringify(defaultRegistry)}::text::jsonb)
+        ON CONFLICT (tenant_id) DO NOTHING
+      `);
     }
   } finally {
     await migrator.end({ timeout: 5 });

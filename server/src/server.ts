@@ -83,7 +83,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     }
     const bootstrapToken = env.NAMBOX_BOOTSTRAP_TOKEN?.trim() || undefined;
 
-    appOpts.records = new ServerApi({ sql, tenantId, clock: systemClock });
+    const verifiedSendAs = new Set(
+      (env.NAMBOX_VERIFIED_SEND_AS ?? '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    appOpts.records = new ServerApi({
+      sql,
+      tenantId,
+      clock: systemClock,
+      sendAs: (address) => verifiedSendAs.has(address.trim().toLowerCase()),
+    });
     appOpts.setup = new SetupService({ sql, tenantId, clock: systemClock });
     appOpts.rules = new RulesService({ sql, tenantId, clock: systemClock });
     appOpts.decode = new DecodeMismatchService({ sql, tenantId, keyring });

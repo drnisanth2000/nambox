@@ -1,5 +1,5 @@
 // E7: the Settings screen. Kill switch, AI budgets with validation, paired devices, and appearance.
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { BudgetName, Device, PairingCodeResult } from '../../api/contract'
 import { callWrite } from '../../api/write'
 import { useApi } from '../../app/ApiContext'
@@ -57,6 +57,12 @@ function formatUsd(amount: number): string {
 
 function formatDate(iso: string): string {
   return iso.slice(0, 10)
+}
+
+function formatExpiryTime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -167,10 +173,22 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
     }
   }
 
+  useEffect(() => {
+    if (!pairingCode) return
+    const msLeft = Date.parse(pairingCode.expires_at) - Date.now()
+    if (!Number.isFinite(msLeft) || msLeft <= 0) return
+    const timer = window.setTimeout(() => {
+      setPairingCode((cur) => (cur?.id === pairingCode.id ? null : cur))
+      setCopiedCode(false)
+    }, msLeft)
+    return () => window.clearTimeout(timer)
+  }, [pairingCode])
+
   async function handleGeneratePairingCode() {
     if (generatingCode) return
     setGeneratingCode(true)
     setDeviceError(null)
+    setPairingCode(null)
     setCopiedCode(false)
     try {
       const created = await api.createPairingCode(pairDeviceName.trim() || undefined)
@@ -184,6 +202,7 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
   async function handleCopyPairingCode() {
     if (!pairingCode) return
+    setDeviceError(null)
     try {
       await navigator.clipboard.writeText(pairingCode.code)
       setCopiedCode(true)
@@ -341,11 +360,17 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
             <p className={css.cardLead}>
               Mac helpers paired with this server. Revoking a device cuts off its access immediately.
             </p>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleGeneratePairingCode()
+              }}
+              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}
+            >
               <input
                 type="text"
                 aria-label="Mac device name"
-                placeholder="Mac name (optional, e.g. MacBook Pro)"
+                placeholder="Default Mac name (optional; Mac app name takes precedence)"
                 maxLength={80}
                 value={pairDeviceName}
                 disabled={generatingCode}
@@ -353,18 +378,17 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
                 style={{ flex: '1 1 180px', padding: '6px 10px', borderRadius: 6, border: '1px solid var(--hairline)', background: 'transparent', color: 'var(--text)', font: 'inherit', fontSize: 13 }}
               />
               <button
-                type="button"
+                type="submit"
                 className={css.button}
                 disabled={generatingCode}
-                onClick={() => void handleGeneratePairingCode()}
               >
                 {generatingCode ? 'Generating…' : 'Generate pairing code'}
               </button>
-            </div>
+            </form>
             {pairingCode ? (
-              <div role="status" className={css.confirmBar} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, marginBottom: 12 }}>
-                <div className={css.meta}>
-                  One-time code for <strong>{pairingCode.device_name}</strong> (expires {formatDate(pairingCode.expires_at)}). Paste into <strong>NamBox → Pair This Mac…</strong>:
+              <div className={css.confirmBar} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, marginBottom: 12 }}>
+                <div role="status" className={css.meta}>
+                  One-time pairing code generated (default label: <strong>{pairingCode.device_name}</strong>; expires at {formatExpiryTime(pairingCode.expires_at)}). Paste into <strong>NamBox → Pair This Mac…</strong> (the name entered on your Mac, or its hostname, takes precedence):
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <code data-testid="pairing-code-value" style={{ flex: 1, padding: '6px 10px', borderRadius: 6, border: '1px solid var(--hairline)', fontFamily: 'monospace', fontSize: 13, wordBreak: 'break-all' }}>
@@ -383,6 +407,7 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
                     onClick={() => {
                       setPairingCode(null)
                       setCopiedCode(false)
+                      setDeviceError(null)
                     }}
                   >
                     Dismiss

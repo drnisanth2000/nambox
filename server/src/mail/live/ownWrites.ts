@@ -36,6 +36,10 @@ export class DatabaseOwnWrites implements OwnWrites {
         return false;
       }
 
+      const expected = new Set<string>((mail.gmail_state.labels ?? []).map((l) => l.toLowerCase()));
+      const observedSorted = [...new Set(observed.labels!.map((l) => l.toLowerCase()))].sort();
+      if (sameStringList([...expected].sort(), observedSorted)) return true;
+
       const actions = await tx<LabelActionRow[]>`
         SELECT action_type, params->>'label' AS label
         FROM action_proposals
@@ -46,8 +50,6 @@ export class DatabaseOwnWrites implements OwnWrites {
         ORDER BY created_at, id`;
       if (actions.length === 0) return false;
 
-      const expected = new Set<string>((mail.gmail_state.labels ?? []).map((l) => l.toLowerCase()));
-      const observedSorted = [...new Set(observed.labels!.map((l) => l.toLowerCase()))].sort();
       for (const a of actions) {
         const label = a.label.toLowerCase();
         if (a.action_type === 'mail.label_add') expected.add(label);

@@ -19,13 +19,15 @@ applyPreferences(loadPreferences(browserStorage()), document.documentElement, pr
 // Build setting picks the server API (`VITE_API=http`) vs the in-browser stand-in (default).
 const apiPromise: Promise<NamBoxApi> =
   import.meta.env.VITE_API === 'http'
-    ? Promise.resolve(new HttpApi())
+    ? Promise.resolve(new HttpApi({
+        onUnauthorized: () => window.dispatchEvent(new CustomEvent('nambox:unauthorized')),
+      }))
     : StandInApi.create({ clock: systemClock })
 
 void apiPromise.then((api) => {
   createRoot(root).render(
     <ApiProvider api={api}>
-      <AppFrame />
+      <AppFrame requireAuth={import.meta.env.VITE_API === 'http'} />
     </ApiProvider>,
   )
 }).catch((error: unknown) => {

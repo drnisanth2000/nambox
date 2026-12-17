@@ -1,8 +1,21 @@
-// Production HTTP entrypoint for the NamBox container (ticket F2, #71).
+// Production HTTP entrypoint for the NamBox container (ticket F2 #71 + pre-F4 wiring).
+import { timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from './app.js';
+import postgres, { type Sql } from 'postgres';
+import { systemClock } from '../../web/src/api/clock.js';
+import { DecodeMismatchService } from './ai/decode/mismatches.js';
+import { createApp, type AppOptions } from './app.js';
+import { AuthService } from './auth/index.js';
+import { DevicePairingService } from './devices/index.js';
+import { ServerApi } from './records/ServerApi.js';
+import { RulesService } from './rules/RulesService.js';
+import { keyringFromEnv } from './secrets/index.js';
+import { SetupService } from './setup/SetupService.js';
+import { BudgetService, StudyService } from './study/index.js';
 import { listen } from './web/listen.js';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function parseAllowedHosts(raw: string | undefined): string[] | undefined {
   if (!raw) return undefined;
@@ -18,6 +31,13 @@ export function parseAllowedHosts(raw: string | undefined): string[] | undefined
     }
   }
   return hosts.length > 0 ? [...new Set(hosts)] : undefined;
+}
+
+function constantTimeEquals(a: string | null, b: string): boolean {
+  if (!a) return false;
+  const ab = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  return ab.length === bb.length && timingSafeEqual(ab, bb);
 }
 
 export async function startServer(env: NodeJS.ProcessEnv = process.env) {
@@ -39,18 +59,94 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     ? [...new Set([...configuredHosts, '127.0.0.1', 'localhost'])]
     : undefined;
 
-  const app = createApp(staticDir ? { staticDir } : {});
-  const running = await listen(app, {
-    host,
-    port,
-    ...(allowedHosts ? { allowedHosts } : {}),
-  });
+  let sql: Sql | null = null;
+  const appOpts: AppOptions = {
+    ...(staticDir ? { staticDir } : {}),
+  };
+
+  if (env.DATABASE_URL) {
+    const tenantId = env.NAMBOX_TENANT_ID?.trim();
+    if (!tenantId || !UUID.test(tenantId)) {
+      throw new Error('NAMBOX_TENANT_ID must be a lowercase UUID when DATABASE_URL is set');
+    }
+    const rpID = env.NAMBOX_RP_ID?.trim() || configuredHosts?.[0];
+    if (!rpID) {
+      throw new Error('NAMBOX_RP_ID (or NAMBOX_ALLOWED_HOSTS) must be set when DATABASE_URL is set');
+    }
+    const expectedOrigin = env.NAMBOX_EXPECTED_ORIGIN?.trim() || `https://${rpID}`;
+    const keyring = keyringFromEnv(env);
+
+    sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
+    const studyStart = env.NAMBOX_STUDY_START ? new Date(env.NAMBOX_STUDY_START) : new Date();
+    if (Number.isNaN(studyStart.getTime())) {
+      throw new Error('Invalid NAMBOX_STUDY_START date');
+    }
+    const bootstrapToken = env.NAMBOX_BOOTSTRAP_TOKEN?.trim() || undefined;
+
+    const verifiedSendAs = new Set(
+      (env.NAMBOX_VERIFIED_SEND_AS ?? '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    appOpts.records = new ServerApi({
+      sql,
+      tenantId,
+      clock: systemClock,
+      sendAs: (address) => verifiedSendAs.has(address.trim().toLowerCase()),
+    });
+    appOpts.setup = new SetupService({ sql, tenantId, clock: systemClock });
+    appOpts.rules = new RulesService({ sql, tenantId, clock: systemClock });
+    appOpts.decode = new DecodeMismatchService({ sql, tenantId, keyring });
+    appOpts.study = new StudyService({ sql, tenantId, studyStart });
+    appOpts.budgets = new BudgetService({ sql, tenantId });
+    appOpts.auth = new AuthService({
+      sql,
+      tenantId,
+      rpID,
+      expectedOrigin,
+      ...(bootstrapToken ? { bootstrapToken } : {}),
+    });
+    appOpts.devices = new DevicePairingService({ sql, tenantId });
+    appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
+
+    const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();
+    const cfClientSecret = env.NAMBOX_CF_ACCESS_CLIENT_SECRET?.trim();
+    if (Boolean(cfClientId) !== Boolean(cfClientSecret)) {
+      throw new Error('Both NAMBOX_CF_ACCESS_CLIENT_ID and NAMBOX_CF_ACCESS_CLIENT_SECRET must be set together');
+    }
+    if (cfClientId && cfClientSecret) {
+      appOpts.verifyCloudflareAccess = ({ clientId, clientSecret }) =>
+        constantTimeEquals(clientId, cfClientId) && constantTimeEquals(clientSecret, cfClientSecret);
+    }
+  }
+
+  let running;
+  try {
+    const app = createApp(appOpts);
+    running = await listen(app, {
+      host,
+      port,
+      ...(allowedHosts ? { allowedHosts } : {}),
+    });
+  } catch (err) {
+    if (sql) await sql.end({ timeout: 5 }).catch(() => {});
+    throw err;
+  }
+
+  const closeAll = async () => {
+    try {
+      await running.close();
+    } finally {
+      if (sql) await sql.end({ timeout: 5 });
+    }
+  };
 
   let closing = false;
   const shutdown = () => {
     if (closing) return;
     closing = true;
-    running.close().then(
+    closeAll().then(
       () => process.exit(0),
       () => process.exit(1),
     );
@@ -63,7 +159,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     close: async () => {
       process.off('SIGINT', shutdown);
       process.off('SIGTERM', shutdown);
-      await running.close();
+      await closeAll();
     },
   };
 }

@@ -239,4 +239,36 @@ describe('AppFrame, reads refresh after writes', () => {
     expect(await screen.findByTestId('kill-switch-on')).toBeTruthy()
     expect(window.location.pathname).toBe('/today')
   })
+
+  it('when requireAuth is true, gates the workspace behind Login until authenticated', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const unauthFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ authenticated: false, has_passkeys: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    const { unmount } = render(
+      <ApiProvider api={api}>
+        <AppFrame requireAuth authFetchImpl={unauthFetch} />
+      </ApiProvider>,
+    )
+    expect(await screen.findByRole('button', { name: /sign in with passkey/i })).toBeTruthy()
+    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+    unmount()
+
+    const authedFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ authenticated: true, has_passkeys: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    render(
+      <ApiProvider api={api}>
+        <AppFrame requireAuth authFetchImpl={authedFetch} />
+      </ApiProvider>,
+    )
+    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+  })
 })

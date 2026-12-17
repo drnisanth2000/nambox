@@ -6,6 +6,7 @@ WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+ENV VITE_API=http
 RUN npm run build
 
 FROM node:22-slim AS server-build

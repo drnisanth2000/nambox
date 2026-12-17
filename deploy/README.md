@@ -95,8 +95,10 @@ DATABASE_URL=postgres://nambox_app:<app-role-password>@postgres:5432/nambox
 CLOUDFLARE_TUNNEL_TOKEN=<tunnel-token-from-step-4a>
 NAMBOX_VAULT_SECRET_ID=<ocid1.vaultsecret...>
 NAMBOX_ALLOWED_HOSTS=nambox.<your-domain>
+NAMBOX_TENANT_ID=<owner-lowercase-uuid>
 NAMBOX_RP_ID=nambox.<your-domain>
 NAMBOX_EXPECTED_ORIGIN=https://nambox.<your-domain>
+NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
 ```
 
 Validate the compose configuration without leaking secrets:
@@ -112,7 +114,20 @@ NAMBOX_SECRET_KEYS=unused-for-postgres \
   docker compose -f deploy/compose.yml up -d postgres
 ```
 
-Before starting `nambox` for go-live (F4), run the database role bootstrap (`nambox_app` with no RLS bypass + `nambox_migrate`, `server/src/db/roles.ts`) and apply `server/drizzle/0000_*.sql`–`0007_*.sql` (`server/src/db/migrate.ts`) via the bootstrap CLI added in the pre-F4 production wiring PR.
+Run the idempotent one-shot database bootstrap (creates `nambox_migrate`, `nambox_app`, `nambox_verify`, and `nambox_purge` with `NOBYPASSRLS`, applies all Drizzle migrations, and initializes the owner tenant + registry). Pass the admin URL and four role passwords in the shell (never commit them):
+
+```bash
+POSTGRES_ADMIN_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}" \
+NAMBOX_MIGRATE_PASSWORD="<strong-migrate-password>" \
+NAMBOX_APP_PASSWORD="<same-password-as-DATABASE_URL>" \
+NAMBOX_VERIFY_PASSWORD="<strong-verify-password>" \
+NAMBOX_PURGE_PASSWORD="<strong-purge-password>" \
+NAMBOX_TENANT_ID="${NAMBOX_TENANT_ID}" \
+  docker compose -f deploy/compose.yml run --rm --no-deps \
+    -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
+    -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_ID \
+    nambox node server/dist/server/src/db/bootstrap.js
+```
 
 ---
 

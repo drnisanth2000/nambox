@@ -17,6 +17,8 @@ export interface HttpApiOptions {
   fetch?: typeof globalThis.fetch;
   /** Extra headers added to every request (e.g. Sec-Fetch-Site in Node test clients). */
   headers?: Record<string, string>;
+  /** Called whenever a request returns HTTP 401 so the UI can return to Login. */
+  onUnauthorized?: () => void;
 }
 
 /** Non-domain HTTP failures (e.g. 501 not_built, 403 forbidden, 500 internal_error). */
@@ -67,11 +69,13 @@ export class HttpApi implements NamBoxApi {
   private readonly _baseUrl: string;
   private readonly _fetch: typeof globalThis.fetch;
   private readonly _headers: Record<string, string>;
+  private readonly _onUnauthorized: (() => void) | undefined;
 
   constructor(opts: HttpApiOptions = {}) {
     this._baseUrl = (opts.baseUrl ?? '').replace(/\/+$/, '');
     this._fetch = opts.fetch ?? ((...args) => globalThis.fetch(...args));
     this._headers = { ...(opts.headers ?? {}) };
+    this._onUnauthorized = opts.onUnauthorized;
   }
 
   private async _request<T>(
@@ -123,6 +127,9 @@ export class HttpApi implements NamBoxApi {
     }
 
     if (!res.ok) {
+      if (res.status === 401) {
+        this._onUnauthorized?.();
+      }
       const env = (parsed !== null && typeof parsed === 'object' ? parsed : {}) as ErrorEnvelope;
       const code = typeof env.code === 'string' ? env.code : 'http_error';
       const message = typeof env.message === 'string' ? env.message : `Request failed (${res.status})`;

@@ -24,6 +24,8 @@ export function isMailCleanup(type: ActionType): boolean {
 
 export const MAIL_SEND_TYPES: readonly ActionType[] = ['mail.reply', 'mail.new', 'mail.forward'];
 export const MAIL_DRAFT_TYPES: readonly ActionType[] = ['mail.save_draft'];
+/** Mac helper actions (D2/D4/D5/D6): wait approved for the paired Mac helper to execute and report. */
+export const HELPER_ACTION_TYPES: readonly ActionType[] = ['pdf.file', 'file.cleanup', 'agent.handoff'];
 
 export function isGmailChange(type: ActionType): boolean {
   return GMAIL_CHANGE_TYPES.includes(type);
@@ -31,6 +33,10 @@ export function isGmailChange(type: ActionType): boolean {
 
 export function isMailSend(type: ActionType): boolean {
   return MAIL_SEND_TYPES.includes(type);
+}
+
+export function isHelperAction(type: ActionType): boolean {
+  return HELPER_ACTION_TYPES.includes(type);
 }
 
 export function isMailRunnerAction(type: ActionType): boolean {

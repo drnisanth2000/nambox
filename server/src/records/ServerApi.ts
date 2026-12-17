@@ -120,13 +120,16 @@ export class ServerApi implements NamBoxApi {
 
   async getVersions(id: string): Promise<Version[]> {
     return this.tx(async (tx) => {
-      if (!(await this._record(tx, id))) throw new ApiError(404, 'not_found', 'No such record');
+      const rec = await this._record(tx, id);
+      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
       return (await this._versionRows(tx, { recordId: id })).map(toVersion);
     });
   }
 
   async getVersion(id: string, vid: string): Promise<Version> {
     return this.tx(async (tx) => {
+      const rec = await this._record(tx, id);
+      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such version of this record');
       const [row] = isUuid(vid) ? await this._versionRows(tx, { versionId: vid }) : [];
       if (!row || row.record_id !== id) throw new ApiError(404, 'not_found', 'No such version of this record');
       return toVersion(row);
@@ -214,8 +217,7 @@ export class ServerApi implements NamBoxApi {
              v.content_hash, v.created_at, v.created_by, v.source
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
-       
-       WHERE ${id === null ? tx`true` : tx`r.id = ${id}`}`;
+       WHERE r.kind <> 'study_entry' AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
     return rows.map((r) => ({ id: r.record_id, kind: r.kind, current: toVersion(r) }));
   }
 
@@ -412,6 +414,8 @@ export class ServerApi implements NamBoxApi {
       if ((intent.origin as string) === 'import') {
         throw new ApiError(422, 'origin_not_allowed', 'Imports come in as an import job, not a proposal');
       }
+      // Coordinate with SetupService._syncWorkspaceTags so registry options stay consistent.
+      await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
       const { proposal, attachmentsOf } = await this._build(tx, intent, 'proposal.create');
       await this._insertProposal(tx, proposal, attachmentsOf);
       return proposal;
@@ -604,6 +608,8 @@ export class ServerApi implements NamBoxApi {
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
     return this._idempotent(key, 'editRecord', async (tx) => {
+      // Coordinate with SetupService._syncWorkspaceTags before taking record/registry locks.
+      await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
       // Take FOR NO KEY UPDATE first: _build's share lock followed by _commit's update lock would let two
       // edits of one record deadlock, while FOR UPDATE would also block audit_events_record_fk's FOR KEY SHARE
       // lock when an action decision targeting the same record holds audit_heads.

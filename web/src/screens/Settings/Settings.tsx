@@ -173,10 +173,18 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
     }
   }
 
+  const activePairingCodeIdRef = useRef<string | null>(null)
+  activePairingCodeIdRef.current = pairingCode?.id ?? null
+
   useEffect(() => {
     if (!pairingCode) return
     const msLeft = Date.parse(pairingCode.expires_at) - Date.now()
-    if (!Number.isFinite(msLeft) || msLeft <= 0) return
+    if (!Number.isFinite(msLeft)) return
+    if (msLeft <= 0) {
+      setPairingCode((cur) => (cur?.id === pairingCode.id ? null : cur))
+      setCopiedCode(false)
+      return
+    }
     const timer = window.setTimeout(() => {
       setPairingCode((cur) => (cur?.id === pairingCode.id ? null : cur))
       setCopiedCode(false)
@@ -202,12 +210,18 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
   async function handleCopyPairingCode() {
     if (!pairingCode) return
+    const targetId = pairingCode.id
+    const targetCode = pairingCode.code
     setDeviceError(null)
     try {
-      await navigator.clipboard.writeText(pairingCode.code)
-      setCopiedCode(true)
+      await navigator.clipboard.writeText(targetCode)
+      if (activePairingCodeIdRef.current === targetId) {
+        setCopiedCode(true)
+      }
     } catch {
-      setDeviceError('Could not copy to clipboard — please select and copy the code manually.')
+      if (activePairingCodeIdRef.current === targetId) {
+        setDeviceError('Could not copy to clipboard — please select and copy the code manually.')
+      }
     }
   }
 

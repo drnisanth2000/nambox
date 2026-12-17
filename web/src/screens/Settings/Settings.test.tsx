@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // E7 acceptance: kill switch, AI budgets with validation, paired devices with revoke confirmation, and appearance.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { fixedClock } from '../../api/clock'
 import { ApiError } from '../../api/errors'
 import { StandInApi } from '../../api/standin/StandInApi'
@@ -181,7 +181,7 @@ describe('Settings', () => {
   })
 
   it('generates and displays a one-time pairing code and clears it on Dismiss', async () => {
-    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const api = await StandInApi.create({ clock: fixedClock(new Date().toISOString()) })
     render(
       <ApiProvider api={api}>
         <Settings />
@@ -199,6 +199,21 @@ describe('Settings', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
     expect(screen.queryByTestId('pairing-code-value')).toBeNull()
+  })
+
+  it('clears a pairing code that is already expired when received', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    render(
+      <ApiProvider api={api}>
+        <Settings />
+      </ApiProvider>,
+    )
+    await screen.findByRole('heading', { name: 'Settings' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Generate pairing code' }))
+    await waitFor(() => {
+      expect(screen.queryByTestId('pairing-code-value')).toBeNull()
+    })
   })
 
   it('shows an error alert if generating a pairing code fails', async () => {

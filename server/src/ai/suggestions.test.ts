@@ -98,6 +98,7 @@ describe('Presidio + OpenRouter background AI suggestions', () => {
       now: () => clock.now(),
     });
 
+    // 1. Inside active Study: enrolls blind Study card and suppresses unblinded duplicate Approvals cards.
     const res = await suggestForImportedMail({
       api,
       asker,
@@ -108,19 +109,39 @@ describe('Presidio + OpenRouter background AI suggestions', () => {
       budgets,
     });
 
+    expect(res.askResult?.ok, JSON.stringify(res.askResult)).toBe(true);
     expect(openRouterCalls).toBe(1);
-    expect(res.askResult?.ok).toBe(true);
-    expect(res.proposalsCreated).toBe(2); // tag proposal + archive action proposal
     expect(res.studyEnrolled).toBe(true);
+    expect(res.proposalsCreated).toBe(0);
+
+    const studyCard = await study.getStudyCard(mail.id);
+    expect(studyCard.in_study).toBe(true);
+
+    // 2. Outside Study (no study service): creates approval-gated AI tag + archive proposals (not auto-approved).
+    const resOutside = await suggestForImportedMail({
+      api,
+      asker,
+      mail,
+      rulesResult: {
+        choice: { tags: [], action: null },
+        tags_authority: null,
+        action_authority: null,
+        suggestions: [],
+        suppressed: [],
+      },
+      model: 'synthetic/test-model',
+      budgets,
+    });
+
+    expect(resOutside.askResult?.ok).toBe(true);
+    expect(resOutside.studyEnrolled).toBe(false);
+    expect(resOutside.proposalsCreated).toBe(2);
 
     const proposals = await api.listProposals();
     expect(proposals.some((p) => p.origin === 'agent' && p.state === 'pending')).toBe(true);
 
     const actions = await api.listActionProposals();
     expect(actions.some((a) => a.action_type === 'mail.archive' && a.state === 'pending')).toBe(true);
-
-    const studyCard = await study.getStudyCard(mail.id);
-    expect(studyCard.in_study).toBe(true);
   });
 
   it('skips held/patient mail without calling Presidio or OpenRouter', async () => {

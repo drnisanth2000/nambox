@@ -331,6 +331,7 @@ function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): Ver
     fields: {
       title: mail.subject || '(no subject)',
       sender: mail.from,
+      ...(mail.fromName ? { sender_name: mail.fromName } : {}),
       to: mail.to,
       sent_at: mail.sentAt,
       attachments: mail.attachments.map((a) => ({ name: a.name, size: a.size, type: a.type })),

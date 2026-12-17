@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 106 | A mail deleted in Gmail is not put in NamBox's Trash; NamBox only notes that it was deleted (244). |
 | 2026-12-15 | 105 | The owner agreed the mail reader holds possible patient mail, keeping only where it sits in Gmail, until encrypted patient storage exists (243). |
 | 2026-12-15 | 104 | The owner chose how the AI keeps its memory across models: a work file kept in NamBox, the main way, with stable-first requests, one model per task and short summaries (241). Requests are built stable-first from C5 on; the work file comes with the Creator studio. Direct log-ins to Grok or Gemini are proposed, not decided (242). |
 | 2026-12-15 | 103 | The owner approved how secrets are stored (240): sealed by the server with AES-256-GCM, versioned keys, the master key from Oracle's vault. Envelope encryption is looked at again in F2. |
@@ -444,7 +445,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-133 rows are decided by the owner, 92 are proposals awaiting your yes, and 1 is open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+133 rows are decided by the owner, 93 are proposals awaiting your yes, and 1 is open. Rows cover all 244 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -718,6 +719,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 241 | Keeping the AI's memory when switching models: NamBox keeps the memory, not the AI company. Each piece of long work (a script in the Creator studio, say) gets a short **work file**, a normal NamBox record with versions, history and owner approval: the goal and style rules, decisions so far, a running summary and the latest draft. Any model reads it at the start, so a switch loses nothing that matters. Like every request, it holds codes, never real patient details. With it: every request puts the parts that rarely change first and the new question last, so each model reuses its cache (built now, in C5); one model per task, switched between tasks, not in the middle; and the summary kept short. The work file is built with the Creator studio (Phase 3) | Decided | Owner, round 104: "yes, record it with the work file as main" |
 | 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Proposed | Raised by the owner, round 104; OpenRouter stays the route until the owner decides |
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
+| 244 | A mail deleted in Gmail stays out of NamBox's own Trash: Trash lives in one place, Gmail. NamBox keeps the record and shows a small note that the mail was moved to Gmail's Trash or deleted for good. | Decided | Owner, round 106: "deleting a mail in Gmail is deleted from gmail and a small mention in nambox that it has been deleted why keep trash at two places" |
 
 ### J. Packs for later (after the first release)
 

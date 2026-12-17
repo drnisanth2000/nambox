@@ -139,9 +139,11 @@ NAMBOX_APP_PASSWORD="<same-password-as-DATABASE_URL>" \
 NAMBOX_VERIFY_PASSWORD="<strong-verify-password>" \
 NAMBOX_PURGE_PASSWORD="<strong-purge-password>" \
 NAMBOX_TENANT_ID="${NAMBOX_TENANT_ID}" \
+NAMBOX_TENANT_NAME="${NAMBOX_TENANT_NAME:-Owner}" \
   docker compose -f deploy/compose.yml run --rm --no-deps \
     -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
     -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_ID \
+    -e NAMBOX_TENANT_NAME \
     nambox node server/dist/server/src/db/bootstrap.js
 ```
 

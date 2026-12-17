@@ -17,12 +17,14 @@ runtime (design §7–§8, tickets D1–D6).
    `~/Library/Application Support/NamBox/nambox.json` containing
    `{ "address": "https://[YOUR NAMBOX ADDRESS]" }`, then reopen the app.
    Until then it shows a page with these steps.
-5. **Pair this Mac:** generate a one-time pairing code in NamBox Settings →
-   Devices, then open **NamBox → Pair This Mac…** from the menu bar, enter the
-   code (plus your Cloudflare Access Service Token ID & Secret if configured),
-   and click **Pair this Mac**. Credentials are stored in macOS Keychain bound
-   to your NamBox server origin (never sent to a different origin or over
-   redirects).
+5. **Pair this Mac:** obtain a one-time pairing code from your authenticated
+   NamBox session via `POST /api/v1/devices/pair-code` (the Settings → Devices
+   UI currently lists and revokes paired devices; a UI code-generator button is
+   not implemented yet). Then open **NamBox → Pair This Mac…** from the menu
+   bar, enter the code (plus your Cloudflare Access Service Token ID & Secret if
+   configured), and click **Pair this Mac**. Credentials are stored in macOS
+   Keychain bound to your NamBox server origin (never sent to a different origin
+   or over redirects).
 
 ## Local helper capabilities
 

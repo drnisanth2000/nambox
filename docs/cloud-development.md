@@ -37,7 +37,7 @@ for all of them are in `AGENTS.md` under "Review guidelines".
 | Greptile | on non-draft PRs or `@greptileai review` | GitHub app | install the Greptile GitHub app on `nambox` |
 | Codex | when a PR opens; ask again with `@codex review` | reads `AGENTS.md` review guidelines | turn on code review for `nambox` in Codex settings |
 | Cursor Bugbot | every push to a PR | `.cursor/BUGBOT.md` | turn on Bugbot for `nambox` in the Cursor dashboard (paid plan) |
-| Gemini Code Assist | optional (not currently installed on `nambox`); `/gemini review` when enabled | `.gemini/config.yaml`, `.gemini/styleguide.md` | install the Gemini Code Assist GitHub app on `nambox` |
+| Gemini Code Assist | when a PR opens; ask again with `/gemini review` | `.gemini/config.yaml`, `.gemini/styleguide.md` | install the Gemini Code Assist GitHub app on `nambox` |
 | Grok Build | by the builder, before opening a PR | reads `AGENTS.md` | none; it has no GitHub app, so it runs locally |
 | Antigravity | as a builder + adversarial pre-review subagents | reads `GEMINI.md` → `AGENTS.md` | none |
 
@@ -50,10 +50,10 @@ CodeRabbit reviews each pull request once.
 1. **Build in draft.** Open every pull request as a draft. CodeRabbit skips
    drafts, so pushes while building cost nothing.
 2. **Free checks first.** Tests, types and build pass; then the builder's own
-   review (adversarial subagent or `/code-review`), Qodo (`/review`), and Codex.
-   On the owner's Mac the CodeRabbit CLI (`coderabbit review`) or VS Code
-   extension may run too; it is not used in cloud sessions, because its key
-   would have to live inside the session.
+   review (adversarial subagent or `/code-review`), Qodo (`/review`), Codex, and
+   Gemini (`/gemini review`). On the owner's Mac the CodeRabbit CLI
+   (`coderabbit review`) or VS Code extension may run too; it is not used in
+   cloud sessions, because its key would have to live inside the session.
 3. **Batch the tiny ones.** Tiny, related tickets (decision records, short
    notes, small doc fixes) share one pull request that closes each issue.
    Larger work stays one ticket per pull request.

@@ -104,10 +104,14 @@ export interface SuggestForMailOptions {
   mail: RecordView;
   rulesResult: EvaluationResult;
   model: string;
-  study?: Pick<StudyService, 'enrollMail'>;
+  study?: Pick<StudyService, 'enrollMail'> & Partial<Pick<StudyService, 'checkEligibility'>>;
   budgets?: Pick<BudgetService, 'trySpend'>;
   /** Optional pre-flight check that an OpenRouter API key is configured before charging budget. */
   hasApiKey?: () => Promise<boolean>;
+  /** Set when BudgetService.drainPausedCalls already atomically claimed and charged this call. */
+  skipBudgetReservation?: boolean;
+  /** Optional set of `${mailId}:${versionId}` keys already processed by AI (prevents repeat spend on PDF retry). */
+  completedMailVersions?: Set<string>;
   /** Conservative per-call USD estimate charged atomically before OpenRouter (default 0.002). */
   estimatedCostUsd?: number;
 }
@@ -156,17 +160,42 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
   }
 
+  const versionKey = `${o.mail.id}:${o.mail.current.id}`;
+  const arrivedAt = arrivedAtOf(o.mail);
+
+  // Determine Study eligibility BEFORE spending so Study mail uses the 'study' budget,
+  // already-enrolled mail is never charged again on triage retries, and blinding stays intact.
+  let targetBudget: BudgetName = 'ordinary';
+  if (o.study?.checkEligibility) {
+    const eligibility = await o.study.checkEligibility(o.mail.id, arrivedAt);
+    if (eligibility === 'already_enrolled') {
+      return { askResult: null, proposalsCreated: 0, studyEnrolled: true };
+    }
+    if (eligibility === 'eligible') {
+      targetBudget = 'study';
+    }
+  }
+
+  if (o.completedMailVersions?.has(versionKey)) {
+    return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
+  }
+
   if (o.hasApiKey && !(await o.hasApiKey())) {
     return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
   }
+
+  // Load workspace tags BEFORE charging budget so a registry error never depletes monthly caps.
+  const registry = await o.api.getRegistry();
+  const workspaceTags = (registry.facets.find((f) => f.key === 'workspace_tags')?.options ?? [])
+    .map((opt) => opt.key);
 
   const estimatedCostUsd = o.estimatedCostUsd ?? 0.002;
 
   // Reserve/charge atomically BEFORE calling Presidio/OpenRouter so cap boundaries,
   // budget pauses, Today questions, and queued_calls logging happen under the budget lock.
-  if (o.budgets) {
+  if (o.budgets && !o.skipBudgetReservation) {
     const spend = await o.budgets.trySpend({
-      budget: 'ordinary',
+      budget: targetBudget,
       costUsd: estimatedCostUsd,
       mailId: o.mail.id,
       model: o.model,
@@ -176,7 +205,7 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
         askResult: {
           ok: false,
           reason: 'budget_refused',
-          detail: spend.paused ? 'ordinary AI budget is paused' : 'ordinary AI budget limit reached',
+          detail: spend.paused ? `${targetBudget} AI budget is paused` : `${targetBudget} AI budget limit reached`,
         },
         proposalsCreated: 0,
         studyEnrolled: false,
@@ -184,17 +213,13 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     }
   }
 
-  const registry = await o.api.getRegistry();
-  const workspaceTags = (registry.facets.find((f) => f.key === 'workspace_tags')?.options ?? [])
-    .map((opt) => opt.key);
-
   const subject = asString(o.mail.current.fields.title).slice(0, 500);
   const body = (o.mail.current.body ?? '').slice(0, MAX_SNIPPET_CHARS);
 
   const askResult = await o.asker.ask({
     mailId: o.mail.id,
     model: o.model,
-    budget: 'ordinary',
+    budget: targetBudget,
     phi: false,
     zeroDataRetention: true,
     encodeInput: {
@@ -220,7 +245,7 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     : 'AI suggestion';
 
   // 1. Enroll ordinary mail into the blind side-by-side Study (Rules vs AI) first.
-  // When enrolled, keep the Study blind by suppressing separate unblinded AI Approvals cards.
+  // When enrolled, keep the Study blind by suppressing separate unblinded Approvals cards.
   let studyEnrolled = false;
   if (o.study) {
     const aiAction = suggestion.action === 'keep'
@@ -232,7 +257,7 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     const card = await o.study.enrollMail({
       mailId: o.mail.id,
       phi: false,
-      arrivedAt: arrivedAtOf(o.mail),
+      arrivedAt,
       rulesChoice: o.rulesResult.choice,
       aiChoice: {
         tags: [...suggestion.knownTags],
@@ -242,6 +267,14 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
       costMicros: Math.round(estimatedCostUsd * 1_000_000),
     });
     studyEnrolled = card.in_study;
+  }
+
+  if (o.completedMailVersions) {
+    if (o.completedMailVersions.size >= 500) {
+      const oldest = o.completedMailVersions.values().next().value;
+      if (oldest) o.completedMailVersions.delete(oldest);
+    }
+    o.completedMailVersions.add(versionKey);
   }
 
   if (studyEnrolled) {

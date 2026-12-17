@@ -107,13 +107,16 @@ export class ServerApi implements NamBoxApi {
 
   async getVersions(id: string): Promise<Version[]> {
     return this.tx(async (tx) => {
-      if (!(await this._record(tx, id))) throw new ApiError(404, 'not_found', 'No such record');
+      const rec = await this._record(tx, id);
+      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
       return (await this._versionRows(tx, { recordId: id })).map(toVersion);
     });
   }
 
   async getVersion(id: string, vid: string): Promise<Version> {
     return this.tx(async (tx) => {
+      const rec = await this._record(tx, id);
+      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such version of this record');
       const [row] = isUuid(vid) ? await this._versionRows(tx, { versionId: vid }) : [];
       if (!row || row.record_id !== id) throw new ApiError(404, 'not_found', 'No such version of this record');
       return toVersion(row);
@@ -201,8 +204,7 @@ export class ServerApi implements NamBoxApi {
              v.content_hash, v.created_at, v.created_by, v.source
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
-       
-       WHERE ${id === null ? tx`true` : tx`r.id = ${id}`}`;
+       WHERE r.kind <> 'study_entry' AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
     return rows.map((r) => ({ id: r.record_id, kind: r.kind, current: toVersion(r) }));
   }
 

@@ -165,50 +165,54 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             }
           },
         });
-        let lastMailSyncErr = '';
-        mailSyncWorker = new MailSyncWorker({
-          sql,
-          tenantId,
-          connectClient: () => connectGmail(login),
-          onImported: async (_report, client, mailIds) => {
-            if (!appOpts.records || !appOpts.rules || mailIds.length === 0) return;
-            let defaultPdfFolder: string | undefined;
-            if (appOpts.setup) {
-              try {
-                const setupState = await appOpts.setup.getSetup();
-                defaultPdfFolder = setupState.pdf_folders[0]?.path;
-              } catch {
-                // Fall back to default destination if setup cannot be read.
+        if (env.NAMBOX_INBOUND_MAIL_SYNC === 'true') {
+          let lastMailSyncErr = '';
+          mailSyncWorker = new MailSyncWorker({
+            sql,
+            tenantId,
+            connectClient: () => connectGmail(login),
+            onImported: async (_report, client, mailIds) => {
+              if (!appOpts.records || !appOpts.rules || mailIds.length === 0) return;
+              let defaultPdfFolder: string | undefined;
+              if (appOpts.setup) {
+                try {
+                  const setupState = await appOpts.setup.getSetup();
+                  defaultPdfFolder = setupState.pdf_folders[0]?.path;
+                } catch {
+                  // Fall back to default destination if setup cannot be read.
+                }
               }
-            }
-            const report = await triageImportedMail({
-              api: appOpts.records as ServerApi,
-              rules: appOpts.rules as RulesService,
-              mailIds,
-              attachmentFetcher: createGmailAttachmentFetcher(client),
-              ...(defaultPdfFolder ? { defaultPdfFolder } : {}),
-              onError: (err) => {
-                const kind = err instanceof Error ? err.name : 'Error';
-                console.error(`NamBox post-import triage error (${kind})`);
-              },
-            });
-            return { failed: report.failed };
-          },
-          onRound: (round) => {
-            if (!round.failed && (round.imported?.failed ?? 0) === 0) {
-              lastMailSyncErr = '';
-            }
-          },
-          onError: (err) => {
-            const kind = err instanceof Error ? err.name : 'Error';
-            if (kind !== lastMailSyncErr) {
-              lastMailSyncErr = kind;
-              console.error(`NamBox inbound mail sync error (${kind}); will retry automatically`);
-            }
-          },
-        });
-        const activeSyncWorker = mailSyncWorker;
-        appOpts.syncMail = () => activeSyncWorker.syncNow();
+              const report = await triageImportedMail({
+                api: appOpts.records as ServerApi,
+                rules: appOpts.rules as RulesService,
+                mailIds,
+                attachmentFetcher: createGmailAttachmentFetcher(client),
+                ...(defaultPdfFolder ? { defaultPdfFolder } : {}),
+                onError: (err) => {
+                  const kind = err instanceof Error ? err.name : 'Error';
+                  console.error(`NamBox post-import triage error (${kind})`);
+                },
+              });
+              return { failed: report.failed, failedIds: report.failedIds };
+            },
+            onRound: (round) => {
+              if (!round.failed && (round.imported?.failed ?? 0) === 0) {
+                lastMailSyncErr = '';
+              }
+            },
+            onError: (err) => {
+              const kind = err instanceof Error ? err.name : 'Error';
+              if (kind !== lastMailSyncErr) {
+                lastMailSyncErr = kind;
+                console.error(`NamBox inbound mail sync error (${kind}); will retry automatically`);
+              }
+            },
+          });
+          const activeSyncWorker = mailSyncWorker;
+          appOpts.syncMail = () => activeSyncWorker.syncNow();
+        } else {
+          console.info('NamBox inbound mail sync disabled (set NAMBOX_INBOUND_MAIL_SYNC=true to enable)');
+        }
       } else {
         console.info('NamBox mail worker disabled (NAMBOX_GMAIL_ADDRESS not set)');
       }

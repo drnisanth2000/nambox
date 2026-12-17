@@ -41,7 +41,7 @@ export interface MailSyncWorkerOptions {
     report: ImportReport,
     client: MailClient,
     mailIds: string[],
-  ) => Promise<{ failed?: number } | void> | { failed?: number } | void;
+  ) => Promise<{ failed?: number; failedIds?: readonly string[] } | void> | { failed?: number; failedIds?: readonly string[] } | void;
   onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => void;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
@@ -51,6 +51,7 @@ const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_RETRY_MS = 30_000;
 const LOGOUT_TIMEOUT_MS = 3_000;
 const MAX_UNREAD_RETRIES = 3;
+const MAX_TRIAGE_ATTEMPTS = 3;
 
 export const defaultPatientGate: Gate = (m) => classify({
   from: m.from,
@@ -148,6 +149,8 @@ export class MailSyncWorker {
   private unreadFailures = 0;
   /** Committed ordinary mail IDs awaiting successful post-import triage (survives GmailSync/transient errors). */
   private readonly pendingTriageIds = new Set<string>();
+  private readonly inFlightTriageIds = new Set<string>();
+  private readonly triageAttempts = new Map<string, number>();
 
   constructor(private readonly o: MailSyncWorkerOptions) {
     this.pollMs = o.pollMs ?? DEFAULT_POLL_MS;
@@ -191,10 +194,13 @@ export class MailSyncWorker {
 
   private async runSyncNow(signal: AbortSignal): Promise<MailSyncSummary> {
     const client = await connectWithAbort(this.o.connectClient, signal);
-    if (!client || signal.aborted) {
+    if (!client) {
       throw new Error('Mail sync cancelled');
     }
     try {
+      if (signal.aborted) {
+        throw new Error('Mail sync cancelled');
+      }
       const importer = new MailImporter({
         sql: this.o.sql,
         tenantId: this.o.tenantId,
@@ -232,9 +238,9 @@ export class MailSyncWorker {
         throw new Error('Mail sync cancelled');
       }
 
-      // Run pending post-import triage BEFORE GmailSync so a GmailSync error cannot drop committed IDs.
-      const triageFailed = await this.drainPendingTriage(totals, client);
-
+      // Run GmailSync BEFORE post-import triage (matching live rounds) so any Gmail state
+      // reconciliation writes its version first and tag proposals target the latest version.
+      // Committed IDs remain in pendingTriageIds if GmailSync fails and will drain on the next round.
       const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
       const sync = new GmailSync({
         sql: this.o.sql,
@@ -245,6 +251,12 @@ export class MailSyncWorker {
         ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
       });
       const synced = await sync.run();
+
+      if (signal.aborted) {
+        throw new Error('Mail sync cancelled');
+      }
+
+      const triageFailed = await this.drainPendingTriage(totals, client);
 
       if (signal.aborted) {
         throw new Error('Mail sync cancelled');
@@ -265,17 +277,46 @@ export class MailSyncWorker {
 
   private async drainPendingTriage(report: ImportReport, client: MailClient): Promise<number> {
     if (!this.o.onImported || this.pendingTriageIds.size === 0) return 0;
-    const batch = [...this.pendingTriageIds];
+    const batch = [...this.pendingTriageIds].filter((id) => !this.inFlightTriageIds.has(id));
+    if (batch.length === 0) return 0;
+    for (const id of batch) this.inFlightTriageIds.add(id);
     try {
       const res = await this.o.onImported(report, client, batch);
       const failed = res && typeof res.failed === 'number' ? res.failed : 0;
-      if (failed === 0) {
-        for (const id of batch) this.pendingTriageIds.delete(id);
+      const failedIdSet = res && Array.isArray(res.failedIds)
+        ? new Set(res.failedIds)
+        : failed > 0
+          ? new Set(batch)
+          : new Set<string>();
+      for (const id of batch) {
+        if (!failedIdSet.has(id)) {
+          this.pendingTriageIds.delete(id);
+          this.triageAttempts.delete(id);
+        } else {
+          const attempts = (this.triageAttempts.get(id) ?? 0) + 1;
+          if (attempts >= MAX_TRIAGE_ATTEMPTS) {
+            this.pendingTriageIds.delete(id);
+            this.triageAttempts.delete(id);
+          } else {
+            this.triageAttempts.set(id, attempts);
+          }
+        }
       }
       return failed;
     } catch (err) {
+      for (const id of batch) {
+        const attempts = (this.triageAttempts.get(id) ?? 0) + 1;
+        if (attempts >= MAX_TRIAGE_ATTEMPTS) {
+          this.pendingTriageIds.delete(id);
+          this.triageAttempts.delete(id);
+        } else {
+          this.triageAttempts.set(id, attempts);
+        }
+      }
       this.notifyError(err);
       return batch.length;
+    } finally {
+      for (const id of batch) this.inFlightTriageIds.delete(id);
     }
   }
 
@@ -352,26 +393,40 @@ export class MailSyncWorker {
 
         let retryUnread = false;
         if (!this.unreadSynced && !this.unreadExhausted) {
-          const unreadReport = await importer.importUnread(signal);
-          if (!this.running || this.runId !== myRunId || signal.aborted) break;
-          await this.drainPendingTriage(unreadReport, client);
-          if (unreadReport.failed === 0) {
-            this.unreadSynced = true;
-            this.unreadExhausted = false;
-            this.unreadFailures = 0;
-            this.notifyRound({ imported: unreadReport, failed: false });
-          } else {
+          let unreadReport: ImportReport | null = null;
+          try {
+            unreadReport = await importer.importUnread(signal);
+          } catch (err) {
+            if (!this.running || this.runId !== myRunId || signal.aborted) break;
             this.unreadFailures += 1;
-            this.notifyRound({ imported: unreadReport, failed: true });
-            this.notifyError(new Error('Inbound unread import had failed messages'));
-            if (this.unreadFailures < MAX_UNREAD_RETRIES) {
-              // Retry unread bootstrap with backoff before entering live mode so transient failures
-              // on older unread mail are not bypassed by importNew()'s 24h fallback window.
-              retryUnread = true;
-            } else {
-              // Stop automatic background retries so a poison message cannot starve live mail,
-              // while keeping unreadSynced=false so an explicit Inbox Refresh can still retry it.
+            if (this.unreadFailures >= MAX_UNREAD_RETRIES) {
               this.unreadExhausted = true;
+            }
+            this.notifyRound({ failed: true });
+            this.notifyError(err);
+            retryUnread = !this.unreadExhausted;
+          }
+          if (unreadReport) {
+            if (!this.running || this.runId !== myRunId || signal.aborted) break;
+            await this.drainPendingTriage(unreadReport, client);
+            if (unreadReport.failed === 0) {
+              this.unreadSynced = true;
+              this.unreadExhausted = false;
+              this.unreadFailures = 0;
+              this.notifyRound({ imported: unreadReport, failed: false });
+            } else {
+              this.unreadFailures += 1;
+              this.notifyRound({ imported: unreadReport, failed: true });
+              this.notifyError(new Error('Inbound unread import had failed messages'));
+              if (this.unreadFailures < MAX_UNREAD_RETRIES) {
+                // Retry unread bootstrap with backoff before entering live mode so transient failures
+                // on older unread mail are not bypassed by importNew()'s 24h fallback window.
+                retryUnread = true;
+              } else {
+                // Stop automatic background retries so a poison message cannot starve live mail,
+                // while keeping unreadSynced=false so an explicit Inbox Refresh can still retry it.
+                this.unreadExhausted = true;
+              }
             }
           }
         }

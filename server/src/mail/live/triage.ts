@@ -26,6 +26,7 @@ export interface TriageReport {
   ruleProposals: number;
   pdfProposals: number;
   failed: number;
+  failedIds: string[];
 }
 
 function asString(v: unknown): string {
@@ -53,7 +54,7 @@ function hasPdfAttachment(mail: RecordView): boolean {
 }
 
 export async function triageImportedMail(o: TriageImportedMailOptions): Promise<TriageReport> {
-  const report: TriageReport = { scanned: 0, ruleProposals: 0, pdfProposals: 0, failed: 0 };
+  const report: TriageReport = { scanned: 0, ruleProposals: 0, pdfProposals: 0, failed: 0, failedIds: [] };
   const uniqueIds = [...new Set(o.mailIds)];
 
   for (const id of uniqueIds) {
@@ -62,50 +63,33 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
       mail = await o.api.getRecord(id);
     } catch (err) {
       report.failed += 1;
+      report.failedIds.push(id);
       o.onError?.(err);
       continue;
     }
     if (mail.kind !== 'mail' || mail.current.trashed || isHeldOrPhi(mail)) continue;
     report.scanned += 1;
+    let mailFailed = false;
 
     const sender = asString(mail.current.fields.sender);
     const recipients = asStringArray(mail.current.fields.to);
+    const recipient = recipients.length > 0 ? recipients.join(', ') : undefined;
     const subject = asString(mail.current.fields.title);
 
     // 1. Rules & workspace pattern suggestions -> idempotent proposals.
-    // Evaluate across all recipients so rules matching a secondary/CC address still apply.
+    // Pass the full comma-separated recipient list in one evaluateMail() call so
+    // matcher.ts preserves owner-over-learned precedence while matching secondary recipients.
     let evaluated: Awaited<ReturnType<RulesService['evaluateMail']>> | null = null;
     try {
-      const targets = recipients.length > 0 ? recipients : [undefined];
-      const mergedTags = new Set<string>();
-      let mergedAction: 'keep' | 'archive' | 'reply' | 'trash' | null = null;
-      let tagsAuthority: 'owner' | 'learned' | 'suggestion' | null = null;
-      let actionAuthority: 'owner' | 'learned' | 'suggestion' | null = null;
-      for (const recipient of targets) {
-        const res = await o.rules.evaluateMail({
-          mail_id: mail.id,
-          sender,
-          ...(recipient ? { recipient } : {}),
-          subject,
-        });
-        for (const t of res.choice.tags) mergedTags.add(t);
-        if (res.tags_authority && !tagsAuthority) tagsAuthority = res.tags_authority;
-        if (res.choice.action && !mergedAction) {
-          mergedAction = res.choice.action;
-          actionAuthority = res.action_authority;
-        }
-        evaluated = res;
-      }
-      if (evaluated) {
-        evaluated = {
-          ...evaluated,
-          choice: { tags: [...mergedTags], action: mergedAction },
-          tags_authority: tagsAuthority,
-          action_authority: actionAuthority,
-        };
-      }
+      evaluated = await o.rules.evaluateMail({
+        mail_id: mail.id,
+        sender,
+        ...(recipient ? { recipient } : {}),
+        subject,
+      });
     } catch (err) {
       report.failed += 1;
+      mailFailed = true;
       o.onError?.(err);
     }
 
@@ -138,6 +122,7 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
         }
       } catch (err) {
         report.failed += 1;
+        mailFailed = true;
         o.onError?.(err);
       }
 
@@ -161,6 +146,7 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
         }
       } catch (err) {
         report.failed += 1;
+        mailFailed = true;
         o.onError?.(err);
       }
     }
@@ -185,8 +171,13 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
         report.pdfProposals += cards.length;
       } catch (err) {
         report.failed += 1;
+        mailFailed = true;
         o.onError?.(err);
       }
+    }
+
+    if (mailFailed) {
+      report.failedIds.push(id);
     }
   }
 

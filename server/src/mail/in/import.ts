@@ -37,6 +37,8 @@ export interface MailImporterOptions {
   /** Mails fetched per round trip. */
   batchSize?: number;
   now?: () => Date;
+  /** Optional callback invoked after a new ordinary (non-held) mail record commits. */
+  onImportedRecord?: (recordId: string) => void;
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -177,7 +179,7 @@ export class MailImporter {
       verdict = 'unsure';
     }
     const held = verdict !== 'ordinary';
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    const outcome = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       // Two imports of one mail at once would both see it missing; one waits for the other.
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.o.tenantId + mail.messageKey}, 0))`;
       const existing = await this.findExisting(tx, mail.messageKey);
@@ -198,17 +200,27 @@ export class MailImporter {
             action: 'mail.relocate',
           });
         }
-        return 'alreadyHad' as const;
+        return { kind: 'alreadyHad' as const, recordId: null };
       }
-      await createRecord(tx, this.o.tenantId, {
+      const created = await createRecord(tx, this.o.tenantId, {
         kind: 'mail',
         content: held ? heldContent(mail, at, fetched, verdict) : mailContent(mail, at, fetched),
         actor: IMPORTER,
         source: 'import',
         action: 'mail.import',
       });
-      return held ? ('held' as const) : ('imported' as const);
+      return held
+        ? { kind: 'held' as const, recordId: null }
+        : { kind: 'imported' as const, recordId: created.recordId };
     });
+    if (outcome.kind === 'imported' && outcome.recordId) {
+      try {
+        this.o.onImportedRecord?.(outcome.recordId);
+      } catch {
+        // Never fail an already-committed import if an observer callback throws.
+      }
+    }
+    return outcome.kind;
   }
 
   private async findExisting(tx: TransactionSql, messageKey: string): Promise<ExistingMail | null> {

@@ -13,8 +13,8 @@ export interface LiveMailOptions {
   idle?: boolean;
   /** How often to look without news; also the longest IDLE wait. */
   pollMs?: number;
-  /** Told after each round; never given mail content. */
-  onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => void;
+  /** Told after each round; never given mail content. May be async and is awaited before IDLE/next round. */
+  onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => Promise<void> | void;
 }
 
 export class LiveMail {
@@ -41,9 +41,9 @@ export class LiveMail {
 
   /** Runs until the signal aborts. A failed round is reported and the next one still runs. */
   async run(signal: AbortSignal): Promise<void> {
-    const notify = (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => {
+    const notify = async (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => {
       try {
-        this.o.onRound?.(round);
+        await this.o.onRound?.(round);
       } catch {
         // Reporting errors must never stop the live mail loop.
       }
@@ -53,10 +53,10 @@ export class LiveMail {
       try {
         const result = await this.round(signal);
         if (signal.aborted) break;
-        notify({ ...result, failed: false });
+        await notify({ ...result, failed: false });
       } catch {
         failed = true;
-        notify({ failed: true }); // no detail: an error here may quote a mail
+        await notify({ failed: true }); // no detail: an error here may quote a mail
       }
       if (signal.aborted) break;
       if (this.o.idle && !failed) {
@@ -66,7 +66,7 @@ export class LiveMail {
           waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal);
         } catch (err) {
           if (err instanceof ImapConnectionClosedError) {
-            notify({ failed: true });
+            await notify({ failed: true });
             if (signal.aborted) break;
             await sleep(this.pollMs, signal);
             continue;

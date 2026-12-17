@@ -34,6 +34,7 @@ function formatSyncSummary(res: MailSyncResult): string {
   if (res.imported > 0) parts.push(`${res.imported} new`)
   if (res.changed > 0) parts.push(`${res.changed} updated`)
   if (res.held > 0) parts.push(`${res.held} held for review`)
+  if (res.failed > 0) parts.push(`${res.failed} failed`)
   if (parts.length === 0) return 'Inbox is up to date.'
   return `Synced: ${parts.join(', ')}.`
 }

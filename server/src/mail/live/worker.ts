@@ -35,7 +35,7 @@ export interface MailSyncWorkerOptions {
   workspaceTags?: readonly string[];
   now?: () => Date;
   /** Optional post-import hook (e.g. Rules + PDF filing auto-proposals) invoked when new mails arrive. */
-  onImported?: (report: ImportReport, client: MailClient) => Promise<void> | void;
+  onImported?: (report: ImportReport, client: MailClient, mailIds: string[]) => Promise<void> | void;
   onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => void;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
@@ -84,8 +84,6 @@ async function connectWithAbort(
     const onAbort = () => {
       aborted = true;
       resolve(null);
-      // If the late connect eventually resolves, close the orphaned socket cleanly.
-      void connectPromise.then((lateClient) => safeLogout(lateClient), () => {});
     };
     signal.addEventListener('abort', onAbort, { once: true });
     connectPromise.then(
@@ -175,6 +173,7 @@ export class MailSyncWorker {
   private async runSyncNow(): Promise<MailSyncSummary> {
     const client = await this.o.connectClient();
     try {
+      const importedIds: string[] = [];
       const importer = new MailImporter({
         sql: this.o.sql,
         tenantId: this.o.tenantId,
@@ -183,6 +182,7 @@ export class MailSyncWorker {
         folder: this.folder,
         ...(this.o.batchSize !== undefined ? { batchSize: this.o.batchSize } : {}),
         ...(this.o.now ? { now: this.o.now } : {}),
+        onImportedRecord: (id) => { importedIds.push(id); },
       });
       const totals: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
       if (!this.unreadSynced) {
@@ -213,8 +213,8 @@ export class MailSyncWorker {
       });
       const synced = await sync.run();
 
-      if (totals.imported > 0) {
-        await this.notifyImported(totals, client);
+      if (importedIds.length > 0) {
+        await this.notifyImported(totals, client, importedIds.splice(0));
       }
       return {
         imported: totals.imported,
@@ -228,10 +228,10 @@ export class MailSyncWorker {
     }
   }
 
-  private async notifyImported(report: ImportReport, client: MailClient): Promise<void> {
+  private async notifyImported(report: ImportReport, client: MailClient, mailIds: string[]): Promise<void> {
     if (!this.o.onImported) return;
     try {
-      await this.o.onImported(report, client);
+      await this.o.onImported(report, client, mailIds);
     } catch (err) {
       this.notifyError(err);
     }
@@ -292,6 +292,7 @@ export class MailSyncWorker {
         client = await connectWithAbort(this.o.connectClient, signal);
         if (!client || !this.running || this.runId !== myRunId || signal.aborted) break;
 
+        const importedIds: string[] = [];
         const importer = new MailImporter({
           sql: this.o.sql,
           tenantId: this.o.tenantId,
@@ -300,14 +301,15 @@ export class MailSyncWorker {
           folder: this.folder,
           ...(this.o.batchSize !== undefined ? { batchSize: this.o.batchSize } : {}),
           ...(this.o.now ? { now: this.o.now } : {}),
+          onImportedRecord: (id) => { importedIds.push(id); },
         });
 
         let retryUnread = false;
         if (!this.unreadSynced) {
           const unreadReport = await importer.importUnread(signal);
           if (!this.running || this.runId !== myRunId || signal.aborted) break;
-          if (unreadReport.imported > 0) {
-            await this.notifyImported(unreadReport, client);
+          if (importedIds.length > 0) {
+            await this.notifyImported(unreadReport, client, importedIds.splice(0));
           }
           if (unreadReport.failed === 0) {
             this.unreadSynced = true;
@@ -355,14 +357,16 @@ export class MailSyncWorker {
               folder: this.folder,
               idle: this.idle,
               pollMs: this.pollMs,
-              onRound: (round) => {
+              onRound: async (round) => {
                 this.notifyRound(round);
                 if (round.failed) {
+                  importedIds.splice(0);
                   sessionFailed = true;
                   sessionController.abort();
                 } else {
-                  if ((round.imported?.imported ?? 0) > 0) {
-                    void this.notifyImported(round.imported!, liveClient);
+                  const batchIds = importedIds.splice(0);
+                  if (batchIds.length > 0 && round.imported) {
+                    await this.notifyImported(round.imported, liveClient, batchIds);
                   }
                   if ((round.imported?.failed ?? 0) > 0) {
                     this.notifyError(new Error('Inbound live import had failed messages'));

@@ -170,11 +170,12 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           sql,
           tenantId,
           connectClient: () => connectGmail(login),
-          onImported: async (_report, client) => {
-            if (!appOpts.records || !appOpts.rules) return;
+          onImported: async (_report, client, mailIds) => {
+            if (!appOpts.records || !appOpts.rules || mailIds.length === 0) return;
             await triageImportedMail({
               api: appOpts.records as ServerApi,
               rules: appOpts.rules as RulesService,
+              mailIds,
               attachmentFetcher: createGmailAttachmentFetcher(client),
               onError: (err) => {
                 const kind = err instanceof Error ? err.name : 'Error';

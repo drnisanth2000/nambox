@@ -9,13 +9,13 @@ import { proposePdfFiling, type AttachmentFetcher, type PdfFilingRule } from '..
 import type { RulesService } from '../../rules/RulesService.js';
 
 export interface TriageImportedMailOptions {
-  api: Pick<NamBoxApi, 'queryRecords' | 'createProposal' | 'createActionProposal'>;
+  api: Pick<NamBoxApi, 'getRecord' | 'createProposal' | 'createActionProposal'>;
   rules: Pick<RulesService, 'evaluateMail'>;
+  /** Exact record IDs of newly imported ordinary mails from the current import pass. */
+  mailIds: readonly string[];
   attachmentFetcher?: AttachmentFetcher;
   pdfRules?: readonly PdfFilingRule[];
   defaultPdfFolder?: string;
-  /** Maximum recent non-trashed mails to scan per triage pass (default 50). */
-  limit?: number;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
 }
@@ -52,14 +52,22 @@ function hasPdfAttachment(mail: RecordView): boolean {
 
 export async function triageImportedMail(o: TriageImportedMailOptions): Promise<TriageReport> {
   const report: TriageReport = { scanned: 0, ruleProposals: 0, pdfProposals: 0, failed: 0 };
-  const page = await o.api.queryRecords({ kinds: ['mail'], limit: o.limit ?? 50 });
+  const uniqueIds = [...new Set(o.mailIds)];
 
-  for (const mail of page.rows) {
-    if (mail.current.trashed || isHeldOrPhi(mail)) continue;
+  for (const id of uniqueIds) {
+    let mail: RecordView;
+    try {
+      mail = await o.api.getRecord(id);
+    } catch (err) {
+      report.failed += 1;
+      o.onError?.(err);
+      continue;
+    }
+    if (mail.kind !== 'mail' || mail.current.trashed || isHeldOrPhi(mail)) continue;
     report.scanned += 1;
 
     const sender = asString(mail.current.fields.sender);
-    const recipient = asStringArray(mail.current.fields.recipients)[0];
+    const recipient = asStringArray(mail.current.fields.to)[0];
     const subject = asString(mail.current.fields.title);
 
     // 1. Rules & workspace pattern suggestions -> idempotent proposals.
@@ -72,10 +80,10 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
       });
 
       const currentTags = new Set(asStringArray(mail.current.fields.workspace_tags));
-      const newTags = evaluated.choice.tags.filter((t) => !currentTags.has(t));
+      const newTags = evaluated.choice.tags.filter((t) => !currentTags.has(t)).sort();
       if (newTags.length > 0) {
         const mergedTags = [...new Set([...currentTags, ...newTags])].sort();
-        const key = `triage-tags:${mail.id}:${mergedTags.join(',')}`;
+        const key = `triage-tags:${mail.id}:${mail.current.id}:${newTags.join(',')}`;
         const rationale = evaluated.tags_authority === 'owner'
           ? 'Rule match: add workspace tag'
           : evaluated.tags_authority === 'learned'

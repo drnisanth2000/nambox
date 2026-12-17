@@ -4,7 +4,10 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
 import { systemClock } from '../../web/src/api/clock.js';
+import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
+import { HttpPresidio } from './ai/encode/index.js';
+import { AuditBlockLog, createBudgetGate, suggestForImportedMail } from './ai/suggestions.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
@@ -166,6 +169,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           },
         });
         if (env.NAMBOX_INBOUND_MAIL_SYNC === 'true') {
+          const presidioUrl = env.PRESIDIO_URL?.trim();
+          const openrouterModel = env.NAMBOX_OPENROUTER_MODEL?.trim();
+          const budgets = appOpts.budgets as BudgetService;
+          const study = appOpts.study as StudyService;
+          const aiAsker = presidioUrl && openrouterModel
+            ? new AiAsker({
+              sql,
+              tenantId,
+              presidio: new HttpPresidio(presidioUrl),
+              transport: new HttpOpenRouterTransport({
+                getApiKey: () => secrets.get(tenantId, 'openrouter_api_key'),
+              }),
+              blockLog: new AuditBlockLog({ sql, tenantId }),
+              keyring,
+              budgetGate: createBudgetGate(budgets),
+            })
+            : null;
+          if (!aiAsker) {
+            console.info('NamBox AI background suggestions disabled (set PRESIDIO_URL and NAMBOX_OPENROUTER_MODEL to enable)');
+          }
           let lastMailSyncErr = '';
           mailSyncWorker = new MailSyncWorker({
             sql,
@@ -182,12 +205,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   // Fall back to default destination if setup cannot be read.
                 }
               }
+              const recordsApi = appOpts.records as ServerApi;
               const report = await triageImportedMail({
-                api: appOpts.records as ServerApi,
+                api: recordsApi,
                 rules: appOpts.rules as RulesService,
                 mailIds,
                 attachmentFetcher: createGmailAttachmentFetcher(client),
                 ...(defaultPdfFolder ? { defaultPdfFolder } : {}),
+                ...(aiAsker && openrouterModel
+                  ? {
+                    suggestAi: (mail, rulesResult) => suggestForImportedMail({
+                      api: recordsApi,
+                      asker: aiAsker,
+                      mail,
+                      rulesResult,
+                      model: openrouterModel,
+                      study,
+                      budgets,
+                    }),
+                  }
+                  : {}),
                 onError: (err) => {
                   const kind = err instanceof Error ? err.name : 'Error';
                   console.error(`NamBox post-import triage error (${kind})`);

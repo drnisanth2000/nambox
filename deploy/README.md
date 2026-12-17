@@ -77,9 +77,9 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
    - Save `CF-Access-Client-Id` and `CF-Access-Client-Secret` in the Mac app's Keychain (D2/D4).
 2. Create a second **Self-hosted** Access application for the helper path:
    - **Application domain:** `nambox.<your-domain>`
-   - **Path:** `/api/helper/*`
+   - **Path:** `/api/v1/helper/*`
    - **Policy:** `Service Auth` — Service Token = `nambox-mac-helper` (do **not** add an `Allow` email policy here).
-3. Result: any browser hitting `https://nambox.<your-domain>/api/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
+3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
 
 ---
 
@@ -95,6 +95,8 @@ DATABASE_URL=postgres://nambox_app:<app-role-password>@postgres:5432/nambox
 CLOUDFLARE_TUNNEL_TOKEN=<tunnel-token-from-step-4a>
 NAMBOX_VAULT_SECRET_ID=<ocid1.vaultsecret...>
 NAMBOX_ALLOWED_HOSTS=nambox.<your-domain>
+NAMBOX_RP_ID=nambox.<your-domain>
+NAMBOX_EXPECTED_ORIGIN=https://nambox.<your-domain>
 ```
 
 Validate the compose configuration without leaking secrets:
@@ -103,26 +105,33 @@ Validate the compose configuration without leaking secrets:
 docker compose -f deploy/compose.yml config --no-interpolate
 ```
 
-Start Postgres first and run the one-shot migrations + RLS role setup (using `nambox_migrate` / admin role):
+Start Postgres first and run the one-shot role setup (`nambox_app` with no RLS bypass + `nambox_migrate`) and Drizzle SQL migrations (`server/drizzle/0000_*.sql`–`0007_*.sql`) before starting `nambox`:
 
 ```bash
 docker compose -f deploy/compose.yml up -d postgres
+# Bootstrap roles (server/src/db/roles.ts) and apply server/drizzle/*.sql migrations using the admin/migrate role.
 ```
 
 ---
 
-## 6. Start NamBox with the Vault key in memory
+## 6. Start NamBox with the Vault key
 
-Fetch `NAMBOX_SECRET_KEYS` from Oracle Vault into an environment variable for `docker compose` (never saved to `.env` or disk):
+Fetch `NAMBOX_SECRET_KEYS` from Oracle Vault into a shell variable (never written to `deploy/.env`; note that Docker Engine stores container `environment:` values in root-only `/var/lib/docker/containers/<id>/config.v2.json`):
 
 ```bash
+set -euo pipefail
+set -a; source deploy/.env; set +a
 NAMBOX_SECRET_KEYS="$(oci secrets secret-bundle get \
   --auth instance_principal \
-  --secret-id "$NAMBOX_VAULT_SECRET_ID" \
+  --secret-id "${NAMBOX_VAULT_SECRET_ID:?missing NAMBOX_VAULT_SECRET_ID}" \
   --query 'data."secret-bundle-content".content' \
-  --raw-output | base64 -d)" \
+  --raw-output | base64 -d)"
+test -n "$NAMBOX_SECRET_KEYS"
+NAMBOX_SECRET_KEYS="$NAMBOX_SECRET_KEYS" \
   docker compose -f deploy/compose.yml up -d nambox cloudflared
 ```
+
+*(Note: F2 provides the container entrypoint, Arm64 builds, Compose stack, and Cloudflare/Vault runbook; full production service wiring of `AuthService`/`DevicePairingService`/`ServerApi` in `server/src/server.ts` lands in the pre-F4 wiring PR.)*
 
 ---
 
@@ -139,10 +148,11 @@ NAMBOX_SECRET_KEYS="$(oci secrets secret-bundle get \
    ```
    Confirm `PORTS` is empty for `postgres`, `nambox`, `presidio`, and `cloudflared`.
 3. **Browser check:** Open `https://nambox.<your-domain>` in a private window — confirm Cloudflare Access prompts before NamBox loads, and then NamBox prompts for your passkey.
-4. **Helper endpoint isolation check:** Open `https://nambox.<your-domain>/api/helper/ping` in a browser without the service token — confirm Cloudflare Access refuses the request.
+4. **Helper endpoint isolation check:** Open `https://nambox.<your-domain>/api/v1/helper/jobs/claim` in a browser without the service token — confirm Cloudflare Access refuses the request.
 5. **Helper service token check:**
    ```bash
-   curl -i -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>" \
-     "https://nambox.<your-domain>/api/helper/ping"
+   curl -i -X POST -H "Content-Type: application/json" \
+     -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>" \
+     -d '{}' "https://nambox.<your-domain>/api/v1/helper/jobs/claim"
    ```
-   Confirm Cloudflare Access lets the request through to NamBox.
+   Confirm Cloudflare Access lets the request through to NamBox (which returns `401` until a paired device Bearer token is supplied).

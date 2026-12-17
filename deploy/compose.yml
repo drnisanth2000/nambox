@@ -59,8 +59,11 @@ services:
       PRESIDIO_IDLE_TIMEOUT_MS: ${PRESIDIO_IDLE_TIMEOUT_MS:-60000}
       # Oracle Vault secret OCID/name and in-memory keyring read at startup (F2).
       NAMBOX_VAULT_SECRET_ID: ${NAMBOX_VAULT_SECRET_ID:-}
-      NAMBOX_SECRET_KEYS: ${NAMBOX_SECRET_KEYS:-}
-      NAMBOX_ALLOWED_HOSTS: ${NAMBOX_ALLOWED_HOSTS:-}
+      NAMBOX_SECRET_KEYS: ${NAMBOX_SECRET_KEYS:?fetch NAMBOX_SECRET_KEYS from Oracle Vault at start-up}
+      NAMBOX_ALLOWED_HOSTS: ${NAMBOX_ALLOWED_HOSTS:?set NAMBOX_ALLOWED_HOSTS in untracked .env}
+      NAMBOX_RP_ID: ${NAMBOX_RP_ID:-}
+      NAMBOX_EXPECTED_ORIGIN: ${NAMBOX_EXPECTED_ORIGIN:-}
+      NAMBOX_BOOTSTRAP_TOKEN: ${NAMBOX_BOOTSTRAP_TOKEN:-}
     healthcheck:
       test:
         [

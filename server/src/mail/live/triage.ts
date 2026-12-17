@@ -19,7 +19,10 @@ export interface TriageImportedMailOptions {
   pdfRules?: readonly PdfFilingRule[];
   defaultPdfFolder?: string;
   /** Optional Presidio + OpenRouter AI suggestion hook for ordinary mail. */
-  suggestAi?: (mail: RecordView, rulesResult: EvaluationResult) => Promise<{ proposalsCreated: number }>;
+  suggestAi?: (
+    mail: RecordView,
+    rulesResult: EvaluationResult,
+  ) => Promise<{ proposalsCreated: number; studyEnrolled?: boolean }>;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
 }
@@ -80,7 +83,7 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
     const recipient = recipients.length > 0 ? recipients.join(', ') : undefined;
     const subject = asString(mail.current.fields.title);
 
-    // 1. Rules & workspace pattern suggestions -> idempotent proposals.
+    // 1. Evaluate Rules & workspace patterns first (read-only).
     // Pass the full comma-separated recipient list in one evaluateMail() call so
     // matcher.ts preserves owner-over-learned precedence while matching secondary recipients.
     let evaluated: EvaluationResult | null = null;
@@ -97,7 +100,24 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
       o.onError?.(err);
     }
 
-    if (evaluated) {
+    // 2. Presidio + OpenRouter AI suggestions + Study enrollment (opt-in).
+    // Run BEFORE publishing Rules proposals so mail enrolled in the blind Study suppresses
+    // both Rules and AI Approvals cards, keeping the side-by-side comparison strictly blind.
+    let enrolledInStudy = false;
+    if (o.suggestAi && evaluated) {
+      try {
+        const aiRes = await o.suggestAi(mail, evaluated);
+        report.aiProposals += aiRes.proposalsCreated;
+        enrolledInStudy = aiRes.studyEnrolled === true;
+      } catch (err) {
+        report.failed += 1;
+        mailFailed = true;
+        o.onError?.(err);
+      }
+    }
+
+    // 3. Outside Study: publish Rules proposals (idempotent).
+    if (evaluated && !enrolledInStudy) {
       try {
         const currentTags = new Set(asStringArray(mail.current.fields.workspace_tags));
         const newTags = evaluated.choice.tags.filter((t) => !currentTags.has(t)).sort();
@@ -148,18 +168,6 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
           );
           report.ruleProposals += 1;
         }
-      } catch (err) {
-        report.failed += 1;
-        mailFailed = true;
-        o.onError?.(err);
-      }
-    }
-
-    // 2. Presidio + OpenRouter AI suggestions + Study enrollment (opt-in; isolated from Rules/PDF).
-    if (o.suggestAi && evaluated) {
-      try {
-        const aiRes = await o.suggestAi(mail, evaluated);
-        report.aiProposals += aiRes.proposalsCreated;
       } catch (err) {
         report.failed += 1;
         mailFailed = true;

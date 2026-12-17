@@ -65,7 +65,11 @@ describe('Presidio + OpenRouter background AI suggestions', () => {
       onImportedRecord: (id) => importedIds.push(id),
     }).importUnread();
     expect(importedIds).toHaveLength(1);
-    const mail = await api.getRecord(importedIds[0]!);
+    const rawMail = await api.getRecord(importedIds[0]!);
+    const mail = {
+      ...rawMail,
+      current: { ...rawMail.current, created_at: clock.now().toISOString() },
+    };
     const rulesResult = await rules.evaluateMail({
       mail_id: mail.id,
       sender: String(mail.current.fields.sender ?? ''),
@@ -94,11 +98,11 @@ describe('Presidio + OpenRouter background AI suggestions', () => {
       transport,
       blockLog: new AuditBlockLog({ sql: appSql, tenantId }),
       keyring: TEST_KEYRING,
-      budgetGate: createBudgetGate(budgets),
+      budgetGate: { check: async () => ({ ok: true }) },
       now: () => clock.now(),
     });
 
-    // 1. Inside active Study: enrolls blind Study card and suppresses unblinded duplicate Approvals cards.
+    // 1. Inside active Study: charges 'study' budget, enrolls blind Study card, and suppresses unblinded cards.
     const res = await suggestForImportedMail({
       api,
       asker,
@@ -113,6 +117,10 @@ describe('Presidio + OpenRouter background AI suggestions', () => {
     expect(openRouterCalls).toBe(1);
     expect(res.studyEnrolled).toBe(true);
     expect(res.proposalsCreated).toBe(0);
+
+    const budgetAfterStudy = await budgets.getBudgets();
+    expect(budgetAfterStudy.study.spent_usd).toBeGreaterThan(0);
+    expect(budgetAfterStudy.ordinary.spent_usd).toBe(0);
 
     const studyCard = await study.getStudyCard(mail.id);
     expect(studyCard.in_study).toBe(true);

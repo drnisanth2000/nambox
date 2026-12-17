@@ -148,6 +148,23 @@ export class StudyService {
   }
 
   /**
+   * Read-only pre-flight check for background AI budget selection:
+   * returns 'already_enrolled' if the mail already has a Study entry,
+   * 'eligible' if it is within the 1,000-mail / 6-month Study window,
+   * or 'outside' otherwise.
+   */
+  async checkEligibility(mailId: string, arrivedAt: Date): Promise<'already_enrolled' | 'eligible' | 'outside'> {
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const existing = await this.loadByMailId(tx, mailId);
+      if (existing) return 'already_enrolled';
+      if (!this.isWindowOpen(arrivedAt, 0)) return 'outside';
+      const [countRow] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM records WHERE kind = ${ENTRY_KIND}`;
+      return this.isWindowOpen(arrivedAt, countRow?.n ?? 0) ? 'eligible' : 'outside';
+    });
+  }
+
+  /**
    * Enrolls one mail if it is non-patient (`phi === false`) and within the 1,000-mail / 6-month window.
    * Returns the StudyCard (with `in_study: false` when excluded).
    */

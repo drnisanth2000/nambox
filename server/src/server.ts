@@ -9,7 +9,6 @@ import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { HttpPresidio } from './ai/encode/index.js';
 import {
   AuditBlockLog,
-  createBudgetGate,
   SerializedPresidioClient,
   suggestForImportedMail,
 } from './ai/suggestions.js';
@@ -188,12 +187,63 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
               }),
               blockLog: new AuditBlockLog({ sql, tenantId }),
               keyring,
-              budgetGate: createBudgetGate(budgets),
+              // suggestForImportedMail() and BudgetService.drainPausedCalls() atomically enforce
+              // and reserve the governing budget ('study' or 'ordinary') under the DB lock before
+              // calling AiAsker.ask(), so a second post-reservation pause check must not reject
+              // the final allowed call that reaches spent_usd === limit_usd.
+              budgetGate: { check: async () => ({ ok: true }) },
             })
             : null;
           if (!aiAsker) {
             console.info('NamBox AI background suggestions disabled (set PRESIDIO_URL and NAMBOX_OPENROUTER_MODEL to enable)');
           }
+          const completedAiVersions = new Set<string>();
+          const hasOpenRouterKey = async () => Boolean((await secrets.get(tenantId, 'openrouter_api_key'))?.trim());
+          let drainingPausedAi = false;
+          const drainQueuedAiCalls = async (): Promise<void> => {
+            if (!aiAsker || !openrouterModel || !appOpts.records || !appOpts.rules || drainingPausedAi) return;
+            drainingPausedAi = true;
+            try {
+              const recordsApi = appOpts.records as ServerApi;
+              const rulesSvc = appOpts.rules as RulesService;
+              await budgets.drainPausedCalls(async (call) => {
+                const mail = await recordsApi.getRecord(call.mail_id);
+                const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '';
+                const toList = Array.isArray(mail.current.fields.to)
+                  ? mail.current.fields.to.filter((x): x is string => typeof x === 'string')
+                  : [];
+                const recipient = toList.length > 0 ? toList.join(', ') : undefined;
+                const subject = typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '';
+                const rulesResult = await rulesSvc.evaluateMail({
+                  mail_id: mail.id,
+                  sender,
+                  ...(recipient ? { recipient } : {}),
+                  subject,
+                });
+                const res = await suggestForImportedMail({
+                  api: recordsApi,
+                  asker: aiAsker,
+                  mail,
+                  rulesResult,
+                  model: call.model || openrouterModel,
+                  study,
+                  budgets,
+                  hasApiKey: hasOpenRouterKey,
+                  skipBudgetReservation: true,
+                  completedMailVersions: completedAiVersions,
+                  estimatedCostUsd: call.cost_usd,
+                });
+                if (res.askResult && !res.askResult.ok && res.askResult.reason !== 'leak_blocked') {
+                  throw new Error(`Deferred AI suggestion failed (${res.askResult.reason})`);
+                }
+              });
+            } catch (err) {
+              const kind = err instanceof Error ? err.name : 'Error';
+              console.error(`NamBox deferred AI queue drain error (${kind})`);
+            } finally {
+              drainingPausedAi = false;
+            }
+          };
           let lastMailSyncErr = '';
           mailSyncWorker = new MailSyncWorker({
             sql,
@@ -227,7 +277,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                       model: openrouterModel,
                       study,
                       budgets,
-                      hasApiKey: async () => Boolean((await secrets.get(tenantId, 'openrouter_api_key'))?.trim()),
+                      hasApiKey: hasOpenRouterKey,
+                      completedMailVersions: completedAiVersions,
                     }),
                   }
                   : {}),
@@ -242,6 +293,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
               if (!round.failed && (round.imported?.failed ?? 0) === 0) {
                 lastMailSyncErr = '';
               }
+              void drainQueuedAiCalls();
             },
             onError: (err) => {
               const kind = err instanceof Error ? err.name : 'Error';

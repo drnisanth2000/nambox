@@ -44,4 +44,6 @@ export {
   LocalDirBackupStorage,
   OciCliBackupStorage,
   type OciCliStorageOptions,
+  R2BackupStorage,
+  type R2StorageOptions,
 } from './storage.js';

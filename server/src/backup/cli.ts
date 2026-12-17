@@ -15,7 +15,12 @@ import {
   pickLatestBackup,
   planRetention,
 } from './retention.js';
-import { type BackupStorage, LocalDirBackupStorage, OciCliBackupStorage } from './storage.js';
+import {
+  type BackupStorage,
+  LocalDirBackupStorage,
+  OciCliBackupStorage,
+  R2BackupStorage,
+} from './storage.js';
 
 function readFlag(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name);
@@ -31,7 +36,7 @@ function hasFlag(args: readonly string[], name: string): boolean {
   return args.includes(name);
 }
 
-function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
+export function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
   const backend = env.NAMBOX_BACKUP_STORAGE ?? 'oci';
   if (backend === 'local') {
     const dir = env.NAMBOX_BACKUP_LOCAL_DIR;
@@ -50,6 +55,30 @@ function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStorage {
       ...(env.NAMBOX_OCI_NAMESPACE ? { namespace: env.NAMBOX_OCI_NAMESPACE } : {}),
       ...(env.NAMBOX_OCI_PREFIX ? { prefix: env.NAMBOX_OCI_PREFIX } : {}),
       auth: authRaw,
+    });
+  }
+  if (backend === 'r2') {
+    const accountId = env.NAMBOX_R2_ACCOUNT_ID?.trim();
+    if (!accountId) throw new Error('NAMBOX_R2_ACCOUNT_ID is required when NAMBOX_BACKUP_STORAGE=r2');
+    const bucketName = env.NAMBOX_R2_BUCKET?.trim();
+    if (!bucketName) throw new Error('NAMBOX_R2_BUCKET is required when NAMBOX_BACKUP_STORAGE=r2');
+    const accessKeyId = env.NAMBOX_R2_ACCESS_KEY_ID?.trim();
+    if (!accessKeyId) {
+      throw new Error('NAMBOX_R2_ACCESS_KEY_ID is required when NAMBOX_BACKUP_STORAGE=r2');
+    }
+    const secretAccessKey = env.NAMBOX_R2_SECRET_ACCESS_KEY?.trim();
+    if (!secretAccessKey) {
+      throw new Error('NAMBOX_R2_SECRET_ACCESS_KEY is required when NAMBOX_BACKUP_STORAGE=r2');
+    }
+    const prefix = env.NAMBOX_R2_PREFIX?.trim();
+    const endpoint = env.NAMBOX_R2_ENDPOINT?.trim();
+    return new R2BackupStorage({
+      accountId,
+      bucketName,
+      accessKeyId,
+      secretAccessKey,
+      ...(prefix ? { prefix } : {}),
+      ...(endpoint ? { endpoint } : {}),
     });
   }
   throw new Error(`unsupported NAMBOX_BACKUP_STORAGE: ${backend}`);

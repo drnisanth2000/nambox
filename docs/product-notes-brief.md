@@ -14,6 +14,7 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-17 | 127 | Owner hosting & backup decisions (247–248, Decided): keep NamBox isolated in its own Free Tier Oracle Cloud compartment (`nambox`, dedicated 1 OCPU / 6 GB RAM / 50 GB Arm VM with budget/limit email alerts, without upgrading to PAYG) so other projects stay separate; support Cloudflare R2 (10 GB free, $0 egress) alongside Oracle Object Storage for F3 encrypted backups. 231 rows in §4 are now Decided (0 Proposed, 0 Open). |
 | 2026-12-16 | 126 | Owner decisions on the final 9 future profession pack rows (all "yes please", for later): 33/34 (Creator), 29 (Industry/Tile), 30–32 (Sales), 36 (Gov), 39–41 (Law), 101 (Hospital), 102 (Course), 103 (Business/Manufacturer), and 64–66 (Developer). All 229 rows in §4 are now Decided (0 Proposed, 0 Open). |
 | 2026-12-16 | 125 | Owner decisions on the 12 parked infrastructure/AI/dev rows (all "yes", kept for later): 53, 120, 122, 45–47/37, 104, 105, 20 ("MedGemma or similar"), 38, 70, 111, 143 (deferred), and 144 (deferred). Only the 9 future profession packs remain Proposed. |
 | 2026-12-16 | 124 | Owner decisions on the final 6 unparked proposals: 107 ("ok"), 108 ("ok"), 116 ("ok"), and 117 ("ok") approved; 143 (`ai-memory`, "ok differed as of now") and 144 (Pocock SOP, "differed antigravity gemini skills being used as of now") deferred/parked for later. All 205 active rows are now Decided (21 parked/deferred for later, 0 open). |
@@ -468,7 +469,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-229 rows are decided by the owner, 0 are proposals awaiting your yes, and 0 are open. Rows cover all 246 decisions; merged duplicates share a row. Change a status with its dropdown.
+231 rows are decided by the owner, 0 are proposals awaiting your yes, and 0 are open. Rows cover all 248 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -745,6 +746,8 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 244 | A mail deleted in Gmail stays out of NamBox's own Trash: Trash lives in one place, Gmail. NamBox keeps the record and shows a small note that the mail was moved to Gmail's Trash or deleted for good. | Decided | Owner, round 106: "deleting a mail in Gmail is deleted from gmail and a small mention in nambox that it has been deleted why keep trash at two places" |
 | 245 | An approved Gmail change shows as "approved" first and "done" (or "failed", with the reason) only once Gmail confirms it. The mail runner carries it out a few seconds after approval; the kill switch holds anything not yet sent. | Decided | Owner, round 107: "yes, connect approvals to Gmail" |
 | 246 | "Delete forever" also empties the mail's older copies in its history, the proposal snapshots and settled actions about it, and its telemetry link (object_id). It runs through one audited erasure path: the transaction first writes its own record.erase audit event, and the database allows only emptying, once, for that record. Ordinary code still cannot rewrite or delete history, and audit_events is never touched, so the chain still verifies (§11.4). Saving a Gmail draft moves to B4 and stays its own approved action. | Decided | Owner, round 108: "Yes, wipe the older copies on "delete forever" too (that matches §11.4's erasure model)" and "Moving "save draft" into B4 sounds good (just keep saving a Gmail draft as its own approved action)" |
+| 247 | NamBox runs in its own isolated Oracle Cloud Free Tier account compartment (`nambox`, separate from `other-projects`) on a dedicated 1 OCPU / 6 GB RAM / 50 GB Arm VM, with Free Tier budget and limit email notifications enabled and no PAYG upgrade unless Arm capacity blocks creation and the owner approves. | Decided | Owner, round 127: new Oracle Free Tier account, keep NamBox separate from other projects, stay on Free Tier with limit alerts |
+| 248 | F3 encrypted backups (`NAMBOX_BACKUP_STORAGE=r2` or `oci`) support Cloudflare R2 (10 GB free, $0 egress) via built-in SigV4 HTTPS alongside Oracle Object Storage, so an encrypted backup copy can live outside Oracle. | Decided | Owner, round 127: "this is a good option ... Use Cloudflare R2 (10 GB free, $0 egress) for F3 encrypted backups (alongside or instead of Oracle Object Storage)" and "yes please" |
 
 ### J. Packs for later (after the first release)
 

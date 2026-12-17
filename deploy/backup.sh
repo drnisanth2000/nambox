@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Nightly encrypted Postgres dump to Oracle Object Storage (ticket F3, #72).
+# Nightly encrypted Postgres dump to Oracle Object Storage or Cloudflare R2 (ticket F3, #72).
 # Retention: 14 nightly + 8 weekly backups. Secrets come from the host environment
 # or an untracked env file (never from tracked files or CLI arguments).
 set -euo pipefail

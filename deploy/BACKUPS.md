@@ -1,7 +1,7 @@
 # Backups and Weekly Restore Check (F3)
 
-NamBox runs a nightly encrypted Postgres dump to Oracle Object Storage and a
-weekly automatic restore verification into a scratch database
+NamBox runs a nightly encrypted Postgres dump to Oracle Object Storage or Cloudflare R2
+and a weekly automatic restore verification into a scratch database
 (`docs/superpowers/specs/2026-12-14-mvp-design.md` §9).
 
 ## How it works
@@ -12,7 +12,8 @@ weekly automatic restore verification into a scratch database
      (`version:base64` format, matching `NAMBOX_SECRET_KEYS`), with a fresh 12-byte
      nonce and authenticated header (`NBXBKP01` + key version).
    - Uploads `nightly/nambox-<timestamp>.pgdump.enc` to Oracle Object Storage via
-     the `oci` CLI (using Instance Principals by default on Oracle Arm64 VMs).
+     the `oci` CLI (`oci`, default — using Instance Principals on Oracle Arm64 VMs)
+     or to Cloudflare R2 (`r2`, 10 GB free / $0 egress, off-cloud via built-in SigV4 HTTPS).
    - On Sundays UTC (or with `NAMBOX_FORCE_WEEKLY=1`), also uploads
      `weekly/nambox-<timestamp>.pgdump.enc`.
    - Prunes expired backups to retain **14 nightly** and **8 weekly** copies.
@@ -24,17 +25,23 @@ weekly automatic restore verification into a scratch database
 
 ## Required environment variables
 
-Set these in an untracked host env file (pointed to by `NAMBOX_ENV_FILE`) or via
-Oracle Vault injection at runtime — **never** commit keys or bucket names:
+Set these in an untracked `chmod 0600` host env file (pointed to by `NAMBOX_ENV_FILE`)
+or via Oracle Vault injection at runtime — **never** commit keys, tokens, or bucket names:
 
 | Variable | Purpose |
 | --- | --- |
 | `NAMBOX_BACKUP_KEYS` | Comma-separated `version:base64` 32-byte AES-256 keys (e.g. `1:<44-char-base64>`) |
-| `NAMBOX_BACKUP_STORAGE` | `oci` (default) or `local` (for offline/staging runs) |
+| `NAMBOX_BACKUP_STORAGE` | `oci` (default), `r2` (Cloudflare R2), or `local` (for offline/staging runs) |
 | `NAMBOX_OCI_BUCKET` | Oracle Object Storage bucket name (when `oci`) |
 | `NAMBOX_OCI_NAMESPACE` | Optional Oracle Object Storage namespace |
 | `NAMBOX_OCI_AUTH` | Optional `oci` auth mode (e.g. `instance_principal`) |
-| `NAMBOX_OCI_PREFIX` | Optional object key prefix inside the bucket |
+| `NAMBOX_OCI_PREFIX` | Optional object key prefix inside the Oracle bucket |
+| `NAMBOX_R2_ACCOUNT_ID` | Cloudflare R2 account ID (when `r2`) |
+| `NAMBOX_R2_BUCKET` | Cloudflare R2 bucket name (when `r2`) |
+| `NAMBOX_R2_ACCESS_KEY_ID` | Cloudflare R2 scoped S3 API access key ID (when `r2`, object read+write only) |
+| `NAMBOX_R2_SECRET_ACCESS_KEY` | Cloudflare R2 S3 API secret access key (when `r2`) |
+| `NAMBOX_R2_PREFIX` | Optional object key prefix inside the R2 bucket |
+| `NAMBOX_R2_ENDPOINT` | Optional S3-compatible endpoint override (defaults to `https://<accountId>.r2.cloudflarestorage.com`) |
 | `NAMBOX_BACKUP_LOCAL_DIR` | Local directory path (when `NAMBOX_BACKUP_STORAGE=local`) |
 
 ## Host scheduling (example cron / systemd)

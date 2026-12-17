@@ -1,12 +1,13 @@
 // F3: object storage adapter for encrypted backups.
 // Tests use InMemoryBackupStorage or LocalDirBackupStorage; production uses OciCliBackupStorage
-// (Oracle Cloud Infrastructure CLI with instance principals or configured credentials).
+// (Oracle Cloud Infrastructure CLI with instance principals or configured credentials) or
+// R2BackupStorage (Cloudflare R2 S3-compatible HTTPS API via AWS SigV4).
 import { execFile } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { inspect, promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const SAFE_BACKUP_KEY = /^(nightly|weekly)\/[A-Za-z0-9._-]+\.pgdump\.enc$/;
@@ -265,5 +266,418 @@ export class OciCliBackupStorage implements BackupStorage {
       maxBuffer: 16 * 1024 * 1024,
     });
     return stdout;
+  }
+}
+
+export interface R2StorageOptions {
+  readonly accountId: string;
+  readonly bucketName: string;
+  readonly accessKeyId: string;
+  readonly secretAccessKey: string;
+  readonly prefix?: string;
+  readonly endpoint?: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly now?: () => Date;
+  readonly timeoutMs?: number;
+}
+
+const R2_REGION = 'auto';
+const R2_SERVICE = 's3';
+const MAX_R2_LIST_PAGES = 100;
+const DEFAULT_R2_TIMEOUT_MS = 60_000;
+const EMPTY_SHA256_HEX = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const SAFE_R2_ID = /^[A-Za-z0-9._-]+$/;
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function encodeS3Path(path: string): string {
+  return path
+    .split('/')
+    .map((segment) => encodeRfc3986(segment))
+    .join('/');
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function hmacSha256(key: Buffer | string, data: string): Buffer {
+  return createHmac('sha256', key).update(data, 'utf8').digest();
+}
+
+function formatAmzDate(date: Date): string {
+  return date.toISOString().replace(/[:-]|\.\d{3}/g, '');
+}
+
+function unescapeXml(value: string): string {
+  return value.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (entity, token: string) => {
+    switch (token) {
+      case 'amp':
+        return '&';
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+      default: {
+        const codePoint = token.startsWith('#x')
+          ? Number.parseInt(token.slice(2), 16)
+          : Number.parseInt(token.slice(1), 10);
+        return Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+          ? String.fromCodePoint(codePoint)
+          : entity;
+      }
+    }
+  });
+}
+
+function extractXmlTag(block: string, tagName: string): string | undefined {
+  const match = new RegExp(`<${tagName}>([\\s\\S]*?)</${tagName}>`, 'i').exec(block);
+  if (!match || match[1] === undefined) return undefined;
+  return unescapeXml(match[1]);
+}
+
+/**
+ * Cloudflare R2 object storage adapter using the S3-compatible HTTPS API signed with AWS SigV4.
+ * Implemented solely on Node.js built-ins (`node:crypto`, `fetch`) so backups add zero dependencies.
+ */
+export class R2BackupStorage implements BackupStorage {
+  readonly #accountId: string;
+  readonly #bucketName: string;
+  readonly #accessKeyId: string;
+  readonly #secretAccessKey: string;
+  readonly #prefix: string;
+  readonly #origin: string;
+  readonly #host: string;
+  readonly #basePath: string;
+  readonly #fetch: typeof globalThis.fetch;
+  readonly #now: () => Date;
+  readonly #timeoutMs: number;
+
+  constructor(options: R2StorageOptions) {
+    const accountId = options.accountId.trim();
+    if (!accountId || !SAFE_R2_ID.test(accountId) || accountId.includes('..')) {
+      throw new Error('R2 accountId must be non-empty and contain only safe identifier characters');
+    }
+    const bucketName = options.bucketName.trim();
+    if (!bucketName || !SAFE_R2_ID.test(bucketName) || bucketName.includes('..')) {
+      throw new Error('R2 bucketName must be non-empty and contain only safe bucket characters');
+    }
+    const accessKeyId = options.accessKeyId.trim();
+    if (!accessKeyId) {
+      throw new Error('R2 accessKeyId is required');
+    }
+    const secretAccessKey = options.secretAccessKey.trim();
+    if (!secretAccessKey) {
+      throw new Error('R2 secretAccessKey is required');
+    }
+
+    const prefix = options.prefix?.trim().replace(/^\/+|\/+$/g, '') ?? '';
+    if (prefix.includes('..') || /[\r\n\\?#]/.test(prefix)) {
+      throw new Error('invalid R2 key prefix');
+    }
+
+    const rawEndpoint = options.endpoint?.trim() || `https://${accountId}.r2.cloudflarestorage.com`;
+    let parsedEndpoint: URL;
+    try {
+      parsedEndpoint = new URL(rawEndpoint);
+    } catch {
+      throw new Error('invalid R2 endpoint URL');
+    }
+    if (parsedEndpoint.protocol !== 'https:' && parsedEndpoint.protocol !== 'http:') {
+      throw new Error(`unsupported R2 endpoint protocol: ${parsedEndpoint.protocol}`);
+    }
+    if (parsedEndpoint.username || parsedEndpoint.password) {
+      throw new Error('R2 endpoint URL must not include embedded credentials');
+    }
+    if (parsedEndpoint.search || parsedEndpoint.hash) {
+      throw new Error('R2 endpoint URL must not include query parameters or hash');
+    }
+
+    const timeoutMs = options.timeoutMs ?? DEFAULT_R2_TIMEOUT_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      throw new Error('R2 timeoutMs must be a positive finite number');
+    }
+
+    const fetchFn = options.fetch ?? globalThis.fetch;
+    if (typeof fetchFn !== 'function') {
+      throw new Error('fetch implementation is required for R2BackupStorage');
+    }
+
+    this.#accountId = accountId;
+    this.#bucketName = bucketName;
+    this.#accessKeyId = accessKeyId;
+    this.#secretAccessKey = secretAccessKey;
+    this.#prefix = prefix;
+    this.#origin = parsedEndpoint.origin;
+    this.#host = parsedEndpoint.host.toLowerCase();
+    this.#basePath = parsedEndpoint.pathname.replace(/\/+$/, '');
+    this.#fetch = fetchFn;
+    this.#now = options.now ?? (() => new Date());
+    this.#timeoutMs = timeoutMs;
+  }
+
+  async put(key: string, data: Buffer): Promise<void> {
+    assertSafeBackupKey(key);
+    const remoteKey = this.#remoteName(key);
+    const canonicalUri = `${this.#basePath}/${encodeS3Path(this.#bucketName)}/${encodeS3Path(remoteKey)}`;
+    const body = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const res = await this.#signedFetch('PUT', canonicalUri, [], {
+      body,
+      payloadHash: sha256Hex(data),
+      contentType: 'application/octet-stream',
+    });
+    try {
+      if (!res.ok) {
+        await this.#throwHttpError('PUT', key, res);
+      }
+    } finally {
+      await res.body?.cancel?.().catch(() => undefined);
+    }
+  }
+
+  async get(key: string): Promise<Buffer> {
+    assertSafeBackupKey(key);
+    const remoteKey = this.#remoteName(key);
+    const canonicalUri = `${this.#basePath}/${encodeS3Path(this.#bucketName)}/${encodeS3Path(remoteKey)}`;
+    const res = await this.#signedFetch('GET', canonicalUri, [], {
+      payloadHash: EMPTY_SHA256_HEX,
+    });
+    if (res.status === 404) {
+      await res.body?.cancel?.().catch(() => undefined);
+      throw new Error(`R2 backup object not found: ${key} (HTTP 404)`);
+    }
+    if (!res.ok) {
+      await this.#throwHttpError('GET', key, res);
+    }
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  async list(prefix = ''): Promise<BackupObject[]> {
+    if (prefix.includes('..') || prefix.startsWith('/') || /[\r\n\\?#]/.test(prefix)) {
+      throw new Error(`invalid backup list prefix: ${prefix}`);
+    }
+    const remotePrefix = this.#remoteName(prefix);
+    const canonicalUri = `${this.#basePath}/${encodeS3Path(this.#bucketName)}`;
+    const results: BackupObject[] = [];
+    const seenTokens = new Set<string>();
+    let continuationToken: string | undefined;
+
+    for (let page = 0; page < MAX_R2_LIST_PAGES; page++) {
+      const queryParams: [string, string][] = [['list-type', '2']];
+      if (remotePrefix) {
+        queryParams.push(['prefix', remotePrefix]);
+      }
+      if (continuationToken !== undefined) {
+        queryParams.push(['continuation-token', continuationToken]);
+      }
+
+      const res = await this.#signedFetch('GET', canonicalUri, queryParams, {
+        payloadHash: EMPTY_SHA256_HEX,
+      });
+      if (!res.ok) {
+        await this.#throwHttpError('LIST', prefix || '*', res);
+      }
+      const xml = await res.text();
+      results.push(...this.#parseListXml(xml));
+
+      const isTruncated = extractXmlTag(xml, 'IsTruncated')?.trim().toLowerCase() === 'true';
+      if (!isTruncated) {
+        return results;
+      }
+
+      const nextToken = extractXmlTag(xml, 'NextContinuationToken');
+      if (!nextToken) {
+        throw new Error('R2 list response truncated without NextContinuationToken');
+      }
+      if (seenTokens.has(nextToken)) {
+        throw new Error('R2 list pagination cursor repeated');
+      }
+      if (page + 1 >= MAX_R2_LIST_PAGES) {
+        throw new Error(`R2 list exceeded maximum of ${MAX_R2_LIST_PAGES} pages`);
+      }
+      seenTokens.add(nextToken);
+      continuationToken = nextToken;
+    }
+
+    throw new Error(`R2 list exceeded maximum of ${MAX_R2_LIST_PAGES} pages`);
+  }
+
+  async delete(key: string): Promise<void> {
+    assertSafeBackupKey(key);
+    const remoteKey = this.#remoteName(key);
+    const canonicalUri = `${this.#basePath}/${encodeS3Path(this.#bucketName)}/${encodeS3Path(remoteKey)}`;
+    const res = await this.#signedFetch('DELETE', canonicalUri, [], {
+      payloadHash: EMPTY_SHA256_HEX,
+    });
+    try {
+      if (!res.ok) {
+        await this.#throwHttpError('DELETE', key, res);
+      }
+    } finally {
+      await res.body?.cancel?.().catch(() => undefined);
+    }
+  }
+
+  toJSON(): Record<string, string> {
+    return {
+      backend: 'r2',
+      accountId: this.#accountId,
+      bucketName: this.#bucketName,
+      prefix: this.#prefix,
+      endpoint: `${this.#origin}${this.#basePath}`,
+      accessKeyId: '[REDACTED]',
+      secretAccessKey: '[REDACTED]',
+    };
+  }
+
+  toString(): string {
+    return `R2BackupStorage(${this.#bucketName})`;
+  }
+
+  [inspect.custom](): Record<string, string> {
+    return this.toJSON();
+  }
+
+  #remoteName(key: string): string {
+    if (!this.#prefix) return key;
+    return key ? `${this.#prefix}/${key}` : `${this.#prefix}/`;
+  }
+
+  #parseListXml(xml: string): BackupObject[] {
+    const out: BackupObject[] = [];
+    const expectedPrefix = this.#prefix ? `${this.#prefix}/` : '';
+    for (const blockMatch of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/gi)) {
+      const block = blockMatch[1];
+      if (block === undefined) continue;
+      const rawKey = extractXmlTag(block, 'Key');
+      const sizeText = extractXmlTag(block, 'Size');
+      const lastModifiedText = extractXmlTag(block, 'LastModified');
+      if (rawKey === undefined || sizeText === undefined || lastModifiedText === undefined) {
+        throw new Error('R2 list XML entry missing required Key, Size, or LastModified element');
+      }
+
+      let key = rawKey;
+      if (expectedPrefix) {
+        if (!rawKey.startsWith(expectedPrefix)) {
+          continue;
+        }
+        key = rawKey.slice(expectedPrefix.length);
+      }
+      if (!key || key.endsWith('/')) {
+        continue;
+      }
+
+      const sizeBytes = Number(sizeText.trim());
+      const createdAt = new Date(lastModifiedText.trim());
+      if (!Number.isFinite(sizeBytes) || sizeBytes < 0 || Number.isNaN(createdAt.getTime())) {
+        throw new Error(`R2 list XML entry has invalid metadata for key: ${key}`);
+      }
+      out.push({ key, sizeBytes, createdAt });
+    }
+    return out;
+  }
+
+  async #signedFetch(
+    method: 'PUT' | 'GET' | 'DELETE',
+    canonicalUri: string,
+    queryParams: readonly [string, string][],
+    opts: { readonly body?: Uint8Array; readonly payloadHash: string; readonly contentType?: string },
+  ): Promise<Response> {
+    const encodedQuery = queryParams
+      .map(([k, v]): [string, string] => [encodeRfc3986(k), encodeRfc3986(v)])
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0))
+      .map(([k, v]) => `${k}=${v}`)
+      .join('&');
+
+    const nowDate = this.#now();
+    const amzDate = formatAmzDate(nowDate);
+    const dateStamp = amzDate.slice(0, 8);
+    const scope = `${dateStamp}/${R2_REGION}/${R2_SERVICE}/aws4_request`;
+
+    const headersToSign: Record<string, string> = {
+      host: this.#host,
+      'x-amz-content-sha256': opts.payloadHash,
+      'x-amz-date': amzDate,
+    };
+    if (opts.contentType !== undefined) {
+      headersToSign['content-type'] = opts.contentType;
+    }
+
+    const sortedHeaderNames = Object.keys(headersToSign).sort();
+    const canonicalHeaders = sortedHeaderNames
+      .map((name) => `${name}:${(headersToSign[name] ?? '').trim().replace(/\s+/g, ' ')}\n`)
+      .join('');
+    const signedHeaders = sortedHeaderNames.join(';');
+
+    const canonicalRequest = [
+      method,
+      canonicalUri,
+      encodedQuery,
+      canonicalHeaders,
+      signedHeaders,
+      opts.payloadHash,
+    ].join('\n');
+
+    const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
+    const kDate = hmacSha256(`AWS4${this.#secretAccessKey}`, dateStamp);
+    const kRegion = hmacSha256(kDate, R2_REGION);
+    const kService = hmacSha256(kRegion, R2_SERVICE);
+    const kSigning = hmacSha256(kService, 'aws4_request');
+    const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+    const headers: Record<string, string> = {
+      ...headersToSign,
+      authorization:
+        `AWS4-HMAC-SHA256 Credential=${this.#accessKeyId}/${scope}, ` +
+        `SignedHeaders=${signedHeaders}, Signature=${signature}`,
+    };
+
+    const url = `${this.#origin}${canonicalUri}${encodedQuery ? `?${encodedQuery}` : ''}`;
+    const init: RequestInit = {
+      method,
+      headers,
+      signal: AbortSignal.timeout(this.#timeoutMs),
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
+    };
+
+    try {
+      return await this.#fetch(url, init);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`R2 ${method} request failed: ${this.#redact(msg)}`);
+    }
+  }
+
+  async #throwHttpError(op: string, target: string, res: Response): Promise<never> {
+    let rawBody = '';
+    try {
+      rawBody = await res.text();
+    } catch {
+      rawBody = '';
+    }
+    const snippet = this.#redact(rawBody.replace(/\s+/g, ' ').trim()).slice(0, 240);
+    throw new Error(`R2 ${op} failed for ${target}: HTTP ${res.status}${snippet ? ` (${snippet})` : ''}`);
+  }
+
+  #redact(text: string): string {
+    let safe = text;
+    if (this.#accessKeyId) {
+      safe = safe.split(this.#accessKeyId).join('[REDACTED]');
+    }
+    if (this.#secretAccessKey) {
+      safe = safe.split(this.#secretAccessKey).join('[REDACTED]');
+    }
+    return safe
+      .replace(/Credential=[^,\s]+/gi, 'Credential=[REDACTED]')
+      .replace(/Signature=[0-9a-f]+/gi, 'Signature=[REDACTED]');
   }
 }

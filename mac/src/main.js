@@ -40,9 +40,10 @@ function ensureHelperStarted(appUrl) {
       keychain: new MacKeychain(),
     });
     helperRuntime.start();
-  } catch {
+  } catch (err) {
     // Keep the web window usable even if the local filing root is misconfigured.
     helperRuntime = null;
+    console.error('NamBox helper failed to start:', err instanceof Error ? err.message : String(err));
   }
 }
 

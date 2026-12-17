@@ -132,10 +132,20 @@ export function createHelperRuntime(opts) {
     }
   }
 
+  const supportedActionTypes = ['file.cleanup'];
+  if (typeof opts.fetchAttachment === 'function') {
+    supportedActionTypes.push('pdf.file');
+  }
+  if (opts.agentHandoff) {
+    supportedActionTypes.push('agent.handoff');
+  }
+
   return new HelperClient({
     serverUrl: opts.serverUrl,
     keychain: opts.keychain,
     handler: dispatchJob,
+    waitForPairing: true,
+    supportedActionTypes,
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
     ...(opts.requestTimeoutMs !== undefined ? { requestTimeoutMs: opts.requestTimeoutMs } : {}),

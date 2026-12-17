@@ -192,3 +192,60 @@ test('createHelperRuntime passes unlockPdf and resolveAfterUnlock for password-p
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('createHelperRuntime stays alive while unpaired, resumes after pairing, and advertises only configured action_types', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-runtime-pair-'));
+  try {
+    const keychain = new InMemoryKeychain();
+    /** @type {Array<any>} */
+    const claimBodies = [];
+    const fetchImpl = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/helper/jobs/claim')) {
+        claimBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(JSON.stringify({ job: null }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = createHelperRuntime({
+      serverUrl: 'https://nambox.example.test',
+      rootDir: tmpRoot,
+      keychain,
+      fetchImpl,
+      pollIntervalMs: 15,
+    });
+
+    /** @type {string[]} */
+    const statuses = [];
+    await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        runtime.stop();
+        reject(new Error(`Timed out waiting for post-pairing idle poll; statuses=${statuses.join(',')}`));
+      }, 2000);
+      let paired = false;
+      runtime.start((evt) => {
+        statuses.push(evt.status);
+        if (evt.status === 'unpaired' && !paired) {
+          paired = true;
+          void saveHelperCredentials(keychain, {
+            deviceToken: 'dev-token-late-pair',
+            cfClientId: 'cf-id-synthetic',
+            cfClientSecret: 'cf-secret-synthetic',
+          });
+        } else if (evt.status === 'idle') {
+          clearTimeout(timeout);
+          runtime.stop();
+          resolve(undefined);
+        }
+      });
+    });
+
+    assert.ok(statuses.includes('unpaired'));
+    assert.ok(statuses.includes('idle'));
+    assert.equal(claimBodies.length, 1);
+    assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup'] });
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

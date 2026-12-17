@@ -139,6 +139,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             // Never log mail contents or secrets; transient Gmail failures retry on the next tick.
           },
         });
+      } else {
+        console.info('NamBox mail worker disabled (NAMBOX_GMAIL_ADDRESS not set)');
       }
     }
 

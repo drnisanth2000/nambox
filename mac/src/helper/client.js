@@ -58,6 +58,11 @@ export class HelperClient {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.pollIntervalMs = pollIntervalMs;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
+    this.waitForPairing = Boolean(opts.waitForPairing);
+    /** @type {string[] | null} */
+    this.supportedActionTypes = Array.isArray(opts.supportedActionTypes)
+      ? [...opts.supportedActionTypes]
+      : null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.timer = null;
     this.running = false;
@@ -186,10 +191,13 @@ export class HelperClient {
       return this._submitReport(creds, this.pendingReport);
     }
 
+    const claimBody = this.supportedActionTypes !== null
+      ? JSON.stringify({ action_types: this.supportedActionTypes })
+      : '{}';
     const claimRes = await this.fetchImpl(`${this.baseUrl}/api/v1/helper/jobs/claim`, {
       method: 'POST',
       headers: buildHeaders(creds),
-      body: '{}',
+      body: claimBody,
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
@@ -257,7 +265,7 @@ export class HelperClient {
         const result = await this.pollOnce();
         if (this.runId !== myRunId) return;
         if (onEvent) onEvent(result);
-        if (result.status === 'unauthorized' || result.status === 'unpaired') {
+        if (result.status === 'unauthorized' || (result.status === 'unpaired' && !this.waitForPairing)) {
           this.stop();
           return;
         }

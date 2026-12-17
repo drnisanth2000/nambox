@@ -98,8 +98,11 @@ NAMBOX_ALLOWED_HOSTS=nambox.<your-domain>
 NAMBOX_TENANT_ID=<owner-lowercase-uuid>
 NAMBOX_RP_ID=nambox.<your-domain>
 NAMBOX_EXPECTED_ORIGIN=https://nambox.<your-domain>
+NAMBOX_GMAIL_ADDRESS=<owner-gmail-address>
 NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
 ```
+
+> `NAMBOX_GMAIL_ADDRESS` enables the background Gmail worker that carries out approved mail changes and sends. Leaving it unset disables outbound Gmail execution while keeping the web app usable.
 
 Validate the compose configuration without leaking secrets:
 

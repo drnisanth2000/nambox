@@ -13,7 +13,7 @@ import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
 import {
-  DeviceAuthError, readBearerToken, type DevicePairingService,
+  DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType,
 } from '../devices/index.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
@@ -589,8 +589,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!device) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
     }
-    await readJsonObject(c);
-    const job = await deps.devices.claimNextJob(device.id);
+    const body = await readJsonObject(c);
+    let actionTypes: HelperActionType[] | undefined;
+    if (body.action_types !== undefined) {
+      if (!Array.isArray(body.action_types) || !body.action_types.every((x): x is string => typeof x === 'string')) {
+        throw new DeviceAuthError(400, 'invalid_params', 'action_types must be an array of strings');
+      }
+      actionTypes = body.action_types as HelperActionType[];
+    }
+    const job = await deps.devices.claimNextJob(device.id, actionTypes);
     return c.json({ job });
   });
 

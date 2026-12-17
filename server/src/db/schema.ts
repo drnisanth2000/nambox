@@ -46,6 +46,7 @@ export const recordVersions = pgTable('record_versions', {
   createdBy: uuid('created_by'),
   source: text('source').notNull(),
   auditEventId: uuid('audit_event_id').notNull(),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const auditEvents = pgTable('audit_events', {
@@ -148,6 +149,7 @@ export const proposals = pgTable('proposals', {
   createdAt: timestamp('created_at', tz).notNull(),
   decidedAt: timestamp('decided_at', tz),
   ownerNote: text('owner_note'),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const proposalItems = pgTable('proposal_items', {
@@ -165,6 +167,7 @@ export const proposalItems = pgTable('proposal_items', {
   trashed: boolean('trashed').notNull(),
   contentHash: text('content_hash').notNull(),
   changes: jsonb('changes').notNull(),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const actionProposals = pgTable('action_proposals', {
@@ -184,6 +187,7 @@ export const actionProposals = pgTable('action_proposals', {
   outcome: text('outcome'),
   receipt: jsonb('receipt'),
   ownerNote: text('owner_note'),
+  erasedAt: timestamp('erased_at', tz),
 });
 
 export const idempotencyKeys = pgTable('idempotency_keys', {
@@ -217,6 +221,41 @@ export const setups = pgTable('setups', {
   workspaces: jsonb('workspaces').notNull(),
   pdfFolders: jsonb('pdf_folders').notNull(),
   updatedAt: timestamp('updated_at', tz).notNull(),
+});
+
+export const authPasskeys = pgTable('auth_passkeys', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  credentialId: text('credential_id').notNull(),
+  publicKey: bytea('public_key').notNull(),
+  counter: bigint('counter', { mode: 'number' }).notNull(),
+  transports: jsonb('transports').notNull(),
+  deviceName: text('device_name').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  lastUsedAt: timestamp('last_used_at', tz),
+  revokedAt: timestamp('revoked_at', tz),
+});
+
+export const authChallenges = pgTable('auth_challenges', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  kind: text('kind').notNull(),
+  challenge: text('challenge').notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  usedAt: timestamp('used_at', tz),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
+export const authSessions = pgTable('auth_sessions', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  passkeyId: uuid('passkey_id').notNull(),
+  tokenHash: text('token_hash').notNull(),
+  deviceName: text('device_name').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  lastSeenAt: timestamp('last_seen_at', tz).notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  revokedAt: timestamp('revoked_at', tz),
 });
 
 export const rules = pgTable('rules', {
@@ -277,4 +316,7 @@ export const ALL_TABLES = {
   'public.rules': rules,
   'public.rule_corrections': ruleCorrections,
   'public.suggestion_overrides': suggestionOverrides,
+  'public.auth_passkeys': authPasskeys,
+  'public.auth_challenges': authChallenges,
+  'public.auth_sessions': authSessions,
 } as const;

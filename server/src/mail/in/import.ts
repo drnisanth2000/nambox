@@ -11,7 +11,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import type { Json } from '../../db/canonical.js';
 import { changeRecord, createRecord, type Attachment, type VersionContent } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
-import type { FolderState, MailClient } from './client.js';
+import type { FolderState, MailClient, ObservedMail } from './client.js';
 import { parseMail, type ParsedMail } from './parse.js';
 
 export type GateVerdict = 'ordinary' | 'patient' | 'unsure';
@@ -55,6 +55,24 @@ interface ExistingMail {
   body: string;
   attachments: Attachment[];
   trashed: boolean;
+}
+
+/** Where a mail is, as NamBox last saw it in Gmail (B2 keeps this up to date). */
+export type MailLocation = 'in_folder' | 'archived' | 'trash' | 'gone';
+
+export interface GmailState {
+  read: boolean;
+  starred: boolean;
+  /** Left out for held mail: a label may carry a patient's name. */
+  labels?: string[];
+  location: MailLocation;
+}
+
+/** The state to store: held mail keeps no labels. */
+export function stateOf(seen: Omit<ObservedMail, 'uid' | 'gmailId'>, location: MailLocation, held: boolean): GmailState {
+  return held
+    ? { read: seen.read, starred: seen.starred, location }
+    : { read: seen.read, starred: seen.starred, labels: [...seen.labels].sort(), location };
 }
 
 export class MailImporter {
@@ -124,7 +142,7 @@ export class MailImporter {
           fetchedUids.add(fetched.uid);
           const at: Location = { folder: this.folder, uid: fetched.uid, uid_validity: folder.state.uidValidity };
           try {
-            report[await this.importOne(fetched.source, at)] += 1;
+            report[await this.importOne(fetched, at)] += 1;
             onUid?.(fetched.uid, true);
           } catch {
             report.failed += 1; // no detail: an error here may quote the mail
@@ -144,8 +162,8 @@ export class MailImporter {
     return report;
   }
 
-  private async importOne(source: Buffer, at: Location): Promise<'imported' | 'alreadyHad' | 'held'> {
-    const mail = await parseMail(source);
+  private async importOne(fetched: FetchedMailLike, at: Location): Promise<'imported' | 'alreadyHad' | 'held'> {
+    const mail = await parseMail(fetched.source);
     let verdict: GateVerdict;
     try {
       verdict = await this.o.gate(mail);
@@ -160,11 +178,16 @@ export class MailImporter {
       if (existing) {
         const prev = existing.fields.gmail as { folder?: string; uid?: number; uid_validity?: string } | undefined;
         if (!prev || prev.folder !== at.folder || prev.uid !== at.uid || prev.uid_validity !== at.uid_validity) {
+          const keepHeld = held || typeof existing.fields.held === 'string';
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
             content: {
-              fields: { ...existing.fields, gmail: gmail(mail, at) },
+              fields: {
+                ...existing.fields,
+                gmail: gmail(mail, at, fetched.gmailId),
+                gmail_state: stateOf(fetched, 'in_folder', keepHeld) as unknown as Json,
+              },
               body: existing.body,
               attachments: existing.attachments,
               trashed: existing.trashed,
@@ -178,7 +201,7 @@ export class MailImporter {
       }
       await createRecord(tx, this.o.tenantId, {
         kind: 'mail',
-        content: held ? heldContent(mail, at, verdict) : mailContent(mail, at),
+        content: held ? heldContent(mail, at, fetched, verdict) : mailContent(mail, at, fetched),
         actor: IMPORTER,
         source: 'import',
         action: 'mail.import',
@@ -272,11 +295,14 @@ export class MailImporter {
   }
 }
 
-function gmail(mail: ParsedMail, at: Location): Json {
-  return { message_key: mail.messageKey, folder: at.folder, uid: at.uid, uid_validity: at.uid_validity };
+type FetchedMailLike = Omit<ObservedMail, 'uid'> & { source: Buffer };
+
+function gmail(mail: ParsedMail, at: Location, gmailId: string | null): Json {
+  return { message_key: mail.messageKey, gmail_id: gmailId, folder: at.folder, uid: at.uid,
+    uid_validity: at.uid_validity };
 }
 
-function mailContent(mail: ParsedMail, at: Location): VersionContent {
+function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): VersionContent {
   return {
     fields: {
       title: mail.subject || '(no subject)',
@@ -285,7 +311,8 @@ function mailContent(mail: ParsedMail, at: Location): VersionContent {
       sent_at: mail.sentAt,
       attachments: mail.attachments.map((a) => ({ name: a.name, size: a.size, type: a.type })),
       workspace_tags: [],
-      gmail: gmail(mail, at),
+      gmail: gmail(mail, at, seen.gmailId),
+      gmail_state: stateOf(seen, 'in_folder', false) as unknown as Json,
     },
     body: mail.text,
     // Stored files only; an attachment is a name in `fields` until it is filed.
@@ -294,12 +321,13 @@ function mailContent(mail: ParsedMail, at: Location): VersionContent {
   };
 }
 
-function heldContent(mail: ParsedMail, at: Location, verdict: GateVerdict): VersionContent {
+function heldContent(mail: ParsedMail, at: Location, seen: FetchedMailLike, verdict: GateVerdict): VersionContent {
   return {
     fields: {
       title: 'Held: possible patient mail',
       held: verdict === 'patient' ? 'patient' : 'unsure',
-      gmail: gmail(mail, at),
+      gmail: gmail(mail, at, seen.gmailId),
+      gmail_state: stateOf(seen, 'in_folder', true) as unknown as Json,
     },
     body: '',
     attachments: [],

@@ -45,6 +45,10 @@ export interface EnrollMailInput {
   arrivedAt: Date;
   rulesChoice: MailChoice;
   aiChoice: MailChoice;
+  /** Stable structural shape identifier (defaults to a generated UUID when omitted). */
+  shapeId?: string;
+  /** True when no active SOP/rule matched this mail shape (defaults to false). */
+  novelShape?: boolean;
   model?: string;
   promptTokens?: number;
   completionTokens?: number;
@@ -69,6 +73,7 @@ interface EntryFields {
   arrived_at: string;
   decided_at: string | null;
   outcome: StudyOutcome | null;
+  chosen?: MailChoice;
   rules_event_id: string;
   ai_event_id: string;
 }
@@ -93,9 +98,21 @@ export interface StudyServiceOptions {
 }
 
 function addMonthsUtc(base: Date, months: number): Date {
-  const d = new Date(base.getTime());
-  d.setUTCMonth(d.getUTCMonth() + months);
-  return d;
+  const year = base.getUTCFullYear();
+  const month = base.getUTCMonth() + months;
+  const targetYear = year + Math.floor(month / 12);
+  const targetMonth = ((month % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  const day = Math.min(base.getUTCDate(), lastDay);
+  return new Date(Date.UTC(
+    targetYear,
+    targetMonth,
+    day,
+    base.getUTCHours(),
+    base.getUTCMinutes(),
+    base.getUTCSeconds(),
+    base.getUTCMilliseconds(),
+  ));
 }
 
 export class StudyService {
@@ -142,7 +159,7 @@ export class StudyService {
       // Decision 220: patient mail is never counted toward the 1,000 and writes no telemetry row.
       return { mail_id: input.mailId, in_study: false, blind: false, decided: false, proposals: null, outcome: null };
     }
-    if (input.arrivedAt.getTime() < this.studyStart.getTime() || input.arrivedAt.getTime() >= this.studyEnd.getTime()) {
+    if (!this.isWindowOpen(input.arrivedAt, 0)) {
       return { mail_id: input.mailId, in_study: false, blind: false, decided: false, proposals: null, outcome: null };
     }
     const rulesChoice = validateAndNormalizeChoice(input.rulesChoice);
@@ -155,14 +172,15 @@ export class StudyService {
 
       const [countRow] = await tx<{ n: number }[]>`
         SELECT count(*)::int AS n FROM records WHERE kind = ${ENTRY_KIND}`;
-      if ((countRow?.n ?? 0) >= this.maxMails) {
+      if (!this.isWindowOpen(input.arrivedAt, countRow?.n ?? 0)) {
         return { mail_id: input.mailId, in_study: false, blind: false, decided: false, proposals: null, outcome: null };
       }
 
       const slot = assignStudySlot(this.rng);
       const rulesEventId = uuidv7();
       const aiEventId = uuidv7();
-      const shapeId = uuidv7();
+      const shapeId = input.shapeId && UUID.test(input.shapeId) ? input.shapeId : uuidv7();
+      const novelShape = input.novelShape ?? false;
       const arm = slot.blind
         ? 'blind_holdout'
         : (slot.rulesOnLeft ? 'side_by_side_rules_left' : 'side_by_side_ai_left');
@@ -183,7 +201,7 @@ export class StudyService {
            cost_micros, shape_id, novel_shape, arm, seed_version, phi)
         VALUES
           (${rulesEventId}, ${this.o.tenantId}, ${objectId}, 1, ${input.arrivedAt}, 'gmail', 'inbox',
-           'rule', 'resolved', 0, ${shapeId}, false, ${arm}, ${this.seedVersion}, false)`;
+           'rule', 'resolved', 0, ${shapeId}, ${novelShape}, ${arm}, ${this.seedVersion}, false)`;
       await tx`
         INSERT INTO telemetry.engine_events
           (event_id, tenant_id, object_id, attempt_seq, arrived_at, channel, box, engine, outcome,
@@ -191,7 +209,7 @@ export class StudyService {
         VALUES
           (${aiEventId}, ${this.o.tenantId}, ${objectId}, 2, ${input.arrivedAt}, 'gmail', 'inbox',
            'llm', 'resolved', ${input.model ?? 'candidate-model'}, ${input.promptTokens ?? 0},
-           ${input.completionTokens ?? 0}, ${input.costMicros ?? 0}, ${shapeId}, false,
+           ${input.completionTokens ?? 0}, ${input.costMicros ?? 0}, ${shapeId}, ${novelShape},
            ${arm}, ${this.seedVersion}, false)`;
 
       const fields: EntryFields = {
@@ -267,6 +285,7 @@ export class StudyService {
           ...row.fields,
           decided_at: decidedAt.toISOString(),
           outcome: studyOutcome,
+          chosen: normalized,
         };
         await changeRecord(tx, this.o.tenantId, {
           recordId: row.record_id,
@@ -341,17 +360,31 @@ export class StudyService {
   }
 
   private async loadByMailId(tx: TransactionSql, mailId: string, forUpdate = false): Promise<EntryRow | undefined> {
-    const [row] = forUpdate
-      ? await tx<EntryRow[]>`
-          SELECT r.id AS record_id, v.id AS version_id, v.fields
-          FROM records r JOIN record_versions v ON v.id = r.current_version_id
-          WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
-          FOR NO KEY UPDATE OF r`
-      : await tx<EntryRow[]>`
-          SELECT r.id AS record_id, v.id AS version_id, v.fields
-          FROM records r JOIN record_versions v ON v.id = r.current_version_id
-          WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
-          LIMIT 1`;
+    if (forUpdate) {
+      // Lock the record row first (without joining current_version_id) so a concurrent decide()
+      // advancing current_version_id still resolves the record and hits 409 instead of 404.
+      const [locked] = await tx<{ id: string; current_version_id: string }[]>`
+        SELECT r.id, r.current_version_id
+        FROM records r
+        WHERE r.kind = ${ENTRY_KIND}
+          AND EXISTS (
+            SELECT 1 FROM record_versions v
+            WHERE v.record_id = r.id AND v.fields->>'mail_id' = ${mailId}
+          )
+        LIMIT 1
+        FOR NO KEY UPDATE OF r`;
+      if (!locked) return undefined;
+      const [row] = await tx<EntryRow[]>`
+        SELECT ${locked.id}::uuid AS record_id, v.id AS version_id, v.fields
+        FROM record_versions v
+        WHERE v.id = ${locked.current_version_id}`;
+      return row;
+    }
+    const [row] = await tx<EntryRow[]>`
+      SELECT r.id AS record_id, v.id AS version_id, v.fields
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
+      LIMIT 1`;
     return row;
   }
 }
@@ -379,7 +412,10 @@ function validateAndNormalizeChoice(c: unknown): MailChoice {
 }
 
 function sameChoice(a: MailChoice, b: MailChoice): boolean {
-  return a.action === b.action && [...a.tags].sort().join('\u0000') === [...b.tags].sort().join('\u0000');
+  if (a.action !== b.action) return false;
+  const aTags = [...a.tags].sort();
+  const bTags = [...b.tags].sort();
+  return aTags.length === bTags.length && aTags.every((t, i) => t === bTags[i]);
 }
 
 function toCard(f: EntryFields): StudyCard {

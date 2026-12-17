@@ -7,7 +7,7 @@
 import type { Codebook } from '../encode/encoder.js';
 
 /** Matches code-like tokens: PERSON_..., ORG_..., or spaced/hyphenated spellings like "org 1", "person 3". */
-const CODE_TOKEN = /(?<![A-Za-z0-9])(PERSON|ORG)([\s_-]+)([A-Z0-9]{1,12})(?![A-Za-z0-9])/gi;
+const CODE_TOKEN = /(?<![A-Za-z0-9])(PERSON|ORG)([\s_-]+)([A-Z0-9]+)(?![A-Za-z0-9])/gi;
 
 const DEFAULT_MAX_SPELLING_ENTRIES = 1000;
 
@@ -75,10 +75,11 @@ export function decodeText(
       const fromMem = byUpper.get(remembered);
       if (fromMem !== undefined) return fromMem;
     }
-    // Space-separated ordinary English (e.g. "person who", "org admin") with no digit in the
-    // suffix and no match in the codebook/memory is prose, not a hallucinated code.
+    // Space-separated ordinary English (e.g. "person who", "org admin") with no digit and not
+    // an all-caps code-like suffix (e.g. "PERSON ABCDE") is prose, not a hallucinated code.
     const isSpaceOnly = !sep.includes('_') && !sep.includes('-');
-    if (isSpaceOnly && !/\d/.test(suffix)) {
+    const looksLikeCapsCode = /^[A-Z]{4,}$/.test(suffix);
+    if (isSpaceOnly && !/\d/.test(suffix) && !looksLikeCapsCode) {
       return raw;
     }
     unmatched = canonical;

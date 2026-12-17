@@ -1,0 +1,160 @@
+# NamBox hosting runbook (F2 — Cloudflare Tunnel, Access, and Oracle Vault)
+
+This runbook sets up NamBox on the owner's Oracle Cloud **Arm64** server behind a **Cloudflare Tunnel** and **Cloudflare Access**, with the secrets master key read from **Oracle Cloud Vault** at start-up.
+
+> **Security rule:** Never put real passwords, tunnel tokens, `NAMBOX_SECRET_KEYS`, or real emails in git. `.env` stays untracked on the server; `NAMBOX_SECRET_KEYS` is fetched from Oracle Vault into memory at start-up and is never written to `.env`.
+
+---
+
+## 1. Prerequisites on the Oracle Arm64 server
+
+- Docker Engine + Docker Compose plugin (`docker compose version`)
+- Oracle Cloud CLI (`oci`) configured with **Instance Principal** (`oci --auth instance_principal iam region list`)
+- A Cloudflare account managing your domain (e.g. `example.com`)
+
+Verify your architecture is Arm64 (`aarch64` / `arm64`):
+
+```bash
+uname -m
+```
+
+---
+
+## 2. Build the `linux/arm64` images
+
+From the repository root on the server (or pull prebuilt `linux/arm64` images from your registry) — using direct `docker build` so image builds do not require `.env` or Vault secrets yet:
+
+```bash
+docker build -f deploy/Dockerfile -t nambox-server:local .
+docker build -f presidio/Dockerfile -t nambox-presidio:local presidio
+```
+
+Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-presidio`) are tested on `linux/arm64` in CI (`.github/workflows/checks.yml`).
+
+---
+
+## 3. Oracle Cloud Vault (encryption master key)
+
+1. In Oracle Cloud Console, create a **dedicated compartment** (containing only the NamBox secret so IAM cannot read unrelated secrets), a **Vault**, and a **Master Encryption Key** (AES-256).
+2. Generate a random 32-byte key locally or on the server (never commit it):
+   ```bash
+   echo "1:$(openssl rand -base64 32)"
+   ```
+3. Store that `1:<base64>` string as a **Secret** in Oracle Vault, and copy its **Secret OCID** (`ocid1.vaultsecret...`).
+4. Create an IAM **Dynamic Group** matching your Arm64 compute instance, and add a policy scoped to that dedicated NamBox compartment:
+   ```text
+   Allow dynamic-group <your-dynamic-group> to read secret-family in compartment <nambox-secrets-compartment>
+   ```
+5. Verify Instance Principal access from the server (prints nothing sensitive when piped to `wc -c`):
+   ```bash
+   oci secrets secret-bundle get \
+     --auth instance_principal \
+     --secret-id "<ocid1.vaultsecret...>" \
+     --query 'data."secret-bundle-content".content' \
+     --raw-output | base64 -d | wc -c
+   ```
+
+---
+
+## 4. Cloudflare Tunnel and Access
+
+### 4a. Create the tunnel
+1. In **Cloudflare Zero Trust → Networks → Tunnels**, create a tunnel named `nambox`.
+2. Copy the **Tunnel Token** (`eyJ...`) for `.env` (`CLOUDFLARE_TUNNEL_TOKEN`).
+3. Add a **Public Hostname** route on the tunnel:
+   - **Subdomain / Domain:** `nambox.<your-domain>`
+   - **Service:** `http://nambox:3000` (reachable over the internal `nambox_edge` Docker network — no host ports are published).
+
+### 4b. Protect the web app (Cloudflare Access)
+1. In **Cloudflare Zero Trust → Access → Applications**, create a **Self-hosted** application:
+   - **Application domain:** `nambox.<your-domain>`
+   - **Path:** leave blank (covers the whole app).
+   - **Policy:** `Allow` — Emails = `<your-login-email>` (or your configured IdP).
+2. Result: visiting `https://nambox.<your-domain>` requires **Cloudflare Access** first, and then NamBox's **passkey** login.
+
+### 4c. Protect the Mac helper endpoints (Service Token only)
+1. In **Cloudflare Zero Trust → Access → Service Auth → Service Tokens**, create a token named `nambox-mac-helper`.
+   - Save `CF-Access-Client-Id` and `CF-Access-Client-Secret` in the Mac app's Keychain (D2/D4).
+2. Create a second **Self-hosted** Access application for the helper path:
+   - **Application domain:** `nambox.<your-domain>`
+   - **Path:** `/api/v1/helper/*`
+   - **Policy:** `Service Auth` — Service Token = `nambox-mac-helper` (do **not** add an `Allow` email policy here).
+3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
+
+---
+
+## 5. Server `.env` and database bootstrap
+
+Create an untracked `.env` file alongside `deploy/compose.yml` (mode `0600`):
+
+```dotenv
+POSTGRES_DB=nambox
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=<strong-random-password>
+DATABASE_URL=postgres://nambox_app:<app-role-password>@postgres:5432/nambox
+CLOUDFLARE_TUNNEL_TOKEN=<tunnel-token-from-step-4a>
+NAMBOX_VAULT_SECRET_ID=<ocid1.vaultsecret...>
+NAMBOX_ALLOWED_HOSTS=nambox.<your-domain>
+NAMBOX_RP_ID=nambox.<your-domain>
+NAMBOX_EXPECTED_ORIGIN=https://nambox.<your-domain>
+```
+
+Validate the compose configuration without leaking secrets:
+
+```bash
+docker compose -f deploy/compose.yml config --no-interpolate
+```
+
+Start Postgres first (passing a placeholder for `NAMBOX_SECRET_KEYS`, which Postgres does not read, so database bootstrap and recovery do not depend on Vault):
+
+```bash
+NAMBOX_SECRET_KEYS=unused-for-postgres \
+  docker compose -f deploy/compose.yml up -d postgres
+```
+
+Before starting `nambox` for go-live (F4), run the database role bootstrap (`nambox_app` with no RLS bypass + `nambox_migrate`, `server/src/db/roles.ts`) and apply `server/drizzle/0000_*.sql`–`0007_*.sql` (`server/src/db/migrate.ts`) via the bootstrap CLI added in the pre-F4 production wiring PR.
+
+---
+
+## 6. Start NamBox with the Vault key
+
+Fetch `NAMBOX_SECRET_KEYS` from Oracle Vault into a shell variable (never written to `deploy/.env`; note that Docker Engine stores container `environment:` values in root-only `/var/lib/docker/containers/<id>/config.v2.json`):
+
+```bash
+set -euo pipefail
+set -a; source deploy/.env; set +a
+NAMBOX_SECRET_KEYS="$(oci secrets secret-bundle get \
+  --auth instance_principal \
+  --secret-id "${NAMBOX_VAULT_SECRET_ID:?missing NAMBOX_VAULT_SECRET_ID}" \
+  --query 'data."secret-bundle-content".content' \
+  --raw-output | base64 -d)"
+test -n "$NAMBOX_SECRET_KEYS"
+NAMBOX_SECRET_KEYS="$NAMBOX_SECRET_KEYS" \
+  docker compose -f deploy/compose.yml up -d nambox cloudflared
+```
+
+*(Note: F2 provides the container entrypoint, Arm64 builds, Compose stack, and Cloudflare/Vault runbook; full production service wiring of `AuthService`/`DevicePairingService`/`ServerApi` in `server/src/server.ts` lands in the pre-F4 wiring PR.)*
+
+---
+
+## 7. Verification checklist
+
+1. **Local health inside Docker (works immediately in F2):**
+   ```bash
+   docker compose -f deploy/compose.yml exec nambox \
+     node -e "fetch('http://127.0.0.1:3000/health').then(r => r.json()).then(console.log)"
+   ```
+2. **No host ports published (works immediately in F2):**
+   ```bash
+   docker compose -f deploy/compose.yml ps
+   ```
+   Confirm `PORTS` is empty for `postgres`, `nambox`, `presidio`, and `cloudflared`.
+3. **Cloudflare Access browser gate (and passkey login once pre-F4 wiring PR lands):** Open `https://nambox.<your-domain>` in a private window — confirm Cloudflare Access prompts before NamBox loads (and after the pre-F4 wiring PR, NamBox prompts for your passkey).
+4. **Helper endpoint isolation check (works immediately at Cloudflare edge):** Open `https://nambox.<your-domain>/api/v1/helper/jobs/claim` in a browser without the service token — confirm Cloudflare Access refuses the request.
+5. **Helper service token check (verifies Cloudflare edge pass-through; returns `401` from NamBox once pre-F4 wiring PR mounts `/api/v1/helper/*`):**
+   ```bash
+   curl -i -X POST -H "Content-Type: application/json" \
+     -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>" \
+     -d '{}' "https://nambox.<your-domain>/api/v1/helper/jobs/claim"
+   ```
+   Confirm Cloudflare Access lets the request through to NamBox.

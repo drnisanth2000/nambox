@@ -93,6 +93,7 @@ export class HelperClient {
         code: input.pairingCode,
         ...(input.deviceName !== undefined ? { device_name: input.deviceName } : {}),
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
@@ -137,6 +138,7 @@ export class HelperClient {
             ...(entry.receipt !== undefined ? { receipt: entry.receipt } : {}),
             ...(entry.errorMessage !== undefined ? { error: entry.errorMessage } : {}),
           }),
+          redirect: 'error',
           signal: AbortSignal.timeout(this.requestTimeoutMs),
         },
       );
@@ -199,6 +201,7 @@ export class HelperClient {
       method: 'POST',
       headers: buildHeaders(creds),
       body: claimBody,
+      redirect: 'error',
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 

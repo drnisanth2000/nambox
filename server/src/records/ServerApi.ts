@@ -804,7 +804,12 @@ export class ServerApi implements NamBoxApi {
       } else {
         let cleanupInvalidReason: string | null = null;
         if (a.action_type === 'file.cleanup') {
-          const folderRaw = typeof a.params.folder === 'string' ? a.params.folder.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '') : '';
+          const canonicalRel = (raw: string): string => raw
+            .replaceAll('\\', '/')
+            .split('/')
+            .filter((seg) => seg.length > 0 && seg !== '.')
+            .join('/');
+          const folderRaw = typeof a.params.folder === 'string' ? canonicalRel(a.params.folder) : '';
           const files = Array.isArray(a.params.files) ? a.params.files : [];
           if (!folderRaw || files.length === 0) {
             cleanupInvalidReason = 'file.cleanup proposal must list at least one filed file';
@@ -812,25 +817,27 @@ export class ServerApi implements NamBoxApi {
             const SHA256_HEX = /^[0-9a-f]{64}$/i;
             for (const entry of files) {
               const item = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : null;
-              const relFile = typeof item?.path === 'string' ? item.path.replaceAll('\\', '/').replace(/^\/+/, '') : '';
-              const filedById = typeof item?.filed_by_action_id === 'string' ? item.filed_by_action_id : '';
+              const relFile = typeof item?.path === 'string' ? canonicalRel(item.path) : '';
+              const filedById = typeof item?.filed_by_action_id === 'string'
+                ? item.filed_by_action_id.trim().toLowerCase()
+                : '';
               const sha256 = typeof item?.sha256 === 'string' ? item.sha256 : '';
               if (!relFile || !isUuid(filedById) || !SHA256_HEX.test(sha256)) {
                 cleanupInvalidReason = 'cleanup file is missing a valid filed_by_action_id or sha256';
                 break;
               }
               const expectedPath = `${folderRaw}/${relFile}`;
-              const [backed] = await tx<{ id: string }[]>`
-                SELECT hj.id
+              const rows = await tx<{ receipt_path: string | null }[]>`
+                SELECT hj.receipt ->> 'path' AS receipt_path
                   FROM helper_jobs hj
                  WHERE hj.action_proposal_id = ${filedById}::uuid
                    AND hj.action_type = 'pdf.file'
                    AND hj.state = 'succeeded'
                    AND hj.receipt ->> 'saved' = 'true'
                    AND lower(coalesce(hj.receipt ->> 'sha256', '')) = ${sha256.toLowerCase()}
-                   AND hj.receipt ->> 'path' = ${expectedPath}
-                 LIMIT 1
+                 LIMIT 5
               `;
+              const backed = rows.some((r) => typeof r.receipt_path === 'string' && canonicalRel(r.receipt_path) === expectedPath);
               if (!backed) {
                 cleanupInvalidReason = 'cleanup file is not backed by a committed pdf.file receipt';
                 break;

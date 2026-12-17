@@ -240,6 +240,10 @@ export class MailActionRunner {
           draftSaved = await this.o.writer.saveDraft!(prep.draft);
         }
       } catch (e) {
+        if (e instanceof GmailRefused && e.code === 'unreachable' && prep.a.action_type === 'mail.delete_forever') {
+          // Leave unsettled so the next worker tick retries and reconciles idempotently.
+          return null;
+        }
         if (e instanceof GmailRefused || e instanceof SmtpRefused) {
           error = e.message;
         } else {

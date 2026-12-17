@@ -1,6 +1,5 @@
 // CLI to store an operator secret (such as gmail_app_password) in NamBox's sealed SecretStore
 // by reading the secret value from stdin so it never appears in process argv, tracked files, or logs.
-import { createInterface } from 'node:readline';
 import postgres from 'postgres';
 import { keyringFromEnv, SecretStore } from '../secrets/index.js';
 
@@ -8,12 +7,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALLOWED_NAME = /^[a-z0-9_.-]{1,64}$/;
 
 async function readStdinSecret(): Promise<string> {
-  const chunks: string[] = [];
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of rl) {
-    chunks.push(line);
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
   }
-  return chunks.join('\n').trim();
+  return Buffer.concat(chunks).toString('utf8').replace(/\r?\n$/, '');
 }
 
 async function main(): Promise<void> {

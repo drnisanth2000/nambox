@@ -1,5 +1,5 @@
 // Mac helper attachment downloader (authenticated via origin-bound Keychain credentials)
-// and local password-PDF unlocker backed by `qpdf` (password passed via 0600 file, never argv).
+// and local password-PDF unlocker backed by `qpdf` (password piped via stdin, never argv or disk).
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -11,10 +11,40 @@ import { loadHelperCredentials } from './keychain.js';
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const DEFAULT_QPDF_PATHS = ['/opt/homebrew/bin/qpdf', '/usr/local/bin/qpdf', '/usr/bin/qpdf'];
 
+async function readBoundedBody(res, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error('Downloaded attachment exceeds maximum allowed size');
+    }
+    return buf;
+  }
+  const reader = res.body.getReader();
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Downloaded attachment exceeds maximum allowed size');
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Creates a `fetchAttachment(params, job)` adapter for `createHelperRuntime` that downloads
  * the approved PDF bytes from `GET /api/v1/helper/jobs/:id/attachment` using origin-bound
- * Keychain credentials, `X-NamBox-Claim-Id`, and `redirect: 'error'`.
+ * Keychain credentials, `X-NamBox-Claim-Id`, `redirect: 'error'`, and streaming size enforcement.
  *
  * @param {{
  *   serverUrl: string,
@@ -66,17 +96,15 @@ export function createAttachmentFetcher(opts) {
       },
     );
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       throw new Error(`Attachment download failed with HTTP ${res.status}`);
     }
     const contentLength = Number(res.headers?.get?.('content-length') ?? '0');
     if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
       throw new Error('Downloaded attachment exceeds maximum allowed size');
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength > maxBytes) {
-      throw new Error('Downloaded attachment exceeds maximum allowed size');
-    }
-    return buf;
+    return readBoundedBody(res, maxBytes);
   };
 }
 
@@ -92,18 +120,20 @@ function resolveQpdfBinary(explicitBin) {
 
 /**
  * Creates a local `unlockPdf(encryptedBytes, password)` adapter using `qpdf`.
- * The password is written to a 0600 file inside a 0700 temp directory and passed via
- * `--password-file=...` so it never appears in process `argv` or error messages.
+ * The password is piped over stdin (`--password-file=-`) so it never touches disk, process
+ * `argv`, or error messages. Accepts qpdf exit code 0 (clean) and 3 (succeeded with warnings).
  *
  * @param {{
  *   qpdfBin?: string,
  *   spawnImpl?: typeof spawn,
  *   timeoutMs?: number,
+ *   maxBytes?: number,
  * }} [opts]
  */
 export function createQpdfUnlocker(opts = {}) {
   const spawnImpl = opts.spawnImpl ?? spawn;
   const timeoutMs = opts.timeoutMs ?? 15_000;
+  const maxBytes = opts.maxBytes ?? MAX_ATTACHMENT_BYTES;
 
   /**
    * @param {Buffer} encryptedBytes
@@ -123,28 +153,51 @@ export function createQpdfUnlocker(opts = {}) {
     try {
       await fs.chmod(tmpDir, 0o700);
       const inFile = path.join(tmpDir, 'in.pdf');
-      const passFile = path.join(tmpDir, 'pass.txt');
       const outFile = path.join(tmpDir, 'out.pdf');
 
       await fs.writeFile(inFile, encryptedBytes, { mode: 0o600 });
-      await fs.writeFile(passFile, password, { mode: 0o600, encoding: 'utf8' });
 
       await new Promise((resolve, reject) => {
         let settled = false;
-        const finishResolve = () => { if (!settled) { settled = true; clearTimeout(timer); resolve(undefined); } };
-        const finishReject = (err) => { if (!settled) { settled = true; clearTimeout(timer); reject(err); } };
+        let timedOut = false;
+        let killGraceTimer = null;
+        const finishResolve = () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            if (killGraceTimer) clearTimeout(killGraceTimer);
+            resolve(undefined);
+          }
+        };
+        const finishReject = (err) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            if (killGraceTimer) clearTimeout(killGraceTimer);
+            reject(err);
+          }
+        };
 
-        const child = spawnImpl(qpdfBin, [`--password-file=${passFile}`, '--decrypt', inFile, outFile], {
-          stdio: ['ignore', 'ignore', 'ignore'],
+        const child = spawnImpl(qpdfBin, ['--password-file=-', '--decrypt', '--', inFile, outFile], {
+          stdio: ['pipe', 'ignore', 'ignore'],
         });
         const timer = setTimeout(() => {
+          timedOut = true;
           try { child.kill('SIGKILL'); } catch { /* ignore */ }
-          finishReject(new Error('PDF unlock timed out'));
+          // Wait briefly for child to exit before releasing finally cleanup.
+          killGraceTimer = setTimeout(() => finishReject(new Error('PDF unlock timed out')), 250);
         }, timeoutMs);
+
+        if (child.stdin) {
+          child.stdin.on('error', () => {});
+          child.stdin.end(password, 'utf8');
+        }
 
         child.on('error', () => finishReject(new Error('Could not run qpdf to unlock PDF')));
         child.on('close', (code) => {
-          if (code === 0) {
+          if (timedOut) {
+            finishReject(new Error('PDF unlock timed out'));
+          } else if (code === 0 || code === 3) {
             finishResolve();
           } else {
             // Never propagate qpdf stderr (may contain PDF metadata or password hints).
@@ -153,9 +206,13 @@ export function createQpdfUnlocker(opts = {}) {
         });
       });
 
+      const st = await fs.stat(outFile);
+      if (st.size > maxBytes) {
+        throw new Error('Unlocked PDF exceeds maximum allowed size');
+      }
       return await fs.readFile(outFile);
     } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true });
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
   };
 }

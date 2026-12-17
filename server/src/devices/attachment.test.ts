@@ -151,5 +151,18 @@ describe('GET /api/v1/helper/jobs/:id/attachment', () => {
       },
     });
     expect(corruptRes.status).toBe(502);
+
+    // Turning the kill switch ON blocks attachment downloads even mid-lease -> 409 kill_switch.
+    returnCorrupt = false;
+    await records.setKillSwitch(true, 'att-test-ks-on');
+    const ksRes = await app.request(`/api/v1/helper/jobs/${job.id}/attachment`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'CF-Access-Client-Id': 'cf-id-ok',
+        'CF-Access-Client-Secret': 'cf-secret-ok',
+        'X-NamBox-Claim-Id': job.claim_id,
+      },
+    });
+    expect(ksRes.status).toBe(409);
   });
 });

@@ -16,6 +16,7 @@ import {
 import {
   DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
+import { AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from '../mail/in/index.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
@@ -630,16 +631,31 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(mailId) || !/^[0-9a-f]{64}$/.test(attachmentHash)) {
       throw new DeviceAuthError(400, 'invalid_params', 'Claimed pdf.file job is missing a valid mail_id or attachment_hash');
     }
-    const fetched = await deps.fetchJobAttachment({ job, mailId, attachmentHash });
+    let fetched: Buffer | Uint8Array | null;
+    try {
+      fetched = await deps.fetchJobAttachment({ job, mailId, attachmentHash });
+    } catch (err) {
+      if (err instanceof AttachmentTooLargeError) {
+        return c.json({ code: 'payload_too_large', message: 'Attachment exceeds the 25 MiB limit' }, 413);
+      }
+      throw err;
+    }
     if (!fetched) {
       return c.json({ code: 'not_found', message: 'Attachment not found for this job' }, 404);
     }
     const bytes = Buffer.isBuffer(fetched) ? fetched : Buffer.from(fetched);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      return c.json({ code: 'payload_too_large', message: 'Attachment exceeds the 25 MiB limit' }, 413);
+    }
     const actualHash = createHash('sha256').update(bytes).digest('hex');
     if (actualHash !== attachmentHash) {
       return c.json({ code: 'hash_mismatch', message: 'Attachment hash did not match the approved filing hash' }, 502);
     }
-    return new Response(new Uint8Array(bytes), {
+    // Revalidate device pairing, lease, and kill switch after the external fetch so a device
+    // revoked or kill-switched mid-download never receives PDF bytes.
+    await deps.devices.getClaimedJobForAttachment(device.id, c.req.param('id'), claimId);
+    const bodyView = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return new Response(bodyView, {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',

@@ -11,7 +11,6 @@ import {
   assertSafeRootDir,
   createAttachmentFetcher,
   createHelperRuntime,
-  createQpdfUnlocker,
   loadHelperCredentials,
 } from './helper/index.js';
 import { WEB_PREFERENCES, decideNavigation, decideRedirect, isLoginPage } from './policy.js';
@@ -21,6 +20,8 @@ const pairHtmlPath = path.join(here, 'pair.html');
 const pairHtmlUrl = pathToFileURL(pairHtmlPath).href;
 /** @type {import('./helper/client.js').HelperClient | null} */
 let helperRuntime = null;
+/** @type {BrowserWindow | null} */
+let mainWindow = null;
 /** @type {BrowserWindow | null} */
 let pairingWindow = null;
 
@@ -52,7 +53,6 @@ function ensureHelperStarted(appUrl) {
       rootDir: verifiedRoot,
       keychain,
       fetchAttachment: createAttachmentFetcher({ serverUrl: appUrl.origin, keychain }),
-      unlockPdf: createQpdfUnlocker(),
     });
     helperRuntime.start();
   } catch (err) {
@@ -62,14 +62,28 @@ function ensureHelperStarted(appUrl) {
   }
 }
 
+function refreshHelperFromConfig() {
+  const address = resolveAddress({ env: process.env, fileText: readSettings() });
+  if (address.ok) {
+    ensureHelperStarted(address.url);
+  }
+  return address;
+}
+
 function isPairingSender(event) {
-  const frameUrl = event?.senderFrame?.url;
-  return typeof frameUrl === 'string' && frameUrl === pairHtmlUrl;
+  return Boolean(
+    pairingWindow
+    && !pairingWindow.isDestroyed()
+    && event?.sender === pairingWindow.webContents
+    && event?.senderFrame === pairingWindow.webContents.mainFrame
+    && event.senderFrame.url === pairHtmlUrl,
+  );
 }
 
 function registerPairingIpc() {
   ipcMain.handle('nambox:pair-status', async (event) => {
     if (!isPairingSender(event)) throw new Error('Unauthorized pairing IPC sender');
+    refreshHelperFromConfig();
     if (!helperRuntime) {
       return { serverOrigin: null, paired: false };
     }
@@ -80,8 +94,12 @@ function registerPairingIpc() {
 
   ipcMain.handle('nambox:pair-submit', async (event, rawInput) => {
     if (!isPairingSender(event)) throw new Error('Unauthorized pairing IPC sender');
-    if (!helperRuntime) {
+    const address = refreshHelperFromConfig();
+    if (!address.ok) {
       throw new Error('NamBox server address is not configured yet');
+    }
+    if (!helperRuntime) {
+      throw new Error('NamBox helper could not start; check NAMBOX_FILING_ROOT');
     }
     const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
     const pairingCode = typeof input.pairingCode === 'string' ? input.pairingCode.trim() : '';
@@ -97,6 +115,9 @@ function registerPairingIpc() {
     const cfClientSecret = typeof input.cfClientSecret === 'string' && input.cfClientSecret.trim().length > 0
       ? input.cfClientSecret.trim()
       : null;
+    if (Boolean(cfClientId) !== Boolean(cfClientSecret)) {
+      throw new Error('Cloudflare Access Client ID and Secret must be provided together');
+    }
 
     const { device } = await helperRuntime.pair({
       pairingCode,
@@ -110,6 +131,7 @@ function registerPairingIpc() {
 }
 
 function openPairingWindow() {
+  refreshHelperFromConfig();
   if (pairingWindow && !pairingWindow.isDestroyed()) {
     pairingWindow.focus();
     return;
@@ -127,6 +149,7 @@ function openPairingWindow() {
     },
   });
   pairingWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  pairingWindow.webContents.on('will-redirect', (event) => event.preventDefault());
   pairingWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   pairingWindow.on('closed', () => { pairingWindow = null; });
   pairingWindow.loadFile(pairHtmlPath);
@@ -160,6 +183,10 @@ function openWindow() {
     minHeight: 520,
     title: 'NamBox',
     webPreferences: { ...WEB_PREFERENCES },
+  });
+  mainWindow = win;
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = null;
   });
 
   const address = resolveAddress({ env: process.env, fileText: readSettings() });
@@ -218,7 +245,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    const [win] = BrowserWindow.getAllWindows();
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : BrowserWindow.getAllWindows()[0];
     if (win) {
       if (win.isMinimized()) win.restore();
       win.focus();
@@ -234,7 +261,7 @@ if (!app.requestSingleInstanceLock()) {
     installAppMenu();
     openWindow();
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) openWindow();
+      if (!mainWindow || mainWindow.isDestroyed()) openWindow();
     });
   });
 

@@ -233,7 +233,9 @@ export function createPdfFilingHandler(deps) {
     }
     const params = job.params ?? {};
     const approvedFolder = normalizeFilingFolder(params.folder);
-    const expectedSourceHash = typeof params.attachment_hash === 'string' ? params.attachment_hash : '';
+    const expectedSourceHash = typeof params.attachment_hash === 'string'
+      ? params.attachment_hash.trim().toLowerCase()
+      : '';
     if (!expectedSourceHash) {
       return {
         ok: false,

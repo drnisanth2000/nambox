@@ -65,7 +65,8 @@ export class DeviceAuthError extends Error {
     | 'invalid_params'
     | 'not_found'
     | 'job_not_claimed'
-    | 'not_approved';
+    | 'not_approved'
+    | 'kill_switch';
 
   constructor(
     status: 400 | 401 | 404 | 409,
@@ -75,7 +76,8 @@ export class DeviceAuthError extends Error {
       | 'invalid_params'
       | 'not_found'
       | 'job_not_claimed'
-      | 'not_approved',
+      | 'not_approved'
+      | 'kill_switch',
     message: string,
   ) {
     super(message);
@@ -655,11 +657,20 @@ export class DevicePairingService {
     }
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR SHARE`;
+
       const [device] = await tx<{ id: string }[]>`
         SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL FOR SHARE
       `;
       if (!device) {
         throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is no longer paired');
+      }
+
+      const [ks] = await tx<{ is_on: boolean }[]>`
+        SELECT is_on FROM kill_switches WHERE tenant_id = ${this.tenantId}
+      `;
+      if (ks?.is_on === true) {
+        throw new DeviceAuthError(409, 'kill_switch', 'The kill switch is on');
       }
 
       const now = this.now();

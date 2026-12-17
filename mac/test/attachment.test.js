@@ -61,42 +61,53 @@ test('createAttachmentFetcher sends origin-bound credentials, X-NamBox-Claim-Id,
   );
   assert.equal(calls.length, 1);
 
-  // Enforces maxBytes cap.
-  const tinyFetcher = createAttachmentFetcher({
+  // Enforces maxBytes cap even on chunked responses without Content-Length.
+  const chunkedFetcher = createAttachmentFetcher({
     serverUrl: 'https://nambox.example.test',
     keychain,
-    fetchImpl,
     maxBytes: 8,
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3, 4, 5]));
+        controller.enqueue(new Uint8Array([6, 7, 8, 9, 10]));
+        controller.close();
+      },
+    }), { status: 200 }),
   });
   await assert.rejects(
-    () => tinyFetcher({}, { id: 'job-123', claim_id: '0190e000-0000-7000-8000-000000000001' }),
+    () => chunkedFetcher({}, { id: 'job-123', claim_id: '0190e000-0000-7000-8000-000000000001' }),
     /maximum allowed size/,
   );
 });
 
-test('createQpdfUnlocker passes password via 0600 file (never argv), returns unlocked bytes, and cleans up temp dir', async () => {
+test('createQpdfUnlocker pipes password over stdin (never argv or disk), accepts exit 0/3, and cleans up temp dir', async () => {
   const encrypted = Buffer.from('%PDF-1.4\nENCRYPTED\n%%EOF');
   const unlocked = Buffer.from('%PDF-1.4\nUNLOCKED\n%%EOF');
   let capturedArgs = [];
-  let capturedPassDir = '';
+  let capturedStdin = '';
+  let capturedDir = '';
 
   const fakeSpawn = (_bin, args) => {
     capturedArgs = [...args];
     const child = new EventEmitter();
     child.kill = () => {};
+    const stdinChunks = [];
+    child.stdin = new EventEmitter();
+    child.stdin.end = (chunk) => {
+      if (chunk !== undefined) stdinChunks.push(String(chunk));
+      capturedStdin = stdinChunks.join('');
+    };
     queueMicrotask(async () => {
       try {
-        const passArg = args.find((a) => a.startsWith('--password-file='));
-        assert.ok(passArg, 'expected --password-file argument');
-        const passFile = passArg.slice('--password-file='.length);
-        capturedPassDir = path.dirname(passFile);
-        const passText = await fs.readFile(passFile, 'utf8');
-        assert.equal(passText, 'secret-pass-synthetic');
+        assert.ok(args.includes('--password-file=-'), 'expected --password-file=-');
+        assert.ok(args.includes('--'), 'expected -- separator');
         // Password must never appear anywhere in argv.
         assert.equal(args.join(' ').includes('secret-pass-synthetic'), false);
         const outFile = args[args.length - 1];
+        capturedDir = path.dirname(outFile);
         await fs.writeFile(outFile, unlocked);
-        child.emit('close', 0);
+        // Exit code 3 = qpdf succeeded with harmless PDF warnings.
+        child.emit('close', 3);
       } catch (err) {
         child.emit('error', err);
       }
@@ -107,10 +118,11 @@ test('createQpdfUnlocker passes password via 0600 file (never argv), returns unl
   const unlock = createQpdfUnlocker({ qpdfBin: '/usr/local/bin/qpdf', spawnImpl: fakeSpawn });
   const result = await unlock(encrypted, 'secret-pass-synthetic');
   assert.deepEqual(result, unlocked);
+  assert.equal(capturedStdin, 'secret-pass-synthetic');
   assert.ok(capturedArgs.includes('--decrypt'));
 
   // Temp directory must be removed after unlock completes.
-  await assert.rejects(() => fs.stat(capturedPassDir), /ENOENT/);
+  await assert.rejects(() => fs.stat(capturedDir), /ENOENT/);
 });
 
 test('createHelperRuntime with createAttachmentFetcher advertises pdf.file and files downloaded PDF end-to-end', async () => {
@@ -179,6 +191,81 @@ test('createHelperRuntime with createAttachmentFetcher advertises pdf.file and f
 
     await runtime.pollOnce();
     assert.deepEqual(claimBodies[0], { action_types: ['file.cleanup', 'pdf.file'] });
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].ok, true);
+    assert.equal(reports[0].receipt.sha256, pdfHash);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createHelperRuntime waits while Mac is offline (saves nothing) and files once back online', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-offline-'));
+  try {
+    const keychain = new InMemoryKeychain();
+    await saveHelperCredentials(keychain, {
+      serverOrigin: 'https://nambox.example.test',
+      deviceToken: 'dev-tok-offline',
+    });
+
+    const pdfBytes = Buffer.from('%PDF-1.4\n%offline-wait-synthetic\n%%EOF');
+    const pdfHash = sha256Hex(pdfBytes);
+
+    let offline = true;
+    let served = false;
+    /** @type {any[]} */
+    const reports = [];
+
+    const fetchImpl = async (url, init) => {
+      if (offline) throw new TypeError('fetch failed: offline');
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/helper/jobs/claim')) {
+        if (served) return new Response(JSON.stringify({ job: null }), { status: 200 });
+        served = true;
+        return new Response(JSON.stringify({
+          job: {
+            id: 'job-offline-1',
+            claim_id: '0190e000-0000-7000-8000-000000000055',
+            action_type: 'pdf.file',
+            params: {
+              folder: 'Clinic/Statements',
+              file_name: '2026-12-17_offline.pdf',
+              attachment_hash: pdfHash,
+              password_protected: false,
+            },
+          },
+        }), { status: 200 });
+      }
+      if (urlStr.endsWith('/api/v1/helper/jobs/job-offline-1/attachment')) {
+        return new Response(new Uint8Array(pdfBytes), { status: 200 });
+      }
+      if (urlStr.includes('/result')) {
+        reports.push(JSON.parse(String(init?.body ?? '{}')));
+        return new Response(JSON.stringify({ job: { state: 'succeeded' } }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const runtime = createHelperRuntime({
+      serverUrl: 'https://nambox.example.test',
+      rootDir: tmpRoot,
+      keychain,
+      fetchImpl,
+      fetchAttachment: createAttachmentFetcher({
+        serverUrl: 'https://nambox.example.test',
+        keychain,
+        fetchImpl,
+      }),
+    });
+
+    // While offline: poll throws network error, nothing is saved, no report sent.
+    await assert.rejects(() => runtime.pollOnce(), /offline/);
+    assert.equal(reports.length, 0);
+    assert.deepEqual(await fs.readdir(tmpRoot), []);
+
+    // Once online: job is claimed, downloaded, filed, and reported succeeded.
+    offline = false;
+    await runtime.pollOnce();
     assert.equal(reports.length, 1);
     assert.equal(reports[0].ok, true);
     assert.equal(reports[0].receipt.sha256, pdfHash);

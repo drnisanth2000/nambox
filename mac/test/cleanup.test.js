@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createFolderCleanupHandler } from '../src/helper/index.js';
+
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 test('folder clean-up removes only explicitly approved NamBox-filed files and leaves untouched files alone', async () => {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d5-'));
@@ -20,7 +23,7 @@ test('folder clean-up removes only explicitly approved NamBox-filed files and le
       action_type: 'file.cleanup',
       params: {
         folder: 'Clinic/Statements',
-        files: [{ path: '2025-03-31_old.pdf', filed_by_action_id: 'action-1' }],
+        files: [{ path: '2025-03-31_old.pdf', filed_by_action_id: 'action-1', sha256: sha256('old') }],
       },
     });
 
@@ -34,7 +37,7 @@ test('folder clean-up removes only explicitly approved NamBox-filed files and le
   }
 });
 
-test('folder clean-up validates upfront, refuses symlinks, and never silently appends .pdf', async () => {
+test('folder clean-up validates upfront, refuses symlinks, refuses replaced files (SHA-256 mismatch), and never silently appends .pdf', async () => {
   const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d5-bad-'));
   const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-d5-out-'));
   try {
@@ -45,6 +48,7 @@ test('folder clean-up validates upfront, refuses symlinks, and never silently ap
     await fs.symlink(outsideDir, path.join(rootDir, 'Clinic/LinkOut'));
 
     const handle = createFolderCleanupHandler({ rootDir });
+    const validHash = sha256('keep-on-partial-error');
 
     // Upfront validation: [valid, invalid] rejects AND leaves valid file untouched on disk!
     await assert.rejects(() => handle({
@@ -53,8 +57,8 @@ test('folder clean-up validates upfront, refuses symlinks, and never silently ap
       params: {
         folder: 'Clinic/Statements',
         files: [
-          { path: '2025-03-31_valid.pdf', filed_by_action_id: 'action-1' },
-          { path: '../outside.pdf', filed_by_action_id: 'action-2' },
+          { path: '2025-03-31_valid.pdf', filed_by_action_id: 'action-1', sha256: validHash },
+          { path: '../outside.pdf', filed_by_action_id: 'action-2', sha256: sha256('outside') },
         ],
       },
     }));
@@ -66,9 +70,20 @@ test('folder clean-up validates upfront, refuses symlinks, and never silently ap
       action_type: 'file.cleanup',
       params: {
         folder: 'Clinic/Statements',
-        files: [{ path: '2025-03-31_valid.pdf', filed_by_action_id: '' }],
+        files: [{ path: '2025-03-31_valid.pdf', filed_by_action_id: '', sha256: validHash }],
       },
     }));
+
+    // Replaced file (different bytes at same filename) -> rejected and file untouched!
+    await assert.rejects(() => handle({
+      id: 'job-replaced',
+      action_type: 'file.cleanup',
+      params: {
+        folder: 'Clinic/Statements',
+        files: [{ path: '2025-03-31_valid.pdf', filed_by_action_id: 'action-1', sha256: sha256('original-older-bytes') }],
+      },
+    }), /does not match/i);
+    assert.equal(await fs.readFile(path.join(dir, '2025-03-31_valid.pdf'), 'utf8'), 'keep-on-partial-error');
 
     // Symlink escape -> rejected and outside file untouched
     await assert.rejects(() => handle({
@@ -76,7 +91,7 @@ test('folder clean-up validates upfront, refuses symlinks, and never silently ap
       action_type: 'file.cleanup',
       params: {
         folder: 'Clinic/LinkOut',
-        files: [{ path: '2025-03-31_outside.pdf', filed_by_action_id: 'action-1' }],
+        files: [{ path: '2025-03-31_outside.pdf', filed_by_action_id: 'action-1', sha256: sha256('outside') }],
       },
     }));
     assert.equal(await fs.readFile(path.join(outsideDir, '2025-03-31_outside.pdf'), 'utf8'), 'outside');
@@ -87,7 +102,7 @@ test('folder clean-up validates upfront, refuses symlinks, and never silently ap
       action_type: 'file.cleanup',
       params: {
         folder: 'Clinic/Statements',
-        files: [{ path: '2025-03-31_valid', filed_by_action_id: 'action-1' }],
+        files: [{ path: '2025-03-31_valid', filed_by_action_id: 'action-1', sha256: validHash }],
       },
     });
     assert.deepEqual(noMutate.receipt.removed, []);

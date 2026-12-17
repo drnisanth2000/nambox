@@ -11,6 +11,7 @@ import type { ServerApi } from '../records/ServerApi.js';
 export interface CleanupCandidate {
   path: string;
   filed_by_action_id: string;
+  sha256: string;
   file_date: string;
   financial_year_start: number;
 }
@@ -28,6 +29,8 @@ export interface ProposeCleanupOptions {
   rule: FolderCleanupRule;
   /** Optional list of file paths currently present on disk; if omitted, all succeeded receipts in the folder are checked. */
   diskFiles?: readonly string[];
+  /** Optional map of normalized path -> current on-disk SHA-256 hex; mismatched files are treated as not filed by NamBox. */
+  diskFileHashes?: Readonly<Record<string, string>>;
   now?: Date;
   idempotencyKey: string;
 }
@@ -107,8 +110,9 @@ function normalizeAndValidateFolder(folder: string): string {
 
 /**
  * Finds older files in `rule.folder` that NamBox itself filed (confirmed by a succeeded
- * `pdf.file` helper job receipt that has not already been cleaned up) and creates ONE pending
- * `file.cleanup` action proposal listing every file by name. Returns `null` when nothing is eligible.
+ * `pdf.file` helper job receipt with a verified SHA-256 that has not already been cleaned up)
+ * and creates ONE pending `file.cleanup` action proposal listing every file by name and hash.
+ * Returns `null` when nothing is eligible.
  */
 export async function proposeFolderCleanup(
   opts: ProposeCleanupOptions,
@@ -119,29 +123,37 @@ export async function proposeFolderCleanup(
     throw new Error('keepFinancialYears must be 1 or 2');
   }
 
-  // Query ONLY files that NamBox itself filed and verified (succeeded pdf.file jobs)
-  // AND have not already been removed/reported missing by a later succeeded file.cleanup job.
+  // Query ONLY files that NamBox itself filed and verified (succeeded pdf.file jobs with a
+  // 64-hex SHA-256 receipt) AND have not already been removed/reported missing by a terminal
+  // file.cleanup job (succeeded OR partial-failure) that was explicitly authorized for that
+  // exact path and filing action_proposal_id.
   const filedRows = await withTenant(opts.sql, opts.tenantId, (tx) => tx<{
     action_proposal_id: string;
     saved_path: string;
+    saved_sha256: string;
   }[]>`
-    SELECT f.action_proposal_id, ltrim(replace(f.receipt->>'path', '\', '/'), '/') AS saved_path
+    SELECT f.action_proposal_id,
+           ltrim(replace(f.receipt->>'path', '\', '/'), '/') AS saved_path,
+           lower(f.receipt->>'sha256') AS saved_sha256
       FROM helper_jobs f
      WHERE f.action_type = 'pdf.file'
        AND f.state = 'succeeded'
        AND f.receipt->'saved' = 'true'::jsonb
        AND f.receipt->>'path' IS NOT NULL
+       AND lower(COALESCE(f.receipt->>'sha256', '')) ~ '^[0-9a-f]{64}$'
        AND NOT EXISTS (
          SELECT 1
            FROM helper_jobs c
           WHERE c.action_type = 'file.cleanup'
-            AND c.state = 'succeeded'
-            AND (
-              COALESCE(c.completed_at, c.created_at) > COALESCE(f.completed_at, f.created_at)
-              OR (
-                COALESCE(c.completed_at, c.created_at) = COALESCE(f.completed_at, f.created_at)
-                AND c.id > f.id
-              )
+            AND c.state IN ('succeeded', 'failed')
+            AND EXISTS (
+              SELECT 1
+                FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(c.params->'files') = 'array' THEN c.params->'files' ELSE '[]'::jsonb END
+                ) AS elem
+               WHERE ltrim(replace(COALESCE(c.params->>'folder', ''), '\', '/'), '/') || '/' || COALESCE(elem->>'path', '')
+                     = ltrim(replace(f.receipt->>'path', '\', '/'), '/')
+                 AND elem->>'filed_by_action_id' = f.action_proposal_id::text
             )
             AND (
               (jsonb_typeof(c.receipt->'removed') = 'array'
@@ -156,6 +168,14 @@ export async function proposeFolderCleanup(
   const diskSet = opts.diskFiles
     ? new Set(opts.diskFiles.map((p) => p.replaceAll('\\', '/').replace(/^\/+/, '')))
     : null;
+  const diskHashes = opts.diskFileHashes
+    ? new Map(
+      Object.entries(opts.diskFileHashes).map(([k, v]) => [
+        k.replaceAll('\\', '/').replace(/^\/+/, ''),
+        v.toLowerCase(),
+      ]),
+    )
+    : null;
 
   const folderPrefix = `${folder}/`;
   const seenPaths = new Set<string>();
@@ -168,6 +188,7 @@ export async function proposeFolderCleanup(
     const relative = savedPath.slice(folderPrefix.length);
     if (!relative || relative.includes('/')) continue;
     if (diskSet !== null && !diskSet.has(savedPath)) continue;
+    if (diskHashes !== null && diskHashes.get(savedPath) !== row.saved_sha256) continue;
     if (seenPaths.has(savedPath)) continue;
 
     const parsed = parseFileNameDate(relative);
@@ -178,6 +199,7 @@ export async function proposeFolderCleanup(
     candidates.push({
       path: relative,
       filed_by_action_id: row.action_proposal_id,
+      sha256: row.saved_sha256,
       file_date: parsed.iso,
       financial_year_start: indianFinancialYearStart(parsed.year, parsed.month),
     });

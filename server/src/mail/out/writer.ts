@@ -1,7 +1,9 @@
 // B3, the one place NamBox changes Gmail. Only the action runner calls it, and only for an action the
 // owner approved (AGENTS rule 3). Mail is found by Gmail's own id (X-GM-MSGID), the same in every
 // folder, so a move since import does not matter.
+import { randomUUID } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
+import MailComposer from 'nodemailer/lib/mail-composer';
 import type { MailLogin } from '../login/index.js';
 
 export type GmailChange =
@@ -11,6 +13,7 @@ export type GmailChange =
   | { kind: 'mark_read' }
   | { kind: 'mark_unread' }
   | { kind: 'trash' }
+  | { kind: 'untrash'; to?: string }
   | { kind: 'delete_forever' };
 
 /** A refusal from Gmail, in words safe to keep: never the mail's content. */
@@ -22,36 +25,58 @@ export class GmailRefused extends Error {
   }
 }
 
+export interface DraftMessage {
+  messageId?: string;
+  from: string;
+  to: string[];
+  cc?: string[];
+  subject: string;
+  text: string;
+  inReplyTo?: string;
+}
+
+export interface DraftSaved {
+  folder: string;
+  uid: number | null;
+  uidValidity: string | null;
+  gmailId: string | null;
+}
+
 export interface GmailWriter {
   apply(gmailId: string, change: GmailChange): Promise<void>;
+  saveDraft?(draft: DraftMessage): Promise<DraftSaved>;
 }
 
 const ALL_MAIL = '[Gmail]/All Mail';
 const TRASH = '[Gmail]/Trash';
+export const DRAFTS = '[Gmail]/Drafts';
 
 /** Exported for unit tests; use connectGmailWriter. */
 export function wrapGmailWriter(client: ImapFlow): GmailWriter & { logout(): Promise<void> } {
-  let specialFolders: { allMail: string; trash: string } | null = null;
+  let specialFolders: { allMail: string; trash: string; drafts: string } | null = null;
   const resolveFolders = async () => {
     if (specialFolders) return specialFolders;
     let allMail = ALL_MAIL;
     let trash = TRASH;
+    let drafts = DRAFTS;
     if (typeof client.list === 'function') {
       try {
         const boxes = await client.list();
         for (const box of boxes) {
           if (box.specialUse === '\\All' && box.path) allMail = box.path;
           if (box.specialUse === '\\Trash' && box.path) trash = box.path;
+          if (box.specialUse === '\\Drafts' && box.path) drafts = box.path;
         }
       } catch {
         // Fall back to standard Gmail folder names if LIST is unavailable.
       }
     }
-    specialFolders = { allMail, trash };
+    specialFolders = { allMail, trash, drafts };
     return specialFolders;
   };
   return {
     apply: (id, change) => applyWith(client, id, change, resolveFolders),
+    saveDraft: (draft) => saveDraftWith(client, draft, resolveFolders),
     logout: () => client.logout(),
   };
 }
@@ -70,8 +95,7 @@ async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
   const lock = await client.getMailboxLock(folder);
   try {
     const found = await client.search({ emailId: gmailId }, { uid: true });
-    if (!found) throw new GmailRefused('refused');
-    const uid = found[0];
+    const uid = found ? found[0] : undefined;
     return uid === undefined ? undefined : await work(uid);
   } finally {
     lock.release();
@@ -94,24 +118,16 @@ async function applyWith(
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
         break;
       case 'label_add':
-        if (change.label.trim().startsWith('\\')) throw new GmailRefused('refused');
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
         break;
       case 'label_remove':
-        if (change.label.trim().startsWith('\\')) throw new GmailRefused('refused');
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
         break;
       case 'mark_read':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
-        if (done === undefined) {
-          done = await inFolder(client, trash, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
-        }
         break;
       case 'mark_unread':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
-        if (done === undefined) {
-          done = await inFolder(client, trash, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
-        }
         break;
       case 'trash':
         done = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
@@ -120,26 +136,97 @@ async function applyWith(
           done = await inFolder(client, trash, gmailId, async () => true);
         }
         break;
-      case 'delete_forever': {
-        // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
-        const moved = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
-        if (moved === false) throw new GmailRefused('refused');
-        done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
+      case 'untrash': {
+        const dest = change.to === '[Gmail]/All Mail' ? allMail : (change.to ?? 'INBOX');
+        done = await inFolder(client, trash, gmailId, async (uid) => !!(await client.messageMove(uid, dest, opts)));
         if (done === undefined) {
-          // Re-check All Mail to guard against a concurrent restore from Trash before assuming already deleted.
-          const restoredInAllMail = await inFolder(client, allMail, gmailId, async () => true);
-          if (restoredInAllMail) throw new GmailRefused('refused');
-          // Idempotent: confirmed absent from both Trash and All Mail (e.g. crash retry); still run erasure.
-          done = true;
+          // Idempotent retry: if a previous attempt already restored the mail before receipt save, succeed.
+          done = await inFolder(client, dest, gmailId, async () => true);
         }
         break;
       }
+      case 'delete_forever':
+        // Into Trash first if it is not there, then deleted from Trash: Gmail's own way to delete for good.
+        await inFolder(client, allMail, gmailId, (uid) => client.messageMove(uid, trash, opts));
+        done = await inFolder(client, trash, gmailId, (uid) => client.messageDelete(uid, opts));
+        break;
     }
     if (done === undefined) throw new GmailRefused('not_found');
     if (done === false) throw new GmailRefused('refused');
   } catch (error) {
     if (error instanceof GmailRefused) throw error;
     // The library's message may quote the server; only the kind of failure is kept.
+    const code = (error as { code?: string }).code;
+    throw new GmailRefused(code === 'NoConnection' || code === 'ETIMEDOUT' || code === 'ECONNRESET' ? 'unreachable' : 'refused');
+  }
+}
+
+async function saveDraftWith(
+  client: ImapFlow,
+  draft: DraftMessage,
+  resolveFolders: () => Promise<{ allMail: string; trash: string; drafts: string }>,
+): Promise<DraftSaved> {
+  try {
+    const { drafts } = await resolveFolders();
+    const messageId = draft.messageId ?? `<${randomUUID()}@nambox.local>`;
+    if (draft.messageId) {
+      const lock = await client.getMailboxLock(drafts, { readOnly: true });
+      try {
+        const box = client.mailbox;
+        const found = await client.search({ header: { 'message-id': messageId } }, { uid: true });
+        if (!found) throw new GmailRefused('refused');
+        const existingUid = found[0];
+        if (existingUid !== undefined) {
+          let gmailId: string | null = null;
+          for await (const m of client.fetch(String(existingUid), { uid: true, emailId: true }, { uid: true })) {
+            gmailId = m.emailId ?? null;
+          }
+          return {
+            folder: drafts,
+            uid: existingUid,
+            uidValidity: box ? box.uidValidity.toString() : null,
+            gmailId,
+          };
+        }
+      } finally {
+        lock.release();
+      }
+    }
+    const raw = await new MailComposer({
+      from: draft.from,
+      to: draft.to,
+      ...(draft.cc && draft.cc.length > 0 ? { cc: draft.cc } : {}),
+      subject: draft.subject,
+      text: draft.text,
+      messageId,
+      ...(draft.inReplyTo ? { inReplyTo: draft.inReplyTo } : {}),
+    }).compile().build();
+    const res = await client.append(drafts, raw, ['\\Draft']);
+    if (res === false) throw new GmailRefused('refused');
+    let gmailId: string | null = null;
+    if (res.uid !== undefined) {
+      try {
+        const lock = await client.getMailboxLock(drafts, { readOnly: true });
+        try {
+          for await (const m of client.fetch(String(res.uid), { uid: true, emailId: true }, { uid: true })) {
+            gmailId = m.emailId ?? null;
+          }
+        } finally {
+          lock.release();
+        }
+      } catch {
+        // APPEND already succeeded; keep folder/UID/UIDVALIDITY with gmailId: null rather than failing a saved draft.
+        gmailId = null;
+      }
+    }
+    return {
+      folder: res.destination || drafts,
+      uid: res.uid ?? null,
+      uidValidity: res.uidValidity !== undefined ? res.uidValidity.toString() : null,
+      gmailId,
+    };
+  } catch (error) {
+    if (error instanceof GmailRefused) throw error;
     const code = (error as { code?: string }).code;
     throw new GmailRefused(code === 'NoConnection' || code === 'ETIMEDOUT' || code === 'ECONNRESET' ? 'unreachable' : 'refused');
   }

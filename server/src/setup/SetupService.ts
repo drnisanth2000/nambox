@@ -52,7 +52,7 @@ function validateSetupInput(raw: unknown): { input: SetupInput; names: string[] 
     workspaces.push({ name: item.name, addresses: [...item.addresses] });
   }
   const names = workspaces.map((w) => w.name.trim());
-  if (names.some((n) => n === '') || new Set(names).size !== names.length) {
+  if (names.some((n) => n === '') || new Set(names.map((n) => n.toLowerCase())).size !== names.length) {
     throw new ApiError(422, 'invalid_params', 'Each workspace needs its own name');
   }
   const pdf_folders: SetupState['pdf_folders'] = [];
@@ -129,9 +129,10 @@ export class SetupService {
   }
 
   private async _syncWorkspaceTags(tx: TransactionSql, names: string[]): Promise<void> {
-    // Share the per-tenant registry advisory lock with ServerApi.createProposal and editRecord
-    // so setup cannot retire a tag option while a concurrent proposal/edit validates against it.
+    // Share the per-tenant registry advisory lock with ServerApi.createProposal and editRecord,
+    // and serialize with concurrent tagMail / proposal writes that hold audit_heads.
     await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
+    await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
     const [row] = await tx<{ registry: Registry }[]>`SELECT registry FROM registries FOR UPDATE`;
     if (!row) return;
     const registry = structuredClone(row.registry);
@@ -162,7 +163,16 @@ export class SetupService {
     for (const r of usedInRecords) inUse.add(r.tag);
     for (const r of usedInPending) inUse.add(r.tag);
 
-    const keys = [...names, ...[...inUse].filter((t) => !names.includes(t))];
+    const seenLower = new Set(names.map((n) => n.toLowerCase()));
+    const retained: string[] = [];
+    for (const t of inUse) {
+      const lower = t.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        retained.push(t);
+      }
+    }
+    const keys = [...names, ...retained];
     def.options = keys.map((k, position) => ({ key: k, label: k, position }));
 
     await tx`

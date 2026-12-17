@@ -3,7 +3,12 @@
 // show that importing left every mail unread; it moves mail, archives, trashes and renumbers the way
 // Gmail does; and it can tell a waiting reader that something changed (IDLE).
 import type { FetchedMail, MailClient, ObservedMail, ReadOnlyFolder, Whereabouts } from '../client.js';
-import { GmailRefused, type GmailChange, type GmailWriter } from '../../out/writer.js';
+import {
+  DRAFTS, GmailRefused, type DraftMessage, type DraftSaved, type GmailChange, type GmailWriter,
+} from '../../out/writer.js';
+import {
+  messageKeyOf, SENT_FOLDER, SmtpRefused, type MailSender, type OutgoingMessage, type SentCopy,
+} from '../../out/send.js';
 
 interface StoredMail {
   uid: number;
@@ -24,16 +29,29 @@ interface Folder {
 export const TRASH = '[Gmail]/Trash';
 export const ALL_MAIL = '[Gmail]/All Mail';
 
-export class PretendMailbox implements MailClient, GmailWriter {
+export class PretendMailbox implements MailClient, GmailWriter, MailSender {
   private readonly folders = new Map<string, Folder>();
   private nextGmailId = 1;
+  private nextSentId = 1;
   private waiters: (() => void)[] = [];
   /** Every open, so a test can show the reader never asked for write access. */
   readonly opens: { folder: string; readOnly: boolean }[] = [];
   /** Every change NamBox made, in order: what reached the pretend Gmail. */
   readonly writes: { gmailId: string; change: GmailChange }[] = [];
+  /** Every mail sent over the pretend SMTP, in order. */
+  readonly sent: (OutgoingMessage & { messageId: string })[] = [];
+  /** Every draft saved to [Gmail]/Drafts, in order. */
+  readonly drafts: (DraftMessage & { uid: number; gmailId: string })[] = [];
+  /** Verified Gmail send-as addresses. Defaults to the personal address. */
+  readonly verifiedSendAs = new Set<string>(['owner@example.test']);
   /** The next write fails, as a refused or broken IMAP call. */
   failNextWrite = false;
+  /** Writes for these Gmail ids fail once, to test partial failure inside a batch. */
+  readonly failOnceForGmailIds = new Set<string>();
+  /** The next SMTP send fails, as a refused or broken SMTP call. */
+  failNextSend = false;
+  /** The next draft save fails, as a refused IMAP call. */
+  failNextDraft = false;
   /** On by default; a polling test turns it off, as a server without IDLE.  */
   idleWorks = true;
 
@@ -180,13 +198,20 @@ export class PretendMailbox implements MailClient, GmailWriter {
       this.failNextWrite = false;
       throw new GmailRefused('refused');
     }
+    if (this.failOnceForGmailIds.delete(gmailId)) {
+      throw new GmailRefused('refused');
+    }
     const found = this.byGmailId(gmailId);
     if (!found) throw new GmailRefused('not_found');
+    if (change.kind === 'untrash' && found.folder !== TRASH) {
+      throw new GmailRefused('not_found');
+    }
     this.writes.push({ gmailId, change });
     const { folder, mail } = found;
     switch (change.kind) {
       case 'archive': if (folder === 'INBOX') this.archive(folder, mail.uid); break;
       case 'trash': if (folder !== TRASH) this.trash(folder, mail.uid); break;
+      case 'untrash': this.move(TRASH, mail.uid, change.to ?? 'INBOX'); break;
       case 'delete_forever': this.deleteForever(folder, mail.uid); break;
       case 'mark_read': mail.seen = true; this.changed(); break;
       case 'mark_unread': mail.seen = false; this.changed(); break;
@@ -201,15 +226,96 @@ export class PretendMailbox implements MailClient, GmailWriter {
     return found && { folder: found.folder, read: found.mail.seen, labels: [...found.mail.labels].sort() };
   }
 
+  allowSendAs(...addresses: string[]): void {
+    for (const a of addresses) this.verifiedSendAs.add(a.trim().toLowerCase());
+  }
+
+  revokeSendAs(address: string): void {
+    this.verifiedSendAs.delete(address.trim().toLowerCase());
+  }
+
+  isSendAsVerified(address: string): boolean {
+    return this.verifiedSendAs.has(address.trim().toLowerCase());
+  }
+
+  async send(message: OutgoingMessage): Promise<{ messageId: string }> {
+    if (!this.isSendAsVerified(message.from)) {
+      throw new SmtpRefused('send_as_unverified');
+    }
+    if (this.failNextSend) {
+      this.failNextSend = false;
+      throw new SmtpRefused('refused');
+    }
+    const n = this.nextSentId++;
+    const messageId = message.messageId ?? `<sent-${n}@example.test>`;
+    const raw = formatRawMail({ ...message, messageId, date: this.clock() });
+    this.deliver(SENT_FOLDER, raw, { seen: true });
+    this.sent.push({ ...message, messageId });
+    return { messageId };
+  }
+
+  async findSentCopy(messageId: string): Promise<SentCopy | null> {
+    const f = this.folder(SENT_FOLDER);
+    const needle = `message-id: ${messageId.trim().toLowerCase()}`;
+    const m = f.mails.find((x) => x.raw.toString('utf8').toLowerCase().includes(needle));
+    if (!m) return null;
+    return {
+      folder: SENT_FOLDER,
+      uid: m.uid,
+      uidValidity: String(f.uidValidity),
+      gmailId: m.gmailId,
+      messageId,
+      messageKey: messageKeyOf(messageId),
+    };
+  }
+
+  async saveDraft(draft: DraftMessage): Promise<DraftSaved> {
+    if (this.failNextDraft || this.failNextWrite) {
+      this.failNextDraft = false;
+      this.failNextWrite = false;
+      throw new GmailRefused('refused');
+    }
+    const f = this.folder(DRAFTS);
+    const n = this.nextSentId++;
+    const raw = formatRawMail({ ...draft, messageId: `<draft-${n}@example.test>`, date: this.clock() });
+    const uid = this.deliver(DRAFTS, raw, { seen: true });
+    const stored = this.find(DRAFTS, uid);
+    stored.labels.add('\\Draft');
+    this.drafts.push({ ...draft, uid, gmailId: stored.gmailId });
+    return {
+      folder: DRAFTS,
+      uid,
+      uidValidity: String(f.uidValidity),
+      gmailId: stored.gmailId,
+    };
+  }
+
   async logout(): Promise<void> {}
 }
 
+function formatRawMail(m: OutgoingMessage & { messageId: string; date: Date }): string {
+  const headers = [
+    `From: ${m.from}`,
+    `To: ${m.to.join(', ')}`,
+    ...(m.cc && m.cc.length > 0 ? [`Cc: ${m.cc.join(', ')}`] : []),
+    `Subject: ${m.subject}`,
+    `Date: ${m.date.toUTCString()}`,
+    `Message-ID: ${m.messageId}`,
+    ...(m.inReplyTo ? [`In-Reply-To: ${m.inReplyTo}`] : []),
+    ...(m.references && m.references.length > 0 ? [`References: ${m.references.join(' ')}`] : []),
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset=utf-8',
+  ];
+  return [...headers, '', m.text, ''].join('\r\n');
+}
+
 /** One made-up mail. Every address is at example.test. */
-export function syntheticMail(n: number, opts: { subject?: string; body?: string; messageId?: string | null;
+export function syntheticMail(n: number, opts: { to?: string[]; subject?: string; body?: string; messageId?: string | null;
   attachment?: { name: string; type: string; bytes: Buffer } } = {}): string {
+  const to = opts.to && opts.to.length > 0 ? opts.to.join(', ') : 'Owner <owner@example.test>';
   const headers = [
     `From: Sender ${n} <sender${n}@vendor.example.test>`,
-    'To: Owner <owner@example.test>',
+    `To: ${to}`,
     `Subject: ${opts.subject ?? `Synthetic mail ${n}`}`,
     `Date: ${new Date(Date.UTC(2027, 0, 1) + n * 60_000).toUTCString()}`,
     ...(opts.messageId === null ? [] : [`Message-ID: ${opts.messageId ?? `<synthetic-${n}@example.test>`}`]),

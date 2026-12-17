@@ -33,6 +33,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.setup !== undefined
     || opts.rules !== undefined
     || opts.decode !== undefined
+    || opts.study !== undefined
     || opts.auth !== undefined
     || opts.devices !== undefined
   ) {
@@ -42,6 +43,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.decode !== undefined ? { decode: opts.decode } : {}),
       ...(opts.onError !== undefined ? { onError: opts.onError } : {}),
       ...(opts.rules !== undefined ? { rules: opts.rules } : {}),
+      ...(opts.study !== undefined ? { study: opts.study } : {}),
       ...(opts.auth !== undefined ? { auth: opts.auth } : {}),
       ...(opts.devices !== undefined ? { devices: opts.devices } : {}),
       ...(opts.verifyCloudflareAccess !== undefined

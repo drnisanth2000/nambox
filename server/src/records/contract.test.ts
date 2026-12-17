@@ -165,8 +165,10 @@ describe('server only (A3)', () => {
     const stages = ['sent', 'signed', 'drafting', 'sent', 'signed'] as const;
     for (let i = 0; i < stages.length; i += 1) {
       const rec = await h.api.getRecord(h.id('matter-1'));
-      const a = await h.api.createActionProposal('mail.archive',
-        { mail_id: `synthetic-ea-${i}` }, 'parallel test', rec.id, `ea-a-${i}`);
+      // An action that finishes at approval (Gmail changes now wait for the mail runner, B3), so the
+      // approval still writes about the record while the edit does.
+      const a = await h.api.createActionProposal('email.send',
+        { to: '[RECIPIENT]', subject: `parallel test ${i}` }, 'parallel test', rec.id, `ea-a-${i}`);
       const results = await Promise.allSettled([
         h.api.editRecord(rec.id, rec.current.id, rec.current.content_hash, { set: { stage: stages[i]! } }, `ea-edit-${i}`),
         h.api.approveAction(a.id, a.action_hash, `ea-ok-${i}`),

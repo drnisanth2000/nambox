@@ -584,5 +584,35 @@ describe('D2 pairing and helper job channel', () => {
     expect(freshRes.status).toBe(200);
     const done = (await freshRes.json()) as { job: { state: string } };
     expect(done.job.state).toBe('succeeded');
+
+    // Uppercase device_id is canonicalized to lowercase and accepted; revoking that device
+    // fails its targeted queued jobs and transitively fails waiting after_action_id dependents.
+    const upperProp = await records.createActionProposal(
+      'agent.handoff',
+      {
+        filed_action_id: VALID_PDF_FILE.mail_id,
+        document: 'invoice',
+        device_id: pair1.device.id.toUpperCase(),
+      },
+      'Uppercase targeted handoff',
+      null,
+      'targeted-upper-1',
+    );
+    expect(upperProp.params.device_id).toBe(pair1.device.id.toLowerCase());
+    const waitingDel = await records.createActionProposal(
+      'mail.delete_forever',
+      { mail_id: VALID_PDF_FILE.mail_id, after_action_id: upperProp.id },
+      'Delete after targeted handoff',
+      null,
+      'targeted-upper-del-1',
+    );
+    await records.approveAction(upperProp.id, upperProp.action_hash, 'targeted-upper-approve');
+    await records.approveAction(waitingDel.id, waitingDel.action_hash, 'targeted-upper-del-approve');
+
+    await devices.revokeDevice(pair1.device.id, 'revoke-targeted-pair1');
+
+    const settledProposals = await records.listActionProposals({ include: 'all' });
+    expect(settledProposals.find((p) => p.id === upperProp.id)!.outcome).toBe('failed');
+    expect(settledProposals.find((p) => p.id === waitingDel.id)!.outcome).toBe('failed');
   });
 });

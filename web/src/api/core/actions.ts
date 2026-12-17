@@ -132,5 +132,8 @@ export function checkActionParams(type: ActionType, params: Params): Params {
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };
   }
+  if (typeof params.device_id === 'string') {
+    return { ...params, device_id: params.device_id.toLowerCase() };
+  }
   return params;
 }

@@ -27,6 +27,8 @@ export interface ProposeCleanupOptions {
   tenantId: string;
   records: ServerApi;
   rule: FolderCleanupRule;
+  /** Optional active Mac helper device ID to scope clean-up candidates to a specific Mac. */
+  deviceId?: string;
   /** Optional list of file paths currently present on disk; if omitted, all succeeded receipts in the folder are checked. */
   diskFiles?: readonly string[];
   /** Optional map of normalized path -> current on-disk SHA-256 hex; mismatched files are treated as not filed by NamBox. */
@@ -111,8 +113,8 @@ function normalizeAndValidateFolder(folder: string): string {
 /**
  * Finds older files in `rule.folder` that NamBox itself filed (confirmed by a succeeded
  * `pdf.file` helper job receipt with a verified SHA-256 that has not already been cleaned up)
- * and creates ONE pending `file.cleanup` action proposal listing every file by name and hash.
- * Returns `null` when nothing is eligible.
+ * on an active paired Mac and creates ONE pending `file.cleanup` action proposal listing every
+ * file by name and hash, targeted to that Mac. Returns `null` when nothing is eligible.
  */
 export async function proposeFolderCleanup(
   opts: ProposeCleanupOptions,
@@ -122,14 +124,15 @@ export async function proposeFolderCleanup(
   if (opts.rule.keepFinancialYears !== 1 && opts.rule.keepFinancialYears !== 2) {
     throw new Error('keepFinancialYears must be 1 or 2');
   }
+  const requestedDeviceId = opts.deviceId?.trim().toLowerCase() || null;
 
-  // Query ONLY files that NamBox itself filed and verified (succeeded pdf.file jobs with a
-  // 64-hex SHA-256 receipt) AND have not already been removed/reported missing by a terminal
-  // file.cleanup job (succeeded OR partial-failure) that was explicitly authorized for that
+  // Query ONLY files that NamBox itself filed on an ACTIVE paired Mac (INNER JOIN helper_devices
+  // with revoked_at IS NULL — never falls back to an untargeted cleanup job) AND have not already
+  // been removed/reported missing by a terminal file.cleanup job explicitly authorized for that
   // exact path and filing action_proposal_id.
   const filedRows = await withTenant(opts.sql, opts.tenantId, (tx) => tx<{
     action_proposal_id: string;
-    filed_by_device_id: string | null;
+    filed_by_device_id: string;
     saved_path: string;
     saved_sha256: string;
   }[]>`
@@ -138,7 +141,7 @@ export async function proposeFolderCleanup(
            ltrim(replace(f.receipt->>'path', '\', '/'), '/') AS saved_path,
            lower(f.receipt->>'sha256') AS saved_sha256
       FROM helper_jobs f
-      LEFT JOIN helper_devices d
+      INNER JOIN helper_devices d
         ON d.id = f.claimed_by_device_id
        AND d.revoked_at IS NULL
      WHERE f.action_type = 'pdf.file'
@@ -183,10 +186,13 @@ export async function proposeFolderCleanup(
     : null;
 
   const folderPrefix = `${folder}/`;
-  const seenPaths = new Set<string>();
-  const matched: Array<{ candidate: CleanupCandidate; deviceId: string | null }> = [];
+  // Deduplicate per (deviceId, savedPath) so one Mac's receipt never masks another Mac's receipt.
+  const seenDevicePaths = new Set<string>();
+  const matched: Array<{ candidate: CleanupCandidate; deviceId: string }> = [];
 
   for (const row of filedRows) {
+    const devId = row.filed_by_device_id.toLowerCase();
+    if (requestedDeviceId !== null && devId !== requestedDeviceId) continue;
     const savedPath = row.saved_path;
     if (!savedPath.startsWith(folderPrefix)) continue;
     // Stay directly inside this folder (no accidental nested subfolder sweep)
@@ -194,15 +200,16 @@ export async function proposeFolderCleanup(
     if (!relative || relative.includes('/')) continue;
     if (diskSet !== null && !diskSet.has(savedPath)) continue;
     if (diskHashes !== null && diskHashes.get(savedPath) !== row.saved_sha256) continue;
-    if (seenPaths.has(savedPath)) continue;
+    const dedupKey = `${devId}:${savedPath}`;
+    if (seenDevicePaths.has(dedupKey)) continue;
 
     const parsed = parseFileNameDate(relative);
     if (!parsed) continue;
     if (!isOlderThanFinancialYears(parsed, opts.rule.keepFinancialYears, now)) continue;
 
-    seenPaths.add(savedPath);
+    seenDevicePaths.add(dedupKey);
     matched.push({
-      deviceId: row.filed_by_device_id,
+      deviceId: devId,
       candidate: {
         path: relative,
         filed_by_action_id: row.action_proposal_id,
@@ -213,14 +220,15 @@ export async function proposeFolderCleanup(
     });
   }
 
-  // Scope each proposal to a single active filing device so files from two Macs are never merged
-  // into one untargeted proposal (which would mark the other Mac's files as missing).
-  const activeDeviceIds = [...new Set(matched.map((m) => m.deviceId).filter((id): id is string => id !== null))].sort();
+  // Scope each proposal to a single active filing device (explicit opts.deviceId or deterministic first).
+  const activeDeviceIds = [...new Set(matched.map((m) => m.deviceId))].sort();
   const targetDeviceId = activeDeviceIds[0];
-  const candidates = (targetDeviceId
-    ? matched.filter((m) => m.deviceId === targetDeviceId)
-    : matched
-  ).map((m) => m.candidate);
+  if (!targetDeviceId) {
+    return { proposal: null, candidates: [] };
+  }
+  const candidates = matched
+    .filter((m) => m.deviceId === targetDeviceId)
+    .map((m) => m.candidate);
 
   candidates.sort((a, b) => a.path.localeCompare(b.path));
 
@@ -244,7 +252,7 @@ export async function proposeFolderCleanup(
         filed_by_action_id: c.filed_by_action_id,
         sha256: c.sha256,
       })),
-      ...(targetDeviceId ? { device_id: targetDeviceId } : {}),
+      device_id: targetDeviceId,
     },
     rationale,
     null,

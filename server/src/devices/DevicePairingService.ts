@@ -338,6 +338,8 @@ export class DevicePairingService {
         return { ok: false, error: err };
       }
 
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
+
       const [row] = await tx<HelperDeviceRow[]>`
         SELECT id, name, paired_at, last_seen_at, revoked_at
           FROM helper_devices
@@ -370,6 +372,49 @@ export class DevicePairingService {
         outcome: 'committed',
         detail: { contract: true, device_id: id, device_name: device.name },
       });
+
+      // Fail any outstanding queued/claimed jobs bound specifically to this revoked device,
+      // settle their parent action proposals as failed, and cascade to waiting dependents.
+      const orphanedJobs = await tx<{ id: string; action_proposal_id: string; action_type: string }[]>`
+        UPDATE helper_jobs
+           SET state = 'failed',
+               completed_at = ${now},
+               error_message = 'Target helper device was revoked'
+         WHERE target_device_id = ${id}
+           AND state IN ('queued', 'claimed')
+        RETURNING id, action_proposal_id, action_type
+      `;
+      for (const job of orphanedJobs) {
+        const failReceipt = {
+          provider: 'server',
+          at: now.toISOString(),
+          job_id: job.id,
+          response: 'the target helper device was revoked',
+        };
+        await tx`
+          UPDATE action_proposals
+             SET outcome = 'failed',
+                 receipt = ${JSON.stringify(failReceipt)}::text::jsonb
+           WHERE id = ${job.action_proposal_id}
+             AND outcome IS NULL
+        `;
+        await appendAuditEvent(tx, this.tenantId, {
+          actorId: this.tenantId,
+          actorKind: 'system',
+          action: 'helper.job_failed',
+          outcome: 'failed',
+          reason: 'target helper device was revoked',
+          detail: {
+            contract: true,
+            job_id: job.id,
+            action_proposal_id: job.action_proposal_id,
+            device_id: id,
+            action_type: job.action_type,
+            ok: false,
+          },
+        });
+        await this.failWaitingDependents(tx, this.tenantId, job.action_proposal_id, now);
+      }
 
       const envelope: IdempotencyEnvelope = { method, value: device };
       await tx`
@@ -694,36 +739,7 @@ export class DevicePairingService {
       // If this helper job failed, transitively fail any approved actions waiting on it via
       // after_action_id so a dependent mail.delete_forever (or chained step) never executes.
       if (!effectiveOk) {
-        const failReceipt = {
-          provider: 'server',
-          at: now.toISOString(),
-          response: 'the action it waited for did not succeed',
-        };
-        const queue = [updated!.action_proposal_id];
-        while (queue.length > 0) {
-          const parentId = queue.shift()!;
-          const failedDependents = await tx<{ id: string; action_type: string; action_hash: string }[]>`
-            UPDATE action_proposals
-               SET outcome = 'failed',
-                   receipt = ${JSON.stringify(failReceipt)}::text::jsonb
-             WHERE state = 'approved'
-               AND outcome IS NULL
-               AND params ->> 'after_action_id' = ${parentId}::text
-            RETURNING id, action_type, action_hash
-          `;
-          for (const dep of failedDependents) {
-            queue.push(dep.id);
-            await appendAuditEvent(tx, this.tenantId, {
-              actorId: deviceId,
-              actorKind: 'system',
-              action: dep.action_type,
-              outcome: 'failed',
-              contentHash: dep.action_hash,
-              reason: 'prerequisite did not succeed',
-              detail: { contract: true, action_proposal_id: dep.id, after_action_id: parentId },
-            });
-          }
-        }
+        await this.failWaitingDependents(tx, deviceId, updated!.action_proposal_id, now);
       } else {
         // If this helper job succeeded, settle approved waiting dependents:
         // - helper actions -> validate target_device_id and enqueue into helper_jobs
@@ -740,7 +756,7 @@ export class DevicePairingService {
           if (HELPER_ACTION_TYPES.has(dep.action_type as HelperActionType)) {
             let depTargetDeviceId: string | null = null;
             if (dep.params.device_id !== undefined) {
-              const rawTarget = typeof dep.params.device_id === 'string' ? dep.params.device_id.trim() : '';
+              const rawTarget = typeof dep.params.device_id === 'string' ? dep.params.device_id.trim().toLowerCase() : '';
               const [dev] = UUID.test(rawTarget)
                 ? await tx<{ id: string }[]>`SELECT id FROM helper_devices WHERE id = ${rawTarget} AND revoked_at IS NULL`
                 : [];
@@ -765,6 +781,7 @@ export class DevicePairingService {
                   reason: 'target helper device is not paired',
                   detail: { contract: true, action_proposal_id: dep.id },
                 });
+                await this.failWaitingDependents(tx, deviceId, dep.id, now);
                 continue;
               }
               depTargetDeviceId = dev.id;
@@ -840,6 +857,44 @@ export class DevicePairingService {
 
       return toJob(updated!);
     });
+  }
+
+  private async failWaitingDependents(
+    tx: TransactionSql,
+    actorId: string,
+    rootProposalId: string,
+    now: Date,
+  ): Promise<void> {
+    const failReceipt = {
+      provider: 'server',
+      at: now.toISOString(),
+      response: 'the action it waited for did not succeed',
+    };
+    const queue = [rootProposalId];
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      const failedDependents = await tx<{ id: string; action_type: string; action_hash: string }[]>`
+        UPDATE action_proposals
+           SET outcome = 'failed',
+               receipt = ${JSON.stringify(failReceipt)}::text::jsonb
+         WHERE state = 'approved'
+           AND outcome IS NULL
+           AND params ->> 'after_action_id' = ${parentId}::text
+        RETURNING id, action_type, action_hash
+      `;
+      for (const dep of failedDependents) {
+        queue.push(dep.id);
+        await appendAuditEvent(tx, this.tenantId, {
+          actorId,
+          actorKind: 'system',
+          action: dep.action_type,
+          outcome: 'failed',
+          contentHash: dep.action_hash,
+          reason: 'prerequisite did not succeed',
+          detail: { contract: true, action_proposal_id: dep.id, after_action_id: parentId },
+        });
+      }
+    }
   }
 
   private async storeIdempotentError(

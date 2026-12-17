@@ -98,13 +98,19 @@ NAMBOX_ALLOWED_HOSTS=nambox.<your-domain>
 NAMBOX_TENANT_ID=<owner-lowercase-uuid>
 NAMBOX_RP_ID=nambox.<your-domain>
 NAMBOX_EXPECTED_ORIGIN=https://nambox.<your-domain>
+NAMBOX_BOOTSTRAP_TOKEN=<one-time-passkey-enrollment-token>
+NAMBOX_CF_ACCESS_CLIENT_ID=<cf-service-token-client-id-from-step-4c>
+NAMBOX_CF_ACCESS_CLIENT_SECRET=<cf-service-token-client-secret-from-step-4c>
 NAMBOX_GMAIL_ADDRESS=<owner-gmail-address>
 NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
+NAMBOX_STUDY_START=<study-start-iso-utc>
 ```
 
-> `NAMBOX_GMAIL_ADDRESS` enables the background Gmail worker that carries out approved mail changes and sends. Leaving it unset disables outbound Gmail execution while keeping the web app usable.
->
-> Before approved Gmail actions can run on a fresh install, once `nambox` is running (`docker compose -f deploy/compose.yml up -d`), save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
+> - `NAMBOX_BOOTSTRAP_TOKEN` gates first-time passkey enrollment; remove it from `.env` once your passkey is registered.
+> - `NAMBOX_CF_ACCESS_CLIENT_ID` and `NAMBOX_CF_ACCESS_CLIENT_SECRET` (must be set together) enforce defense-in-depth service-token verification on `/api/v1/helper/*` inside the server in addition to Cloudflare's edge.
+> - `NAMBOX_STUDY_START` (operator-supplied ISO-8601 UTC timestamp, e.g., `YYYY-MM-DDT00:00:00Z`) anchors the 6-month side-by-side study window — set it to your actual study start date and keep it unchanged across container restarts (or omit it to default to container startup time).
+> - `NAMBOX_GMAIL_ADDRESS` enables the background Gmail worker (`MailWorker`) and on-demand attachment streaming for approved `pdf.file` helper jobs. Leaving it unset disables outbound Gmail execution while keeping the web app usable.
+> - Before approved Gmail actions can run on a fresh install, once `nambox` is running (`docker compose -f deploy/compose.yml up -d`), save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
 >
 > ```bash
 > printf '%s' '<gmail-app-password>' | docker compose -f deploy/compose.yml exec -T nambox \
@@ -124,7 +130,7 @@ NAMBOX_SECRET_KEYS=unused-for-postgres \
   docker compose -f deploy/compose.yml up -d postgres
 ```
 
-Run the idempotent one-shot database bootstrap (creates `nambox_migrate`, `nambox_app`, `nambox_verify`, and `nambox_purge` with `NOBYPASSRLS`, applies all Drizzle migrations, and initializes the owner tenant + registry). Pass the admin URL and four role passwords in the shell (never commit them):
+Run the idempotent one-shot database bootstrap (creates `nambox_migrate`, `nambox_app`, `nambox_verify`, and `nambox_purge` with `NOBYPASSRLS`, applies all Drizzle migrations, and initializes the owner tenant + registry; optionally pass `NAMBOX_TENANT_NAME`, defaulting to `"Owner"`). Pass the admin URL and four role passwords in the shell (never commit them):
 
 ```bash
 POSTGRES_ADMIN_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}" \
@@ -133,9 +139,11 @@ NAMBOX_APP_PASSWORD="<same-password-as-DATABASE_URL>" \
 NAMBOX_VERIFY_PASSWORD="<strong-verify-password>" \
 NAMBOX_PURGE_PASSWORD="<strong-purge-password>" \
 NAMBOX_TENANT_ID="${NAMBOX_TENANT_ID}" \
+NAMBOX_TENANT_NAME="${NAMBOX_TENANT_NAME:-Owner}" \
   docker compose -f deploy/compose.yml run --rm --no-deps \
     -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
     -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_ID \
+    -e NAMBOX_TENANT_NAME \
     nambox node server/dist/server/src/db/bootstrap.js
 ```
 
@@ -158,25 +166,23 @@ NAMBOX_SECRET_KEYS="$NAMBOX_SECRET_KEYS" \
   docker compose -f deploy/compose.yml up -d nambox cloudflared
 ```
 
-*(Note: F2 provides the container entrypoint, Arm64 builds, Compose stack, and Cloudflare/Vault runbook; full production service wiring of `AuthService`/`DevicePairingService`/`ServerApi` in `server/src/server.ts` lands in the pre-F4 wiring PR.)*
-
 ---
 
 ## 7. Verification checklist
 
-1. **Local health inside Docker (works immediately in F2):**
+1. **Local health inside Docker:**
    ```bash
    docker compose -f deploy/compose.yml exec nambox \
      node -e "fetch('http://127.0.0.1:3000/health').then(r => r.json()).then(console.log)"
    ```
-2. **No host ports published (works immediately in F2):**
+2. **No host ports published:**
    ```bash
    docker compose -f deploy/compose.yml ps
    ```
    Confirm `PORTS` is empty for `postgres`, `nambox`, `presidio`, and `cloudflared`.
-3. **Cloudflare Access browser gate (and passkey login once pre-F4 wiring PR lands):** Open `https://nambox.<your-domain>` in a private window — confirm Cloudflare Access prompts before NamBox loads (and after the pre-F4 wiring PR, NamBox prompts for your passkey).
-4. **Helper endpoint isolation check (works immediately at Cloudflare edge):** Open `https://nambox.<your-domain>/api/v1/helper/jobs/claim` in a browser without the service token — confirm Cloudflare Access refuses the request.
-5. **Helper service token check (verifies Cloudflare edge pass-through; returns `401` from NamBox once pre-F4 wiring PR mounts `/api/v1/helper/*`):**
+3. **Cloudflare Access browser gate & passkey login:** Open `https://nambox.<your-domain>` in a private window — confirm Cloudflare Access prompts before NamBox loads, and then NamBox prompts for your passkey.
+4. **Helper endpoint isolation check:** Open `https://nambox.<your-domain>/api/v1/helper/jobs/claim` in a browser without the service token — confirm Cloudflare Access refuses the request.
+5. **Helper service token check (verifies Cloudflare edge pass-through and returns `401` from NamBox without a paired device token):**
    ```bash
    curl -i -X POST -H "Content-Type: application/json" \
      -H "CF-Access-Client-Id: <id>" -H "CF-Access-Client-Secret: <secret>" \

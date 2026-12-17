@@ -33,11 +33,13 @@ for all of them are in `AGENTS.md` under "Review guidelines".
 | Reviewer | When it runs | Config in this repo | Owner sets up once |
 |---|---|---|---|
 | CodeRabbit | once, when a PR is marked ready; ask again with `@coderabbitai review` | `.coderabbit.yaml` | install the CodeRabbit GitHub app on `nambox` (free plan, 233) |
+| Qodo (`qodo-code-review`) | on PRs or on `/review` comment (works on drafts) | GitHub app | install the Qodo Merge GitHub app on `nambox` |
+| Greptile | on non-draft PRs or `@greptileai review` | GitHub app | install the Greptile GitHub app on `nambox` |
 | Codex | when a PR opens; ask again with `@codex review` | reads `AGENTS.md` review guidelines | turn on code review for `nambox` in Codex settings |
 | Cursor Bugbot | every push to a PR | `.cursor/BUGBOT.md` | turn on Bugbot for `nambox` in the Cursor dashboard (paid plan) |
 | Gemini Code Assist | when a PR opens; ask again with `/gemini review` | `.gemini/config.yaml`, `.gemini/styleguide.md` | install the Gemini Code Assist GitHub app on `nambox` |
 | Grok Build | by the builder, before opening a PR | reads `AGENTS.md` | none; it has no GitHub app, so it runs locally |
-| Antigravity | as a builder that applies review comments, not as a PR bot | reads `GEMINI.md` → `AGENTS.md` | none |
+| Antigravity | as a builder + adversarial pre-review subagents | reads `GEMINI.md` → `AGENTS.md` | none |
 
 ## Review routine (decision 234)
 
@@ -48,12 +50,10 @@ CodeRabbit reviews each pull request once.
 1. **Build in draft.** Open every pull request as a draft. CodeRabbit skips
    drafts, so pushes while building cost nothing.
 2. **Free checks first.** Tests, types and build pass; then the builder's own
-   review (Claude `/code-review`), Codex and Gemini. Gemini reviews a pull
-   request only when it opens, so comment `/gemini review` after the last
-   push. On the owner's Mac the
-   CodeRabbit CLI (`coderabbit review`) or VS Code extension may run too; it is
-   not used in cloud sessions, because its key would have to live inside the
-   session.
+   review (adversarial subagent or `/code-review`), Qodo (`/review`), Codex, and
+   Gemini (`/gemini review`). On the owner's Mac the CodeRabbit CLI
+   (`coderabbit review`) or VS Code extension may run too; it is not used in
+   cloud sessions, because its key would have to live inside the session.
 3. **Batch the tiny ones.** Tiny, related tickets (decision records, short
    notes, small doc fixes) share one pull request that closes each issue.
    Larger work stays one ticket per pull request.
@@ -63,7 +63,7 @@ CodeRabbit reviews each pull request once.
    `@coderabbitai review` when capacity returns.
 5. **Fixes in one push.** Answer every comment and push all fixes together.
    Ask `@coderabbitai review` again only after a Major or Critical finding;
-   for smaller ones, the builder's review or Codex checks the fix.
+   for smaller ones, the builder's review or Qodo/Codex checks the fix.
 6. **Take turns.** When several pull requests wait, the oldest ready one is
    reviewed first. The owner merges only after its review is handled.
 
@@ -78,6 +78,9 @@ that repository first, then copy it here. Its README explains how to run the
 CodeRabbit CLI and VS Code extension on a Mac. The skill is licensed MIT; the
 rest of this repository keeps its own licence.
 
-CI (`.github/workflows/checks.yml`) runs a secret scan and checks the
-generated screens match their sources. Once product code exists it also runs
-tests, types and lint, and those become required checks on `main`.
+CI (`.github/workflows/checks.yml` and `.github/workflows/mac-dmg.yml`) runs
+secret scanning (`secrets`), screen-source verification (`screens match their
+sources`), Python tests (`presidio checks`), TypeScript typecheck/build/vitest
+(`server checks`, `web client checks`), Mac helper tests (`mac app checks`),
+Arm64 Docker image builds (`arm64 image builds`), and ad-hoc Apple-silicon DMG
+packaging (`unsigned dmg (Apple silicon)`).

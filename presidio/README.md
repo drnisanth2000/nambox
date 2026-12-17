@@ -23,6 +23,13 @@ closed.
 | `POST /analyze` with `{"text": "..."}` (at most 64 KB) | `{"findings": [{"type", "start", "end", "score"}]}` |
 | `GET /health` | `{"ok": true}` |
 
+## Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PRESIDIO_HOST` | `0.0.0.0` | Bind address for the HTTP server (`presidio/app.py`) |
+| `PRESIDIO_PORT` | `3000` (`5001` in `deploy/compose.yml`) | Listening port (also used by the container `HEALTHCHECK`) |
+
 ## Build and test
 
 ```sh

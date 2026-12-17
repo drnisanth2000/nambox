@@ -26,8 +26,9 @@ telemetry row is written ("Still owed before the first row is written").
   only (channel, object kind, facet shape, attachment presence and type).
 - **No patient data.** `phi = false` is enforced by a CHECK constraint, and
   patient (phi) mails are kept out of the study's data (row 220).
-- Outgoing AI requests are **not** telemetry; they live in their own
-  per-tenant table (row 220).
+- Outgoing AI requests are **not** telemetry; they are stored per-tenant in
+  `records` (`kind = 'ai_exchange'`, under RLS and AES-256-GCM sealed when
+  `phi = true`, `server/src/ai/ask/store.ts`; row 220).
 - Cost is stored in integer micros, never as a float.
 
 ### Where it lives

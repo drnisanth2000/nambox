@@ -1,6 +1,6 @@
 // A5: passkey login (WebAuthn via @simplewebauthn/server), opaque-token sessions, and device revocation.
 // Every table is tenant-scoped under Postgres RLS (§11.5) and every state change writes to audit_events (§11.4).
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -33,6 +33,12 @@ export interface AuthServiceOptions {
   expectedOrigin: string | string[];
   rpName?: string;
   userName?: string;
+  /**
+   * One-time owner bootstrap secret (e.g. from NAMBOX_BOOTSTRAP_TOKEN) required to enroll the
+   * first passkey when 0 passkeys exist. Fails closed if omitted or blank; permanently ignored
+   * once any passkey is registered.
+   */
+  bootstrapToken?: string;
   sessionTtlMs?: number;
   challengeTtlMs?: number;
   /** Maximum active unexpired challenges per tenant before returning 429 rate_limited. Defaults to 32. */
@@ -131,6 +137,7 @@ export class AuthService {
   private readonly sessionTtlMs: number;
   private readonly challengeTtlMs: number;
   private readonly maxPendingChallenges: number;
+  private readonly bootstrapTokenHash: Buffer | null;
   private readonly now: () => Date;
 
   constructor(private readonly o: AuthServiceOptions) {
@@ -144,6 +151,14 @@ export class AuthService {
     this.sessionTtlMs = o.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.challengeTtlMs = o.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS;
     this.maxPendingChallenges = o.maxPendingChallenges ?? DEFAULT_MAX_PENDING_CHALLENGES;
+    const rawBootstrap = typeof o.bootstrapToken === 'string' ? o.bootstrapToken.trim() : '';
+    this.bootstrapTokenHash = rawBootstrap
+      ? createHash('sha256').update(rawBootstrap, 'utf8').digest()
+      : null;
+    // Do not retain the raw bootstrap secret on the options object.
+    const { bootstrapToken: _omitted, ...safeOpts } = o;
+    void _omitted;
+    this.o = safeOpts;
     if (!Number.isFinite(this.sessionTtlMs) || this.sessionTtlMs < 1000) {
       throw new RangeError('sessionTtlMs must be a finite number of at least 1000 ms');
     }
@@ -154,6 +169,14 @@ export class AuthService {
       throw new RangeError('maxPendingChallenges must be a positive integer');
     }
     this.now = o.now ?? (() => new Date());
+  }
+
+  private _verifyBootstrapToken(provided: unknown): boolean {
+    if (!this.bootstrapTokenHash || typeof provided !== 'string') return false;
+    const trimmed = provided.trim();
+    if (!trimmed) return false;
+    const candidate = createHash('sha256').update(trimmed, 'utf8').digest();
+    return timingSafeEqual(candidate, this.bootstrapTokenHash);
   }
 
   get sessionMaxAgeSeconds(): number {
@@ -180,13 +203,15 @@ export class AuthService {
   }
 
   /**
-   * Starts passkey registration. Allowed without a session ONLY during first-passkey bootstrap
-   * (0 passkeys ever registered). Once any passkey exists (even if later revoked), an active
-   * authenticated session verified inside the same transaction is required.
+   * Starts passkey registration. During first-passkey bootstrap (0 passkeys ever registered),
+   * requires a valid owner bootstrap token (fail-closed if none is configured). Once any passkey
+   * exists (even if later revoked), the bootstrap token is ignored and an active authenticated
+   * session verified inside the same transaction is required.
    */
   async beginRegistration(opts: {
     rawSessionToken?: string | null;
     callerSession?: AuthSession | null;
+    bootstrapToken?: string | null;
   }): Promise<{ challengeId: string; options: PublicKeyCredentialCreationOptionsJSON }> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
@@ -195,8 +220,12 @@ export class AuthService {
       const verifiedSession = opts.rawSessionToken !== undefined
         ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
         : (opts.callerSession ?? null);
-      if (existing.length > 0 && !verifiedSession) {
-        throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+      if (existing.length > 0) {
+        if (!verifiedSession) {
+          throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+        }
+      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to register the first passkey');
       }
 
       const options = await generateRegistrationOptions({
@@ -233,6 +262,7 @@ export class AuthService {
     deviceName?: string;
     rawSessionToken?: string | null;
     callerSession?: AuthSession | null;
+    bootstrapToken?: string | null;
   }): Promise<{ device: Device; session: AuthSession; sessionToken: string }> {
     if (!UUID.test(opts.challengeId)) {
       throw new AuthError(400, 'invalid_params', 'Invalid registration challenge');
@@ -249,8 +279,12 @@ export class AuthService {
       const verifiedSession = opts.rawSessionToken !== undefined
         ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
         : (opts.callerSession ?? null);
-      if ((totalCount?.n ?? 0) > 0 && !verifiedSession) {
-        throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+      if ((totalCount?.n ?? 0) > 0) {
+        if (!verifiedSession) {
+          throw new AuthError(401, 'unauthenticated', 'Sign in with an existing passkey to register another device');
+        }
+      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to register the first passkey');
       }
 
       const [ch] = await tx<{ challenge: string }[]>`

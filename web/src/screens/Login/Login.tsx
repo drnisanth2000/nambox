@@ -34,6 +34,7 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
   const [status, setStatus] = useState<'loading' | 'signin' | 'bootstrap' | 'error'>('loading')
   const [statusCheckAttempt, setStatusCheckAttempt] = useState(0)
   const [deviceName, setDeviceName] = useState('This Mac')
+  const [bootstrapToken, setBootstrapToken] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -104,18 +105,24 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
   }
 
   async function handleRegister() {
+    const token = bootstrapToken.trim()
+    if (!token) {
+      setError('Enter the one-time setup token from your server.')
+      return
+    }
     setBusy(true)
     setError(null)
     try {
       const { challengeId, options } = await postJson<{
         challengeId: string
         options: PublicKeyCredentialCreationOptionsJSON
-      }>('/api/v1/auth/register/options', {})
+      }>('/api/v1/auth/register/options', { bootstrapToken: token })
       const response = await webauthn.startRegistration({ optionsJSON: options })
       await postJson('/api/v1/auth/register/verify', {
         challengeId,
         response,
         deviceName: deviceName.trim() || 'This device',
+        bootstrapToken: token,
       })
       onSignedIn()
     } catch (e) {
@@ -156,6 +163,17 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
           </button>
         ) : status === 'bootstrap' ? (
           <>
+            <label className={css.field}>
+              <span className={css.label}>Setup token</span>
+              <input
+                type="password"
+                className={css.input}
+                value={bootstrapToken}
+                onChange={(e) => setBootstrapToken(e.target.value)}
+                disabled={busy}
+                autoComplete="one-time-code"
+              />
+            </label>
             <label className={css.field}>
               <span className={css.label}>Device name</span>
               <input

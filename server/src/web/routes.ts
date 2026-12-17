@@ -372,9 +372,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/auth/register/options', async (c) => {
     if (!deps.auth) return notBuiltResponse(c);
-    await readJsonObject(c);
+    const body = await readJsonObject(c);
     const token = readSessionCookie(c.req.header('cookie'));
-    return c.json(await deps.auth.beginRegistration({ rawSessionToken: token }));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
+    return c.json(await deps.auth.beginRegistration({ rawSessionToken: token, bootstrapToken }));
   });
 
   api.post('/auth/register/verify', async (c) => {
@@ -384,11 +387,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       throw new AuthError(400, 'invalid_params', 'challengeId and WebAuthn response are required');
     }
     const token = readSessionCookie(c.req.header('cookie'));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
     const result = await deps.auth.finishRegistration({
       challengeId: body.challengeId,
       response: body.response as unknown as Parameters<AuthService['finishRegistration']>[0]['response'],
       ...(typeof body.deviceName === 'string' ? { deviceName: body.deviceName } : {}),
       rawSessionToken: token,
+      bootstrapToken,
     });
     c.header('Set-Cookie', buildSessionCookie(result.sessionToken, {
       maxAgeSeconds: deps.auth.sessionMaxAgeSeconds,

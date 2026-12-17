@@ -31,13 +31,17 @@ const DEFAULT_WEBAUTHN: PasskeyBrowserAdapter = {
 }
 
 export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUTHN }: LoginProps) {
-  const [status, setStatus] = useState<'loading' | 'signin' | 'bootstrap'>('loading')
+  const [status, setStatus] = useState<'loading' | 'signin' | 'bootstrap' | 'error'>('loading')
+  const [statusCheckAttempt, setStatusCheckAttempt] = useState(0)
   const [deviceName, setDeviceName] = useState('This Mac')
+  const [bootstrapToken, setBootstrapToken] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
+    setStatus('loading')
+    setError(null)
     fetchImpl('/api/v1/auth/status', { credentials: 'same-origin' })
       .then(async (res) => {
         if (!res.ok) throw new Error('Could not check sign-in status.')
@@ -52,12 +56,12 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
       .catch(() => {
         if (!active) return
         setError('Could not reach NamBox. Check your connection and try again.')
-        setStatus('signin')
+        setStatus('error')
       })
     return () => {
       active = false
     }
-  }, [fetchImpl, onSignedIn])
+  }, [fetchImpl, onSignedIn, statusCheckAttempt])
 
   async function postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
     const res = await fetchImpl(path, {
@@ -101,18 +105,24 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
   }
 
   async function handleRegister() {
+    const token = bootstrapToken.trim()
+    if (!token) {
+      setError('Enter the one-time setup token from your server.')
+      return
+    }
     setBusy(true)
     setError(null)
     try {
       const { challengeId, options } = await postJson<{
         challengeId: string
         options: PublicKeyCredentialCreationOptionsJSON
-      }>('/api/v1/auth/register/options', {})
+      }>('/api/v1/auth/register/options', { bootstrapToken: token })
       const response = await webauthn.startRegistration({ optionsJSON: options })
       await postJson('/api/v1/auth/register/verify', {
         challengeId,
         response,
         deviceName: deviceName.trim() || 'This device',
+        bootstrapToken: token,
       })
       onSignedIn()
     } catch (e) {
@@ -143,8 +153,27 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
 
         {status === 'loading' ? (
           <p className={css.lead}>Checking session…</p>
+        ) : status === 'error' ? (
+          <button
+            type="button"
+            className={css.button}
+            onClick={() => setStatusCheckAttempt((n) => n + 1)}
+          >
+            Retry connection
+          </button>
         ) : status === 'bootstrap' ? (
           <>
+            <label className={css.field}>
+              <span className={css.label}>Setup token</span>
+              <input
+                type="password"
+                className={css.input}
+                value={bootstrapToken}
+                onChange={(e) => setBootstrapToken(e.target.value)}
+                disabled={busy}
+                autoComplete="one-time-code"
+              />
+            </label>
             <label className={css.field}>
               <span className={css.label}>Device name</span>
               <input

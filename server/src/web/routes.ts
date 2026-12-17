@@ -3,11 +3,12 @@
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
 import { Hono, type Context } from 'hono';
 import type {
-  ActionType, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
-  SetupInput,
+  ActionType, DecodeResolution, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
+  RuleInput, RulePatch, SetupInput,
 } from '../../../web/src/api/contract.js';
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
+import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
@@ -15,6 +16,7 @@ import {
   DeviceAuthError, readBearerToken, type DevicePairingService,
 } from '../devices/index.js';
 import type { ServerApi } from '../records/ServerApi.js';
+import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 
 export type ApiMethodName = (typeof API_METHODS)[number];
@@ -46,10 +48,10 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   getAudit: { method: 'GET', path: '/api/v1/audit', owner: 'A3', built: true },
   getKillSwitch: { method: 'GET', path: '/api/v1/kill-switch', owner: 'A3', built: true },
   setKillSwitch: { method: 'POST', path: '/api/v1/kill-switch', owner: 'A3', built: true },
-  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: false },
-  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: false },
-  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: false },
-  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: false },
+  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: true },
+  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: true },
+  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: true },
+  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: true },
   getStudyCard: { method: 'GET', path: '/api/v1/study/:mailId', owner: 'C7', built: false },
   decideStudyMail: { method: 'POST', path: '/api/v1/study/:mailId/decide', owner: 'C7', built: false },
   listDecodeMismatches: { method: 'GET', path: '/api/v1/decode-mismatches', owner: 'C5', built: false },
@@ -60,8 +62,8 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   getSetup: { method: 'GET', path: '/api/v1/setup', owner: 'A4', built: true },
   submitSetup: { method: 'POST', path: '/api/v1/setup', owner: 'A4', built: true },
   finishSetup: { method: 'POST', path: '/api/v1/setup/finish', owner: 'A4', built: true },
-  listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: true },
-  revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: true },
+  listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: false },
+  revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: false },
   tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: false },
 };
 
@@ -122,6 +124,10 @@ export interface ApiRouterDeps {
     | 'getAudit' | 'getKillSwitch' | 'setKillSwitch'
   > | ServerApi;
   setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
+  decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
+  /** Optional hook called on unexpected 500 errors (defaults to logging error name and route path only). */
+  onError?: (err: unknown, path: string) => void;
+  rules?: Pick<RulesService, 'listRules' | 'createRule' | 'editRule' | 'removeRule'>;
   auth?: AuthService;
   devices?: DevicePairingService;
   /**
@@ -175,6 +181,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (err instanceof HttpRequestError) {
       return c.json({ code: err.code, message: err.message }, err.status);
     }
+    if (deps.onError) {
+      deps.onError(err, c.req.path);
+    } else {
+      const name = err instanceof Error ? err.name : 'UnknownError';
+      console.error(`[nambox] unexpected API error (${name}) on ${c.req.path}`);
+    }
     return c.json({ code: 'internal_error', message: 'Something went wrong on the server' }, 500);
   });
 
@@ -226,6 +238,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   const requireSetup = () => {
     if (!deps.setup) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
     return deps.setup;
+  };
+  const requireRules = () => {
+    if (!deps.rules) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
+    return deps.rules;
   };
 
   // --- Core §11.7 reads & writes (ServerApi) ---
@@ -367,16 +383,39 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json(await requireSetup().finishSetup(idempotencyKey(c)));
   });
 
-  // --- Unbuilt first-release routes (replaced by C5, C6, C7, C8, D2, B6) ---
+  // --- Rules (C6) ---
 
-  api.get('/rules', notBuiltResponse);
-  api.post('/rules', notBuiltResponse);
-  api.post('/rules/:id', notBuiltResponse);
-  api.post('/rules/:id/remove', notBuiltResponse);
+  api.get('/rules', async (c) => c.json(await requireRules().listRules()));
+
+  api.post('/rules', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireRules().createRule(body as unknown as RuleInput, idempotencyKey(c)));
+  });
+
+  api.post('/rules/:id', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireRules().editRule(c.req.param('id'), body as unknown as RulePatch, idempotencyKey(c)));
+  });
+
+  api.post('/rules/:id/remove', async (c) => {
+    await readJsonObject(c);
+    await requireRules().removeRule(c.req.param('id'), idempotencyKey(c));
+    return c.json(null);
+  });
+
+  // --- Unbuilt first-release routes (replaced by C5, C7, C8, D2, B6) ---
+
   api.get('/study/:mailId', notBuiltResponse);
   api.post('/study/:mailId/decide', notBuiltResponse);
-  api.get('/decode-mismatches', notBuiltResponse);
-  api.post('/decode-mismatches/:id/resolve', notBuiltResponse);
+  api.get('/decode-mismatches', async (c) => {
+    if (!deps.decode) return notBuiltResponse(c);
+    return c.json(await deps.decode.listDecodeMismatches());
+  });
+  api.post('/decode-mismatches/:id/resolve', async (c) => {
+    if (!deps.decode) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.decode.resolveDecodeMismatch(c.req.param('id'), body as unknown as DecodeResolution, idempotencyKey(c)));
+  });
   api.get('/budgets', notBuiltResponse);
   api.post('/budgets/:budget/limit', notBuiltResponse);
   api.post('/budgets/:budget/answer', notBuiltResponse);
@@ -390,9 +429,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/auth/register/options', async (c) => {
     if (!deps.auth) return notBuiltResponse(c);
-    await readJsonObject(c);
+    const body = await readJsonObject(c);
     const token = readSessionCookie(c.req.header('cookie'));
-    return c.json(await deps.auth.beginRegistration({ rawSessionToken: token }));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
+    return c.json(await deps.auth.beginRegistration({ rawSessionToken: token, bootstrapToken }));
   });
 
   api.post('/auth/register/verify', async (c) => {
@@ -402,11 +444,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       throw new AuthError(400, 'invalid_params', 'challengeId and WebAuthn response are required');
     }
     const token = readSessionCookie(c.req.header('cookie'));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
     const result = await deps.auth.finishRegistration({
       challengeId: body.challengeId,
       response: body.response as unknown as Parameters<AuthService['finishRegistration']>[0]['response'],
       ...(typeof body.deviceName === 'string' ? { deviceName: body.deviceName } : {}),
       rawSessionToken: token,
+      bootstrapToken,
     });
     c.header('Set-Cookie', buildSessionCookie(result.sessionToken, {
       maxAgeSeconds: deps.auth.sessionMaxAgeSeconds,
@@ -536,7 +582,6 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     });
     return c.json({ job });
   });
-
   api.post('/records/:id/tags', notBuiltResponse);
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
@@ -562,7 +607,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 }
 
 function validateRecordQuery(body: Record<string, unknown>): void {
-  if (!Array.isArray(body.kinds) || body.kinds.length === 0 || !body.kinds.every((k) => typeof k === 'string')) {
+  if (!Array.isArray(body.kinds) || body.kinds.length !== 1 || typeof body.kinds[0] !== 'string') {
     throw new ApiError(422, 'unsupported_query', 'This query is not supported');
   }
   if (body.where !== undefined) {
@@ -618,10 +663,10 @@ function validateProposalIntent(body: Record<string, unknown>): void {
     if (!isPlainObject(item)) {
       throw new ApiError(422, 'invalid_params', 'Each proposal item must be an object');
     }
-    if (item.record_id !== undefined && item.record_id !== null && typeof item.record_id !== 'string') {
+    if (!('record_id' in item) || (item.record_id !== null && typeof item.record_id !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'Invalid record reference in proposal item');
     }
-    if (item.base_version_id !== undefined && item.base_version_id !== null && typeof item.base_version_id !== 'string') {
+    if (!('base_version_id' in item) || (item.base_version_id !== null && typeof item.base_version_id !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'Invalid base version in proposal item');
     }
     if (item.kind !== undefined && typeof item.kind !== 'string') {

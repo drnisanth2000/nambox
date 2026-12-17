@@ -1,6 +1,6 @@
 // A4: serves the built React web client (web/dist) on the same origin as /api/v1 (147).
 import { existsSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Hono } from 'hono';
@@ -49,11 +49,14 @@ function safeResolve(root: string, urlPath: string): string | null {
   return resolved;
 }
 
-async function isFile(path: string): Promise<boolean> {
+/** Resolves symlinks and confirms the target is a regular file strictly inside `realRoot`. */
+async function resolveConfinedFile(realRoot: string, candidate: string): Promise<string | null> {
   try {
-    return (await stat(path)).isFile();
+    const realCandidate = await realpath(candidate);
+    if (!realCandidate.startsWith(realRoot + sep)) return null;
+    return (await stat(realCandidate)).isFile() ? realCandidate : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -63,6 +66,11 @@ async function isFile(path: string): Promise<boolean> {
  */
 export function mountStaticClient(app: Hono, staticDir: string): void {
   const root = resolve(staticDir);
+  let realRootPromise: Promise<string> | null = null;
+  const getRealRoot = () => {
+    realRootPromise ??= realpath(root).catch(() => root);
+    return realRootPromise;
+  };
 
   app.get('*', async (c, next) => {
     const reqPath = c.req.path;
@@ -70,15 +78,17 @@ export function mountStaticClient(app: Hono, staticDir: string): void {
       return next();
     }
 
+    const realRoot = await getRealRoot();
     const candidate = safeResolve(root, reqPath === '/' ? '/index.html' : reqPath);
-    if (candidate && (await isFile(candidate))) {
-      const body = await readFile(candidate);
-      const isHtml = extname(candidate).toLowerCase() === '.html';
+    const confined = candidate ? await resolveConfinedFile(realRoot, candidate) : null;
+    if (confined) {
+      const body = await readFile(confined);
+      const isHtml = extname(confined).toLowerCase() === '.html';
       const cacheControl = reqPath.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache';
       return new Response(body, {
         status: 200,
         headers: {
-          'Content-Type': contentTypeFor(candidate),
+          'Content-Type': contentTypeFor(confined),
           'Cache-Control': isHtml ? 'no-cache' : cacheControl,
         },
       });
@@ -86,9 +96,9 @@ export function mountStaticClient(app: Hono, staticDir: string): void {
 
     // SPA route fallback (e.g. /today, /inbox, /setup): only for extensionless non-asset paths.
     if (!reqPath.startsWith('/assets/') && extname(reqPath) === '') {
-      const indexFile = join(root, 'index.html');
-      if (await isFile(indexFile)) {
-        const body = await readFile(indexFile);
+      const confinedIndex = await resolveConfinedFile(realRoot, join(root, 'index.html'));
+      if (confinedIndex) {
+        const body = await readFile(confinedIndex);
         return new Response(body, {
           status: 200,
           headers: {

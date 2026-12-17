@@ -52,6 +52,7 @@ export interface ProtocolDeviation {
 
 interface StoredBudget extends Budget {
   declined_until_month: string | null;
+  base_limit_usd?: number;
 }
 
 interface BudgetStateFields {
@@ -95,8 +96,8 @@ function roundUsd(n: number): number {
 function defaultState(month: string): BudgetStateFields {
   return {
     month,
-    ordinary: { limit_usd: DEFAULT_BUDGET_LIMIT_USD, spent_usd: 0, warn_at: BUDGET_WARN_AT, paused: false, declined_until_month: null },
-    study: { limit_usd: DEFAULT_BUDGET_LIMIT_USD, spent_usd: 0, warn_at: BUDGET_WARN_AT, paused: false, declined_until_month: null },
+    ordinary: { limit_usd: DEFAULT_BUDGET_LIMIT_USD, base_limit_usd: DEFAULT_BUDGET_LIMIT_USD, spent_usd: 0, warn_at: BUDGET_WARN_AT, paused: false, declined_until_month: null },
+    study: { limit_usd: DEFAULT_BUDGET_LIMIT_USD, base_limit_usd: DEFAULT_BUDGET_LIMIT_USD, spent_usd: 0, warn_at: BUDGET_WARN_AT, paused: false, declined_until_month: null },
     questions: [],
     queued_calls: [],
     protocol_deviations: [],
@@ -145,7 +146,9 @@ export class BudgetService {
       const row = await this.load(tx, true);
       const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now()))).fields;
       const target = fields[budget];
-      target.limit_usd = roundUsd(limitUsd);
+      const nextLimit = roundUsd(limitUsd);
+      target.limit_usd = nextLimit;
+      target.base_limit_usd = nextLimit;
       if (target.spent_usd >= target.limit_usd) {
         target.paused = true;
         if (target.declined_until_month !== fields.month && !fields.questions.some((q) => q.budget === budget)) {
@@ -242,16 +245,29 @@ export class BudgetService {
     attempt?: number;
   }): Promise<SpendResult> {
     assertBudgetName(input.budget);
-    if (typeof input.costUsd !== 'number' || !Number.isFinite(input.costUsd) || input.costUsd < 0) {
+    const roundedCost = typeof input.costUsd === 'number' ? roundUsd(input.costUsd) : Number.NaN;
+    if (typeof input.costUsd !== 'number' || !Number.isFinite(input.costUsd) || !Number.isFinite(roundedCost) || roundedCost < 0) {
       throw new ApiError(422, 'invalid_params', 'Cost must be a non-negative finite number');
     }
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const row = await this.load(tx, true);
-      const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(this.now()))).fields;
+      const now = this.now();
+      const fields = this.applyMonthRollover(row?.fields ?? defaultState(monthKey(now))).fields;
       const target = fields[input.budget];
-      const nowIso = this.now().toISOString();
+      const nowIso = now.toISOString();
 
-      const wouldExceed = roundUsd(target.spent_usd + input.costUsd) > target.limit_usd;
+      if (input.budget === 'study' && this.o.studyEnd !== undefined && now.getTime() >= this.o.studyEnd.getTime()) {
+        fields.protocol_deviations.push({
+          id: uuidv7(),
+          mail_id: input.mailId,
+          reason: 'study_window_ended',
+          recorded_at: nowIso,
+        });
+        await this.save(tx, row, fields, 'budget.pause', SYSTEM);
+        return { allowed: false, warning: this.isWarning(target), paused: target.paused };
+      }
+
+      const wouldExceed = roundUsd(target.spent_usd + roundedCost) > target.limit_usd;
       if (target.paused || target.spent_usd >= target.limit_usd || wouldExceed) {
         target.paused = true;
         if (target.declined_until_month === fields.month) {
@@ -355,15 +371,20 @@ export class BudgetService {
         }
 
         let claimed: QueuedAiCall | null = null;
+        let mutated = false;
         for (let i = 0; i < fields.queued_calls.length; i += 1) {
           const call = fields.queued_calls[i]!;
           const b = fields[call.budget];
           const cost = typeof call.cost_usd === 'number' && Number.isFinite(call.cost_usd) ? call.cost_usd : 0;
           if (b.paused || b.spent_usd >= b.limit_usd) continue;
           if (roundUsd(b.spent_usd + cost) > b.limit_usd) {
-            b.paused = true;
+            if (!b.paused) {
+              b.paused = true;
+              mutated = true;
+            }
             if (b.declined_until_month !== fields.month && !fields.questions.some((q) => q.budget === call.budget)) {
               fields.questions.push({ budget: call.budget, asked_at: nowIso });
+              mutated = true;
             }
             continue;
           }
@@ -380,10 +401,10 @@ export class BudgetService {
           break;
         }
 
-        if (claimed || deviations.length > 0 || rolled.changed) {
+        if (claimed || mutated || deviations.length > 0 || rolled.changed) {
           await this.save(tx, row, fields, 'budget.drain', SYSTEM);
         }
-        return { nextCall: claimed, deviations };
+        return { nextCall: claimed, claimedMonth: fields.month, deviations };
       });
 
       allDeviations.push(...step.deviations);
@@ -393,19 +414,34 @@ export class BudgetService {
         await runCall(step.nextCall);
         ran.push(step.nextCall);
       } catch (err) {
-        // Restore the claimed call and refund its cost so a transient failure is not lost.
+        // Restore the claimed call and refund its cost (only if still in the same accounting month)
+        // so a transient failure is not lost.
         const failed = step.nextCall;
+        const claimedMonth = step.claimedMonth;
         await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
           const row = await this.load(tx, true);
           if (!row) return;
           const fields = structuredClone(row.fields);
           const b = fields[failed.budget];
           const cost = typeof failed.cost_usd === 'number' && Number.isFinite(failed.cost_usd) ? failed.cost_usd : 0;
-          b.spent_usd = Math.max(0, roundUsd(b.spent_usd - cost));
-          if (b.spent_usd < b.limit_usd && b.declined_until_month !== fields.month) {
-            b.paused = false;
+          if (fields.month === claimedMonth) {
+            b.spent_usd = Math.max(0, roundUsd(b.spent_usd - cost));
           }
-          fields.queued_calls.unshift(failed);
+          if (failed.budget === 'study' && b.declined_until_month === fields.month) {
+            // Owner declined the study budget while this call was in flight; record deviation instead of requeueing.
+            fields.protocol_deviations.push({
+              id: uuidv7(),
+              mail_id: failed.mail_id,
+              reason: 'budget_declined',
+              recorded_at: this.now().toISOString(),
+            });
+          } else {
+            if (b.spent_usd < b.limit_usd && b.declined_until_month !== fields.month) {
+              b.paused = false;
+              fields.questions = fields.questions.filter((q) => q.budget !== failed.budget);
+            }
+            fields.queued_calls.unshift(failed);
+          }
           await this.save(tx, row, fields, 'budget.drain_rollback', SYSTEM);
         });
         throw err;
@@ -492,6 +528,7 @@ export class BudgetService {
     if (currentMonth <= fields.month) return { fields, changed: false };
     fields.month = currentMonth;
     for (const name of ['ordinary', 'study'] as const) {
+      fields[name].limit_usd = fields[name].base_limit_usd ?? DEFAULT_BUDGET_LIMIT_USD;
       fields[name].spent_usd = 0;
       fields[name].paused = false;
       fields[name].declined_until_month = null;

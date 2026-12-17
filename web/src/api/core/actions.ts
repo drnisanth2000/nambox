@@ -54,10 +54,18 @@ const list = (each: Check, min = 0): Check => (v) =>
   Array.isArray(v) && v.length >= min && v.every(each);
 const uniqueTexts: Check = (v) => list(text, 1)(v) && new Set(v as string[]).size === (v as string[]).length;
 const oneOf = (...values: string[]): Check => (v) => typeof v === 'string' && values.includes(v);
-const filedFile: Check = (v) =>
-  v !== null && typeof v === 'object' && !Array.isArray(v)
-  && Object.keys(v).sort().join() === 'filed_by_action_id,path'
-  && text((v as Params).path) && text((v as Params).filed_by_action_id);
+const SHA256_HEX = /^[0-9a-f]{64}$/i;
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uuid: Check = (v) => typeof v === 'string' && UUID_TEXT.test(v);
+const filedFile: Check = (v) => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const obj = v as Params;
+  const keys = Object.keys(obj).sort().join();
+  if (keys !== 'filed_by_action_id,path' && keys !== 'filed_by_action_id,path,sha256') return false;
+  if (!text(obj.path) || !text(obj.filed_by_action_id)) return false;
+  if (obj.sha256 !== undefined && (typeof obj.sha256 !== 'string' || !SHA256_HEX.test(obj.sha256))) return false;
+  return true;
+};
 
 interface Shape { required: Record<string, Check>; optional?: Record<string, Check> }
 
@@ -79,8 +87,8 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   'mail.untrash_batch': { required: { mail_ids: uniqueTexts, undoes_action_id: text } },
   'pdf.file': { required: { mail_id: text, attachment_name: text, attachment_hash: text, folder: text,
     naming: oneOf('iso_date_content'), file_name: textOrNull, password_protected: bool } },
-  'file.cleanup': { required: { folder: text, files: list(filedFile, 1) } },
-  'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') } },
+  'file.cleanup': { required: { folder: text, files: list(filedFile, 1) }, optional: { device_id: uuid } },
+  'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') }, optional: { device_id: uuid } },
 };
 
 /**

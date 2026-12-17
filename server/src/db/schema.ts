@@ -285,6 +285,8 @@ export const helperJobs = pgTable('helper_jobs', {
   actionType: text('action_type').notNull(),
   params: jsonb('params').notNull(),
   state: text('state').notNull(),
+  targetDeviceId: uuid('target_device_id'),
+  claimId: uuid('claim_id'),
   claimedByDeviceId: uuid('claimed_by_device_id'),
   claimedAt: timestamp('claimed_at', tz),
   leaseExpiresAt: timestamp('lease_expires_at', tz),

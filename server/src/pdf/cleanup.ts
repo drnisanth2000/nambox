@@ -129,13 +129,18 @@ export async function proposeFolderCleanup(
   // exact path and filing action_proposal_id.
   const filedRows = await withTenant(opts.sql, opts.tenantId, (tx) => tx<{
     action_proposal_id: string;
+    filed_by_device_id: string | null;
     saved_path: string;
     saved_sha256: string;
   }[]>`
     SELECT f.action_proposal_id,
+           d.id AS filed_by_device_id,
            ltrim(replace(f.receipt->>'path', '\', '/'), '/') AS saved_path,
            lower(f.receipt->>'sha256') AS saved_sha256
       FROM helper_jobs f
+      LEFT JOIN helper_devices d
+        ON d.id = f.claimed_by_device_id
+       AND d.revoked_at IS NULL
      WHERE f.action_type = 'pdf.file'
        AND f.state = 'succeeded'
        AND f.receipt->'saved' = 'true'::jsonb
@@ -179,7 +184,7 @@ export async function proposeFolderCleanup(
 
   const folderPrefix = `${folder}/`;
   const seenPaths = new Set<string>();
-  const candidates: CleanupCandidate[] = [];
+  const matched: Array<{ candidate: CleanupCandidate; deviceId: string | null }> = [];
 
   for (const row of filedRows) {
     const savedPath = row.saved_path;
@@ -196,14 +201,26 @@ export async function proposeFolderCleanup(
     if (!isOlderThanFinancialYears(parsed, opts.rule.keepFinancialYears, now)) continue;
 
     seenPaths.add(savedPath);
-    candidates.push({
-      path: relative,
-      filed_by_action_id: row.action_proposal_id,
-      sha256: row.saved_sha256,
-      file_date: parsed.iso,
-      financial_year_start: indianFinancialYearStart(parsed.year, parsed.month),
+    matched.push({
+      deviceId: row.filed_by_device_id,
+      candidate: {
+        path: relative,
+        filed_by_action_id: row.action_proposal_id,
+        sha256: row.saved_sha256,
+        file_date: parsed.iso,
+        financial_year_start: indianFinancialYearStart(parsed.year, parsed.month),
+      },
     });
   }
+
+  // Scope each proposal to a single active filing device so files from two Macs are never merged
+  // into one untargeted proposal (which would mark the other Mac's files as missing).
+  const activeDeviceIds = [...new Set(matched.map((m) => m.deviceId).filter((id): id is string => id !== null))].sort();
+  const targetDeviceId = activeDeviceIds[0];
+  const candidates = (targetDeviceId
+    ? matched.filter((m) => m.deviceId === targetDeviceId)
+    : matched
+  ).map((m) => m.candidate);
 
   candidates.sort((a, b) => a.path.localeCompare(b.path));
 
@@ -225,7 +242,9 @@ export async function proposeFolderCleanup(
       files: candidates.map((c) => ({
         path: c.path,
         filed_by_action_id: c.filed_by_action_id,
+        sha256: c.sha256,
       })),
+      ...(targetDeviceId ? { device_id: targetDeviceId } : {}),
     },
     rationale,
     null,

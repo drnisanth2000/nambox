@@ -46,6 +46,8 @@ export interface HelperJob {
   action_type: HelperActionType;
   params: Record<string, unknown>;
   state: 'queued' | 'claimed' | 'succeeded' | 'failed';
+  target_device_id: string | null;
+  claim_id: string | null;
   claimed_by_device_id: string | null;
   claimed_at: string | null;
   lease_expires_at: string | null;
@@ -97,6 +99,8 @@ interface HelperJobRow {
   action_type: HelperActionType;
   params: Record<string, unknown>;
   state: 'queued' | 'claimed' | 'succeeded' | 'failed';
+  target_device_id: string | null;
+  claim_id: string | null;
   claimed_by_device_id: string | null;
   claimed_at: Date | null;
   lease_expires_at: Date | null;
@@ -147,6 +151,8 @@ function toJob(row: HelperJobRow): HelperJob {
     action_type: row.action_type,
     params: row.params,
     state: row.state,
+    target_device_id: row.target_device_id,
+    claim_id: row.claim_id,
     claimed_by_device_id: row.claimed_by_device_id,
     claimed_at: row.claimed_at ? row.claimed_at.toISOString() : null,
     lease_expires_at: row.lease_expires_at ? row.lease_expires_at.toISOString() : null,
@@ -422,6 +428,7 @@ export class DevicePairingService {
 
       const [existing] = await tx<HelperJobRow[]>`
         SELECT id, action_proposal_id, action_type, params, state,
+               target_device_id, claim_id,
                claimed_by_device_id, claimed_at, lease_expires_at,
                completed_at, receipt, error_message, created_at
           FROM helper_jobs
@@ -429,10 +436,25 @@ export class DevicePairingService {
       `;
       if (existing) return toJob(existing);
 
+      let targetDeviceId: string | null = null;
+      if (proposal.params.device_id !== undefined) {
+        const rawTarget = typeof proposal.params.device_id === 'string' ? proposal.params.device_id.trim() : '';
+        if (!UUID.test(rawTarget)) {
+          throw new DeviceAuthError(400, 'invalid_params', 'The target helper device is not valid');
+        }
+        const [dev] = await tx<{ id: string }[]>`
+          SELECT id FROM helper_devices WHERE id = ${rawTarget} AND revoked_at IS NULL
+        `;
+        if (!dev) {
+          throw new DeviceAuthError(409, 'invalid_params', 'The target helper device is not paired');
+        }
+        targetDeviceId = dev.id;
+      }
+
       const jobId = uuidv7();
       const [inserted] = await tx<HelperJobRow[]>`
         INSERT INTO helper_jobs (
-          id, tenant_id, action_proposal_id, action_type, params, state, created_at
+          id, tenant_id, action_proposal_id, action_type, params, state, target_device_id, created_at
         )
         VALUES (
           ${jobId},
@@ -441,9 +463,11 @@ export class DevicePairingService {
           ${proposal.action_type},
           ${tx.json(proposal.params as never)},
           'queued',
+          ${targetDeviceId},
           ${now}
         )
         RETURNING id, action_proposal_id, action_type, params, state,
+                  target_device_id, claim_id,
                   claimed_by_device_id, claimed_at, lease_expires_at,
                   completed_at, receipt, error_message, created_at
       `;
@@ -467,7 +491,8 @@ export class DevicePairingService {
   /**
    * Atomically claims the oldest queued (or lease-expired) job for the authenticated helper.
    * Uses FOR UPDATE SKIP LOCKED so concurrent helpers never receive the same job.
-   * Serializes with kill-switch writes (audit_heads FOR SHARE) and device revocation (helper_devices FOR SHARE).
+   * Serializes with kill-switch writes (audit_heads FOR SHARE) and device revocation (helper_devices FOR SHARE),
+   * respects target_device_id routing, and issues a fresh per-lease claim_id on every claim.
    */
   async claimNextJob(deviceId: string): Promise<HelperJob | null> {
     if (!UUID.test(deviceId)) {
@@ -498,8 +523,8 @@ export class DevicePairingService {
       const [candidate] = await tx<{ id: string }[]>`
         SELECT id
           FROM helper_jobs
-         WHERE state = 'queued'
-            OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow})
+         WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
+           AND (target_device_id IS NULL OR target_device_id = ${deviceId})
          ORDER BY created_at ASC, id ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1
@@ -508,15 +533,18 @@ export class DevicePairingService {
 
       const claimNow = this.now();
       const leaseExpiresAt = new Date(claimNow.getTime() + this.jobLeaseMs);
+      const claimId = uuidv7();
 
       const [claimed] = await tx<HelperJobRow[]>`
         UPDATE helper_jobs
            SET state = 'claimed',
+               claim_id = ${claimId},
                claimed_by_device_id = ${deviceId},
                claimed_at = ${claimNow},
                lease_expires_at = ${leaseExpiresAt}
          WHERE id = ${candidate.id}
         RETURNING id, action_proposal_id, action_type, params, state,
+                  target_device_id, claim_id,
                   claimed_by_device_id, claimed_at, lease_expires_at,
                   completed_at, receipt, error_message, created_at
       `;
@@ -529,6 +557,7 @@ export class DevicePairingService {
         detail: {
           contract: true,
           job_id: candidate.id,
+          claim_id: claimId,
           action_proposal_id: claimed!.action_proposal_id,
           device_id: deviceId,
           action_type: claimed!.action_type,
@@ -543,7 +572,7 @@ export class DevicePairingService {
   async reportJobResult(
     deviceId: string,
     jobId: string,
-    result: { ok: boolean; receipt?: Record<string, unknown>; error?: string },
+    result: { ok: boolean; claim_id?: string; receipt?: Record<string, unknown>; error?: string },
   ): Promise<HelperJob> {
     if (!UUID.test(deviceId)) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
@@ -554,6 +583,9 @@ export class DevicePairingService {
     if (typeof result.ok !== 'boolean') {
       throw new DeviceAuthError(400, 'invalid_params', 'Job result must include ok: true or false');
     }
+    if (result.claim_id !== undefined && (typeof result.claim_id !== 'string' || !UUID.test(result.claim_id))) {
+      throw new DeviceAuthError(400, 'invalid_params', 'claim_id must be a valid UUID');
+    }
     if (result.receipt !== undefined && !isPlainObject(result.receipt)) {
       throw new DeviceAuthError(400, 'invalid_params', 'Job receipt must be a JSON object');
     }
@@ -561,6 +593,7 @@ export class DevicePairingService {
       throw new DeviceAuthError(400, 'invalid_params', 'Job receipt exceeds the 16 KiB limit');
     }
     const receipt = result.receipt ?? null;
+    const expectedClaimId = result.claim_id ?? null;
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       // Lock the tenant audit head FIRST so lock ordering matches ServerApi.approveAction
@@ -577,6 +610,7 @@ export class DevicePairingService {
       const now = this.now();
       const [claimed] = await tx<HelperJobRow[]>`
         SELECT id, action_proposal_id, action_type, params, state,
+               target_device_id, claim_id,
                claimed_by_device_id, claimed_at, lease_expires_at,
                completed_at, receipt, error_message, created_at
           FROM helper_jobs
@@ -584,6 +618,7 @@ export class DevicePairingService {
            AND claimed_by_device_id = ${deviceId}
            AND state = 'claimed'
            AND lease_expires_at > ${now}
+           AND (claim_id IS NULL OR claim_id = ${expectedClaimId}::uuid)
          FOR UPDATE
       `;
       if (!claimed) {
@@ -636,6 +671,7 @@ export class DevicePairingService {
                error_message = ${effectiveError}
          WHERE id = ${jobId}
         RETURNING id, action_proposal_id, action_type, params, state,
+                  target_device_id, claim_id,
                   claimed_by_device_id, claimed_at, lease_expires_at,
                   completed_at, receipt, error_message, created_at
       `;
@@ -690,7 +726,7 @@ export class DevicePairingService {
         }
       } else {
         // If this helper job succeeded, settle approved waiting dependents:
-        // - helper actions -> enqueue into helper_jobs
+        // - helper actions -> validate target_device_id and enqueue into helper_jobs
         // - mail runner / mail cleanup actions -> stay outcome = NULL for their runner
         // - other legacy/non-runner actions -> settle as committed
         const waiting = await tx<{ id: string; action_type: ActionType; action_hash: string; params: Record<string, unknown> }[]>`
@@ -702,10 +738,41 @@ export class DevicePairingService {
         `;
         for (const dep of waiting) {
           if (HELPER_ACTION_TYPES.has(dep.action_type as HelperActionType)) {
+            let depTargetDeviceId: string | null = null;
+            if (dep.params.device_id !== undefined) {
+              const rawTarget = typeof dep.params.device_id === 'string' ? dep.params.device_id.trim() : '';
+              const [dev] = UUID.test(rawTarget)
+                ? await tx<{ id: string }[]>`SELECT id FROM helper_devices WHERE id = ${rawTarget} AND revoked_at IS NULL`
+                : [];
+              if (!dev) {
+                const revokedReceipt = {
+                  provider: 'server',
+                  at: now.toISOString(),
+                  response: 'the target helper device is no longer paired',
+                };
+                await tx`
+                  UPDATE action_proposals
+                     SET outcome = 'failed',
+                         receipt = ${JSON.stringify(revokedReceipt)}::text::jsonb
+                   WHERE id = ${dep.id} AND outcome IS NULL
+                `;
+                await appendAuditEvent(tx, this.tenantId, {
+                  actorId: deviceId,
+                  actorKind: 'system',
+                  action: dep.action_type,
+                  outcome: 'failed',
+                  contentHash: dep.action_hash,
+                  reason: 'target helper device is not paired',
+                  detail: { contract: true, action_proposal_id: dep.id },
+                });
+                continue;
+              }
+              depTargetDeviceId = dev.id;
+            }
             const depJobId = uuidv7();
             const inserted = await tx<{ id: string }[]>`
               INSERT INTO helper_jobs (
-                id, tenant_id, action_proposal_id, action_type, params, state, created_at
+                id, tenant_id, action_proposal_id, action_type, params, state, target_device_id, created_at
               )
               VALUES (
                 ${depJobId},
@@ -714,6 +781,7 @@ export class DevicePairingService {
                 ${dep.action_type},
                 ${JSON.stringify(dep.params)}::text::jsonb,
                 'queued',
+                ${depTargetDeviceId},
                 ${now}
               )
               ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING

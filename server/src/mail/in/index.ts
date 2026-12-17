@@ -1,3 +1,8 @@
-export { connectGmail, type FetchedMail, type FolderState, type MailClient, type ReadOnlyFolder } from './client.js';
-export { MailImporter, type Gate, type GateVerdict, type ImportReport, type MailImporterOptions } from './import.js';
+export {
+  connectGmail, type FetchedMail, type FolderState, type MailClient, type ObservedMail, type ReadOnlyFolder, type Whereabouts,
+} from './client.js';
+export {
+  MailImporter, stateOf, type Gate, type GateVerdict, type GmailState, type ImportReport, type MailImporterOptions,
+  type MailLocation,
+} from './import.js';
 export { parseMail, type AttachmentInfo, type ParsedMail } from './parse.js';

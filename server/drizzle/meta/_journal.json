@@ -29,6 +29,34 @@
       "when": 1766016000000,
       "tag": "0003_setup",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1766102400000,
+      "tag": "0004_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1766188800000,
+      "tag": "0005_auth",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1766275200000,
+      "tag": "0006_record_erasure",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1766361600000,
+      "tag": "0007_devices",
+      "breakpoints": true
     }
   ]
 }

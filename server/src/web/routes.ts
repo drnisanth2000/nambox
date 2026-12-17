@@ -3,13 +3,23 @@
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
 import { Hono, type Context } from 'hono';
 import type {
-  ActionType, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
-  SetupInput,
+  ActionType, BudgetAnswer, BudgetName, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
+  RuleInput, RulePatch, SetupInput,
 } from '../../../web/src/api/contract.js';
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
+import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
+import {
+  AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
+} from '../auth/index.js';
+import {
+  DeviceAuthError, readBearerToken, type DevicePairingService,
+} from '../devices/index.js';
 import type { ServerApi } from '../records/ServerApi.js';
+import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
+import type { BudgetService } from '../study/budget.js';
+import type { StudyService } from '../study/study.js';
 
 export type ApiMethodName = (typeof API_METHODS)[number];
 
@@ -40,10 +50,10 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   getAudit: { method: 'GET', path: '/api/v1/audit', owner: 'A3', built: true },
   getKillSwitch: { method: 'GET', path: '/api/v1/kill-switch', owner: 'A3', built: true },
   setKillSwitch: { method: 'POST', path: '/api/v1/kill-switch', owner: 'A3', built: true },
-  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: false },
-  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: false },
-  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: false },
-  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: false },
+  listRules: { method: 'GET', path: '/api/v1/rules', owner: 'C6', built: true },
+  createRule: { method: 'POST', path: '/api/v1/rules', owner: 'C6', built: true },
+  editRule: { method: 'POST', path: '/api/v1/rules/:id', owner: 'C6', built: true },
+  removeRule: { method: 'POST', path: '/api/v1/rules/:id/remove', owner: 'C6', built: true },
   getStudyCard: { method: 'GET', path: '/api/v1/study/:mailId', owner: 'C7', built: false },
   decideStudyMail: { method: 'POST', path: '/api/v1/study/:mailId/decide', owner: 'C7', built: false },
   listDecodeMismatches: { method: 'GET', path: '/api/v1/decode-mismatches', owner: 'C5', built: false },
@@ -56,7 +66,7 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   finishSetup: { method: 'POST', path: '/api/v1/setup/finish', owner: 'A4', built: true },
   listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: false },
   revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: false },
-  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: false },
+  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: true },
 };
 
 class HttpRequestError extends Error {
@@ -116,8 +126,46 @@ export interface ApiRouterDeps {
     | 'getAudit' | 'getKillSwitch' | 'setKillSwitch'
   > | ServerApi;
   setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
+  decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
   /** Optional hook called on unexpected 500 errors (defaults to logging error name and route path only). */
   onError?: (err: unknown, path: string) => void;
+  rules?: Pick<RulesService, 'listRules' | 'createRule' | 'editRule' | 'removeRule'>;
+  study?: Pick<StudyService, 'getStudyCard' | 'decideStudyMail'>;
+  budgets?: Pick<BudgetService, 'getBudgets' | 'changeBudgetLimit' | 'answerBudgetQuestion'>;
+  auth?: AuthService;
+  devices?: DevicePairingService;
+  /**
+   * Optional Cloudflare Access service-token verifier for /api/v1/helper/* requests.
+   * In production, Cloudflare Access enforces service tokens at the tunnel edge; this hook
+   * allows defense-in-depth checks and tests for service-token revocation.
+   */
+  verifyCloudflareAccess?: (headers: {
+    clientId: string | null;
+    clientSecret: string | null;
+  }) => boolean | Promise<boolean>;
+  /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
+  secureCookies?: boolean;
+}
+
+const PUBLIC_AUTH_SUFFIXES = new Set([
+  '/auth/status',
+  '/auth/register/options',
+  '/auth/register/verify',
+  '/auth/login/options',
+  '/auth/login/verify',
+]);
+
+function normalizeApiPath(path: string): string {
+  return path.startsWith('/api/v1/') ? path.slice('/api/v1'.length) : path;
+}
+
+function isPublicAuthPath(path: string): boolean {
+  return PUBLIC_AUTH_SUFFIXES.has(normalizeApiPath(path));
+}
+
+function isHelperPath(path: string): boolean {
+  const normalized = normalizeApiPath(path);
+  return normalized === '/helper' || normalized.startsWith('/helper/');
 }
 
 /**
@@ -125,10 +173,14 @@ export interface ApiRouterDeps {
  */
 export function createApiRouter(deps: ApiRouterDeps): Hono {
   const api = new Hono();
+  const secureCookies = deps.secureCookies ?? true;
 
   api.onError((err, c) => {
     if (err instanceof ApiError) {
       return c.json(errorEnvelope(err), err.status);
+    }
+    if (err instanceof AuthError || err instanceof DeviceAuthError) {
+      return c.json({ code: err.code, message: err.message }, err.status);
     }
     if (err instanceof HttpRequestError) {
       return c.json({ code: err.code, message: err.message }, err.status);
@@ -143,14 +195,18 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   // §11.7 HTTP boundary checks on every state-changing / JSON-body request under /api/v1:
-  // 1. Sec-Fetch-Site must be `same-origin` (rejects cross-site, same-site, and absent).
+  // 1. Sec-Fetch-Site must be `same-origin` for browser routes (rejects cross-site, same-site, and absent).
+  //    Helper routes (/helper/*) authenticate with a Bearer device token (never cookies), so CSRF
+  //    headers do not apply to them.
   // 2. Content-Type must be `application/json`.
   api.use('*', async (c, next) => {
     const method = c.req.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-      const secFetchSite = c.req.header('sec-fetch-site');
-      if (secFetchSite !== 'same-origin') {
-        return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
+      if (!isHelperPath(c.req.path)) {
+        const secFetchSite = c.req.header('sec-fetch-site');
+        if (secFetchSite !== 'same-origin') {
+          return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
+        }
       }
       const contentType = c.req.header('content-type') ?? '';
       const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase();
@@ -161,6 +217,24 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await next();
   });
 
+  // A5: every browser API route except public passkey login/bootstrap endpoints requires an active session.
+  // Helper routes (/helper/*) use their own pairing-code / Bearer device-token authentication.
+  if (deps.auth) {
+    const auth = deps.auth;
+    api.use('*', async (c, next) => {
+      if (isPublicAuthPath(c.req.path) || isHelperPath(c.req.path)) {
+        await next();
+        return;
+      }
+      const token = readSessionCookie(c.req.header('cookie'));
+      const session = await auth.verifySession(token);
+      if (!session) {
+        return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+      }
+      await next();
+    });
+  }
+
   const requireRecords = () => {
     if (!deps.records) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
     return deps.records;
@@ -168,6 +242,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   const requireSetup = () => {
     if (!deps.setup) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
     return deps.setup;
+  };
+  const requireRules = () => {
+    if (!deps.rules) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
+    return deps.rules;
   };
 
   // --- Core §11.7 reads & writes (ServerApi) ---
@@ -309,22 +387,253 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json(await requireSetup().finishSetup(idempotencyKey(c)));
   });
 
-  // --- Unbuilt first-release routes (replaced by C5, C6, C7, C8, D2, B6) ---
+  // --- Rules (C6) ---
 
-  api.get('/rules', notBuiltResponse);
-  api.post('/rules', notBuiltResponse);
-  api.post('/rules/:id', notBuiltResponse);
-  api.post('/rules/:id/remove', notBuiltResponse);
-  api.get('/study/:mailId', notBuiltResponse);
-  api.post('/study/:mailId/decide', notBuiltResponse);
-  api.get('/decode-mismatches', notBuiltResponse);
-  api.post('/decode-mismatches/:id/resolve', notBuiltResponse);
-  api.get('/budgets', notBuiltResponse);
-  api.post('/budgets/:budget/limit', notBuiltResponse);
-  api.post('/budgets/:budget/answer', notBuiltResponse);
-  api.get('/devices', notBuiltResponse);
-  api.post('/devices/:id/revoke', notBuiltResponse);
-  api.post('/records/:id/tags', notBuiltResponse);
+  api.get('/rules', async (c) => c.json(await requireRules().listRules()));
+
+  api.post('/rules', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireRules().createRule(body as unknown as RuleInput, idempotencyKey(c)));
+  });
+
+  api.post('/rules/:id', async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(await requireRules().editRule(c.req.param('id'), body as unknown as RulePatch, idempotencyKey(c)));
+  });
+
+  api.post('/rules/:id/remove', async (c) => {
+    await readJsonObject(c);
+    await requireRules().removeRule(c.req.param('id'), idempotencyKey(c));
+    return c.json(null);
+  });
+
+  // --- Unbuilt first-release routes (replaced by C5, C7, C8, D2, B6) ---
+
+  api.get('/study/:mailId', async (c) => {
+    if (!deps.study) return notBuiltResponse(c);
+    return c.json(await deps.study.getStudyCard(c.req.param('mailId')));
+  });
+  api.post('/study/:mailId/decide', async (c) => {
+    if (!deps.study) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.study.decideStudyMail(c.req.param('mailId'), body as unknown as MailChoice, idempotencyKey(c)));
+  });
+  api.get('/decode-mismatches', async (c) => {
+    if (!deps.decode) return notBuiltResponse(c);
+    return c.json(await deps.decode.listDecodeMismatches());
+  });
+  api.post('/decode-mismatches/:id/resolve', async (c) => {
+    if (!deps.decode) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.decode.resolveDecodeMismatch(c.req.param('id'), body as unknown as DecodeResolution, idempotencyKey(c)));
+  });
+  api.get('/budgets', async (c) => {
+    if (!deps.budgets) return notBuiltResponse(c);
+    return c.json(await deps.budgets.getBudgets());
+  });
+  api.post('/budgets/:budget/limit', async (c) => {
+    if (!deps.budgets) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const limitUsd = typeof body.limit_usd === 'number' ? body.limit_usd : Number.NaN;
+    return c.json(await deps.budgets.changeBudgetLimit(c.req.param('budget') as BudgetName, limitUsd, idempotencyKey(c)));
+  });
+  api.post('/budgets/:budget/answer', async (c) => {
+    if (!deps.budgets) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.budgets.answerBudgetQuestion(c.req.param('budget') as BudgetName, body as unknown as BudgetAnswer, idempotencyKey(c)));
+  });
+  // --- A5: Passkey login & device revocation ---
+
+  api.get('/auth/status', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const token = readSessionCookie(c.req.header('cookie'));
+    return c.json(await deps.auth.getStatus(token));
+  });
+
+  api.post('/auth/register/options', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const token = readSessionCookie(c.req.header('cookie'));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
+    return c.json(await deps.auth.beginRegistration({ rawSessionToken: token, bootstrapToken }));
+  });
+
+  api.post('/auth/register/verify', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (typeof body.challengeId !== 'string' || !isPlainObject(body.response)) {
+      throw new AuthError(400, 'invalid_params', 'challengeId and WebAuthn response are required');
+    }
+    const token = readSessionCookie(c.req.header('cookie'));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
+    const result = await deps.auth.finishRegistration({
+      challengeId: body.challengeId,
+      response: body.response as unknown as Parameters<AuthService['finishRegistration']>[0]['response'],
+      ...(typeof body.deviceName === 'string' ? { deviceName: body.deviceName } : {}),
+      rawSessionToken: token,
+      bootstrapToken,
+    });
+    c.header('Set-Cookie', buildSessionCookie(result.sessionToken, {
+      maxAgeSeconds: deps.auth.sessionMaxAgeSeconds,
+      secure: secureCookies,
+    }));
+    return c.json({ device: result.device, session: result.session });
+  });
+
+  api.post('/auth/login/options', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    await readJsonObject(c);
+    return c.json(await deps.auth.beginAuthentication());
+  });
+
+  api.post('/auth/login/verify', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (typeof body.challengeId !== 'string' || !isPlainObject(body.response)) {
+      throw new AuthError(400, 'invalid_params', 'challengeId and WebAuthn response are required');
+    }
+    const result = await deps.auth.finishAuthentication({
+      challengeId: body.challengeId,
+      response: body.response as unknown as Parameters<AuthService['finishAuthentication']>[0]['response'],
+    });
+    c.header('Set-Cookie', buildSessionCookie(result.sessionToken, {
+      maxAgeSeconds: deps.auth.sessionMaxAgeSeconds,
+      secure: secureCookies,
+    }));
+    return c.json({ session: result.session });
+  });
+
+  api.post('/auth/logout', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    await readJsonObject(c);
+    const token = readSessionCookie(c.req.header('cookie'));
+    await deps.auth.logout(token);
+    c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
+    return c.json({ ok: true });
+  });
+
+  api.get('/devices', async (c) => {
+    if (!deps.auth && !deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to manage devices');
+    }
+    const [passkeys, helpers] = await Promise.all([
+      deps.auth.listDevices(),
+      deps.devices ? deps.devices.listDevices() : Promise.resolve([]),
+    ]);
+    return c.json([...passkeys, ...helpers]);
+  });
+
+  api.post('/devices/pair-code', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to create a pairing code');
+    }
+    const body = await readJsonObject(c);
+    const deviceName = typeof body.device_name === 'string' ? body.device_name : undefined;
+    return c.json(await deps.devices.createPairingCode(
+      deviceName !== undefined ? { deviceName } : {},
+    ));
+  });
+
+  api.post('/devices/:id/revoke', async (c) => {
+    if (!deps.auth && !deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to revoke a device');
+    }
+    await readJsonObject(c);
+    const id = c.req.param('id');
+    const key = idempotencyKey(c);
+    if (deps.devices && await deps.devices.hasDevice(id)) {
+      return c.json(await deps.devices.revokeDevice(id, key));
+    }
+    return c.json(await deps.auth.revokeDevice(id, key));
+  });
+
+  // --- D2: Mac helper outbound channel (pairing + single-claim job polling) ---
+
+  const requireHelperAccess = async (c: Context): Promise<void> => {
+    if (!deps.verifyCloudflareAccess) return;
+    const allowed = await deps.verifyCloudflareAccess({
+      clientId: c.req.header('cf-access-client-id') ?? null,
+      clientSecret: c.req.header('cf-access-client-secret') ?? null,
+    });
+    if (!allowed) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'Cloudflare Access service token is invalid or revoked');
+    }
+  };
+
+  api.post('/helper/pair', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const body = await readJsonObject(c);
+    if (typeof body.code !== 'string') {
+      throw new DeviceAuthError(400, 'invalid_params', 'Pairing code is required');
+    }
+    const deviceName = typeof body.device_name === 'string' ? body.device_name : undefined;
+    return c.json(await deps.devices.exchangePairingCode({
+      code: body.code,
+      ...(deviceName !== undefined ? { deviceName } : {}),
+    }));
+  });
+
+  api.post('/helper/jobs/claim', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
+    if (!device) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
+    }
+    await readJsonObject(c);
+    const job = await deps.devices.claimNextJob(device.id);
+    return c.json({ job });
+  });
+
+  api.post('/helper/jobs/:id/result', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
+    if (!device) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
+    }
+    const body = await readJsonObject(c);
+    if (typeof body.ok !== 'boolean') {
+      throw new DeviceAuthError(400, 'invalid_params', 'Job result must include ok: true or false');
+    }
+    if (body.receipt !== undefined && !isPlainObject(body.receipt)) {
+      throw new DeviceAuthError(400, 'invalid_params', 'Job receipt must be a JSON object');
+    }
+    const job = await deps.devices.reportJobResult(device.id, c.req.param('id'), {
+      ok: body.ok,
+      ...(body.receipt !== undefined ? { receipt: body.receipt } : {}),
+      ...(typeof body.error === 'string' ? { error: body.error } : {}),
+    });
+    return c.json({ job });
+  });
+  api.post('/records/:id/tags', async (c) => {
+    const records = requireRecords();
+    if (!('tagMail' in records) || typeof records.tagMail !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (
+      typeof body.base_version_id !== 'string'
+      || typeof body.base_content_hash !== 'string'
+      || !Array.isArray(body.tags)
+      || !body.tags.every((x): x is string => typeof x === 'string')
+    ) {
+      throw new ApiError(422, 'invalid_params', 'base_version_id, base_content_hash, and string[] tags are required');
+    }
+    return c.json(await records.tagMail(
+      c.req.param('id'),
+      body.base_version_id,
+      body.base_content_hash,
+      body.tags,
+      idempotencyKey(c),
+    ));
+  });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

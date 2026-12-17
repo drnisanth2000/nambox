@@ -28,11 +28,30 @@ export function createApp(opts: AppOptions = {}): Hono {
 
   app.get('/health', (c) => c.json(health()));
 
-  if (opts.records !== undefined || opts.setup !== undefined) {
+  if (
+    opts.records !== undefined
+    || opts.setup !== undefined
+    || opts.rules !== undefined
+    || opts.decode !== undefined
+    || opts.study !== undefined
+    || opts.budgets !== undefined
+    || opts.auth !== undefined
+    || opts.devices !== undefined
+  ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
       ...(opts.setup !== undefined ? { setup: opts.setup } : {}),
+      ...(opts.decode !== undefined ? { decode: opts.decode } : {}),
       ...(opts.onError !== undefined ? { onError: opts.onError } : {}),
+      ...(opts.rules !== undefined ? { rules: opts.rules } : {}),
+      ...(opts.study !== undefined ? { study: opts.study } : {}),
+      ...(opts.budgets !== undefined ? { budgets: opts.budgets } : {}),
+      ...(opts.auth !== undefined ? { auth: opts.auth } : {}),
+      ...(opts.devices !== undefined ? { devices: opts.devices } : {}),
+      ...(opts.verifyCloudflareAccess !== undefined
+        ? { verifyCloudflareAccess: opts.verifyCloudflareAccess }
+        : {}),
+      ...(opts.secureCookies !== undefined ? { secureCookies: opts.secureCookies } : {}),
     }));
   }
 

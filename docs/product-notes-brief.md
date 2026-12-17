@@ -14,6 +14,9 @@ Consolidated on 2026-12-05 from rounds 1–43. This file is the live record. The
 
 | Date | Round | What changed |
 | --- | --- | --- |
+| 2026-12-15 | 108 | "Delete forever" now wipes the mail's older copies, proposal snapshots and telemetry link through one audited erasure path; saving drafts moves to B4 (246). |
+| 2026-12-15 | 107 | Approved Gmail changes stay "approved" until the mail runner makes them in Gmail, then show "done" or "failed" (245). |
+| 2026-12-15 | 106 | A mail deleted in Gmail is not put in NamBox's Trash; NamBox only notes that it was deleted (244). |
 | 2026-12-15 | 105 | The owner agreed the mail reader holds possible patient mail, keeping only where it sits in Gmail, until encrypted patient storage exists (243). |
 | 2026-12-15 | 104 | The owner chose how the AI keeps its memory across models: a work file kept in NamBox, the main way, with stable-first requests, one model per task and short summaries (241). Requests are built stable-first from C5 on; the work file comes with the Creator studio. Direct log-ins to Grok or Gemini are proposed, not decided (242). |
 | 2026-12-15 | 103 | The owner approved how secrets are stored (240): sealed by the server with AES-256-GCM, versioned keys, the master key from Oracle's vault. Envelope encryption is looked at again in F2. |
@@ -380,7 +383,7 @@ Append-only, non-phi, and holding no object content. Three tables and one derive
 
 **Where it lives.** The same Postgres and the same tenancy, in its own `telemetry` schema, under the same NOBYPASSRLS role and the same `SET LOCAL` context as everything else. A second schema, not a second data store: nothing new to operate, back up, or lose.
 
-**Erasure, and the one carve-out in append-only.** `object_id` is set to NULL when its record is erased, or thirteen months after that row's `arrived_at`, whichever comes first. Every other column survives, so every aggregate and the whole decay curve survive an erasure intact. Append-only therefore permits exactly one update — `object_id` to NULL, no other column — enforced by the trigger rather than by convention, and each such update writes its own audit event. That is the only exception to append-only anywhere in the schema, and it is written here as the only one. This closes exposure (b).
+**Erasure, and the one carve-out in append-only.** `object_id` is set to NULL when its record is erased, or thirteen months after that row's `arrived_at`, whichever comes first. Every other column survives, so every aggregate and the whole decay curve survive an erasure intact. Append-only therefore permits exactly one update — `object_id` to NULL, no other column — enforced by the trigger rather than by convention, and each such update writes its own audit event. That is the only exception to append-only anywhere in the schema, and it is written here as the only one. (Round 108, decision 246, adds a second, for erasure itself: an audited record.erase path that may only empty a record's older versions and proposal snapshots, once; audit_events stays untouched.) This closes exposure (b).
 
 **Retention.** Row-level telemetry is purged twenty-four months after `arrived_at`. Monthly aggregates are written into a plain table before each purge and kept — a plain table and not a materialized view, because 11.5 bars materialized views over tenant tables.
 
@@ -444,7 +447,7 @@ Nine places where earlier answers disagree. Each needs your yes to the recommend
 
 ## 4. Decision register, by topic
 
-133 rows are decided by the owner, 92 are proposals awaiting your yes, and 1 is open. Rows cover all 243 decisions; merged duplicates share a row. Change a status with its dropdown.
+136 rows are decided by the owner, 92 are proposals awaiting your yes, and 1 is open. Rows cover all 246 decisions; merged duplicates share a row. Change a status with its dropdown.
 
 ### A. Vision and scope
 
@@ -718,6 +721,9 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 241 | Keeping the AI's memory when switching models: NamBox keeps the memory, not the AI company. Each piece of long work (a script in the Creator studio, say) gets a short **work file**, a normal NamBox record with versions, history and owner approval: the goal and style rules, decisions so far, a running summary and the latest draft. Any model reads it at the start, so a switch loses nothing that matters. Like every request, it holds codes, never real patient details. With it: every request puts the parts that rarely change first and the new question last, so each model reuses its cache (built now, in C5); one model per task, switched between tasks, not in the middle; and the summary kept short. The work file is built with the Creator studio (Phase 3) | Decided | Owner, round 104: "yes, record it with the work file as main" |
 | 242 | Logging in to AI companies directly (such as Grok or Gemini, through the owner's own account) as well as through OpenRouter, which the build uses today. It would let a work file move between those models too | Proposed | Raised by the owner, round 104; OpenRouter stays the route until the owner decides |
 | 243 | Until encrypted patient storage exists (C4), the mail reader holds any mail the gate does not call ordinary (patient, unsure, or a gate error): its record keeps only where the mail sits in Gmail and the title "Held: possible patient mail", never its sender, subject or text. Held mail is filled in once encrypted storage lands. | Decided | Owner, round 105: "ok" (to holding possible patient mail until encrypted storage is built) |
+| 244 | A mail deleted in Gmail stays out of NamBox's own Trash: Trash lives in one place, Gmail. NamBox keeps the record and shows a small note that the mail was moved to Gmail's Trash or deleted for good. | Decided | Owner, round 106: "deleting a mail in Gmail is deleted from gmail and a small mention in nambox that it has been deleted why keep trash at two places" |
+| 245 | An approved Gmail change shows as "approved" first and "done" (or "failed", with the reason) only once Gmail confirms it. The mail runner carries it out a few seconds after approval; the kill switch holds anything not yet sent. | Decided | Owner, round 107: "yes, connect approvals to Gmail" |
+| 246 | "Delete forever" also empties the mail's older copies in its history, the proposal snapshots and settled actions about it, and its telemetry link (object_id). It runs through one audited erasure path: the transaction first writes its own record.erase audit event, and the database allows only emptying, once, for that record. Ordinary code still cannot rewrite or delete history, and audit_events is never touched, so the chain still verifies (§11.4). Saving a Gmail draft moves to B4 and stays its own approved action. | Decided | Owner, round 108: "Yes, wipe the older copies on "delete forever" too (that matches §11.4's erasure model)" and "Moving "save draft" into B4 sounds good (just keep saving a Gmail draft as its own approved action)" |
 
 ### J. Packs for later (after the first release)
 

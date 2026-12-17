@@ -16,11 +16,13 @@ import type { HarnessOptions, MakeHarness } from '../../../web/src/api/contract-
 import { messagesSuite } from '../../../web/src/api/contract-suite/messages.js';
 import { pagingSuite } from '../../../web/src/api/contract-suite/paging.js';
 import { readsSuite } from '../../../web/src/api/contract-suite/reads.js';
+import { rulesSuite } from '../../../web/src/api/contract-suite/rules.js';
 import { callWrite } from '../../../web/src/api/write.js';
 import { createApp } from '../app.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import { serverHarness } from '../records/serverHarness.js';
+import { RulesService } from '../rules/RulesService.js';
 import { SetupService } from '../setup/SetupService.js';
 import { listen, type RunningServer } from './listen.js';
 import { API_ROUTES } from './routes.js';
@@ -55,7 +57,8 @@ const makeHttpHarness: MakeHarness = async (opts: HarnessOptions = {}) => {
   const base = await serverHarness(db!)({});
   const tenantId = (base as typeof base & { tenantId: string }).tenantId;
   const setup = new SetupService({ sql: db!.as('nambox_app'), tenantId, clock: base.clock });
-  const app = createApp({ records: base.api as ServerApi, setup });
+  const rules = new RulesService({ sql: db!.as('nambox_app'), tenantId, clock: base.clock });
+  const app = createApp({ records: base.api as ServerApi, setup, rules });
   const running = await listen(app);
   servers.push(running);
   const client = new HttpApi({
@@ -80,6 +83,7 @@ builderRulesSuite(makeHttpHarness);
 batchAuditSuite(makeHttpHarness);
 actionWritesSuite(makeHttpHarness);
 messagesSuite(makeHttpHarness);
+rulesSuite(makeHttpHarness);
 
 describe('HTTP API + HttpApi (A4)', () => {
   it('runs first-run setup over HTTP, validates inputs, syncs registry tags, and retries lost responses', async () => {
@@ -131,6 +135,28 @@ describe('HTTP API + HttpApi (A4)', () => {
     expect((await lossy.api.getSetup()).done).toBe(true);
   });
 
+  it('creates and edits rules over HTTP with lost-response idempotency retry', async () => {
+    let loseCreate = true;
+    const h = await makeHttpHarness({
+      loseResponseAfterWrite: (m) => {
+        if (m === 'createRule' && loseCreate) {
+          loseCreate = false;
+          return true;
+        }
+        return false;
+      },
+    });
+    const created = await callWrite((key) =>
+      h.api.createRule({
+        name: 'Lab reports',
+        when: { sender: 'lab@clinic.example.test', subject_has: 'Result' },
+        then: { add_tags: ['Clinic'] },
+      }, key));
+    expect(loseCreate).toBe(false);
+    expect(created).toMatchObject({ name: 'Lab reports', source: 'owner', enabled: true });
+    expect((await h.api.listRules()).filter((r) => r.name === 'Lab reports')).toHaveLength(1);
+  });
+
   it('gives every method in API_METHODS an HTTP route and answers 501 not_built for unbuilt A7 methods', async () => {
     expect(Object.keys(API_ROUTES).sort()).toEqual([...API_METHODS].sort());
 
@@ -138,10 +164,6 @@ describe('HTTP API + HttpApi (A4)', () => {
     const api = h.api;
 
     const unbuiltCalls: [keyof NamBoxApi, () => Promise<unknown>][] = [
-      ['listRules', () => api.listRules()],
-      ['createRule', () => api.createRule({ name: 'R', when: { sender: 'a@example.test' }, then: { add_tags: ['Company'] } }, 'k1')],
-      ['editRule', () => api.editRule('rule-1', { enabled: false }, 'k2')],
-      ['removeRule', () => api.removeRule('rule-1', 'k3')],
       ['getStudyCard', () => api.getStudyCard(h.id('mail-2'))],
       ['decideStudyMail', () => api.decideStudyMail(h.id('mail-2'), { tags: ['College'], action: 'keep' }, 'k4')],
       ['listDecodeMismatches', () => api.listDecodeMismatches()],
@@ -151,7 +173,6 @@ describe('HTTP API + HttpApi (A4)', () => {
       ['answerBudgetQuestion', () => api.answerBudgetQuestion('study', { spend_more_usd: 10 }, 'k7')],
       ['listDevices', () => api.listDevices()],
       ['revokeDevice', () => api.revokeDevice('device-1', 'k8')],
-      ['tagMail', () => api.tagMail(h.id('mail-1'), 'v1', 'h1', ['Company'], 'k9')],
     ];
 
     const unbuiltExpected = Object.entries(API_ROUTES)

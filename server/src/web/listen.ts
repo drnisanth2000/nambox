@@ -1,12 +1,19 @@
 // A4: dependency-free Node HTTP server bridge for Hono's Web Standard fetch() handler.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { Readable } from 'node:stream';
 import type { Hono } from 'hono';
+
+const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
 
 export interface ListenOptions {
   host?: string;
   port?: number;
+  /** Maximum request body size in bytes before returning 413. Defaults to 1 MiB. */
+  maxBodyBytes?: number;
+  /** Optional allowlist of Host header hostnames (without port) to prevent DNS rebinding. */
+  allowedHosts?: readonly string[];
+  /** Optional server-side error logger (never logs request bodies or secrets). */
+  onError?: (err: unknown, path: string) => void;
 }
 
 export interface RunningServer {
@@ -15,9 +22,92 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
-function toWebRequest(req: IncomingMessage): Request {
-  const host = req.headers.host ?? '127.0.0.1';
-  const url = new URL(req.url ?? '/', `http://${host}`);
+class RequestLimitError extends Error {
+  readonly status: 413 | 421;
+  readonly code: 'payload_too_large' | 'misdirected_request';
+
+  constructor(status: 413 | 421, code: 'payload_too_large' | 'misdirected_request', message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function formatHostForUrl(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
+function extractHostname(rawHostHeader: string): string | null {
+  const trimmed = rawHostHeader.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(`http://${trimmed}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const rawLen = req.headers['content-length'];
+  if (rawLen !== undefined) {
+    const declared = Number(rawLen);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return Promise.reject(new RequestLimitError(413, 'payload_too_large', 'Request body is too large'));
+    }
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        cleanup();
+        req.pause();
+        reject(new RequestLimitError(413, 'payload_too_large', 'Request body is too large'));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks, total));
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
+}
+
+async function toWebRequest(
+  req: IncomingMessage,
+  allowedHostnames: ReadonlySet<string>,
+  maxBodyBytes: number,
+): Promise<Request> {
+  const rawHost = req.headers.host ?? '127.0.0.1';
+  const hostname = extractHostname(rawHost);
+  if (!hostname || (allowedHostnames.size > 0 && !allowedHostnames.has(hostname))) {
+    throw new RequestLimitError(421, 'misdirected_request', 'Unexpected Host header');
+  }
+  const url = new URL(req.url ?? '/', `http://${rawHost}`);
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -29,10 +119,10 @@ function toWebRequest(req: IncomingMessage): Request {
   }
   const method = (req.method ?? 'GET').toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
-  const init: RequestInit & { duplex?: 'half' } = { method, headers };
+  const init: RequestInit = { method, headers };
   if (hasBody) {
-    init.body = Readable.toWeb(req) as unknown as NonNullable<RequestInit['body']>;
-    init.duplex = 'half';
+    const body = await readBoundedBody(req, maxBodyBytes);
+    init.body = new Uint8Array(body);
   }
   return new Request(url, init);
 }
@@ -56,14 +146,48 @@ async function writeWebResponse(res: ServerResponse, webRes: Response): Promise<
 export async function listen(app: Hono, opts: ListenOptions = {}): Promise<RunningServer> {
   const host = opts.host ?? '127.0.0.1';
   const port = opts.port ?? 0;
+  const maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+    throw new RangeError('maxBodyBytes must be a positive integer');
+  }
+
+  // Always derive a non-empty Host allowlist so DNS rebinding is blocked on every bind address.
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const defaultHosts = isLoopback
+    ? ['127.0.0.1', 'localhost', '[::1]']
+    : [formatHostForUrl(host).toLowerCase()];
+  const allowedHostnames = new Set<string>(
+    opts.allowedHosts
+      ? opts.allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean)
+      : defaultHosts,
+  );
 
   const server = createServer((req, res) => {
     void (async () => {
       try {
-        const webReq = toWebRequest(req);
+        const webReq = await toWebRequest(req, allowedHostnames, maxBodyBytes);
         const webRes = await app.fetch(webReq);
         await writeWebResponse(res, webRes);
-      } catch {
+      } catch (err) {
+        if (err instanceof RequestLimitError) {
+          if (!res.headersSent) {
+            res.statusCode = err.status;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            if (err.status === 413) res.setHeader('connection', 'close');
+          }
+          res.end(JSON.stringify({ code: err.code, message: err.message }));
+          return;
+        }
+        try {
+          if (opts.onError) {
+            opts.onError(err, req.url ?? '/');
+          } else {
+            const name = err instanceof Error ? err.name : 'UnknownError';
+            console.error(`[nambox] HTTP bridge error (${name}) on ${req.url ?? '/'}`);
+          }
+        } catch {
+          // A failing error logger must never prevent returning the 500 response.
+        }
         if (!res.headersSent) {
           res.statusCode = 500;
           res.setHeader('content-type', 'application/json; charset=utf-8');
@@ -82,7 +206,7 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
   });
 
   const addr = server.address() as AddressInfo;
-  const url = `http://${host}:${addr.port}`;
+  const url = `http://${formatHostForUrl(host)}:${addr.port}`;
 
   return {
     server,

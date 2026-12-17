@@ -53,7 +53,7 @@ describe('D4 server-side PDF filing coordination', () => {
       {
         mail_id: MAIL_ID,
         attachment_name: 'lab.pdf',
-        attachment_hash: 'sha256-expected-111',
+        attachment_hash: '1111111111111111111111111111111111111111111111111111111111111111',
         folder: 'Clinic/Reports',
         naming: 'iso_date_content',
         file_name: '2026-11-30_lab.pdf',
@@ -109,7 +109,7 @@ describe('D4 server-side PDF filing coordination', () => {
       {
         mail_id: MAIL_ID,
         attachment_name: 'receipt.pdf',
-        attachment_hash: 'sha256-approved-999',
+        attachment_hash: '9999999999999999999999999999999999999999999999999999999999999999',
         folder: 'Clinic/Receipts',
         naming: 'iso_date_content',
         file_name: '2026-11-30_receipt.pdf',
@@ -144,7 +144,7 @@ describe('D4 server-side PDF filing coordination', () => {
         receipt: {
           saved: true,
           path: 'Clinic/Receipts/2026-11-30_receipt.pdf',
-          sha256: 'sha256-WRONG-HASH',
+          sha256: 'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
         },
       },
       executeMailDelete: async (mailId) => { deleted.push(mailId); },
@@ -164,7 +164,7 @@ describe('D4 server-side PDF filing coordination', () => {
       {
         mail_id: MAIL_ID,
         attachment_name: 'invoice.pdf',
-        attachment_hash: 'sha256-offline-222',
+        attachment_hash: '2222222222222222222222222222222222222222222222222222222222222222',
         folder: 'Clinic/Invoices',
         naming: 'iso_date_content',
         file_name: '2026-11-30_invoice.pdf',
@@ -202,7 +202,7 @@ describe('D4 server-side PDF filing coordination', () => {
       {
         mail_id: MAIL_ID,
         attachment_name: 'locked-statement.pdf',
-        attachment_hash: 'sha256-locked-333',
+        attachment_hash: '3333333333333333333333333333333333333333333333333333333333333333',
         folder: 'Clinic/Statements',
         naming: 'iso_date_content',
         file_name: null,
@@ -256,7 +256,7 @@ describe('D4 server-side PDF filing coordination', () => {
       {
         mail_id: MAIL_ID,
         attachment_name: 'receipt.pdf',
-        attachment_hash: 'sha256-ok-444',
+        attachment_hash: '4444444444444444444444444444444444444444444444444444444444444444',
         folder: 'Clinic/Receipts',
         naming: 'iso_date_content',
         file_name: '2026-11-30_receipt.pdf',
@@ -294,7 +294,7 @@ describe('D4 server-side PDF filing coordination', () => {
           saved: true,
           path: 'Clinic/Receipts/2026-11-30_receipt-2.pdf',
           file_name: '2026-11-30_receipt-2.pdf',
-          sha256: 'sha256-ok-444',
+          sha256: '4444444444444444444444444444444444444444444444444444444444444444',
           size_bytes: 1234,
           unlocked: false,
         },
@@ -311,7 +311,7 @@ describe('D4 server-side PDF filing coordination', () => {
       {
         mail_id: MAIL_ID,
         attachment_name: 'receipt2.pdf',
-        attachment_hash: 'sha256-ok-555',
+        attachment_hash: '5555555555555555555555555555555555555555555555555555555555555555',
         folder: 'Clinic/Receipts',
         naming: 'iso_date_content',
         file_name: '2026-11-30_receipt2.pdf',
@@ -345,7 +345,7 @@ describe('D4 server-side PDF filing coordination', () => {
           saved: true,
           path: 'Clinic/Receipts/2026-11-30_receipt2.pdf',
           file_name: '2026-11-30_receipt2.pdf',
-          sha256: 'sha256-ok-555',
+          sha256: '5555555555555555555555555555555555555555555555555555555555555555',
           size_bytes: 1234,
           unlocked: false,
         },

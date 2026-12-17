@@ -8,6 +8,7 @@ import type { NamBoxApi, RecordView } from '../../../../web/src/api/contract.js'
 import { classify } from '../../ai/gate/index.js';
 import { proposePdfFiling, type AttachmentFetcher, type PdfFilingRule } from '../../pdf/index.js';
 import type { RulesService } from '../../rules/RulesService.js';
+import type { EvaluationResult } from '../../rules/types.js';
 
 export interface TriageImportedMailOptions {
   api: Pick<NamBoxApi, 'getRecord' | 'createProposal' | 'createActionProposal'>;
@@ -17,6 +18,8 @@ export interface TriageImportedMailOptions {
   attachmentFetcher?: AttachmentFetcher;
   pdfRules?: readonly PdfFilingRule[];
   defaultPdfFolder?: string;
+  /** Optional Presidio + OpenRouter AI suggestion hook for ordinary mail. */
+  suggestAi?: (mail: RecordView, rulesResult: EvaluationResult) => Promise<{ proposalsCreated: number }>;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
 }
@@ -24,6 +27,7 @@ export interface TriageImportedMailOptions {
 export interface TriageReport {
   scanned: number;
   ruleProposals: number;
+  aiProposals: number;
   pdfProposals: number;
   failed: number;
   failedIds: string[];
@@ -54,7 +58,7 @@ function hasPdfAttachment(mail: RecordView): boolean {
 }
 
 export async function triageImportedMail(o: TriageImportedMailOptions): Promise<TriageReport> {
-  const report: TriageReport = { scanned: 0, ruleProposals: 0, pdfProposals: 0, failed: 0, failedIds: [] };
+  const report: TriageReport = { scanned: 0, ruleProposals: 0, aiProposals: 0, pdfProposals: 0, failed: 0, failedIds: [] };
   const uniqueIds = [...new Set(o.mailIds)];
 
   for (const id of uniqueIds) {
@@ -79,7 +83,7 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
     // 1. Rules & workspace pattern suggestions -> idempotent proposals.
     // Pass the full comma-separated recipient list in one evaluateMail() call so
     // matcher.ts preserves owner-over-learned precedence while matching secondary recipients.
-    let evaluated: Awaited<ReturnType<RulesService['evaluateMail']>> | null = null;
+    let evaluated: EvaluationResult | null = null;
     try {
       evaluated = await o.rules.evaluateMail({
         mail_id: mail.id,
@@ -151,7 +155,19 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
       }
     }
 
-    // 2. PDF filing proposals for ordinary mail with PDF attachments.
+    // 2. Presidio + OpenRouter AI suggestions + Study enrollment (opt-in; isolated from Rules/PDF).
+    if (o.suggestAi && evaluated) {
+      try {
+        const aiRes = await o.suggestAi(mail, evaluated);
+        report.aiProposals += aiRes.proposalsCreated;
+      } catch (err) {
+        report.failed += 1;
+        mailFailed = true;
+        o.onError?.(err);
+      }
+    }
+
+    // 3. PDF filing proposals for ordinary mail with PDF attachments.
     if (o.attachmentFetcher && hasPdfAttachment(mail)) {
       try {
         const cards = await proposePdfFiling({

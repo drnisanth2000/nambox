@@ -62,7 +62,7 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   finishSetup: { method: 'POST', path: '/api/v1/setup/finish', owner: 'A4', built: true },
   listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: false },
   revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: false },
-  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: false },
+  tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: true },
 };
 
 class HttpRequestError extends Error {
@@ -485,7 +485,26 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await readJsonObject(c);
     return c.json(await deps.auth.revokeDevice(c.req.param('id'), idempotencyKey(c)));
   });
-  api.post('/records/:id/tags', notBuiltResponse);
+  api.post('/records/:id/tags', async (c) => {
+    const records = requireRecords();
+    if (!('tagMail' in records) || typeof records.tagMail !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (
+      typeof body.base_version_id !== 'string'
+      || typeof body.base_content_hash !== 'string'
+      || !Array.isArray(body.tags)
+      || !body.tags.every((x): x is string => typeof x === 'string')
+    ) {
+      throw new ApiError(422, 'invalid_params', 'base_version_id, base_content_hash, and string[] tags are required');
+    }
+    return c.json(await records.tagMail(
+      c.req.param('id'),
+      body.base_version_id,
+      body.base_content_hash,
+      body.tags,
+      idempotencyKey(c),
+    ));
+  });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

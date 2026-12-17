@@ -99,8 +99,8 @@ export class GmailSync {
       } else {
         // Without a gmail_id we cannot tell a UIDVALIDITY renumber from a deletion; avoid falsely marking gone.
         if (!ref.gmail_id && ref.uid_validity !== uidValidity) continue;
-        // Gone from the folder. Ask Gmail where, once: after that it is no longer in this folder.
-        if (before && before.location !== 'in_folder') continue;
+        // Gone from the folder. Keep tracking archived/trashed mail until permanently gone.
+        if (before && before.location === 'gone') continue;
         const location: MailLocation = ref.gmail_id ? await this.o.client.locate(ref.gmail_id) : 'gone';
         state = { ...(before ?? { read: false, starred: false }), location };
         if (held) delete state.labels;
@@ -193,7 +193,6 @@ function syncWorkspaceTags(
   }
   return [...tags].sort();
 }
-
 function sameState(a: GmailState, b: GmailState): boolean {
   return a.read === b.read && a.starred === b.starred && a.location === b.location
     && JSON.stringify(a.labels ?? null) === JSON.stringify(b.labels ?? null);

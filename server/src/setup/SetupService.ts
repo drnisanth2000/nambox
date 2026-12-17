@@ -129,7 +129,9 @@ export class SetupService {
   }
 
   private async _syncWorkspaceTags(tx: TransactionSql, names: string[]): Promise<void> {
-    // Serialize registry pruning with concurrent tagMail / proposal writes that hold audit_heads.
+    // Share the per-tenant registry advisory lock with ServerApi.createProposal and editRecord,
+    // and serialize with concurrent tagMail / proposal writes that hold audit_heads.
+    await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
     await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR UPDATE`;
     const [row] = await tx<{ registry: Registry }[]>`SELECT registry FROM registries FOR UPDATE`;
     if (!row) return;

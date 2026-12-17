@@ -26,7 +26,7 @@ First Release code, tests, containers, and product records live here:
 npm --prefix server run typecheck && npm --prefix server run build
 npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build
 npm --prefix mac test
-python3 -m unittest discover -s presidio/tests
+PYTHONPATH=presidio python3 -m unittest discover -s presidio/tests
 ```
 
 All names and data shown on the screens and in tests are invented.

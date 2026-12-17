@@ -1,29 +1,71 @@
 // Mac helper runtime: routes claimed approved jobs by action_type to the local
 // filing, folder-cleanup, and agent-handoff handlers, and manages HelperClient polling.
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createFolderCleanupHandler } from './cleanup.js';
 import { HelperClient } from './client.js';
 import { createPdfFilingHandler } from './filing.js';
 import { createAgentHandoffHandler } from './handoff.js';
 
-const FORBIDDEN_ROOT_NAME = /^(?:downloads|desktop)$/i;
+const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
+const INVISIBLE_FORMAT = /\p{Cf}/gu;
+const FORBIDDEN_ROOT_NAME = /^(?:downloads|desktop)\.?$/i;
+
+function checkPathSegments(p) {
+  const segments = p.split(path.sep).filter(Boolean);
+  for (const seg of segments) {
+    const cleaned = seg.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim();
+    if (FORBIDDEN_ROOT_NAME.test(cleaned)) {
+      throw new Error('Helper filing root must never be inside Downloads or Desktop');
+    }
+  }
+}
 
 /**
- * Ensures the configured local filing root is a non-empty absolute path and is never
- * the user's Downloads or Desktop folder (design §7).
+ * Resolves the deepest existing ancestor of `absPath` via `realpathSync` so a symlinked
+ * parent pointing into Downloads or Desktop cannot bypass lexical checks.
+ * @param {string} absPath
+ * @returns {string}
+ */
+function resolveDeepestExistingRealpath(absPath) {
+  let cursor = absPath;
+  const trailing = [];
+  while (true) {
+    try {
+      const real = realpathSync(cursor);
+      return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
+    } catch (err) {
+      if (!err || typeof err !== 'object' || !('code' in err) || err.code !== 'ENOENT') {
+        throw err;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return absPath;
+      trailing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * Ensures the configured local filing root is a non-empty absolute path (with no control
+ * characters) and is never inside the user's Downloads or Desktop folder — either lexically
+ * or through a symlinked ancestor (design §7).
  * @param {string} rootDir
  * @returns {string}
  */
 export function assertSafeRootDir(rootDir) {
-  if (typeof rootDir !== 'string' || rootDir.trim().length === 0) {
-    throw new Error('Helper runtime requires a non-empty rootDir');
+  if (typeof rootDir !== 'string' || rootDir.trim().length === 0 || CONTROL_OR_NULL.test(rootDir)) {
+    throw new Error('Helper runtime requires a non-empty absolute rootDir');
   }
-  const resolved = path.resolve(rootDir.trim());
-  const segments = resolved.split(path.sep).filter(Boolean);
-  if (segments.some((seg) => FORBIDDEN_ROOT_NAME.test(seg))) {
-    throw new Error('Helper filing root must never be inside Downloads or Desktop');
+  const trimmed = rootDir.trim();
+  if (!path.isAbsolute(trimmed)) {
+    throw new Error('Helper runtime requires an absolute rootDir');
   }
-  return resolved;
+  const resolved = path.resolve(trimmed);
+  checkPathSegments(resolved);
+  const realResolved = resolveDeepestExistingRealpath(resolved);
+  checkPathSegments(realResolved);
+  return realResolved;
 }
 
 /**
@@ -38,9 +80,9 @@ export function assertSafeRootDir(rootDir) {
  *   fetchImpl?: typeof fetch,
  *   pollIntervalMs?: number,
  *   requestTimeoutMs?: number,
- *   fetchAttachment?: (job: any) => Promise<Buffer>,
- *   unlockPdf?: (input: { encryptedBytes: Buffer, password: string }) => Promise<Buffer>,
- *   classifyUnlockedPdf?: (unlockedBytes: Buffer) => Promise<{ folder: string, fileName: string }>,
+ *   fetchAttachment?: (params: Record<string, unknown>) => Promise<Buffer>,
+ *   unlockPdf?: (encryptedBytes: Buffer, password: string) => Promise<Buffer>,
+ *   resolveAfterUnlock?: (unlockedBytes: Buffer, params: Record<string, unknown>) => Promise<{ folder: string, fileName: string }>,
  *   agentHandoff?: {
  *     agentUrl: string,
  *     resolveFiledPath: (filedActionId: string) => Promise<string | null>,
@@ -70,7 +112,7 @@ export function createHelperRuntime(opts) {
       throw new Error('PDF attachment download is not configured on this helper');
     }),
     ...(opts.unlockPdf ? { unlockPdf: opts.unlockPdf } : {}),
-    ...(opts.classifyUnlockedPdf ? { classifyUnlockedPdf: opts.classifyUnlockedPdf } : {}),
+    ...(opts.resolveAfterUnlock ? { resolveAfterUnlock: opts.resolveAfterUnlock } : {}),
   });
 
   /**

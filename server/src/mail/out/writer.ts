@@ -52,7 +52,10 @@ const TRASH = '[Gmail]/Trash';
 export const DRAFTS = '[Gmail]/Drafts';
 
 /** Exported for unit tests; use connectGmailWriter. */
-export function wrapGmailWriter(client: ImapFlow): GmailWriter & { logout(): Promise<void> } {
+export function wrapGmailWriter(client: ImapFlow): GmailWriter & {
+  saveDraft(draft: DraftMessage): Promise<DraftSaved>;
+  logout(): Promise<void>;
+} {
   let specialFolders: { allMail: string; trash: string; drafts: string } | null = null;
   const resolveFolders = async () => {
     if (specialFolders) return specialFolders;
@@ -77,12 +80,15 @@ export function wrapGmailWriter(client: ImapFlow): GmailWriter & { logout(): Pro
   return {
     apply: (id, change) => applyWith(client, id, change, resolveFolders),
     saveDraft: (draft) => saveDraftWith(client, draft, resolveFolders),
-    logout: () => client.logout(),
+    logout: () => client.logout().catch(() => { client.close(); }),
   };
 }
 
 /** The real writer: its own connection, folders opened for writing. */
-export async function connectGmailWriter(login: MailLogin): Promise<GmailWriter & { logout(): Promise<void> }> {
+export async function connectGmailWriter(login: MailLogin): Promise<GmailWriter & {
+  saveDraft(draft: DraftMessage): Promise<DraftSaved>;
+  logout(): Promise<void>;
+}> {
   const client = new ImapFlow({ ...(await login.imapOptions()), logger: false });
   // Prevent unhandled EventEmitter 'error' crashes when Gmail drops an idle socket.
   client.on('error', () => {});

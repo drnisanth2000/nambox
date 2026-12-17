@@ -63,85 +63,85 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
+  let running;
   const appOpts: AppOptions = {
     ...(staticDir ? { staticDir } : {}),
   };
 
-  if (env.DATABASE_URL) {
-    const tenantId = env.NAMBOX_TENANT_ID?.trim();
-    if (!tenantId || !UUID.test(tenantId)) {
-      throw new Error('NAMBOX_TENANT_ID must be a lowercase UUID when DATABASE_URL is set');
-    }
-    const rpID = env.NAMBOX_RP_ID?.trim() || configuredHosts?.[0];
-    if (!rpID) {
-      throw new Error('NAMBOX_RP_ID (or NAMBOX_ALLOWED_HOSTS) must be set when DATABASE_URL is set');
-    }
-    const expectedOrigin = env.NAMBOX_EXPECTED_ORIGIN?.trim() || `https://${rpID}`;
-    const keyring = keyringFromEnv(env);
+  try {
+    if (env.DATABASE_URL) {
+      const tenantId = env.NAMBOX_TENANT_ID?.trim();
+      if (!tenantId || !UUID.test(tenantId)) {
+        throw new Error('NAMBOX_TENANT_ID must be a lowercase UUID when DATABASE_URL is set');
+      }
+      const rpID = env.NAMBOX_RP_ID?.trim() || configuredHosts?.[0];
+      if (!rpID) {
+        throw new Error('NAMBOX_RP_ID (or NAMBOX_ALLOWED_HOSTS) must be set when DATABASE_URL is set');
+      }
+      const expectedOrigin = env.NAMBOX_EXPECTED_ORIGIN?.trim() || `https://${rpID}`;
+      const keyring = keyringFromEnv(env);
 
-    sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
-    const studyStart = env.NAMBOX_STUDY_START ? new Date(env.NAMBOX_STUDY_START) : new Date();
-    if (Number.isNaN(studyStart.getTime())) {
-      throw new Error('Invalid NAMBOX_STUDY_START date');
-    }
-    const bootstrapToken = env.NAMBOX_BOOTSTRAP_TOKEN?.trim() || undefined;
+      sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
+      const studyStart = env.NAMBOX_STUDY_START ? new Date(env.NAMBOX_STUDY_START) : new Date();
+      if (Number.isNaN(studyStart.getTime())) {
+        throw new Error('Invalid NAMBOX_STUDY_START date');
+      }
+      const bootstrapToken = env.NAMBOX_BOOTSTRAP_TOKEN?.trim() || undefined;
 
-    const verifiedSendAs = new Set(
-      (env.NAMBOX_VERIFIED_SEND_AS ?? '')
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean),
-    );
-    appOpts.records = new ServerApi({
-      sql,
-      tenantId,
-      clock: systemClock,
-      sendAs: (address) => verifiedSendAs.has(address.trim().toLowerCase()),
-    });
-    appOpts.setup = new SetupService({ sql, tenantId, clock: systemClock });
-    appOpts.rules = new RulesService({ sql, tenantId, clock: systemClock });
-    appOpts.decode = new DecodeMismatchService({ sql, tenantId, keyring });
-    appOpts.study = new StudyService({ sql, tenantId, studyStart });
-    appOpts.budgets = new BudgetService({ sql, tenantId });
-    appOpts.auth = new AuthService({
-      sql,
-      tenantId,
-      rpID,
-      expectedOrigin,
-      ...(bootstrapToken ? { bootstrapToken } : {}),
-    });
-    appOpts.devices = new DevicePairingService({ sql, tenantId });
-    appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
-
-    const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();
-    const cfClientSecret = env.NAMBOX_CF_ACCESS_CLIENT_SECRET?.trim();
-    if (Boolean(cfClientId) !== Boolean(cfClientSecret)) {
-      throw new Error('Both NAMBOX_CF_ACCESS_CLIENT_ID and NAMBOX_CF_ACCESS_CLIENT_SECRET must be set together');
-    }
-    if (cfClientId && cfClientSecret) {
-      appOpts.verifyCloudflareAccess = ({ clientId, clientSecret }) =>
-        constantTimeEquals(clientId, cfClientId) && constantTimeEquals(clientSecret, cfClientSecret);
-    }
-
-    const gmailAddress = env.NAMBOX_GMAIL_ADDRESS?.trim();
-    if (gmailAddress) {
-      const secrets = new SecretStore(sql, keyring);
-      const login = gmailLogin(secrets, tenantId, gmailAddress);
-      const sender = createGmailSender({ login, verifiedSendAs });
-      mailWorker = new MailWorker({
+      const verifiedSendAs = new Set(
+        (env.NAMBOX_VERIFIED_SEND_AS ?? '')
+          .split(',')
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      appOpts.records = new ServerApi({
         sql,
         tenantId,
-        connectWriter: () => connectGmailWriter(login),
-        sender,
-        onError: () => {
-          // Never log mail contents or secrets; transient Gmail failures retry on the next tick.
-        },
+        clock: systemClock,
+        sendAs: (address) => verifiedSendAs.has(address.trim().toLowerCase()),
       });
-    }
-  }
+      appOpts.setup = new SetupService({ sql, tenantId, clock: systemClock });
+      appOpts.rules = new RulesService({ sql, tenantId, clock: systemClock });
+      appOpts.decode = new DecodeMismatchService({ sql, tenantId, keyring });
+      appOpts.study = new StudyService({ sql, tenantId, studyStart });
+      appOpts.budgets = new BudgetService({ sql, tenantId });
+      appOpts.auth = new AuthService({
+        sql,
+        tenantId,
+        rpID,
+        expectedOrigin,
+        ...(bootstrapToken ? { bootstrapToken } : {}),
+      });
+      appOpts.devices = new DevicePairingService({ sql, tenantId });
+      appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
-  let running;
-  try {
+      const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();
+      const cfClientSecret = env.NAMBOX_CF_ACCESS_CLIENT_SECRET?.trim();
+      if (Boolean(cfClientId) !== Boolean(cfClientSecret)) {
+        throw new Error('Both NAMBOX_CF_ACCESS_CLIENT_ID and NAMBOX_CF_ACCESS_CLIENT_SECRET must be set together');
+      }
+      if (cfClientId && cfClientSecret) {
+        appOpts.verifyCloudflareAccess = ({ clientId, clientSecret }) =>
+          constantTimeEquals(clientId, cfClientId) && constantTimeEquals(clientSecret, cfClientSecret);
+      }
+
+      const gmailAddress = env.NAMBOX_GMAIL_ADDRESS?.trim();
+      if (gmailAddress) {
+        const secrets = new SecretStore(sql, keyring);
+        const login = gmailLogin(secrets, tenantId, gmailAddress);
+        const sender = createGmailSender({ login, verifiedSendAs });
+        mailWorker = new MailWorker({
+          sql,
+          tenantId,
+          connectWriter: () => connectGmailWriter(login),
+          sender,
+          onError: () => {
+            // Never log mail contents or secrets; transient Gmail failures retry on the next tick.
+          },
+        });
+      }
+    }
+
     const app = createApp(appOpts);
     running = await listen(app, {
       host,

@@ -220,19 +220,28 @@ export async function maybeProposePasswordPdfMismatch(
     ? `After unlocking on your Mac, this PDF matched folder "${actualFolder}" (suggested name: ${suggestedName}). Approve to file it there.`
     : `After unlocking on your Mac, this PDF matched folder "${actualFolder}". Approve to file it there.`;
 
-  return records.createActionProposal(
-    'pdf.file',
-    {
-      mail_id: mailId,
-      attachment_name: sanitizeLabel(orig.attachment_name) ?? 'document.pdf',
-      attachment_hash: attachmentHash,
-      folder: actualFolder,
-      naming: (typeof orig.naming === 'string' ? orig.naming : 'iso_date_content') as 'iso_date_content',
-      file_name: null,
-      password_protected: true,
-    },
-    rationale,
-    null,
-    `d4-repropose-${job.id}`,
-  );
+  const maxAttempts = 3;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await records.createActionProposal(
+        'pdf.file',
+        {
+          mail_id: mailId,
+          attachment_name: sanitizeLabel(orig.attachment_name) ?? 'document.pdf',
+          attachment_hash: attachmentHash,
+          folder: actualFolder,
+          naming: (typeof orig.naming === 'string' ? orig.naming : 'iso_date_content') as 'iso_date_content',
+          file_name: null,
+          password_protected: true,
+        },
+        rationale,
+        null,
+        `d4-repropose-${job.id}`,
+      );
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      const transient = code === '40001' || code === '40P01';
+      if (!transient || attempt >= maxAttempts) throw err;
+    }
+  }
 }

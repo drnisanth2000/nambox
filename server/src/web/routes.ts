@@ -618,7 +618,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       ...(typeof body.error === 'string' ? { error: body.error } : {}),
     });
     const followUpProposal = deps.records
-      ? await maybeProposePasswordPdfMismatch(deps.records, job).catch(() => null)
+      ? await maybeProposePasswordPdfMismatch(deps.records, job)
       : null;
     return c.json({
       job,

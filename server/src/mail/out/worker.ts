@@ -11,9 +11,12 @@ import { withTenant } from '../../db/tenant.js';
 import { MailCleanupRunner, type CleanupRunReport } from './cleanup.js';
 import { MailActionRunner, type RunReport } from './runner.js';
 import type { MailSender } from './send.js';
-import type { GmailWriter } from './writer.js';
+import type { DraftMessage, DraftSaved, GmailWriter } from './writer.js';
 
-export type ManagedGmailWriter = GmailWriter & { logout(): Promise<void> };
+export type ManagedGmailWriter = GmailWriter & {
+  saveDraft(draft: DraftMessage): Promise<DraftSaved>;
+  logout(): Promise<void>;
+};
 
 export interface MailWorkerOptions {
   sql: Sql;
@@ -40,6 +43,7 @@ export class MailWorker {
   private readonly pollIntervalMs: number;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
+  private runId = 0;
   private inFlight: Promise<MailWorkerTickResult> | null = null;
 
   constructor(private readonly o: MailWorkerOptions) {
@@ -136,15 +140,21 @@ export class MailWorker {
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.runId += 1;
+    const myRunId = this.runId;
     const scheduleNext = () => {
-      if (!this.running) return;
+      if (!this.running || this.runId !== myRunId) return;
       this.timer = setTimeout(async () => {
         this.timer = null;
-        if (!this.running) return;
+        if (!this.running || this.runId !== myRunId) return;
         try {
           await this.tick();
         } catch (err) {
-          this.o.onError?.(err);
+          try {
+            this.o.onError?.(err);
+          } catch {
+            // Never let an error callback cause an unhandled rejection.
+          }
         } finally {
           scheduleNext();
         }
@@ -156,6 +166,7 @@ export class MailWorker {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.runId += 1;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;

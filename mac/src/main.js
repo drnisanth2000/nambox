@@ -1,7 +1,7 @@
 // NamBox for Mac (D1): an unsigned Electron shell that loads the NamBox web client.
 // The local helper (PDF filing, Keychain, pairing) comes in D2–D6.
 import { app, BrowserWindow, session, shell } from 'electron';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_FILE_NAME, resolveAddress } from './config.js';
@@ -21,14 +21,22 @@ function readSettings() {
 }
 
 function ensureHelperStarted(appUrl) {
-  if (helperRuntime) return;
+  if (helperRuntime) {
+    if (helperRuntime.baseUrl === appUrl.origin) {
+      if (!helperRuntime.running) helperRuntime.start();
+      return;
+    }
+    helperRuntime.stop();
+    helperRuntime = null;
+  }
   try {
     const rawRoot = process.env.NAMBOX_FILING_ROOT?.trim() || path.join(app.getPath('documents'), 'NamBox');
     const rootDir = assertSafeRootDir(rawRoot);
-    mkdirSync(rootDir, { recursive: true });
+    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    const verifiedRoot = assertSafeRootDir(realpathSync(rootDir));
     helperRuntime = createHelperRuntime({
       serverUrl: appUrl.origin,
-      rootDir,
+      rootDir: verifiedRoot,
       keychain: new MacKeychain(),
     });
     helperRuntime.start();

@@ -11,11 +11,26 @@ import {
   sha256Hex,
 } from '../src/helper/index.js';
 
-test('assertSafeRootDir refuses Downloads and Desktop paths', () => {
+test('assertSafeRootDir refuses Downloads, Desktop, relative, Unicode, and symlink bypasses', async () => {
   assert.throws(() => assertSafeRootDir(''), /non-empty/);
+  assert.throws(() => assertSafeRootDir('relative/nambox'), /absolute/);
+  assert.throws(() => assertSafeRootDir('/tmp/nambox\u0000evil'), /non-empty absolute rootDir/);
   assert.throws(() => assertSafeRootDir('/Users/owner/Downloads/NamBox'), /Downloads or Desktop/);
   assert.throws(() => assertSafeRootDir('/Users/owner/Desktop'), /Downloads or Desktop/);
+  assert.throws(() => assertSafeRootDir('/Users/owner/Downloads\u200B/NamBox'), /Downloads or Desktop/);
+  assert.throws(() => assertSafeRootDir('/Users/owner/Desktop./NamBox'), /Downloads or Desktop/);
   assert.equal(assertSafeRootDir('/tmp/nambox-test-root'), path.resolve('/tmp/nambox-test-root'));
+
+  const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-symlink-'));
+  try {
+    const downloadsDir = path.join(tmpBase, 'Downloads');
+    await fs.mkdir(downloadsDir);
+    const linkDir = path.join(tmpBase, 'SafeAlias');
+    await fs.symlink(downloadsDir, linkDir);
+    assert.throws(() => assertSafeRootDir(path.join(linkDir, 'NamBox')), /Downloads or Desktop/);
+  } finally {
+    await fs.rm(tmpBase, { recursive: true, force: true });
+  }
 });
 
 test('createHelperRuntime routes pdf.file and file.cleanup jobs end-to-end', async () => {
@@ -96,6 +111,83 @@ test('createHelperRuntime routes pdf.file and file.cleanup jobs end-to-end', asy
     assert.equal(reports[1].body.ok, true);
     assert.equal(reports[1].body.claim_id, '0190e000-0000-7000-8000-000000000002');
     assert.deepEqual(reports[1].body.receipt.removed, ['Clinic/Statements/2024-03-31_statement.pdf']);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createHelperRuntime passes unlockPdf and resolveAfterUnlock for password-protected pdf.file', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-runtime-pw-'));
+  try {
+    const keychain = new InMemoryKeychain();
+    await saveHelperCredentials(keychain, {
+      deviceToken: 'dev-token-synthetic',
+      cfClientId: 'cf-id-synthetic',
+      cfClientSecret: 'cf-secret-synthetic',
+    });
+    await keychain.set('pdf_password:clinic-statements', 'synthetic-pass');
+
+    const encryptedBytes = Buffer.from('%PDF-1.4\n%encrypted-synthetic\n');
+    const unlockedBytes = Buffer.from('%PDF-1.4\n%unlocked-synthetic\n');
+    const encryptedHash = sha256Hex(encryptedBytes);
+
+    const queue = [
+      {
+        id: 'job-pw-1',
+        claim_id: '0190e000-0000-7000-8000-000000000010',
+        action_type: 'pdf.file',
+        params: {
+          folder: 'Clinic/Statements',
+          file_name: null,
+          attachment_hash: encryptedHash,
+          password_protected: true,
+          password_key: 'pdf_password:clinic-statements',
+        },
+      },
+    ];
+
+    /** @type {Array<{ url: string, body: any }>} */
+    const reports = [];
+    const fetchImpl = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/helper/jobs/claim')) {
+        return new Response(JSON.stringify({ job: queue.shift() ?? null }), { status: 200 });
+      }
+      if (urlStr.includes('/result')) {
+        reports.push({ url: urlStr, body: JSON.parse(String(init?.body ?? '{}')) });
+        return new Response(JSON.stringify({ job: { state: 'failed' } }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    let sawPassword = '';
+    let sawUnlocked = false;
+    const runtime = createHelperRuntime({
+      serverUrl: 'https://nambox.example.test',
+      rootDir: tmpRoot,
+      keychain,
+      fetchImpl,
+      fetchAttachment: async () => encryptedBytes,
+      unlockPdf: async (bytes, password) => {
+        assert.deepEqual(bytes, encryptedBytes);
+        sawPassword = password;
+        return unlockedBytes;
+      },
+      resolveAfterUnlock: async (bytes) => {
+        assert.deepEqual(bytes, unlockedBytes);
+        sawUnlocked = true;
+        return { folder: 'Clinic/Tax', fileName: '2024-03-31_tax_notice.pdf' };
+      },
+    });
+
+    await runtime.pollOnce();
+
+    assert.equal(sawPassword, 'synthetic-pass');
+    assert.equal(sawUnlocked, true);
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].body.ok, false);
+    assert.equal(reports[0].body.receipt.folder_mismatch, true);
+    assert.equal(reports[0].body.receipt.actual_folder, 'Clinic/Tax');
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

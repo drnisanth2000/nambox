@@ -62,6 +62,19 @@ export async function eraseRecordHistory(
      WHERE a.erased_at IS NULL
        AND (a.about_record_id = ${o.recordId} OR a.params ->> 'mail_id' = ${o.recordId})
        AND NOT (a.state = 'pending' OR (a.state = 'approved' AND a.outcome IS NULL))`;
+  // Scrub helper_jobs linked to this record (cancelling any queued/claimed jobs so erased payloads are never handed out).
+  await tx`
+    UPDATE helper_jobs j
+       SET params = '{}'::jsonb,
+           receipt = NULL,
+           error_message = CASE WHEN j.state IN ('queued', 'claimed') THEN 'erased' ELSE NULL END,
+           state = CASE WHEN j.state IN ('queued', 'claimed') THEN 'failed' ELSE j.state END,
+           completed_at = CASE WHEN j.state IN ('queued', 'claimed') THEN COALESCE(j.completed_at, now()) ELSE j.completed_at END
+     WHERE j.action_proposal_id IN (
+       SELECT a.id FROM action_proposals a
+        WHERE a.about_record_id = ${o.recordId} OR a.params ->> 'mail_id' = ${o.recordId}
+     )
+        OR j.params ->> 'mail_id' = ${o.recordId}`;
   const telemetry = await tx`
     UPDATE telemetry.engine_events SET object_id = NULL WHERE object_id = ${o.recordId}`;
   await tx`SELECT set_config('nambox.erase_event', '', true)`;

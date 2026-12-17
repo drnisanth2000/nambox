@@ -36,6 +36,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.study !== undefined
     || opts.budgets !== undefined
     || opts.auth !== undefined
+    || opts.devices !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -46,6 +47,10 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.study !== undefined ? { study: opts.study } : {}),
       ...(opts.budgets !== undefined ? { budgets: opts.budgets } : {}),
       ...(opts.auth !== undefined ? { auth: opts.auth } : {}),
+      ...(opts.devices !== undefined ? { devices: opts.devices } : {}),
+      ...(opts.verifyCloudflareAccess !== undefined
+        ? { verifyCloudflareAccess: opts.verifyCloudflareAccess }
+        : {}),
       ...(opts.secureCookies !== undefined ? { secureCookies: opts.secureCookies } : {}),
     }));
   }

@@ -12,6 +12,9 @@ import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
+import {
+  DeviceAuthError, readBearerToken, type DevicePairingService,
+} from '../devices/index.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
@@ -130,6 +133,16 @@ export interface ApiRouterDeps {
   study?: Pick<StudyService, 'getStudyCard' | 'decideStudyMail'>;
   budgets?: Pick<BudgetService, 'getBudgets' | 'changeBudgetLimit' | 'answerBudgetQuestion'>;
   auth?: AuthService;
+  devices?: DevicePairingService;
+  /**
+   * Optional Cloudflare Access service-token verifier for /api/v1/helper/* requests.
+   * In production, Cloudflare Access enforces service tokens at the tunnel edge; this hook
+   * allows defense-in-depth checks and tests for service-token revocation.
+   */
+  verifyCloudflareAccess?: (headers: {
+    clientId: string | null;
+    clientSecret: string | null;
+  }) => boolean | Promise<boolean>;
   /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
   secureCookies?: boolean;
 }
@@ -142,9 +155,17 @@ const PUBLIC_AUTH_SUFFIXES = new Set([
   '/auth/login/verify',
 ]);
 
+function normalizeApiPath(path: string): string {
+  return path.startsWith('/api/v1/') ? path.slice('/api/v1'.length) : path;
+}
+
 function isPublicAuthPath(path: string): boolean {
-  const normalized = path.startsWith('/api/v1/') ? path.slice('/api/v1'.length) : path;
-  return PUBLIC_AUTH_SUFFIXES.has(normalized);
+  return PUBLIC_AUTH_SUFFIXES.has(normalizeApiPath(path));
+}
+
+function isHelperPath(path: string): boolean {
+  const normalized = normalizeApiPath(path);
+  return normalized === '/helper' || normalized.startsWith('/helper/');
 }
 
 /**
@@ -158,7 +179,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (err instanceof ApiError) {
       return c.json(errorEnvelope(err), err.status);
     }
-    if (err instanceof AuthError) {
+    if (err instanceof AuthError || err instanceof DeviceAuthError) {
       return c.json({ code: err.code, message: err.message }, err.status);
     }
     if (err instanceof HttpRequestError) {
@@ -174,14 +195,18 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   // §11.7 HTTP boundary checks on every state-changing / JSON-body request under /api/v1:
-  // 1. Sec-Fetch-Site must be `same-origin` (rejects cross-site, same-site, and absent).
+  // 1. Sec-Fetch-Site must be `same-origin` for browser routes (rejects cross-site, same-site, and absent).
+  //    Helper routes (/helper/*) authenticate with a Bearer device token (never cookies), so CSRF
+  //    headers do not apply to them.
   // 2. Content-Type must be `application/json`.
   api.use('*', async (c, next) => {
     const method = c.req.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-      const secFetchSite = c.req.header('sec-fetch-site');
-      if (secFetchSite !== 'same-origin') {
-        return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
+      if (!isHelperPath(c.req.path)) {
+        const secFetchSite = c.req.header('sec-fetch-site');
+        if (secFetchSite !== 'same-origin') {
+          return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
+        }
       }
       const contentType = c.req.header('content-type') ?? '';
       const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase();
@@ -192,11 +217,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await next();
   });
 
-  // A5: every API route except public passkey login/bootstrap endpoints requires an active session.
+  // A5: every browser API route except public passkey login/bootstrap endpoints requires an active session.
+  // Helper routes (/helper/*) use their own pairing-code / Bearer device-token authentication.
   if (deps.auth) {
     const auth = deps.auth;
     api.use('*', async (c, next) => {
-      if (isPublicAuthPath(c.req.path)) {
+      if (isPublicAuthPath(c.req.path) || isHelperPath(c.req.path)) {
         await next();
         return;
       }
@@ -491,13 +517,102 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   api.get('/devices', async (c) => {
-    if (!deps.auth) return notBuiltResponse(c);
-    return c.json(await deps.auth.listDevices());
+    if (!deps.auth && !deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to manage devices');
+    }
+    const [passkeys, helpers] = await Promise.all([
+      deps.auth.listDevices(),
+      deps.devices ? deps.devices.listDevices() : Promise.resolve([]),
+    ]);
+    return c.json([...passkeys, ...helpers]);
   });
+
+  api.post('/devices/pair-code', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to create a pairing code');
+    }
+    const body = await readJsonObject(c);
+    const deviceName = typeof body.device_name === 'string' ? body.device_name : undefined;
+    return c.json(await deps.devices.createPairingCode(
+      deviceName !== undefined ? { deviceName } : {},
+    ));
+  });
+
   api.post('/devices/:id/revoke', async (c) => {
-    if (!deps.auth) return notBuiltResponse(c);
+    if (!deps.auth && !deps.devices) return notBuiltResponse(c);
+    if (!deps.auth) {
+      throw new AuthError(401, 'unauthenticated', 'Owner sign-in is required to revoke a device');
+    }
     await readJsonObject(c);
-    return c.json(await deps.auth.revokeDevice(c.req.param('id'), idempotencyKey(c)));
+    const id = c.req.param('id');
+    const key = idempotencyKey(c);
+    if (deps.devices && await deps.devices.hasDevice(id)) {
+      return c.json(await deps.devices.revokeDevice(id, key));
+    }
+    return c.json(await deps.auth.revokeDevice(id, key));
+  });
+
+  // --- D2: Mac helper outbound channel (pairing + single-claim job polling) ---
+
+  const requireHelperAccess = async (c: Context): Promise<void> => {
+    if (!deps.verifyCloudflareAccess) return;
+    const allowed = await deps.verifyCloudflareAccess({
+      clientId: c.req.header('cf-access-client-id') ?? null,
+      clientSecret: c.req.header('cf-access-client-secret') ?? null,
+    });
+    if (!allowed) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'Cloudflare Access service token is invalid or revoked');
+    }
+  };
+
+  api.post('/helper/pair', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const body = await readJsonObject(c);
+    if (typeof body.code !== 'string') {
+      throw new DeviceAuthError(400, 'invalid_params', 'Pairing code is required');
+    }
+    const deviceName = typeof body.device_name === 'string' ? body.device_name : undefined;
+    return c.json(await deps.devices.exchangePairingCode({
+      code: body.code,
+      ...(deviceName !== undefined ? { deviceName } : {}),
+    }));
+  });
+
+  api.post('/helper/jobs/claim', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
+    if (!device) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
+    }
+    await readJsonObject(c);
+    const job = await deps.devices.claimNextJob(device.id);
+    return c.json({ job });
+  });
+
+  api.post('/helper/jobs/:id/result', async (c) => {
+    if (!deps.devices) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
+    if (!device) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
+    }
+    const body = await readJsonObject(c);
+    if (typeof body.ok !== 'boolean') {
+      throw new DeviceAuthError(400, 'invalid_params', 'Job result must include ok: true or false');
+    }
+    if (body.receipt !== undefined && !isPlainObject(body.receipt)) {
+      throw new DeviceAuthError(400, 'invalid_params', 'Job receipt must be a JSON object');
+    }
+    const job = await deps.devices.reportJobResult(device.id, c.req.param('id'), {
+      ok: body.ok,
+      ...(body.receipt !== undefined ? { receipt: body.receipt } : {}),
+      ...(typeof body.error === 'string' ? { error: body.error } : {}),
+    });
+    return c.json({ job });
   });
   api.post('/records/:id/tags', async (c) => {
     const records = requireRecords();

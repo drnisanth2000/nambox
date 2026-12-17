@@ -685,7 +685,7 @@ Design: docs/superpowers/specs/2026-12-14-mvp-design.md. Rows 179–208 and 217�
 | 183 | A reply goes from the address the mail was sent to (Gmail send-as is set up) | Decided | Owner, round 96 |
 | 184 | Fixing tags is instant — one click to add, remove, swap or add a second tag, no approval screen — and NamBox learns from the fixes | Decided | Owner, round 96 |
 | 185 | All nine mail actions are in the first release: reply, archive, add or remove a label, mark read or unread, save a Gmail draft, new mail, forward, move to Trash, delete forever — each only after approval | Decided | Owner, round 96 |
-| 186 | Hosting: the owner's Oracle Cloud server, pay-as-you-go, India region, shared with the owner's website, Hermes, n8n and agentes.chat; managed with CloudPanel; domains on Cloudflare | Decided | Owner, round 96 |
+| 186 | Hosting: the owner's Oracle Cloud server, pay-as-you-go, India region, shared with the owner's website, Hermes, n8n and agentes.chat; managed with CloudPanel; domains on Cloudflare | Decided | Owner, round 96 (superseded by 247: dedicated Oracle Free Tier compartment and Arm VM) |
 | 187 | Access through a Cloudflare tunnel with Cloudflare's login in front | Decided | Owner, round 96 |
 | 188 | Records stored in Postgres on the owner's Oracle server; Supabase and Netlify not used for now | Decided | Owner, round 96. Consistent with 68 |
 | 189 | Day one: the ~400 unread mails are sorted first, plus everything new; older mail later, in steps (the mailbox holds 9.6 GB) | Decided | Owner, round 96 |

@@ -284,9 +284,14 @@ export interface R2StorageOptions {
 const R2_REGION = 'auto';
 const R2_SERVICE = 's3';
 const MAX_R2_LIST_PAGES = 100;
-const DEFAULT_R2_TIMEOUT_MS = 60_000;
+const DEFAULT_R2_TIMEOUT_MS = 300_000;
 const EMPTY_SHA256_HEX = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const SAFE_R2_ID = /^[A-Za-z0-9._-]+$/;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+
+function hasDotSegment(path: string): boolean {
+  return path.split('/').some((seg) => seg === '.' || seg === '..');
+}
 
 function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(
@@ -381,7 +386,7 @@ export class R2BackupStorage implements BackupStorage {
     }
 
     const prefix = options.prefix?.trim().replace(/^\/+|\/+$/g, '') ?? '';
-    if (prefix.includes('..') || /[\r\n\\?#]/.test(prefix)) {
+    if (prefix.includes('..') || hasDotSegment(prefix) || /[\r\n\\?#]/.test(prefix)) {
       throw new Error('invalid R2 key prefix');
     }
 
@@ -392,7 +397,12 @@ export class R2BackupStorage implements BackupStorage {
     } catch {
       throw new Error('invalid R2 endpoint URL');
     }
-    if (parsedEndpoint.protocol !== 'https:' && parsedEndpoint.protocol !== 'http:') {
+    const hostname = parsedEndpoint.hostname.toLowerCase();
+    if (parsedEndpoint.protocol === 'http:') {
+      if (!LOOPBACK_HOSTS.has(hostname)) {
+        throw new Error('unsupported R2 endpoint protocol: http: is only allowed for loopback hosts (use https:)');
+      }
+    } else if (parsedEndpoint.protocol !== 'https:') {
       throw new Error(`unsupported R2 endpoint protocol: ${parsedEndpoint.protocol}`);
     }
     if (parsedEndpoint.username || parsedEndpoint.password) {
@@ -462,7 +472,7 @@ export class R2BackupStorage implements BackupStorage {
   }
 
   async list(prefix = ''): Promise<BackupObject[]> {
-    if (prefix.includes('..') || prefix.startsWith('/') || /[\r\n\\?#]/.test(prefix)) {
+    if (prefix.includes('..') || hasDotSegment(prefix) || prefix.startsWith('/') || /[\r\n\\?#]/.test(prefix)) {
       throw new Error(`invalid backup list prefix: ${prefix}`);
     }
     const remotePrefix = this.#remoteName(prefix);
@@ -645,16 +655,26 @@ export class R2BackupStorage implements BackupStorage {
     const init: RequestInit = {
       method,
       headers,
+      redirect: 'manual',
       signal: AbortSignal.timeout(this.#timeoutMs),
       ...(opts.body !== undefined ? { body: opts.body } : {}),
     };
 
+    let res: Response;
     try {
-      return await this.#fetch(url, init);
+      res = await this.#fetch(url, init);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`R2 ${method} request failed: ${this.#redact(msg)}`);
     }
+
+    // Never allow an HTTP redirect to stand in for confirmation of a signed R2 operation.
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel?.().catch(() => undefined);
+      throw new Error(`R2 ${method} request received unexpected redirect (HTTP ${res.status})`);
+    }
+
+    return res;
   }
 
   async #throwHttpError(op: string, target: string, res: Response): Promise<never> {

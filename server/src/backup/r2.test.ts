@@ -432,7 +432,14 @@ describe('R2BackupStorage (F3 Cloudflare R2 adapter)', () => {
     expect(() => new R2BackupStorage({ ...baseOpts, accessKeyId: '   ' })).toThrow(/accessKeyId/);
     expect(() => new R2BackupStorage({ ...baseOpts, secretAccessKey: '' })).toThrow(/secretAccessKey/);
     expect(() => new R2BackupStorage({ ...baseOpts, prefix: '../escape' })).toThrow(/prefix/);
+    expect(() => new R2BackupStorage({ ...baseOpts, prefix: '.' })).toThrow(/prefix/);
+    expect(() => new R2BackupStorage({ ...baseOpts, prefix: './prod' })).toThrow(/prefix/);
+    expect(() => new R2BackupStorage({ ...baseOpts, prefix: 'backups/./prod' })).toThrow(/prefix/);
+    expect(() => new R2BackupStorage({ ...baseOpts, prefix: 'backups/.' })).toThrow(/prefix/);
     expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'ftp://example.test' })).toThrow(/protocol/);
+    expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'http://r2.example.test' })).toThrow(/protocol/);
+    expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'http://127.0.0.1:9000' })).not.toThrow();
+    expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'http://localhost:9000' })).not.toThrow();
     expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'https://user:pass@example.test' })).toThrow(/credentials/);
     expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'https://example.test?foo=bar' })).toThrow(/query/);
     expect(() => new R2BackupStorage({ ...baseOpts, timeoutMs: 0 })).toThrow(/timeoutMs/);
@@ -442,7 +449,19 @@ describe('R2BackupStorage (F3 Cloudflare R2 adapter)', () => {
     await expect(storage.get('arbitrary/file.pgdump.enc')).rejects.toThrow(/unsafe backup object key/);
     await expect(storage.delete('nightly/bad.sql')).rejects.toThrow(/unsafe backup object key/);
     await expect(storage.list('../nightly/')).rejects.toThrow(/invalid backup list prefix/);
+    await expect(storage.list('nightly/./2026')).rejects.toThrow(/invalid backup list prefix/);
     await expect(storage.list('/leading')).rejects.toThrow(/invalid backup list prefix/);
+
+    // Signed R2 mutations must never silently accept a 3xx redirect
+    const redirectStorage = new R2BackupStorage({
+      ...baseOpts,
+      fetch: async (_url, init) => {
+        expect(init?.redirect).toBe('manual');
+        return new Response(null, { status: 302, headers: { location: 'https://example.test/other' } });
+      },
+    });
+    await expect(redirectStorage.put('nightly/2026-12-17.pgdump.enc', Buffer.from('x'))).rejects.toThrow(/redirect/i);
+    await expect(redirectStorage.delete('nightly/2026-12-17.pgdump.enc')).rejects.toThrow(/redirect/i);
   });
 
   it('redacts R2 credentials in JSON.stringify, String, util.inspect, and thrown errors', async () => {

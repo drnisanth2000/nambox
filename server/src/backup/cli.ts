@@ -72,6 +72,14 @@ export function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStor
     }
     const prefix = env.NAMBOX_R2_PREFIX?.trim();
     const endpoint = env.NAMBOX_R2_ENDPOINT?.trim();
+    const timeoutRaw = env.NAMBOX_R2_TIMEOUT_MS?.trim();
+    let timeoutMs: number | undefined;
+    if (timeoutRaw) {
+      timeoutMs = Number(timeoutRaw);
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        throw new Error('NAMBOX_R2_TIMEOUT_MS must be a positive number of milliseconds');
+      }
+    }
     return new R2BackupStorage({
       accountId,
       bucketName,
@@ -79,6 +87,7 @@ export function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStor
       secretAccessKey,
       ...(prefix ? { prefix } : {}),
       ...(endpoint ? { endpoint } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     });
   }
   throw new Error(`unsupported NAMBOX_BACKUP_STORAGE: ${backend}`);
@@ -109,7 +118,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
         uploadedKeys.push(weeklyKey);
       }
 
-      const plan = planRetention(await storage.list(), DEFAULT_RETENTION_POLICY);
+      const [nightlyObjs, weeklyObjs] = await Promise.all([
+        storage.list('nightly/'),
+        storage.list('weekly/'),
+      ]);
+      const plan = planRetention([...nightlyObjs, ...weeklyObjs], DEFAULT_RETENTION_POLICY);
       const deletedKeys: string[] = [];
       for (const expired of plan.delete) {
         await storage.delete(expired.key);
@@ -133,7 +146,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       }
       const keyring = backupKeyringFromEnv();
       const storage = storageFromEnv();
-      const latest = pickLatestBackup(await storage.list(), tier);
+      const objects = tier
+        ? await storage.list(`${tier}/`)
+        : [...(await storage.list('nightly/')), ...(await storage.list('weekly/'))];
+      const latest = pickLatestBackup(objects, tier);
       if (!latest) throw new Error('no encrypted backup found in object storage');
       const sealed = await storage.get(latest.key);
       const plaintext = decryptBackup(sealed, keyring);

@@ -181,24 +181,49 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
 
   // Folder mismatch after unlocking a password PDF: nothing was saved on the Mac;
   // propose a fresh pdf.file action targeting the validated new folder for owner approval.
-  if (isPasswordProtected && receipt.folder_mismatch === true && typeof receipt.actual_folder === 'string') {
-    const actualSegs = normalizeFolderSegments(receipt.actual_folder);
-    const approvedSegs = normalizeFolderSegments(approvedFolder);
-    const actualFolder = actualSegs ? actualSegs.join('/') : null;
-    const normalizedApproved = approvedSegs ? approvedSegs.join('/') : null;
-    const orig = job.params;
-    const mailId = typeof orig.mail_id === 'string' && orig.mail_id.trim() ? orig.mail_id : null;
-    const attachmentHash = typeof orig.attachment_hash === 'string' && orig.attachment_hash.trim()
-      ? orig.attachment_hash
-      : null;
+  followUpProposal = await maybeProposePasswordPdfMismatch(records, job);
 
-    if (actualFolder && actualFolder !== normalizedApproved && mailId && attachmentHash) {
-      const suggestedName = sanitizeLabel(receipt.suggested_file_name);
-      const rationale = suggestedName
-        ? `After unlocking on your Mac, this PDF matched folder "${actualFolder}" (suggested name: ${suggestedName}). Approve to file it there.`
-        : `After unlocking on your Mac, this PDF matched folder "${actualFolder}". Approve to file it there.`;
+  return { job, deletedMailIds, failedDeletes, followUpProposal };
+}
 
-      followUpProposal = await records.createActionProposal(
+/**
+ * If a failed password-protected `pdf.file` job reported `folder_mismatch: true` with a valid
+ * `actual_folder` different from the approved folder, creates a fresh pending `pdf.file` proposal
+ * (idempotently keyed by `d4-repropose-<job.id>`) for the owner to approve.
+ */
+export async function maybeProposePasswordPdfMismatch(
+  records: Pick<ServerApi, 'createActionProposal'>,
+  job: HelperJob,
+): Promise<ActionProposal | null> {
+  if (job.action_type !== 'pdf.file' || job.state !== 'failed') return null;
+  if (job.params.password_protected !== true) return null;
+  const receipt = (job.receipt ?? {}) as FilingReceipt;
+  if (receipt.folder_mismatch !== true || typeof receipt.actual_folder !== 'string') return null;
+
+  const approvedFolder = typeof job.params.folder === 'string' ? job.params.folder : '';
+  const actualSegs = normalizeFolderSegments(receipt.actual_folder);
+  const approvedSegs = normalizeFolderSegments(approvedFolder);
+  const actualFolder = actualSegs ? actualSegs.join('/') : null;
+  const normalizedApproved = approvedSegs ? approvedSegs.join('/') : null;
+  const orig = job.params;
+  const mailId = typeof orig.mail_id === 'string' && orig.mail_id.trim() ? orig.mail_id : null;
+  const attachmentHash = typeof orig.attachment_hash === 'string' && orig.attachment_hash.trim()
+    ? orig.attachment_hash
+    : null;
+
+  if (!actualFolder || actualFolder === normalizedApproved || !mailId || !attachmentHash) {
+    return null;
+  }
+
+  const suggestedName = sanitizeLabel(receipt.suggested_file_name);
+  const rationale = suggestedName
+    ? `After unlocking on your Mac, this PDF matched folder "${actualFolder}" (suggested name: ${suggestedName}). Approve to file it there.`
+    : `After unlocking on your Mac, this PDF matched folder "${actualFolder}". Approve to file it there.`;
+
+  const maxAttempts = 3;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await records.createActionProposal(
         'pdf.file',
         {
           mail_id: mailId,
@@ -213,8 +238,10 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
         null,
         `d4-repropose-${job.id}`,
       );
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      const transient = code === '40001' || code === '40P01';
+      if (!transient || attempt >= maxAttempts) throw err;
     }
   }
-
-  return { job, deletedMailIds, failedDeletes, followUpProposal };
 }

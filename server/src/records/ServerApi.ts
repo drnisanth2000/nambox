@@ -802,39 +802,88 @@ export class ServerApi implements NamBoxApi {
         receipt = { provider: 'server', at, response: 'the target helper device is no longer paired' };
         reason = 'target helper device is not paired';
       } else {
-        const jobId = uuidv7();
-        const inserted = await tx<{ id: string }[]>`
-          INSERT INTO helper_jobs (
-            id, tenant_id, action_proposal_id, action_type, params, state, target_device_id, created_at
-          )
-          VALUES (
-            ${jobId},
-            ${this.tenantId},
-            ${a.id},
-            ${a.action_type},
-            ${JSON.stringify(a.params)}::text::jsonb,
-            'queued',
-            ${targetDeviceId},
-            ${now}
-          )
-          ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
-          RETURNING id
-        `;
-        if (inserted.length > 0) {
-          await appendAuditEvent(tx, this.tenantId, {
-            actorId: this.tenantId,
-            actorKind: 'system',
-            action: 'helper.job_queued',
-            outcome: 'committed',
-            detail: {
-              contract: true,
-              job_id: jobId,
-              action_proposal_id: a.id,
-              action_type: a.action_type,
-            },
-          });
+        let cleanupInvalidReason: string | null = null;
+        if (a.action_type === 'file.cleanup') {
+          const canonicalRel = (raw: string): string => raw
+            .replaceAll('\\', '/')
+            .split('/')
+            .filter((seg) => seg.length > 0 && seg !== '.')
+            .join('/');
+          const folderRaw = typeof a.params.folder === 'string' ? canonicalRel(a.params.folder) : '';
+          const files = Array.isArray(a.params.files) ? a.params.files : [];
+          if (!folderRaw || files.length === 0) {
+            cleanupInvalidReason = 'file.cleanup proposal must list at least one filed file';
+          } else {
+            const SHA256_HEX = /^[0-9a-f]{64}$/i;
+            for (const entry of files) {
+              const item = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : null;
+              const relFile = typeof item?.path === 'string' ? canonicalRel(item.path) : '';
+              const filedById = typeof item?.filed_by_action_id === 'string'
+                ? item.filed_by_action_id.trim().toLowerCase()
+                : '';
+              const sha256 = typeof item?.sha256 === 'string' ? item.sha256 : '';
+              if (!relFile || !isUuid(filedById) || !SHA256_HEX.test(sha256)) {
+                cleanupInvalidReason = 'cleanup file is missing a valid filed_by_action_id or sha256';
+                break;
+              }
+              const expectedPath = `${folderRaw}/${relFile}`;
+              const rows = await tx<{ receipt_path: string | null }[]>`
+                SELECT hj.receipt ->> 'path' AS receipt_path
+                  FROM helper_jobs hj
+                 WHERE hj.action_proposal_id = ${filedById}::uuid
+                   AND hj.action_type = 'pdf.file'
+                   AND hj.state = 'succeeded'
+                   AND hj.receipt ->> 'saved' = 'true'
+                   AND lower(coalesce(hj.receipt ->> 'sha256', '')) = ${sha256.toLowerCase()}
+                 LIMIT 5
+              `;
+              const backed = rows.some((r) => typeof r.receipt_path === 'string' && canonicalRel(r.receipt_path) === expectedPath);
+              if (!backed) {
+                cleanupInvalidReason = 'cleanup file is not backed by a committed pdf.file receipt';
+                break;
+              }
+            }
+          }
         }
-        return;
+        if (cleanupInvalidReason) {
+          outcome = 'failed';
+          receipt = { provider: 'server', at, response: cleanupInvalidReason };
+          reason = cleanupInvalidReason;
+        } else {
+          const jobId = uuidv7();
+          const inserted = await tx<{ id: string }[]>`
+            INSERT INTO helper_jobs (
+              id, tenant_id, action_proposal_id, action_type, params, state, target_device_id, created_at
+            )
+            VALUES (
+              ${jobId},
+              ${this.tenantId},
+              ${a.id},
+              ${a.action_type},
+              ${JSON.stringify(a.params)}::text::jsonb,
+              'queued',
+              ${targetDeviceId},
+              ${now}
+            )
+            ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
+            RETURNING id
+          `;
+          if (inserted.length > 0) {
+            await appendAuditEvent(tx, this.tenantId, {
+              actorId: this.tenantId,
+              actorKind: 'system',
+              action: 'helper.job_queued',
+              outcome: 'committed',
+              detail: {
+                contract: true,
+                job_id: jobId,
+                action_proposal_id: a.id,
+                action_type: a.action_type,
+              },
+            });
+          }
+          return;
+        }
       }
     } else {
       const failed = a.params.fail === true;

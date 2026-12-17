@@ -1,19 +1,49 @@
 // NamBox for Mac (D1): an unsigned Electron shell that loads the NamBox web client.
 // The local helper (PDF filing, Keychain, pairing) comes in D2–D6.
 import { app, BrowserWindow, session, shell } from 'electron';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG_FILE_NAME, resolveAddress } from './config.js';
+import { MacKeychain, assertSafeRootDir, createHelperRuntime } from './helper/index.js';
 import { WEB_PREFERENCES, decideNavigation, decideRedirect, isLoginPage } from './policy.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+/** @type {import('./helper/client.js').HelperClient | null} */
+let helperRuntime = null;
 
 function readSettings() {
   try {
     return readFileSync(path.join(app.getPath('userData'), CONFIG_FILE_NAME), 'utf8');
   } catch {
     return null;
+  }
+}
+
+function ensureHelperStarted(appUrl) {
+  if (helperRuntime) {
+    if (helperRuntime.baseUrl === appUrl.origin) {
+      if (!helperRuntime.running) helperRuntime.start();
+      return;
+    }
+    helperRuntime.stop();
+    helperRuntime = null;
+  }
+  try {
+    const rawRoot = process.env.NAMBOX_FILING_ROOT?.trim() || path.join(app.getPath('documents'), 'NamBox');
+    const rootDir = assertSafeRootDir(rawRoot);
+    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    const verifiedRoot = assertSafeRootDir(realpathSync(rootDir));
+    helperRuntime = createHelperRuntime({
+      serverUrl: appUrl.origin,
+      rootDir: verifiedRoot,
+      keychain: new MacKeychain(),
+    });
+    helperRuntime.start();
+  } catch (err) {
+    // Keep the web window usable even if the local filing root is misconfigured.
+    helperRuntime = null;
+    console.error('NamBox helper failed to start:', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -44,6 +74,7 @@ function openWindow() {
   }
 
   const appUrl = address.url;
+  ensureHelperStarted(appUrl);
   const route = (target) => {
     const decision = decideNavigation(target, appUrl, win.webContents.getURL());
     if (decision === 'browser') shell.openExternal(target);
@@ -98,6 +129,11 @@ if (!app.requestSingleInstanceLock()) {
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) openWindow();
     });
+  });
+
+  app.on('before-quit', () => {
+    helperRuntime?.stop();
+    helperRuntime = null;
   });
 
   app.on('window-all-closed', () => {

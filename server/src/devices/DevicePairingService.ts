@@ -539,9 +539,20 @@ export class DevicePairingService {
    * Serializes with kill-switch writes (audit_heads FOR SHARE) and device revocation (helper_devices FOR SHARE),
    * respects target_device_id routing, and issues a fresh per-lease claim_id on every claim.
    */
-  async claimNextJob(deviceId: string): Promise<HelperJob | null> {
+  async claimNextJob(deviceId: string, actionTypes?: readonly HelperActionType[]): Promise<HelperJob | null> {
     if (!UUID.test(deviceId)) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
+    }
+    let allowedTypes: HelperActionType[] | null = null;
+    if (actionTypes !== undefined) {
+      allowedTypes = [];
+      for (const t of actionTypes) {
+        if (!HELPER_ACTION_TYPES.has(t)) {
+          throw new DeviceAuthError(400, 'invalid_params', `Unsupported helper action type: ${String(t)}`);
+        }
+        allowedTypes.push(t);
+      }
+      if (allowedTypes.length === 0) return null;
     }
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
@@ -565,15 +576,26 @@ export class DevicePairingService {
       }
 
       const reclaimNow = this.now();
-      const [candidate] = await tx<{ id: string }[]>`
-        SELECT id
-          FROM helper_jobs
-         WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
-           AND (target_device_id IS NULL OR target_device_id = ${deviceId})
-         ORDER BY created_at ASC, id ASC
-         FOR UPDATE SKIP LOCKED
-         LIMIT 1
-      `;
+      const [candidate] = allowedTypes !== null
+        ? await tx<{ id: string }[]>`
+            SELECT id
+              FROM helper_jobs
+             WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
+               AND (target_device_id IS NULL OR target_device_id = ${deviceId})
+               AND action_type = ANY(${allowedTypes}::text[])
+             ORDER BY created_at ASC, id ASC
+             FOR UPDATE SKIP LOCKED
+             LIMIT 1
+          `
+        : await tx<{ id: string }[]>`
+            SELECT id
+              FROM helper_jobs
+             WHERE (state = 'queued' OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow}))
+               AND (target_device_id IS NULL OR target_device_id = ${deviceId})
+             ORDER BY created_at ASC, id ASC
+             FOR UPDATE SKIP LOCKED
+             LIMIT 1
+          `;
       if (!candidate) return null;
 
       const claimNow = this.now();
@@ -667,6 +689,25 @@ export class DevicePairingService {
          FOR UPDATE
       `;
       if (!claimed) {
+        // Idempotent retry: if this same device already settled this exact claim_id
+        // (e.g., network drop or post-settlement follow-up proposal failure triggered a retry),
+        // return the settled job so follow-up recovery (like password-PDF mismatch re-proposal) can complete.
+        if (expectedClaimId !== null) {
+          const [settled] = await tx<HelperJobRow[]>`
+            SELECT id, action_proposal_id, action_type, params, state,
+                   target_device_id, claim_id,
+                   claimed_by_device_id, claimed_at, lease_expires_at,
+                   completed_at, receipt, error_message, created_at
+              FROM helper_jobs
+             WHERE id = ${jobId}
+               AND claimed_by_device_id = ${deviceId}
+               AND claim_id = ${expectedClaimId}::uuid
+               AND state IN ('succeeded', 'failed')
+          `;
+          if (settled) {
+            return toJob(settled);
+          }
+        }
         throw new DeviceAuthError(
           409,
           'job_not_claimed',

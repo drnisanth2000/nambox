@@ -58,6 +58,11 @@ export class HelperClient {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.pollIntervalMs = pollIntervalMs;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
+    this.waitForPairing = Boolean(opts.waitForPairing);
+    /** @type {string[] | null} */
+    this.supportedActionTypes = Array.isArray(opts.supportedActionTypes)
+      ? [...opts.supportedActionTypes]
+      : null;
     /** @type {ReturnType<typeof setTimeout> | null} */
     this.timer = null;
     this.running = false;
@@ -88,6 +93,7 @@ export class HelperClient {
         code: input.pairingCode,
         ...(input.deviceName !== undefined ? { device_name: input.deviceName } : {}),
       }),
+      redirect: 'error',
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
@@ -104,6 +110,7 @@ export class HelperClient {
     }
 
     await saveHelperCredentials(this.keychain, {
+      serverOrigin: this.baseUrl,
       deviceToken: data.device_token,
       cfClientId: input.cfClientId ?? null,
       cfClientSecret: input.cfClientSecret ?? null,
@@ -131,6 +138,7 @@ export class HelperClient {
             ...(entry.receipt !== undefined ? { receipt: entry.receipt } : {}),
             ...(entry.errorMessage !== undefined ? { error: entry.errorMessage } : {}),
           }),
+          redirect: 'error',
           signal: AbortSignal.timeout(this.requestTimeoutMs),
         },
       );
@@ -178,7 +186,7 @@ export class HelperClient {
    */
   async pollOnce() {
     const creds = await loadHelperCredentials(this.keychain);
-    if (!creds.deviceToken) {
+    if (!creds.deviceToken || !creds.serverOrigin || creds.serverOrigin !== this.baseUrl) {
       return { status: 'unpaired' };
     }
 
@@ -186,10 +194,14 @@ export class HelperClient {
       return this._submitReport(creds, this.pendingReport);
     }
 
+    const claimBody = this.supportedActionTypes !== null
+      ? JSON.stringify({ action_types: this.supportedActionTypes })
+      : '{}';
     const claimRes = await this.fetchImpl(`${this.baseUrl}/api/v1/helper/jobs/claim`, {
       method: 'POST',
       headers: buildHeaders(creds),
-      body: '{}',
+      body: claimBody,
+      redirect: 'error',
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });
 
@@ -257,7 +269,7 @@ export class HelperClient {
         const result = await this.pollOnce();
         if (this.runId !== myRunId) return;
         if (onEvent) onEvent(result);
-        if (result.status === 'unauthorized' || result.status === 'unpaired') {
+        if (result.status === 'unauthorized' || (result.status === 'unpaired' && !this.waitForPairing)) {
           this.stop();
           return;
         }

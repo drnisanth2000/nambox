@@ -110,7 +110,6 @@ test('password PDF unlocks locally via Keychain, refuses folder mismatch without
   await withTempRoot(async (rootDir) => {
     const keychain = new InMemoryKeychain();
     await keychain.set('pdf_password:Clinic/Statements', 'synthetic-pdf-pass');
-    await saveHelperCredentials(keychain, { deviceToken: 'helper-tok-synthetic-123456' });
 
     const encryptedBytes = Buffer.from('%PDF-1.4\nENCRYPTED_BLOB\n%%EOF');
     const unlockedSecretText = 'UNLOCKED_PRIVATE_STATEMENT_CONTENT_DO_NOT_UPLOAD';
@@ -176,6 +175,10 @@ test('password PDF unlocks locally via Keychain, refuses folder mismatch without
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = server.address().port;
+    await saveHelperCredentials(keychain, {
+      serverOrigin: `http://127.0.0.1:${port}`,
+      deviceToken: 'helper-tok-synthetic-123456',
+    });
 
     try {
       const okHandler = createPdfFilingHandler({

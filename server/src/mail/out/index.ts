@@ -15,3 +15,6 @@ export {
   connectGmailWriter, DRAFTS, GmailRefused, type DraftMessage, type DraftSaved, type GmailChange,
   type GmailWriter,
 } from './writer.js';
+export {
+  MailWorker, type MailWorkerOptions, type MailWorkerTickResult, type ManagedGmailWriter,
+} from './worker.js';

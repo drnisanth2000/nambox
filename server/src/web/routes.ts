@@ -13,8 +13,9 @@ import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
 import {
-  DeviceAuthError, readBearerToken, type DevicePairingService,
+  DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType,
 } from '../devices/index.js';
+import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
@@ -588,8 +589,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!device) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
     }
-    await readJsonObject(c);
-    const job = await deps.devices.claimNextJob(device.id);
+    const body = await readJsonObject(c);
+    let actionTypes: HelperActionType[] | undefined;
+    if (body.action_types !== undefined) {
+      if (!Array.isArray(body.action_types) || !body.action_types.every((x): x is string => typeof x === 'string')) {
+        throw new DeviceAuthError(400, 'invalid_params', 'action_types must be an array of strings');
+      }
+      actionTypes = body.action_types as HelperActionType[];
+    }
+    const job = await deps.devices.claimNextJob(device.id, actionTypes);
     return c.json({ job });
   });
 
@@ -616,7 +624,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       ...(body.receipt !== undefined ? { receipt: body.receipt } : {}),
       ...(typeof body.error === 'string' ? { error: body.error } : {}),
     });
-    return c.json({ job });
+    const followUpProposal = deps.records
+      ? await maybeProposePasswordPdfMismatch(deps.records, job)
+      : null;
+    return c.json({
+      job,
+      ...(followUpProposal ? { follow_up_proposal: followUpProposal } : {}),
+    });
   });
   api.post('/records/:id/tags', async (c) => {
     const records = requireRecords();

@@ -8,6 +8,7 @@
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
     "db:bootstrap": "npm run build && node dist/server/src/db/bootstrap.js",
+    "secret:put": "node dist/server/src/cli/put-secret.js",
     "model-test": "npm run build && node dist/server/scripts/model-test/run.js"
   },
   "engines": {

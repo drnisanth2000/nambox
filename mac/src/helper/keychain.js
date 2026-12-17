@@ -198,13 +198,21 @@ export class InMemoryKeychain {
 }
 
 /**
- * Saves the helper's paired device token and optional Cloudflare Access service token
- * atomically as a single Keychain record so a partial write can never mix credentials.
+ * Saves the helper's paired device token, bound server origin, and optional Cloudflare Access
+ * service token atomically as a single Keychain record so credentials are never sent to a
+ * different origin and a partial write can never mix credentials.
  * @param {MacKeychain | InMemoryKeychain} keychain
- * @param {{ deviceToken: string, cfClientId?: string | null, cfClientSecret?: string | null }} creds
+ * @param {{ serverOrigin: string, deviceToken: string, cfClientId?: string | null, cfClientSecret?: string | null }} creds
  */
 export async function saveHelperCredentials(keychain, creds) {
+  let normalizedOrigin;
+  try {
+    normalizedOrigin = new URL(creds.serverOrigin).origin;
+  } catch {
+    throw new Error('Helper credentials require a valid serverOrigin');
+  }
   const bundle = JSON.stringify({
+    serverOrigin: normalizedOrigin,
     deviceToken: creds.deviceToken,
     cfClientId: creds.cfClientId || null,
     cfClientSecret: creds.cfClientSecret || null,
@@ -214,9 +222,9 @@ export async function saveHelperCredentials(keychain, creds) {
 
 /**
  * Loads the helper's paired credentials from Keychain (preferring the atomic bundle,
- * with fallback to legacy individual items).
+ * with fallback to legacy individual items whose serverOrigin is null).
  * @param {MacKeychain | InMemoryKeychain} keychain
- * @returns {Promise<{ deviceToken: string | null, cfClientId: string | null, cfClientSecret: string | null }>}
+ * @returns {Promise<{ serverOrigin: string | null, deviceToken: string | null, cfClientId: string | null, cfClientSecret: string | null }>}
  */
 export async function loadHelperCredentials(keychain) {
   const raw = await keychain.get(KEYCHAIN_ACCOUNTS.credentials);
@@ -224,7 +232,16 @@ export async function loadHelperCredentials(keychain) {
     try {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
+        let serverOrigin = null;
+        if (typeof parsed.serverOrigin === 'string' && parsed.serverOrigin.length > 0) {
+          try {
+            serverOrigin = new URL(parsed.serverOrigin).origin;
+          } catch {
+            serverOrigin = null;
+          }
+        }
         return {
+          serverOrigin,
           deviceToken: typeof parsed.deviceToken === 'string' && parsed.deviceToken.length > 0 ? parsed.deviceToken : null,
           cfClientId: typeof parsed.cfClientId === 'string' && parsed.cfClientId.length > 0 ? parsed.cfClientId : null,
           cfClientSecret: typeof parsed.cfClientSecret === 'string' && parsed.cfClientSecret.length > 0 ? parsed.cfClientSecret : null,
@@ -239,7 +256,7 @@ export async function loadHelperCredentials(keychain) {
     keychain.get(KEYCHAIN_ACCOUNTS.cfClientId),
     keychain.get(KEYCHAIN_ACCOUNTS.cfClientSecret),
   ]);
-  return { deviceToken, cfClientId, cfClientSecret };
+  return { serverOrigin: null, deviceToken, cfClientId, cfClientSecret };
 }
 
 /**

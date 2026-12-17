@@ -443,6 +443,8 @@ describe('R2BackupStorage (F3 Cloudflare R2 adapter)', () => {
     expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'https://user:pass@example.test' })).toThrow(/credentials/);
     expect(() => new R2BackupStorage({ ...baseOpts, endpoint: 'https://example.test?foo=bar' })).toThrow(/query/);
     expect(() => new R2BackupStorage({ ...baseOpts, timeoutMs: 0 })).toThrow(/timeoutMs/);
+    expect(() => new R2BackupStorage({ ...baseOpts, timeoutMs: 1.5 })).toThrow(/timeoutMs/);
+    expect(() => new R2BackupStorage({ ...baseOpts, timeoutMs: 2_147_483_648 })).toThrow(/timeoutMs/);
 
     const storage = new R2BackupStorage(baseOpts);
     await expect(storage.put('../evil.pgdump.enc', Buffer.from('x'))).rejects.toThrow(/unsafe backup object key/);

@@ -76,8 +76,8 @@ export function storageFromEnv(env: NodeJS.ProcessEnv = process.env): BackupStor
     let timeoutMs: number | undefined;
     if (timeoutRaw) {
       timeoutMs = Number(timeoutRaw);
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        throw new Error('NAMBOX_R2_TIMEOUT_MS must be a positive number of milliseconds');
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+        throw new Error('NAMBOX_R2_TIMEOUT_MS must be an integer between 1 and 2147483647');
       }
     }
     return new R2BackupStorage({

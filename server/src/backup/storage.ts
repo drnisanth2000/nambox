@@ -413,8 +413,8 @@ export class R2BackupStorage implements BackupStorage {
     }
 
     const timeoutMs = options.timeoutMs ?? DEFAULT_R2_TIMEOUT_MS;
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      throw new Error('R2 timeoutMs must be a positive finite number');
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+      throw new Error('R2 timeoutMs must be an integer between 1 and 2147483647');
     }
 
     const fetchFn = options.fetch ?? globalThis.fetch;

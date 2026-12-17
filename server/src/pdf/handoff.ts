@@ -44,7 +44,9 @@ export async function proposeAgentHandoff(opts: ProposeAgentHandoffOptions): Pro
   if (!filed || filed.action_type !== 'pdf.file' || filed.state !== 'approved' || filed.outcome === 'failed') {
     throw new Error('Agent hand-off requires an existing approved pdf.file action');
   }
-  const filedFileName = typeof filed.params.filename === 'string' ? filed.params.filename.trim() : null;
+  const filedFileName = typeof filed.params.file_name === 'string' && filed.params.file_name.trim().length > 0
+    ? filed.params.file_name.trim()
+    : null;
   const trimmedInputName = opts.fileName.trim();
   if (filedFileName && filedFileName !== trimmedInputName) {
     throw new Error('Agent hand-off fileName does not match the referenced pdf.file proposal');

@@ -81,6 +81,15 @@ describe('D6 Agent hand-off proposal', () => {
       idempotencyKey: 'd6-bad-name',
     })).rejects.toThrow();
 
+    // Mismatched plain fileName against approved pdf.file.file_name is rejected
+    await expect(proposeAgentHandoff({
+      records,
+      filedActionId: filedProp.id,
+      document: 'invoice',
+      fileName: '2026-11-30_other_invoice.pdf',
+      idempotencyKey: 'd6-bad-mismatch',
+    })).rejects.toThrow(/does not match/i);
+
     const prop = await proposeAgentHandoff({
       records,
       filedActionId: filedProp.id,

@@ -9,6 +9,9 @@ import type {
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
+import {
+  AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
+} from '../auth/index.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
@@ -122,6 +125,22 @@ export interface ApiRouterDeps {
   /** Optional hook called on unexpected 500 errors (defaults to logging error name and route path only). */
   onError?: (err: unknown, path: string) => void;
   rules?: Pick<RulesService, 'listRules' | 'createRule' | 'editRule' | 'removeRule'>;
+  auth?: AuthService;
+  /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
+  secureCookies?: boolean;
+}
+
+const PUBLIC_AUTH_SUFFIXES = new Set([
+  '/auth/status',
+  '/auth/register/options',
+  '/auth/register/verify',
+  '/auth/login/options',
+  '/auth/login/verify',
+]);
+
+function isPublicAuthPath(path: string): boolean {
+  const normalized = path.startsWith('/api/v1/') ? path.slice('/api/v1'.length) : path;
+  return PUBLIC_AUTH_SUFFIXES.has(normalized);
 }
 
 /**
@@ -129,10 +148,14 @@ export interface ApiRouterDeps {
  */
 export function createApiRouter(deps: ApiRouterDeps): Hono {
   const api = new Hono();
+  const secureCookies = deps.secureCookies ?? true;
 
   api.onError((err, c) => {
     if (err instanceof ApiError) {
       return c.json(errorEnvelope(err), err.status);
+    }
+    if (err instanceof AuthError) {
+      return c.json({ code: err.code, message: err.message }, err.status);
     }
     if (err instanceof HttpRequestError) {
       return c.json({ code: err.code, message: err.message }, err.status);
@@ -164,6 +187,23 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     await next();
   });
+
+  // A5: every API route except public passkey login/bootstrap endpoints requires an active session.
+  if (deps.auth) {
+    const auth = deps.auth;
+    api.use('*', async (c, next) => {
+      if (isPublicAuthPath(c.req.path)) {
+        await next();
+        return;
+      }
+      const token = readSessionCookie(c.req.header('cookie'));
+      const session = await auth.verifySession(token);
+      if (!session) {
+        return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+      }
+      await next();
+    });
+  }
 
   const requireRecords = () => {
     if (!deps.records) throw new HttpRequestError(501, 'not_built', 'This part of NamBox is not built yet');
@@ -353,8 +393,89 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.get('/budgets', notBuiltResponse);
   api.post('/budgets/:budget/limit', notBuiltResponse);
   api.post('/budgets/:budget/answer', notBuiltResponse);
-  api.get('/devices', notBuiltResponse);
-  api.post('/devices/:id/revoke', notBuiltResponse);
+  // --- A5: Passkey login & device revocation ---
+
+  api.get('/auth/status', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const token = readSessionCookie(c.req.header('cookie'));
+    return c.json(await deps.auth.getStatus(token));
+  });
+
+  api.post('/auth/register/options', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const token = readSessionCookie(c.req.header('cookie'));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
+    return c.json(await deps.auth.beginRegistration({ rawSessionToken: token, bootstrapToken }));
+  });
+
+  api.post('/auth/register/verify', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (typeof body.challengeId !== 'string' || !isPlainObject(body.response)) {
+      throw new AuthError(400, 'invalid_params', 'challengeId and WebAuthn response are required');
+    }
+    const token = readSessionCookie(c.req.header('cookie'));
+    const bootstrapToken = typeof body.bootstrapToken === 'string'
+      ? body.bootstrapToken
+      : (c.req.header('x-nambox-bootstrap-token') ?? null);
+    const result = await deps.auth.finishRegistration({
+      challengeId: body.challengeId,
+      response: body.response as unknown as Parameters<AuthService['finishRegistration']>[0]['response'],
+      ...(typeof body.deviceName === 'string' ? { deviceName: body.deviceName } : {}),
+      rawSessionToken: token,
+      bootstrapToken,
+    });
+    c.header('Set-Cookie', buildSessionCookie(result.sessionToken, {
+      maxAgeSeconds: deps.auth.sessionMaxAgeSeconds,
+      secure: secureCookies,
+    }));
+    return c.json({ device: result.device, session: result.session });
+  });
+
+  api.post('/auth/login/options', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    await readJsonObject(c);
+    return c.json(await deps.auth.beginAuthentication());
+  });
+
+  api.post('/auth/login/verify', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (typeof body.challengeId !== 'string' || !isPlainObject(body.response)) {
+      throw new AuthError(400, 'invalid_params', 'challengeId and WebAuthn response are required');
+    }
+    const result = await deps.auth.finishAuthentication({
+      challengeId: body.challengeId,
+      response: body.response as unknown as Parameters<AuthService['finishAuthentication']>[0]['response'],
+    });
+    c.header('Set-Cookie', buildSessionCookie(result.sessionToken, {
+      maxAgeSeconds: deps.auth.sessionMaxAgeSeconds,
+      secure: secureCookies,
+    }));
+    return c.json({ session: result.session });
+  });
+
+  api.post('/auth/logout', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    await readJsonObject(c);
+    const token = readSessionCookie(c.req.header('cookie'));
+    await deps.auth.logout(token);
+    c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
+    return c.json({ ok: true });
+  });
+
+  api.get('/devices', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    return c.json(await deps.auth.listDevices());
+  });
+  api.post('/devices/:id/revoke', async (c) => {
+    if (!deps.auth) return notBuiltResponse(c);
+    await readJsonObject(c);
+    return c.json(await deps.auth.revokeDevice(c.req.param('id'), idempotencyKey(c)));
+  });
   api.post('/records/:id/tags', notBuiltResponse);
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

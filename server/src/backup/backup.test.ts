@@ -255,7 +255,7 @@ describe('encrypted backups and weekly restore test (F3)', () => {
       });
 
       expect(checkResult.checkedKey).toBe('nightly/nambox-2026-12-13T02-15-00-000Z.pgdump.enc');
-      expect(checkResult.tableCount).toBe(17);
+      expect(checkResult.tableCount).toBe(23);
       expect(checkResult.rowCounts['public.tenants']).toBe(2);
       expect(checkResult.rowCounts['public.records']).toBe(2);
       expect(checkResult.rowCounts['public.record_versions']).toBe(3);
@@ -286,7 +286,7 @@ describe('encrypted backups and weekly restore test (F3)', () => {
         sourceSql: sourceAdminSql,
         openScratch: async () => scratch,
       });
-      expect(verified.tableCount).toBe(17);
+      expect(verified.tableCount).toBe(23);
 
       // Mutate one row count in the scratch DB and verify mismatch detection fails cleanly.
       const tamperedCounts = { ...verified.rowCounts, 'public.records': 99 };

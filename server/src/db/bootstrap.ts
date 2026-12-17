@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
 import { runMigrations } from './migrate.js';
 import { ROLES, type RolePasswords } from './roles.js';
-import { createTenant } from './tenant.js';
+import { createTenant, withTenant } from './tenant.js';
 
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -84,9 +84,10 @@ export async function bootstrapDatabase(env: NodeJS.ProcessEnv = process.env): P
     const tenantId = env.NAMBOX_TENANT_ID?.trim();
     if (tenantId) {
       if (!UUID.test(tenantId)) throw new Error('NAMBOX_TENANT_ID must be a lowercase UUID');
-      const [exists] = await migrator<{ id: string }[]>`
-        SELECT id FROM tenants WHERE id = ${tenantId}
-      `;
+      const exists = await withTenant(migrator, tenantId, async (tx) => {
+        const [row] = await tx<{ id: string }[]>`SELECT id FROM tenants WHERE id = ${tenantId}`;
+        return Boolean(row);
+      });
       if (!exists) {
         await createTenant(migrator, tenantId, env.NAMBOX_TENANT_NAME?.trim() || 'Owner');
       }

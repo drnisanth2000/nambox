@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Approvals } from '../screens/Approvals/Approvals'
 import { Cleanup } from '../screens/Cleanup/Cleanup'
 import { Inbox } from '../screens/Inbox/Inbox'
@@ -124,10 +124,12 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn }: AppFr
     else change((p) => ({ ...p, sidebarCollapsed: !p.sidebarCollapsed }))
   }
 
+  const handleSignedIn = useCallback(() => setSignedIn(true), [])
+
   if (requireAuth && !signedIn) {
     return (
       <Login
-        onSignedIn={() => setSignedIn(true)}
+        onSignedIn={handleSignedIn}
         {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         {...(webauthn ? { webauthn } : {})}
       />

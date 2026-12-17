@@ -613,33 +613,81 @@ export class DevicePairingService {
            AND outcome IS NULL
       `;
 
-      // If this helper job failed, fail any approved actions waiting on it via after_action_id
-      // so a dependent mail.delete_forever can never execute after a failed pdf.file.
+      // If this helper job failed, transitively fail any approved actions waiting on it via
+      // after_action_id so a dependent mail.delete_forever (or chained step) never executes.
       if (!result.ok) {
         const failReceipt = {
           provider: 'server',
           at: now.toISOString(),
           response: 'the action it waited for did not succeed',
         };
-        const failedDependents = await tx<{ id: string; action_type: string; action_hash: string }[]>`
-          UPDATE action_proposals
-             SET outcome = 'failed',
-                 receipt = ${JSON.stringify(failReceipt)}::text::jsonb
+        const queue = [updated.action_proposal_id];
+        while (queue.length > 0) {
+          const parentId = queue.shift()!;
+          const failedDependents = await tx<{ id: string; action_type: string; action_hash: string }[]>`
+            UPDATE action_proposals
+               SET outcome = 'failed',
+                   receipt = ${JSON.stringify(failReceipt)}::text::jsonb
+             WHERE state = 'approved'
+               AND outcome IS NULL
+               AND params ->> 'after_action_id' = ${parentId}::text
+            RETURNING id, action_type, action_hash
+          `;
+          for (const dep of failedDependents) {
+            queue.push(dep.id);
+            await appendAuditEvent(tx, this.tenantId, {
+              actorId: deviceId,
+              actorKind: 'system',
+              action: dep.action_type,
+              outcome: 'failed',
+              contentHash: dep.action_hash,
+              reason: 'prerequisite did not succeed',
+              detail: { contract: true, action_proposal_id: dep.id, after_action_id: parentId },
+            });
+          }
+        }
+      } else {
+        // If this helper job succeeded, enqueue any approved waiting helper actions depending on it.
+        const waitingHelpers = await tx<{ id: string; action_type: string; params: Record<string, unknown> }[]>`
+          SELECT id, action_type, params
+            FROM action_proposals
            WHERE state = 'approved'
              AND outcome IS NULL
              AND params ->> 'after_action_id' = ${updated.action_proposal_id}::text
-          RETURNING id, action_type, action_hash
         `;
-        for (const dep of failedDependents) {
-          await appendAuditEvent(tx, this.tenantId, {
-            actorId: deviceId,
-            actorKind: 'system',
-            action: dep.action_type,
-            outcome: 'failed',
-            contentHash: dep.action_hash,
-            reason: 'prerequisite did not succeed',
-            detail: { contract: true, action_proposal_id: dep.id, after_action_id: updated.action_proposal_id },
-          });
+        for (const dep of waitingHelpers) {
+          if (!HELPER_ACTION_TYPES.has(dep.action_type as HelperActionType)) continue;
+          const depJobId = uuidv7();
+          const inserted = await tx<{ id: string }[]>`
+            INSERT INTO helper_jobs (
+              id, tenant_id, action_proposal_id, action_type, params, state, created_at
+            )
+            VALUES (
+              ${depJobId},
+              ${this.tenantId},
+              ${dep.id},
+              ${dep.action_type},
+              ${JSON.stringify(dep.params)}::text::jsonb,
+              'queued',
+              ${now}
+            )
+            ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
+            RETURNING id
+          `;
+          if (inserted.length > 0) {
+            await appendAuditEvent(tx, this.tenantId, {
+              actorId: deviceId,
+              actorKind: 'system',
+              action: 'helper.job_queued',
+              outcome: 'committed',
+              detail: {
+                contract: true,
+                job_id: depJobId,
+                action_proposal_id: dep.id,
+                action_type: dep.action_type,
+              },
+            });
+          }
         }
       }
 

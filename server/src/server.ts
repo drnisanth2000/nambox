@@ -78,6 +78,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
     sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
     const studyStart = env.NAMBOX_STUDY_START ? new Date(env.NAMBOX_STUDY_START) : new Date();
+    if (Number.isNaN(studyStart.getTime())) {
+      throw new Error('Invalid NAMBOX_STUDY_START date');
+    }
     const bootstrapToken = env.NAMBOX_BOOTSTRAP_TOKEN?.trim() || undefined;
 
     appOpts.records = new ServerApi({ sql, tenantId, clock: systemClock });
@@ -98,6 +101,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
     const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();
     const cfClientSecret = env.NAMBOX_CF_ACCESS_CLIENT_SECRET?.trim();
+    if (Boolean(cfClientId) !== Boolean(cfClientSecret)) {
+      throw new Error('Both NAMBOX_CF_ACCESS_CLIENT_ID and NAMBOX_CF_ACCESS_CLIENT_SECRET must be set together');
+    }
     if (cfClientId && cfClientSecret) {
       appOpts.verifyCloudflareAccess = ({ clientId, clientSecret }) =>
         constantTimeEquals(clientId, cfClientId) && constantTimeEquals(clientSecret, cfClientSecret);

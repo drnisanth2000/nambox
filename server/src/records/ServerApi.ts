@@ -734,7 +734,10 @@ export class ServerApi implements NamBoxApi {
         await this._audit(tx, { ...this._about(a), action: 'action.approve', outcome: 'committed',
           contentHash: a.action_hash,
           reason: typeof a.params.after_action_id === 'string'
-            ? 'approved; waits for the action it depends on' : 'approved; the mail runner carries it out' });
+            ? 'approved; waits for the action it depends on'
+            : isHelperAction(a.action_type)
+              ? 'approved; the Mac helper carries it out'
+              : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -753,6 +756,11 @@ export class ServerApi implements NamBoxApi {
     const now = this.clock.now();
     const at = now.toISOString();
     const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
+    if (afterId) {
+      // Lock the prerequisite row FOR SHARE so concurrent settlement (e.g. reportJobResult)
+      // serializes against this check under READ COMMITTED.
+      await tx`SELECT id FROM action_proposals WHERE id = ${afterId} FOR SHARE`;
+    }
     const before = afterId ? await this._actionOf(tx, afterId).catch(() => undefined) : undefined;
     let outcome: 'committed' | 'failed';
     let receipt: Record<string, unknown>;

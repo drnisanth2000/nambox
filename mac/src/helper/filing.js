@@ -29,7 +29,7 @@ export function normalizeFilingFolder(folder) {
   if (typeof folder !== 'string' || CONTROL_OR_NULL.test(folder)) {
     throw new Error('Filing folder path is invalid');
   }
-  const cleaned = folder.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim();
+  const cleaned = folder.replace(INVISIBLE_FORMAT, '').normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim();
   if (!cleaned) {
     throw new Error('Filing folder path is required');
   }
@@ -329,32 +329,46 @@ export function createPdfFilingHandler(deps) {
 
     // Read back the written file from disk and verify its SHA-256 hash.
     const expectedDiskHash = sha256Hex(bytesToSave);
+    const cleanupUnverified = async () => {
+      const currentStat = await fs.lstat(finalPath).catch(() => null);
+      if (!currentStat) return true;
+      if (currentStat.ino !== ino || currentStat.dev !== dev) return true;
+      return fs.unlink(finalPath).then(() => true, () => false);
+    };
     let diskBytes;
     try {
       diskBytes = deps.readBackFile
         ? await deps.readBackFile(finalPath)
         : await defaultSafeReadBack(finalPath, ino, dev);
     } catch {
-      const currentStat = await fs.lstat(finalPath).catch(() => null);
-      if (currentStat && currentStat.ino === ino && currentStat.dev === dev) {
-        await fs.unlink(finalPath).catch(() => {});
-      }
+      const removed = await cleanupUnverified();
       return {
         ok: false,
-        error: 'Could not verify written PDF on disk; partial file removed',
-        receipt: { saved: false, stage: 'disk_verify' },
+        error: removed
+          ? 'Could not verify written PDF on disk; partial file removed'
+          : 'Could not verify written PDF on disk; could not remove unverified file',
+        receipt: { saved: false, stage: 'disk_verify', ...(removed ? {} : { cleanup_failed: true }) },
       };
     }
     const actualDiskHash = sha256Hex(diskBytes);
     if (actualDiskHash !== expectedDiskHash) {
-      const currentStat = await fs.lstat(finalPath).catch(() => null);
-      if (currentStat && currentStat.ino === ino && currentStat.dev === dev) {
-        await fs.unlink(finalPath).catch(() => {});
-      }
+      const removed = await cleanupUnverified();
       return {
         ok: false,
-        error: 'Written file hash mismatch; partial file removed',
-        receipt: { saved: false, hash_mismatch: true, stage: 'disk_verify' },
+        error: removed
+          ? 'Written file hash mismatch; partial file removed'
+          : 'Written file hash mismatch; could not remove unverified file',
+        receipt: { saved: false, hash_mismatch: true, stage: 'disk_verify', ...(removed ? {} : { cleanup_failed: true }) },
+      };
+    }
+
+    // Re-verify that finalPath still points to the same verified inode (not moved/replaced during read-back).
+    const postStat = await fs.lstat(finalPath).catch(() => null);
+    if (!postStat || postStat.ino !== ino || postStat.dev !== dev) {
+      return {
+        ok: false,
+        error: 'Written PDF moved or replaced during verification',
+        receipt: { saved: false, stage: 'disk_verify' },
       };
     }
 

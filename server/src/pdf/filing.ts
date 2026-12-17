@@ -88,6 +88,7 @@ function isSafePathUnderFolder(savedPath: string, approvedFolder: string): boole
 function sanitizeLabel(raw: unknown, maxLen = 160): string | null {
   if (typeof raw !== 'string') return null;
   const cleaned = raw
+    .replace(INVISIBLE_FORMAT, '')
     .normalize('NFKC')
     .replace(INVISIBLE_FORMAT, '')
     .replace(CONTROL_OR_NULL, '')
@@ -112,10 +113,15 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
   const approvedHash = typeof claimedJob.params.attachment_hash === 'string' ? claimedJob.params.attachment_hash : '';
   const isPasswordProtected = claimedJob.params.password_protected === true;
 
-  // Verify saved flag, exact path under approved folder, and SHA-256 hash BEFORE marking succeeded.
+  // Verify saved flag, exact path under approved folder, and well-formed SHA-256 hash BEFORE marking succeeded.
   const hashValid = isPasswordProtected
     ? (receipt.unlocked === true && typeof receipt.sha256 === 'string' && SHA256_HEX.test(receipt.sha256))
-    : (typeof receipt.sha256 === 'string' && approvedHash.length > 0 && receipt.sha256 === approvedHash);
+    : (
+        typeof receipt.sha256 === 'string'
+        && SHA256_HEX.test(receipt.sha256)
+        && SHA256_HEX.test(approvedHash)
+        && receipt.sha256.toLowerCase() === approvedHash.toLowerCase()
+      );
 
   const pathValid = typeof receipt.path === 'string' && isSafePathUnderFolder(receipt.path, approvedFolder);
 

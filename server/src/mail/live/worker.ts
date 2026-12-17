@@ -134,6 +134,7 @@ export class MailSyncWorker {
   private runId = 0;
   private controller: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
+  private syncNowController: AbortController | null = null;
   private syncNowPromise: Promise<MailSyncSummary> | null = null;
   private unreadSynced = false;
   private unreadFailures = 0;
@@ -163,15 +164,23 @@ export class MailSyncWorker {
    */
   syncNow(): Promise<MailSyncSummary> {
     if (this.syncNowPromise) return this.syncNowPromise;
-    const p = this.runSyncNow().finally(() => {
-      if (this.syncNowPromise === p) this.syncNowPromise = null;
+    const ctrl = new AbortController();
+    this.syncNowController = ctrl;
+    const p = this.runSyncNow(ctrl.signal).finally(() => {
+      if (this.syncNowPromise === p) {
+        this.syncNowPromise = null;
+        this.syncNowController = null;
+      }
     });
     this.syncNowPromise = p;
     return p;
   }
 
-  private async runSyncNow(): Promise<MailSyncSummary> {
-    const client = await this.o.connectClient();
+  private async runSyncNow(signal: AbortSignal): Promise<MailSyncSummary> {
+    const client = await connectWithAbort(this.o.connectClient, signal);
+    if (!client) {
+      return { imported: 0, already_had: 0, held: 0, failed: 0, changed: 0 };
+    }
     try {
       const importedIds: string[] = [];
       const importer = new MailImporter({
@@ -185,35 +194,41 @@ export class MailSyncWorker {
         onImportedRecord: (id) => { importedIds.push(id); },
       });
       const totals: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
-      if (!this.unreadSynced) {
-        const unread = await importer.importUnread();
+      if (!this.unreadSynced && !signal.aborted) {
+        const unread = await importer.importUnread(signal);
         totals.imported += unread.imported;
         totals.alreadyHad += unread.alreadyHad;
         totals.held += unread.held;
         totals.failed += unread.failed;
-        if (unread.failed === 0) {
+        if (!signal.aborted && unread.failed === 0) {
           this.unreadSynced = true;
           this.unreadFailures = 0;
         }
       }
-      const newer = await importer.importNew();
-      totals.imported += newer.imported;
-      totals.alreadyHad += newer.alreadyHad;
-      totals.held += newer.held;
-      totals.failed += newer.failed;
+      if (!signal.aborted) {
+        const newer = await importer.importNew(signal);
+        totals.imported += newer.imported;
+        totals.alreadyHad += newer.alreadyHad;
+        totals.held += newer.held;
+        totals.failed += newer.failed;
+      }
 
-      const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
-      const sync = new GmailSync({
-        sql: this.o.sql,
-        tenantId: this.o.tenantId,
-        client,
-        ownWrites,
-        folder: this.folder,
-        ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
-      });
-      const synced = await sync.run();
+      let changed = 0;
+      if (!signal.aborted) {
+        const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
+        const sync = new GmailSync({
+          sql: this.o.sql,
+          tenantId: this.o.tenantId,
+          client,
+          ownWrites,
+          folder: this.folder,
+          ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
+        });
+        const synced = await sync.run();
+        changed = synced.changed;
+      }
 
-      if (importedIds.length > 0) {
+      if (!signal.aborted && importedIds.length > 0) {
         await this.notifyImported(totals, client, importedIds.splice(0));
       }
       return {
@@ -221,7 +236,7 @@ export class MailSyncWorker {
         already_had: totals.alreadyHad,
         held: totals.held,
         failed: totals.failed,
-        changed: synced.changed,
+        changed,
       };
     } finally {
       await safeLogout(client);
@@ -258,15 +273,18 @@ export class MailSyncWorker {
   }
 
   async stop(): Promise<void> {
-    if (!this.running && !this.loopPromise) return;
+    if (!this.running && !this.loopPromise && !this.syncNowPromise) return;
     this.running = false;
     this.runId += 1;
     this.controller?.abort();
     this.controller = null;
-    const pending = this.loopPromise;
-    if (pending) {
-      await pending.catch(() => {});
-    }
+    this.syncNowController?.abort();
+    const pendingLoop = this.loopPromise;
+    const pendingSyncNow = this.syncNowPromise;
+    await Promise.allSettled([
+      pendingLoop ? pendingLoop.catch(() => {}) : Promise.resolve(),
+      pendingSyncNow ? pendingSyncNow.catch(() => {}) : Promise.resolve(),
+    ]);
   }
 
   private notifyError(err: unknown): void {

@@ -42,12 +42,13 @@ function isHeldOrPhi(mail: RecordView): boolean {
 function hasPdfAttachment(mail: RecordView): boolean {
   const atts = mail.current.fields.attachments;
   if (!Array.isArray(atts)) return false;
-  return atts.some((a) => (
-    typeof a === 'object'
-    && a !== null
-    && typeof (a as { name?: unknown }).name === 'string'
-    && (a as { name: string }).name.toLowerCase().endsWith('.pdf')
-  ));
+  return atts.some((a) => {
+    if (typeof a !== 'object' || a === null) return false;
+    const rec = a as { name?: unknown; type?: unknown };
+    const name = typeof rec.name === 'string' ? rec.name.toLowerCase() : '';
+    const type = typeof rec.type === 'string' ? rec.type.toLowerCase() : '';
+    return name.endsWith('.pdf') || type === 'application/pdf';
+  });
 }
 
 export async function triageImportedMail(o: TriageImportedMailOptions): Promise<TriageReport> {
@@ -104,6 +105,8 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
         report.ruleProposals += 1;
       }
 
+      // Only body-less deterministic actions (archive / trash) can be auto-proposed without drafting.
+      // `reply` rules intentionally wait for owner/AI reply composition so blank replies are never proposed.
       if (evaluated.choice.action === 'archive' || evaluated.choice.action === 'trash') {
         const actionType = evaluated.choice.action === 'archive' ? 'mail.archive' : 'mail.trash';
         const key = `triage-action:${mail.id}:${actionType}`;

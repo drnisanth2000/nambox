@@ -127,6 +127,7 @@ export class HelperClient {
           headers: buildHeaders(creds),
           body: JSON.stringify({
             ok: entry.ok,
+            ...(typeof entry.job?.claim_id === 'string' ? { claim_id: entry.job.claim_id } : {}),
             ...(entry.receipt !== undefined ? { receipt: entry.receipt } : {}),
             ...(entry.errorMessage !== undefined ? { error: entry.errorMessage } : {}),
           }),

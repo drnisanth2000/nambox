@@ -604,11 +604,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (typeof body.ok !== 'boolean') {
       throw new DeviceAuthError(400, 'invalid_params', 'Job result must include ok: true or false');
     }
+    if (body.claim_id !== undefined && typeof body.claim_id !== 'string') {
+      throw new DeviceAuthError(400, 'invalid_params', 'claim_id must be a valid UUID');
+    }
     if (body.receipt !== undefined && !isPlainObject(body.receipt)) {
       throw new DeviceAuthError(400, 'invalid_params', 'Job receipt must be a JSON object');
     }
     const job = await deps.devices.reportJobResult(device.id, c.req.param('id'), {
       ok: body.ok,
+      ...(typeof body.claim_id === 'string' ? { claim_id: body.claim_id } : {}),
       ...(body.receipt !== undefined ? { receipt: body.receipt } : {}),
       ...(typeof body.error === 'string' ? { error: body.error } : {}),
     });

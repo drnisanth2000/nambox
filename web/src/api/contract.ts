@@ -67,8 +67,8 @@ export interface ActionParamsByType {
   'pdf.file': MailRef & { attachment_name: string; attachment_hash: string; folder: string;
     naming: 'iso_date_content'; file_name: string | null; password_protected: boolean };
   /** Names every file; only files NamBox filed, each by its filing action (218). */
-  'file.cleanup': { folder: string; files: { path: string; filed_by_action_id: string }[] };
-  'agent.handoff': { filed_action_id: string; document: 'bank_statement' | 'invoice' };
+  'file.cleanup': { folder: string; files: { path: string; filed_by_action_id: string; sha256?: string }[]; device_id?: string };
+  'agent.handoff': { filed_action_id: string; document: 'bank_statement' | 'invoice'; device_id?: string };
 }
 export interface ActionProposal { id: string; action_type: ActionType; params: Record<string, unknown>;
   action_hash: string; state: ProposalState; origin: 'rule' | 'agent' | 'owner';

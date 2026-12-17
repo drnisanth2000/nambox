@@ -69,9 +69,10 @@ async function recordFiledPdf(
   );
   await records.approveAction(prop.id, prop.action_hash, `d5-approve-${suffix}`);
   const job = await devices.enqueueApprovedJob(prop.id);
-  await devices.claimNextJob(deviceId);
+  const claimed = await devices.claimNextJob(deviceId);
   await devices.reportJobResult(deviceId, job.id, {
     ok: true,
+    ...(claimed?.claim_id ? { claim_id: claimed.claim_id } : {}),
     receipt: {
       saved: true,
       path: `${folder}/${fileName}`,
@@ -189,7 +190,8 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
     expect(result.proposal!.rationale).not.toContain('2021-01-15_owner_manual_scan.pdf');
     expect(result.proposal!.params).toEqual({
       folder,
-      files: [{ path: '2025-03-31_bank_statement.pdf', filed_by_action_id: oldFiled.actionId }],
+      files: [{ path: '2025-03-31_bank_statement.pdf', filed_by_action_id: oldFiled.actionId, sha256: oldFiled.sha256 }],
+      device_id: paired.device.id,
     });
 
     // No helper job was queued yet because the proposal has NOT been approved
@@ -198,9 +200,10 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
     // Once approved and cleaned up by the helper, a later run NEVER re-proposes the same path
     await records.approveAction(result.proposal!.id, result.proposal!.action_hash, 'd5-cleanup-approve-1');
     const cleanupJob = await devices.enqueueApprovedJob(result.proposal!.id);
-    await devices.claimNextJob(paired.device.id);
+    const claimedCleanup = await devices.claimNextJob(paired.device.id);
     await devices.reportJobResult(paired.device.id, cleanupJob.id, {
       ok: true,
+      ...(claimedCleanup?.claim_id ? { claim_id: claimedCleanup.claim_id } : {}),
       receipt: { folder, removed: [`${folder}/2025-03-31_bank_statement.pdf`], missing: [] },
     });
 
@@ -240,10 +243,11 @@ describe('D5 folder clean-up rule (Indian financial years)', () => {
 
     await records.approveAction(first.proposal!.id, first.proposal!.action_hash, 'd5-partial-approve-1');
     const job = await devices.enqueueApprovedJob(first.proposal!.id);
-    await devices.claimNextJob(paired.device.id);
+    const claimedPartial = await devices.claimNextJob(paired.device.id);
     // File A removed, file B failed -> job terminates as failed with partial receipt
     await devices.reportJobResult(paired.device.id, job.id, {
       ok: false,
+      ...(claimedPartial?.claim_id ? { claim_id: claimedPartial.claim_id } : {}),
       error: 'Clean-up failed before all files were removed',
       receipt: { folder, removed: [`${folder}/2024-05-01_a.pdf`], missing: [] },
     });

@@ -665,6 +665,13 @@ export class ServerApi implements NamBoxApi {
         const [row] = isUuid(after) ? await tx`SELECT 1 FROM action_proposals WHERE id = ${after}` : [];
         if (!row) throw new ApiError(422, 'invalid_params', 'The action this one waits for does not exist');
       }
+      const targetDevice = checked.device_id;
+      if (typeof targetDevice === 'string') {
+        const [dev] = isUuid(targetDevice)
+          ? await tx`SELECT 1 FROM helper_devices WHERE id = ${targetDevice} AND revoked_at IS NULL`
+          : [];
+        if (!dev) throw new ApiError(422, 'invalid_params', 'The target helper device is not paired');
+      }
       if (aboutRecordId !== null && !(await this._record(tx, aboutRecordId))) {
         throw new ApiError(404, 'not_found', 'No such record');
       }
@@ -777,38 +784,58 @@ export class ServerApi implements NamBoxApi {
     } else if (isHelperAction(a.action_type)) {
       // D2/D4/D5/D6: approved, atomically queued as a durable helper job, and left with outcome = null
       // until the paired Mac helper reports execution via DevicePairingService.reportJobResult.
-      const jobId = uuidv7();
-      const inserted = await tx<{ id: string }[]>`
-        INSERT INTO helper_jobs (
-          id, tenant_id, action_proposal_id, action_type, params, state, created_at
-        )
-        VALUES (
-          ${jobId},
-          ${this.tenantId},
-          ${a.id},
-          ${a.action_type},
-          ${JSON.stringify(a.params)}::text::jsonb,
-          'queued',
-          ${now}
-        )
-        ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
-        RETURNING id
-      `;
-      if (inserted.length > 0) {
-        await appendAuditEvent(tx, this.tenantId, {
-          actorId: this.tenantId,
-          actorKind: 'system',
-          action: 'helper.job_queued',
-          outcome: 'committed',
-          detail: {
-            contract: true,
-            job_id: jobId,
-            action_proposal_id: a.id,
-            action_type: a.action_type,
-          },
-        });
+      let targetDeviceId: string | null = null;
+      let targetMissing = false;
+      if (a.params.device_id !== undefined) {
+        const rawTarget = typeof a.params.device_id === 'string' ? a.params.device_id.trim().toLowerCase() : '';
+        const [dev] = isUuid(rawTarget)
+          ? await tx<{ id: string }[]>`SELECT id FROM helper_devices WHERE id = ${rawTarget} AND revoked_at IS NULL`
+          : [];
+        if (!dev) {
+          targetMissing = true;
+        } else {
+          targetDeviceId = dev.id;
+        }
       }
-      return;
+      if (targetMissing) {
+        outcome = 'failed';
+        receipt = { provider: 'server', at, response: 'the target helper device is no longer paired' };
+        reason = 'target helper device is not paired';
+      } else {
+        const jobId = uuidv7();
+        const inserted = await tx<{ id: string }[]>`
+          INSERT INTO helper_jobs (
+            id, tenant_id, action_proposal_id, action_type, params, state, target_device_id, created_at
+          )
+          VALUES (
+            ${jobId},
+            ${this.tenantId},
+            ${a.id},
+            ${a.action_type},
+            ${JSON.stringify(a.params)}::text::jsonb,
+            'queued',
+            ${targetDeviceId},
+            ${now}
+          )
+          ON CONFLICT (tenant_id, action_proposal_id) DO NOTHING
+          RETURNING id
+        `;
+        if (inserted.length > 0) {
+          await appendAuditEvent(tx, this.tenantId, {
+            actorId: this.tenantId,
+            actorKind: 'system',
+            action: 'helper.job_queued',
+            outcome: 'committed',
+            detail: {
+              contract: true,
+              job_id: jobId,
+              action_proposal_id: a.id,
+              action_type: a.action_type,
+            },
+          });
+        }
+        return;
+      }
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';

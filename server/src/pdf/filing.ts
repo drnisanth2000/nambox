@@ -132,6 +132,7 @@ export async function finalizeFilingJob(opts: FinalizeFilingOptions): Promise<Fi
 
   const job = await devices.reportJobResult(deviceId, claimedJob.id, {
     ok: verifiedSave,
+    ...(claimedJob.claim_id ? { claim_id: claimedJob.claim_id } : {}),
     receipt: receipt as Record<string, unknown>,
     ...(verifiedSave ? {} : { error: result.error ?? 'PDF filing did not produce a verified save' }),
   });

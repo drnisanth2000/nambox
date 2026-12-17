@@ -194,8 +194,8 @@ describe('D2 pairing and helper job channel', () => {
 
     expect(claim1Res.status).toBe(200);
     expect(claim2Res.status).toBe(200);
-    const body1 = (await claim1Res.json()) as { job: { id: string } | null };
-    const body2 = (await claim2Res.json()) as { job: { id: string } | null };
+    const body1 = (await claim1Res.json()) as { job: { id: string; claim_id: string | null } | null };
+    const body2 = (await claim2Res.json()) as { job: { id: string; claim_id: string | null } | null };
 
     const claimed = [
       { token: pair1.device_token, job: body1.job },
@@ -217,11 +217,11 @@ describe('D2 pairing and helper job channel', () => {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idle[0]!.token}`,
       },
-      body: JSON.stringify({ ok: true, receipt: { filed: true } }),
+      body: JSON.stringify({ ok: true, claim_id: claimed[0]!.job!.claim_id, receipt: { filed: true } }),
     });
     expect(wrongReporter.status).toBe(409);
 
-    // The claiming helper reports completion with a verified filing receipt
+    // The claiming helper reports completion with its claim_id and a verified filing receipt
     const okReport = await app.request(`/api/v1/helper/jobs/${queued.id}/result`, {
       method: 'POST',
       headers: {
@@ -230,6 +230,7 @@ describe('D2 pairing and helper job channel', () => {
       },
       body: JSON.stringify({
         ok: true,
+        claim_id: claimed[0]!.job!.claim_id,
         receipt: {
           saved: true,
           path: `${VALID_PDF_FILE.folder}/report-concurrent.pdf`,
@@ -426,6 +427,7 @@ describe('D2 pairing and helper job channel', () => {
 
     await devices.reportJobResult(paired.device.id, claimed!.id, {
       ok: false,
+      ...(claimed?.claim_id ? { claim_id: claimed.claim_id } : {}),
       error: 'Disk full',
     });
 
@@ -468,6 +470,7 @@ describe('D2 pairing and helper job channel', () => {
     // Helper claims ok: true, but omits saved: true and valid sha256 -> server MUST fail it!
     const settled = await devices.reportJobResult(paired.device.id, claimed!.id, {
       ok: true,
+      ...(claimed?.claim_id ? { claim_id: claimed.claim_id } : {}),
       receipt: { path: 'Clinic/2026/2026-12-01_unverified.pdf' },
     });
     expect(settled.state).toBe('failed');
@@ -475,5 +478,141 @@ describe('D2 pairing and helper job channel', () => {
     const all = await records.listActionProposals({ include: 'all' });
     expect(all.find((a) => a.id === fileProp.id)!.outcome).toBe('failed');
     expect(all.find((a) => a.id === delProp.id)!.outcome).toBe('failed');
+  });
+
+  it('routes targeted jobs only to target_device_id and fences stale/omitted claim_id reports', async () => {
+    const tenantId = await newTenant();
+    const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId, jobLeaseMs: 1_000 });
+    const app = createApp({ devices, auth: stubOwnerAuth() });
+
+    const code1 = await devices.createPairingCode({ deviceName: 'Clinic Mac' });
+    const pair1 = await devices.exchangePairingCode({ code: code1.code });
+    const code2 = await devices.createPairingCode({ deviceName: 'Home Mac' });
+    const pair2 = await devices.exchangePairingCode({ code: code2.code });
+
+    // Unknown or non-UUID device_id is rejected at proposal creation (422)
+    await expect(
+      records.createActionProposal(
+        'agent.handoff',
+        {
+          filed_action_id: VALID_PDF_FILE.mail_id,
+          document: 'bank_statement',
+          device_id: '0190e000-0000-7000-8000-999999999999',
+        },
+        'Unknown device',
+        null,
+        'targeted-unknown-device',
+      ),
+    ).rejects.toThrow(/not paired/i);
+
+    // Create an agent.handoff proposal targeted specifically at Home Mac (pair2)
+    const prop = await records.createActionProposal(
+      'agent.handoff',
+      {
+        filed_action_id: VALID_PDF_FILE.mail_id,
+        document: 'bank_statement',
+        device_id: pair2.device.id,
+      },
+      'Targeted handoff',
+      null,
+      'targeted-handoff-1',
+    );
+    await records.approveAction(prop.id, prop.action_hash, 'targeted-handoff-approve');
+
+    // Clinic Mac (pair1) cannot claim a job targeted at Home Mac (pair2)
+    expect(await devices.claimNextJob(pair1.device.id)).toBeNull();
+
+    // Home Mac (pair2) claims it and receives a fresh claim_id
+    const claim1 = await devices.claimNextJob(pair2.device.id);
+    expect(claim1).not.toBeNull();
+    expect(claim1!.target_device_id).toBe(pair2.device.id);
+    expect(claim1!.claim_id).toMatch(/^[0-9a-f-]{36}$/i);
+
+    // Expire the lease and re-claim on Home Mac -> gets a new claim_id
+    await withTenant(appSql, tenantId, (tx) => tx`
+      UPDATE helper_jobs
+         SET lease_expires_at = NOW() - INTERVAL '5 seconds'
+       WHERE id = ${claim1!.id}
+    `);
+    const claim2 = await devices.claimNextJob(pair2.device.id);
+    expect(claim2).not.toBeNull();
+    expect(claim2!.id).toBe(claim1!.id);
+    expect(claim2!.claim_id).not.toBe(claim1!.claim_id);
+
+    // Omitting claim_id cannot bypass fencing (409), and non-string claim_id returns 400
+    const omittedRes = await app.request(`/api/v1/helper/jobs/${claim1!.id}/result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pair2.device_token}`,
+      },
+      body: JSON.stringify({ ok: true, receipt: { ok: true } }),
+    });
+    expect(omittedRes.status).toBe(409);
+
+    const nullClaimRes = await app.request(`/api/v1/helper/jobs/${claim1!.id}/result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pair2.device_token}`,
+      },
+      body: JSON.stringify({ ok: true, claim_id: null, receipt: { ok: true } }),
+    });
+    expect(nullClaimRes.status).toBe(400);
+
+    // Stale report with claim1.claim_id is rejected with 409 via HTTP route
+    const staleRes = await app.request(`/api/v1/helper/jobs/${claim1!.id}/result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pair2.device_token}`,
+      },
+      body: JSON.stringify({ ok: true, claim_id: claim1!.claim_id, receipt: { ok: true } }),
+    });
+    expect(staleRes.status).toBe(409);
+
+    // Current report with claim2.claim_id succeeds
+    const freshRes = await app.request(`/api/v1/helper/jobs/${claim1!.id}/result`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pair2.device_token}`,
+      },
+      body: JSON.stringify({ ok: true, claim_id: claim2!.claim_id, receipt: { ok: true } }),
+    });
+    expect(freshRes.status).toBe(200);
+    const done = (await freshRes.json()) as { job: { state: string } };
+    expect(done.job.state).toBe('succeeded');
+
+    // Uppercase device_id is canonicalized to lowercase and accepted; revoking that device
+    // fails its targeted queued jobs and transitively fails waiting after_action_id dependents.
+    const upperProp = await records.createActionProposal(
+      'agent.handoff',
+      {
+        filed_action_id: VALID_PDF_FILE.mail_id,
+        document: 'invoice',
+        device_id: pair1.device.id.toUpperCase(),
+      },
+      'Uppercase targeted handoff',
+      null,
+      'targeted-upper-1',
+    );
+    expect(upperProp.params.device_id).toBe(pair1.device.id.toLowerCase());
+    const waitingDel = await records.createActionProposal(
+      'mail.delete_forever',
+      { mail_id: VALID_PDF_FILE.mail_id, after_action_id: upperProp.id },
+      'Delete after targeted handoff',
+      null,
+      'targeted-upper-del-1',
+    );
+    await records.approveAction(upperProp.id, upperProp.action_hash, 'targeted-upper-approve');
+    await records.approveAction(waitingDel.id, waitingDel.action_hash, 'targeted-upper-del-approve');
+
+    await devices.revokeDevice(pair1.device.id, 'revoke-targeted-pair1');
+
+    const settledProposals = await records.listActionProposals({ include: 'all' });
+    expect(settledProposals.find((p) => p.id === upperProp.id)!.outcome).toBe('failed');
+    expect(settledProposals.find((p) => p.id === waitingDel.id)!.outcome).toBe('failed');
   });
 });

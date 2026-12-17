@@ -106,4 +106,16 @@ describe('stand-in only', () => {
     }
     expect(newId(store, 'proposal')).toBe('proposal-7');
   });
+
+  it('an approved Gmail change stays not done until the mail runner (played by _finishGmailChanges) finishes it', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') });
+    const base = (await api.getRecord('mail-1')).current;
+    const r = await api.tagMail('mail-1', base.id, base.content_hash, ['Company', 'Clinic'], 'a');
+    const label = r.label_actions[0]!;
+    expect([label.state, label.outcome]).toEqual(['approved', null]);
+    expect(api._finishGmailChanges()).toBe(1);
+    const after = (await api.listActionProposals({ include: 'all' })).find((a) => a.id === label.id)!;
+    expect(after.outcome).toBe('committed');
+    expect(api._finishGmailChanges()).toBe(0);
+  });
 });

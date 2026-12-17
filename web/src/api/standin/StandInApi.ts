@@ -4,7 +4,7 @@ import type {
   ProposalIntent, QueryPage, RecordQuery, RecordView, RefusalReason, Registry, Rule, RuleInput, RulePatch,
   SetupInput, SetupState, StudyCard, StudyOutcome, StudyProposal, TagClickResult, Version,
 } from '../contract';
-import { checkActionParams, isForbiddenFolder } from '../core/actions';
+import { checkActionParams, isForbiddenFolder, isMailRunnerAction } from '../core/actions';
 import { systemClock, type Clock } from '../clock';
 import { API_METHODS, WRITE_METHODS } from '../contract';
 import { ApiError, checkIdempotencyKey, keyReused, NetworkError } from '../errors';
@@ -19,6 +19,8 @@ export interface StandInOptions {
   store?: Store;
   latencyMs?: number;
   loseResponseAfterWrite?: (method: string) => boolean;
+  /** Optional set of verified send-as addresses; when provided, StandInApi enforces send_as_unverified like ServerApi. */
+  verifiedSendAs?: Iterable<string>;
 }
 
 /** The in-browser stand-in for the server. Everything lives in memory; a reload resets it. */
@@ -27,12 +29,16 @@ export class StandInApi implements NamBoxApi {
   protected readonly store: Store;
   protected readonly latencyMs: number;
   protected readonly loseResponseAfterWrite: (method: string) => boolean;
+  private readonly verifiedSendAs: Set<string> | null;
 
   constructor(opts: StandInOptions & { store: Store }) {
     this.clock = opts.clock ?? systemClock;
     this.store = opts.store;
     this.latencyMs = opts.latencyMs ?? 0;
     this.loseResponseAfterWrite = opts.loseResponseAfterWrite ?? (() => false);
+    this.verifiedSendAs = opts.verifiedSendAs
+      ? new Set([...opts.verifiedSendAs].map((a) => a.trim().toLowerCase()).filter(Boolean))
+      : null;
     this._simulateNetwork();
   }
 
@@ -447,6 +453,13 @@ export class StandInApi implements NamBoxApi {
     if (a.action_hash !== shownActionHash) {
       throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the action holds');
     }
+    if (this.verifiedSendAs && (a.action_type === 'mail.reply' || a.action_type === 'mail.new' || a.action_type === 'mail.forward')) {
+      const from = typeof a.params.from_address === 'string' ? a.params.from_address.trim().toLowerCase() : '';
+      if (!from || !this.verifiedSendAs.has(from)) {
+        this._record({ ...about, outcome: 'refused', reason: 'send_as_unverified' });
+        throw new ApiError(422, 'send_as_unverified', 'This address is not set up as a send-as in Gmail');
+      }
+    }
     a.state = 'approved';
     a.decided_at = this.clock.now().toISOString();
     this._run(a);
@@ -454,7 +467,7 @@ export class StandInApi implements NamBoxApi {
       // The approval is a decision of its own: record it now, even though the action waits (§11.4).
       // PROVISIONAL: audit action name action.approve, 11.4 does not list it
       this._record({ ...about, action: 'action.approve', outcome: 'committed', content_hash: a.action_hash,
-        reason: 'approved; waits for the action it depends on' });
+        reason: waitReason(a) });
     }
     return structuredClone(a);
   }
@@ -481,6 +494,8 @@ export class StandInApi implements NamBoxApi {
       this._runWaiting(a.id);
       return;
     }
+    // B3/B4: a Gmail change or send waits, approved, for the mail runner; the stand-in has none (see _finishGmailChanges).
+    if (isMailRunnerAction(a.action_type)) return;
     const failed = a.params.fail === true;
     a.outcome = failed ? 'failed' : 'committed';
     // 11.8: the error text (no PHI) goes in the audit reason, the provider response in the receipt.
@@ -492,6 +507,28 @@ export class StandInApi implements NamBoxApi {
       reason: failed ? 'simulated failure' : null,
     });
     this._runWaiting(a.id);
+  }
+
+  /**
+   * Stand-in only: plays the mail runner, so a screen can show an approved Gmail change becoming done.
+   * Every approved, ready Gmail change gets a done outcome and receipt.
+   */
+  _finishGmailChanges(): number {
+    if (this.store.killSwitch.on) return 0;
+    let done = 0;
+    for (const a of this.store.actionProposals.values()) {
+      if (a.state !== 'approved' || a.outcome !== null || !isMailRunnerAction(a.action_type)) continue;
+      const afterId = typeof a.params.after_action_id === 'string' ? a.params.after_action_id : null;
+      if (afterId && this.store.actionProposals.get(afterId)?.outcome !== 'committed') continue;
+      a.outcome = 'committed';
+      a.receipt = { provider: 'stand-in', at: this.clock.now().toISOString() };
+      this._record({ action: a.action_type, action_proposal_id: a.id,
+        record_ids: a.about_record_id ? [a.about_record_id] : [], outcome: 'committed',
+        content_hash: a.action_hash, receipt: structuredClone(a.receipt), reason: null });
+      this._runWaiting(a.id);
+      done += 1;
+    }
+    return done;
   }
 
   /**
@@ -866,4 +903,11 @@ function outcomeOf(e: StudyEntry): StudyOutcome {
   const rules = sameChoice(e.decided!, e.rules_choice);
   const ai = sameChoice(e.decided!, e.ai_choice);
   return rules && ai ? 'both_agreed' : rules ? 'only_rules' : ai ? 'only_ai' : 'neither';
+}
+
+/** Why an approved action has no outcome yet (§11.4: the approval is recorded on its own). */
+function waitReason(a: ActionProposal): string {
+  return typeof a.params.after_action_id === 'string'
+    ? 'approved; waits for the action it depends on'
+    : 'approved; the mail runner carries it out';
 }

@@ -206,7 +206,7 @@ export class DevicePairingService {
         actorKind: 'owner',
         action: 'device.pair_code_created',
         outcome: 'committed',
-        detail: { pairing_code_id: id, device_name: deviceName, expires_at: expiresAt.toISOString() },
+        detail: { contract: true, pairing_code_id: id, device_name: deviceName, expires_at: expiresAt.toISOString() },
       });
     });
 
@@ -219,9 +219,9 @@ export class DevicePairingService {
       throw new DeviceAuthError(401, 'invalid_pairing_code', 'The pairing code is invalid or expired');
     }
     const codeHash = sha256Hex(input.code.trim());
-    const now = this.now();
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      const now = this.now();
       const [consumed] = await tx<{ id: string; device_name: string }[]>`
         UPDATE helper_pairing_codes
            SET used_at = ${now}
@@ -250,7 +250,7 @@ export class DevicePairingService {
         actorKind: 'system',
         action: 'device.paired',
         outcome: 'committed',
-        detail: { device_id: deviceId, device_name: name, pairing_code_id: consumed.id },
+        detail: { contract: true, device_id: deviceId, device_name: name, pairing_code_id: consumed.id },
       });
 
       return { device: toDevice(deviceRow!), device_token: deviceToken };
@@ -261,9 +261,9 @@ export class DevicePairingService {
   async authenticateHelper(bearerToken: string | null): Promise<Device | null> {
     if (!bearerToken || bearerToken.length < 16) return null;
     const tokenHash = sha256Hex(bearerToken);
-    const now = this.now();
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      const now = this.now();
       const [row] = await tx<HelperDeviceRow[]>`
         UPDATE helper_devices
            SET last_seen_at = ${now}
@@ -301,13 +301,13 @@ export class DevicePairingService {
   /** Immediately revokes a paired helper so its device token stops working on the next request. */
   async revokeDevice(id: string, idempotencyKey: string): Promise<Device> {
     checkIdempotencyKey(idempotencyKey);
-    const now = this.now();
-    const method = 'revokeHelperDevice';
+    const method = `revokeHelperDevice:${id}`;
 
     const outcome = await withTenant(this.sql, this.tenantId, async (tx): Promise<
       | { ok: true; value: Device }
       | { ok: false; error: ApiError }
     > => {
+      const now = this.now();
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.tenantId}:${idempotencyKey}`}, 0))`;
 
       const [existingKey] = await tx<{ response: IdempotencyEnvelope }[]>`
@@ -361,7 +361,7 @@ export class DevicePairingService {
         actorKind: 'owner',
         action: 'device.revoked',
         outcome: 'committed',
-        detail: { device_id: id, device_name: device.name },
+        detail: { contract: true, device_id: id, device_name: device.name },
       });
 
       const envelope: IdempotencyEnvelope = { method, value: device };
@@ -452,7 +452,7 @@ export class DevicePairingService {
         actorKind: 'system',
         action: 'helper.job_queued',
         outcome: 'committed',
-        detail: {
+        detail: { contract: true,
           job_id: jobId,
           action_proposal_id: actionProposalId,
           action_type: proposal.action_type,
@@ -466,18 +466,21 @@ export class DevicePairingService {
   /**
    * Atomically claims the oldest queued (or lease-expired) job for the authenticated helper.
    * Uses FOR UPDATE SKIP LOCKED so concurrent helpers never receive the same job.
-   * Halts all job hand-outs while the tenant's kill switch is ON.
+   * Serializes with kill-switch writes (audit_heads FOR SHARE) and device revocation (helper_devices FOR SHARE).
    */
   async claimNextJob(deviceId: string): Promise<HelperJob | null> {
     if (!UUID.test(deviceId)) {
       throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
     }
-    const now = this.now();
-    const leaseExpiresAt = new Date(now.getTime() + this.jobLeaseMs);
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      // Lock audit_heads FOR SHARE to serialize with ServerApi.setKillSwitch (which locks audit_heads FOR UPDATE),
+      // including the very first toggle when no kill_switches row exists yet.
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.tenantId} FOR SHARE`;
+
+      // Lock the device row FOR SHARE to serialize with revokeDevice (which locks helper_devices FOR UPDATE).
       const [device] = await tx<{ id: string }[]>`
-        SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL
+        SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL FOR SHARE
       `;
       if (!device) {
         throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is no longer paired');
@@ -490,22 +493,26 @@ export class DevicePairingService {
         return null;
       }
 
+      const reclaimNow = this.now();
       const [candidate] = await tx<{ id: string }[]>`
         SELECT id
           FROM helper_jobs
          WHERE state = 'queued'
-            OR (state = 'claimed' AND lease_expires_at <= ${now})
+            OR (state = 'claimed' AND lease_expires_at <= ${reclaimNow})
          ORDER BY created_at ASC, id ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1
       `;
       if (!candidate) return null;
 
+      const claimNow = this.now();
+      const leaseExpiresAt = new Date(claimNow.getTime() + this.jobLeaseMs);
+
       const [claimed] = await tx<HelperJobRow[]>`
         UPDATE helper_jobs
            SET state = 'claimed',
                claimed_by_device_id = ${deviceId},
-               claimed_at = ${now},
+               claimed_at = ${claimNow},
                lease_expires_at = ${leaseExpiresAt}
          WHERE id = ${candidate.id}
         RETURNING id, action_proposal_id, action_type, params, state,
@@ -519,6 +526,7 @@ export class DevicePairingService {
         action: 'helper.job_claimed',
         outcome: 'committed',
         detail: {
+          contract: true,
           job_id: candidate.id,
           action_proposal_id: claimed!.action_proposal_id,
           device_id: deviceId,
@@ -548,6 +556,9 @@ export class DevicePairingService {
     if (result.receipt !== undefined && !isPlainObject(result.receipt)) {
       throw new DeviceAuthError(400, 'invalid_params', 'Job receipt must be a JSON object');
     }
+    if (result.receipt !== undefined && Buffer.byteLength(JSON.stringify(result.receipt), 'utf8') > 16_384) {
+      throw new DeviceAuthError(400, 'invalid_params', 'Job receipt exceeds the 16 KiB limit');
+    }
     const errorMessage = result.ok
       ? null
       : (typeof result.error === 'string' && result.error.trim().length > 0
@@ -555,16 +566,16 @@ export class DevicePairingService {
         : 'The Mac helper could not finish this job');
     const receipt = result.receipt ?? null;
     const nextState = result.ok ? 'succeeded' : 'failed';
-    const now = this.now();
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const [device] = await tx<{ id: string }[]>`
-        SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL
+        SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL FOR SHARE
       `;
       if (!device) {
         throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is no longer paired');
       }
 
+      const now = this.now();
       const [updated] = await tx<HelperJobRow[]>`
         UPDATE helper_jobs
            SET state = ${nextState},
@@ -587,19 +598,19 @@ export class DevicePairingService {
         );
       }
 
+      // Never-purged audit_events carries ONLY structured metadata (no raw receipt or free-form error text; CWE-532).
       await appendAuditEvent(tx, this.tenantId, {
         actorId: deviceId,
         actorKind: 'system',
         action: result.ok ? 'helper.job_succeeded' : 'helper.job_failed',
         outcome: result.ok ? 'committed' : 'failed',
-        ...(receipt !== null ? { receipt: receipt as Json } : {}),
         detail: {
+          contract: true,
           job_id: jobId,
           action_proposal_id: updated.action_proposal_id,
           device_id: deviceId,
           action_type: updated.action_type,
           ok: result.ok,
-          ...(errorMessage !== null ? { error_message: errorMessage } : {}),
         },
       });
 

@@ -9,11 +9,24 @@ import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { systemClock } from '../../../web/src/api/clock.js';
 import { createApp } from '../app.js';
+import type { AuthService } from '../auth/index.js';
 import { verifyAuditChain } from '../db/audit.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import { ServerApi } from '../records/ServerApi.js';
 import { DevicePairingService } from './DevicePairingService.js';
+
+const OWNER_COOKIE = 'nambox_session=owner-test-session-token';
+
+function stubOwnerAuth(): AuthService {
+  return {
+    verifySession: async (token: string | null) =>
+      token === 'owner-test-session-token'
+        ? { sessionId: '0190e000-0000-7000-8000-0000000000aa', deviceId: '0190e000-0000-7000-8000-0000000000bb' }
+        : null,
+    listDevices: async () => [],
+  } as unknown as AuthService;
+}
 
 let db: TestDatabase;
 let appSql: Sql;
@@ -108,12 +121,26 @@ describe('D2 pairing and helper job channel', () => {
     const tenantId = await newTenant();
     const records = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
     const devices = new DevicePairingService({ sql: appSql, tenantId });
-    const app = createApp({ records, devices });
+
+    // CWE-306: owner device routes fail closed (401) when AuthService is not wired.
+    const unauthApp = createApp({ records, devices });
+    const unauthPairCode = await unauthApp.request('/api/v1/devices/pair-code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ device_name: 'Clinic MacBook' }),
+    });
+    expect(unauthPairCode.status).toBe(401);
+
+    const app = createApp({ records, devices, auth: stubOwnerAuth() });
 
     // Owner creates two pairing codes for two Mac helpers
     const code1Res = await app.request('/api/v1/devices/pair-code', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: OWNER_COOKIE,
+      },
       body: JSON.stringify({ device_name: 'Clinic MacBook' }),
     });
     expect(code1Res.status).toBe(200);
@@ -208,6 +235,14 @@ describe('D2 pairing and helper job channel', () => {
     expect(completed.job.state).toBe('succeeded');
     expect(completed.job.receipt).toEqual({ path: 'Clinic/2026/report-concurrent.pdf' });
 
+    // CWE-532: never-purged audit_events carries metadata only, not raw helper receipt content
+    const auditRows = await withTenant(appSql, tenantId, (tx) => tx<{ receipt: unknown; detail: Record<string, unknown> }[]>`
+      SELECT receipt, detail FROM audit_events WHERE action = 'helper.job_succeeded'
+    `);
+    expect(auditRows).toHaveLength(1);
+    expect(auditRows[0]!.receipt).toBeNull();
+    expect(auditRows[0]!.detail).not.toHaveProperty('error_message');
+
     // Audit chain is intact
     const chain = await withTenant(appSql, tenantId, (tx) => verifyAuditChain(tx));
     expect(chain.ok).toBe(true);
@@ -220,6 +255,7 @@ describe('D2 pairing and helper job channel', () => {
     let cfSecret = 'cf-secret-active-synthetic';
     const app = createApp({
       devices,
+      auth: stubOwnerAuth(),
       verifyCloudflareAccess: ({ clientId, clientSecret }) =>
         clientId === 'cf-id-synthetic' && clientSecret === cfSecret,
     });
@@ -241,13 +277,14 @@ describe('D2 pairing and helper job channel', () => {
     });
     expect(okPoll.status).toBe(200);
 
-    // Owner revokes the helper device via /api/v1/devices/:id/revoke
+    // Owner revokes the helper device via /api/v1/devices/:id/revoke (requires authenticated owner session)
     const revokeRes = await app.request(`/api/v1/devices/${pair1.device.id}/revoke`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Sec-Fetch-Site': 'same-origin',
         'Idempotency-Key': 'revoke-helper-1',
+        Cookie: OWNER_COOKIE,
       },
       body: '{}',
     });
@@ -261,6 +298,7 @@ describe('D2 pairing and helper job channel', () => {
         'Content-Type': 'application/json',
         'Sec-Fetch-Site': 'same-origin',
         'Idempotency-Key': 'revoke-helper-2',
+        Cookie: OWNER_COOKIE,
       },
       body: '{}',
     });

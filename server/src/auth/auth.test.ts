@@ -175,10 +175,18 @@ const JSON_POST_HEADERS = {
   'sec-fetch-site': 'same-origin',
 };
 
+const BOOTSTRAP_TOKEN = 'synthetic-bootstrap-token-for-a5';
+
 describe('A5: Passkey login & sessions', () => {
   it('returns 401 on every protected API route without a session, then allows access after simulated passkey registration and login', async () => {
     const tenant = await newTenant();
-    const auth = new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN });
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: tenant,
+      rpID: RP_ID,
+      expectedOrigin: ORIGIN,
+      bootstrapToken: BOOTSTRAP_TOKEN,
+    });
     const records = new ServerApi({ sql: appSql, tenantId: tenant, clock: systemClock });
     const setup = new SetupService({ sql: appSql, tenantId: tenant, clock: systemClock });
     const webApp = createApp({ records, setup, auth });
@@ -207,16 +215,42 @@ describe('A5: Passkey login & sessions', () => {
     expect(status0.status).toBe(200);
     expect(await status0.json()).toEqual({ authenticated: false, has_passkeys: false, session: null });
 
-    // 3. Register first passkey with simulated ECDSA P-256 authenticator.
-    const authenticator = new SimulatedAuthenticator();
-    const regOptsRes = await webApp.request('/api/v1/auth/register/options', {
+    // 2b. First-passkey bootstrap requires a valid setup token (CWE-862).
+    const noTokenOpts = await webApp.request('/api/v1/auth/register/options', {
       method: 'POST',
       headers: JSON_POST_HEADERS,
       body: '{}',
     });
+    expect(noTokenOpts.status).toBe(401);
+    const wrongTokenOpts = await webApp.request('/api/v1/auth/register/options', {
+      method: 'POST',
+      headers: JSON_POST_HEADERS,
+      body: JSON.stringify({ bootstrapToken: 'wrong-token' }),
+    });
+    expect(wrongTokenOpts.status).toBe(401);
+
+    // 3. Register first passkey with simulated ECDSA P-256 authenticator + valid bootstrap token.
+    const authenticator = new SimulatedAuthenticator();
+    const regOptsRes = await webApp.request('/api/v1/auth/register/options', {
+      method: 'POST',
+      headers: JSON_POST_HEADERS,
+      body: JSON.stringify({ bootstrapToken: BOOTSTRAP_TOKEN }),
+    });
     expect(regOptsRes.status).toBe(200);
     const regOpts = await regOptsRes.json() as { challengeId: string; options: { challenge: string } };
     const attestation = authenticator.register(regOpts.options.challenge);
+
+    // Missing bootstrap token on /register/verify is also rejected without burning enrollment.
+    const badVerify = await webApp.request('/api/v1/auth/register/verify', {
+      method: 'POST',
+      headers: JSON_POST_HEADERS,
+      body: JSON.stringify({
+        challengeId: regOpts.challengeId,
+        response: attestation,
+        deviceName: 'Synthetic MacBook Touch ID',
+      }),
+    });
+    expect(badVerify.status).toBe(401);
 
     const regVerifyRes = await webApp.request('/api/v1/auth/register/verify', {
       method: 'POST',
@@ -225,6 +259,7 @@ describe('A5: Passkey login & sessions', () => {
         challengeId: regOpts.challengeId,
         response: attestation,
         deviceName: 'Synthetic MacBook Touch ID',
+        bootstrapToken: BOOTSTRAP_TOKEN,
       }),
     });
     expect(regVerifyRes.status).toBe(200);
@@ -240,11 +275,11 @@ describe('A5: Passkey login & sessions', () => {
     const acctRes = await webApp.request('/api/v1/account', { headers: { cookie: cookie1 } });
     expect(acctRes.status).toBe(200);
 
-    // 4. Once a passkey exists, unauthenticated registration is blocked with 401.
+    // 4. Once a passkey exists, unauthenticated registration is permanently blocked with 401 — even with the bootstrap token.
     const rogueReg = await webApp.request('/api/v1/auth/register/options', {
       method: 'POST',
       headers: JSON_POST_HEADERS,
-      body: '{}',
+      body: JSON.stringify({ bootstrapToken: BOOTSTRAP_TOKEN }),
     });
     expect(rogueReg.status).toBe(401);
 
@@ -285,7 +320,36 @@ describe('A5: Passkey login & sessions', () => {
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie1 } })).status).toBe(401);
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie2 } })).status).toBe(200);
 
-    // 7. Revoking the passkey device invalidates cookie2 immediately -> 401 (and is idempotent).
+    // 7. Revoking the sole active passkey is refused (409 last_passkey) to prevent permanent lockout.
+    const soleRevokeRes = await webApp.request(`/api/v1/devices/${regBody.device.id}/revoke`, {
+      method: 'POST',
+      headers: { ...JSON_POST_HEADERS, cookie: cookie2, 'idempotency-key': 'revoke-sole' },
+      body: '{}',
+    });
+    expect(soleRevokeRes.status).toBe(409);
+    expect(await soleRevokeRes.json()).toMatchObject({ code: 'invalid_params' });
+
+    // Register a second backup passkey while authenticated, then revoke the first passkey -> 200.
+    const backupAuth = new SimulatedAuthenticator();
+    const reg2OptsRes = await webApp.request('/api/v1/auth/register/options', {
+      method: 'POST',
+      headers: { ...JSON_POST_HEADERS, cookie: cookie2 },
+      body: '{}',
+    });
+    expect(reg2OptsRes.status).toBe(200);
+    const reg2Opts = await reg2OptsRes.json() as { challengeId: string; options: { challenge: string } };
+    const reg2VerifyRes = await webApp.request('/api/v1/auth/register/verify', {
+      method: 'POST',
+      headers: { ...JSON_POST_HEADERS, cookie: cookie2 },
+      body: JSON.stringify({
+        challengeId: reg2Opts.challengeId,
+        response: backupAuth.register(reg2Opts.options.challenge),
+        deviceName: 'Backup Phone',
+      }),
+    });
+    expect(reg2VerifyRes.status).toBe(200);
+    const cookie3 = extractCookiePair(reg2VerifyRes);
+
     const revokeRes = await webApp.request(`/api/v1/devices/${regBody.device.id}/revoke`, {
       method: 'POST',
       headers: { ...JSON_POST_HEADERS, cookie: cookie2, 'idempotency-key': 'revoke-1' },
@@ -294,10 +358,11 @@ describe('A5: Passkey login & sessions', () => {
     expect(revokeRes.status).toBe(200);
     expect(await revokeRes.json()).toMatchObject({ id: regBody.device.id, revoked_at: expect.any(String) });
 
-    // Revoked device's session now gets 401 immediately.
+    // Revoked device's session now gets 401 immediately, while the backup device's session still works.
     expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie2 } })).status).toBe(401);
+    expect((await webApp.request('/api/v1/account', { headers: { cookie: cookie3 } })).status).toBe(200);
 
-    // 8. Revoking the sole passkey MUST NOT re-open unauthenticated first-passkey bootstrap.
+    // 8. Unauthenticated registration remains permanently closed.
     const statusAfterRevoke = await webApp.request('/api/v1/auth/status');
     expect(await statusAfterRevoke.json()).toMatchObject({ authenticated: false, has_passkeys: true });
     const rebootstrapOpts = await webApp.request('/api/v1/auth/register/options', {
@@ -314,21 +379,33 @@ describe('A5: Passkey login & sessions', () => {
 
   it('burns challenges on failed verification, rejects duplicate credential_id with 400, and validates constructor options', async () => {
     const tenant = await newTenant();
-    const auth = new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN });
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: tenant,
+      rpID: RP_ID,
+      expectedOrigin: ORIGIN,
+      bootstrapToken: BOOTSTRAP_TOKEN,
+    });
 
     // Constructor validation
     expect(() => new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN, sessionTtlMs: 0 })).toThrow(RangeError);
     expect(() => new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN, challengeTtlMs: -1 })).toThrow(RangeError);
     expect(() => new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: [] })).toThrow(RangeError);
 
+    // Unconfigured bootstrapToken fails closed (CWE-862).
+    const unconfigured = new AuthService({ sql: appSql, tenantId: tenant, rpID: RP_ID, expectedOrigin: ORIGIN });
+    await expect(unconfigured.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN }))
+      .rejects.toMatchObject({ status: 401, code: 'unauthenticated' });
+
     // Register first passkey
     const authenticator = new SimulatedAuthenticator();
-    const regOpts = await auth.beginRegistration({ rawSessionToken: null });
+    const regOpts = await auth.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN });
     const reg = await auth.finishRegistration({
       challengeId: regOpts.challengeId,
       response: authenticator.register(regOpts.options.challenge),
       deviceName: 'Primary Key',
       rawSessionToken: null,
+      bootstrapToken: BOOTSTRAP_TOKEN,
     });
 
     // Re-registering the same credential_id while authenticated returns 400 (not 500)
@@ -358,16 +435,29 @@ describe('A5: Passkey login & sessions', () => {
   it('isolates passkeys and sessions across tenants under Postgres RLS and never stores raw session tokens', async () => {
     const tenantA = await newTenant();
     const tenantB = await newTenant();
-    const authA = new AuthService({ sql: appSql, tenantId: tenantA, rpID: RP_ID, expectedOrigin: ORIGIN });
-    const authB = new AuthService({ sql: appSql, tenantId: tenantB, rpID: RP_ID, expectedOrigin: ORIGIN });
+    const authA = new AuthService({
+      sql: appSql,
+      tenantId: tenantA,
+      rpID: RP_ID,
+      expectedOrigin: ORIGIN,
+      bootstrapToken: BOOTSTRAP_TOKEN,
+    });
+    const authB = new AuthService({
+      sql: appSql,
+      tenantId: tenantB,
+      rpID: RP_ID,
+      expectedOrigin: ORIGIN,
+      bootstrapToken: BOOTSTRAP_TOKEN,
+    });
 
     const authenticator = new SimulatedAuthenticator();
-    const regOpts = await authA.beginRegistration({ rawSessionToken: null });
+    const regOpts = await authA.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN });
     const reg = await authA.finishRegistration({
       challengeId: regOpts.challengeId,
       response: authenticator.register(regOpts.options.challenge),
       deviceName: 'Tenant A Key',
       rawSessionToken: null,
+      bootstrapToken: BOOTSTRAP_TOKEN,
     });
 
     // Tenant A session is valid for Tenant A, invisible to Tenant B.
@@ -381,5 +471,34 @@ describe('A5: Passkey login & sessions', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.token_hash).not.toBe(reg.sessionToken);
     expect(rows[0]!.token_hash).toHaveLength(64); // SHA-256 hex
+  });
+
+  it('prunes expired/used challenges and caps pending challenges with 429 rate_limited', async () => {
+    const tenant = await newTenant();
+    let nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: tenant,
+      rpID: RP_ID,
+      expectedOrigin: ORIGIN,
+      bootstrapToken: BOOTSTRAP_TOKEN,
+      challengeTtlMs: 60_000,
+      maxPendingChallenges: 2,
+      now: () => new Date(nowMs),
+    });
+
+    await auth.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN });
+    await auth.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN });
+    await expect(auth.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN })).rejects.toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+    });
+
+    // Advance past challenge TTL: expired rows are pruned and new challenges succeed.
+    nowMs += 61_000;
+    await auth.beginRegistration({ rawSessionToken: null, bootstrapToken: BOOTSTRAP_TOKEN });
+    const remaining = await withTenant(appSql, tenant, (tx) => tx<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM auth_challenges`);
+    expect(remaining[0]!.n).toBe(1);
   });
 });

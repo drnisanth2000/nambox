@@ -37,8 +37,10 @@ describe('Login (A5)', () => {
 
   it('registers the first passkey during bootstrap when no passkeys exist', async () => {
     const onSignedIn = vi.fn()
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const postedBodies: Record<string, unknown>[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
+      if (init?.body) postedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>)
       if (url === '/api/v1/auth/status') {
         return new Response(JSON.stringify({ authenticated: false, has_passkeys: false }), { status: 200 })
       }
@@ -57,10 +59,20 @@ describe('Login (A5)', () => {
     }
 
     render(<Login onSignedIn={onSignedIn} fetchImpl={fetchMock} webauthn={webauthn} />)
+    const tokenInput = await screen.findByLabelText('Setup token')
     const btn = await screen.findByRole('button', { name: 'Set up passkey' })
+
+    // Submitting without a setup token shows a clear error and does not call the server.
+    fireEvent.click(btn)
+    expect((await screen.findByRole('alert')).textContent).toMatch(/setup token/i)
+    expect(webauthn.startRegistration).not.toHaveBeenCalled()
+
+    fireEvent.change(tokenInput, { target: { value: 'synthetic-bootstrap-token' } })
     fireEvent.click(btn)
 
     await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1))
     expect(webauthn.startRegistration).toHaveBeenCalledTimes(1)
+    expect(postedBodies[0]).toEqual({ bootstrapToken: 'synthetic-bootstrap-token' })
+    expect(postedBodies[1]).toMatchObject({ bootstrapToken: 'synthetic-bootstrap-token', challengeId: 'ch-2' })
   })
 })

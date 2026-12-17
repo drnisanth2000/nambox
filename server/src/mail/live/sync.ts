@@ -34,6 +34,8 @@ export interface GmailSyncOptions {
   client: MailClient;
   folder?: string;
   ownWrites?: OwnWrites;
+  /** Workspace tag names that sync both ways with Gmail labels (B6). */
+  workspaceTags?: readonly string[];
 }
 
 interface Known {
@@ -58,10 +60,12 @@ const IMPORTER = { id: null, kind: 'system' } as const;
 export class GmailSync {
   private readonly folder: string;
   private readonly ownWrites: OwnWrites;
+  private readonly workspaceTags: Map<string, string>;
 
   constructor(private readonly o: GmailSyncOptions) {
     this.folder = o.folder ?? 'INBOX';
     this.ownWrites = o.ownWrites ?? NO_OWN_WRITES;
+    this.workspaceTags = new Map((o.workspaceTags ?? []).map((t) => [t.toLowerCase(), t]));
   }
 
   async run(): Promise<SyncReport> {
@@ -107,7 +111,7 @@ export class GmailSync {
         report.echoes += 1;
         if (nextRef !== ref) {
           try {
-            await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, before));
+            await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, before, before, held));
           } catch (error) {
             if (error instanceof RecordConflict) report.conflicts += 1;
             else throw error;
@@ -116,7 +120,7 @@ export class GmailSync {
         continue;
       }
       try {
-        await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, state));
+        await withTenant(this.o.sql, this.o.tenantId, (tx) => this.write(tx, rec, nextRef, before, state, held));
         report.changed += 1;
       } catch (error) {
         if (error instanceof RecordConflict) report.conflicts += 1;
@@ -136,12 +140,32 @@ export class GmailSync {
       ORDER BY r.id`);
   }
 
-  private async write(tx: TransactionSql, rec: Known, ref: GmailRef, state: GmailState): Promise<void> {
+  private async write(
+    tx: TransactionSql,
+    rec: Known,
+    ref: GmailRef,
+    before: GmailState | undefined,
+    state: GmailState,
+    held: boolean,
+  ): Promise<void> {
+    const nextFields: { [key: string]: Json } = {
+      ...rec.fields,
+      gmail: ref as unknown as Json,
+      gmail_state: state as unknown as Json,
+    };
+    if (!held && this.workspaceTags.size > 0 && Array.isArray(state.labels)) {
+      nextFields.workspace_tags = syncWorkspaceTags(
+        rec.fields.workspace_tags,
+        before?.labels ?? [],
+        state.labels,
+        this.workspaceTags,
+      );
+    }
     await changeRecord(tx, this.o.tenantId, {
       recordId: rec.record_id,
       baseVersionId: rec.version_id,
       content: {
-        fields: { ...rec.fields, gmail: ref as unknown as Json, gmail_state: state as unknown as Json },
+        fields: nextFields,
         body: rec.body,
         attachments: rec.attachments,
         // Decision 244: a delete in Gmail is only noted (gmail_state.location); preserve existing trashed flag.
@@ -154,6 +178,21 @@ export class GmailSync {
   }
 }
 
+function syncWorkspaceTags(
+  currentField: Json | undefined,
+  prevLabels: readonly string[],
+  nextLabels: readonly string[],
+  knownWorkspaceTags: ReadonlyMap<string, string>,
+): string[] {
+  const tags = new Set<string>(Array.isArray(currentField) ? currentField.filter((x): x is string => typeof x === 'string') : []);
+  const prevSet = new Set(prevLabels.map((l) => l.toLowerCase()));
+  const nextSet = new Set(nextLabels.map((l) => l.toLowerCase()));
+  for (const [lower, canonical] of knownWorkspaceTags.entries()) {
+    if (nextSet.has(lower) && !prevSet.has(lower)) tags.add(canonical);
+    else if (!nextSet.has(lower) && prevSet.has(lower)) tags.delete(canonical);
+  }
+  return [...tags].sort();
+}
 function sameState(a: GmailState, b: GmailState): boolean {
   return a.read === b.read && a.starred === b.starred && a.location === b.location
     && JSON.stringify(a.labels ?? null) === JSON.stringify(b.labels ?? null);

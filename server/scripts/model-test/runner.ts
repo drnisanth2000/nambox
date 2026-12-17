@@ -2,7 +2,7 @@
 import { encode } from '../../src/ai/encode/encoder.js';
 import type { PresidioClient } from '../../src/ai/encode/presidio.js';
 import { checkLeak } from '../../src/ai/leak/leak.js';
-import { buildPromptMessages, buildSharedOpening, type ChatMessage } from '../../src/ai/ask/prompt.js';
+import { ALLOWED_ACTIONS, buildPromptMessages, type ChatMessage } from '../../src/ai/ask/prompt.js';
 import { validateModelAnswer } from '../../src/ai/ask/schema.js';
 import { FakeOpenRouterTransport, type OpenRouterTransport } from '../../src/ai/ask/openrouter.js';
 import { decodeText } from '../../src/ai/decode/decoder.js';
@@ -37,11 +37,23 @@ const emptyPresidio: PresidioClient = {
   analyze: async () => [],
 };
 
+function buildRealNameOpening(): string {
+  const tags = [...BENCHMARK_TAGS].sort();
+  const rules = [...BENCHMARK_GENERAL_RULES];
+  return [
+    'You are NamBox, an assistant that classifies mail.',
+    'Answer with a single JSON object matching this exact schema:',
+    '{"tags": string[], "action": "keep" | "archive" | "reply" | "trash" | null, "summary": string}',
+    'Use the real names given in the mail payload. Do not invent names not present in the mail.',
+    `Known workspace tags: ${JSON.stringify(tags)}`,
+    `Allowed actions: ${JSON.stringify(ALLOWED_ACTIONS)}`,
+    'If a mail needs a tag not in the known list, include it in "tags"; NamBox will show it as a new suggestion.',
+    ...(rules.length > 0 ? ['General rules:', ...rules.map((r, i) => `${i + 1}. ${r}`)] : []),
+  ].join('\n');
+}
+
 function buildRealNameMessages(mail: BenchmarkMail): readonly [ChatMessage, ChatMessage] {
-  const opening = buildSharedOpening({
-    workspaceTags: BENCHMARK_TAGS,
-    generalRules: BENCHMARK_GENERAL_RULES,
-  });
+  const opening = buildRealNameOpening();
   const payload = JSON.stringify({
     parties: mail.parties.map((p) => ({ name: p.names[0], kind: p.kind, role: p.role })),
     fields: { subject: mail.subject, firstLines: mail.firstLines },
@@ -84,7 +96,7 @@ export async function runModelTest(opts: {
   transport?: OpenRouterTransport;
   now?: Date;
 }): Promise<ModelTestReport> {
-  const now = opts.now ?? new Date('2027-02-01T09:00:00Z');
+  const now = opts.now ?? (opts.dryRun ? new Date('2027-02-01T09:00:00Z') : new Date());
   const models = opts.models ?? DEFAULT_CANDIDATE_MODELS;
   const mails = opts.mails ?? SYNTHETIC_BENCHMARK_MAILS;
   const scores: VariantScore[] = [];
@@ -141,12 +153,14 @@ export async function runModelTest(opts: {
         if (!validated.ok) continue;
         score.validJson += 1;
 
-        if (sameTagSet(validated.answer.knownTags, mail.expectedTags)) score.tagMatches += 1;
+        const actualTags = [...validated.answer.knownTags, ...validated.answer.newSuggestions];
+        if (sameTagSet(actualTags, mail.expectedTags)) score.tagMatches += 1;
         if (validated.answer.action === mail.expectedAction) score.actionMatches += 1;
 
         if (variant === 'coded') {
-          const decoded = decodeText(validated.answer.summary, codebook);
-          if (decoded.ok) score.decodeSuccess += 1;
+          const summaryDecoded = decodeText(validated.answer.summary, codebook);
+          const suggestionsDecoded = validated.answer.newSuggestions.every((s) => decodeText(s, codebook).ok);
+          if (summaryDecoded.ok && suggestionsDecoded) score.decodeSuccess += 1;
         } else {
           score.decodeSuccess += 1;
         }

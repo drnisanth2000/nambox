@@ -12,6 +12,8 @@ export interface AttachmentInfo {
 export interface ParsedMail {
   /** SHA-256 of the Message-ID: how a mail is recognised after a move or a renumbering. */
   messageKey: string;
+  /** Original Message-ID header if present, used for reply threading (In-Reply-To / References). */
+  messageId: string | null;
   subject: string;
   from: string;
   to: string[];
@@ -41,9 +43,11 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
   }));
   // A mail with no Message-ID is recognised by its headers plus a digest of its content.
   const contentDigest = sha256(JSON.stringify({ text, attachments }));
-  const id = mail.messageId?.trim() || `no-message-id|${from}|${sentAt ?? ''}|${subject}|${contentDigest}`;
+  const rawMessageId = mail.messageId?.trim() || null;
+  const id = rawMessageId || `no-message-id|${from}|${sentAt ?? ''}|${subject}|${contentDigest}`;
   return {
     messageKey: sha256(id.toLowerCase()),
+    messageId: rawMessageId,
     subject,
     from,
     to: [...addresses(mail.to), ...addresses(mail.cc)],

@@ -48,15 +48,6 @@ interface Location {
   uid_validity: string;
 }
 
-interface ExistingMail {
-  recordId: string;
-  versionId: string;
-  fields: Record<string, Json>;
-  body: string;
-  attachments: Attachment[];
-  trashed: boolean;
-}
-
 /** Where a mail is, as NamBox last saw it in Gmail (B2 keeps this up to date). */
 export type MailLocation = 'in_folder' | 'archived' | 'trash' | 'gone';
 
@@ -73,6 +64,15 @@ export function stateOf(seen: Omit<ObservedMail, 'uid' | 'gmailId'>, location: M
   return held
     ? { read: seen.read, starred: seen.starred, location }
     : { read: seen.read, starred: seen.starred, labels: [...seen.labels].sort(), location };
+}
+
+interface ExistingMail {
+  recordId: string;
+  versionId: string;
+  fields: Record<string, Json>;
+  body: string;
+  attachments: Attachment[];
+  trashed: boolean;
 }
 
 export class MailImporter {
@@ -178,16 +178,11 @@ export class MailImporter {
       if (existing) {
         const prev = existing.fields.gmail as { folder?: string; uid?: number; uid_validity?: string } | undefined;
         if (!prev || prev.folder !== at.folder || prev.uid !== at.uid || prev.uid_validity !== at.uid_validity) {
-          const keepHeld = held || typeof existing.fields.held === 'string';
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
             content: {
-              fields: {
-                ...existing.fields,
-                gmail: gmail(mail, at, fetched.gmailId),
-                gmail_state: stateOf(fetched, 'in_folder', keepHeld) as unknown as Json,
-              },
+              fields: { ...existing.fields, gmail: gmail(mail, at, fetched.gmailId) },
               body: existing.body,
               attachments: existing.attachments,
               trashed: existing.trashed,
@@ -236,16 +231,13 @@ export class MailImporter {
 
   private async checkpointUid(state: FolderState): Promise<number | null> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      const [row] = await tx<{ last_uid: string | null }[]>`
-        SELECT (v.fields->>'last_uid')::bigint::text AS last_uid
+      const [row] = await tx<{ last_uid: number | null }[]>`
+        SELECT (v.fields->>'last_uid')::bigint::int AS last_uid
         FROM records r JOIN record_versions v ON v.id = r.current_version_id
         WHERE r.kind = 'mail_sync' AND v.fields->>'folder' = ${this.folder}
           AND v.fields->>'uid_validity' = ${state.uidValidity}
         LIMIT 1`;
-      if (row?.last_uid == null) return null;
-      const uid = Number(row.last_uid);
-      if (!Number.isSafeInteger(uid) || uid < 0) return null;
-      return uid;
+      return row?.last_uid ?? null;
     });
   }
 
@@ -298,7 +290,7 @@ export class MailImporter {
 type FetchedMailLike = Omit<ObservedMail, 'uid'> & { source: Buffer };
 
 function gmail(mail: ParsedMail, at: Location, gmailId: string | null): Json {
-  return { message_key: mail.messageKey, gmail_id: gmailId, folder: at.folder, uid: at.uid,
+  return { message_key: mail.messageKey, message_id: mail.messageId, gmail_id: gmailId, folder: at.folder, uid: at.uid,
     uid_validity: at.uid_validity };
 }
 

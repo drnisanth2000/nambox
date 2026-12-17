@@ -1,6 +1,6 @@
 // B2, live mail (design §3): new mail is picked up within about a minute. With IMAP IDLE, Gmail says
 // when something changed and NamBox looks at once; without it, NamBox looks every `pollMs`.
-import type { MailClient } from '../in/client.js';
+import { ImapConnectionClosedError, type MailClient } from '../in/client.js';
 import type { ImportReport, MailImporter } from '../in/import.js';
 import type { GmailSync, SyncReport } from './sync.js';
 
@@ -30,8 +30,11 @@ export class LiveMail {
   }
 
   /** One round: new mail first, then changes made in Gmail. */
-  async round(): Promise<{ imported: ImportReport; synced: SyncReport }> {
-    const imported = await this.o.importer.importNew();
+  async round(signal?: AbortSignal): Promise<{ imported: ImportReport; synced: SyncReport }> {
+    const imported = await this.o.importer.importNew(signal);
+    if (signal?.aborted) {
+      return { imported, synced: { changed: 0, echoes: 0, conflicts: 0 } };
+    }
     const synced = await this.o.sync.run();
     return { imported, synced };
   }
@@ -48,7 +51,8 @@ export class LiveMail {
     while (!signal.aborted) {
       let failed = false;
       try {
-        const result = await this.round();
+        const result = await this.round(signal);
+        if (signal.aborted) break;
         notify({ ...result, failed: false });
       } catch {
         failed = true;
@@ -57,7 +61,18 @@ export class LiveMail {
       if (signal.aborted) break;
       if (this.o.idle && !failed) {
         const started = Date.now();
-        const waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal).catch(() => false);
+        let waited = false;
+        try {
+          waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal);
+        } catch (err) {
+          if (err instanceof ImapConnectionClosedError) {
+            notify({ failed: true });
+            if (signal.aborted) break;
+            await sleep(this.pollMs, signal);
+            continue;
+          }
+          waited = false;
+        }
         const elapsed = Date.now() - started;
         if (!waited && !signal.aborted && elapsed < Math.floor(this.pollMs / 2)) {
           await sleep(Math.max(0, this.pollMs - elapsed), signal);

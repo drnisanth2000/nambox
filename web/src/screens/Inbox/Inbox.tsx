@@ -1,7 +1,8 @@
 // E2: the Inbox. One store ("All workspaces"); each workspace is a view by tag, so a mail with
 // two tags shows in both (design §2). Suggestions show where they came from.
 import { useState } from 'react'
-import type { FacetOption, NamBoxApi, Proposal, RecordView } from '../../api/contract'
+import type { FacetOption, MailSyncResult, NamBoxApi, Proposal, RecordView } from '../../api/contract'
+import { useApi } from '../../app/ApiContext'
 import { Link } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
 import { ScreenHeader } from '../../ui/ScreenHeader'
@@ -28,12 +29,25 @@ export const tagsOf = (m: RecordView): string[] =>
   Array.isArray(m.current.fields.workspace_tags) ? (m.current.fields.workspace_tags as string[]) : []
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 
+function formatSyncSummary(res: MailSyncResult): string {
+  const parts: string[] = []
+  if (res.imported > 0) parts.push(`${res.imported} new`)
+  if (res.changed > 0) parts.push(`${res.changed} updated`)
+  if (res.held > 0) parts.push(`${res.held} held for review`)
+  if (parts.length === 0) return 'Inbox is up to date.'
+  return `Synced: ${parts.join(', ')}.`
+}
+
 export function Inbox() {
-  const registry = useApiData((api) => api.getRegistry(), [])
+  const api = useApi()
+  const registry = useApiData((a) => a.getRegistry(), [])
   const mail = useApiData(loadMail, [])
-  const proposals = useApiData((api) => api.listProposals(), [])
+  const proposals = useApiData((a) => a.listProposals(), [])
   const [view, setView] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
+  const [syncNotice, setSyncNotice] = useState<string | null>(null)
+  const [syncError, setSyncError] = useState<string | null>(null)
 
   const tagOptions: FacetOption[] = [...(registry.data?.facets.find((f) => f.key === 'workspace_tags')?.options ?? [])]
     .sort((a, b) => a.position - b.position)
@@ -42,9 +56,41 @@ export function Inbox() {
   const shown = view === null ? all : all.filter((m) => tagsOf(m).includes(view))
   const current = shown.find((m) => m.id === selected) ?? null
 
+  async function handleRefresh() {
+    if (syncing) return
+    setSyncing(true)
+    setSyncError(null)
+    setSyncNotice(null)
+    try {
+      const result = await api.syncMail()
+      setSyncNotice(formatSyncSummary(result))
+      mail.reload()
+      proposals.reload()
+    } catch (err) {
+      setSyncError(err instanceof Error && err.message ? err.message : 'Could not refresh mail right now.')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   return (
     <div>
-      <ScreenHeader eyebrow="INBOX" title="Inbox" />
+      <ScreenHeader
+        eyebrow="INBOX"
+        title="Inbox"
+        right={(
+          <button
+            type="button"
+            className={css.button}
+            disabled={syncing}
+            onClick={() => void handleRefresh()}
+          >
+            {syncing ? 'Refreshing…' : 'Refresh'}
+          </button>
+        )}
+      />
+      {syncNotice ? <p role="status" className={css.note}>{syncNotice}</p> : null}
+      {syncError ? <p role="alert" className={css.error}>{syncError}</p> : null}
       <div className={css.views} role="group" aria-label="Views">
         <button type="button" className={css.view} aria-pressed={view === null} onClick={() => setView(null)}>
           All workspaces

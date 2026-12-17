@@ -10,9 +10,10 @@ import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
 import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
-import { MailSyncWorker } from './mail/live/index.js';
+import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
+import { createGmailAttachmentFetcher } from './pdf/index.js';
 import { ServerApi } from './records/ServerApi.js';
 import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
@@ -169,6 +170,23 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           sql,
           tenantId,
           connectClient: () => connectGmail(login),
+          onImported: async (_report, client) => {
+            if (!appOpts.records || !appOpts.rules) return;
+            await triageImportedMail({
+              api: appOpts.records as ServerApi,
+              rules: appOpts.rules as RulesService,
+              attachmentFetcher: createGmailAttachmentFetcher(client),
+              onError: (err) => {
+                const kind = err instanceof Error ? err.name : 'Error';
+                console.error(`NamBox post-import triage error (${kind})`);
+              },
+            });
+          },
+          onRound: (round) => {
+            if (!round.failed && (round.imported?.failed ?? 0) === 0) {
+              lastMailSyncErr = '';
+            }
+          },
           onError: (err) => {
             const kind = err instanceof Error ? err.name : 'Error';
             if (kind !== lastMailSyncErr) {
@@ -177,6 +195,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             }
           },
         });
+        const activeSyncWorker = mailSyncWorker;
+        appOpts.syncMail = () => activeSyncWorker.syncNow();
       } else {
         console.info('NamBox mail worker disabled (NAMBOX_GMAIL_ADDRESS not set)');
       }

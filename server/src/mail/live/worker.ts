@@ -9,6 +9,14 @@ import { LiveMail } from './live.js';
 import { DatabaseOwnWrites } from './ownWrites.js';
 import { GmailSync, type SyncReport } from './sync.js';
 
+export interface MailSyncSummary {
+  imported: number;
+  already_had: number;
+  held: number;
+  failed: number;
+  changed: number;
+}
+
 export interface MailSyncWorkerOptions {
   sql: Sql;
   tenantId: string;
@@ -23,7 +31,11 @@ export interface MailSyncWorkerOptions {
   pollMs?: number;
   /** Backoff before reconnecting after an error (default 30s). */
   retryDelayMs?: number;
+  /** Optional workspace tags for two-way Gmail label sync (B6). */
+  workspaceTags?: readonly string[];
   now?: () => Date;
+  /** Optional post-import hook (e.g. Rules + PDF filing auto-proposals) invoked when new mails arrive. */
+  onImported?: (report: ImportReport, client: MailClient) => Promise<void> | void;
   onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => void;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
@@ -32,9 +44,11 @@ export interface MailSyncWorkerOptions {
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_RETRY_MS = 30_000;
 const LOGOUT_TIMEOUT_MS = 3_000;
+const MAX_UNREAD_RETRIES = 3;
 
 export const defaultPatientGate: Gate = (m) => classify({
   from: m.from,
+  ...(m.fromName ? { fromName: m.fromName } : {}),
   subject: m.subject,
   body: m.text,
   attachmentNames: m.attachments.map((a) => a.name),
@@ -54,6 +68,46 @@ async function safeLogout(client: MailClient): Promise<void> {
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+async function connectWithAbort(
+  connectClient: () => Promise<MailClient>,
+  signal: AbortSignal,
+): Promise<MailClient | null> {
+  if (signal.aborted) return null;
+  let aborted = false;
+  const connectPromise = connectClient();
+  // Prevent unhandled rejection if connect rejects after we already aborted.
+  connectPromise.catch(() => {});
+
+  return await new Promise<MailClient | null>((resolve, reject) => {
+    const onAbort = () => {
+      aborted = true;
+      resolve(null);
+      // If the late connect eventually resolves, close the orphaned socket cleanly.
+      void connectPromise.then((lateClient) => safeLogout(lateClient), () => {});
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    connectPromise.then(
+      (client) => {
+        signal.removeEventListener('abort', onAbort);
+        if (aborted || signal.aborted) {
+          void safeLogout(client);
+          resolve(null);
+          return;
+        }
+        resolve(client);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (aborted || signal.aborted) {
+          resolve(null);
+          return;
+        }
+        reject(err);
+      },
+    );
+  });
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -82,7 +136,9 @@ export class MailSyncWorker {
   private runId = 0;
   private controller: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
+  private syncNowPromise: Promise<MailSyncSummary> | null = null;
   private unreadSynced = false;
+  private unreadFailures = 0;
 
   constructor(private readonly o: MailSyncWorkerOptions) {
     this.pollMs = o.pollMs ?? DEFAULT_POLL_MS;
@@ -102,13 +158,103 @@ export class MailSyncWorker {
     return this.running;
   }
 
+  /**
+   * Runs one immediate inbound sync round on demand (e.g. Inbox Refresh button).
+   * Concurrent calls coalesce onto the same in-flight promise so double-clicks
+   * never open duplicate IMAP sessions.
+   */
+  syncNow(): Promise<MailSyncSummary> {
+    if (this.syncNowPromise) return this.syncNowPromise;
+    const p = this.runSyncNow().finally(() => {
+      if (this.syncNowPromise === p) this.syncNowPromise = null;
+    });
+    this.syncNowPromise = p;
+    return p;
+  }
+
+  private async runSyncNow(): Promise<MailSyncSummary> {
+    const client = await this.o.connectClient();
+    try {
+      const importer = new MailImporter({
+        sql: this.o.sql,
+        tenantId: this.o.tenantId,
+        client,
+        gate: this.gate,
+        folder: this.folder,
+        ...(this.o.batchSize !== undefined ? { batchSize: this.o.batchSize } : {}),
+        ...(this.o.now ? { now: this.o.now } : {}),
+      });
+      const totals: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
+      if (!this.unreadSynced) {
+        const unread = await importer.importUnread();
+        totals.imported += unread.imported;
+        totals.alreadyHad += unread.alreadyHad;
+        totals.held += unread.held;
+        totals.failed += unread.failed;
+        if (unread.failed === 0) {
+          this.unreadSynced = true;
+          this.unreadFailures = 0;
+        }
+      }
+      const newer = await importer.importNew();
+      totals.imported += newer.imported;
+      totals.alreadyHad += newer.alreadyHad;
+      totals.held += newer.held;
+      totals.failed += newer.failed;
+
+      const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
+      const sync = new GmailSync({
+        sql: this.o.sql,
+        tenantId: this.o.tenantId,
+        client,
+        ownWrites,
+        folder: this.folder,
+        ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
+      });
+      const synced = await sync.run();
+
+      if (totals.imported > 0) {
+        await this.notifyImported(totals, client);
+      }
+      return {
+        imported: totals.imported,
+        already_had: totals.alreadyHad,
+        held: totals.held,
+        failed: totals.failed,
+        changed: synced.changed,
+      };
+    } finally {
+      await safeLogout(client);
+    }
+  }
+
+  private async notifyImported(report: ImportReport, client: MailClient): Promise<void> {
+    if (!this.o.onImported) return;
+    try {
+      await this.o.onImported(report, client);
+    } catch (err) {
+      this.notifyError(err);
+    }
+  }
+
   start(): void {
     if (this.running) return;
     this.running = true;
     const myRunId = ++this.runId;
     const controller = new AbortController();
     this.controller = controller;
-    this.loopPromise = this.loop(myRunId, controller.signal);
+    const prior = this.loopPromise;
+    const p = (prior ? prior.catch(() => {}) : Promise.resolve())
+      .then(() => {
+        if (!this.running || this.runId !== myRunId || controller.signal.aborted) return;
+        return this.loop(myRunId, controller.signal);
+      })
+      .finally(() => {
+        if (this.loopPromise === p) {
+          this.loopPromise = null;
+        }
+      });
+    this.loopPromise = p;
   }
 
   async stop(): Promise<void> {
@@ -116,9 +262,8 @@ export class MailSyncWorker {
     this.running = false;
     this.runId += 1;
     this.controller?.abort();
-    const pending = this.loopPromise;
     this.controller = null;
-    this.loopPromise = null;
+    const pending = this.loopPromise;
     if (pending) {
       await pending.catch(() => {});
     }
@@ -144,8 +289,8 @@ export class MailSyncWorker {
     while (this.running && this.runId === myRunId && !signal.aborted) {
       let client: MailClient | null = null;
       try {
-        client = await this.o.connectClient();
-        if (!this.running || this.runId !== myRunId || signal.aborted) break;
+        client = await connectWithAbort(this.o.connectClient, signal);
+        if (!client || !this.running || this.runId !== myRunId || signal.aborted) break;
 
         const importer = new MailImporter({
           sql: this.o.sql,
@@ -157,54 +302,82 @@ export class MailSyncWorker {
           ...(this.o.now ? { now: this.o.now } : {}),
         });
 
+        let retryUnread = false;
         if (!this.unreadSynced) {
-          const unreadReport = await importer.importUnread();
+          const unreadReport = await importer.importUnread(signal);
+          if (!this.running || this.runId !== myRunId || signal.aborted) break;
+          if (unreadReport.imported > 0) {
+            await this.notifyImported(unreadReport, client);
+          }
           if (unreadReport.failed === 0) {
             this.unreadSynced = true;
+            this.unreadFailures = 0;
+            this.notifyRound({ imported: unreadReport, failed: false });
+          } else {
+            this.unreadFailures += 1;
+            this.notifyRound({ imported: unreadReport, failed: true });
+            this.notifyError(new Error('Inbound unread import had failed messages'));
+            if (this.unreadFailures < MAX_UNREAD_RETRIES) {
+              // Retry unread bootstrap with backoff before entering live mode so transient failures
+              // on older unread mail are not bypassed by importNew()'s 24h fallback window.
+              retryUnread = true;
+            } else {
+              // Cap retries so a single permanently malformed message cannot starve live mail
+              // or trigger unbounded full-inbox rescans on every reconnect.
+              this.unreadSynced = true;
+            }
           }
-          this.notifyRound({ imported: unreadReport, failed: unreadReport.failed > 0 });
-          if (!this.running || this.runId !== myRunId || signal.aborted) break;
         }
 
-        const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
-        const sync = new GmailSync({
-          sql: this.o.sql,
-          tenantId: this.o.tenantId,
-          client,
-          ownWrites,
-          folder: this.folder,
-          ...(this.o.now ? { now: this.o.now } : {}),
-        });
-
-        // Abort this connection's LiveMail loop if either stop() fires or a round fails
-        // (so a dropped IMAP socket reconnects cleanly instead of reusing a dead client).
-        const sessionController = new AbortController();
-        const onOuterAbort = () => sessionController.abort();
-        signal.addEventListener('abort', onOuterAbort, { once: true });
-        let sessionFailed = false;
-        try {
-          const live = new LiveMail({
+        if (!retryUnread) {
+          const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
+          const sync = new GmailSync({
+            sql: this.o.sql,
+            tenantId: this.o.tenantId,
             client,
-            importer,
-            sync,
+            ownWrites,
             folder: this.folder,
-            idle: this.idle,
-            pollMs: this.pollMs,
-            onRound: (round) => {
-              this.notifyRound(round);
-              if (round.failed) {
-                sessionFailed = true;
-                sessionController.abort();
-              }
-            },
+            ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
           });
-          await live.run(sessionController.signal);
-        } finally {
-          signal.removeEventListener('abort', onOuterAbort);
-        }
 
-        if (sessionFailed && !signal.aborted) {
-          this.notifyError(new Error('Inbound mail sync round failed; reconnecting'));
+          // Abort this connection's LiveMail loop if either stop() fires or a round fails
+          // (so a dropped IMAP socket reconnects cleanly instead of reusing a dead client).
+          const sessionController = new AbortController();
+          const onOuterAbort = () => sessionController.abort();
+          signal.addEventListener('abort', onOuterAbort, { once: true });
+          let sessionFailed = false;
+          try {
+            const liveClient = client;
+            const live = new LiveMail({
+              client,
+              importer,
+              sync,
+              folder: this.folder,
+              idle: this.idle,
+              pollMs: this.pollMs,
+              onRound: (round) => {
+                this.notifyRound(round);
+                if (round.failed) {
+                  sessionFailed = true;
+                  sessionController.abort();
+                } else {
+                  if ((round.imported?.imported ?? 0) > 0) {
+                    void this.notifyImported(round.imported!, liveClient);
+                  }
+                  if ((round.imported?.failed ?? 0) > 0) {
+                    this.notifyError(new Error('Inbound live import had failed messages'));
+                  }
+                }
+              },
+            });
+            await live.run(sessionController.signal);
+          } finally {
+            signal.removeEventListener('abort', onOuterAbort);
+          }
+
+          if (sessionFailed && !signal.aborted) {
+            this.notifyError(new Error('Inbound mail sync round failed; reconnecting'));
+          }
         }
       } catch (err) {
         if (!signal.aborted) {

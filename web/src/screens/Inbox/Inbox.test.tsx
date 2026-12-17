@@ -169,6 +169,29 @@ describe('Inbox', () => {
     view('All workspaces')
     expect(listed()).toHaveLength(3)
   })
+
+  it('refreshes the inbox on demand when Refresh is clicked', async () => {
+    let syncCalls = 0
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'syncMail') {
+            return async () => {
+              syncCalls += 1
+              return { imported: 2, already_had: 1, held: 0, failed: 0, changed: 1 }
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+    const btn = screen.getByRole('button', { name: 'Refresh' })
+    fireEvent.click(btn)
+    const status = await screen.findByRole('status')
+    expect(status.textContent).toBe('Synced: 2 new, 1 updated.')
+    expect(syncCalls).toBe(1)
+  })
 })
 
 describe('loadMail', () => {

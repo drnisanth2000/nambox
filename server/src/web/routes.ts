@@ -29,7 +29,7 @@ export type ApiMethodName = (typeof API_METHODS)[number];
 export interface RouteSpec {
   method: 'GET' | 'POST';
   path: string;
-  owner: 'A4' | 'A3' | 'B6' | 'C5' | 'C6' | 'C7' | 'C8' | 'D2';
+  owner: 'A4' | 'A3' | 'B2' | 'B6' | 'C5' | 'C6' | 'C7' | 'C8' | 'D2';
   built: boolean;
 }
 
@@ -70,6 +70,7 @@ export const API_ROUTES: Record<ApiMethodName, RouteSpec> = {
   listDevices: { method: 'GET', path: '/api/v1/devices', owner: 'D2', built: false },
   revokeDevice: { method: 'POST', path: '/api/v1/devices/:id/revoke', owner: 'D2', built: false },
   tagMail: { method: 'POST', path: '/api/v1/records/:id/tags', owner: 'B6', built: true },
+  syncMail: { method: 'POST', path: '/api/v1/mail/sync', owner: 'B2', built: true },
 };
 
 class HttpRequestError extends Error {
@@ -155,6 +156,14 @@ export interface ApiRouterDeps {
     clientId: string | null;
     clientSecret: string | null;
   }) => boolean | Promise<boolean>;
+  /** On-demand inbound Gmail sync handler for POST /api/v1/mail/sync (Inbox Refresh button). */
+  syncMail?: () => Promise<{
+    imported: number;
+    already_had: number;
+    held: number;
+    failed: number;
+    changed: number;
+  }>;
   /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
   secureCookies?: boolean;
 }
@@ -727,6 +736,26 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.tags,
       idempotencyKey(c),
     ));
+  });
+
+  api.post('/mail/sync', async (c) => {
+    if (!deps.syncMail) {
+      return c.json(
+        { code: 'mail_sync_disabled', message: 'Gmail inbound sync is not configured on this server' },
+        503,
+      );
+    }
+    try {
+      const result = await deps.syncMail();
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      deps.onError?.(err, '/mail/sync');
+      return c.json(
+        { code: 'mail_sync_failed', message: 'Could not sync with Gmail right now. Please try again.' },
+        502,
+      );
+    }
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

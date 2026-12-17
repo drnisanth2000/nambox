@@ -91,12 +91,12 @@ export class MailImporter {
   }
 
   /** Step one: every mail still unread in Gmail. Does not advance the new-mail checkpoint. */
-  async importUnread(): Promise<ImportReport> {
-    return this.run((folder) => folder.unreadUids());
+  async importUnread(signal?: AbortSignal): Promise<ImportReport> {
+    return this.run((folder) => folder.unreadUids(), undefined, signal);
   }
 
   /** Step two, and every run after: mail that arrived since the last completed scan. */
-  async importNew(): Promise<ImportReport> {
+  async importNew(signal?: AbortSignal): Promise<ImportReport> {
     let previousCheckpoint: number | null = null;
     let folderState: FolderState | null = null;
     let safeCheckpoint: number | null = null;
@@ -119,6 +119,7 @@ export class MailImporter {
         if (ok) safeCheckpoint = uid;
         else sawFailure = true;
       },
+      signal,
     );
 
     if (folderState && safeCheckpoint !== null && safeCheckpoint !== previousCheckpoint) {
@@ -130,15 +131,19 @@ export class MailImporter {
   private async run(
     pick: (folder: Awaited<ReturnType<MailClient['openReadOnly']>>) => Promise<number[]>,
     onUid?: (uid: number, ok: boolean) => void,
+    signal?: AbortSignal,
   ) {
     const report: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
+    if (signal?.aborted) return report;
     const folder = await this.o.client.openReadOnly(this.folder);
     try {
       const uids = await pick(folder);
       for (let i = 0; i < uids.length; i += this.batchSize) {
+        if (signal?.aborted) break;
         const batch = uids.slice(i, i + this.batchSize);
         const fetchedUids = new Set<number>();
         for await (const fetched of folder.fetch(batch)) {
+          if (signal?.aborted) break;
           fetchedUids.add(fetched.uid);
           const at: Location = { folder: this.folder, uid: fetched.uid, uid_validity: folder.state.uidValidity };
           try {
@@ -149,6 +154,7 @@ export class MailImporter {
             onUid?.(fetched.uid, false);
           }
         }
+        if (signal?.aborted) break;
         for (const uid of batch) {
           if (!fetchedUids.has(uid)) {
             report.failed += 1; // gone from Gmail between search and fetch

@@ -29,7 +29,7 @@ export function serverHarness(db: TestDatabase): MakeHarness {
 
     // Fixture names become ids in the same order, so a sort by id gives the same order as the stand-in's.
     const names = [...store.records.keys(), ...store.versions.keys(), ...store.proposals.keys(),
-      ...store.actionProposals.keys()].sort();
+      ...store.actionProposals.keys(), ...store.rules.keys()].sort();
     const ids = new Map<string, string>();
     names.forEach((name, i) => ids.set(name, `${hex(t, 8)}-0000-7000-8000-${hex(i + 1, 12)}`));
     let unknown = names.length;
@@ -130,6 +130,13 @@ export function serverHarness(db: TestDatabase): MakeHarness {
                   ${row.action_hash}, ${row.state}, ${row.origin}, ${row.on_behalf_of}, ${row.rationale},
                   ${row.expires_at}, ${row.about_record_id}, ${row.created_at}, ${row.decided_at}, ${row.outcome},
                   ${row.receipt === null ? null : JSON.stringify(row.receipt)}::text::jsonb, ${row.owner_note})`;
+      }
+      for (const r of store.rules.values()) {
+        await tx`
+          INSERT INTO rules (id, tenant_id, name, source, enabled, when_clause, then_clause, created_at, updated_at)
+          VALUES (${id(r.id)}, ${tenantId}, ${r.name}, ${r.source}, ${r.enabled},
+                  ${JSON.stringify(r.when)}::text::jsonb, ${JSON.stringify(r.then)}::text::jsonb,
+                  ${r.created_at}, ${r.created_at})`;
       }
       // The fixtures' decision events, oldest first, in the shape ServerApi writes.
       const audit: AuditEvent[] = [...store.audit].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));

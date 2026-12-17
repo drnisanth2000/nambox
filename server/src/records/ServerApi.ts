@@ -399,6 +399,8 @@ export class ServerApi implements NamBoxApi {
       if ((intent.origin as string) === 'import') {
         throw new ApiError(422, 'origin_not_allowed', 'Imports come in as an import job, not a proposal');
       }
+      // Coordinate with SetupService._syncWorkspaceTags so registry options stay consistent.
+      await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
       const { proposal, attachmentsOf } = await this._build(tx, intent, 'proposal.create');
       await this._insertProposal(tx, proposal, attachmentsOf);
       return proposal;
@@ -591,6 +593,8 @@ export class ServerApi implements NamBoxApi {
   async editRecord(id: string, baseVersionId: string, baseContentHash: string,
     intent: Omit<IntentItem, 'record_id' | 'base_version_id'>, key: string): Promise<Version> {
     return this._idempotent(key, 'editRecord', async (tx) => {
+      // Coordinate with SetupService._syncWorkspaceTags before taking record/registry locks.
+      await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
       // Take FOR NO KEY UPDATE first: _build's share lock followed by _commit's update lock would let two
       // edits of one record deadlock, while FOR UPDATE would also block audit_events_record_fk's FOR KEY SHARE
       // lock when an action decision targeting the same record holds audit_heads.

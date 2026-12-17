@@ -129,6 +129,9 @@ export class SetupService {
   }
 
   private async _syncWorkspaceTags(tx: TransactionSql, names: string[]): Promise<void> {
+    // Share the per-tenant registry advisory lock with ServerApi.createProposal and editRecord
+    // so setup cannot retire a tag option while a concurrent proposal/edit validates against it.
+    await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
     const [row] = await tx<{ registry: Registry }[]>`SELECT registry FROM registries FOR UPDATE`;
     if (!row) return;
     const registry = structuredClone(row.registry);

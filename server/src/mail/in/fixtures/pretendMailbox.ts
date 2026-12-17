@@ -1,0 +1,201 @@
+// The pretend mailbox (owner, row 230): a Gmail stand-in written for the tests, with made-up mails
+// at example.test addresses. It keeps each mail's read and starred flags and labels, so a test can
+// show that importing left every mail unread; it moves mail, archives, trashes and renumbers the way
+// Gmail does; and it can tell a waiting reader that something changed (IDLE).
+import type { FetchedMail, MailClient, ObservedMail, ReadOnlyFolder, Whereabouts } from '../client.js';
+
+interface StoredMail {
+  uid: number;
+  gmailId: string;
+  raw: Buffer;
+  seen: boolean;
+  starred: boolean;
+  labels: Set<string>;
+  receivedAt: Date;
+}
+
+interface Folder {
+  uidValidity: number;
+  nextUid: number;
+  mails: StoredMail[];
+}
+
+export const TRASH = '[Gmail]/Trash';
+export const ALL_MAIL = '[Gmail]/All Mail';
+
+export class PretendMailbox implements MailClient {
+  private readonly folders = new Map<string, Folder>();
+  private nextGmailId = 1;
+  private waiters: (() => void)[] = [];
+  /** Every open, so a test can show the reader never asked for write access. */
+  readonly opens: { folder: string; readOnly: boolean }[] = [];
+  /** On by default; a polling test turns it off, as a server without IDLE.  */
+  idleWorks = true;
+
+  constructor(private readonly clock: () => Date = () => new Date('2027-01-15T09:00:00Z')) {}
+
+  private folder(name: string): Folder {
+    let f = this.folders.get(name);
+    if (!f) {
+      f = { uidValidity: 1000 + this.folders.size, nextUid: 1, mails: [] };
+      this.folders.set(name, f);
+    }
+    return f;
+  }
+
+  private find(folder: string, uid: number): StoredMail {
+    const m = this.folder(folder).mails.find((x) => x.uid === uid);
+    if (!m) throw new Error('no such mail');
+    return m;
+  }
+
+  private changed(): void {
+    const waiting = this.waiters;
+    this.waiters = [];
+    for (const wake of waiting) wake();
+  }
+
+  deliver(folder: string, raw: string | Buffer, opts: { seen?: boolean; receivedAt?: Date } = {}): number {
+    const f = this.folder(folder);
+    const uid = f.nextUid++;
+    f.mails.push({ uid, gmailId: String(this.nextGmailId++), raw: Buffer.from(raw), seen: opts.seen ?? false,
+      starred: false, labels: new Set(), receivedAt: opts.receivedAt ?? this.clock() });
+    this.changed();
+    return uid;
+  }
+
+  /** Gmail's move: the mail leaves one folder and gets a new UID in the other. Its Gmail id stays. */
+  move(from: string, uid: number, to: string): number {
+    const src = this.folder(from);
+    const i = src.mails.findIndex((m) => m.uid === uid);
+    if (i < 0) throw new Error('no such mail');
+    const [mail] = src.mails.splice(i, 1);
+    const dst = this.folder(to);
+    const newUid = dst.nextUid++;
+    dst.mails.push({ ...mail!, uid: newUid });
+    this.changed();
+    return newUid;
+  }
+
+  archive(folder: string, uid: number): number {
+    return this.move(folder, uid, ALL_MAIL);
+  }
+
+  trash(folder: string, uid: number): number {
+    return this.move(folder, uid, TRASH);
+  }
+
+  deleteForever(folder: string, uid: number): void {
+    const f = this.folder(folder);
+    f.mails = f.mails.filter((m) => m.uid !== uid);
+    this.changed();
+  }
+
+  markRead(folder: string, uid: number, read = true): void {
+    this.find(folder, uid).seen = read;
+    this.changed();
+  }
+
+  star(folder: string, uid: number, starred = true): void {
+    this.find(folder, uid).starred = starred;
+    this.changed();
+  }
+
+  setLabels(folder: string, uid: number, labels: string[]): void {
+    this.find(folder, uid).labels = new Set(labels);
+    this.changed();
+  }
+
+  /** A new UIDVALIDITY: every mail in the folder gets a new UID. */
+  renumber(folder: string): void {
+    const f = this.folder(folder);
+    f.uidValidity += 1;
+    f.nextUid = 5000;
+    for (const m of f.mails) m.uid = f.nextUid++;
+  }
+
+  unreadCount(folder: string): number {
+    return this.folder(folder).mails.filter((m) => !m.seen).length;
+  }
+
+  async openReadOnly(name: string): Promise<ReadOnlyFolder> {
+    this.opens.push({ folder: name, readOnly: true });
+    const f = this.folder(name);
+    const sorted = () => f.mails.map((m) => m.uid).sort((a, b) => a - b);
+    const observed = (m: StoredMail): ObservedMail =>
+      ({ uid: m.uid, gmailId: m.gmailId, read: m.seen, starred: m.starred, labels: [...m.labels].sort() });
+    return {
+      state: { uidValidity: String(f.uidValidity), uidNext: f.nextUid },
+      unreadUids: async () => f.mails.filter((m) => !m.seen).map((m) => m.uid).sort((a, b) => a - b),
+      uidsFrom: async (from) => sorted().filter((u) => u >= from),
+      uidsSince: async (day) => f.mails.filter((m) => m.receivedAt >= day).map((m) => m.uid).sort((a, b) => a - b),
+      async *fetch(uids): AsyncIterable<FetchedMail> {
+        // Opened read-only, as Gmail's EXAMINE: fetching never sets the read flag.
+        for (const uid of uids) {
+          const m = f.mails.find((x) => x.uid === uid);
+          if (m) yield { ...observed(m), source: Buffer.from(m.raw) };
+        }
+      },
+      observe: async () => f.mails.map(observed),
+      close: async () => {},
+    };
+  }
+
+  async locate(gmailId: string): Promise<Whereabouts> {
+    if (this.folder(TRASH).mails.some((m) => m.gmailId === gmailId)) return 'trash';
+    for (const [name, f] of this.folders) {
+      if (name !== TRASH && f.mails.some((m) => m.gmailId === gmailId)) return 'archived';
+    }
+    return 'gone';
+  }
+
+  async waitForNews(_folder: string, ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (!this.idleWorks) {
+      await new Promise((r) => setTimeout(r, ms));
+      return false;
+    }
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), ms);
+      signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(false); }, { once: true });
+      this.waiters.push(() => { clearTimeout(timer); resolve(true); });
+    });
+  }
+
+  async logout(): Promise<void> {}
+}
+
+/** One made-up mail. Every address is at example.test. */
+export function syntheticMail(n: number, opts: { subject?: string; body?: string; messageId?: string | null;
+  attachment?: { name: string; type: string; bytes: Buffer } } = {}): string {
+  const headers = [
+    `From: Sender ${n} <sender${n}@vendor.example.test>`,
+    'To: Owner <owner@example.test>',
+    `Subject: ${opts.subject ?? `Synthetic mail ${n}`}`,
+    `Date: ${new Date(Date.UTC(2027, 0, 1) + n * 60_000).toUTCString()}`,
+    ...(opts.messageId === null ? [] : [`Message-ID: ${opts.messageId ?? `<synthetic-${n}@example.test>`}`]),
+    'MIME-Version: 1.0',
+  ];
+  const body = opts.body ?? `Body of synthetic mail ${n}.`;
+  if (!opts.attachment) {
+    return [...headers, 'Content-Type: text/plain; charset=utf-8', '', body, ''].join('\r\n');
+  }
+  const a = opts.attachment;
+  const b64 = a.bytes.toString('base64').replace(/.{76}/g, '$&\r\n');
+  return [
+    ...headers,
+    'Content-Type: multipart/mixed; boundary="b1"',
+    '',
+    '--b1',
+    'Content-Type: text/plain; charset=utf-8',
+    '',
+    body,
+    '--b1',
+    `Content-Type: ${a.type}; name="${a.name}"`,
+    `Content-Disposition: attachment; filename="${a.name}"`,
+    'Content-Transfer-Encoding: base64',
+    '',
+    b64,
+    '--b1--',
+    '',
+  ].join('\r\n');
+}

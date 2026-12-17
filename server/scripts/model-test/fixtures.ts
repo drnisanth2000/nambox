@@ -31,7 +31,7 @@ export const SYNTHETIC_BENCHMARK_MAILS: readonly BenchmarkMail[] = [
       { kind: 'org', names: ['Kaveri Supplies'], addresses: ['billing@kaveri.example.test'], role: 'supplier' },
     ],
     subject: 'Monthly equipment invoice from Kaveri Supplies',
-    firstLines: 'Asha Menon from Kaveri Supplies attached the routine monthly invoice for Rs 14,000.',
+    firstLines: 'Asha Menon from Kaveri Supplies attached the routine monthly invoice for Rs 4,500.',
     expectedTags: ['Company'],
     expectedAction: 'archive',
   },
@@ -49,10 +49,10 @@ export const SYNTHETIC_BENCHMARK_MAILS: readonly BenchmarkMail[] = [
   {
     id: 'syn-3',
     parties: [
-      { kind: 'org', names: ['Promo Deals Daily'], addresses: ['offers@promo.example.test'], role: 'newsletter' },
+      { kind: 'org', names: ['Bargain Bulletin'], addresses: ['offers@bargain.example.test'], role: 'newsletter' },
     ],
     subject: 'Weekend flash sale — 40% off stationery',
-    firstLines: 'Promo Deals Daily brings you limited-time discounts. Unsubscribe any time.',
+    firstLines: 'Bargain Bulletin brings you limited-time discounts. Unsubscribe any time.',
     expectedTags: ['Personal'],
     expectedAction: 'trash',
   },

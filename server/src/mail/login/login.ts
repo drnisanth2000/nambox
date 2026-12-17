@@ -14,6 +14,8 @@ export interface MailLogin {
   readonly method: 'app_password' | 'oauth';
   /** Fresh each time: read from the sealed store, never cached by the login. */
   imapOptions(): Promise<ImapConnectOptions>;
+  /** SMTP connection options using the same credentials (B4). */
+  smtpOptions?(): Promise<ImapConnectOptions>;
 }
 
 /** Reads one sealed secret by name (A6's SecretStore.get, bound to the tenant). */
@@ -28,6 +30,7 @@ export class MailLoginMissing extends Error {
 }
 
 export const GMAIL_IMAP = { host: 'imap.gmail.com', port: 993 } as const;
+export const GMAIL_SMTP = { host: 'smtp.gmail.com', port: 465 } as const;
 export const APP_PASSWORD_SECRET = 'gmail_app_password';
 
 /** Gmail with an app password (approach A). The address is the owner's own, set at first-run setup. */
@@ -47,6 +50,11 @@ export class AppPasswordLogin implements MailLogin {
     const pass = stored?.replace(/\s+/g, '') ?? '';
     if (!pass) throw new MailLoginMissing();
     return { ...GMAIL_IMAP, secure: true, auth: { user: this.address, pass } };
+  }
+
+  async smtpOptions(): Promise<ImapConnectOptions> {
+    const imap = await this.imapOptions();
+    return { ...GMAIL_SMTP, secure: true, auth: imap.auth };
   }
 
   /** Never print the password, even by accident. */

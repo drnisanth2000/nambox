@@ -6,14 +6,14 @@ import type { Sql, TransactionSql } from 'postgres';
 import type {
   Account, ActionProposal, ActionType, AuditEvent, FacetChange, Fields, IntentItem, KillSwitchState,
   ListOptions, NamBoxApi, Proposal, ProposalIntent, ProposalItem, QueryPage, RecordQuery, RecordView,
-  RefusalReason, Registry, Version,
+  RefusalReason, Registry, TagClickResult, Version,
 } from '../../../web/src/api/contract.js';
 import type { Clock } from '../../../web/src/api/clock.js';
 import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/errors.js';
 import { actionHash, canonicalJson, sha256Hex } from '../../../web/src/api/hash.js';
 import { buildProposal, type BuildContext } from '../../../web/src/api/core/builder.js';
 import { runQuery } from '../../../web/src/api/core/query.js';
-import { checkActionParams, isGmailChange } from '../../../web/src/api/core/actions.js';
+import { checkActionParams, isMailRunnerAction, isMailSend } from '../../../web/src/api/core/actions.js';
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import { contentHash as storedContentHash, type Attachment } from '../db/records.js';
@@ -48,11 +48,18 @@ interface ActionRow {
 /** A refusal the caller gets back, stored with its idempotency key like any answer. */
 interface StoredError { status: ApiError['status']; code: ApiError['code']; message: string; extra: Record<string, unknown> }
 
+/** Synchronous in-memory send-as check so approveAction never holds the audit_heads lock across network I/O. */
+export type SendAsChecker =
+  | ((address: string) => boolean)
+  | { isSendAsVerified(address: string): boolean };
+
 export interface ServerApiOptions {
   /** A pool connected as nambox_app. */
   sql: Sql;
   tenantId: string;
   clock: Clock;
+  /** Checks whether a `from_address` is a verified send-as in Gmail (B4). */
+  sendAs?: SendAsChecker;
 }
 
 const iso = (d: Date | null): string | null => (d === null ? null : d.toISOString());
@@ -62,11 +69,17 @@ export class ServerApi implements NamBoxApi {
   private readonly sql: Sql;
   private readonly tenantId: string;
   private readonly clock: Clock;
+  private readonly sendAs: ((address: string) => boolean | Promise<boolean>) | undefined;
 
   constructor(opts: ServerApiOptions) {
     this.sql = opts.sql;
     this.tenantId = opts.tenantId;
     this.clock = opts.clock;
+    this.sendAs = typeof opts.sendAs === 'function'
+      ? opts.sendAs
+      : opts.sendAs
+        ? (address: string) => (opts.sendAs as { isSendAsVerified(address: string): boolean | Promise<boolean> }).isSendAsVerified(address)
+        : undefined;
   }
 
   private tx<T>(work: (tx: TransactionSql) => Promise<T>): Promise<T> {
@@ -699,6 +712,19 @@ export class ServerApi implements NamBoxApi {
       if (a.action_hash !== shownActionHash) {
         throw new ApiError(422, 'hash_mismatch', 'What was shown is not what the action holds');
       }
+      if (isMailSend(a.action_type)) {
+        const from = typeof a.params.from_address === 'string' ? a.params.from_address : '';
+        const verified = this.sendAs ? await this.sendAs(from) : false;
+        if (!verified) {
+          await this._audit(tx, { ...this._about(a), outcome: 'refused', reason: 'send_as_unverified' });
+          // PROVISIONAL: 422 send_as_unverified (B4)
+          throw new ApiError(
+            422,
+            'send_as_unverified',
+            'This address is not set up as a send-as in Gmail; add it in Gmail and try again, or switch this reply to your personal address',
+          );
+        }
+      }
       await tx`UPDATE action_proposals SET state = 'approved', decided_at = ${this.clock.now()} WHERE id = ${a.id}`;
       await this._run(tx, a.id);
       const after = await this._actionOf(tx, a.id);
@@ -738,8 +764,8 @@ export class ServerApi implements NamBoxApi {
       outcome = 'failed';
       receipt = { provider: 'server', at, response: 'the action it waited for did not succeed' };
       reason = 'prerequisite did not succeed';
-    } else if (isGmailChange(a.action_type)) {
-      return; // B3: approved, and left for the mail runner, which changes Gmail outside this transaction
+    } else if (isMailRunnerAction(a.action_type)) {
+      return; // B3/B4: approved, and left for the mail runner, which carries it out outside this transaction
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';
@@ -806,6 +832,88 @@ export class ServerApi implements NamBoxApi {
     });
   }
 
+  /**
+   * B6, owner's workspace tag click (design §2): commits `workspace_tags` at once as an `owner_edit`,
+   * then creates matching `mail.label_add` / `mail.label_remove` action proposals. With the kill
+   * switch off, the same click approves each label proposal (waiting for MailActionRunner); with
+   * the kill switch on, each stays pending ("Waiting: kill switch") and is never approved on its own.
+   */
+  async tagMail(recordId: string, baseVersionId: string, baseContentHash: string, tags: string[],
+    key: string): Promise<TagClickResult> {
+    return this._idempotent(key, 'tagMail', async (tx) => {
+      if (isUuid(recordId)) await tx`SELECT id FROM records WHERE id = ${recordId} FOR NO KEY UPDATE`;
+      await this._lockAuditHead(tx);
+      const rec = await this._record(tx, recordId);
+      if (!rec) throw new ApiError(404, 'not_found', 'No such record');
+      if (rec.kind !== 'mail') throw new ApiError(422, 'invalid_params', 'Only mail carries workspace tags');
+      const [base] = isUuid(baseVersionId) ? await this._versionRows(tx, { versionId: baseVersionId }) : [];
+      if (base && base.record_id === recordId
+        && (rec.current_version_id !== baseVersionId || base.content_hash !== baseContentHash)) {
+        const [cur] = await this._versionRows(tx, { versionId: rec.current_version_id });
+        await this._audit(tx, { action: 'record.edit', outcome: 'conflicted', reason: 'record_moved', recordIds: [recordId] });
+        throw new ApiError(409, 'record_moved', 'This record has a newer version', {
+          record_id: recordId, current: { current_version_id: cur!.id, current_content_hash: cur!.content_hash },
+        });
+      }
+      const before = Array.isArray(base?.fields.workspace_tags)
+        ? (base!.fields.workspace_tags as string[]).filter((x): x is string => typeof x === 'string')
+        : [];
+      const next = [...new Set(tags)].sort();
+      const added = next.filter((t) => !before.includes(t));
+      const removed = before.filter((t) => !next.includes(t));
+      const plannedLabels: { type: 'mail.label_add' | 'mail.label_remove'; checked: Record<string, unknown>; hash: string }[] = [];
+      for (const [type, label] of [
+        ...added.map((l) => ['mail.label_add', l] as const),
+        ...removed.map((l) => ['mail.label_remove', l] as const),
+      ]) {
+        const checked = checkActionParams(type, { mail_id: recordId, label });
+        const hash = await actionHash(type, checked);
+        plannedLabels.push({ type, checked, hash });
+      }
+      const { proposal, attachmentsOf } = await this._build(tx, {
+        origin: 'owner_edit', rationale: '',
+        items: [{ record_id: recordId, base_version_id: baseVersionId, set: { workspace_tags: next } }],
+      }, 'record.edit');
+      const item = proposal.items[0]!;
+      await this._insertProposal(tx, proposal, attachmentsOf);
+      const [version] = await this._commit(tx, proposal.id, [item.content_hash], item.content_hash, baseContentHash);
+
+      const [ks] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+      const killOn = ks?.is_on ?? false;
+      const now = this.clock.now();
+      const labelActions: ActionProposal[] = [];
+
+      for (const { type, checked, hash } of plannedLabels) {
+        const rationale = killOn
+          ? 'Gmail label for your tag change. Waiting: kill switch.'
+          : 'Gmail label for your tag change.';
+        const id = uuidv7();
+        const state: ActionProposal['state'] = killOn ? 'pending' : 'approved';
+        const decidedAt = killOn ? null : now.toISOString();
+        const action: ActionProposal = {
+          id, action_type: type, params: checked, action_hash: hash, state,
+          origin: 'owner', on_behalf_of: null, rationale,
+          expires_at: new Date(now.getTime() + DAY).toISOString(), about_record_id: recordId,
+          created_at: now.toISOString(), decided_at: decidedAt, outcome: null, receipt: null, owner_note: null,
+        };
+        await tx`
+          INSERT INTO action_proposals (id, tenant_id, action_type, params, action_hash, state, origin, on_behalf_of,
+                                        rationale, expires_at, about_record_id, created_at, decided_at)
+          VALUES (${action.id}, ${this.tenantId}, ${action.action_type}, ${JSON.stringify(action.params)}::text::jsonb,
+                  ${action.action_hash}, ${action.state}, 'owner', null, ${rationale}, ${action.expires_at},
+                  ${recordId}, ${action.created_at}, ${decidedAt})`;
+        if (!killOn) {
+          await this._audit(tx, {
+            action: 'action.approve', outcome: 'committed', actionProposalId: action.id,
+            recordIds: [recordId], contentHash: action.action_hash,
+          });
+        }
+        labelActions.push(action);
+      }
+      return { version: version!, label_actions: labelActions };
+    });
+  }
+
   // ------------------------------------------------------------------ not built on the server yet
   // The first-release screen methods belong to their own tickets: rules C6, study C7, decode C5,
   // budgets C8, setup A4, devices D2, tag click B6.
@@ -814,7 +922,7 @@ export class ServerApi implements NamBoxApi {
   listDecodeMismatches = notBuilt; resolveDecodeMismatch = notBuilt;
   getBudgets = notBuilt; changeBudgetLimit = notBuilt; answerBudgetQuestion = notBuilt;
   getSetup = notBuilt; submitSetup = notBuilt; finishSetup = notBuilt;
-  listDevices = notBuilt; revokeDevice = notBuilt; tagMail = notBuilt;
+  listDevices = notBuilt; revokeDevice = notBuilt;
 }
 
 async function notBuilt(): Promise<never> {

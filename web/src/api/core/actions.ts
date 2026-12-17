@@ -13,12 +13,26 @@ export const GMAIL_CHANGE_TYPES: readonly ActionType[] = [
   'mail.trash', 'mail.delete_forever',
 ];
 
+export const MAIL_SEND_TYPES: readonly ActionType[] = ['mail.reply', 'mail.new', 'mail.forward'];
+export const MAIL_DRAFT_TYPES: readonly ActionType[] = ['mail.save_draft'];
+
 export function isGmailChange(type: ActionType): boolean {
   return GMAIL_CHANGE_TYPES.includes(type);
+}
+
+export function isMailSend(type: ActionType): boolean {
+  return MAIL_SEND_TYPES.includes(type);
+}
+
+export function isMailRunnerAction(type: ActionType): boolean {
+  return GMAIL_CHANGE_TYPES.includes(type) || MAIL_SEND_TYPES.includes(type) || MAIL_DRAFT_TYPES.includes(type);
 }
 type Check = (v: unknown) => boolean;
 
 const text: Check = (v) => typeof v === 'string' && v.trim() !== '';
+const headerText: Check = (v) => text(v) && !/[\r\n\u0000-\u001f\u007f]/.test(v as string);
+const singleAddress: Check = (v) =>
+  headerText(v) && (v as string) === (v as string).trim() && !/[,;]/.test(v as string);
 const textOrNull: Check = (v) => v === null || text(v);
 const bool: Check = (v) => typeof v === 'boolean';
 const list = (each: Check, min = 0): Check => (v) =>
@@ -32,18 +46,18 @@ const filedFile: Check = (v) =>
 
 interface Shape { required: Record<string, Check>; optional?: Record<string, Check> }
 
-const outgoing = { from_address: text, to: list(text, 1), subject: text, body: text };
+const outgoing = { from_address: singleAddress, to: list(singleAddress, 1), subject: headerText, body: text };
 const SHAPES: Record<FirstReleaseActionType, Shape> = {
-  'mail.reply': { required: { mail_id: text, ...outgoing }, optional: { cc: list(text) } },
-  'mail.new': { required: outgoing, optional: { cc: list(text) } },
-  'mail.forward': { required: { mail_id: text, from_address: text, to: list(text, 1), body: text },
-    optional: { cc: list(text) } },
+  'mail.reply': { required: { mail_id: text, ...outgoing }, optional: { cc: list(singleAddress) } },
+  'mail.new': { required: outgoing, optional: { cc: list(singleAddress) } },
+  'mail.forward': { required: { mail_id: text, from_address: singleAddress, to: list(singleAddress, 1), body: text },
+    optional: { subject: headerText, cc: list(singleAddress) } },
   'mail.archive': { required: { mail_id: text } },
   'mail.label_add': { required: { mail_id: text, label: text } },
   'mail.label_remove': { required: { mail_id: text, label: text } },
   'mail.mark_read': { required: { mail_id: text } },
   'mail.mark_unread': { required: { mail_id: text } },
-  'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(text) } },
+  'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(singleAddress) } },
   'mail.trash': { required: { mail_id: text }, optional: { after_action_id: text } },
   'mail.delete_forever': { required: { mail_id: text }, optional: { after_action_id: text } },
   'mail.trash_batch': { required: { mail_ids: uniqueTexts } },

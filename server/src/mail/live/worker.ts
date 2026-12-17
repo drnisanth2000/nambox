@@ -15,6 +15,8 @@ export interface MailSyncSummary {
   held: number;
   failed: number;
   changed: number;
+  conflicts: number;
+  triage_failed: number;
 }
 
 export interface MailSyncWorkerOptions {
@@ -35,7 +37,11 @@ export interface MailSyncWorkerOptions {
   workspaceTags?: readonly string[];
   now?: () => Date;
   /** Optional post-import hook (e.g. Rules + PDF filing auto-proposals) invoked when new mails arrive. */
-  onImported?: (report: ImportReport, client: MailClient, mailIds: string[]) => Promise<void> | void;
+  onImported?: (
+    report: ImportReport,
+    client: MailClient,
+    mailIds: string[],
+  ) => Promise<{ failed?: number } | void> | { failed?: number } | void;
   onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => void;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
@@ -131,13 +137,17 @@ export class MailSyncWorker {
   private readonly idle: boolean;
 
   private running = false;
+  private stopping = false;
   private runId = 0;
   private controller: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
   private syncNowController: AbortController | null = null;
   private syncNowPromise: Promise<MailSyncSummary> | null = null;
   private unreadSynced = false;
+  private unreadExhausted = false;
   private unreadFailures = 0;
+  /** Committed ordinary mail IDs awaiting successful post-import triage (survives GmailSync/transient errors). */
+  private readonly pendingTriageIds = new Set<string>();
 
   constructor(private readonly o: MailSyncWorkerOptions) {
     this.pollMs = o.pollMs ?? DEFAULT_POLL_MS;
@@ -160,9 +170,12 @@ export class MailSyncWorker {
   /**
    * Runs one immediate inbound sync round on demand (e.g. Inbox Refresh button).
    * Concurrent calls coalesce onto the same in-flight promise so double-clicks
-   * never open duplicate IMAP sessions.
+   * never open duplicate IMAP sessions. Rejects once shutdown begins.
    */
   syncNow(): Promise<MailSyncSummary> {
+    if (this.stopping) {
+      return Promise.reject(new Error('Mail sync worker is stopping'));
+    }
     if (this.syncNowPromise) return this.syncNowPromise;
     const ctrl = new AbortController();
     this.syncNowController = ctrl;
@@ -178,11 +191,10 @@ export class MailSyncWorker {
 
   private async runSyncNow(signal: AbortSignal): Promise<MailSyncSummary> {
     const client = await connectWithAbort(this.o.connectClient, signal);
-    if (!client) {
-      return { imported: 0, already_had: 0, held: 0, failed: 0, changed: 0 };
+    if (!client || signal.aborted) {
+      throw new Error('Mail sync cancelled');
     }
     try {
-      const importedIds: string[] = [];
       const importer = new MailImporter({
         sql: this.o.sql,
         tenantId: this.o.tenantId,
@@ -191,9 +203,11 @@ export class MailSyncWorker {
         folder: this.folder,
         ...(this.o.batchSize !== undefined ? { batchSize: this.o.batchSize } : {}),
         ...(this.o.now ? { now: this.o.now } : {}),
-        onImportedRecord: (id) => { importedIds.push(id); },
+        onImportedRecord: (id) => { this.pendingTriageIds.add(id); },
       });
       const totals: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
+      // Explicit Refresh retries unread bootstrap whenever unreadSynced is still false
+      // (even if the background loop previously hit MAX_UNREAD_RETRIES).
       if (!this.unreadSynced && !signal.aborted) {
         const unread = await importer.importUnread(signal);
         totals.imported += unread.imported;
@@ -202,6 +216,7 @@ export class MailSyncWorker {
         totals.failed += unread.failed;
         if (!signal.aborted && unread.failed === 0) {
           this.unreadSynced = true;
+          this.unreadExhausted = false;
           this.unreadFailures = 0;
         }
       }
@@ -213,47 +228,60 @@ export class MailSyncWorker {
         totals.failed += newer.failed;
       }
 
-      let changed = 0;
-      if (!signal.aborted) {
-        const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
-        const sync = new GmailSync({
-          sql: this.o.sql,
-          tenantId: this.o.tenantId,
-          client,
-          ownWrites,
-          folder: this.folder,
-          ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
-        });
-        const synced = await sync.run();
-        changed = synced.changed;
+      if (signal.aborted) {
+        throw new Error('Mail sync cancelled');
       }
 
-      if (!signal.aborted && importedIds.length > 0) {
-        await this.notifyImported(totals, client, importedIds.splice(0));
+      // Run pending post-import triage BEFORE GmailSync so a GmailSync error cannot drop committed IDs.
+      const triageFailed = await this.drainPendingTriage(totals, client);
+
+      const ownWrites = new DatabaseOwnWrites({ sql: this.o.sql, tenantId: this.o.tenantId });
+      const sync = new GmailSync({
+        sql: this.o.sql,
+        tenantId: this.o.tenantId,
+        client,
+        ownWrites,
+        folder: this.folder,
+        ...(this.o.workspaceTags ? { workspaceTags: this.o.workspaceTags } : {}),
+      });
+      const synced = await sync.run();
+
+      if (signal.aborted) {
+        throw new Error('Mail sync cancelled');
       }
       return {
         imported: totals.imported,
         already_had: totals.alreadyHad,
         held: totals.held,
         failed: totals.failed,
-        changed,
+        changed: synced.changed,
+        conflicts: synced.conflicts,
+        triage_failed: triageFailed,
       };
     } finally {
       await safeLogout(client);
     }
   }
 
-  private async notifyImported(report: ImportReport, client: MailClient, mailIds: string[]): Promise<void> {
-    if (!this.o.onImported) return;
+  private async drainPendingTriage(report: ImportReport, client: MailClient): Promise<number> {
+    if (!this.o.onImported || this.pendingTriageIds.size === 0) return 0;
+    const batch = [...this.pendingTriageIds];
     try {
-      await this.o.onImported(report, client, mailIds);
+      const res = await this.o.onImported(report, client, batch);
+      const failed = res && typeof res.failed === 'number' ? res.failed : 0;
+      if (failed === 0) {
+        for (const id of batch) this.pendingTriageIds.delete(id);
+      }
+      return failed;
     } catch (err) {
       this.notifyError(err);
+      return batch.length;
     }
   }
 
   start(): void {
     if (this.running) return;
+    this.stopping = false;
     this.running = true;
     const myRunId = ++this.runId;
     const controller = new AbortController();
@@ -273,6 +301,7 @@ export class MailSyncWorker {
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
     if (!this.running && !this.loopPromise && !this.syncNowPromise) return;
     this.running = false;
     this.runId += 1;
@@ -310,7 +339,6 @@ export class MailSyncWorker {
         client = await connectWithAbort(this.o.connectClient, signal);
         if (!client || !this.running || this.runId !== myRunId || signal.aborted) break;
 
-        const importedIds: string[] = [];
         const importer = new MailImporter({
           sql: this.o.sql,
           tenantId: this.o.tenantId,
@@ -319,18 +347,17 @@ export class MailSyncWorker {
           folder: this.folder,
           ...(this.o.batchSize !== undefined ? { batchSize: this.o.batchSize } : {}),
           ...(this.o.now ? { now: this.o.now } : {}),
-          onImportedRecord: (id) => { importedIds.push(id); },
+          onImportedRecord: (id) => { this.pendingTriageIds.add(id); },
         });
 
         let retryUnread = false;
-        if (!this.unreadSynced) {
+        if (!this.unreadSynced && !this.unreadExhausted) {
           const unreadReport = await importer.importUnread(signal);
           if (!this.running || this.runId !== myRunId || signal.aborted) break;
-          if (importedIds.length > 0) {
-            await this.notifyImported(unreadReport, client, importedIds.splice(0));
-          }
+          await this.drainPendingTriage(unreadReport, client);
           if (unreadReport.failed === 0) {
             this.unreadSynced = true;
+            this.unreadExhausted = false;
             this.unreadFailures = 0;
             this.notifyRound({ imported: unreadReport, failed: false });
           } else {
@@ -342,9 +369,9 @@ export class MailSyncWorker {
               // on older unread mail are not bypassed by importNew()'s 24h fallback window.
               retryUnread = true;
             } else {
-              // Cap retries so a single permanently malformed message cannot starve live mail
-              // or trigger unbounded full-inbox rescans on every reconnect.
-              this.unreadSynced = true;
+              // Stop automatic background retries so a poison message cannot starve live mail,
+              // while keeping unreadSynced=false so an explicit Inbox Refresh can still retry it.
+              this.unreadExhausted = true;
             }
           }
         }
@@ -378,13 +405,12 @@ export class MailSyncWorker {
               onRound: async (round) => {
                 this.notifyRound(round);
                 if (round.failed) {
-                  importedIds.splice(0);
+                  // Keep pendingTriageIds intact so any committed mail is retried on reconnect.
                   sessionFailed = true;
                   sessionController.abort();
                 } else {
-                  const batchIds = importedIds.splice(0);
-                  if (batchIds.length > 0 && round.imported) {
-                    await this.notifyImported(round.imported, liveClient, batchIds);
+                  if (this.pendingTriageIds.size > 0 && round.imported) {
+                    await this.drainPendingTriage(round.imported, liveClient);
                   }
                   if ((round.imported?.failed ?? 0) > 0) {
                     this.notifyError(new Error('Inbound live import had failed messages'));

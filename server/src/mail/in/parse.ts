@@ -32,21 +32,23 @@ function addresses(value: AddressObject | AddressObject[] | undefined): string[]
   return list.flatMap((a) => a.value).map((a) => a.address?.toLowerCase() ?? '').filter(Boolean);
 }
 
-function firstDisplayName(value: AddressObject | AddressObject[] | undefined): string | undefined {
+function firstSender(value: AddressObject | AddressObject[] | undefined): { from: string; fromName?: string } {
   const list = Array.isArray(value) ? value : value ? [value] : [];
   for (const obj of list) {
     for (const entry of obj.value) {
-      const name = entry.name?.trim();
-      if (name) return name;
+      const addr = entry.address?.toLowerCase() ?? '';
+      if (addr) {
+        const name = entry.name?.trim();
+        return name ? { from: addr, fromName: name } : { from: addr };
+      }
     }
   }
-  return undefined;
+  return { from: '' };
 }
 
 export async function parseMail(raw: Buffer): Promise<ParsedMail> {
   const mail = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true });
-  const from = addresses(mail.from)[0] ?? '';
-  const fromName = firstDisplayName(mail.from);
+  const { from, fromName } = firstSender(mail.from);
   const sentAt = mail.date && !Number.isNaN(mail.date.getTime()) ? mail.date.toISOString() : null;
   const subject = (mail.subject ?? '').trim();
   const text = (mail.text ?? '').trim();

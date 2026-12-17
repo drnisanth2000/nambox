@@ -141,6 +141,8 @@ export interface MailSyncResult {
   held: number;
   failed: number;
   changed: number;
+  conflicts?: number;
+  triage_failed?: number;
 }
 
 export const API_METHODS = [

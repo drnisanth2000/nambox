@@ -144,7 +144,13 @@ class ImapFlowClient implements MailClient {
     });
     return {
       state: { uidValidity: box.uidValidity.toString(), uidNext: box.uidNext },
-      unreadUids: () => uids({ seen: false }),
+      unreadUids: async () => {
+        const found = await client.search({ seen: false }, { uid: true });
+        if (found === false) {
+          throw new Error('IMAP unread search was refused');
+        }
+        return [...(found ?? [])].sort((a, b) => a - b);
+      },
       // "N:*" always returns the newest mail, even when its UID is below N.
       uidsFrom: async (from) => (await uids({ uid: `${from}:*` })).filter((u) => u >= from),
       uidsSince: (day) => uids({ since: day }),

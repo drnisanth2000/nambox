@@ -124,7 +124,7 @@ export class MailImporter {
       signal,
     );
 
-    if (folderState && safeCheckpoint !== null && safeCheckpoint !== previousCheckpoint) {
+    if (!signal?.aborted && folderState && safeCheckpoint !== null && safeCheckpoint !== previousCheckpoint) {
       await this.saveCheckpoint(folderState, safeCheckpoint);
     }
     return report;
@@ -184,8 +184,22 @@ export class MailImporter {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.o.tenantId + mail.messageKey}, 0))`;
       const existing = await this.findExisting(tx, mail.messageKey);
       if (existing) {
-        const prev = existing.fields.gmail as { folder?: string; uid?: number; uid_validity?: string } | undefined;
-        if (!prev || prev.folder !== at.folder || prev.uid !== at.uid || prev.uid_validity !== at.uid_validity) {
+        const prev = existing.fields.gmail as {
+          folder?: string;
+          uid?: number;
+          uid_validity?: string;
+          gmail_id?: string | null;
+        } | undefined;
+        // Only relocate when the same Gmail message moved (matching gmail_id) and is ordinary;
+        // a different Gmail message reusing a Message-ID must never overwrite the stored location.
+        const sameGmailMessage = Boolean(
+          prev?.gmail_id && fetched.gmailId && prev.gmail_id === fetched.gmailId,
+        );
+        if (
+          !held
+          && sameGmailMessage
+          && (prev!.folder !== at.folder || prev!.uid !== at.uid || prev!.uid_validity !== at.uid_validity)
+        ) {
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,

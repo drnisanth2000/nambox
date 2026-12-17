@@ -3,6 +3,7 @@
 //    and creates idempotent content/action proposals for Approvals & Inbox.
 // 2. Proposes PDF filing (`proposePdfFiling`) for ordinary mail with PDF attachments.
 // Fail-closed: held/patient/PHI mail is never touched here.
+import { createHash } from 'node:crypto';
 import type { NamBoxApi, RecordView } from '../../../../web/src/api/contract.js';
 import { classify } from '../../ai/gate/index.js';
 import { proposePdfFiling, type AttachmentFetcher, type PdfFilingRule } from '../../pdf/index.js';
@@ -68,63 +69,100 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
     report.scanned += 1;
 
     const sender = asString(mail.current.fields.sender);
-    const recipient = asStringArray(mail.current.fields.to)[0];
+    const recipients = asStringArray(mail.current.fields.to);
     const subject = asString(mail.current.fields.title);
 
     // 1. Rules & workspace pattern suggestions -> idempotent proposals.
+    // Evaluate across all recipients so rules matching a secondary/CC address still apply.
+    let evaluated: Awaited<ReturnType<RulesService['evaluateMail']>> | null = null;
     try {
-      const evaluated = await o.rules.evaluateMail({
-        mail_id: mail.id,
-        sender,
-        ...(recipient ? { recipient } : {}),
-        subject,
-      });
-
-      const currentTags = new Set(asStringArray(mail.current.fields.workspace_tags));
-      const newTags = evaluated.choice.tags.filter((t) => !currentTags.has(t)).sort();
-      if (newTags.length > 0) {
-        const mergedTags = [...new Set([...currentTags, ...newTags])].sort();
-        const key = `triage-tags:${mail.id}:${mail.current.id}:${newTags.join(',')}`;
-        const rationale = evaluated.tags_authority === 'owner'
-          ? 'Rule match: add workspace tag'
-          : evaluated.tags_authority === 'learned'
-            ? 'Learned rule: add workspace tag'
-            : 'Workspace pattern: add workspace tag';
-        await o.api.createProposal(
-          {
-            origin: 'rule',
-            rationale,
-            items: [{
-              record_id: mail.id,
-              base_version_id: mail.current.id,
-              set: { workspace_tags: mergedTags },
-            }],
-          },
-          key,
-        );
-        report.ruleProposals += 1;
+      const targets = recipients.length > 0 ? recipients : [undefined];
+      const mergedTags = new Set<string>();
+      let mergedAction: 'keep' | 'archive' | 'reply' | 'trash' | null = null;
+      let tagsAuthority: 'owner' | 'learned' | 'suggestion' | null = null;
+      let actionAuthority: 'owner' | 'learned' | 'suggestion' | null = null;
+      for (const recipient of targets) {
+        const res = await o.rules.evaluateMail({
+          mail_id: mail.id,
+          sender,
+          ...(recipient ? { recipient } : {}),
+          subject,
+        });
+        for (const t of res.choice.tags) mergedTags.add(t);
+        if (res.tags_authority && !tagsAuthority) tagsAuthority = res.tags_authority;
+        if (res.choice.action && !mergedAction) {
+          mergedAction = res.choice.action;
+          actionAuthority = res.action_authority;
+        }
+        evaluated = res;
       }
-
-      // Only body-less deterministic actions (archive / trash) can be auto-proposed without drafting.
-      // `reply` rules intentionally wait for owner/AI reply composition so blank replies are never proposed.
-      if (evaluated.choice.action === 'archive' || evaluated.choice.action === 'trash') {
-        const actionType = evaluated.choice.action === 'archive' ? 'mail.archive' : 'mail.trash';
-        const key = `triage-action:${mail.id}:${actionType}`;
-        const rationale = evaluated.action_authority === 'owner'
-          ? `Rule match: ${evaluated.choice.action} mail`
-          : `Learned rule: ${evaluated.choice.action} mail`;
-        await o.api.createActionProposal(
-          actionType,
-          { mail_id: mail.id },
-          rationale,
-          mail.id,
-          key,
-        );
-        report.ruleProposals += 1;
+      if (evaluated) {
+        evaluated = {
+          ...evaluated,
+          choice: { tags: [...mergedTags], action: mergedAction },
+          tags_authority: tagsAuthority,
+          action_authority: actionAuthority,
+        };
       }
     } catch (err) {
       report.failed += 1;
       o.onError?.(err);
+    }
+
+    if (evaluated) {
+      try {
+        const currentTags = new Set(asStringArray(mail.current.fields.workspace_tags));
+        const newTags = evaluated.choice.tags.filter((t) => !currentTags.has(t)).sort();
+        if (newTags.length > 0) {
+          const mergedTags = [...new Set([...currentTags, ...newTags])].sort();
+          const tagHash = createHash('sha256').update(newTags.join(',')).digest('hex').slice(0, 16);
+          const key = `triage-tags:${mail.id}:${mail.current.id}:${tagHash}`;
+          const rationale = evaluated.tags_authority === 'owner'
+            ? 'Rule match: add workspace tag'
+            : evaluated.tags_authority === 'learned'
+              ? 'Learned rule: add workspace tag'
+              : 'Workspace pattern: add workspace tag';
+          await o.api.createProposal(
+            {
+              origin: 'rule',
+              rationale,
+              items: [{
+                record_id: mail.id,
+                base_version_id: mail.current.id,
+                set: { workspace_tags: mergedTags },
+              }],
+            },
+            key,
+          );
+          report.ruleProposals += 1;
+        }
+      } catch (err) {
+        report.failed += 1;
+        o.onError?.(err);
+      }
+
+      // Only body-less deterministic actions (archive / trash) can be auto-proposed without drafting.
+      // `reply` rules intentionally wait for owner/AI reply composition so blank replies are never proposed.
+      try {
+        if (evaluated.choice.action === 'archive' || evaluated.choice.action === 'trash') {
+          const actionType = evaluated.choice.action === 'archive' ? 'mail.archive' : 'mail.trash';
+          const key = `triage-action:${mail.id}:${actionType}`;
+          const rationale = evaluated.action_authority === 'owner'
+            ? `Rule match: ${evaluated.choice.action} mail`
+            : `Learned rule: ${evaluated.choice.action} mail`;
+          await o.api.createActionProposal(
+            actionType,
+            { mail_id: mail.id },
+            rationale,
+            mail.id,
+            key,
+          );
+          report.ruleProposals += 1;
+        }
+      } catch (err) {
+        report.failed += 1;
+        o.onError?.(err);
+      }
     }
 
     // 2. PDF filing proposals for ordinary mail with PDF attachments.

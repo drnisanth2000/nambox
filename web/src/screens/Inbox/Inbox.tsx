@@ -35,6 +35,8 @@ function formatSyncSummary(res: MailSyncResult): string {
   if (res.changed > 0) parts.push(`${res.changed} updated`)
   if (res.held > 0) parts.push(`${res.held} held for review`)
   if (res.failed > 0) parts.push(`${res.failed} failed`)
+  if ((res.conflicts ?? 0) > 0) parts.push(`${res.conflicts} deferred`)
+  if ((res.triage_failed ?? 0) > 0) parts.push(`${res.triage_failed} triage incomplete`)
   if (parts.length === 0) return 'Inbox is up to date.'
   return `Synced: ${parts.join(', ')}.`
 }
@@ -65,11 +67,11 @@ export function Inbox() {
     try {
       const result = await api.syncMail()
       setSyncNotice(formatSyncSummary(result))
-      mail.reload()
-      proposals.reload()
     } catch (err) {
       setSyncError(err instanceof Error && err.message ? err.message : 'Could not refresh mail right now.')
     } finally {
+      mail.reload()
+      proposals.reload()
       setSyncing(false)
     }
   }

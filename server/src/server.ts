@@ -172,16 +172,27 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           connectClient: () => connectGmail(login),
           onImported: async (_report, client, mailIds) => {
             if (!appOpts.records || !appOpts.rules || mailIds.length === 0) return;
-            await triageImportedMail({
+            let defaultPdfFolder: string | undefined;
+            if (appOpts.setup) {
+              try {
+                const setupState = await appOpts.setup.getSetup();
+                defaultPdfFolder = setupState.pdf_folders[0]?.path;
+              } catch {
+                // Fall back to default destination if setup cannot be read.
+              }
+            }
+            const report = await triageImportedMail({
               api: appOpts.records as ServerApi,
               rules: appOpts.rules as RulesService,
               mailIds,
               attachmentFetcher: createGmailAttachmentFetcher(client),
+              ...(defaultPdfFolder ? { defaultPdfFolder } : {}),
               onError: (err) => {
                 const kind = err instanceof Error ? err.name : 'Error';
                 console.error(`NamBox post-import triage error (${kind})`);
               },
             });
+            return { failed: report.failed };
           },
           onRound: (round) => {
             if (!round.failed && (round.imported?.failed ?? 0) === 0) {

@@ -22,7 +22,7 @@ describe('MailSyncWorker (inbound unread import + live sync)', () => {
     const tenantId = '0190e000-0000-7000-8000-0000000b2101';
     await createTenant(db.as('nambox_migrate'), tenantId, 'Inbound Sync Tenant');
 
-    const box = new PretendMailbox();
+    const box = new PretendMailbox(() => new Date());
     box.deliver('INBOX', syntheticMail(1, { subject: 'Synthetic invoice 1' }));
     box.deliver('INBOX', syntheticMail(2, { subject: 'Synthetic newsletter 2' }));
 
@@ -89,7 +89,7 @@ describe('MailSyncWorker (inbound unread import + live sync)', () => {
     const tenantId = '0190e000-0000-7000-8000-0000000b2102';
     await createTenant(db.as('nambox_migrate'), tenantId, 'Reconnect Tenant');
 
-    const box = new PretendMailbox();
+    const box = new PretendMailbox(() => new Date());
     box.deliver('INBOX', syntheticMail(1, { subject: 'Before drop' }));
 
     let connectCalls = 0;
@@ -176,7 +176,7 @@ describe('MailSyncWorker (inbound unread import + live sync)', () => {
     let resolveConnectStarted!: () => void;
     const connectStarted = new Promise<void>((r) => { resolveConnectStarted = r; });
     let loggedOut = false;
-    const lateBox = new PretendMailbox();
+    const lateBox = new PretendMailbox(() => new Date());
     const origLogout = lateBox.logout.bind(lateBox);
     lateBox.logout = async () => {
       loggedOut = true;
@@ -208,7 +208,7 @@ describe('MailSyncWorker (inbound unread import + live sync)', () => {
     const tenantId = '0190e000-0000-7000-8000-0000000b2105';
     await createTenant(db.as('nambox_migrate'), tenantId, 'SyncNow Tenant');
 
-    const box = new PretendMailbox();
+    const box = new PretendMailbox(() => new Date());
     box.deliver('INBOX', syntheticMail(1, { subject: 'On-demand invoice' }));
 
     let onImportedCalls = 0;
@@ -235,7 +235,7 @@ describe('MailSyncWorker (inbound unread import + live sync)', () => {
     const tenantId = '0190e000-0000-7000-8000-0000000b2104';
     await createTenant(db.as('nambox_migrate'), tenantId, 'Idle Drop Tenant');
 
-    const box = new PretendMailbox();
+    const box = new PretendMailbox(() => new Date());
     let connectCalls = 0;
     let resolveReconnected!: () => void;
     const reconnected = new Promise<void>((r) => { resolveReconnected = r; });

@@ -163,6 +163,8 @@ export interface ApiRouterDeps {
     held: number;
     failed: number;
     changed: number;
+    conflicts?: number;
+    triage_failed?: number;
   }>;
   /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
   secureCookies?: boolean;

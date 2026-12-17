@@ -3,11 +3,12 @@
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
 import { Hono, type Context } from 'hono';
 import type {
-  ActionType, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
+  ActionType, DecodeResolution, IntentItem, ListOptions, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
   SetupInput,
 } from '../../../web/src/api/contract.js';
 import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
+import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { SetupService } from '../setup/SetupService.js';
 
@@ -116,6 +117,7 @@ export interface ApiRouterDeps {
     | 'getAudit' | 'getKillSwitch' | 'setKillSwitch'
   > | ServerApi;
   setup?: Pick<SetupService, 'getSetup' | 'submitSetup' | 'finishSetup'>;
+  decode?: Pick<DecodeMismatchService, 'listDecodeMismatches' | 'resolveDecodeMismatch'>;
   /** Optional hook called on unexpected 500 errors (defaults to logging error name and route path only). */
   onError?: (err: unknown, path: string) => void;
 }
@@ -317,8 +319,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.post('/rules/:id/remove', notBuiltResponse);
   api.get('/study/:mailId', notBuiltResponse);
   api.post('/study/:mailId/decide', notBuiltResponse);
-  api.get('/decode-mismatches', notBuiltResponse);
-  api.post('/decode-mismatches/:id/resolve', notBuiltResponse);
+  api.get('/decode-mismatches', async (c) => {
+    if (!deps.decode) return notBuiltResponse(c);
+    return c.json(await deps.decode.listDecodeMismatches());
+  });
+  api.post('/decode-mismatches/:id/resolve', async (c) => {
+    if (!deps.decode) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.decode.resolveDecodeMismatch(c.req.param('id'), body as unknown as DecodeResolution, idempotencyKey(c)));
+  });
   api.get('/budgets', notBuiltResponse);
   api.post('/budgets/:budget/limit', notBuiltResponse);
   api.post('/budgets/:budget/answer', notBuiltResponse);

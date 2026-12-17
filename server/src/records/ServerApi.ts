@@ -1041,7 +1041,7 @@ export class ServerApi implements NamBoxApi {
   listDecodeMismatches = notBuilt; resolveDecodeMismatch = notBuilt;
   getBudgets = notBuilt; changeBudgetLimit = notBuilt; answerBudgetQuestion = notBuilt;
   getSetup = notBuilt; submitSetup = notBuilt; finishSetup = notBuilt;
-  listDevices = notBuilt; revokeDevice = notBuilt;
+  listDevices = notBuilt; createPairingCode = notBuilt; revokeDevice = notBuilt;
   syncMail = notBuilt;
 }
 

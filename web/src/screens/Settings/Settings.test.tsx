@@ -179,4 +179,48 @@ describe('Settings', () => {
     const updater = onPreferences.mock.calls[0]![0] as (p: typeof DEFAULT_PREFERENCES) => typeof DEFAULT_PREFERENCES
     expect(updater(DEFAULT_PREFERENCES).accent).toBe('violet')
   })
+
+  it('generates and displays a one-time pairing code and clears it on Dismiss', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    render(
+      <ApiProvider api={api}>
+        <Settings />
+      </ApiProvider>,
+    )
+    await screen.findByRole('heading', { name: 'Settings' })
+
+    const input = screen.getByLabelText('Mac device name')
+    fireEvent.change(input, { target: { value: 'Studio MacBook' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Generate pairing code' }))
+
+    const codeEl = await screen.findByTestId('pairing-code-value')
+    expect(codeEl.textContent).toMatch(/^standin-pair-/)
+    expect(screen.getByRole('status').textContent).toContain('Studio MacBook')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByTestId('pairing-code-value')).toBeNull()
+  })
+
+  it('shows an error alert if generating a pairing code fails', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const failing = new Proxy(api, {
+      get(target, prop, receiver) {
+        if (prop === 'createPairingCode') {
+          return async () => { throw new Error('Pairing temporarily unavailable') }
+        }
+        const v = Reflect.get(target, prop, receiver)
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    })
+    render(
+      <ApiProvider api={failing}>
+        <Settings />
+      </ApiProvider>,
+    )
+    await screen.findByRole('heading', { name: 'Settings' })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Generate pairing code' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Pairing temporarily unavailable')
+  })
 })

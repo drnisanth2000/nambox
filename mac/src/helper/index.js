@@ -1,4 +1,5 @@
 export { HelperClient, HelperClientError } from './client.js';
+export { createFolderCleanupHandler } from './cleanup.js';
 export {
   assertSafeFileName,
   createPdfFilingHandler,

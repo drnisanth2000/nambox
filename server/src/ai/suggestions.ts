@@ -1,10 +1,12 @@
 // Background Presidio + OpenRouter AI suggestion runner for ordinary (non-patient) mail.
 // Enforces:
 //   - Fail-closed skip on held/patient/PHI/trashed mail (never leaves via ordinary path).
-//   - Zero Data Retention (zeroDataRetention: true) + C2 Presidio encode + C3 leak check (via AiAsker).
-//   - BudgetService monthly caps (ordinary budget) + sanitized AuditBlockLog on leak blocks.
-//   - Approval-gated proposals only (origin: 'agent'); never auto-approves or sends.
-//   - Side-by-side Study enrollment (StudyService.enrollMail) when StudyService is wired.
+//   - Single-concurrency FIFO Presidio serialization (`SerializedPresidioClient`) to protect the 768 MB container.
+//   - Atomic pre-flight `BudgetService.trySpend` before Presidio/OpenRouter (handles cap, pause, Today question, queue).
+//   - Zero Data Retention (`zeroDataRetention: true`) + C2 Presidio encode + C3 leak check (via AiAsker).
+//   - Sanitized `AuditBlockLog` on leak blocks (hit kinds + strict flag only; zero mail content).
+//   - Study blinding: enrolls in StudyService first and suppresses unblinded duplicate Approvals cards for study mails.
+//   - Outside Study: deduplicates against RulesService proposals; never auto-approves or sends.
 import type { Sql } from 'postgres';
 import type { BudgetName, NamBoxApi, RecordView } from '../../../web/src/api/contract.js';
 import { appendAuditEvent } from '../db/audit.js';
@@ -14,6 +16,7 @@ import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
 import type { AiAsker, AskResult, BudgetGate } from './ask/ask.js';
 import type { KnownParty } from './encode/encoder.js';
+import type { Finding, PresidioClient } from './encode/presidio.js';
 import type { BlockLog, LeakBlock } from './leak/leak.js';
 
 const MAX_SNIPPET_CHARS = 2_000;
@@ -28,6 +31,26 @@ function asStringArray(v: unknown): string[] {
 
 function isHeldOrPhi(mail: RecordView): boolean {
   return typeof mail.current.fields.held === 'string' || mail.current.fields.sensitivity === 'phi';
+}
+
+/**
+ * Serializes all `PresidioClient.analyze()` calls through a single-concurrency FIFO chain
+ * so concurrent Inbox Refresh (`syncNow()`) and background sync rounds never execute spaCy
+ * simultaneously inside the single 768 MB Presidio container.
+ */
+export class SerializedPresidioClient implements PresidioClient {
+  private tail: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly inner: PresidioClient) {}
+
+  analyze(text: string): Promise<Finding[]> {
+    const run = this.tail.then(
+      () => this.inner.analyze(text),
+      () => this.inner.analyze(text),
+    );
+    this.tail = run.catch(() => {});
+    return run;
+  }
 }
 
 /**
@@ -82,7 +105,7 @@ export interface SuggestForMailOptions {
   model: string;
   study?: Pick<StudyService, 'enrollMail'>;
   budgets?: Pick<BudgetService, 'trySpend'>;
-  /** Conservative per-call USD estimate when OpenRouter omits exact cost (default 0.002). */
+  /** Conservative per-call USD estimate charged atomically before OpenRouter (default 0.002). */
   estimatedCostUsd?: number;
 }
 
@@ -95,8 +118,14 @@ export interface AiSuggestionRunResult {
 function knownPartiesOf(mail: RecordView): KnownParty[] {
   const parties: KnownParty[] = [];
   const sender = asString(mail.current.fields.sender).trim().toLowerCase();
-  if (sender) {
-    parties.push({ kind: 'person', names: [], addresses: [sender], role: 'sender' });
+  const senderName = asString(mail.current.fields.sender_name).trim();
+  if (sender || senderName) {
+    parties.push({
+      kind: 'person',
+      names: senderName ? [senderName] : [],
+      ...(sender ? { addresses: [sender] } : {}),
+      role: 'correspondent',
+    });
   }
   const recipients = asStringArray(mail.current.fields.to)
     .map((r) => r.trim().toLowerCase())
@@ -113,9 +142,38 @@ function arrivedAtOf(mail: RecordView): Date {
   return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
 }
 
+function sameSortedStrings(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  return sa.every((v, i) => v === sb[i]);
+}
+
 export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<AiSuggestionRunResult> {
   if (o.mail.kind !== 'mail' || o.mail.current.trashed || isHeldOrPhi(o.mail)) {
     return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
+  }
+
+  // Reserve/charge atomically BEFORE calling Presidio/OpenRouter so cap boundaries,
+  // budget pauses, Today questions, and queued_calls logging happen under the budget lock.
+  if (o.budgets) {
+    const spend = await o.budgets.trySpend({
+      budget: 'ordinary',
+      costUsd: o.estimatedCostUsd ?? 0.002,
+      mailId: o.mail.id,
+      model: o.model,
+    });
+    if (!spend.allowed) {
+      return {
+        askResult: {
+          ok: false,
+          reason: 'budget_refused',
+          detail: spend.paused ? 'ordinary AI budget is paused' : 'ordinary AI budget limit reached',
+        },
+        proposalsCreated: 0,
+        studyEnrolled: false,
+      };
+    }
   }
 
   const registry = await o.api.getRegistry();
@@ -148,26 +206,45 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     return { askResult, proposalsCreated: 0, studyEnrolled: false };
   }
 
-  // Record spend against the ordinary monthly budget (never blocks already-completed suggestion).
-  if (o.budgets) {
-    await o.budgets.trySpend({
-      budget: 'ordinary',
-      costUsd: o.estimatedCostUsd ?? 0.002,
-      mailId: o.mail.id,
-      model: o.model,
-    }).catch(() => {});
-  }
-
-  let proposalsCreated = 0;
   const { suggestion } = askResult;
   const rationale = suggestion.summary.trim() || 'AI suggestion';
 
-  // 1. Propose known workspace tags not already present on the mail (never auto-applied).
+  // 1. Enroll ordinary mail into the blind side-by-side Study (Rules vs AI) first.
+  // When enrolled, keep the Study blind by suppressing separate unblinded AI Approvals cards.
+  let studyEnrolled = false;
+  if (o.study) {
+    const aiAction = suggestion.action === 'keep'
+      || suggestion.action === 'archive'
+      || suggestion.action === 'reply'
+      || suggestion.action === 'trash'
+      ? suggestion.action
+      : null;
+    const card = await o.study.enrollMail({
+      mailId: o.mail.id,
+      phi: false,
+      arrivedAt: arrivedAtOf(o.mail),
+      rulesChoice: o.rulesResult.choice,
+      aiChoice: {
+        tags: [...suggestion.knownTags],
+        action: aiAction,
+      },
+      model: o.model,
+    });
+    studyEnrolled = card.in_study;
+  }
+
+  if (studyEnrolled) {
+    return { askResult, proposalsCreated: 0, studyEnrolled: true };
+  }
+
+  // 2. Outside Study: propose known workspace tags & body-less actions not already proposed by Rules.
+  let proposalsCreated = 0;
   const currentTags = new Set(asStringArray(o.mail.current.fields.workspace_tags));
-  const newTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
-  if (newTags.length > 0) {
-    const mergedTags = [...new Set([...currentTags, ...newTags])].sort();
-    const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${newTags.join(',')}`;
+  const ruleNewTags = o.rulesResult.choice.tags.filter((t) => !currentTags.has(t)).sort();
+  const aiNewTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
+  if (aiNewTags.length > 0 && !sameSortedStrings(aiNewTags, ruleNewTags)) {
+    const mergedTags = [...new Set([...currentTags, ...aiNewTags])].sort();
+    const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${aiNewTags.join(',')}`;
     await o.api.createProposal(
       {
         origin: 'agent',
@@ -183,8 +260,10 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     proposalsCreated += 1;
   }
 
-  // 2. Propose body-less actions (archive / trash) for owner approval (never auto-approved).
-  if (suggestion.action === 'archive' || suggestion.action === 'trash') {
+  if (
+    (suggestion.action === 'archive' || suggestion.action === 'trash')
+    && suggestion.action !== o.rulesResult.choice.action
+  ) {
     const actionType = suggestion.action === 'archive' ? 'mail.archive' : 'mail.trash';
     const key = `ai-action:${o.mail.id}:${actionType}`;
     await o.api.createActionProposal(
@@ -197,28 +276,5 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     proposalsCreated += 1;
   }
 
-  // 3. Enroll ordinary mail into the blind side-by-side Study (Rules vs AI) when active.
-  let studyEnrolled = false;
-  if (o.study) {
-    const aiAction = suggestion.action === 'keep'
-      || suggestion.action === 'archive'
-      || suggestion.action === 'reply'
-      || suggestion.action === 'trash'
-      ? suggestion.action
-      : null;
-    await o.study.enrollMail({
-      mailId: o.mail.id,
-      phi: false,
-      arrivedAt: arrivedAtOf(o.mail),
-      rulesChoice: o.rulesResult.choice,
-      aiChoice: {
-        tags: [...suggestion.knownTags],
-        action: aiAction,
-      },
-      model: o.model,
-    });
-    studyEnrolled = true;
-  }
-
-  return { askResult, proposalsCreated, studyEnrolled };
+  return { askResult, proposalsCreated, studyEnrolled: false };
 }

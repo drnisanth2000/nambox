@@ -7,7 +7,12 @@ import { systemClock } from '../../web/src/api/clock.js';
 import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { HttpPresidio } from './ai/encode/index.js';
-import { AuditBlockLog, createBudgetGate, suggestForImportedMail } from './ai/suggestions.js';
+import {
+  AuditBlockLog,
+  createBudgetGate,
+  SerializedPresidioClient,
+  suggestForImportedMail,
+} from './ai/suggestions.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
@@ -177,7 +182,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             ? new AiAsker({
               sql,
               tenantId,
-              presidio: new HttpPresidio(presidioUrl),
+              presidio: new SerializedPresidioClient(new HttpPresidio(presidioUrl)),
               transport: new HttpOpenRouterTransport({
                 getApiKey: () => secrets.get(tenantId, 'openrouter_api_key'),
               }),

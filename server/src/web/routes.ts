@@ -1,6 +1,7 @@
 // A4: the §11.7 API over HTTP on Hono.
 // Every method in API_METHODS has a route under /api/v1; core routes call ServerApi,
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
+import { createHash } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import type {
   ActionType, BudgetAnswer, BudgetName, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
@@ -13,7 +14,7 @@ import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
 import {
-  DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType,
+  DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
@@ -135,6 +136,15 @@ export interface ApiRouterDeps {
   budgets?: Pick<BudgetService, 'getBudgets' | 'changeBudgetLimit' | 'answerBudgetQuestion'>;
   auth?: AuthService;
   devices?: DevicePairingService;
+  /**
+   * On-demand attachment fetcher for claimed `pdf.file` helper jobs.
+   * Streams raw bytes from Gmail IMAP without storing attachments on the server.
+   */
+  fetchJobAttachment?: (req: {
+    job: HelperJob;
+    mailId: string;
+    attachmentHash: string;
+  }) => Promise<Buffer | Uint8Array | null>;
   /**
    * Optional Cloudflare Access service-token verifier for /api/v1/helper/* requests.
    * In production, Cloudflare Access enforces service tokens at the tunnel edge; this hook
@@ -599,6 +609,45 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     const job = await deps.devices.claimNextJob(device.id, actionTypes);
     return c.json({ job });
+  });
+
+  api.get('/helper/jobs/:id/attachment', async (c) => {
+    if (!deps.devices || !deps.fetchJobAttachment) return notBuiltResponse(c);
+    await requireHelperAccess(c);
+    const device = await deps.devices.authenticateHelper(readBearerToken(c.req.header('authorization')));
+    if (!device) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired or has been revoked');
+    }
+    const claimId = c.req.header('x-nambox-claim-id')?.trim() ?? '';
+    if (!claimId) {
+      throw new DeviceAuthError(400, 'invalid_params', 'X-NamBox-Claim-Id header is required');
+    }
+    const job = await deps.devices.getClaimedJobForAttachment(device.id, c.req.param('id'), claimId);
+    const mailId = typeof job.params.mail_id === 'string' ? job.params.mail_id.trim().toLowerCase() : '';
+    const attachmentHash = typeof job.params.attachment_hash === 'string'
+      ? job.params.attachment_hash.trim().toLowerCase()
+      : '';
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(mailId) || !/^[0-9a-f]{64}$/.test(attachmentHash)) {
+      throw new DeviceAuthError(400, 'invalid_params', 'Claimed pdf.file job is missing a valid mail_id or attachment_hash');
+    }
+    const fetched = await deps.fetchJobAttachment({ job, mailId, attachmentHash });
+    if (!fetched) {
+      return c.json({ code: 'not_found', message: 'Attachment not found for this job' }, 404);
+    }
+    const bytes = Buffer.isBuffer(fetched) ? fetched : Buffer.from(fetched);
+    const actualHash = createHash('sha256').update(bytes).digest('hex');
+    if (actualHash !== attachmentHash) {
+      return c.json({ code: 'hash_mismatch', message: 'Attachment hash did not match the approved filing hash' }, 502);
+    }
+    return new Response(new Uint8Array(bytes), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(bytes.byteLength),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 
   api.post('/helper/jobs/:id/result', async (c) => {

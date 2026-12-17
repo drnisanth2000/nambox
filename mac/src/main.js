@@ -1,16 +1,28 @@
 // NamBox for Mac (D1): an unsigned Electron shell that loads the NamBox web client.
 // The local helper (PDF filing, Keychain, pairing) comes in D2–D6.
-import { app, BrowserWindow, session, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CONFIG_FILE_NAME, resolveAddress } from './config.js';
-import { MacKeychain, assertSafeRootDir, createHelperRuntime } from './helper/index.js';
+import {
+  MacKeychain,
+  assertSafeRootDir,
+  createAttachmentFetcher,
+  createHelperRuntime,
+  createQpdfUnlocker,
+  loadHelperCredentials,
+} from './helper/index.js';
 import { WEB_PREFERENCES, decideNavigation, decideRedirect, isLoginPage } from './policy.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const pairHtmlPath = path.join(here, 'pair.html');
+const pairHtmlUrl = pathToFileURL(pairHtmlPath).href;
 /** @type {import('./helper/client.js').HelperClient | null} */
 let helperRuntime = null;
+/** @type {BrowserWindow | null} */
+let pairingWindow = null;
 
 function readSettings() {
   try {
@@ -34,10 +46,13 @@ function ensureHelperStarted(appUrl) {
     const rootDir = assertSafeRootDir(rawRoot);
     mkdirSync(rootDir, { recursive: true, mode: 0o700 });
     const verifiedRoot = assertSafeRootDir(realpathSync(rootDir));
+    const keychain = new MacKeychain();
     helperRuntime = createHelperRuntime({
       serverUrl: appUrl.origin,
       rootDir: verifiedRoot,
-      keychain: new MacKeychain(),
+      keychain,
+      fetchAttachment: createAttachmentFetcher({ serverUrl: appUrl.origin, keychain }),
+      unlockPdf: createQpdfUnlocker(),
     });
     helperRuntime.start();
   } catch (err) {
@@ -45,6 +60,96 @@ function ensureHelperStarted(appUrl) {
     helperRuntime = null;
     console.error('NamBox helper failed to start:', err instanceof Error ? err.message : String(err));
   }
+}
+
+function isPairingSender(event) {
+  const frameUrl = event?.senderFrame?.url;
+  return typeof frameUrl === 'string' && frameUrl === pairHtmlUrl;
+}
+
+function registerPairingIpc() {
+  ipcMain.handle('nambox:pair-status', async (event) => {
+    if (!isPairingSender(event)) throw new Error('Unauthorized pairing IPC sender');
+    if (!helperRuntime) {
+      return { serverOrigin: null, paired: false };
+    }
+    const creds = await loadHelperCredentials(helperRuntime.keychain);
+    const paired = Boolean(creds.deviceToken && creds.serverOrigin === helperRuntime.baseUrl);
+    return { serverOrigin: helperRuntime.baseUrl, paired };
+  });
+
+  ipcMain.handle('nambox:pair-submit', async (event, rawInput) => {
+    if (!isPairingSender(event)) throw new Error('Unauthorized pairing IPC sender');
+    if (!helperRuntime) {
+      throw new Error('NamBox server address is not configured yet');
+    }
+    const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
+    const pairingCode = typeof input.pairingCode === 'string' ? input.pairingCode.trim() : '';
+    if (!pairingCode) {
+      throw new Error('Pairing code is required');
+    }
+    const deviceName = typeof input.deviceName === 'string' && input.deviceName.trim().length > 0
+      ? input.deviceName.trim()
+      : os.hostname();
+    const cfClientId = typeof input.cfClientId === 'string' && input.cfClientId.trim().length > 0
+      ? input.cfClientId.trim()
+      : null;
+    const cfClientSecret = typeof input.cfClientSecret === 'string' && input.cfClientSecret.trim().length > 0
+      ? input.cfClientSecret.trim()
+      : null;
+
+    const { device } = await helperRuntime.pair({
+      pairingCode,
+      deviceName,
+      cfClientId,
+      cfClientSecret,
+    });
+    if (!helperRuntime.running) helperRuntime.start();
+    return { deviceName: device?.name ?? deviceName };
+  });
+}
+
+function openPairingWindow() {
+  if (pairingWindow && !pairingWindow.isDestroyed()) {
+    pairingWindow.focus();
+    return;
+  }
+  pairingWindow = new BrowserWindow({
+    width: 460,
+    height: 440,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    title: 'Pair This Mac — NamBox',
+    webPreferences: {
+      ...WEB_PREFERENCES,
+      preload: path.join(here, 'pair-preload.cjs'),
+    },
+  });
+  pairingWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  pairingWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  pairingWindow.on('closed', () => { pairingWindow = null; });
+  pairingWindow.loadFile(pairHtmlPath);
+}
+
+function installAppMenu() {
+  const template = [
+    {
+      label: app.name,
+      submenu: [
+        { label: 'Pair This Mac…', click: () => openPairingWindow() },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    { role: 'editMenu' },
+    { role: 'windowMenu' },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function openWindow() {
@@ -125,6 +230,8 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     // Permission checks are refused too, so a page cannot read device names (such as the microphone's).
     session.defaultSession.setPermissionCheckHandler(() => false);
+    registerPairingIpc();
+    installAppMenu();
     openWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) openWindow();

@@ -242,7 +242,7 @@ export function createPdfFilingHandler(deps) {
       };
     }
 
-    const rawBytes = Buffer.from(await deps.fetchAttachment(params));
+    const rawBytes = Buffer.from(await deps.fetchAttachment(params, job));
     const fetchedHash = sha256Hex(rawBytes);
     if (fetchedHash !== expectedSourceHash) {
       return {

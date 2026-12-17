@@ -1,3 +1,8 @@
+export {
+  MAX_ATTACHMENT_BYTES,
+  createAttachmentFetcher,
+  createQpdfUnlocker,
+} from './attachment.js';
 export { HelperClient, HelperClientError } from './client.js';
 export { createFolderCleanupHandler } from './cleanup.js';
 export { countNewDownloadsPdfs } from './downloadsCounter.js';

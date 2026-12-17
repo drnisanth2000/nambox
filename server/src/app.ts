@@ -48,6 +48,9 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.budgets !== undefined ? { budgets: opts.budgets } : {}),
       ...(opts.auth !== undefined ? { auth: opts.auth } : {}),
       ...(opts.devices !== undefined ? { devices: opts.devices } : {}),
+      ...(opts.fetchJobAttachment !== undefined
+        ? { fetchJobAttachment: opts.fetchJobAttachment }
+        : {}),
       ...(opts.verifyCloudflareAccess !== undefined
         ? { verifyCloudflareAccess: opts.verifyCloudflareAccess }
         : {}),

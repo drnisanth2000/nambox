@@ -635,6 +635,58 @@ export class DevicePairingService {
     });
   }
 
+  /**
+   * Verifies that `deviceId` currently holds an active lease (`claim_id` match, unexpired)
+   * on a `pdf.file` helper job so the server can safely stream its approved attachment bytes.
+   */
+  async getClaimedJobForAttachment(
+    deviceId: string,
+    jobId: string,
+    claimId: string,
+  ): Promise<HelperJob> {
+    if (!UUID.test(deviceId)) {
+      throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is not paired');
+    }
+    if (!UUID.test(jobId)) {
+      throw new DeviceAuthError(404, 'not_found', 'Job not found');
+    }
+    if (!UUID.test(claimId)) {
+      throw new DeviceAuthError(400, 'invalid_params', 'X-NamBox-Claim-Id must be a valid UUID');
+    }
+
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      const [device] = await tx<{ id: string }[]>`
+        SELECT id FROM helper_devices WHERE id = ${deviceId} AND revoked_at IS NULL FOR SHARE
+      `;
+      if (!device) {
+        throw new DeviceAuthError(401, 'unauthenticated', 'This helper device is no longer paired');
+      }
+
+      const now = this.now();
+      const [claimed] = await tx<HelperJobRow[]>`
+        SELECT id, action_proposal_id, action_type, params, state,
+               target_device_id, claim_id,
+               claimed_by_device_id, claimed_at, lease_expires_at,
+               completed_at, receipt, error_message, created_at
+          FROM helper_jobs
+         WHERE id = ${jobId}
+           AND action_type = 'pdf.file'
+           AND claimed_by_device_id = ${deviceId}
+           AND state = 'claimed'
+           AND lease_expires_at > ${now}
+           AND claim_id = ${claimId}::uuid
+      `;
+      if (!claimed) {
+        throw new DeviceAuthError(
+          409,
+          'job_not_claimed',
+          'This PDF filing job is not currently claimed by this helper',
+        );
+      }
+      return toJob(claimed);
+    });
+  }
+
   /** Records the local execution result (receipt or error) from the helper that claimed the job. */
   async reportJobResult(
     deviceId: string,

@@ -7,7 +7,9 @@ import { systemClock } from '../../web/src/api/clock.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
+import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
+import { fetchGmailAttachment } from './mail/in/index.js';
 import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
 import { ServerApi } from './records/ServerApi.js';
@@ -130,6 +132,21 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         const secrets = new SecretStore(sql, keyring);
         const login = gmailLogin(secrets, tenantId, gmailAddress);
         const sender = createGmailSender({ login, verifiedSendAs });
+        appOpts.fetchJobAttachment = async ({ mailId, attachmentHash }) => {
+          const gmailId = await withTenant(sql!, tenantId, async (tx) => {
+            const [row] = await tx<{ gmail_id: string | null }[]>`
+              SELECT v.fields -> 'gmail' ->> 'gmail_id' AS gmail_id
+                FROM records r
+                JOIN record_versions v ON v.id = r.current_version_id
+               WHERE r.id = ${mailId}::uuid
+                 AND r.kind = 'mail'
+                 AND coalesce((v.fields ->> 'deleted_for_good')::boolean, false) = false
+            `;
+            return row?.gmail_id ?? null;
+          });
+          if (!gmailId) return null;
+          return fetchGmailAttachment({ login, gmailId, attachmentHash });
+        };
         let lastMailWorkerErr = '';
         mailWorker = new MailWorker({
           sql,

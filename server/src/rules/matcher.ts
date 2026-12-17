@@ -11,7 +11,7 @@ export function normalizeAddress(raw: string): string {
   return (angled ? angled[1]! : trimmed).trim().toLowerCase();
 }
 
-/** Splits a header address list into normalized email addresses, ignoring commas inside double quotes. */
+/** Splits a header address list into normalized email addresses, ignoring commas inside quoted display names. */
 export function extractAddresses(raw: string | undefined): string[] {
   if (!raw || raw.trim() === '') return [];
   const parts: string[] = [];

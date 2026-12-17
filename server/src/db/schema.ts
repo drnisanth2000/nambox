@@ -219,6 +219,41 @@ export const setups = pgTable('setups', {
   updatedAt: timestamp('updated_at', tz).notNull(),
 });
 
+export const authPasskeys = pgTable('auth_passkeys', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  credentialId: text('credential_id').notNull(),
+  publicKey: bytea('public_key').notNull(),
+  counter: bigint('counter', { mode: 'number' }).notNull(),
+  transports: jsonb('transports').notNull(),
+  deviceName: text('device_name').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  lastUsedAt: timestamp('last_used_at', tz),
+  revokedAt: timestamp('revoked_at', tz),
+});
+
+export const authChallenges = pgTable('auth_challenges', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  kind: text('kind').notNull(),
+  challenge: text('challenge').notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  usedAt: timestamp('used_at', tz),
+  createdAt: timestamp('created_at', tz).notNull(),
+});
+
+export const authSessions = pgTable('auth_sessions', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  passkeyId: uuid('passkey_id').notNull(),
+  tokenHash: text('token_hash').notNull(),
+  deviceName: text('device_name').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  lastSeenAt: timestamp('last_seen_at', tz).notNull(),
+  expiresAt: timestamp('expires_at', tz).notNull(),
+  revokedAt: timestamp('revoked_at', tz),
+});
+
 export const rules = pgTable('rules', {
   id: uuid('id').primaryKey(),
   tenantId: uuid('tenant_id').notNull(),
@@ -277,4 +312,7 @@ export const ALL_TABLES = {
   'public.rules': rules,
   'public.rule_corrections': ruleCorrections,
   'public.suggestion_overrides': suggestionOverrides,
+  'public.auth_passkeys': authPasskeys,
+  'public.auth_challenges': authChallenges,
+  'public.auth_sessions': authSessions,
 } as const;

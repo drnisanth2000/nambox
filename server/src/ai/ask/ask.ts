@@ -17,7 +17,7 @@ import {
   assertZeroDataRetention, buildOpenRouterPayload, ZeroDataRetentionRequired,
   type OpenRouterTransport,
 } from './openrouter.js';
-import { buildPromptMessages, type PromptConfig } from './prompt.js';
+import { buildPromptMessages, findUnsafeOpeningHits, type PromptConfig } from './prompt.js';
 import { validateModelAnswer, type AllowedAction } from './schema.js';
 import { AiExchangeStore } from './store.js';
 
@@ -113,8 +113,10 @@ export class AiAsker {
       return { ok: false, reason: 'budget_refused', detail: budgetDecision.reason };
     }
 
+    // Snapshot phi once before any await so caller mutation cannot weaken leak check or encryption.
+    const isPhi = input.phi === true;
     // Fail fast before calling OpenRouter if patient mail cannot be encrypted at rest.
-    if (input.phi && !this.o.keyring) {
+    if (isPhi && !this.o.keyring) {
       throw new Error('Keyring is required to store encrypted patient AI exchanges');
     }
 
@@ -138,14 +140,16 @@ export class AiAsker {
       ...input.encodeInput.parties.flatMap((p) => p.names),
     ];
     const addresses = input.encodeInput.parties.flatMap((p) => p.addresses ?? []);
-    const leak = checkLeak(wirePayload, { names, addresses, strict: input.phi });
-    if (!leak.ok) {
+    const leak = checkLeak(wirePayload, { names, addresses, strict: isPhi });
+    const openingHits = findUnsafeOpeningHits(input.promptConfig);
+    if (!leak.ok || openingHits.length > 0) {
+      const combinedHits = [...new Set([...(leak.ok ? [] : leak.hits), ...openingHits])];
       await this.o.blockLog.record({
         at: this.now().toISOString(),
-        strict: input.phi,
-        hits: leak.hits,
+        strict: isPhi,
+        hits: combinedHits,
       });
-      return { ok: false, reason: 'leak_blocked', hits: leak.hits };
+      return { ok: false, reason: 'leak_blocked', hits: combinedHits };
     }
 
     // 6. Send to OpenRouter (transport also enforces ZDR).
@@ -155,18 +159,24 @@ export class AiAsker {
       zeroDataRetention: input.zeroDataRetention,
     });
 
-    // 7. Store exact coded request and answer per tenant under RLS (encrypted for patient mail).
-    const sentSerialized = JSON.stringify(messages);
+    // 7. Store exact coded wire request (including model, response_format, provider ZDR) and bounded answer.
+    const MAX_ANSWER_CHARS = 64 * 1024;
+    const oversizedAnswer = response.content.length > MAX_ANSWER_CHARS;
+    const boundedAnswer = oversizedAnswer ? response.content.slice(0, MAX_ANSWER_CHARS) : response.content;
+    const sentSerialized = JSON.stringify(wirePayload);
     const exchangeId = await this.store.save({
       mailId: input.mailId,
       model: input.model,
       sent: sentSerialized,
-      answer: response.content,
-      phi: input.phi,
+      answer: boundedAnswer,
+      phi: isPhi,
     });
+    if (oversizedAnswer) {
+      return { ok: false, reason: 'malformed_answer', exchangeId };
+    }
 
     // 8. Validate closed-question JSON schema.
-    const validated = validateModelAnswer(response.content, input.promptConfig.workspaceTags);
+    const validated = validateModelAnswer(boundedAnswer, input.promptConfig.workspaceTags);
     if (!validated.ok) {
       return { ok: false, reason: 'malformed_answer', exchangeId };
     }
@@ -180,7 +190,7 @@ export class AiAsker {
         answer: response.content,
         unmatchedCode: decodedSummary.unmatchedCode,
         candidates: [...codebook.values()],
-        phi: input.phi,
+        phi: isPhi,
       });
       return { ok: false, reason: 'unmatched_code', exchangeId, mismatch };
     }
@@ -194,7 +204,7 @@ export class AiAsker {
           answer: response.content,
           unmatchedCode: decodedTag.unmatchedCode,
           candidates: [...codebook.values()],
-          phi: input.phi,
+          phi: isPhi,
         });
         return { ok: false, reason: 'unmatched_code', exchangeId, mismatch };
       }

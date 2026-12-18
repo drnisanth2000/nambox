@@ -3,8 +3,8 @@ import { API_METHODS } from './contract';
 import { StandInApi } from './standin/StandInApi';
 
 describe('API_METHODS', () => {
-  it('has 36 entries', () => {
-    expect(API_METHODS).toHaveLength(36);
+  it('has 37 entries', () => {
+    expect(API_METHODS).toHaveLength(37);
   });
 
   // Rule: a name starting with an underscore is a private helper; every other method is public API.

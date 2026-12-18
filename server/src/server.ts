@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
 import { systemClock } from '../../web/src/api/clock.js';
+import { ApiError } from '../../web/src/api/errors.js';
 import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { HttpPresidio } from './ai/encode/index.js';
@@ -75,6 +76,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
   let mailSyncWorker: MailSyncWorker | null = null;
+  let shuttingDown = false;
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const appOpts: AppOptions = {
@@ -203,18 +205,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           const hasOpenRouterKey = async () => Boolean((await secrets.get(tenantId, 'openrouter_api_key'))?.trim());
           let activeDrainPromise: Promise<void> | null = null;
           const drainQueuedAiCalls = (): Promise<void> => {
+            if (shuttingDown) return Promise.resolve();
             if (activeDrainPromise) return activeDrainPromise;
             if (!aiAsker || !openrouterModel || !appOpts.records || !appOpts.rules) return Promise.resolve();
             const run = (async () => {
               // Check API key BEFORE drainPausedCalls claims/charges any queued call.
-              if (!(await hasOpenRouterKey())) return;
+              if (shuttingDown || !(await hasOpenRouterKey())) return;
               const recordsApi = appOpts.records as ServerApi;
               const rulesSvc = appOpts.rules as RulesService;
               await budgets.drainPausedCalls(async (call) => {
-                if (!(await hasOpenRouterKey())) {
+                if (shuttingDown || !(await hasOpenRouterKey())) {
                   throw new Error('OpenRouter API key not configured');
                 }
-                const mail = await recordsApi.getRecord(call.mail_id);
+                let mail;
+                try {
+                  mail = await recordsApi.getRecord(call.mail_id);
+                } catch (err) {
+                  // A deleted mail must not head-of-line block all remaining queued calls forever.
+                  if (err instanceof ApiError && err.code === 'not_found') return;
+                  throw err;
+                }
                 const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '';
                 const toList = Array.isArray(mail.current.fields.to)
                   ? mail.current.fields.to.filter((x): x is string => typeof x === 'string')
@@ -311,7 +321,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
               if (!round.failed && (round.imported?.failed ?? 0) === 0) {
                 lastMailSyncErr = '';
               }
-              void drainQueuedAiCalls();
+              if (!shuttingDown) {
+                void drainQueuedAiCalls();
+              }
             },
             onError: (err) => {
               const kind = err instanceof Error ? err.name : 'Error';
@@ -340,19 +352,24 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     mailWorker?.start();
     mailSyncWorker?.start();
   } catch (err) {
+    shuttingDown = true;
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
+    await drainAiOnShutdown().catch(() => {});
     if (sql) await sql.end({ timeout: 5 }).catch(() => {});
     throw err;
   }
 
   const closeAll = async () => {
+    shuttingDown = true;
     try {
       await Promise.allSettled([
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
         mailWorker ? mailWorker.stop() : Promise.resolve(),
-        drainAiOnShutdown(),
       ]);
+      // Await any in-flight AI queue drain AFTER workers have stopped so no new drain
+      // can start from onRound() while sql.end() is closing the pool.
+      await drainAiOnShutdown().catch(() => {});
     } finally {
       try {
         await running.close();

@@ -210,7 +210,7 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
         },
         proposalsCreated: 0,
         studyEnrolled: false,
-        ...(targetBudget === 'study' ? { studyDeferred: true } : {}),
+        ...(targetBudget === 'study' && spend.queuedCallId ? { studyDeferred: true } : {}),
       };
     }
   }
@@ -286,43 +286,51 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
   }
 
   // 2. Outside Study: propose known workspace tags & body-less actions not already proposed by Rules.
+  // When running from BudgetService.drainPausedCalls (skipBudgetReservation=true), OpenRouter has
+  // already responded and been billed; never throw post-OpenRouter write errors (e.g. 409 record_moved
+  // or 422 invalid_params) back to drainPausedCalls where they would refund and re-call OpenRouter.
   let proposalsCreated = 0;
-  const currentTags = new Set(asStringArray(o.mail.current.fields.workspace_tags));
-  const ruleNewTags = o.rulesResult.choice.tags.filter((t) => !currentTags.has(t)).sort();
-  const aiNewTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
-  if (aiNewTags.length > 0 && !sameSortedStrings(aiNewTags, ruleNewTags)) {
-    const mergedTags = [...new Set([...currentTags, ...aiNewTags])].sort();
-    const tagHash = createHash('sha256').update(aiNewTags.join(',')).digest('hex').slice(0, 16);
-    const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${tagHash}`;
-    await o.api.createProposal(
-      {
-        origin: 'agent',
-        rationale,
-        items: [{
-          record_id: o.mail.id,
-          base_version_id: o.mail.current.id,
-          set: { workspace_tags: mergedTags },
-        }],
-      },
-      key,
-    );
-    proposalsCreated += 1;
-  }
+  try {
+    const currentTags = new Set(asStringArray(o.mail.current.fields.workspace_tags));
+    const ruleNewTags = o.rulesResult.choice.tags.filter((t) => !currentTags.has(t)).sort();
+    const aiNewTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
+    if (aiNewTags.length > 0 && !sameSortedStrings(aiNewTags, ruleNewTags)) {
+      const mergedTags = [...new Set([...currentTags, ...aiNewTags])].sort();
+      const tagHash = createHash('sha256').update(aiNewTags.join(',')).digest('hex').slice(0, 16);
+      const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${tagHash}`;
+      await o.api.createProposal(
+        {
+          origin: 'agent',
+          rationale,
+          items: [{
+            record_id: o.mail.id,
+            base_version_id: o.mail.current.id,
+            set: { workspace_tags: mergedTags },
+          }],
+        },
+        key,
+      );
+      proposalsCreated += 1;
+    }
 
-  if (
-    (suggestion.action === 'archive' || suggestion.action === 'trash')
-    && suggestion.action !== o.rulesResult.choice.action
-  ) {
-    const actionType = suggestion.action === 'archive' ? 'mail.archive' : 'mail.trash';
-    const key = `ai-action:${o.mail.id}:${actionType}`;
-    await o.api.createActionProposal(
-      actionType,
-      { mail_id: o.mail.id },
-      rationale,
-      o.mail.id,
-      key,
-    );
-    proposalsCreated += 1;
+    if (
+      (suggestion.action === 'archive' || suggestion.action === 'trash')
+      && suggestion.action !== o.rulesResult.choice.action
+    ) {
+      const actionType = suggestion.action === 'archive' ? 'mail.archive' : 'mail.trash';
+      const key = `ai-action:${o.mail.id}:${actionType}`;
+      await o.api.createActionProposal(
+        actionType,
+        { mail_id: o.mail.id },
+        rationale,
+        o.mail.id,
+        key,
+      );
+      proposalsCreated += 1;
+    }
+  } catch (err) {
+    if (!o.skipBudgetReservation) throw err;
+    return { askResult, proposalsCreated, studyEnrolled: false };
   }
 
   markCompleted();

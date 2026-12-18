@@ -112,6 +112,9 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
       } catch (err) {
         report.failed += 1;
         mailFailed = true;
+        // Fail closed on blinding: a retryable AI failure must not leak unblinded Rules cards
+        // before Study enrollment resolves on retry.
+        suppressRulesForStudy = true;
         o.onError?.(err);
       }
     }

@@ -247,6 +247,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   budgets,
                   hasApiKey: hasOpenRouterKey,
                   skipBudgetReservation: true,
+                  reservedBudget: call.budget,
                   completedMailVersions: completedAiVersions,
                   estimatedCostUsd: call.cost_usd,
                 });

@@ -99,7 +99,7 @@ export class AuditBlockLog implements BlockLog {
 }
 
 export interface SuggestForMailOptions {
-  api: Pick<NamBoxApi, 'getRegistry' | 'createProposal' | 'createActionProposal'>;
+  api: Pick<NamBoxApi, 'getRecord' | 'getRegistry' | 'createProposal' | 'createActionProposal'>;
   asker: Pick<AiAsker, 'ask'>;
   mail: RecordView;
   rulesResult: EvaluationResult;
@@ -110,6 +110,8 @@ export interface SuggestForMailOptions {
   hasApiKey?: () => Promise<boolean>;
   /** Set when BudgetService.drainPausedCalls already atomically claimed and charged this call. */
   skipBudgetReservation?: boolean;
+  /** Budget class authorized by BudgetService.drainPausedCalls (must match targetBudget). */
+  reservedBudget?: BudgetName;
   /** Optional set of `${mailId}:${versionId}` keys already processed by AI (prevents repeat spend on PDF retry). */
   completedMailVersions?: Set<string>;
   /** Conservative per-call USD estimate charged atomically before OpenRouter (default 0.002). */
@@ -177,12 +179,24 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     }
   }
 
+  // On deferred replay, never use a reservation from one budget class (e.g. 'study')
+  // to dispatch under a different budget class (e.g. 'ordinary' if Study cap filled).
+  if (o.reservedBudget && o.reservedBudget !== targetBudget) {
+    return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
+  }
+
   if (o.completedMailVersions?.has(versionKey)) {
     return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
   }
 
   if (o.hasApiKey && !(await o.hasApiKey())) {
-    return { askResult: null, proposalsCreated: 0, studyEnrolled: false };
+    // Keep Study-eligible mail blind if API key is temporarily missing during a retryable triage.
+    return {
+      askResult: null,
+      proposalsCreated: 0,
+      studyEnrolled: false,
+      ...(targetBudget === 'study' ? { studyDeferred: true } : {}),
+    };
   }
 
   // Load workspace tags BEFORE charging budget so a registry error never depletes monthly caps.
@@ -287,30 +301,44 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
 
   // 2. Outside Study: propose known workspace tags & body-less actions not already proposed by Rules.
   // When running from BudgetService.drainPausedCalls (skipBudgetReservation=true), OpenRouter has
-  // already responded and been billed; never throw post-OpenRouter write errors (e.g. 409 record_moved
-  // or 422 invalid_params) back to drainPausedCalls where they would refund and re-call OpenRouter.
+  // already responded and been billed; retry once against the latest record version on 409 record_moved,
+  // and never throw post-OpenRouter write errors back to drainPausedCalls where they would refund/re-call.
   let proposalsCreated = 0;
   try {
-    const currentTags = new Set(asStringArray(o.mail.current.fields.workspace_tags));
-    const ruleNewTags = o.rulesResult.choice.tags.filter((t) => !currentTags.has(t)).sort();
-    const aiNewTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
-    if (aiNewTags.length > 0 && !sameSortedStrings(aiNewTags, ruleNewTags)) {
+    const proposeTagsFor = async (targetMail: RecordView): Promise<boolean> => {
+      const currentTags = new Set(asStringArray(targetMail.current.fields.workspace_tags));
+      const ruleNewTags = o.rulesResult.choice.tags.filter((t) => !currentTags.has(t)).sort();
+      const aiNewTags = suggestion.knownTags.filter((t) => !currentTags.has(t)).sort();
+      if (aiNewTags.length === 0 || sameSortedStrings(aiNewTags, ruleNewTags)) return false;
       const mergedTags = [...new Set([...currentTags, ...aiNewTags])].sort();
       const tagHash = createHash('sha256').update(aiNewTags.join(',')).digest('hex').slice(0, 16);
-      const key = `ai-tags:${o.mail.id}:${o.mail.current.id}:${tagHash}`;
+      const key = `ai-tags:${targetMail.id}:${targetMail.current.id}:${tagHash}`;
       await o.api.createProposal(
         {
           origin: 'agent',
           rationale,
           items: [{
-            record_id: o.mail.id,
-            base_version_id: o.mail.current.id,
+            record_id: targetMail.id,
+            base_version_id: targetMail.current.id,
             set: { workspace_tags: mergedTags },
           }],
         },
         key,
       );
-      proposalsCreated += 1;
+      return true;
+    };
+
+    try {
+      if (await proposeTagsFor(o.mail)) proposalsCreated += 1;
+    } catch (tagErr) {
+      if (o.skipBudgetReservation && (tagErr as { code?: string })?.code === 'record_moved') {
+        const fresh = await o.api.getRecord(o.mail.id);
+        if (fresh.kind === 'mail' && !fresh.current.trashed && !isHeldOrPhi(fresh)) {
+          if (await proposeTagsFor(fresh)) proposalsCreated += 1;
+        }
+      } else {
+        throw tagErr;
+      }
     }
 
     if (

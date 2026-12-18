@@ -139,6 +139,11 @@ export class StudyService {
     this.now = o.now ?? (() => new Date());
   }
 
+  /** Calendar-correct end of the 6-month Study window (matches BudgetService.studyEnd). */
+  get endDate(): Date {
+    return new Date(this.studyEnd.getTime());
+  }
+
   /** Whether the study window is still open at `at` given `enrolledCount`. */
   isWindowOpen(at: Date, enrolledCount: number): boolean {
     if (!(at instanceof Date) || Number.isNaN(at.getTime())) return false;

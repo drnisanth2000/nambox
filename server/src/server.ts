@@ -75,6 +75,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
   let mailSyncWorker: MailSyncWorker | null = null;
+  let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const appOpts: AppOptions = {
     ...(staticDir ? { staticDir } : {}),
@@ -115,8 +116,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.setup = new SetupService({ sql, tenantId, clock: systemClock });
       appOpts.rules = new RulesService({ sql, tenantId, clock: systemClock });
       appOpts.decode = new DecodeMismatchService({ sql, tenantId, keyring });
-      appOpts.study = new StudyService({ sql, tenantId, studyStart });
-      appOpts.budgets = new BudgetService({ sql, tenantId });
+      const studyService = new StudyService({ sql, tenantId, studyStart });
+      appOpts.study = studyService;
+      appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
       appOpts.auth = new AuthService({
         sql,
         tenantId,
@@ -199,14 +201,19 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           }
           const completedAiVersions = new Set<string>();
           const hasOpenRouterKey = async () => Boolean((await secrets.get(tenantId, 'openrouter_api_key'))?.trim());
-          let drainingPausedAi = false;
-          const drainQueuedAiCalls = async (): Promise<void> => {
-            if (!aiAsker || !openrouterModel || !appOpts.records || !appOpts.rules || drainingPausedAi) return;
-            drainingPausedAi = true;
-            try {
+          let activeDrainPromise: Promise<void> | null = null;
+          const drainQueuedAiCalls = (): Promise<void> => {
+            if (activeDrainPromise) return activeDrainPromise;
+            if (!aiAsker || !openrouterModel || !appOpts.records || !appOpts.rules) return Promise.resolve();
+            const run = (async () => {
+              // Check API key BEFORE drainPausedCalls claims/charges any queued call.
+              if (!(await hasOpenRouterKey())) return;
               const recordsApi = appOpts.records as ServerApi;
               const rulesSvc = appOpts.rules as RulesService;
               await budgets.drainPausedCalls(async (call) => {
+                if (!(await hasOpenRouterKey())) {
+                  throw new Error('OpenRouter API key not configured');
+                }
                 const mail = await recordsApi.getRecord(call.mail_id);
                 const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '';
                 const toList = Array.isArray(mail.current.fields.to)
@@ -233,17 +240,28 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   completedMailVersions: completedAiVersions,
                   estimatedCostUsd: call.cost_usd,
                 });
-                if (res.askResult && !res.askResult.ok && res.askResult.reason !== 'leak_blocked') {
-                  throw new Error(`Deferred AI suggestion failed (${res.askResult.reason})`);
+                // If key disappeared mid-drain, throw so drainPausedCalls refunds & re-queues.
+                // Do NOT throw on post-OpenRouter outcomes (malformed_answer, unmatched_code)
+                // or leak_blocked so paid requests are never refunded and retried in a loop.
+                if (res.askResult === null && !(await hasOpenRouterKey())) {
+                  throw new Error('OpenRouter API key removed before dispatch');
+                }
+                if (res.askResult && !res.askResult.ok && res.askResult.reason === 'budget_refused') {
+                  throw new Error(`Deferred AI suggestion refused (${res.askResult.reason})`);
                 }
               });
-            } catch (err) {
-              const kind = err instanceof Error ? err.name : 'Error';
-              console.error(`NamBox deferred AI queue drain error (${kind})`);
-            } finally {
-              drainingPausedAi = false;
-            }
+            })()
+              .catch((err) => {
+                const kind = err instanceof Error ? err.name : 'Error';
+                console.error(`NamBox deferred AI queue drain error (${kind})`);
+              })
+              .finally(() => {
+                if (activeDrainPromise === run) activeDrainPromise = null;
+              });
+            activeDrainPromise = run;
+            return run;
           };
+          drainAiOnShutdown = () => activeDrainPromise ?? Promise.resolve();
           let lastMailSyncErr = '';
           mailSyncWorker = new MailSyncWorker({
             sql,
@@ -333,6 +351,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       await Promise.allSettled([
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
         mailWorker ? mailWorker.stop() : Promise.resolve(),
+        drainAiOnShutdown(),
       ]);
     } finally {
       try {

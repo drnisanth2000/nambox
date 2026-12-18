@@ -120,6 +120,7 @@ export interface AiSuggestionRunResult {
   askResult: AskResult | null;
   proposalsCreated: number;
   studyEnrolled: boolean;
+  studyDeferred?: boolean;
 }
 
 function knownPartiesOf(mail: RecordView): KnownParty[] {
@@ -209,6 +210,7 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
         },
         proposalsCreated: 0,
         studyEnrolled: false,
+        ...(targetBudget === 'study' ? { studyDeferred: true } : {}),
       };
     }
   }
@@ -269,15 +271,17 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     studyEnrolled = card.in_study;
   }
 
-  if (o.completedMailVersions) {
+  const markCompleted = () => {
+    if (!o.completedMailVersions) return;
     if (o.completedMailVersions.size >= 500) {
       const oldest = o.completedMailVersions.values().next().value;
       if (oldest) o.completedMailVersions.delete(oldest);
     }
     o.completedMailVersions.add(versionKey);
-  }
+  };
 
   if (studyEnrolled) {
+    markCompleted();
     return { askResult, proposalsCreated: 0, studyEnrolled: true };
   }
 
@@ -321,5 +325,6 @@ export async function suggestForImportedMail(o: SuggestForMailOptions): Promise<
     proposalsCreated += 1;
   }
 
+  markCompleted();
   return { askResult, proposalsCreated, studyEnrolled: false };
 }

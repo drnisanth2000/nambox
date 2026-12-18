@@ -22,7 +22,7 @@ export interface TriageImportedMailOptions {
   suggestAi?: (
     mail: RecordView,
     rulesResult: EvaluationResult,
-  ) => Promise<{ proposalsCreated: number; studyEnrolled?: boolean }>;
+  ) => Promise<{ proposalsCreated: number; studyEnrolled?: boolean; studyDeferred?: boolean }>;
   /** Never receives mail contents or secrets. */
   onError?: (err: unknown) => void;
 }
@@ -101,14 +101,14 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
     }
 
     // 2. Presidio + OpenRouter AI suggestions + Study enrollment (opt-in).
-    // Run BEFORE publishing Rules proposals so mail enrolled in the blind Study suppresses
-    // both Rules and AI Approvals cards, keeping the side-by-side comparison strictly blind.
-    let enrolledInStudy = false;
+    // Run BEFORE publishing Rules proposals so mail enrolled in (or deferred for) the blind Study
+    // suppresses both Rules and AI Approvals cards, keeping the side-by-side comparison strictly blind.
+    let suppressRulesForStudy = false;
     if (o.suggestAi && evaluated) {
       try {
         const aiRes = await o.suggestAi(mail, evaluated);
         report.aiProposals += aiRes.proposalsCreated;
-        enrolledInStudy = aiRes.studyEnrolled === true;
+        suppressRulesForStudy = aiRes.studyEnrolled === true || aiRes.studyDeferred === true;
       } catch (err) {
         report.failed += 1;
         mailFailed = true;
@@ -117,7 +117,7 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
     }
 
     // 3. Outside Study: publish Rules proposals (idempotent).
-    if (evaluated && !enrolledInStudy) {
+    if (evaluated && !suppressRulesForStudy) {
       try {
         const currentTags = new Set(asStringArray(mail.current.fields.workspace_tags));
         const newTags = evaluated.choice.tags.filter((t) => !currentTags.has(t)).sort();

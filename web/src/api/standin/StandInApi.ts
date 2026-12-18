@@ -849,6 +849,19 @@ export class StandInApi implements NamBoxApi {
     return [...this.store.devices.values()].map((d) => structuredClone(d));
   }
 
+  async createPairingCode(deviceName?: string): Promise<import('../contract').PairingCodeResult> {
+    const now = this.clock.now();
+    const cleaned = deviceName?.trim() || 'Mac helper';
+    const expiresAt = new Date(now.getTime() + 10 * 60 * 1000).toISOString();
+    this._record({ action: 'device.pair_code_created', outcome: 'committed' });
+    return {
+      id: `pair-code-${this.store.audit.length}`,
+      code: `standin-pair-${String(this.store.audit.length).padStart(4, '0')}`,
+      device_name: cleaned,
+      expires_at: expiresAt,
+    };
+  }
+
   async revokeDevice(id: string, key: string): Promise<Device> {
     return this._idempotent(key, 'revokeDevice', async () => {
       const d = this.store.devices.get(id);

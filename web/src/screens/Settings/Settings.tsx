@@ -1,6 +1,6 @@
 // E7: the Settings screen. Kill switch, AI budgets with validation, paired devices, and appearance.
-import { useRef, useState } from 'react'
-import type { BudgetName, Device } from '../../api/contract'
+import { useEffect, useRef, useState } from 'react'
+import type { BudgetName, Device, PairingCodeResult } from '../../api/contract'
 import { callWrite } from '../../api/write'
 import { useApi } from '../../app/ApiContext'
 import {
@@ -59,6 +59,12 @@ function formatDate(iso: string): string {
   return iso.slice(0, 10)
 }
 
+function formatExpiryTime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZoneName: 'short' })
+}
+
 function errorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback
 }
@@ -86,6 +92,10 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
   const [confirmingDeviceId, setConfirmingDeviceId] = useState<string | null>(null)
   const [revokingDeviceId, setRevokingDeviceId] = useState<string | null>(null)
   const [deviceError, setDeviceError] = useState<string | null>(null)
+  const [pairDeviceName, setPairDeviceName] = useState('')
+  const [generatingCode, setGeneratingCode] = useState(false)
+  const [pairingCode, setPairingCode] = useState<PairingCodeResult | null>(null)
+  const [copiedCode, setCopiedCode] = useState(false)
 
   const activePrefs = preferences ?? localPrefs
 
@@ -160,6 +170,58 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
       setDeviceError(errorMessage(e, 'The device could not be revoked.'))
     } finally {
       setRevokingDeviceId(null)
+    }
+  }
+
+  const activePairingCodeIdRef = useRef<string | null>(null)
+  activePairingCodeIdRef.current = pairingCode?.id ?? null
+
+  useEffect(() => {
+    if (!pairingCode) return
+    const msLeft = Date.parse(pairingCode.expires_at) - Date.now()
+    if (!Number.isFinite(msLeft)) return
+    if (msLeft <= 0) {
+      setPairingCode((cur) => (cur?.id === pairingCode.id ? null : cur))
+      setCopiedCode(false)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      setPairingCode((cur) => (cur?.id === pairingCode.id ? null : cur))
+      setCopiedCode(false)
+    }, msLeft)
+    return () => window.clearTimeout(timer)
+  }, [pairingCode])
+
+  async function handleGeneratePairingCode() {
+    if (generatingCode) return
+    setGeneratingCode(true)
+    setDeviceError(null)
+    setPairingCode(null)
+    setCopiedCode(false)
+    try {
+      const created = await api.createPairingCode(pairDeviceName.trim() || undefined)
+      setPairingCode(created)
+    } catch (e) {
+      setDeviceError(errorMessage(e, 'Could not generate a pairing code right now.'))
+    } finally {
+      setGeneratingCode(false)
+    }
+  }
+
+  async function handleCopyPairingCode() {
+    if (!pairingCode) return
+    const targetId = pairingCode.id
+    const targetCode = pairingCode.code
+    setDeviceError(null)
+    try {
+      await navigator.clipboard.writeText(targetCode)
+      if (activePairingCodeIdRef.current === targetId) {
+        setCopiedCode(true)
+      }
+    } catch {
+      if (activePairingCodeIdRef.current === targetId) {
+        setDeviceError('Could not copy to clipboard — please select and copy the code manually.')
+      }
     }
   }
 
@@ -312,6 +374,61 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
             <p className={css.cardLead}>
               Mac helpers paired with this server. Revoking a device cuts off its access immediately.
             </p>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                void handleGeneratePairingCode()
+              }}
+              style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}
+            >
+              <input
+                type="text"
+                aria-label="Mac device name"
+                placeholder="Default Mac name (optional; Mac app name takes precedence)"
+                maxLength={80}
+                value={pairDeviceName}
+                disabled={generatingCode}
+                onChange={(e) => setPairDeviceName(e.target.value)}
+                style={{ flex: '1 1 180px', padding: '6px 10px', borderRadius: 6, border: '1px solid var(--hairline)', background: 'transparent', color: 'var(--text)', font: 'inherit', fontSize: 13 }}
+              />
+              <button
+                type="submit"
+                className={css.button}
+                disabled={generatingCode}
+              >
+                {generatingCode ? 'Generating…' : 'Generate pairing code'}
+              </button>
+            </form>
+            {pairingCode ? (
+              <div className={css.confirmBar} style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, marginBottom: 12 }}>
+                <div role="status" className={css.meta}>
+                  One-time pairing code generated (default label: <strong>{pairingCode.device_name}</strong>; expires at {formatExpiryTime(pairingCode.expires_at)}). Paste into <strong>NamBox → Pair This Mac…</strong> (the name entered on your Mac, or its hostname, takes precedence):
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <code data-testid="pairing-code-value" style={{ flex: 1, padding: '6px 10px', borderRadius: 6, border: '1px solid var(--hairline)', fontFamily: 'monospace', fontSize: 13, wordBreak: 'break-all' }}>
+                    {pairingCode.code}
+                  </code>
+                  <button
+                    type="button"
+                    className={css.button}
+                    onClick={() => void handleCopyPairingCode()}
+                  >
+                    {copiedCode ? 'Copied' : 'Copy code'}
+                  </button>
+                  <button
+                    type="button"
+                    className={css.ghostButton}
+                    onClick={() => {
+                      setPairingCode(null)
+                      setCopiedCode(false)
+                      setDeviceError(null)
+                    }}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {devices.status === 'error' ? (
               <p role="alert" className={css.error}>
                 Paired devices could not load.

@@ -335,6 +335,11 @@ export class HttpApi implements NamBoxApi {
     return this._request('GET', '/devices');
   }
 
+  createPairingCode(deviceName?: string): Promise<import('../contract').PairingCodeResult> {
+    const trimmed = deviceName?.trim();
+    return this._request('POST', '/devices/pair-code', trimmed ? { device_name: trimmed } : {});
+  }
+
   revokeDevice(id: string, idempotencyKey: string): Promise<Device> {
     return this._request('POST', `/devices/${encodeURIComponent(id)}/revoke`, {}, idempotencyKey);
   }

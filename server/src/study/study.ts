@@ -139,12 +139,34 @@ export class StudyService {
     this.now = o.now ?? (() => new Date());
   }
 
+  /** Calendar-correct end of the 6-month Study window (matches BudgetService.studyEnd). */
+  get endDate(): Date {
+    return new Date(this.studyEnd.getTime());
+  }
+
   /** Whether the study window is still open at `at` given `enrolledCount`. */
   isWindowOpen(at: Date, enrolledCount: number): boolean {
     if (!(at instanceof Date) || Number.isNaN(at.getTime())) return false;
     return enrolledCount < this.maxMails
       && at.getTime() >= this.studyStart.getTime()
       && at.getTime() < this.studyEnd.getTime();
+  }
+
+  /**
+   * Read-only pre-flight check for background AI budget selection:
+   * returns 'already_enrolled' if the mail already has a Study entry,
+   * 'eligible' if it is within the 1,000-mail / 6-month Study window,
+   * or 'outside' otherwise.
+   */
+  async checkEligibility(mailId: string, arrivedAt: Date): Promise<'already_enrolled' | 'eligible' | 'outside'> {
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const existing = await this.loadByMailId(tx, mailId);
+      if (existing) return 'already_enrolled';
+      if (!this.isWindowOpen(arrivedAt, 0)) return 'outside';
+      const [countRow] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM records WHERE kind = ${ENTRY_KIND}`;
+      return this.isWindowOpen(arrivedAt, countRow?.n ?? 0) ? 'eligible' : 'outside';
+    });
   }
 
   /**

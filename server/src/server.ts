@@ -4,7 +4,15 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
 import { systemClock } from '../../web/src/api/clock.js';
+import { ApiError } from '../../web/src/api/errors.js';
+import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
+import { HttpPresidio } from './ai/encode/index.js';
+import {
+  AuditBlockLog,
+  SerializedPresidioClient,
+  suggestForImportedMail,
+} from './ai/suggestions.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
@@ -68,6 +76,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
   let mailSyncWorker: MailSyncWorker | null = null;
+  let shuttingDown = false;
+  let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const appOpts: AppOptions = {
     ...(staticDir ? { staticDir } : {}),
@@ -108,8 +118,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.setup = new SetupService({ sql, tenantId, clock: systemClock });
       appOpts.rules = new RulesService({ sql, tenantId, clock: systemClock });
       appOpts.decode = new DecodeMismatchService({ sql, tenantId, keyring });
-      appOpts.study = new StudyService({ sql, tenantId, studyStart });
-      appOpts.budgets = new BudgetService({ sql, tenantId });
+      const studyService = new StudyService({ sql, tenantId, studyStart });
+      appOpts.study = studyService;
+      appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
       appOpts.auth = new AuthService({
         sql,
         tenantId,
@@ -166,6 +177,102 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           },
         });
         if (env.NAMBOX_INBOUND_MAIL_SYNC === 'true') {
+          const presidioUrl = env.PRESIDIO_URL?.trim();
+          const openrouterModel = env.NAMBOX_OPENROUTER_MODEL?.trim();
+          const budgets = appOpts.budgets as BudgetService;
+          const study = appOpts.study as StudyService;
+          const aiAsker = presidioUrl && openrouterModel
+            ? new AiAsker({
+              sql,
+              tenantId,
+              presidio: new SerializedPresidioClient(new HttpPresidio(presidioUrl)),
+              transport: new HttpOpenRouterTransport({
+                getApiKey: () => secrets.get(tenantId, 'openrouter_api_key'),
+              }),
+              blockLog: new AuditBlockLog({ sql, tenantId }),
+              keyring,
+              // suggestForImportedMail() and BudgetService.drainPausedCalls() atomically enforce
+              // and reserve the governing budget ('study' or 'ordinary') under the DB lock before
+              // calling AiAsker.ask(), so a second post-reservation pause check must not reject
+              // the final allowed call that reaches spent_usd === limit_usd.
+              budgetGate: { check: async () => ({ ok: true }) },
+            })
+            : null;
+          if (!aiAsker) {
+            console.info('NamBox AI background suggestions disabled (set PRESIDIO_URL and NAMBOX_OPENROUTER_MODEL to enable)');
+          }
+          const completedAiVersions = new Set<string>();
+          const hasOpenRouterKey = async () => Boolean((await secrets.get(tenantId, 'openrouter_api_key'))?.trim());
+          let activeDrainPromise: Promise<void> | null = null;
+          const drainQueuedAiCalls = (): Promise<void> => {
+            if (shuttingDown) return Promise.resolve();
+            if (activeDrainPromise) return activeDrainPromise;
+            if (!aiAsker || !openrouterModel || !appOpts.records || !appOpts.rules) return Promise.resolve();
+            const run = (async () => {
+              // Check API key BEFORE drainPausedCalls claims/charges any queued call.
+              if (shuttingDown || !(await hasOpenRouterKey())) return;
+              const recordsApi = appOpts.records as ServerApi;
+              const rulesSvc = appOpts.rules as RulesService;
+              await budgets.drainPausedCalls(async (call) => {
+                if (shuttingDown || !(await hasOpenRouterKey())) {
+                  throw new Error('OpenRouter API key not configured');
+                }
+                let mail;
+                try {
+                  mail = await recordsApi.getRecord(call.mail_id);
+                } catch (err) {
+                  // A deleted mail must not head-of-line block all remaining queued calls forever.
+                  if (err instanceof ApiError && err.code === 'not_found') return;
+                  throw err;
+                }
+                const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '';
+                const toList = Array.isArray(mail.current.fields.to)
+                  ? mail.current.fields.to.filter((x): x is string => typeof x === 'string')
+                  : [];
+                const recipient = toList.length > 0 ? toList.join(', ') : undefined;
+                const subject = typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '';
+                const rulesResult = await rulesSvc.evaluateMail({
+                  mail_id: mail.id,
+                  sender,
+                  ...(recipient ? { recipient } : {}),
+                  subject,
+                });
+                const res = await suggestForImportedMail({
+                  api: recordsApi,
+                  asker: aiAsker,
+                  mail,
+                  rulesResult,
+                  model: call.model || openrouterModel,
+                  study,
+                  budgets,
+                  hasApiKey: hasOpenRouterKey,
+                  skipBudgetReservation: true,
+                  reservedBudget: call.budget,
+                  completedMailVersions: completedAiVersions,
+                  estimatedCostUsd: call.cost_usd,
+                });
+                // If key disappeared mid-drain, throw so drainPausedCalls refunds & re-queues.
+                // Do NOT throw on post-OpenRouter outcomes (malformed_answer, unmatched_code)
+                // or leak_blocked so paid requests are never refunded and retried in a loop.
+                if (res.askResult === null && !(await hasOpenRouterKey())) {
+                  throw new Error('OpenRouter API key removed before dispatch');
+                }
+                if (res.askResult && !res.askResult.ok && res.askResult.reason === 'budget_refused') {
+                  throw new Error(`Deferred AI suggestion refused (${res.askResult.reason})`);
+                }
+              });
+            })()
+              .catch((err) => {
+                const kind = err instanceof Error ? err.name : 'Error';
+                console.error(`NamBox deferred AI queue drain error (${kind})`);
+              })
+              .finally(() => {
+                if (activeDrainPromise === run) activeDrainPromise = null;
+              });
+            activeDrainPromise = run;
+            return run;
+          };
+          drainAiOnShutdown = () => activeDrainPromise ?? Promise.resolve();
           let lastMailSyncErr = '';
           mailSyncWorker = new MailSyncWorker({
             sql,
@@ -182,12 +289,28 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   // Fall back to default destination if setup cannot be read.
                 }
               }
+              const recordsApi = appOpts.records as ServerApi;
               const report = await triageImportedMail({
-                api: appOpts.records as ServerApi,
+                api: recordsApi,
                 rules: appOpts.rules as RulesService,
                 mailIds,
                 attachmentFetcher: createGmailAttachmentFetcher(client),
                 ...(defaultPdfFolder ? { defaultPdfFolder } : {}),
+                ...(aiAsker && openrouterModel
+                  ? {
+                    suggestAi: (mail, rulesResult) => suggestForImportedMail({
+                      api: recordsApi,
+                      asker: aiAsker,
+                      mail,
+                      rulesResult,
+                      model: openrouterModel,
+                      study,
+                      budgets,
+                      hasApiKey: hasOpenRouterKey,
+                      completedMailVersions: completedAiVersions,
+                    }),
+                  }
+                  : {}),
                 onError: (err) => {
                   const kind = err instanceof Error ? err.name : 'Error';
                   console.error(`NamBox post-import triage error (${kind})`);
@@ -198,6 +321,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             onRound: (round) => {
               if (!round.failed && (round.imported?.failed ?? 0) === 0) {
                 lastMailSyncErr = '';
+              }
+              if (!shuttingDown) {
+                void drainQueuedAiCalls();
               }
             },
             onError: (err) => {
@@ -227,18 +353,24 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     mailWorker?.start();
     mailSyncWorker?.start();
   } catch (err) {
+    shuttingDown = true;
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
+    await drainAiOnShutdown().catch(() => {});
     if (sql) await sql.end({ timeout: 5 }).catch(() => {});
     throw err;
   }
 
   const closeAll = async () => {
+    shuttingDown = true;
     try {
       await Promise.allSettled([
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
         mailWorker ? mailWorker.stop() : Promise.resolve(),
       ]);
+      // Await any in-flight AI queue drain AFTER workers have stopped so no new drain
+      // can start from onRound() while sql.end() is closing the pool.
+      await drainAiOnShutdown().catch(() => {});
     } finally {
       try {
         await running.close();

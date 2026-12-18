@@ -1042,6 +1042,7 @@ export class ServerApi implements NamBoxApi {
   getBudgets = notBuilt; changeBudgetLimit = notBuilt; answerBudgetQuestion = notBuilt;
   getSetup = notBuilt; submitSetup = notBuilt; finishSetup = notBuilt;
   listDevices = notBuilt; revokeDevice = notBuilt;
+  syncMail = notBuilt;
 }
 
 async function notBuilt(): Promise<never> {

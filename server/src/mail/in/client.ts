@@ -144,7 +144,13 @@ class ImapFlowClient implements MailClient {
     });
     return {
       state: { uidValidity: box.uidValidity.toString(), uidNext: box.uidNext },
-      unreadUids: () => uids({ seen: false }),
+      unreadUids: async () => {
+        const found = await client.search({ seen: false }, { uid: true });
+        if (found === false) {
+          throw new Error('IMAP unread search was refused');
+        }
+        return [...(found ?? [])].sort((a, b) => a - b);
+      },
       // "N:*" always returns the newest mail, even when its UID is below N.
       uidsFrom: async (from) => (await uids({ uid: `${from}:*` })).filter((u) => u >= from),
       uidsSince: (day) => uids({ since: day }),
@@ -185,22 +191,33 @@ class ImapFlowClient implements MailClient {
     if (signal?.aborted) return false;
     const lock = await this.client.getMailboxLock(folder, { readOnly: true });
     let idleRunning = false;
+    let closed = false;
     try {
       if (signal?.aborted) return false;
-      return await new Promise<boolean>((resolve) => {
+      return await new Promise<boolean>((resolve, reject) => {
         let settled = false;
-        const done = (news: boolean) => {
-          if (settled) return;
-          settled = true;
+        const cleanup = () => {
           clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
           for (const e of EVENTS) this.client.off(e, onNews);
           this.client.off('close', onClose);
+        };
+        const done = (news: boolean) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           resolve(news);
         };
         const onNews = () => done(true);
         const onAbort = () => done(false);
-        const onClose = () => done(false);
+        const onClose = () => {
+          closed = true;
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (signal?.aborted) resolve(false);
+          else reject(new ImapConnectionClosedError());
+        };
         const timer = setTimeout(() => done(false), ms);
         signal?.addEventListener('abort', onAbort, { once: true });
         for (const e of EVENTS) this.client.on(e, onNews);
@@ -212,7 +229,7 @@ class ImapFlowClient implements MailClient {
         );
       });
     } finally {
-      if (idleRunning) {
+      if (idleRunning && !closed) {
         let noopTimer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           this.client.noop().catch(() => undefined),
@@ -226,6 +243,13 @@ class ImapFlowClient implements MailClient {
 
   async logout(): Promise<void> {
     await this.client.logout();
+  }
+}
+
+export class ImapConnectionClosedError extends Error {
+  constructor() {
+    super('IMAP connection closed');
+    this.name = 'ImapConnectionClosedError';
   }
 }
 

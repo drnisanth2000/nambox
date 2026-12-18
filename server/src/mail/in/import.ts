@@ -37,6 +37,8 @@ export interface MailImporterOptions {
   /** Mails fetched per round trip. */
   batchSize?: number;
   now?: () => Date;
+  /** Optional callback invoked after a new ordinary (non-held) mail record commits. */
+  onImportedRecord?: (recordId: string) => void;
 }
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -91,12 +93,12 @@ export class MailImporter {
   }
 
   /** Step one: every mail still unread in Gmail. Does not advance the new-mail checkpoint. */
-  async importUnread(): Promise<ImportReport> {
-    return this.run((folder) => folder.unreadUids());
+  async importUnread(signal?: AbortSignal): Promise<ImportReport> {
+    return this.run((folder) => folder.unreadUids(), undefined, signal);
   }
 
   /** Step two, and every run after: mail that arrived since the last completed scan. */
-  async importNew(): Promise<ImportReport> {
+  async importNew(signal?: AbortSignal): Promise<ImportReport> {
     let previousCheckpoint: number | null = null;
     let folderState: FolderState | null = null;
     let safeCheckpoint: number | null = null;
@@ -119,9 +121,10 @@ export class MailImporter {
         if (ok) safeCheckpoint = uid;
         else sawFailure = true;
       },
+      signal,
     );
 
-    if (folderState && safeCheckpoint !== null && safeCheckpoint !== previousCheckpoint) {
+    if (!signal?.aborted && folderState && safeCheckpoint !== null && safeCheckpoint !== previousCheckpoint) {
       await this.saveCheckpoint(folderState, safeCheckpoint);
     }
     return report;
@@ -130,15 +133,19 @@ export class MailImporter {
   private async run(
     pick: (folder: Awaited<ReturnType<MailClient['openReadOnly']>>) => Promise<number[]>,
     onUid?: (uid: number, ok: boolean) => void,
+    signal?: AbortSignal,
   ) {
     const report: ImportReport = { imported: 0, alreadyHad: 0, held: 0, failed: 0 };
+    if (signal?.aborted) return report;
     const folder = await this.o.client.openReadOnly(this.folder);
     try {
       const uids = await pick(folder);
       for (let i = 0; i < uids.length; i += this.batchSize) {
+        if (signal?.aborted) break;
         const batch = uids.slice(i, i + this.batchSize);
         const fetchedUids = new Set<number>();
         for await (const fetched of folder.fetch(batch)) {
+          if (signal?.aborted) break;
           fetchedUids.add(fetched.uid);
           const at: Location = { folder: this.folder, uid: fetched.uid, uid_validity: folder.state.uidValidity };
           try {
@@ -149,6 +156,7 @@ export class MailImporter {
             onUid?.(fetched.uid, false);
           }
         }
+        if (signal?.aborted) break;
         for (const uid of batch) {
           if (!fetchedUids.has(uid)) {
             report.failed += 1; // gone from Gmail between search and fetch
@@ -171,13 +179,27 @@ export class MailImporter {
       verdict = 'unsure';
     }
     const held = verdict !== 'ordinary';
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    const outcome = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       // Two imports of one mail at once would both see it missing; one waits for the other.
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${this.o.tenantId + mail.messageKey}, 0))`;
       const existing = await this.findExisting(tx, mail.messageKey);
       if (existing) {
-        const prev = existing.fields.gmail as { folder?: string; uid?: number; uid_validity?: string } | undefined;
-        if (!prev || prev.folder !== at.folder || prev.uid !== at.uid || prev.uid_validity !== at.uid_validity) {
+        const prev = existing.fields.gmail as {
+          folder?: string;
+          uid?: number;
+          uid_validity?: string;
+          gmail_id?: string | null;
+        } | undefined;
+        // Only relocate when the same Gmail message moved (matching gmail_id) and is ordinary;
+        // a different Gmail message reusing a Message-ID must never overwrite the stored location.
+        const sameGmailMessage = Boolean(
+          prev?.gmail_id && fetched.gmailId && prev.gmail_id === fetched.gmailId,
+        );
+        if (
+          !held
+          && sameGmailMessage
+          && (prev!.folder !== at.folder || prev!.uid !== at.uid || prev!.uid_validity !== at.uid_validity)
+        ) {
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
@@ -192,17 +214,27 @@ export class MailImporter {
             action: 'mail.relocate',
           });
         }
-        return 'alreadyHad' as const;
+        return { kind: 'alreadyHad' as const, recordId: null };
       }
-      await createRecord(tx, this.o.tenantId, {
+      const created = await createRecord(tx, this.o.tenantId, {
         kind: 'mail',
         content: held ? heldContent(mail, at, fetched, verdict) : mailContent(mail, at, fetched),
         actor: IMPORTER,
         source: 'import',
         action: 'mail.import',
       });
-      return held ? ('held' as const) : ('imported' as const);
+      return held
+        ? { kind: 'held' as const, recordId: null }
+        : { kind: 'imported' as const, recordId: created.recordId };
     });
+    if (outcome.kind === 'imported' && outcome.recordId) {
+      try {
+        this.o.onImportedRecord?.(outcome.recordId);
+      } catch {
+        // Never fail an already-committed import if an observer callback throws.
+      }
+    }
+    return outcome.kind;
   }
 
   private async findExisting(tx: TransactionSql, messageKey: string): Promise<ExistingMail | null> {

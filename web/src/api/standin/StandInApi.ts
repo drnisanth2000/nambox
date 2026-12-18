@@ -893,6 +893,10 @@ export class StandInApi implements NamBoxApi {
       return { version, label_actions: labelActions };
     });
   }
+
+  async syncMail(): Promise<import('../contract').MailSyncResult> {
+    return { imported: 0, already_had: 0, held: 0, failed: 0, changed: 0 };
+  }
 }
 
 function sameChoice(a: MailChoice, b: MailChoice): boolean {

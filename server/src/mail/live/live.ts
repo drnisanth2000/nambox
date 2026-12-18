@@ -1,6 +1,6 @@
 // B2, live mail (design §3): new mail is picked up within about a minute. With IMAP IDLE, Gmail says
 // when something changed and NamBox looks at once; without it, NamBox looks every `pollMs`.
-import type { MailClient } from '../in/client.js';
+import { ImapConnectionClosedError, type MailClient } from '../in/client.js';
 import type { ImportReport, MailImporter } from '../in/import.js';
 import type { GmailSync, SyncReport } from './sync.js';
 
@@ -13,8 +13,8 @@ export interface LiveMailOptions {
   idle?: boolean;
   /** How often to look without news; also the longest IDLE wait. */
   pollMs?: number;
-  /** Told after each round; never given mail content. */
-  onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => void;
+  /** Told after each round; never given mail content. May be async and is awaited before IDLE/next round. */
+  onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => Promise<void> | void;
 }
 
 export class LiveMail {
@@ -30,17 +30,20 @@ export class LiveMail {
   }
 
   /** One round: new mail first, then changes made in Gmail. */
-  async round(): Promise<{ imported: ImportReport; synced: SyncReport }> {
-    const imported = await this.o.importer.importNew();
+  async round(signal?: AbortSignal): Promise<{ imported: ImportReport; synced: SyncReport }> {
+    const imported = await this.o.importer.importNew(signal);
+    if (signal?.aborted) {
+      return { imported, synced: { changed: 0, echoes: 0, conflicts: 0 } };
+    }
     const synced = await this.o.sync.run();
     return { imported, synced };
   }
 
   /** Runs until the signal aborts. A failed round is reported and the next one still runs. */
   async run(signal: AbortSignal): Promise<void> {
-    const notify = (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => {
+    const notify = async (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => {
       try {
-        this.o.onRound?.(round);
+        await this.o.onRound?.(round);
       } catch {
         // Reporting errors must never stop the live mail loop.
       }
@@ -48,16 +51,28 @@ export class LiveMail {
     while (!signal.aborted) {
       let failed = false;
       try {
-        const result = await this.round();
-        notify({ ...result, failed: false });
+        const result = await this.round(signal);
+        if (signal.aborted) break;
+        await notify({ ...result, failed: false });
       } catch {
         failed = true;
-        notify({ failed: true }); // no detail: an error here may quote a mail
+        await notify({ failed: true }); // no detail: an error here may quote a mail
       }
       if (signal.aborted) break;
       if (this.o.idle && !failed) {
         const started = Date.now();
-        const waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal).catch(() => false);
+        let waited = false;
+        try {
+          waited = await this.o.client.waitForNews(this.folder, this.pollMs, signal);
+        } catch (err) {
+          if (err instanceof ImapConnectionClosedError) {
+            await notify({ failed: true });
+            if (signal.aborted) break;
+            await sleep(this.pollMs, signal);
+            continue;
+          }
+          waited = false;
+        }
         const elapsed = Date.now() - started;
         if (!waited && !signal.aborted && elapsed < Math.floor(this.pollMs / 2)) {
           await sleep(Math.max(0, this.pollMs - elapsed), signal);

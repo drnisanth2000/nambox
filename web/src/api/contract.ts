@@ -134,6 +134,17 @@ export interface Device { id: string; name: string; paired_at: string; last_seen
 /** The owner's tag click: the tag commits at once, the Gmail label waits for approval (design §2). */
 export interface TagClickResult { version: Version; label_actions: ActionProposal[] }
 
+/** Summary returned by an on-demand inbound Gmail sync (Inbox Refresh button). */
+export interface MailSyncResult {
+  imported: number;
+  already_had: number;
+  held: number;
+  failed: number;
+  changed: number;
+  conflicts?: number;
+  triage_failed?: number;
+}
+
 export const API_METHODS = [
   'getAccount', 'getRegistry', 'queryRecords', 'getRecord', 'getVersions', 'getVersion',
   'listProposals', 'createProposal', 'approveProposal', 'refuseProposal', 'editRecord',
@@ -145,7 +156,7 @@ export const API_METHODS = [
   'getBudgets', 'changeBudgetLimit', 'answerBudgetQuestion',
   'getSetup', 'submitSetup', 'finishSetup',
   'listDevices', 'revokeDevice',
-  'tagMail',
+  'tagMail', 'syncMail',
 ] as const;
 
 /** The methods that change something. A client refreshes what it shows after any of them succeeds. */
@@ -154,6 +165,7 @@ export const WRITE_METHODS = [
   'createActionProposal', 'approveAction', 'refuseAction', 'setKillSwitch',
   'createRule', 'editRule', 'removeRule', 'decideStudyMail', 'resolveDecodeMismatch',
   'changeBudgetLimit', 'answerBudgetQuestion', 'submitSetup', 'finishSetup', 'revokeDevice', 'tagMail',
+  'syncMail',
 ] as const satisfies readonly (typeof API_METHODS)[number][];
 
 /** Which proposals a list returns: those still waiting for the owner, or every state. */
@@ -211,6 +223,8 @@ export interface NamBoxApi {
    *  same click when the kill switch is off, left pending ("waiting: kill switch") when it is on. */
   tagMail(recordId: string, baseVersionId: string, baseContentHash: string, tags: string[],
     idempotencyKey: string): Promise<TagClickResult>;
+  /** Pulls the latest unread/new mail and Gmail-side changes on demand (Inbox Refresh button). */
+  syncMail(): Promise<MailSyncResult>;
 }
 
 // Compile-time check, both ways: API_METHODS and the interface must name the same methods.

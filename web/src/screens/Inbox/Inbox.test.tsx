@@ -169,6 +169,54 @@ describe('Inbox', () => {
     view('All workspaces')
     expect(listed()).toHaveLength(3)
   })
+
+  it('refreshes the inbox on demand when Refresh is clicked', async () => {
+    let syncCalls = 0
+    let synced = false
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'syncMail') {
+            return async () => {
+              syncCalls += 1
+              synced = true
+              return { imported: 1, already_had: 1, held: 0, failed: 0, changed: 1 }
+            }
+          }
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              const page = await target.queryRecords(q)
+              if (!synced || page.rows.length === 0) return page
+              const template = page.rows[0]!
+              return {
+                ...page,
+                rows: [
+                  ...page.rows,
+                  {
+                    ...template,
+                    id: 'mail-synced-new',
+                    current: {
+                      ...template.current,
+                      id: 'ver-synced-new',
+                      fields: { ...template.current.fields, title: 'Newly synced receipt' },
+                    },
+                  },
+                ],
+              }
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+    const btn = screen.getByRole('button', { name: 'Refresh' })
+    fireEvent.click(btn)
+    const status = await screen.findByRole('status')
+    expect(status.textContent).toBe('Synced: 1 new, 1 updated.')
+    expect(await screen.findByText('Newly synced receipt')).toBeTruthy()
+    expect(syncCalls).toBe(1)
+  })
 })
 
 describe('loadMail', () => {

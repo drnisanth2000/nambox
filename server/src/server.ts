@@ -9,9 +9,11 @@ import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
-import { fetchGmailAttachment } from './mail/in/index.js';
+import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
+import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
+import { createGmailAttachmentFetcher } from './pdf/index.js';
 import { ServerApi } from './records/ServerApi.js';
 import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
@@ -65,6 +67,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
+  let mailSyncWorker: MailSyncWorker | null = null;
   let running;
   const appOpts: AppOptions = {
     ...(staticDir ? { staticDir } : {}),
@@ -162,6 +165,54 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             }
           },
         });
+        if (env.NAMBOX_INBOUND_MAIL_SYNC === 'true') {
+          let lastMailSyncErr = '';
+          mailSyncWorker = new MailSyncWorker({
+            sql,
+            tenantId,
+            connectClient: () => connectGmail(login),
+            onImported: async (_report, client, mailIds) => {
+              if (!appOpts.records || !appOpts.rules || mailIds.length === 0) return;
+              let defaultPdfFolder: string | undefined;
+              if (appOpts.setup) {
+                try {
+                  const setupState = await appOpts.setup.getSetup();
+                  defaultPdfFolder = setupState.pdf_folders[0]?.path;
+                } catch {
+                  // Fall back to default destination if setup cannot be read.
+                }
+              }
+              const report = await triageImportedMail({
+                api: appOpts.records as ServerApi,
+                rules: appOpts.rules as RulesService,
+                mailIds,
+                attachmentFetcher: createGmailAttachmentFetcher(client),
+                ...(defaultPdfFolder ? { defaultPdfFolder } : {}),
+                onError: (err) => {
+                  const kind = err instanceof Error ? err.name : 'Error';
+                  console.error(`NamBox post-import triage error (${kind})`);
+                },
+              });
+              return { failed: report.failed, failedIds: report.failedIds };
+            },
+            onRound: (round) => {
+              if (!round.failed && (round.imported?.failed ?? 0) === 0) {
+                lastMailSyncErr = '';
+              }
+            },
+            onError: (err) => {
+              const kind = err instanceof Error ? err.name : 'Error';
+              if (kind !== lastMailSyncErr) {
+                lastMailSyncErr = kind;
+                console.error(`NamBox inbound mail sync error (${kind}); will retry automatically`);
+              }
+            },
+          });
+          const activeSyncWorker = mailSyncWorker;
+          appOpts.syncMail = () => activeSyncWorker.syncNow();
+        } else {
+          console.info('NamBox inbound mail sync disabled (set NAMBOX_INBOUND_MAIL_SYNC=true to enable)');
+        }
       } else {
         console.info('NamBox mail worker disabled (NAMBOX_GMAIL_ADDRESS not set)');
       }
@@ -174,7 +225,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       ...(allowedHosts ? { allowedHosts } : {}),
     });
     mailWorker?.start();
+    mailSyncWorker?.start();
   } catch (err) {
+    if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     if (sql) await sql.end({ timeout: 5 }).catch(() => {});
     throw err;
@@ -182,7 +235,10 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
   const closeAll = async () => {
     try {
-      if (mailWorker) await mailWorker.stop();
+      await Promise.allSettled([
+        mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
+        mailWorker ? mailWorker.stop() : Promise.resolve(),
+      ]);
     } finally {
       try {
         await running.close();

@@ -353,4 +353,8 @@ export class HttpApi implements NamBoxApi {
       idempotencyKey,
     );
   }
+
+  syncMail(): Promise<import('../contract').MailSyncResult> {
+    return this._request('POST', '/mail/sync', {});
+  }
 }

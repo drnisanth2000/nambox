@@ -83,12 +83,12 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
 3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
 
 ### 4d. Isolated Oracle VM staging preview (`V2-23`)
-Draft PRs are previewed against the isolated `staging` profile (separate volume, network, and 100% synthetic data — never production). Cloud agents do not deploy directly; the owner runs:
+Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). After running role/migration/tenant bootstrap (`npm --prefix server run db:bootstrap` against `nambox_staging`), cloud agents do not deploy directly; the owner runs:
 
 ```bash
-docker compose --env-file deploy/.env.staging -f deploy/compose.yml --profile staging up -d --build postgres_staging nambox_staging \
-  && docker compose --env-file deploy/.env.staging -f deploy/compose.yml --profile staging exec -T nambox_staging \
-    env NAMBOX_STAGING=true node dist/server/scripts/seed-staging.js
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --build \
+  && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml exec -T nambox_staging \
+    env NAMBOX_STAGING=true node server/dist/server/scripts/seed-staging.js
 ```
 
 ---

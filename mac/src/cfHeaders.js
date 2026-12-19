@@ -7,7 +7,9 @@
  * `appUrl.origin`, and both Client ID and Secret are present.
  *
  * @param {{
- *   appUrl: URL,
+ *   appUrl?: URL,
+ *   getAppOrigin?: () => string | null,
+ *   getMainWebContentsId?: () => number | null,
  *   getCredentials: () => {
  *     serverOrigin: string | null,
  *     cfClientId: string | null,
@@ -16,17 +18,34 @@
  * }} opts
  */
 export function buildCloudflareHeaderInjector(opts) {
-  const expectedOrigin = opts.appUrl.origin;
+  const resolveOrigin = opts.getAppOrigin ?? (() => opts.appUrl?.origin ?? null);
 
   /**
-   * @param {{ url?: string, requestHeaders?: Record<string, string> }} details
+   * @param {{ url?: string, webContentsId?: number, requestHeaders?: Record<string, string> }} details
    * @param {(response: { requestHeaders: Record<string, string> }) => void} callback
    */
   return function onBeforeSendHeaders(details, callback) {
     const requestHeaders = { ...(details?.requestHeaders ?? {}) };
+    // Always strip any pre-existing CF Access headers first so redirects or third-party
+    // requests can never carry stale or leaked Service Token credentials.
+    for (const key of Object.keys(requestHeaders)) {
+      const lower = key.toLowerCase();
+      if (lower === 'cf-access-client-id' || lower === 'cf-access-client-secret') {
+        delete requestHeaders[key];
+      }
+    }
+
+    const expectedWcId = opts.getMainWebContentsId?.() ?? null;
+    if (expectedWcId !== null && details?.webContentsId !== expectedWcId) {
+      callback({ requestHeaders });
+      return;
+    }
+
+    const expectedOrigin = resolveOrigin();
     const creds = opts.getCredentials();
     if (
-      !creds
+      !expectedOrigin
+      || !creds
       || !creds.serverOrigin
       || creds.serverOrigin !== expectedOrigin
       || !creds.cfClientId
@@ -37,26 +56,19 @@ export function buildCloudflareHeaderInjector(opts) {
       return;
     }
 
-    let requestOrigin = '';
+    let parsed;
     try {
-      requestOrigin = new URL(details.url).origin;
+      parsed = new URL(details.url);
     } catch {
       callback({ requestHeaders });
       return;
     }
 
-    if (requestOrigin !== expectedOrigin) {
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.origin !== expectedOrigin) {
       callback({ requestHeaders });
       return;
     }
 
-    // Remove any case-variant header first so stale values are never sent alongside Keychain tokens.
-    for (const key of Object.keys(requestHeaders)) {
-      const lower = key.toLowerCase();
-      if (lower === 'cf-access-client-id' || lower === 'cf-access-client-secret') {
-        delete requestHeaders[key];
-      }
-    }
     requestHeaders['CF-Access-Client-Id'] = creds.cfClientId;
     requestHeaders['CF-Access-Client-Secret'] = creds.cfClientSecret;
     callback({ requestHeaders });

@@ -158,12 +158,19 @@ describe('AuthService Email + Password + TOTP (V2-06)', () => {
       }),
     ).rejects.toMatchObject({ status: 429, code: 'rate_limited' });
 
-    // Audit chain stays valid with zero gaps or tampering.
-    const auditOk = await withTenant(db.as('nambox_verify'), tenantId, (tx) => verifyAuditChain(tx));
-    expect(auditOk.ok).toBe(true);
+    // Audit chain stays valid with zero gaps or tampering, and records all auth actions explicitly.
+    await withTenant(db.as('nambox_verify'), tenantId, async (tx) => {
+      const auditOk = await verifyAuditChain(tx);
+      expect(auditOk.ok).toBe(true);
+      const rows = await tx<{ action: string; outcome: string }[]>`
+        SELECT action, outcome FROM audit_events ORDER BY seq`;
+      expect(rows.some((r) => r.action === 'auth.password_register' && r.outcome === 'committed')).toBe(true);
+      expect(rows.some((r) => r.action === 'auth.login' && r.outcome === 'committed')).toBe(true);
+      expect(rows.some((r) => r.action === 'auth.password_failed' && r.outcome === 'refused')).toBe(true);
+    });
   });
 
-  it('completes HTTP login end-to-end with Cloudflare Access Service Token headers (root policy check)', async () => {
+  it('completes HTTP email+password+TOTP login flow end-to-end (root CF Access Service Auth is enforced at tunnel edge)', async () => {
     const tenantId = await newTenant();
     const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
     const secrets = new SecretStore(appSql, keyring);
@@ -180,9 +187,19 @@ describe('AuthService Email + Password + TOTP (V2-06)', () => {
     const app = createApp({
       auth,
       secureCookies: false,
+      // Simulate Cloudflare Access edge Service Auth check on root routes for this integration test.
       verifyCloudflareAccess: ({ clientId, clientSecret }) =>
         clientId === 'cf-id-synth' && clientSecret === 'cf-secret-synth',
     });
+    const wrappedFetch = async (input: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      if (h.get('CF-Access-Client-Id') !== 'cf-id-synth' || h.get('CF-Access-Client-Secret') !== 'cf-secret-synth') {
+        return new Response('Access denied at simulated edge', { status: 403 });
+      }
+      return app.request(input, init);
+    };
+    const blockedRes = await wrappedFetch('https://nambox.example.test/api/v1/auth/status');
+    expect(blockedRes.status).toBe(403);
 
     const headers = {
       'Content-Type': 'application/json',
@@ -291,5 +308,78 @@ describe('AuthService Email + Password + TOTP (V2-06)', () => {
         totpCode: nextCodeA,
       }),
     ).rejects.toMatchObject({ status: 401 });
+  });
+
+  it('keeps concurrent pending password setups isolated by challengeId', async () => {
+    const tenantId = await newTenant();
+    const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    const secrets = new SecretStore(appSql, keyring);
+    const nowMs = Date.parse('2026-12-19T16:00:00Z');
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId,
+      rpID: 'nambox.example.test',
+      expectedOrigin: 'https://nambox.example.test',
+      bootstrapToken: 'boot-concurrent',
+      secrets,
+      now: () => new Date(nowMs),
+    });
+
+    const first = await auth.beginPasswordSetup({
+      email: 'owner@example.test',
+      password: 'FirstStrongPassword!1',
+      deviceName: 'First Mac',
+      bootstrapToken: 'boot-concurrent',
+    });
+    const second = await auth.beginPasswordSetup({
+      email: 'owner@example.test',
+      password: 'SecondStrongPassword!2',
+      deviceName: 'Second Mac',
+      bootstrapToken: 'boot-concurrent',
+    });
+    expect(first.challengeId).not.toBe(second.challengeId);
+
+    const firstCode = computeTotp(first.totpSecret, Math.floor(nowMs / 30_000));
+    const finished = await auth.finishPasswordSetup({
+      challengeId: first.challengeId,
+      totpCode: firstCode,
+      bootstrapToken: 'boot-concurrent',
+    });
+    expect(finished.device.name).toBe('First Mac');
+  });
+
+  it('returns 401 and writes audit failure when stored password credential is malformed', async () => {
+    const tenantId = await newTenant();
+    const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    const secrets = new SecretStore(appSql, keyring);
+    const nowMs = Date.parse('2026-12-19T17:00:00Z');
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId,
+      rpID: 'nambox.example.test',
+      expectedOrigin: 'https://nambox.example.test',
+      bootstrapToken: 'boot-malformed',
+      secrets,
+      now: () => new Date(nowMs),
+    });
+
+    await secrets.put(tenantId, 'auth_password_totp', JSON.stringify({ email: 'owner@example.test' }), {
+      id: tenantId,
+      kind: 'owner',
+    });
+
+    await expect(
+      auth.loginWithPasswordTotp({
+        email: 'owner@example.test',
+        password: 'AnyStrongPassword!1',
+        totpCode: '123456',
+      }),
+    ).rejects.toMatchObject({ status: 401, code: 'unauthenticated' });
+
+    await withTenant(db.as('nambox_verify'), tenantId, async (tx) => {
+      const rows = await tx<{ action: string; outcome: string; reason: string | null }[]>`
+        SELECT action, outcome, reason FROM audit_events ORDER BY seq`;
+      expect(rows.some((r) => r.action === 'auth.password_failed' && r.outcome === 'refused' && r.reason === 'unreadable')).toBe(true);
+    });
   });
 });

@@ -30,7 +30,6 @@ const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_RATE_LIMIT_BUCKETS = 256;
 const PASSWORD_CRED_PREFIX = 'password-totp:';
 const PASSWORD_SECRET_NAME = 'auth_password_totp';
-const PASSWORD_PENDING_SECRET_NAME = 'auth_password_totp_pending';
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DEVICE_NAME_LEN = 120;
@@ -95,7 +94,12 @@ export interface AuthStatus {
   authenticated: boolean;
   has_passkeys: boolean;
   has_password_auth: boolean;
+  has_credentials: boolean;
   session: AuthSession | null;
+}
+
+function pendingSecretName(challengeId: string): string {
+  return `auth_pw_pending_${challengeId.replaceAll('-', '').toLowerCase()}`;
 }
 
 interface PasskeyRow {
@@ -246,18 +250,21 @@ export class AuthService {
    */
   async getStatus(rawToken: string | null): Promise<AuthStatus> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      const [counts] = await tx<{ passkeys: number; passwords: number }[]>`
+      const [counts] = await tx<{ passkeys: number; passwords: number; total: number }[]>`
         SELECT
           count(*) FILTER (WHERE credential_id NOT LIKE ${`${PASSWORD_CRED_PREFIX}%`})::int AS passkeys,
-          count(*) FILTER (WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`} AND revoked_at IS NULL)::int AS passwords
+          count(*) FILTER (WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`} AND revoked_at IS NULL)::int AS passwords,
+          count(*)::int AS total
         FROM auth_passkeys`;
       const hasPasskeys = (counts?.passkeys ?? 0) > 0;
       const hasPasswordAuth = (counts?.passwords ?? 0) > 0;
+      const hasCredentials = (counts?.total ?? 0) > 0;
       const session = rawToken ? await this._verifySessionTx(tx, rawToken) : null;
       return {
         authenticated: session !== null,
         has_passkeys: hasPasskeys,
         has_password_auth: hasPasswordAuth,
+        has_credentials: hasCredentials,
         session,
       };
     });
@@ -751,37 +758,66 @@ export class AuthService {
     return createHash('sha256').update(`${this.o.tenantId}:${email.toLowerCase()}`, 'utf8').digest('hex');
   }
 
+  private readonly activeScryptCount = { value: 0 };
+
   private _pruneRateLimits(nowMs: number): void {
     for (const [k, v] of this.rateLimitBuckets) {
       if (v.resetAtMs <= nowMs) this.rateLimitBuckets.delete(k);
     }
-    while (this.rateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
-      const oldestKey = this.rateLimitBuckets.keys().next().value;
-      if (!oldestKey) break;
-      this.rateLimitBuckets.delete(oldestKey);
+    if (this.rateLimitBuckets.size < MAX_RATE_LIMIT_BUCKETS) return;
+    // Never evict an actively locked-out bucket during FIFO pruning (prevents dummy-email bypass).
+    for (const [k, v] of this.rateLimitBuckets) {
+      if (k === '__global__') continue;
+      if (v.failures < this.maxFailedPasswordAttempts) {
+        this.rateLimitBuckets.delete(k);
+        if (this.rateLimitBuckets.size < MAX_RATE_LIMIT_BUCKETS) return;
+      }
     }
   }
 
   private _assertNotRateLimited(key: string, nowMs: number): void {
-    const bucket = this.rateLimitBuckets.get(key);
-    if (!bucket) return;
-    if (bucket.resetAtMs <= nowMs) {
-      this.rateLimitBuckets.delete(key);
-      return;
-    }
-    if (bucket.failures >= this.maxFailedPasswordAttempts) {
-      throw new AuthError(429, 'rate_limited', 'Too many failed sign-in attempts; wait before trying again');
+    for (const k of ['__global__', key]) {
+      const bucket = this.rateLimitBuckets.get(k);
+      if (!bucket) continue;
+      if (bucket.resetAtMs <= nowMs) {
+        this.rateLimitBuckets.delete(k);
+        continue;
+      }
+      const limit = k === '__global__'
+        ? Math.max(this.maxFailedPasswordAttempts * 3, 15)
+        : this.maxFailedPasswordAttempts;
+      if (bucket.failures >= limit) {
+        throw new AuthError(429, 'rate_limited', 'Too many failed sign-in attempts; wait before trying again');
+      }
     }
   }
 
-  private _recordPasswordFailure(key: string, nowMs: number): void {
+  private _bumpBucket(key: string, nowMs: number): void {
     const existing = this.rateLimitBuckets.get(key);
     if (!existing || existing.resetAtMs <= nowMs) {
       this._pruneRateLimits(nowMs);
+      if (this.rateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS && key !== '__global__' && !this.rateLimitBuckets.has(key)) {
+        // Table saturated with locked-out entries; fail closed under global limit.
+        return;
+      }
       this.rateLimitBuckets.set(key, { failures: 1, resetAtMs: nowMs + this.rateLimitWindowMs });
       return;
     }
     existing.failures += 1;
+  }
+
+  private _recordPasswordFailure(key: string, nowMs: number): void {
+    this._bumpBucket(key, nowMs);
+    this._bumpBucket('__global__', nowMs);
+  }
+
+  private _refundPasswordAttempt(key: string): void {
+    for (const k of [key, '__global__']) {
+      const bucket = this.rateLimitBuckets.get(k);
+      if (!bucket) continue;
+      bucket.failures -= 1;
+      if (bucket.failures <= 0) this.rateLimitBuckets.delete(k);
+    }
   }
 
   /**
@@ -805,6 +841,9 @@ export class AuthService {
     if (pwErr) {
       throw new AuthError(400, 'invalid_params', pwErr);
     }
+    if (this.activeScryptCount.value >= 4) {
+      throw new AuthError(429, 'rate_limited', 'Too many sign-in checks running at once; try again in a moment');
+    }
     const deviceName = cleanDeviceName(opts.deviceName ?? 'NamBox Desktop');
     const now = this.now();
 
@@ -826,7 +865,13 @@ export class AuthService {
       return { challengeId: id, expiresAt: new Date(now.getTime() + this.challengeTtlMs).toISOString() };
     });
 
-    const passwordHash = await hashPassword(opts.password);
+    this.activeScryptCount.value += 1;
+    let passwordHash: string;
+    try {
+      passwordHash = await hashPassword(opts.password);
+    } finally {
+      this.activeScryptCount.value -= 1;
+    }
     const totpSecret = generateTotpSecret();
     const pending: PendingPasswordSetup = {
       challengeId,
@@ -836,7 +881,7 @@ export class AuthService {
       deviceName,
       expiresAt,
     };
-    await secrets.put(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, JSON.stringify(pending), {
+    await secrets.put(this.o.tenantId, pendingSecretName(challengeId), JSON.stringify(pending), {
       id: this.o.tenantId,
       kind: 'owner',
     });
@@ -851,8 +896,8 @@ export class AuthService {
 
   /**
    * Completes Email + Password + Authenticator TOTP enrollment by verifying the first 6-digit
-   * code, sealing the credential in SecretStore, creating its logical device row, and issuing a
-   * 30-day session.
+   * code, sealing the credential in SecretStore atomically inside the same locked DB transaction
+   * as the logical device row, and issuing a 30-day session.
    */
   async finishPasswordSetup(opts: {
     challengeId: string;
@@ -865,13 +910,14 @@ export class AuthService {
       throw new AuthError(400, 'invalid_params', 'Invalid setup challenge');
     }
     const now = this.now();
+    const pendingName = pendingSecretName(opts.challengeId);
 
     // Burn challenge atomically before reading/verifying pending secret.
     await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
       const [countRow] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM auth_passkeys`;
       const verifiedSession = opts.rawSessionToken
-        ? await this._verifySessionTx(tx, opts.rawSessionToken)
+        ? await this._verifySessionTx(tx, opts.rawSessionToken, true)
         : null;
       if ((countRow?.n ?? 0) > 0) {
         if (!verifiedSession) {
@@ -893,7 +939,7 @@ export class AuthService {
       }
     });
 
-    const pendingRaw = await secrets.get(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME);
+    const pendingRaw = await secrets.get(this.o.tenantId, pendingName);
     if (!pendingRaw) {
       throw new AuthError(400, 'invalid_params', 'No pending password setup found');
     }
@@ -901,16 +947,17 @@ export class AuthService {
     try {
       pending = JSON.parse(pendingRaw) as PendingPasswordSetup;
     } catch {
+      await secrets.remove(this.o.tenantId, pendingName, { id: this.o.tenantId, kind: 'owner' });
       throw new AuthError(400, 'invalid_params', 'Pending password setup could not be read');
     }
     if (pending.challengeId !== opts.challengeId || Date.parse(pending.expiresAt) <= now.getTime()) {
-      await secrets.remove(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, { id: this.o.tenantId, kind: 'owner' });
+      await secrets.remove(this.o.tenantId, pendingName, { id: this.o.tenantId, kind: 'owner' });
       throw new AuthError(400, 'invalid_params', 'Setup challenge has expired');
     }
 
     const matchedStep = verifyTotp(pending.totpSecret, opts.totpCode, now.getTime());
     if (matchedStep === null) {
-      await secrets.remove(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, { id: this.o.tenantId, kind: 'owner' });
+      await secrets.remove(this.o.tenantId, pendingName, { id: this.o.tenantId, kind: 'owner' });
       throw new AuthError(400, 'invalid_params', 'The 6-digit authenticator code did not match');
     }
 
@@ -922,85 +969,75 @@ export class AuthService {
       deviceId,
     };
 
-    // Write the sealed credential BEFORE creating the logical auth_passkeys row (and remove it
-    // on DB failure) so an active row can never exist without its matching sealed secret.
-    const previousRaw = await secrets.get(this.o.tenantId, PASSWORD_SECRET_NAME);
-    await secrets.put(this.o.tenantId, PASSWORD_SECRET_NAME, JSON.stringify(stored), {
-      id: this.o.tenantId,
-      kind: 'owner',
-    });
-
-    let result;
-    try {
-      result = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
-        // Revoke any previous password-totp credential row so only one active password credential exists.
-        await tx`
-          UPDATE auth_passkeys
-          SET revoked_at = ${now}
-          WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`}
-            AND revoked_at IS NULL`;
-        await tx`
-          UPDATE auth_sessions s
-          SET revoked_at = ${now}
-          FROM auth_passkeys p
-          WHERE s.passkey_id = p.id
-            AND p.credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`}
-            AND s.revoked_at IS NULL`;
-
-        await tx`
-          INSERT INTO auth_passkeys
-            (id, tenant_id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at)
-          VALUES
-            (${deviceId}, ${this.o.tenantId}, ${`${PASSWORD_CRED_PREFIX}${deviceId}`}, ${Buffer.from([0])},
-             ${matchedStep}, '["internal"]'::jsonb, ${pending.deviceName}, ${now}, ${now})`;
-
-        const { session, sessionToken } = await this._createSessionTx(tx, deviceId, pending.deviceName, now);
-        await appendAuditEvent(tx, this.o.tenantId, {
-          actorId: this.o.tenantId,
-          actorKind: 'owner',
-          action: 'auth.password_register',
-          outcome: 'committed',
-          detail: { contract: true, passkey_id: deviceId, device_name: pending.deviceName, method: 'password_totp' },
-        });
-
-        return {
-          device: {
-            id: deviceId,
-            name: pending.deviceName,
-            paired_at: now.toISOString(),
-            last_seen_at: now.toISOString(),
-            revoked_at: null,
-          },
-          session,
-          sessionToken,
-        };
-      });
-    } catch (err) {
-      if (previousRaw) {
-        await secrets.put(this.o.tenantId, PASSWORD_SECRET_NAME, previousRaw, {
-          id: this.o.tenantId,
-          kind: 'owner',
-        }).catch(() => {});
-      } else {
-        await secrets.remove(this.o.tenantId, PASSWORD_SECRET_NAME, {
-          id: this.o.tenantId,
-          kind: 'owner',
-        }).catch(() => {});
+    // Perform credential sealing, device row rotation, session creation, pending cleanup, and
+    // FOR SHARE session re-check atomically inside one locked transaction.
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
+      const [countRow] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM auth_passkeys`;
+      const verifiedSession = opts.rawSessionToken
+        ? await this._verifySessionTx(tx, opts.rawSessionToken, true)
+        : null;
+      if ((countRow?.n ?? 0) > 0 && !verifiedSession) {
+        throw new AuthError(401, 'unauthenticated', 'Sign in first to set up password and authenticator sign-in');
       }
-      throw err;
-    }
 
-    await secrets.remove(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, {
-      id: this.o.tenantId,
-      kind: 'owner',
+      // Revoke any previous password-totp credential row so only one active password credential exists.
+      await tx`
+        UPDATE auth_passkeys
+        SET revoked_at = ${now}
+        WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`}
+          AND revoked_at IS NULL`;
+      await tx`
+        UPDATE auth_sessions s
+        SET revoked_at = ${now}
+        FROM auth_passkeys p
+        WHERE s.passkey_id = p.id
+          AND p.credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`}
+          AND s.revoked_at IS NULL`;
+
+      await tx`
+        INSERT INTO auth_passkeys
+          (id, tenant_id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at)
+        VALUES
+          (${deviceId}, ${this.o.tenantId}, ${`${PASSWORD_CRED_PREFIX}${deviceId}`}, ${Buffer.from([0])},
+           ${matchedStep}, '["internal"]'::jsonb, ${pending.deviceName}, ${now}, ${now})`;
+
+      await secrets.put(this.o.tenantId, PASSWORD_SECRET_NAME, JSON.stringify(stored), {
+        id: this.o.tenantId,
+        kind: 'owner',
+      }, tx);
+      await secrets.remove(this.o.tenantId, pendingName, {
+        id: this.o.tenantId,
+        kind: 'owner',
+      }, tx);
+
+      const { session, sessionToken } = await this._createSessionTx(tx, deviceId, pending.deviceName, now);
+      await appendAuditEvent(tx, this.o.tenantId, {
+        actorId: this.o.tenantId,
+        actorKind: 'owner',
+        action: 'auth.password_register',
+        outcome: 'committed',
+        detail: { contract: true, passkey_id: deviceId, device_name: pending.deviceName, method: 'password_totp' },
+      });
+
+      return {
+        device: {
+          id: deviceId,
+          name: pending.deviceName,
+          paired_at: now.toISOString(),
+          last_seen_at: now.toISOString(),
+          revoked_at: null,
+        },
+        session,
+        sessionToken,
+      };
     });
-    return result;
   }
 
   /**
    * Signs in with Email + Password (scrypt) + 6-digit Authenticator TOTP code (V2-06).
-   * Enforces per-email bounded rate limiting and atomic TOTP step replay protection.
+   * Enforces per-email + global rate limiting, bounded concurrent scrypt checks, and atomic TOTP
+   * step replay protection.
    */
   async loginWithPasswordTotp(opts: {
     email: string;
@@ -1015,9 +1052,13 @@ export class AuthService {
     const nowMs = now.getTime();
     const rlKey = this._rateLimitKey(email || 'unknown');
     this._assertNotRateLimited(rlKey, nowMs);
+    if (this.activeScryptCount.value >= 4) {
+      throw new AuthError(429, 'rate_limited', 'Too many sign-in checks running at once; try again in a moment');
+    }
 
-    const recordFailure = async (reason: string) => {
-      this._recordPasswordFailure(rlKey, nowMs);
+    // Reserve an attempt slot BEFORE awaiting scrypt so parallel guesses cannot race past the limit.
+    this._recordPasswordFailure(rlKey, nowMs);
+    const auditFailure = async (reason: string) => {
       await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
         await appendAuditEvent(tx, this.o.tenantId, {
           actorId: this.o.tenantId,
@@ -1030,27 +1071,54 @@ export class AuthService {
       });
     };
 
-    const rawCred = await secrets.get(this.o.tenantId, PASSWORD_SECRET_NAME);
+    let rawCred: string | null;
+    try {
+      rawCred = await secrets.get(this.o.tenantId, PASSWORD_SECRET_NAME);
+    } catch {
+      await auditFailure('unreadable');
+      throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
+    }
     if (!rawCred) {
-      await recordFailure('not_configured');
+      await auditFailure('not_configured');
       throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
     }
     let stored: StoredPasswordCredential;
     try {
-      stored = JSON.parse(rawCred) as StoredPasswordCredential;
+      const parsed = JSON.parse(rawCred) as Partial<StoredPasswordCredential> | null;
+      if (
+        !parsed
+        || typeof parsed.email !== 'string'
+        || typeof parsed.passwordHash !== 'string'
+        || typeof parsed.totpSecret !== 'string'
+        || typeof parsed.deviceId !== 'string'
+      ) {
+        throw new Error('malformed stored password credential');
+      }
+      stored = parsed as StoredPasswordCredential;
     } catch {
-      await recordFailure('unreadable');
+      await auditFailure('unreadable');
       throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
     }
 
     const emailA = createHash('sha256').update(email, 'utf8').digest();
     const emailB = createHash('sha256').update(stored.email.toLowerCase(), 'utf8').digest();
     const emailOk = timingSafeEqual(emailA, emailB);
-    const passwordOk = await verifyPassword(password, stored.passwordHash);
-    const matchedStep = verifyTotp(stored.totpSecret, totpCode, nowMs);
+    this.activeScryptCount.value += 1;
+    let passwordOk = false;
+    try {
+      passwordOk = await verifyPassword(password, stored.passwordHash);
+    } finally {
+      this.activeScryptCount.value -= 1;
+    }
+    let matchedStep: number | null = null;
+    try {
+      matchedStep = verifyTotp(stored.totpSecret, totpCode, nowMs);
+    } catch {
+      matchedStep = null;
+    }
 
     if (!emailOk || !passwordOk || matchedStep === null) {
-      await recordFailure('bad_credentials');
+      await auditFailure('bad_credentials');
       throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
     }
 
@@ -1086,7 +1154,7 @@ export class AuthService {
     });
 
     if (!outcome.ok) {
-      await recordFailure(outcome.reason);
+      await auditFailure(outcome.reason);
       throw new AuthError(
         401,
         'unauthenticated',
@@ -1096,6 +1164,7 @@ export class AuthService {
       );
     }
 
+    this._refundPasswordAttempt(rlKey);
     this.rateLimitBuckets.delete(rlKey);
     return { session: outcome.session, sessionToken: outcome.sessionToken };
   }

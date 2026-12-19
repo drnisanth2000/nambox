@@ -217,6 +217,7 @@ describe('A5: Passkey login & sessions', () => {
       authenticated: false,
       has_passkeys: false,
       has_password_auth: false,
+      has_credentials: false,
       session: null,
     });
 

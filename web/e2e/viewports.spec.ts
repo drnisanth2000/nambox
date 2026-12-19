@@ -27,16 +27,14 @@ test.describe('NamBox viewport smoke (V2-23)', () => {
 
     // Navigate to Outbox and Inbox (using stand-in synthetic data).
     const outboxLink = page.getByRole('link', { name: /Outbox/i }).first()
-    if (await outboxLink.isVisible()) {
-      await outboxLink.click()
-      await expect(page).toHaveURL(/\/outbox/)
-    }
+    await expect(outboxLink).toBeVisible()
+    await outboxLink.click()
+    await expect(page).toHaveURL(/\/outbox/)
 
     const inboxLink = page.getByRole('link', { name: /Inbox/i }).first()
-    if (await inboxLink.isVisible()) {
-      await inboxLink.click()
-      await expect(page).toHaveURL(/\/inbox/)
-    }
+    await expect(inboxLink).toBeVisible()
+    await inboxLink.click()
+    await expect(page).toHaveURL(/\/inbox/)
 
     expect(errors).toEqual([])
   })

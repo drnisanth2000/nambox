@@ -225,7 +225,11 @@ async function openWindow() {
   });
   mainWindow = win;
   win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {
+      mainWindow = null;
+      activeAppUrl = null;
+      cachedCfCredentials = null;
+    }
   });
 
   const address = resolveAddress({ env: process.env, fileText: readSettings() });
@@ -254,7 +258,8 @@ async function openWindow() {
     cfHeaderHookInstalled = true;
     session.defaultSession.webRequest.onBeforeSendHeaders(
       buildCloudflareHeaderInjector({
-        appUrl,
+        getAppOrigin: () => activeAppUrl?.origin ?? null,
+        getMainWebContentsId: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null),
         getCredentials: () => cachedCfCredentials,
       }),
     );

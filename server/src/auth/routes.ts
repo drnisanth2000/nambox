@@ -42,7 +42,7 @@ export function mountPasswordAuthRoutes(
     if (!auth) return opts.notBuiltResponse(c);
     const body = await opts.readJsonObject(c);
     if (typeof body.challengeId !== 'string' || typeof body.totpCode !== 'string') {
-      throw new AuthError(400, 'invalid_params', 'challengeId and 6-digit authenticator code are required');
+      throw new AuthError(400, 'invalid_params', 'Setup challenge and 6-digit authenticator code are required');
     }
     const token = readSessionCookie(c.req.header('cookie'));
     const bootstrapToken = typeof body.bootstrapToken === 'string'

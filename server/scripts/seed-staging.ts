@@ -187,6 +187,18 @@ export function assertStagingEnv(env: NodeJS.ProcessEnv): void {
   if (env.NAMBOX_STAGING !== 'true') {
     throw new Error('Refusing to seed: NAMBOX_STAGING must be explicitly set to "true"');
   }
+  const databaseUrl = env.DATABASE_URL?.trim();
+  if (databaseUrl) {
+    let dbName = '';
+    try {
+      dbName = decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\/+/, '')).toLowerCase();
+    } catch {
+      throw new Error('Refusing to seed: DATABASE_URL is not a valid URL');
+    }
+    if (!dbName.includes('staging')) {
+      throw new Error('Refusing to seed: DATABASE_URL database name must contain "staging"');
+    }
+  }
 }
 
 export async function seedStagingDataset(
@@ -198,7 +210,19 @@ export async function seedStagingDataset(
   if (opts?.migrateSql) {
     await createTenant(opts.migrateSql, tenantId, 'NamBox Staging (Synthetic)');
   }
-  const items = buildSyntheticEmails(count);
+  // Idempotency guard: do not insert duplicate batches on repeated staging runs.
+  const existingCount = await withTenant(sql, tenantId, async (tx) => {
+    const [row] = await tx<{ n: number }[]>`
+      SELECT count(*)::int AS n
+      FROM records r
+      JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = 'mail' AND coalesce((v.fields ->> 'synthetic')::boolean, false) = true`;
+    return row?.n ?? 0;
+  });
+  if (existingCount >= count) {
+    return 0;
+  }
+  const items = buildSyntheticEmails(count).slice(existingCount);
   const owner = { id: tenantId, kind: 'owner' as const };
   // Batch in chunks of 50 so Postgres transactions stay fast and audit sequence stays gapless.
   const chunkSize = 50;
@@ -231,7 +255,11 @@ if (isCliEntry) {
   const sql = postgres(databaseUrl, { onnotice: () => {} });
   try {
     const inserted = await seedStagingDataset(sql, tenantId, count);
-    console.log(`Seeded ${inserted} synthetic emails for staging tenant ${tenantId}.`);
+    if (inserted === 0) {
+      console.log(`Staging tenant ${tenantId} already has ${count} synthetic emails; skipping.`);
+    } else {
+      console.log(`Seeded ${inserted} synthetic emails for staging tenant ${tenantId}.`);
+    }
   } finally {
     await sql.end();
   }

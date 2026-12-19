@@ -1,0 +1,93 @@
+# Standalone isolated Oracle VM staging stack (V2-23).
+# Uses ONLY deploy/.env.staging — zero production variables required.
+# Never shares volumes, networks, or data with production deploy/compose.yml.
+
+name: nambox-staging
+
+services:
+  postgres_staging:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${STAGING_POSTGRES_DB:-nambox_staging}
+      POSTGRES_USER: ${STAGING_POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:?set STAGING_POSTGRES_PASSWORD in untracked .env.staging}
+    volumes:
+      - postgres_staging_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${STAGING_POSTGRES_USER:-postgres} -d ${STAGING_POSTGRES_DB:-nambox_staging}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - nambox_staging_db
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+  nambox_staging:
+    image: ${NAMBOX_STAGING_IMAGE:-nambox-server:staging}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres_staging:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      NAMBOX_STAGING: "true"
+      PORT: ${NAMBOX_STAGING_PORT:-3001}
+      DATABASE_URL: ${STAGING_DATABASE_URL:?set STAGING_DATABASE_URL in untracked .env.staging}
+      NAMBOX_SECRET_KEYS: ${STAGING_NAMBOX_SECRET_KEYS:?set STAGING_NAMBOX_SECRET_KEYS in untracked .env.staging}
+      NAMBOX_ALLOWED_HOSTS: ${STAGING_NAMBOX_ALLOWED_HOSTS:-staging.nambox.example.test}
+      NAMBOX_TENANT_ID: ${STAGING_NAMBOX_TENANT_ID:-0190e000-0000-7000-8000-000000000001}
+      NAMBOX_RP_ID: ${STAGING_NAMBOX_RP_ID:-staging.nambox.example.test}
+      NAMBOX_EXPECTED_ORIGIN: ${STAGING_NAMBOX_EXPECTED_ORIGIN:-https://staging.nambox.example.test}
+      NAMBOX_BOOTSTRAP_TOKEN: ${STAGING_NAMBOX_BOOTSTRAP_TOKEN:-}
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '3001') + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\"",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - nambox_staging_edge
+      - nambox_staging_db
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+
+  cloudflared_staging:
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.11.1}
+    restart: unless-stopped
+    depends_on:
+      nambox_staging:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${STAGING_CLOUDFLARE_TUNNEL_TOKEN:?set STAGING_CLOUDFLARE_TUNNEL_TOKEN in untracked .env.staging}
+      TUNNEL_URL: ${STAGING_CLOUDFLARE_TUNNEL_TARGET:-http://nambox_staging:3001}
+    networks:
+      - nambox_staging_edge
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+
+networks:
+  nambox_staging_edge:
+    driver: bridge
+  nambox_staging_db:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_staging_data:

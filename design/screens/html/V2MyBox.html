@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NamBox — V2 MyBox & Live LifeMap</title>
+
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#EEF3FA;font-family:Inter,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;color:#102A43}
+button{font-family:inherit;cursor:pointer}
+.tab{padding:8px 14px;font-size:13px;font-weight:500;color:#486581;border-bottom:2px solid transparent}
+.tab-on{color:#1E63E9;font-weight:600;border-bottom-color:#1E63E9}
+.card{background:#FFFFFF;border:1px solid #DCE6F3;border-radius:14px;padding:18px;display:flex;flex-direction:column;gap:12px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:9px;background:#F8FAFE;border:1px solid #EDF2F8;font-size:12.5px}
+</style>
+
+</head>
+<body>
+
+
+<div style="width:1360px;height:1020px;padding:20px;background:#EEF3FA;overflow:hidden">
+  <div style="width:100%;height:100%;background:#FFFFFF;border-radius:18px;box-shadow:0 1px 3px rgba(16,42,67,0.05),0 16px 38px rgba(16,42,67,0.08);display:flex;overflow:hidden;border:1px solid #E3EBF5">
+
+    <!-- Left Rail (V2-33) -->
+    <aside style="width:224px;flex:0 0 224px;background:#F7FAFE;border-right:1px solid #E6EDF6;padding:16px 12px;display:flex;flex-direction:column;gap:4px">
+      <div style="display:flex;align-items:center;gap:9px;padding:0 4px 14px">
+        <div style="width:32px;height:32px;border-radius:9px;background:#1E63E9;display:flex;align-items:center;justify-content:center">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2"><path d="M4 10 12 4l8 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M9 20v-6h6v6"/></svg>
+        </div>
+        <div><div style="font-size:14px;font-weight:700">NamBox</div><div style="font-size:11px;color:#64748B">V2 Core</div></div>
+      </div>
+      <div style="font-size:10px;font-weight:700;letter-spacing:0.9px;color:#64748B;padding:2px 6px">WORKSPACE</div>
+      <div style="background:#FFFFFF;border:1px solid #D9E4F2;border-radius:10px;padding:8px 10px;font-size:12.5px;font-weight:600;margin-bottom:8px">All workspaces ⌄</div>
+      <button type="button" style="border:0;border-radius:10px;background:#1E63E9;color:#FFFFFF;padding:8px 10px;font-size:12.5px;font-weight:600;margin-bottom:8px">+ New · Email / Capture</button>
+      <div style="padding:6px 10px;border:1px solid #E3EBF5;border-radius:9px;background:#FFFFFF;font-size:12px;color:#64748B;display:flex;justify-content:space-between;margin-bottom:8px"><span>Search</span><span>⌘K</span></div>
+      <button type="button" style="text-align:left;padding:8px 10px;border:0;border-radius:9px;background:transparent;color:#334E68;font-size:13px">Inbox</button>
+      <button type="button" style="text-align:left;padding:8px 10px;border:0;border-radius:9px;background:transparent;color:#334E68;font-size:13px">Outbox</button>
+      <button type="button" style="display:flex;justify-content:space-between;padding:8px 10px;border:0;border-radius:9px;background:#E8F0FE;color:#1E63E9;font-size:13px;font-weight:600"><span>MyBox</span><span style="font-size:10.5px">Live</span></button>
+      <button type="button" style="text-align:left;padding:8px 10px;border:0;border-radius:9px;background:transparent;color:#64748B;font-size:13px">Snippets <span style="font-size:10px">V2.1</span></button>
+      <div style="margin-top:auto;padding-top:12px;border-top:1px solid #E6EDF6;font-size:12px;color:#102A43;font-weight:600">Dr. Meera Nair</div>
+    </aside>
+
+    <!-- Main MyBox Content (V2-22, V2-25, V2-27, V2-33) -->
+    <main style="flex:1;padding:24px 28px;display:flex;flex-direction:column;gap:16px;overflow:hidden">
+      <div style="display:flex;align-items:flex-end;justify-content:space-between">
+        <div>
+          <div style="font-size:10.5px;font-weight:700;letter-spacing:1px;color:#64748B">SINGLE CANONICAL STORE · 4 READ-ONLY SQL VIEWS</div>
+          <h1 style="margin:4px 0 0;font-size:24px;font-weight:700">MyBox</h1>
+        </div>
+        <span style="font-size:11.5px;color:#64748B;background:#F8FAFE;border:1px solid #DCE6F3;border-radius:999px;padding:5px 12px">Completed items vanish cleanly to searchable History</span>
+      </div>
+
+      <div style="display:flex;gap:6px;border-bottom:1px solid #E6EDF6">
+        <div class="tab tab-on">LifeMap</div>
+        <div class="tab">Everything</div>
+        <div class="tab">Notes</div>
+      </div>
+
+      <!-- 2x2 Live LifeMap Grid -->
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;flex:1">
+
+        <!-- Card 1: Money & UPI -->
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <div style="font-size:11px;font-weight:700;color:#0F6B43;letter-spacing:0.6px">MONEY &amp; UPI · PLAIN-CODE PARSER</div>
+              <h2 style="margin:3px 0 0;font-size:18px;font-weight:700">Personal vs. Company</h2>
+            </div>
+            <span style="background:#FFF8EB;color:#8A5A00;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600">2 need a note</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            <div style="background:#F0FDF4;border:1px solid #BBF7D0;border-radius:10px;padding:10px">
+              <div style="font-size:10.5px;color:#166534;font-weight:600">Personal Outflow (Dec)</div>
+              <div style="font-size:22px;font-weight:700;color:#14532D">₹18,450</div>
+            </div>
+            <div style="background:#F5F3FF;border:1px solid #DDD6FE;border-radius:10px;padding:10px">
+              <div style="font-size:10.5px;color:#5B21B6;font-weight:600">Company NetBanking</div>
+              <div style="font-size:22px;font-weight:700;color:#4C1D95">₹64,200</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <div class="row"><span><strong>Snack Corner</strong> · Personal A/c · <em>"Snacks — son"</em></span><strong style="color:#0F6B43">₹250</strong></div>
+            <div class="row"><span><strong>Coastal Utility</strong> · Bill due 24 Dec</span><strong>₹2,840</strong></div>
+            <div class="row"><span><strong>VendorOne</strong> · Company A/c · GST invoice linked</span><strong>₹42,000</strong></div>
+          </div>
+        </section>
+
+        <!-- Card 2: Subscriptions & Renewals -->
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <div style="font-size:11px;font-weight:700;color:#1E63E9;letter-spacing:0.6px">SUBSCRIPTIONS &amp; RENEWALS</div>
+              <h2 style="margin:3px 0 0;font-size:18px;font-weight:700">Active &amp; Upcoming</h2>
+            </div>
+            <span style="font-size:11.5px;color:#64748B">4 Active · 1 Trial</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <div class="row"><span><strong>Cloud Storage Plan</strong> · Active · Renews 02 Jan</span><span style="color:#1E63E9;font-weight:600">₹650 · Manage ↗</span></div>
+            <div class="row"><span><strong>Journal Reader Pro</strong> · Trial ends 28 Dec</span><span style="color:#B45309;font-weight:600">Cancel / Keep ↗</span></div>
+            <div class="row"><span><strong>Domain Registrar</strong> · example-domain.test</span><span style="color:#243B53;font-weight:600">₹1,199 · 5 days</span></div>
+            <div class="row"><span><strong>Design Tool Team</strong> · Cancelled</span><span style="color:#64748B">Stops 31 Dec</span></div>
+          </div>
+          <div style="margin-top:auto;font-size:11px;color:#64748B">India FY2026-27 Zip/CSV CA Pack arrives in Wave 2 (V2.1)</div>
+        </section>
+
+        <!-- Card 3: Open Loops & Waiting-On -->
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <div style="font-size:11px;font-weight:700;color:#B45309;letter-spacing:0.6px">OPEN LOOPS &amp; WAITING-ON</div>
+              <h2 style="margin:3px 0 0;font-size:18px;font-weight:700">Receipts &amp; Replies</h2>
+            </div>
+            <span style="background:#FEF3C7;color:#92400E;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:600">3 Open</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:7px">
+            <div class="row"><span><strong>example-domain.test renewal</strong><br><span style="font-size:11px;color:#64748B">Waiting for Receipt · auto-closes when confirmation arrives</span></span><span style="color:#1E63E9;font-weight:600">Open Link ↗</span></div>
+            <div class="row"><span><strong>Dr. Arun Kumar follow-up</strong><br><span style="font-size:11px;color:#64748B">Outbound email · Waiting for Reply (3 days left)</span></span><span style="color:#64748B">Clinic</span></div>
+            <div class="row"><span><strong>Protean NPS statement check</strong><br><span style="font-size:11px;color:#64748B">Promise detected: confirmation due Friday</span></span><span style="color:#64748B">Personal</span></div>
+          </div>
+        </section>
+
+        <!-- Card 4: Zoho 4-Stage Deal Tracker (V2-27) -->
+        <section class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <div style="font-size:11px;font-weight:700;color:#6B21A8;letter-spacing:0.6px">ORDERS, DEALS &amp; CREDENTIALS</div>
+              <h2 style="margin:3px 0 0;font-size:18px;font-weight:700">Zoho 4-Stage Deal Cycle</h2>
+            </div>
+            <span style="font-size:11px;color:#6B21A8;font-weight:600">All Zoho writes approved</span>
+          </div>
+          <div style="background:#FAF5FF;border:1px solid #E9D5FF;border-radius:11px;padding:12px">
+            <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+              <strong style="font-size:13px">Deal #108 · Rakesh Verma</strong>
+              <span style="font-size:12px;font-weight:700;color:#0F6B43">Margin ₹8,500</span>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;font-size:10px;text-align:center">
+              <div style="background:#DCFCE7;color:#166534;padding:6px 4px;border-radius:7px;font-weight:600">1. Payment<br>Received ✓</div>
+              <div style="background:#DCFCE7;color:#166534;padding:6px 4px;border-radius:7px;font-weight:600">2. Vendor<br>Purchase ✓</div>
+              <div style="background:#DBEAFE;color:#1D4ED8;padding:6px 4px;border-radius:7px;font-weight:600">3. Cost<br>Receipt ⏳</div>
+              <div style="background:#F1F5F9;color:#64748B;padding:6px 4px;border-radius:7px;font-weight:600">4. Approved<br>Zoho File</div>
+            </div>
+            <div style="margin-top:8px;font-size:11px;color:#5B21B6">1 canonical <code>deal</code> record · Phone-agreed context prompt ready when invoice ref missing</div>
+          </div>
+          <div class="row"><span><strong>Python Zoho parser worker slot</strong></span><span style="color:#64748B;font-size:11px">Isolated · Ready for tested parser</span></div>
+        </section>
+      </div>
+    </main>
+  </div>
+</div>
+
+</body>
+</html>

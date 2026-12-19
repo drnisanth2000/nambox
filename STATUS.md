@@ -103,6 +103,31 @@ before each purge and kept.
   skipped because the owner declined, or still unsent when the study ends, is
   a protocol deviation and is reported.
 
+### Amendment, 2026-12-19 (round 128) — V2 3-way shadow study & Smart Router
+
+Authorized by the owner on 2026-12-19 (brief round 128, `V2-01`, `V2-04`,
+`V2-12`, `V2-15`, `V2-16`):
+
+- **3-way shadow comparison (`V2-04`, `V2-15`):** All 1,000 study mails receive
+  proposals from **3 engines** — `Generative LLM` (Codebook + OpenRouter ZDR),
+  `Decision Model` (Codebook + OpenRouter ZDR, pinned version), and
+  `Local ML & Code` — displayed as 3 compact engine cards above 1 shared
+  Proposal Pipeline.
+- **Blinding (`V2-04`):** Randomized card order, neutral labels
+  (`Option A` / `Option B` / `Option C`), and a random 1-in-10 blind reveal
+  until the owner decides.
+- **Shadow-mode Smart Router (`V2-16`):** During the 1,000-email window the
+  router logs in shadow mode to empirically calibrate confidence thresholds
+  (`τ_ml`, `τ_dm`) before live skipping begins; confidence never triggers
+  silent execution.
+- **Structural-only Tier 2 local ML (`V2-01`, `V2-12`):** On-server local ML
+  trains strictly on non-identifying structural features only
+  (`sender_domain`, `has_pdf`, `dept`, `subject_shape`) — zero PHI text enters
+  model weights.
+- All existing invariants above remain unchanged: `phi = false` CHECK
+  constraint, append-only + separate purge role, `sop_events` kept forever,
+  and blocks-of-100 analysis rule.
+
 ### Analysis rule
 
 Results are read as a series by **blocks of 100 mails** in arrival order, not

@@ -226,6 +226,54 @@
       "x": 3440,
       "y": 7400,
       "radius": 28
+    },
+    "V2Inbox.dc.html": {
+      "expand": "fill",
+      "h": 960,
+      "title": "V2 Inbox & Proposal Command Center",
+      "w": 1440,
+      "x": 0,
+      "y": 8900
+    },
+    "V2Outbox.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "title": "V2 Outbox & History Ledger",
+      "w": 1360,
+      "x": 1520,
+      "y": 8900
+    },
+    "V2MyBox.dc.html": {
+      "expand": "fill",
+      "h": 1020,
+      "title": "V2 MyBox & Live LifeMap",
+      "w": 1360,
+      "x": 2960,
+      "y": 8900
+    },
+    "V2NewModal.dc.html": {
+      "expand": "fill",
+      "h": 920,
+      "title": "V2 + New Modal (Email / Capture)",
+      "w": 1360,
+      "x": 4400,
+      "y": 8900
+    },
+    "V2TabletInbox.dc.html": {
+      "h": 1120,
+      "title": "V2 Tablet · 834",
+      "w": 834,
+      "x": 0,
+      "y": 10100,
+      "radius": 18
+    },
+    "V2PhoneInbox.dc.html": {
+      "h": 844,
+      "title": "V2 Phone · 390",
+      "w": 390,
+      "x": 954,
+      "y": 10100,
+      "radius": 28
     }
   },
   "createdOnFiles": {
@@ -278,6 +326,13 @@
       "text": "Apps beside NamBox — browser tabs",
       "x": 0,
       "y": 7100
+    },
+    "n-v2": {
+      "kind": "title1",
+      "maxW": 10000,
+      "text": "NamBox V2 — Core",
+      "x": 0,
+      "y": 8640
     }
   },
   "order": [
@@ -308,6 +363,12 @@
     "BrowserTab.dc.html",
     "WhatsAppTab.dc.html",
     "PhoneWhatsApp.dc.html",
+    "V2Inbox.dc.html",
+    "V2Outbox.dc.html",
+    "V2MyBox.dc.html",
+    "V2NewModal.dc.html",
+    "V2TabletInbox.dc.html",
+    "V2PhoneInbox.dc.html",
     "Artboard-snih.dc.html"
   ],
   "pages": [

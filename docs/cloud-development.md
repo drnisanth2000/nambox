@@ -23,6 +23,12 @@ a browser profile or any credential.
   the repository.
 - Work that needs the owner's real apps, data or signed-in browser stays on
   the Mac (Remote Control), not in a cloud sandbox.
+- **V2 Core delivery (`V2-14`, `V2-23`, round 128):** Work ships as ~10
+  vertical Goal-Block issues in the **`V2 Core`** Milestone linked via
+  `Closes #N` (skipping manual GitHub Projects v2 board dragging). Every Draft
+  PR runs synthetic seed data + Playwright Desktop/Tablet/Phone viewport E2E
+  checks and is verified on an isolated Oracle VM `staging` container (no
+  local preview workflow).
 
 ## AI reviewers on every pull request
 
@@ -49,18 +55,20 @@ CodeRabbit reviews each pull request once.
 
 1. **Build in draft.** Open every pull request as a draft. CodeRabbit skips
    drafts, so pushes while building cost nothing.
-2. **Free checks first.** Tests, types and build pass; then the builder's own
-   review (adversarial subagent or `/code-review`), Qodo (`/review`), Codex, and
-   Gemini (`/gemini review`). On the owner's Mac the CodeRabbit CLI
-   (`coderabbit review`) or VS Code extension may run too; it is not used in
-   cloud sessions, because its key would have to live inside the session.
+2. **Free checks first.** Tests, types, build, and Playwright viewport E2E
+   pass (plus Oracle VM `staging` preview for V2 Goal Blocks, `V2-23`); then
+   the builder's own review (adversarial subagent or `/code-review`), Qodo
+   (`/review`), Codex, and Gemini (`/gemini review`). On the owner's Mac the
+   CodeRabbit CLI (`coderabbit review`) or VS Code extension may run too; it is
+   not used in cloud sessions, because its key would have to live inside the
+   session.
 3. **Batch the tiny ones.** Tiny, related tickets (decision records, short
    notes, small doc fixes) share one pull request that closes each issue.
-   Larger work stays one ticket per pull request.
-4. **One CodeRabbit review.** Mark the pull request ready for review;
-   CodeRabbit reviews it once. Later pushes are not reviewed automatically.
-   If CodeRabbit does not review because of its rate limit, comment
-   `@coderabbitai review` when capacity returns.
+   Larger work stays one Goal Block / ticket per pull request.
+4. **One CodeRabbit review.** Promote **at most 1 Ready pull request per ~60
+   minutes**; CodeRabbit reviews it once. Later pushes are not reviewed
+   automatically. If CodeRabbit does not review because of its rate limit,
+   comment `@coderabbitai review` when capacity returns.
 5. **Fixes in one push.** Answer every comment and push all fixes together.
    Ask `@coderabbitai review` again only after a Major or Critical finding;
    for smaller ones, the builder's review or Qodo/Codex checks the fix.

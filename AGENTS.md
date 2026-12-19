@@ -23,10 +23,12 @@ milestone:
 |---|---|
 | Phase 0 — Week zero | design document, §11 contracts, telemetry, build plan, SOP skill |
 | First release | Gmail read and send with approvals, workspaces by tag, the codebook and AI suggestions, PDF filing, a minimal unsigned Mac app, hosting on the owner's server (design: `docs/superpowers/specs/2026-12-14-mvp-design.md`) |
+| V2 Core | Wave 1: seamless Mac login + Oracle staging loop, single-truth canonical views + sub-50ms SWR cache, refactored IA & Gmail tabs/labels + `Last pulled`, 5-step Proposal Command Center + patient Codebook toggle, unified `GDrive \| Mac \| Both` India FY filing, 4-tier Smart Router + structural-only local ML + ZDR Decision Model + 3-way study + Workspace Context Cards, dedup/mixed-sender/spam-rescue guards, daily workflows/UPI/subscriptions/compose, live `MyBox → LifeMap` & editable `Outbox`, basic Quick Capture + Shortcut, Zoho 4-stage deal tracker, adaptive Tablet/Phone PWA (design: `docs/superpowers/specs/2026-12-19-v2-core-design.md`, plan: `docs/superpowers/plans/2026-12-19-v2-core.md`) |
+| V2.1 | Wave 2: Snippets, encrypted Vault (`.nbvault`), restricted `/mcp` server, Mac `Inbox-Drop` / OCR→Doc / `pgvector`, self-improving neuro-symbolic parser, Department context overlays + proposal-gated diffs, CA FY Zip/CSV pack |
 | Phase 3 — Creator studio | idea bank, calendar board, scripts, two approval gates |
-| Later | browser tabs in the Mac app, Letters, Website, Finance and Wealth |
+| Later | native Finance & Wealth Pack, browser tabs in the Mac app, Letters, Website, multi-user/SaaS |
 
-"First release" replaced Phases 1 and 2 (owner, 2026-12-14, round 96). The
+"First release" replaced Phases 1 and 2 (owner, 2026-12-14, round 96). `V2 Core` (Wave 1) and `V2.1` (Wave 2) were locked on 2026-12-19 (round 128). The
 order is not fixed: the owner moves work earlier or later as needs change.
 Work only on the current milestones. Later work gets its tickets when it
 starts (SOP phase 5), not before.
@@ -80,9 +82,15 @@ resolve it yourself.
 
 ## Rules
 
-1. **No real data, ever.** Only synthetic fixtures. Names on the screens
-   (people, patients, clinics) are invented labels. Patient or clinical data
-   never enters this repository, a cloud agent, or a test.
+1. **No real data, ever (and `V2-01` Codebook rule).** Only synthetic fixtures.
+   Names on the screens (people, patients, clinics) are invented labels. Real
+   patient or clinical data never enters this repository, a cloud agent, or a
+   test. At runtime, inside NamBox the owner sees full encrypted
+   patient/classified mail (`fields_enc`/`body_enc`), while external AI
+   receives *only* anonymous Codebook generic case questions stripped via
+   Presidio + Indian ID detectors + all 18 HIPAA Safe Harbor identifiers +
+   fail-closed leak check. Compliance target: **India DPDP Act 2023 + Rules
+   (May 2027)** and **HIPAA Safe Harbor**.
 2. **No secrets.** No keys, tokens, passwords, cookies or real email
    addresses in tracked files. `.env` files stay untracked.
 3. **Nothing leaves without the person.** Any feature that sends, deletes,
@@ -97,6 +105,15 @@ resolve it yourself.
 6. **Stop and ask** on: a dependency or stack change, a schema or security
    boundary change, anything destructive, deployment, or a product question
    the brief leaves Open.
+7. **Single source of truth & auto-flushed cache (`V2-25`).** Store every fact
+   once in canonical Postgres tables (`records`/`record_versions`,
+   `proposals`/`action_proposals`, `audit_events`) — zero duplicate or parallel
+   tables for Inbox, Outbox, Workspaces, Money/UPI, Subscriptions, or LifeMap.
+   Every screen and dashboard card is a read-only SQL `VIEW` or projection. Any
+   speed cache or temporary buffer (client SWR RAM cache, short-TTL session
+   cache, ephemeral read digest, in-memory PDF/`qpdf` buffer) must have a
+   bounded TTL and deterministic flush/wipe on completion, logout, `401`,
+   revocation, or `record.erase`.
 
 ## Working with the screens
 
@@ -109,26 +126,28 @@ resolve it yourself.
   what agents read; tell the owner when you change a screen here so the
   canvas can be updated to match.
 
-## Workflow: board, branch, review
+## Workflow: milestone, branch, review
 
-1. Every piece of work is an issue on the **NamBox** GitHub Project board
-   (the owner's project "NamBox", linked to this repository), in a phase
-   milestone, written with the *Task contract* template. Columns: Backlog →
-   Ready → In progress → In review → Done. You do not need board access: link
-   the issue with `Closes #<issue>` in your pull request, and the board's
-   built-in automations add and move the card. Agents that run with the
-   owner's GitHub login may also move it by hand.
+1. V2 work is broken into **~8–12 vertical Goal-Block issues** (`V2-14`) in
+   the **`V2 Core`** GitHub Milestone, written with the *Task contract*
+   template. Link each pull request with `Closes #<issue>` so milestone
+   burn-down updates automatically — **skip manual GitHub Projects v2 board
+   dragging**.
 2. Size it (brief §I): Tiny, One session or Several sessions. Login,
    permissions, database, secrets and new dependencies are never Tiny.
-3. Branch from the latest `origin/main`, one branch per issue. `main` is
-   protected: pull request only, no force-push.
+3. Branch from the latest `origin/main`, one branch per Goal Block / issue.
+   `main` is protected: pull request only, no force-push.
 4. Open a pull request that says `Closes #<issue>` and fills in the template.
-   Open it as a **draft** and follow the review routine in
+   Open it as a **draft** with synthetic seed data, Playwright Desktop /
+   Tablet / Phone E2E checks, and live Oracle VM `staging` container
+   verification (no local preview, `V2-23`). Follow the review routine in
    `docs/cloud-development.md` (234).
-5. Codex and Gemini review when the pull request opens; CodeRabbit reviews
-   once, when it is marked ready or asked with `@coderabbitai review` (see the
-   routine). Answer **every** comment: fix it, or reply why not. All conversations must be resolved
-   before merge.
+5. Run independent adversarial subagent review (`AGENTS.md` §1–7) plus free
+   reviewers (Codex, Gemini, Qodo) in **draft** first. Promote **at most 1
+   Ready pull request per ~60 minutes** so CodeRabbit reviews it once; batch
+   all fixes in **one push** (and ask `@coderabbitai review` again only after
+   a Major or Critical finding). Answer **every** comment: fix it, or reply why
+   not. All conversations must be resolved before merge.
 6. Only the owner merges.
 
 ## Review guidelines
@@ -141,7 +160,9 @@ Assist, Grok Build). Flag, in this order:
 2. Anything that sends, deletes, pays or posts without an approved proposal,
    or an AI call in the request path of an approval.
 3. A database table without tenant scoping and row-level security (§11.5),
-   or a write that bypasses versions and the audit log (§11.1, §11.4).
+   a write that bypasses versions and the audit log (§11.1, §11.4), or a
+   duplicate/parallel table or unbounded/unflushed cache violating `V2-25`
+   single source of truth.
 4. A weakened test: edited assertions, skipped tests, looser types or lint.
 5. A dependency, framework or service the brief does not name.
 6. Work outside the issue's task contract or the current milestones.

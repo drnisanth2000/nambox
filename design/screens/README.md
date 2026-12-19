@@ -60,3 +60,14 @@ Open the HTML in any browser, or look at the PNG. The `.dc.html` file is the sou
 | Browser tab · action panel | 1600×1160 | [HTML](html/BrowserTab.html) | [PNG](png/BrowserTab.png) | [BrowserTab.dc.html](../canvas/BrowserTab.dc.html) |
 | WhatsApp tab · action panel | 1600×1160 | [HTML](html/WhatsAppTab.html) | [PNG](png/WhatsAppTab.png) | [WhatsAppTab.dc.html](../canvas/WhatsAppTab.dc.html) |
 | Phone · WhatsApp shared to NamBox | 390×844 | [HTML](html/PhoneWhatsApp.html) | [PNG](png/PhoneWhatsApp.png) | [PhoneWhatsApp.dc.html](../canvas/PhoneWhatsApp.dc.html) |
+
+## NamBox V2 — Core
+
+| Screen | Size | View | Picture | Source |
+|---|---|---|---|---|
+| V2 Inbox & Proposal Command Center | 1440×960 | [HTML](html/V2Inbox.html) | [PNG](png/V2Inbox.png) | [V2Inbox.dc.html](../canvas/V2Inbox.dc.html) |
+| V2 Outbox & History Ledger | 1360×980 | [HTML](html/V2Outbox.html) | [PNG](png/V2Outbox.png) | [V2Outbox.dc.html](../canvas/V2Outbox.dc.html) |
+| V2 MyBox & Live LifeMap | 1360×1020 | [HTML](html/V2MyBox.html) | [PNG](png/V2MyBox.png) | [V2MyBox.dc.html](../canvas/V2MyBox.dc.html) |
+| V2 + New Modal (Email / Capture / Note) | 1360×920 | [HTML](html/V2NewModal.html) | [PNG](png/V2NewModal.png) | [V2NewModal.dc.html](../canvas/V2NewModal.dc.html) |
+| V2 Tablet · 834 | 834×1120 | [HTML](html/V2TabletInbox.html) | [PNG](png/V2TabletInbox.png) | [V2TabletInbox.dc.html](../canvas/V2TabletInbox.dc.html) |
+| V2 Phone · 390 | 390×844 | [HTML](html/V2PhoneInbox.html) | [PNG](png/V2PhoneInbox.png) | [V2PhoneInbox.dc.html](../canvas/V2PhoneInbox.dc.html) |

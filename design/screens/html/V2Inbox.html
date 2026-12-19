@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>NamBox — V2 Inbox & Proposal Command Center</title>
+
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#EEF3FA;font-family:Inter,system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased;color:#102A43}
+button{font-family:inherit;cursor:pointer}
+.chip{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:500;border:1px solid #DCE6F3;background:#FFFFFF;color:#334E68;white-space:nowrap}
+.chip-on{background:#E8F0FE;border-color:#B7D0FB;color:#1E63E9;font-weight:600}
+.seg{display:inline-flex;border:1px solid #DCE6F3;border-radius:8px;overflow:hidden;background:#F8FAFE}
+.seg span{padding:4px 8px;font-size:10.5px;color:#486581;border-right:1px solid #DCE6F3;white-space:nowrap}
+.seg span:last-child{border-right:0}
+.seg span.on{background:#1E63E9;color:#FFFFFF;font-weight:600}
+.pill-sm{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:6px;font-size:10.5px;font-weight:500;background:#F0F4F8;color:#334E68;white-space:nowrap}
+</style>
+
+</head>
+<body>
+
+
+<div style="width:1440px;height:960px;padding:18px;background:#EEF3FA;overflow:hidden">
+  <div style="width:100%;height:100%;background:#FFFFFF;border-radius:18px;box-shadow:0 1px 3px rgba(16,42,67,0.05),0 16px 38px rgba(16,42,67,0.08);display:flex;overflow:hidden;border:1px solid #E3EBF5">
+
+    <!-- Left Rail (V2-33) -->
+    <aside style="width:214px;flex:0 0 214px;background:#F7FAFE;border-right:1px solid #E6EDF6;padding:14px 10px;display:flex;flex-direction:column;gap:4px">
+      <div style="display:flex;align-items:center;gap:8px;padding:0 4px 12px">
+        <div style="width:30px;height:30px;border-radius:9px;background:#1E63E9;display:flex;align-items:center;justify-content:center">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10 12 4l8 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z"/><path d="M9 20v-6h6v6"/></svg>
+        </div>
+        <div style="flex:1;line-height:1.2">
+          <div style="font-size:13.5px;font-weight:700;color:#102A43">NamBox</div>
+          <div style="font-size:10.5px;color:#64748B">V2 Core</div>
+        </div>
+        <button type="button" aria-label="Collapse sidebar" style="width:26px;height:26px;border-radius:7px;border:1px solid #DCE6F3;background:#FFFFFF;color:#64748B;font-size:12px">‹</button>
+      </div>
+
+      <!-- Single Workspace Dropdown -->
+      <div style="font-size:9.5px;font-weight:700;letter-spacing:0.9px;color:#64748B;padding:2px 6px">WORKSPACE</div>
+      <div style="background:#FFFFFF;border:1px solid #D9E4F2;border-radius:10px;padding:7px 9px;display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+        <div style="min-width:0">
+          <div style="font-size:12px;font-weight:600;color:#102A43">All workspaces</div>
+          <div style="font-size:10px;color:#64748B;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">clinic@example.test +2</div>
+        </div>
+        <span style="font-size:11px;color:#64748B">⌄</span>
+      </div>
+
+      <!-- Primary + New button (2 tabs: Email | Capture / Note) -->
+      <button type="button" style="width:100%;border:0;border-radius:10px;background:#1E63E9;color:#FFFFFF;padding:8px 10px;font-size:12.5px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:6px;margin-bottom:6px">+ New <span style="font-size:10px;font-weight:400;opacity:0.9">Email · Capture</span></button>
+
+      <!-- Global Search -->
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 9px;border-radius:9px;background:#FFFFFF;border:1px solid #E3EBF5;color:#64748B;font-size:11.5px;margin-bottom:8px">
+        <span>Search</span><span style="font-size:10px;background:#F1F5F9;border-radius:4px;padding:1px 5px">⌘K</span>
+      </div>
+
+      <button type="button" style="display:flex;align-items:center;justify-content:space-between;padding:7px 9px;border:0;border-radius:9px;background:#E8F0FE;color:#1E63E9;font-size:12.5px;font-weight:600"><span>Inbox</span><span style="background:#1E63E9;color:#FFFFFF;border-radius:999px;padding:1px 7px;font-size:10.5px">18</span></button>
+      <button type="button" style="display:flex;align-items:center;justify-content:space-between;padding:7px 9px;border:0;border-radius:9px;background:transparent;color:#334E68;font-size:12.5px"><span>Outbox</span><span style="background:#FDEFD0;color:#8A5A00;border-radius:999px;padding:1px 7px;font-size:10.5px">4</span></button>
+      <button type="button" style="display:flex;align-items:center;justify-content:space-between;padding:7px 9px;border:0;border-radius:9px;background:transparent;color:#334E68;font-size:12.5px"><span>MyBox</span><span style="font-size:10px;color:#64748B">LifeMap</span></button>
+      <button type="button" style="display:flex;align-items:center;justify-content:space-between;padding:7px 9px;border:0;border-radius:9px;background:transparent;color:#64748B;font-size:12.5px"><span>Snippets</span><span style="font-size:9.5px;background:#EEF2F6;border-radius:5px;padding:1px 5px">V2.1</span></button>
+
+      <div style="font-size:9.5px;font-weight:700;letter-spacing:0.9px;color:#2F5FB3;background:#EAF1FC;border-radius:7px;padding:4px 8px;margin:10px 0 2px">PINNED</div>
+      <button type="button" style="text-align:left;padding:6px 9px;border:0;border-radius:8px;background:transparent;color:#334E68;font-size:12px">★ Unpaid invoices</button>
+      <button type="button" style="text-align:left;padding:6px 9px;border:0;border-radius:8px;background:transparent;color:#334E68;font-size:12px">★ Waiting for receipt</button>
+
+      <button type="button" style="text-align:left;padding:6px 9px;border:0;border-radius:8px;background:transparent;color:#64748B;font-size:11.5px;margin-top:6px">⋯ More <span style="font-size:10px">Vault · Router · Touch rate</span></button>
+
+      <div style="margin-top:auto;padding-top:10px;border-top:1px solid #E6EDF6;display:flex;align-items:center;gap:7px">
+        <div style="width:28px;height:28px;border-radius:50%;background:#D8E4F5;color:#243B53;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;position:relative">MN<span style="position:absolute;right:-1px;bottom:-1px;width:8px;height:8px;border-radius:50%;background:#1E9E63;border:2px solid #F7FAFE"></span></div>
+        <div style="flex:1;min-width:0">
+          <div style="font-size:11.5px;font-weight:600;color:#102A43;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Dr. Meera Nair</div>
+          <div style="font-size:10px;color:#64748B">Staging · Synthetic</div>
+        </div>
+        <span title="Settings" style="font-size:13px;color:#64748B">⚙</span>
+        <span title="Kill switch" style="font-size:13px;color:#C62828">⏻</span>
+      </div>
+    </aside>
+
+    <!-- Center Inbox List (V2-07, V2-08, V2-32, V2-39) -->
+    <main style="flex:1;min-width:0;display:flex;flex-direction:column;border-right:1px solid #DCE6F3;background:#FFFFFF">
+      <!-- Top Bar -->
+      <div style="padding:12px 16px 8px;border-bottom:1px solid #EDF2F8;display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div style="display:flex;align-items:center;gap:8px">
+            <h1 style="margin:0;font-size:18px;font-weight:700;letter-spacing:-0.2px">Inbox</h1>
+            <div class="seg"><span class="on">Primary</span><span>Promotions</span></div>
+            <div class="seg"><span>All mail</span><span>Bin</span><span>Spam</span></div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span style="font-size:11px;color:#64748B">Last pulled 02:47 AM</span>
+            <button type="button" style="border:1px solid #DCE6F3;background:#FFFFFF;border-radius:8px;padding:4px 10px;font-size:11.5px;font-weight:500;color:#243B53">↻ Refresh</button>
+          </div>
+        </div>
+
+        <!-- 1-level Filter Chips -->
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:nowrap">
+            <span class="chip chip-on">All · 18</span>
+            <span class="chip">Reply · 3</span>
+            <span class="chip">Save/File · 6</span>
+            <span class="chip">Remind · 2</span>
+            <span class="chip">Digest · 5</span>
+            <span class="chip">OTP · 2</span>
+          </div>
+          <span style="font-size:11px;color:#64748B">1–18 of 18</span>
+        </div>
+
+        <!-- Quiet Dismissible Banner (Q9 / V2-31) -->
+        <div style="background:#FFF8EB;border:1px solid #F5DFA9;border-radius:9px;padding:6px 10px;display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#7A4F01">
+          <span><strong>Spam Rescue Watchdog:</strong> 1 likely real mail in Spam (DKIM pass · known contact)</span>
+          <span style="color:#8A5A00;font-weight:600">Review · Dismiss</span>
+        </div>
+      </div>
+
+      <!-- Mail Rows + Active Expanded Accordion -->
+      <div style="flex:1;overflow:hidden;display:flex;flex-direction:column">
+        <div style="padding:5px 16px;font-size:10px;font-weight:700;letter-spacing:0.8px;color:#64748B;background:#F8FAFE;border-bottom:1px solid #EDF2F8">TODAY</div>
+
+        <!-- Active Row + Expanded Body + Visual Attachment Previews -->
+        <div style="background:#F2F7FF;border-left:4px solid #1E63E9;border-bottom:1px solid #D9E6FA;padding:10px 14px 12px 12px">
+          <div style="display:flex;align-items:center;gap:8px;font-size:12.5px">
+            <span style="width:13px;height:13px;border:1.5px solid #7B93B2;border-radius:3px;display:inline-block;background:#FFFFFF"></span>
+            <span style="color:#E0A100">★</span>
+            <strong style="color:#102A43;min-width:118px">Apex Diagnostics</strong>
+            <span style="background:#E0ECFF;color:#1D4ED8;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Clinic</span>
+            <span style="background:#FEECEC;color:#B42318;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Patient</span>
+            <strong style="flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Lab report &amp; invoice — Ref 4471</strong>
+            <span style="font-size:11px;color:#486581;font-weight:600">11:18 AM</span>
+          </div>
+
+          <!-- Expanded Email Content -->
+          <div style="margin:10px 4px 0 22px;background:#FFFFFF;border:1px solid #DCE7F7;border-radius:12px;padding:12px 14px">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+              <div style="display:flex;align-items:center;gap:9px">
+                <div style="width:30px;height:30px;border-radius:50%;background:#E0ECFF;color:#1D4ED8;font-weight:700;font-size:11px;display:flex;align-items:center;justify-content:center">AD</div>
+                <div style="line-height:1.25">
+                  <div style="font-size:12px;font-weight:600;color:#102A43">Apex Diagnostics <span style="font-weight:400;color:#64748B">&lt;billing@example.test&gt;</span></div>
+                  <div style="font-size:10.5px;color:#64748B">To: clinic@example.test · Full encrypted copy visible only to owner</div>
+                </div>
+              </div>
+              <div style="display:flex;gap:5px">
+                <span class="pill-sm">Archive</span><span class="pill-sm">Label</span><span class="pill-sm">Bin</span>
+              </div>
+            </div>
+
+            <p style="margin:0 0 10px;font-size:12px;line-height:1.5;color:#243B53">
+              Please find attached the synthetic diagnostic panel report and GST invoice for <strong>Ref 4471</strong> (sample patient note hidden from external AI via Codebook generic case question). Payment due within 7 days.
+            </p>
+
+            <!-- Visual Attachment Thumbnail Cards -->
+            <div style="display:flex;gap:10px;margin-bottom:10px">
+              <div style="width:225px;border:1px solid #DCE6F3;border-radius:9px;padding:8px;background:#F8FAFE;display:flex;gap:8px;align-items:center">
+                <div style="width:36px;height:44px;border-radius:5px;background:#FFFFFF;border:1px solid #CBD5E1;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:#C62828;flex:0 0 auto">PDF</div>
+                <div style="min-width:0;line-height:1.25">
+                  <div style="font-size:10.5px;font-weight:600;color:#102A43;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">2026-12-01 ApexDiagnostics Report.pdf</div>
+                  <div style="font-size:9.5px;color:#64748B">184 KB · 2 pages · Save → FY2026-27</div>
+                </div>
+              </div>
+              <div style="width:185px;border:1px solid #F5C2C0;border-radius:9px;padding:8px;background:#FEF3F2;display:flex;gap:8px;align-items:center">
+                <div style="width:36px;height:44px;border-radius:5px;background:#FEE4E2;border:1px solid #FDA29B;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:700;color:#B42318;flex:0 0 auto">LOCK</div>
+                <div style="min-width:0;line-height:1.25">
+                  <div style="font-size:10.5px;font-weight:600;color:#912018;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">viewer_setup.exe</div>
+                  <div style="font-size:9.5px;color:#B42318">Quarantined · Never opened</div>
+                </div>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:6px">
+              <span class="chip">↩ Reply</span><span class="chip">Reply all</span><span class="chip">↪ Forward</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Secondary Dense Rows -->
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <strong style="min-width:118px;color:#102A43">Snack Corner</strong>
+          <span style="background:#E6F6EE;color:#0F6B43;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Personal</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>UPI Debit ₹250</strong> <span style="color:#64748B">— Needs 1-line note &amp; category · Ref 8821</span></span>
+          <span style="font-size:11px;color:#64748B">09:42 AM</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <strong style="min-width:118px;color:#102A43">Coastal Utility</strong>
+          <span style="background:#E6F6EE;color:#0F6B43;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Personal</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>Monthly bill — Dec 2026</strong> <span style="color:#64748B">— PDF attached · Open Link due 24 Dec</span></span>
+          <span style="font-size:11px;color:#64748B">08:15 AM</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <strong style="min-width:118px;color:#102A43">Rakesh Verma</strong>
+          <span style="background:#F3E8FF;color:#6B21A8;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Company</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>Renewal payment sent</strong> <span style="color:#64748B">— Stage 1 · Zoho deal #108</span></span>
+          <span style="font-size:11px;color:#64748B">Yesterday</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <strong style="min-width:118px;color:#102A43">Apex Pension</strong>
+          <span style="background:#E6F6EE;color:#0F6B43;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Personal</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>Repeat reminder: Statement</strong> <span style="color:#B45309">— Already recorded 12 Dec</span></span>
+          <span style="font-size:11px;color:#64748B">16 Dec</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px;color:#64748B">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <span style="min-width:118px">Domain Registrar</span>
+          <span style="background:#FEF3C7;color:#92400E;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Action</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">example-domain.test renewal due in 5 days · Open Link</span>
+          <span style="font-size:11px">15 Dec</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px;color:#64748B">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <span style="min-width:118px">Weekly Health Digest</span>
+          <span style="background:#F0F4F8;color:#486581;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Digest</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">4 bullet takeaways ready · 1-click Ignore &amp; Bin</span>
+          <span style="font-size:11px">14 Dec</span>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:8px;padding:10px 14px 10px 16px;border-bottom:1px solid #EDF2F8;font-size:12px;color:#64748B">
+          <span style="width:13px;height:13px;border:1.5px solid #9FB3C8;border-radius:3px;display:inline-block"></span>
+          <span style="color:#CBD5E1">☆</span>
+          <span style="min-width:118px">Bank Security Alert</span>
+          <span style="background:#FEECEC;color:#B42318;font-size:10px;font-weight:600;border-radius:5px;padding:1px 6px">Security</span>
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">New login detected — never batched with disposable OTPs</span>
+          <span style="font-size:11px">14 Dec</span>
+        </div>
+
+        <div style="margin-top:auto;padding:8px 16px;background:#F8FAFE;border-top:1px solid #E6EDF6;display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#64748B">
+          <span>Keys: <strong>J/K</strong> move · <strong>Enter</strong> expand · <strong>E</strong> archive · <strong>⌘↵</strong> Do it!</span>
+          <span>1 row selected · Instant view ready</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- Right Sticky Drag-Resizable Panel (V2-02, V2-03, V2-15, V2-16, V2-36, V2-01) -->
+    <aside style="width:438px;flex:0 0 438px;background:#F8FAFE;display:flex;flex-direction:column;border-left:2px solid #D6E4F7;padding:11px 13px;gap:8px;overflow:hidden">
+
+      <!-- Router Status Pill + Header Actions -->
+      <div style="display:flex;flex-direction:column;gap:3px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+          <span style="background:#E8F0FE;color:#1E63E9;font-size:10px;font-weight:700;border-radius:999px;padding:3px 8px;white-space:nowrap">Smart Router · Codebook</span>
+          <button type="button" style="border:1px solid #F3B8B6;background:#FEF3F2;color:#B42318;font-size:10.5px;font-weight:600;border-radius:7px;padding:3px 8px;white-space:nowrap">Ignore &amp; Bin</button>
+        </div>
+        <span style="font-size:9.5px;color:#B42318;font-weight:600">Patient mail · excluded from study telemetry</span>
+      </div>
+
+      <!-- 3 Compact Engine Cards (Randomized Blinded Study Labels Option A/B/C) -->
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+        <div style="background:#FFFFFF;border:1.5px solid #1E63E9;border-radius:9px;padding:7px">
+          <div style="font-size:10px;font-weight:700;color:#1E63E9">Option A · 92%</div>
+          <div style="font-size:10px;color:#334E68;margin-top:2px;line-height:1.3">Save PDF → Clinic FY2026-27 · Mark Patient</div>
+        </div>
+        <div style="background:#FFFFFF;border:1px solid #DCE6F3;border-radius:9px;padding:7px">
+          <div style="font-size:10px;font-weight:700;color:#334E68">Option B · 88%</div>
+          <div style="font-size:10px;color:#64748B;margin-top:2px;line-height:1.3">Save PDF · Label Bill · Archive</div>
+        </div>
+        <div style="background:#FFFFFF;border:1px solid #DCE6F3;border-radius:9px;padding:7px">
+          <div style="font-size:10px;font-weight:700;color:#334E68">Option C · 81%</div>
+          <div style="font-size:10px;color:#64748B;margin-top:2px;line-height:1.3">Save PDF · Keep summary</div>
+        </div>
+      </div>
+
+      <!-- Shared 1→5 Dashed Proposal Command Center (V2-36) -->
+      <div style="flex:1;background:#FFFFFF;border:1px dashed #B9CCE5;border-radius:12px;padding:10px 11px;display:flex;flex-direction:column;gap:8px;overflow:hidden">
+
+        <!-- Step 1: File in NB -->
+        <div>
+          <div style="font-size:10px;font-weight:700;color:#486581;margin-bottom:4px">1 · FILE IN NAMBOX</div>
+          <div class="seg" style="width:100%;display:flex"><span style="flex:1;text-align:center">Ignore</span><span style="flex:1;text-align:center">One-liner</span><span class="on" style="flex:1.4;text-align:center">Summary + pts</span><span style="flex:1;text-align:center">Full mail</span></div>
+        </div>
+
+        <!-- Step 2: Files & Data -->
+        <div style="border-top:1px dashed #E2EAF4;padding-top:7px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+            <span style="font-size:10px;font-weight:700;color:#486581">2 · FILES &amp; DATA</span>
+            <div class="seg"><span class="on">GDrive</span><span>Mac</span><span>Both</span></div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;background:#F8FAFE;border:1px solid #E3EBF5;border-radius:7px;padding:5px 7px;font-size:10.5px;margin-bottom:4px">
+            <span style="font-weight:600;color:#102A43">ApexDiagnostics.pdf</span>
+            <span style="color:#1E63E9;font-weight:600">Save</span>
+          </div>
+          <div style="font-size:10px;color:#486581;display:flex;align-items:center;justify-content:space-between;gap:6px">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Clinic/FY2026-27/Invoices-and-Labs/</span>
+            <span style="color:#1E63E9;font-weight:600;white-space:nowrap">Select…</span>
+          </div>
+        </div>
+
+        <!-- Step 3: Place & Gmail (Separated) -->
+        <div style="border-top:1px dashed #E2EAF4;padding-top:7px">
+          <div style="font-size:10px;font-weight:700;color:#486581;margin-bottom:4px">3 · PLACE (NAMBOX) VS. GMAIL LABELS</div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-bottom:4px">
+            <span class="chip chip-on" style="padding:2px 7px;font-size:10px">Clinic ×</span>
+            <span class="chip" style="padding:2px 7px;font-size:10px">Dept: Clinical ⌄</span>
+            <span style="font-size:10px;color:#64748B;margin-left:auto">Gmail:</span>
+            <span class="pill-sm" style="background:#EEF2FF;color:#3730A3;font-size:10px">Bill ×</span>
+            <span class="pill-sm" style="font-size:10px">+ Remove Inbox</span>
+          </div>
+        </div>
+
+        <!-- Step 4: Triage -->
+        <div style="border-top:1px dashed #E2EAF4;padding-top:7px">
+          <div style="font-size:10px;font-weight:700;color:#486581;margin-bottom:4px">4 · TRIAGE</div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+            <div class="seg"><span style="padding:2px 6px">Low</span><span class="on" style="padding:2px 6px">Normal</span><span style="padding:2px 6px">High</span><span style="padding:2px 6px">Urgent</span></div>
+            <span class="chip" style="padding:2px 7px;font-size:10px">Stage: In-process ⌄</span>
+            <span class="pill-sm" style="font-size:10px">#Invoices</span>
+            <span class="pill-sm" style="font-size:10px">+ Tag</span>
+          </div>
+        </div>
+
+        <!-- Step 5: Action (5A Exclusive + 5B Multi-select) -->
+        <div style="border-top:1px dashed #E2EAF4;padding-top:7px">
+          <div style="font-size:10px;font-weight:700;color:#486581;margin-bottom:4px">5A · GMAIL DISPOSITION &nbsp;·&nbsp; 5B · FOLLOW-UPS</div>
+          <div class="seg" style="margin-bottom:5px"><span>Keep</span><span class="on">Archive</span><span>Bin</span><span>Spam</span></div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">
+            <span class="chip" style="padding:2px 6px;font-size:10px">Task</span>
+            <span class="chip" style="padding:2px 6px;font-size:10px">Reply</span>
+            <span class="chip" style="padding:2px 6px;font-size:10px">Zoho/Ledger</span>
+            <span class="chip" style="padding:2px 6px;font-size:10px;background:#FEF3F2;border-color:#FDA29B;color:#B42318;font-weight:600">☑ Patient / Classified</span>
+          </div>
+        </div>
+
+        <!-- Dual Comment Boxes -->
+        <div style="border-top:1px dashed #E2EAF4;padding-top:7px;display:grid;grid-template-columns:1fr 1fr;gap:6px">
+          <div style="background:#F8FAFE;border:1px solid #DCE6F3;border-radius:7px;padding:6px;font-size:10px;color:#64748B;height:44px">Internal Remark (saved)…</div>
+          <div style="background:#F5F9FF;border:1px solid #C5DCFA;border-radius:7px;padding:6px;font-size:10px;color:#1D4ED8;height:44px">AI Instruction (draft only)…</div>
+        </div>
+
+        <!-- Learn Preview + Split Do it! Button -->
+        <div style="margin-top:auto;border-top:1px solid #E6EDF6;padding-top:7px;display:flex;flex-direction:column;gap:6px">
+          <div style="font-size:10px;color:#334E68;display:flex;align-items:center;gap:5px">
+            <span style="color:#1E63E9;font-weight:700">☑</span>
+            <span><strong>Next time…</strong> Save ApexDiagnostics PDFs → Clinic FY &amp; Archive</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:7px">
+            <button type="button" style="flex:1;border:0;border-radius:9px;background:#1E63E9;color:#FFFFFF;padding:8px 12px;font-size:12.5px;font-weight:700">Do it! &nbsp;⌘↵ &nbsp;▾</button>
+            <span style="font-size:10px;color:#64748B;white-space:nowrap">5s Undo</span>
+          </div>
+        </div>
+      </div>
+
+      <div style="font-size:9.5px;color:#64748B;text-align:center">Codebook active: DPDP Act 2023 + Rules (May 2027) &amp; HIPAA Safe Harbor · Zero real data</div>
+    </aside>
+  </div>
+</div>
+
+</body>
+</html>

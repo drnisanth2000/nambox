@@ -101,6 +101,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const keyring = keyringFromEnv(env);
 
       sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
+      appOpts.tenantId = tenantId;
       auditFeed = new CommittedAuditFeed({
         sql,
         tenantId,

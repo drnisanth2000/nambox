@@ -62,7 +62,7 @@ export class EventBus {
       at: new Date().toISOString(),
     };
     for (const entry of this.subscribers) {
-      if (tenantId !== undefined && entry.tenantId !== undefined && entry.tenantId !== tenantId) {
+      if (entry.tenantId !== tenantId) {
         continue;
       }
       try {
@@ -74,18 +74,22 @@ export class EventBus {
     }
   }
 
-  disconnectBySession(sessionId: string): void {
+  disconnectBySession(sessionId: string, tenantId?: string): void {
     for (const entry of this.subscribers) {
-      if (entry.sessionId === sessionId) {
+      if (entry.sessionId === sessionId && (tenantId === undefined || entry.tenantId === tenantId)) {
         this.subscribers.delete(entry);
         entry.onClose?.();
       }
     }
   }
 
-  disconnectByPasskey(passkeyId: string): void {
+  disconnectByPasskey(passkeyId: string, tenantId?: string): void {
+    const normalized = passkeyId.toLowerCase();
     for (const entry of this.subscribers) {
-      if (entry.passkeyId === passkeyId) {
+      if (
+        entry.passkeyId?.toLowerCase() === normalized
+        && (tenantId === undefined || entry.tenantId === tenantId)
+      ) {
         this.subscribers.delete(entry);
         entry.onClose?.();
       }
@@ -149,7 +153,10 @@ export class CommittedAuditFeed {
     this.lastSeq = BigInt(maxSeq);
   }
 
-  /** Reads newly committed audit rows after `lastSeq` and publishes content-free events. */
+  /**
+   * Reads newly committed audit rows after `lastSeq`, coalesces repeated non-erasure change events
+   * per batch, and always delivers every distinct `record.erased` event.
+   */
   async pollOnce(): Promise<number> {
     if (this.inflight) return this.inflight;
     const run = (async () => {
@@ -161,19 +168,29 @@ export class CommittedAuditFeed {
            ORDER BY seq ASC
            LIMIT 100`,
       );
+      let recordsChanged = false;
+      let proposalsChanged = false;
+      let actionsChanged = false;
+      const erasedIds = new Set<string | undefined>();
       for (const row of rows) {
         const seq = BigInt(row.seq);
         if (seq > this.lastSeq) this.lastSeq = seq;
         const recordId = row.record_id ?? undefined;
         if (row.action === 'record.erase') {
-          this.eventBus.publish('record.erased', recordId, this.tenantId);
+          erasedIds.add(recordId);
         } else if (row.action.startsWith('mail.') || row.action.startsWith('record.')) {
-          this.eventBus.publish('records.changed', recordId, this.tenantId);
+          recordsChanged = true;
         } else if (row.action.startsWith('proposal.')) {
-          this.eventBus.publish('proposals.changed', recordId, this.tenantId);
+          proposalsChanged = true;
         } else if (row.action.startsWith('action.')) {
-          this.eventBus.publish('actions.changed', recordId, this.tenantId);
+          actionsChanged = true;
         }
+      }
+      if (recordsChanged) this.eventBus.publish('records.changed', undefined, this.tenantId);
+      if (proposalsChanged) this.eventBus.publish('proposals.changed', undefined, this.tenantId);
+      if (actionsChanged) this.eventBus.publish('actions.changed', undefined, this.tenantId);
+      for (const erasedId of erasedIds) {
+        this.eventBus.publish('record.erased', erasedId, this.tenantId);
       }
       return rows.length;
     })();
@@ -187,20 +204,24 @@ export class CommittedAuditFeed {
 
   start(): void {
     if (this.timer !== null || this.stopped) return;
-    const schedule = () => {
+    const schedule = (delayMs: number) => {
       if (this.stopped) return;
       this.timer = setTimeout(() => {
         this.timer = null;
+        let count = 0;
         void this.pollOnce()
+          .then((n) => {
+            count = n;
+          })
           .catch((err) => {
             this.onError?.(err);
           })
           .finally(() => {
-            schedule();
+            schedule(count >= 100 ? 0 : this.intervalMs);
           });
-      }, this.intervalMs);
+      }, delayMs);
     };
-    schedule();
+    schedule(this.intervalMs);
   }
 
   async stop(): Promise<void> {

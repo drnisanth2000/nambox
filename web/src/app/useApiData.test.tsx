@@ -251,4 +251,100 @@ describe('useApiData', () => {
     expect(screen.getByTestId('unkeyed').textContent).toBe('loading:')
     expect(loader).toHaveBeenCalledTimes(2)
   })
+
+  it('ignores uncommitted stale cache-miss resolutions across sibling hooks sharing a cacheKey', async () => {
+    const api = await setup()
+    const first = deferred<string>()
+    const second = deferred<string>()
+    let call = 0
+    const loader = () => {
+      call += 1
+      return call === 1 ? first.promise : second.promise
+    }
+    let reloadA!: () => void
+    function ProbeA() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'shared:inbox' })
+      reloadA = r.reload
+      return <p data-testid="a">{r.status}:{r.data ?? ''}</p>
+    }
+    function ProbeB() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'shared:inbox' })
+      return <p data-testid="b">{r.status}:{r.data ?? ''}</p>
+    }
+    render(
+      <ApiProvider api={api}>
+        <ProbeA />
+        <ProbeB />
+      </ApiProvider>,
+    )
+    expect(call).toBe(1)
+
+    await act(async () => {
+      reloadA()
+    })
+    await act(async () => second.resolve('post-write-fresh'))
+    await act(async () => first.resolve('pre-write-stale'))
+
+    expect(screen.getByTestId('a').textContent).toBe('ready:post-write-fresh')
+    expect(screen.getByTestId('b').textContent).toBe('ready:post-write-fresh')
+  })
+
+  it('invalidates and reloads on subsequent SSE ready events (reconnect recovery)', async () => {
+    const listeners = new Map<string, Set<(ev: MessageEvent) => void>>()
+    class FakeEventSource {
+      static CLOSED = 2
+      readyState = 1
+      constructor() {}
+      addEventListener(type: string, fn: EventListener) {
+        let set = listeners.get(type)
+        if (!set) {
+          set = new Set()
+          listeners.set(type, set)
+        }
+        set.add(fn as (ev: MessageEvent) => void)
+      }
+      removeEventListener(type: string, fn: EventListener) {
+        listeners.get(type)?.delete(fn as (ev: MessageEvent) => void)
+      }
+      close() {
+        this.readyState = 2
+      }
+    }
+    const prevEs = globalThis.EventSource
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource
+    try {
+      const api = await setup()
+      let call = 0
+      const loader = vi.fn(async () => {
+        call += 1
+        return `rec-${call}`
+      })
+      function Probe() {
+        const r = useApiData(() => loader(), [], { cacheKey: 'tab:reconnect' })
+        return <p data-testid="rec">{r.status}:{r.data ?? ''}</p>
+      }
+      render(
+        <ApiProvider api={api} liveEvents={true}>
+          <Probe />
+        </ApiProvider>,
+      )
+      await act(async () => Promise.resolve())
+      expect(screen.getByTestId('rec').textContent).toBe('ready:rec-1')
+
+      // Initial ready does not cause extra reload; second ready (reconnect) refreshes.
+      await act(async () => {
+        for (const fn of listeners.get('ready') ?? []) fn({ data: '{}' } as MessageEvent)
+      })
+      await act(async () => Promise.resolve())
+      expect(screen.getByTestId('rec').textContent).toBe('ready:rec-1')
+
+      await act(async () => {
+        for (const fn of listeners.get('ready') ?? []) fn({ data: '{}' } as MessageEvent)
+      })
+      await act(async () => Promise.resolve())
+      expect(screen.getByTestId('rec').textContent).toBe('ready:rec-2')
+    } finally {
+      globalThis.EventSource = prevEs
+    }
+  })
 })

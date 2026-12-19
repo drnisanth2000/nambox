@@ -178,6 +178,8 @@ export interface ApiRouterDeps {
   sessionCache?: SessionCache;
   /** Optional content-free SSE event bus for live invalidation. Defaults to a per-router instance. */
   eventBus?: EventBus;
+  /** Optional tenant UUID for fail-closed EventBus scoping. */
+  tenantId?: string;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -281,19 +283,29 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!session) {
         const gen = sessionCache.captureGeneration();
         session = await auth.verifySession(token);
-        if (session && !sessionCache.setIfGeneration(token, session, gen)) {
-          // An invalidation occurred while verifySession was in flight: re-verify once so a revoked
-          // session is rejected immediately (never calling next() or opening an SSE feed).
-          const gen2 = sessionCache.captureGeneration();
-          session = await auth.verifySession(token);
-          if (!session || !sessionCache.setIfGeneration(token, session, gen2)) {
-            sessionCache.deleteByToken(token);
+        if (session) {
+          const put = sessionCache.setIfGeneration(token, session, gen);
+          if (put === 'expired') {
             return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+          }
+          if (put === 'stale_generation') {
+            // An invalidation occurred while verifySession was in flight: re-verify once so a revoked
+            // session is rejected immediately without letting bogus cookies cascade-evict valid sessions.
+            const gen2 = sessionCache.captureGeneration();
+            session = await auth.verifySession(token);
+            if (!session) {
+              sessionCache.deleteByToken(token, { onlyIfPresent: true });
+              return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+            }
+            const put2 = sessionCache.setIfGeneration(token, session, gen2);
+            if (put2 !== 'stored') {
+              return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+            }
           }
         }
       }
       if (!session) {
-        sessionCache.deleteByToken(token);
+        sessionCache.deleteByToken(token, { onlyIfPresent: true });
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -378,8 +390,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       to_record_id: body.to_record_id,
       relation_type: body.relation_type as RelationType,
     });
-    eventBus.publish('records.changed', c.req.param('id'));
-    eventBus.publish('records.changed', body.to_record_id);
+    eventBus.publish('records.changed', c.req.param('id'), deps.tenantId);
+    eventBus.publish('records.changed', body.to_record_id, deps.tenantId);
     return c.json(created);
   });
 
@@ -391,7 +403,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const liveStatus = await deps.auth.getStatus(token);
       if (!liveStatus.authenticated) {
         sessionCache.deleteByToken(token);
-        eventBus.disconnectBySession(cachedSession.id);
+        eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       const [setup, counts, initialRecords] = await Promise.all([
@@ -467,6 +479,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           send(ev.type, ev as unknown as Record<string, unknown>);
         },
         {
+          ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
           ...(authSession ? { sessionId: authSession.id, passkeyId: authSession.passkeyId } : {}),
           onClose: done,
         },
@@ -501,7 +514,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const body = await readJsonObject(c);
     validateProposalIntent(body);
     const out = await requireRecords().createProposal(body as unknown as ProposalIntent, idempotencyKey(c));
-    eventBus.publish('proposals.changed');
+    eventBus.publish('proposals.changed', undefined, deps.tenantId);
     return c.json(out);
   });
 
@@ -512,8 +525,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       throw new ApiError(422, 'invalid_params', 'Shown content hashes must be a list of text hashes');
     }
     const out = await requireRecords().approveProposal(c.req.param('id'), hashes, idempotencyKey(c));
-    eventBus.publish('proposals.changed');
-    eventBus.publish('records.changed');
+    eventBus.publish('proposals.changed', undefined, deps.tenantId);
+    eventBus.publish('records.changed', undefined, deps.tenantId);
     return c.json(out);
   });
 
@@ -529,7 +542,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.note,
       idempotencyKey(c),
     );
-    eventBus.publish('proposals.changed');
+    eventBus.publish('proposals.changed', undefined, deps.tenantId);
     return c.json(out);
   });
 
@@ -547,7 +560,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.intent as Omit<IntentItem, 'record_id' | 'base_version_id'>,
       idempotencyKey(c),
     );
-    eventBus.publish('records.changed', c.req.param('id'));
+    eventBus.publish('records.changed', c.req.param('id'), deps.tenantId);
     return c.json(out);
   });
 
@@ -574,7 +587,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.about_record_id,
       idempotencyKey(c),
     );
-    eventBus.publish('actions.changed');
+    eventBus.publish('actions.changed', undefined, deps.tenantId);
     return c.json(out);
   });
 
@@ -588,7 +601,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.shown_action_hash,
       idempotencyKey(c),
     );
-    eventBus.publish('actions.changed');
+    eventBus.publish('actions.changed', undefined, deps.tenantId);
     return c.json(out);
   });
 
@@ -604,7 +617,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.note,
       idempotencyKey(c),
     );
-    eventBus.publish('actions.changed');
+    eventBus.publish('actions.changed', undefined, deps.tenantId);
     return c.json(out);
   });
 
@@ -762,7 +775,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       await deps.auth.logout(token);
     } finally {
       sessionCache.deleteByToken(token);
-      if (cachedSession) eventBus.disconnectBySession(cachedSession.id);
+      if (cachedSession) eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
     return c.json({ ok: true });
@@ -804,8 +817,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       return c.json(await deps.devices.revokeDevice(id, key));
     }
     const revoked = await deps.auth.revokeDevice(id, key);
-    sessionCache.invalidateByPasskey(id);
-    eventBus.disconnectByPasskey(id);
+    sessionCache.invalidateByPasskey(revoked.id);
+    eventBus.disconnectByPasskey(revoked.id, deps.tenantId);
     return c.json(revoked);
   });
 
@@ -970,9 +983,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.tags,
       idempotencyKey(c),
     );
-    eventBus.publish('records.changed', c.req.param('id'));
+    eventBus.publish('records.changed', c.req.param('id'), deps.tenantId);
     if (Array.isArray(tagResult.label_actions) && tagResult.label_actions.length > 0) {
-      eventBus.publish('actions.changed');
+      eventBus.publish('actions.changed', undefined, deps.tenantId);
     }
     return c.json(tagResult);
   });
@@ -987,7 +1000,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     try {
       const result = await deps.syncMail();
       if (result.changed > 0 || result.imported > 0) {
-        eventBus.publish('records.changed');
+        eventBus.publish('records.changed', undefined, deps.tenantId);
       }
       return c.json(result, 200);
     } catch (err) {

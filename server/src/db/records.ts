@@ -260,13 +260,18 @@ function asTimestamp(v: Json | undefined): Date | null {
  */
 export function extractCanonicalMetadata(content: VersionContent): CanonicalMetadata {
   const f = content.fields;
-  const rawSensitivity = asString(f.sensitivity)?.toLowerCase() ?? null;
+  const rawSensitivity = typeof f.sensitivity === 'string'
+    ? f.sensitivity.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().toLowerCase()
+    : null;
   const hasPhi = Boolean(content.phi && Object.keys(content.phi).length > 0);
-  const sensitivity: RecordSensitivity = hasPhi
+  const isHeld = typeof f.held === 'string' && f.held.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().length > 0;
+  const sensitivity: RecordSensitivity = hasPhi || isHeld
     ? 'phi'
-    : (rawSensitivity && VALID_SENSITIVITY.has(rawSensitivity as RecordSensitivity)
-      ? rawSensitivity as RecordSensitivity
-      : 'normal');
+    : !rawSensitivity
+      ? 'normal'
+      : VALID_SENSITIVITY.has(rawSensitivity as RecordSensitivity)
+        ? rawSensitivity as RecordSensitivity
+        : 'phi';
   const rawRetention = asString(f.retention_mode)?.toLowerCase() ?? null;
   const retentionMode: RetentionMode = rawRetention && VALID_RETENTION.has(rawRetention as RetentionMode)
     ? rawRetention as RetentionMode
@@ -338,7 +343,17 @@ export async function createRecordRelation(
   },
 ): Promise<RecordRelationRow> {
   const id = uuidv7();
-  const eventId = await appendAuditEvent(tx, tenantId, {
+  const eventId = uuidv7();
+  // Insert first (audit_event_id FK is DEFERRABLE INITIALLY DEFERRED) so audit_heads lock is held last.
+  const [row] = await tx<RecordRelationRow[]>`
+    INSERT INTO record_relations
+      (id, tenant_id, from_record_id, to_record_id, relation_type, created_by, audit_event_id)
+    VALUES
+      (${id}, ${tenantId}, ${input.fromRecordId}, ${input.toRecordId}, ${input.relationType},
+       ${input.actor.id}, ${eventId})
+    RETURNING *`;
+  await appendAuditEvent(tx, tenantId, {
+    id: eventId,
     actorId: input.actor.id,
     actorKind: input.actor.kind,
     action: 'record.relation_add',
@@ -352,13 +367,6 @@ export async function createRecordRelation(
       relation_type: input.relationType,
     },
   });
-  const [row] = await tx<RecordRelationRow[]>`
-    INSERT INTO record_relations
-      (id, tenant_id, from_record_id, to_record_id, relation_type, created_by, audit_event_id)
-    VALUES
-      (${id}, ${tenantId}, ${input.fromRecordId}, ${input.toRecordId}, ${input.relationType},
-       ${input.actor.id}, ${eventId})
-    RETURNING *`;
   return row!;
 }
 

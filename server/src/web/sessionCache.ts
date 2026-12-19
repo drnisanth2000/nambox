@@ -50,13 +50,13 @@ export class SessionCache {
     return entry.session;
   }
 
-  set(rawToken: string, session: AuthSession): void {
+  set(rawToken: string, session: AuthSession): boolean {
     const nowMs = this.now();
     const sessionExpiryMs = Date.parse(session.expiresAt);
     const expiresAtMs = Number.isFinite(sessionExpiryMs)
       ? Math.min(nowMs + this.ttlMs, sessionExpiryMs)
       : nowMs + this.ttlMs;
-    if (expiresAtMs <= nowMs) return;
+    if (expiresAtMs <= nowMs) return false;
 
     const key = hashSessionToken(rawToken);
     this.entries.delete(key);
@@ -67,25 +67,30 @@ export class SessionCache {
       this.entries.delete(oldest);
     }
     this.entries.set(key, { session, expiresAtMs });
-  }
-
-  /** Stores the verified session only if no revocation or clear happened since captureGeneration(). */
-  setIfGeneration(rawToken: string, session: AuthSession, expectedGeneration: number): boolean {
-    if (this.generation !== expectedGeneration) return false;
-    this.set(rawToken, session);
     return true;
   }
 
-  deleteByToken(rawToken: string | null | undefined): void {
-    if (!rawToken) return;
-    this.generation += 1;
-    this.entries.delete(hashSessionToken(rawToken));
+  /** Stores the verified session only if it is unexpired and no invalidation occurred since captureGeneration(). */
+  setIfGeneration(rawToken: string, session: AuthSession, expectedGeneration: number): 'stored' | 'expired' | 'stale_generation' {
+    if (this.generation !== expectedGeneration) return 'stale_generation';
+    return this.set(rawToken, session) ? 'stored' : 'expired';
+  }
+
+  deleteByToken(rawToken: string | null | undefined, opts: { onlyIfPresent?: boolean } = {}): boolean {
+    if (!rawToken) return false;
+    const key = hashSessionToken(rawToken);
+    const existed = this.entries.delete(key);
+    if (!opts.onlyIfPresent || existed) {
+      this.generation += 1;
+    }
+    return existed;
   }
 
   invalidateByPasskey(passkeyId: string): void {
+    const normalized = passkeyId.toLowerCase();
     this.generation += 1;
     for (const [k, entry] of this.entries) {
-      if (entry.session.passkeyId === passkeyId) {
+      if (entry.session.passkeyId.toLowerCase() === normalized) {
         this.entries.delete(k);
       }
     }

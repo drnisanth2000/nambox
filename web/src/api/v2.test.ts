@@ -207,5 +207,26 @@ describe('createStandInV2Api', () => {
     for (const badLimit of [0, -1, 101, 1.5]) {
       await expect(v2.queryRecordsSlim({ limit: badLimit })).rejects.toThrow(/between 1 and 100/);
     }
+
+    for (const [idx, fields] of [
+      { title: 'Padded', sensitivity: ' PHI ', workspaces: ['clinic'] },
+      { title: 'Cf', sensitivity: '\u200bvault', workspaces: ['clinic'] },
+      { title: 'Held', held: 'patient', workspace_tags: ['clinic'] },
+    ].entries()) {
+      const id = `mail-sens-edge-${idx}`;
+      const vid = `ver-sens-edge-${idx}`;
+      store.records.set(id, { id, kind: 'mail', current_version_id: vid });
+      store.versions.set(vid, {
+        id: vid, record_id: id, seq: 1, parent_version_id: null, trashed: false,
+        fields, body: 'Redacted', content_hash: '0'.repeat(64),
+        created_at: '2026-12-19T10:00:00Z', created_by: 'owner', source: 'create',
+      });
+    }
+    const edgePage = await v2.queryRecordsSlim({ limit: 100 });
+    for (let idx = 0; idx < 3; idx++) {
+      const hit = edgePage.items.find((r) => r.id === `mail-sens-edge-${idx}`);
+      expect(hit?.workspaces).toEqual([]);
+      expect(['phi', 'vault']).toContain(hit?.sensitivity);
+    }
   });
 });

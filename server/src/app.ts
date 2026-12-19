@@ -71,6 +71,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.secureCookies !== undefined ? { secureCookies: opts.secureCookies } : {}),
       ...(opts.sessionCache !== undefined ? { sessionCache: opts.sessionCache } : {}),
       ...(opts.eventBus !== undefined ? { eventBus: opts.eventBus } : {}),
+      ...(opts.tenantId !== undefined ? { tenantId: opts.tenantId } : {}),
     }));
   }
 

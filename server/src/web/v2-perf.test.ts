@@ -593,4 +593,133 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
       await running.close();
     }
   });
+
+  it('handles Round-2 security & streaming edge cases (uppercase revoke, bogus cookies, expiry, tenant isolation, bounds, mid-stream error, audit coalescing)', async () => {
+    const { Hono } = await import('hono');
+    const { listen } = await import('./listen.js');
+    const { CommittedAuditFeed } = await import('./events.js');
+    const { appendAuditEvent } = await import('../db/audit.js');
+
+    // 1. Fail-closed EventBus tenant isolation + case-insensitive passkey disconnect.
+    const bus = new EventBus();
+    const gotA: string[] = [];
+    const gotNone: string[] = [];
+    bus.subscribe((ev) => gotA.push(ev.type), { tenantId: 'tenant-a', passkeyId: '0190f000-0000-7000-8000-00000000aaaa' });
+    bus.subscribe((ev) => gotNone.push(ev.type));
+    bus.publish('records.changed', undefined, 'tenant-a');
+    expect(gotA).toEqual(['records.changed']);
+    expect(gotNone).toEqual([]);
+    bus.disconnectByPasskey('0190F000-0000-7000-8000-00000000AAAA', 'tenant-a');
+    expect(bus.size).toBe(1);
+    bus.clear();
+
+    // 2. Bogus cookies never bump global generation to lock out valid owner; uppercase revoke clears cache & SSE; expired session returns 401.
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: TENANT,
+      rpID: 'localhost',
+      expectedOrigin: 'http://localhost',
+      secureCookies: false,
+    } as ConstructorParameters<typeof AuthService>[0]);
+    const validSess = {
+      id: '0190f000-0000-7000-8000-00000000aaaa',
+      passkeyId: '0190f000-0000-7000-8000-00000000bbbb',
+      deviceName: 'Synthetic Mac',
+      createdAt: '2026-12-19T12:00:00.000Z',
+      expiresAt: '2027-01-18T12:00:00.000Z',
+    };
+    const cache = new SessionCache({ maxEntries: 16, ttlMs: 20_000, now: () => Date.parse('2026-12-19T12:00:00Z') });
+    const appBus = new EventBus();
+    const app = createApp({
+      auth,
+      tenantId: TENANT,
+      eventBus: appBus,
+      sessionCache: cache,
+      secureCookies: false,
+      records: new ServerApi({ sql: appSql, tenantId: TENANT, clock: { now: () => new Date('2026-12-19T12:00:00Z') } }),
+    });
+    const verifySpy = vi.spyOn(auth, 'verifySession');
+    let releaseValid!: (v: typeof validSess) => void;
+    let validStarted!: () => void;
+    const validReady = new Promise<void>((r) => { validStarted = r; });
+    verifySpy.mockImplementation(async (token) => {
+      if (token === 'owner-tok') {
+        validStarted();
+        return new Promise((r) => { releaseValid = r; });
+      }
+      return null;
+    });
+    const ownerReq = app.request('http://localhost/api/v1/account', { headers: { Cookie: 'nambox_session=owner-tok' } });
+    await validReady;
+    expect((await app.request('http://localhost/api/v1/account', { headers: { Cookie: 'nambox_session=junk-1' } })).status).toBe(401);
+    expect((await app.request('http://localhost/api/v1/account', { headers: { Cookie: 'nambox_session=junk-2' } })).status).toBe(401);
+    releaseValid(validSess);
+    expect((await ownerReq).status).toBe(200);
+    expect(cache.size).toBe(1);
+
+    // Uppercase UUID revoke still clears lowercase passkey cache & SSE.
+    vi.spyOn(auth, 'revokeDevice').mockResolvedValue({
+      id: validSess.passkeyId,
+      name: 'Synthetic Mac',
+      paired_at: validSess.createdAt,
+      last_seen_at: validSess.createdAt,
+      revoked_at: '2026-12-19T12:05:00.000Z',
+    });
+    appBus.subscribe(() => {}, { tenantId: TENANT, sessionId: validSess.id, passkeyId: validSess.passkeyId });
+    const revRes = await app.request(`http://localhost/api/v1/devices/${validSess.passkeyId.toUpperCase()}/revoke`, {
+      method: 'POST',
+      headers: {
+        Cookie: 'nambox_session=owner-tok',
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        'Idempotency-Key': 'upper-revoke-1',
+      },
+      body: '{}',
+    });
+    expect(revRes.status).toBe(200);
+    expect(cache.size).toBe(0);
+    expect(appBus.size).toBe(0);
+
+    // Expired session returned by verifySession is rejected with 401 (never treated as stored).
+    verifySpy.mockResolvedValueOnce({ ...validSess, expiresAt: '2026-12-19T11:59:59.000Z' });
+    expect((await app.request('http://localhost/api/v1/account', { headers: { Cookie: 'nambox_session=exp-tok' } })).status).toBe(401);
+    expect(cache.size).toBe(0);
+
+    // 3. queryRecordsSlim rejects oversized kinds array and long filter strings.
+    const api = new ServerApi({ sql: appSql, tenantId: TENANT, clock: { now: () => new Date('2026-12-19T12:00:00Z') } });
+    await expect(api.queryRecordsSlim({ kinds: Array.from({ length: 33 }, (_, i) => `k${i}`) })).rejects.toThrow(/Too many/);
+    await expect(api.queryRecordsSlim({ workspace: 'x'.repeat(201) })).rejects.toThrow(/too long/);
+
+    // 4. listen() destroys socket on mid-stream error instead of emitting clean chunked EOF.
+    const errApp = new Hono();
+    errApp.get('/boom', () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('partial'));
+        setTimeout(() => controller.error(new Error('boom')), 20);
+      },
+    })));
+    const srv = await listen(errApp, { host: '127.0.0.1', port: 0, onError: () => {} });
+    try {
+      const r = await fetch(`${srv.url}/boom`);
+      await expect(r.text()).rejects.toThrow();
+    } finally {
+      await srv.close();
+    }
+
+    // 5. CommittedAuditFeed coalesces repeated non-erasure events per poll batch while preserving record.erased.
+    const feedBus = new EventBus();
+    const seen: string[] = [];
+    feedBus.subscribe((ev) => seen.push(ev.type), { tenantId: TENANT });
+    const feed = new CommittedAuditFeed({ sql: appSql, tenantId: TENANT, eventBus: feedBus });
+    await feed.init();
+    await withTenant(appSql, TENANT, async (tx) => {
+      for (let i = 0; i < 5; i++) {
+        await appendAuditEvent(tx, TENANT, { actorId: null, actorKind: 'system', action: 'mail.import', outcome: 'committed' });
+      }
+      await appendAuditEvent(tx, TENANT, { actorId: null, actorKind: 'system', action: 'record.erase', outcome: 'committed' });
+    });
+    expect(await feed.pollOnce()).toBe(6);
+    expect(seen).toEqual(['records.changed', 'record.erased']);
+    await feed.stop();
+  });
 });

@@ -1115,10 +1115,20 @@ export class ServerApi implements NamBoxApi {
     if (cursorId !== null && !isUuid(cursorId)) {
       throw new ApiError(422, 'invalid_params', 'Invalid pagination cursor');
     }
-    const kinds = Array.isArray(q.kinds) && q.kinds.length > 0 ? q.kinds : null;
+    let kinds: string[] | null = null;
+    if (Array.isArray(q.kinds) && q.kinds.length > 0) {
+      const deduped = [...new Set(q.kinds.map((k) => k.trim()).filter(Boolean))];
+      if (deduped.length > 32) {
+        throw new ApiError(422, 'invalid_params', 'Too many record kinds requested');
+      }
+      kinds = deduped.length > 0 ? deduped : null;
+    }
     const workspace = typeof q.workspace === 'string' && q.workspace.trim() ? q.workspace.trim() : null;
     const tag = typeof q.tag === 'string' && q.tag.trim() ? q.tag.trim() : null;
     const department = typeof q.department === 'string' && q.department.trim() ? q.department.trim() : null;
+    if ((workspace && workspace.length > 200) || (tag && tag.length > 200) || (department && department.length > 200)) {
+      throw new ApiError(422, 'invalid_params', 'Filter value is too long');
+    }
     const includeTrashed = q.include_trashed === true;
 
     return this.tx(async (tx) => {

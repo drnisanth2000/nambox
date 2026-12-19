@@ -61,14 +61,20 @@ export function useApiData<T>(
         setState((s) => (s.status === 'loading' ? s : { status: 'loading', data: s.data }))
       }
       cache
-        .fetch<T>(cacheKey, () => load(api), {
+        .fetchWithMeta<T>(cacheKey, () => load(api), {
           onUpdate: (next) => {
             if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data: next })
           },
         })
         .then(
-          (data) => {
-            if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data })
+          (res) => {
+            if (!current || cache.getEpoch() !== startEpoch) return
+            if (res.committed) {
+              setState({ status: 'ready', data: res.value })
+            } else {
+              const latest = cache.get<T>(cacheKey)
+              if (latest) setState({ status: 'ready', data: latest.value })
+            }
           },
           (error: unknown) => {
             if (current && !hit && cache.getEpoch() === startEpoch) setState({ status: 'error', error })

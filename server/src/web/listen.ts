@@ -151,6 +151,7 @@ async function writeWebResponse(res: ServerResponse, webRes: Response, signal: A
     return;
   }
   signal.addEventListener('abort', cancelReader, { once: true });
+  let failed = false;
   try {
     while (!signal.aborted && !res.destroyed && !res.writableEnded) {
       const { done, value } = await reader.read();
@@ -170,10 +171,13 @@ async function writeWebResponse(res: ServerResponse, webRes: Response, signal: A
         });
       }
     }
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
     signal.removeEventListener('abort', cancelReader);
-    if (signal.aborted || res.destroyed) cancelReader();
-    if (!res.writableEnded) res.end();
+    if (failed || signal.aborted || res.destroyed) cancelReader();
+    if (!failed && !signal.aborted && !res.destroyed && !res.writableEnded) res.end();
   }
 }
 
@@ -228,10 +232,12 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
         } catch {
           // A failing error logger must never prevent returning the 500 response.
         }
-        if (!res.headersSent) {
-          res.statusCode = 500;
-          res.setHeader('content-type', 'application/json; charset=utf-8');
+        if (res.headersSent) {
+          res.destroy(err instanceof Error ? err : undefined);
+          return;
         }
+        res.statusCode = 500;
+        res.setHeader('content-type', 'application/json; charset=utf-8');
         res.end(JSON.stringify({ code: 'internal_error', message: 'Something went wrong on the server' }));
       }
     })();

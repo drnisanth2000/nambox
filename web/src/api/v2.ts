@@ -175,7 +175,19 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
       ? r.current.fields.retention_mode.trim().toLowerCase()
       : 'normal';
     const retentionMode = VALID_RETENTION.has(rawRetention) ? rawRetention : 'normal';
-    const sensitivity = typeof r.current.fields.sensitivity === 'string' ? r.current.fields.sensitivity.toLowerCase() : 'normal';
+    const VALID_SENS = new Set(['normal', 'sensitive', 'phi', 'vault']);
+    const rawSens = typeof r.current.fields.sensitivity === 'string'
+      ? r.current.fields.sensitivity.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().toLowerCase()
+      : '';
+    const isHeld = typeof r.current.fields.held === 'string'
+      && r.current.fields.held.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().length > 0;
+    const sensitivity = isHeld
+      ? 'phi'
+      : !rawSens
+        ? 'normal'
+        : VALID_SENS.has(rawSens)
+          ? rawSens
+          : 'phi';
     const hiddenMeta = sensitivity === 'phi' || sensitivity === 'vault';
     return {
       id: r.id,
@@ -315,17 +327,55 @@ const LIVE_EVENT_TYPES: readonly LiveEventType[] = [
 /** Subscribes to content-free SSE invalidation events from GET /api/v1/events. */
 export function subscribeLiveEvents(
   onEvent: (event: LiveEvent) => void,
-  opts: { baseUrl?: string } = {},
+  opts: { baseUrl?: string; onReconnect?: () => void } = {},
 ): () => void {
   if (typeof EventSource === 'undefined') return () => {};
   const baseUrl = (opts.baseUrl ?? '').replace(/\/+$/, '');
   const es = new EventSource(`${baseUrl}/api/v1/events`, { withCredentials: true });
-  const listeners: Array<[LiveEventType, (e: MessageEvent) => void]> = [];
+  const listeners: Array<[string, EventListener]> = [];
+  let closed = false;
+  let sawReady = false;
+  let probingAuth = false;
+
+  const onReady: EventListener = () => {
+    if (sawReady) {
+      opts.onReconnect?.();
+    } else {
+      sawReady = true;
+    }
+  };
+  es.addEventListener('ready', onReady);
+  listeners.push(['ready', onReady]);
+
+  const onError: EventListener = () => {
+    if (closed || probingAuth || es.readyState !== EventSource.CLOSED) return;
+    if (typeof globalThis.fetch !== 'function') return;
+    probingAuth = true;
+    void globalThis.fetch(`${baseUrl}/api/v1/auth/status`, { credentials: 'same-origin' })
+      .then(async (res) => {
+        if (closed) return;
+        const body = res.ok ? await res.json().catch(() => null) as { authenticated?: boolean } | null : null;
+        if (res.status === 401 || (body !== null && body.authenticated === false)) {
+          const g = globalThis as { dispatchEvent?: (e: unknown) => boolean; CustomEvent?: new (name: string) => unknown };
+          if (typeof g.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
+            g.dispatchEvent(new g.CustomEvent('nambox:unauthorized'));
+          }
+        }
+      })
+      .catch(() => {
+        // Network still offline; stay quiet until next explicit action or mount.
+      })
+      .finally(() => {
+        probingAuth = false;
+      });
+  };
+  es.addEventListener('error', onError);
+  listeners.push(['error', onError]);
 
   for (const type of LIVE_EVENT_TYPES) {
-    const handler = (ev: MessageEvent) => {
+    const handler: EventListener = (ev) => {
       try {
-        const parsed = JSON.parse(String(ev.data)) as LiveEvent;
+        const parsed = JSON.parse(String((ev as MessageEvent).data)) as LiveEvent;
         if (type === 'record.erased') {
           const g = globalThis as { dispatchEvent?: (e: unknown) => boolean; CustomEvent?: new (name: string) => unknown };
           if (typeof g.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
@@ -337,13 +387,14 @@ export function subscribeLiveEvents(
         // Ignore malformed heartbeat/event frames.
       }
     };
-    es.addEventListener(type, handler as EventListener);
+    es.addEventListener(type, handler);
     listeners.push([type, handler]);
   }
 
   return () => {
+    closed = true;
     for (const [type, handler] of listeners) {
-      es.removeEventListener(type, handler as EventListener);
+      es.removeEventListener(type, handler);
     }
     es.close();
   };

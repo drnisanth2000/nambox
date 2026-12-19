@@ -198,23 +198,33 @@ SELECT r.id,
        v.media_types,
        CASE
          WHEN v.erased_at IS NOT NULL
+           OR v.fields_enc IS NOT NULL
            OR v.sensitivity IN ('phi', 'vault')
-           OR lower(coalesce(v.fields->>'sensitivity', 'normal')) IN ('phi', 'vault')
+           OR (jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '')
+           OR lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) IN ('phi', 'vault')
          THEN '{}'::text[]
          WHEN cardinality(v.workspaces) > 0 THEN v.workspaces
-         WHEN jsonb_typeof(v.fields->'workspaces') = 'array' AND jsonb_array_length(v.fields->'workspaces') > 0
-         THEN ARRAY(
-           SELECT DISTINCT btrim(elem #>> '{}')
-             FROM jsonb_array_elements(v.fields->'workspaces') AS elem
-            WHERE jsonb_typeof(elem) = 'string' AND btrim(elem #>> '{}') <> ''
+         ELSE coalesce(
+           CASE
+             WHEN jsonb_typeof(v.fields->'workspaces') = 'array' AND jsonb_array_length(v.fields->'workspaces') > 0
+             THEN nullif(ARRAY(
+               SELECT DISTINCT btrim(elem #>> '{}')
+                 FROM jsonb_array_elements(v.fields->'workspaces') AS elem
+                WHERE jsonb_typeof(elem) = 'string' AND btrim(elem #>> '{}') <> ''
+             ), '{}'::text[])
+             ELSE NULL
+           END,
+           CASE
+             WHEN jsonb_typeof(v.fields->'workspace_tags') = 'array' AND jsonb_array_length(v.fields->'workspace_tags') > 0
+             THEN nullif(ARRAY(
+               SELECT DISTINCT btrim(elem #>> '{}')
+                 FROM jsonb_array_elements(v.fields->'workspace_tags') AS elem
+                WHERE jsonb_typeof(elem) = 'string' AND btrim(elem #>> '{}') <> ''
+             ), '{}'::text[])
+             ELSE NULL
+           END,
+           '{}'::text[]
          )
-         WHEN jsonb_typeof(v.fields->'workspace_tags') = 'array' AND jsonb_array_length(v.fields->'workspace_tags') > 0
-         THEN ARRAY(
-           SELECT DISTINCT btrim(elem #>> '{}')
-             FROM jsonb_array_elements(v.fields->'workspace_tags') AS elem
-            WHERE jsonb_typeof(elem) = 'string' AND btrim(elem #>> '{}') <> ''
-         )
-         ELSE '{}'::text[]
        END AS workspaces,
        v.department,
        v.people,
@@ -225,8 +235,13 @@ SELECT r.id,
        v.completed_at,
        CASE
          WHEN v.sensitivity <> 'normal' THEN v.sensitivity
-         WHEN v.erased_at IS NULL AND lower(coalesce(v.fields->>'sensitivity', 'normal')) IN ('sensitive', 'phi', 'vault')
-         THEN lower(v.fields->>'sensitivity')
+         WHEN v.erased_at IS NULL AND (
+           v.fields_enc IS NOT NULL
+           OR (jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '')
+         )
+         THEN 'phi'
+         WHEN v.erased_at IS NULL AND lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) IN ('sensitive', 'phi', 'vault')
+         THEN lower(btrim(v.fields->>'sensitivity'))
          ELSE v.sensitivity
        END AS sensitivity
   FROM records r

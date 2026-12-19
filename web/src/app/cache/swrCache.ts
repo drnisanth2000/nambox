@@ -106,6 +106,16 @@ export class SwrCache {
     fetcher: () => Promise<T>,
     opts?: { onUpdate?: (value: T) => void; force?: boolean },
   ): Promise<T> {
+    const res = await this.fetchWithMeta(key, fetcher, opts)
+    return res.value
+  }
+
+  /** Like fetch(), but exposes whether a miss/force result actually committed to the cache. */
+  async fetchWithMeta<T>(
+    key: string,
+    fetcher: () => Promise<T>,
+    opts?: { onUpdate?: (value: T) => void; force?: boolean },
+  ): Promise<{ value: T; committed: boolean }> {
     if (!opts?.force) {
       const cached = this.get<T>(key)
       if (cached) {
@@ -126,11 +136,11 @@ export class SwrCache {
               // Background revalidation errors leave the existing cached entry untouched.
             })
         }
-        return cached.value
+        return { value: cached.value, committed: true }
       }
     }
     const result = await this.startInflight(key, fetcher)
-    return result.value
+    return { value: result.value, committed: result.committed }
   }
 
   prefetch<T>(key: string, fetcher: () => Promise<T>): Promise<void> {

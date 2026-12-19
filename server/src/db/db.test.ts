@@ -1128,4 +1128,60 @@ describe('db: GB2 canonical views, knowledge graph RLS & Decision 155', () => {
       expect(wsMatches.map((r) => r.id)).not.toContain(legacyPhiId);
     });
   });
+
+  it('suppresses held, padded, invisible-char, fullwidth, and unknown sensitivity values (Decision 155)', async () => {
+    const { extractCanonicalMetadata } = await import('./records.js');
+    for (const fields of [
+      { held: 'patient', workspace_tags: ['clinic'], tags: ['money'] },
+      { sensitivity: '\u200bphi', workspaces: ['clinic'] },
+      { sensitivity: 'ｐｈｉ', workspaces: ['clinic'] },
+      { sensitivity: 'unknown_tier', workspaces: ['clinic'] },
+    ] as Array<Record<string, import('./canonical.js').Json>>) {
+      const meta = extractCanonicalMetadata({ fields, body: '', attachments: [], trashed: false });
+      expect(meta.sensitivity).toBe('phi');
+      expect(meta.workspaces).toEqual([]);
+      expect(meta.tags).toEqual([]);
+    }
+
+    const paddedPhiId = uuidv7();
+    const paddedPhiVerId = uuidv7();
+    const paddedPhiEv = uuidv7();
+    const heldId = uuidv7();
+    const heldVerId = uuidv7();
+    const heldEv = uuidv7();
+    const wsBlankId = uuidv7();
+    const wsBlankVerId = uuidv7();
+    const wsBlankEv = uuidv7();
+    const hash = 'c'.repeat(64);
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      for (const [rid, vid, ev, fields] of [
+        [paddedPhiId, paddedPhiVerId, paddedPhiEv, { sensitivity: ' PHI ', workspace_tags: ['Company'] }],
+        [heldId, heldVerId, heldEv, { held: 'unsure', workspace_tags: ['Company'] }],
+        [wsBlankId, wsBlankVerId, wsBlankEv, { workspaces: ['   '], workspace_tags: ['Company'] }],
+      ] as const) {
+        await tx`
+          INSERT INTO record_versions (id, record_id, tenant_id, seq, fields, body, attachments, content_hash, source, audit_event_id)
+          VALUES (${vid}, ${rid}, ${TENANT_A}, 1, ${JSON.stringify(fields)}::text::jsonb, 'Synthetic', '[]'::jsonb, ${hash}, 'import', ${ev})`;
+        await tx`
+          INSERT INTO records (id, tenant_id, kind, current_version_id)
+          VALUES (${rid}, ${TENANT_A}, 'mail', ${vid})`;
+        await appendAuditEvent(tx, TENANT_A, {
+          id: ev, actorId: OWNER.id, actorKind: 'owner',
+          action: 'mail.import', outcome: 'committed', recordId: rid, versionId: vid, contentHash: hash,
+        });
+      }
+    });
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      const rows = await tx<{ id: string; workspaces: string[]; sensitivity: string }[]>`
+        SELECT id, workspaces, sensitivity
+          FROM v_current_records
+         WHERE id IN (${paddedPhiId}::uuid, ${heldId}::uuid, ${wsBlankId}::uuid)`;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      expect(byId.get(paddedPhiId)).toEqual({ id: paddedPhiId, workspaces: [], sensitivity: 'phi' });
+      expect(byId.get(heldId)).toEqual({ id: heldId, workspaces: [], sensitivity: 'phi' });
+      expect(byId.get(wsBlankId)).toEqual({ id: wsBlankId, workspaces: ['Company'], sensitivity: 'normal' });
+    });
+  });
 });

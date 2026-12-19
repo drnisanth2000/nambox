@@ -89,8 +89,9 @@ resolve it yourself.
    patient/classified mail (`fields_enc`/`body_enc`), while external AI
    receives *only* anonymous Codebook generic case questions stripped via
    Presidio + Indian ID detectors + all 18 HIPAA Safe Harbor identifiers +
-   fail-closed leak check. Compliance target: **India DPDP Act 2023 + Rules
-   (May 2027)** and **HIPAA Safe Harbor**.
+   quasi-identifier removal + fail-closed leak check. Compliance target:
+   **India DPDP Act 2023 + Rules (May 2027)** (pending pre-launch legal review)
+   and **HIPAA Safe Harbor**.
 2. **No secrets.** No keys, tokens, passwords, cookies or real email
    addresses in tracked files. `.env` files stay untracked.
 3. **Nothing leaves without the person.** Any feature that sends, deletes,
@@ -109,9 +110,11 @@ resolve it yourself.
    once in canonical Postgres tables (`records`/`record_versions`,
    `proposals`/`action_proposals`, `audit_events`) — zero duplicate or parallel
    tables for Inbox, Outbox, Workspaces, Money/UPI, Subscriptions, or LifeMap.
-   Every screen and dashboard card is a read-only SQL `VIEW` or projection. Any
+   Every screen and dashboard card reads a plain `WITH (security_invoker =
+   true)` read-only SQL `VIEW` or projection (never materialized views over
+   tenant tables, §11.5), backed by indexes on the canonical base tables. Any
    speed cache or temporary buffer (client SWR RAM cache, short-TTL session
-   cache, ephemeral read digest, in-memory PDF/`qpdf` buffer) must have a
+   cache, ephemeral read digest, in-flight PDF/helper buffer) must have a
    bounded TTL and deterministic flush/wipe on completion, logout, `401`,
    revocation, or `record.erase`.
 
@@ -138,10 +141,12 @@ resolve it yourself.
 3. Branch from the latest `origin/main`, one branch per Goal Block / issue.
    `main` is protected: pull request only, no force-push.
 4. Open a pull request that says `Closes #<issue>` and fills in the template.
-   Open it as a **draft** with synthetic seed data, Playwright Desktop /
-   Tablet / Phone E2E checks, and live Oracle VM `staging` container
-   verification (no local preview, `V2-23`). Follow the review routine in
-   `docs/cloud-development.md` (234).
+   Open it as a **draft** with synthetic seed data and Playwright Desktop /
+   Tablet / Phone E2E checks (no local preview, `V2-23`). Cloud agents do **not**
+   deploy to the Oracle VM directly: stop and get owner authorization (or hand
+   the owner the 1-command staging step) so the owner verifies on the isolated
+   Oracle VM `staging` container before marking Ready. Follow the review
+   routine in `docs/cloud-development.md` (234).
 5. Run independent adversarial subagent review (`AGENTS.md` §1–7) plus free
    reviewers (Codex, Gemini, Qodo) in **draft** first. Promote **at most 1
    Ready pull request per ~60 minutes** so CodeRabbit reviews it once; batch
@@ -160,9 +165,10 @@ Assist, Grok Build). Flag, in this order:
 2. Anything that sends, deletes, pays or posts without an approved proposal,
    or an AI call in the request path of an approval.
 3. A database table without tenant scoping and row-level security (§11.5),
-   a write that bypasses versions and the audit log (§11.1, §11.4), or a
-   duplicate/parallel table or unbounded/unflushed cache violating `V2-25`
-   single source of truth.
+   a view missing `WITH (security_invoker = true)` or any materialized view
+   over tenant tables, a write that bypasses versions and the audit log (§11.1,
+   §11.4), or a duplicate/parallel table or unbounded/unflushed cache
+   violating `V2-25` single source of truth.
 4. A weakened test: edited assertions, skipped tests, looser types or lint.
 5. A dependency, framework or service the brief does not name.
 6. Work outside the issue's task contract or the current milestones.

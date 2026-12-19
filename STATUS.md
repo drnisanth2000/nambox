@@ -108,14 +108,26 @@ before each purge and kept.
 Authorized by the owner on 2026-12-19 (brief round 128, `V2-01`, `V2-04`,
 `V2-12`, `V2-15`, `V2-16`):
 
-- **3-way shadow comparison (`V2-04`, `V2-15`):** All 1,000 study mails receive
-  proposals from **3 engines** — `Generative LLM` (Codebook + OpenRouter ZDR),
-  `Decision Model` (Codebook + OpenRouter ZDR, pinned version), and
-  `Local ML & Code` — displayed as 3 compact engine cards above 1 shared
-  Proposal Pipeline.
+- **3-way shadow comparison (`V2-04`, `V2-15`):** Eligible non-PHI study mails
+  (subject to the budget-pause rule below) receive proposals from **3 engines**
+  — `Generative LLM` (Codebook + OpenRouter ZDR), `Decision Model` (Codebook +
+  OpenRouter ZDR, pinned version), and `Local ML & Code` — displayed as 3
+  compact engine cards above 1 shared Proposal Pipeline.
+- **Hosted call allowance & budget pause (amends Decision 222 "one per mail"):**
+  Each eligible study mail issues **up to 2 hosted Codebook calls** (1
+  Generative LLM + 1 ZDR Decision Model), both billed in integer micros against
+  the separate $50/month study budget. At the budget limit, affected study calls
+  **pause** while waiting for the owner's answer, and any paused/declined or
+  unsent call is logged as a **protocol deviation** (never skipped silently).
 - **Blinding (`V2-04`):** Randomized card order, neutral labels
   (`Option A` / `Option B` / `Option C`), and a random 1-in-10 blind reveal
-  until the owner decides.
+  where all 3 proposals stay hidden until the owner decides.
+- **3-engine outcome taxonomy (replaces 2-engine "four outcomes" for V2):**
+  Each study mail records per-engine match booleans (`generative_llm_matched`,
+  `decision_model_matched`, `local_ml_rules_matched` — all 8 agreement subsets),
+  the owner's final choice (`chosen_option`, `edited`, or `custom`), the
+  randomized `Option A/B/C` → engine mapping, and per-engine latency and
+  `cost_micros`.
 - **Shadow-mode Smart Router (`V2-16`):** During the 1,000-email window the
   router logs in shadow mode to empirically calibrate confidence thresholds
   (`τ_ml`, `τ_dm`) before live skipping begins; confidence never triggers
@@ -123,16 +135,22 @@ Authorized by the owner on 2026-12-19 (brief round 128, `V2-01`, `V2-04`,
 - **Structural-only Tier 2 local ML (`V2-01`, `V2-12`):** On-server local ML
   trains strictly on non-identifying structural features only
   (`sender_domain`, `has_pdf`, `dept`, `subject_shape`) — zero PHI text enters
-  model weights.
-- All existing invariants above remain unchanged: `phi = false` CHECK
+  model weights. Consistent with `phi = false` above and Decision 220, `phi =
+  true` clinic/patient records are excluded from study telemetry (and any
+  potentially identifying specialty `sender_domain` on `phi = true` records is
+  excluded from study training pending pre-launch DPDP legal review).
+- All storage invariants above remain unchanged: `phi = false` CHECK
   constraint, append-only + separate purge role, `sop_events` kept forever,
-  and blocks-of-100 analysis rule.
+  and blocks-of-100 indexing.
 
 ### Analysis rule
 
 Results are read as a series by **blocks of 100 mails** in arrival order, not
-by calendar month. Per block: the share of accepted proposals from the rules,
-the share from the AI, the four outcomes, and the AI touch rate. **No curve is
-fitted until there are at least five blocks.** With fewer, the per-block
-series and outcome counts are reported as they are, and the short window is
-stated as a limitation. Calendar months are a secondary view only.
+by calendar month. Per block: for the V1 2-engine study, the four two-engine
+outcomes; for the V2 3-engine shadow study (round 128 amendment above), the
+per-engine acceptance share (`Generative LLM`, `Decision Model`, `Local ML &
+Code`), 8-subset agreement counts, pairwise agreement, cost per mail in integer
+micros, override rate, and AI touch rate. **No curve is fitted until there are
+at least five blocks.** With fewer, the per-block series and outcome counts are
+reported as they are, and the short window is stated as a limitation. Calendar
+months are a secondary view only.

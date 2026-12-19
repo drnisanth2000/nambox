@@ -27,8 +27,10 @@ a browser profile or any credential.
   vertical Goal-Block issues in the **`V2 Core`** Milestone linked via
   `Closes #N` (skipping manual GitHub Projects v2 board dragging). Every Draft
   PR runs synthetic seed data + Playwright Desktop/Tablet/Phone viewport E2E
-  checks and is verified on an isolated Oracle VM `staging` container (no
-  local preview workflow).
+  checks (no local preview workflow). Cloud agents never deploy directly to
+  the Oracle VM: stop and obtain owner authorization (or hand the owner the
+  1-command staging step) so the isolated `staging` container is verified by
+  the owner before marking Ready.
 
 ## AI reviewers on every pull request
 

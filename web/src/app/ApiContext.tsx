@@ -61,9 +61,8 @@ export function ApiProvider({
   useEffect(() => {
     if (!shouldSubscribeLiveEvents) return
     return subscribeLiveEvents((ev) => {
-      if (ev.type !== 'record.erased') {
-        cache.invalidate()
-      }
+      if (ev.type === 'record.erased') return
+      cache.invalidate()
       setWrites((n) => n + 1)
     })
   }, [cache, shouldSubscribeLiveEvents])

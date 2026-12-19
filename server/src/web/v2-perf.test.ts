@@ -387,6 +387,7 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
       revoked_at: '2026-12-19T12:05:00.000Z',
     });
 
+    const eventBus = new EventBus();
     const sessionCache = new SessionCache({
       maxEntries: 16,
       ttlMs: 20_000,
@@ -394,6 +395,7 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
     });
     const app = createApp({
       auth,
+      eventBus,
       sessionCache,
       secureCookies: false,
       records: new ServerApi({
@@ -404,7 +406,7 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
     });
 
     const cookie = 'nambox_session=synthetic-race-token';
-    // 1. Race across logout.
+    // 1. Race across logout: stale result triggers re-verification and is rejected with 401.
     let resolveDelayed!: (v: typeof revokedSession | null) => void;
     let startedResolve!: () => void;
     const verifyStarted = new Promise<void>((r) => { startedResolve = r; });
@@ -412,35 +414,29 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
       resolveDelayed = r;
       startedResolve();
     }));
+    verifySpy.mockResolvedValueOnce(null);
 
     const inflightReq = app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
     await verifyStarted;
-    // Simulate logout invalidation while verifySession is still in flight.
     sessionCache.deleteByToken(cookie.slice('nambox_session='.length));
     resolveDelayed(revokedSession);
-    expect((await inflightReq).status).toBe(200);
+    expect((await inflightReq).status).toBe(401);
     expect(sessionCache.size).toBe(0);
 
-    verifySpy.mockResolvedValueOnce(null);
-    const afterLogout = await app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
-    expect(afterLogout.status).toBe(401);
-
-    // 2. Race across passkey revocation.
+    // 2. Race across passkey revocation on /api/v1/events: no SSE subscription may be created.
     const verifyStarted2 = new Promise<void>((r) => { startedResolve = r; });
     verifySpy.mockImplementationOnce(() => new Promise((r) => {
       resolveDelayed = r;
       startedResolve();
     }));
-    const inflightReq2 = app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
+    verifySpy.mockResolvedValueOnce(null);
+    const inflightSse = app.request('http://localhost/api/v1/events', { headers: { Cookie: cookie } });
     await verifyStarted2;
     sessionCache.invalidateByPasskey(revokedSession.passkeyId);
     resolveDelayed(revokedSession);
-    expect((await inflightReq2).status).toBe(200);
+    expect((await inflightSse).status).toBe(401);
     expect(sessionCache.size).toBe(0);
-
-    verifySpy.mockResolvedValueOnce(null);
-    const afterRevoke = await app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
-    expect(afterRevoke.status).toBe(401);
+    expect(eventBus.size).toBe(0);
 
     // 3. A session created afterward is still accepted and cached.
     verifySpy.mockResolvedValueOnce(freshSession);
@@ -508,53 +504,93 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
     expect(expiredRes.status).toBe(401);
   });
 
-  it('delivers record.erased via Postgres NOTIFY only after commit, never on rollback', async () => {
-    const { attachPgEventListener } = await import('./events.js');
+  it('delivers record.erased via RLS-scoped CommittedAuditFeed only after commit, never on rollback', async () => {
+    const { CommittedAuditFeed } = await import('./events.js');
     const { eraseRecordHistory } = await import('../db/erasure.js');
 
     const eventBus = new EventBus();
     const seen: Array<{ type: string; record_id?: string }> = [];
     eventBus.subscribe((ev) => seen.push(ev), { tenantId: TENANT });
-    const unlisten = await attachPgEventListener(appSql, TENANT, eventBus);
+    const feed = new CommittedAuditFeed({ sql: appSql, tenantId: TENANT, eventBus });
+    await feed.init();
 
+    const rec = await withTenant(appSql, TENANT, (tx) =>
+      createRecord(tx, TENANT, {
+        kind: 'mail',
+        content: {
+          fields: { subject: 'Audit Feed Erasure Test' },
+          body: 'Body to erase',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    // Rollback must NOT emit record.erased.
+    await expect(
+      withTenant(appSql, TENANT, async (tx) => {
+        await eraseRecordHistory(tx, TENANT, {
+          recordId: rec.recordId, actor: SYSTEM, keepCurrent: false, reason: 'rollback_test',
+        });
+        throw new Error('force rollback');
+      }),
+    ).rejects.toThrow('force rollback');
+    await feed.pollOnce();
+    expect(seen.some((ev) => ev.type === 'record.erased')).toBe(false);
+
+    // Commit MUST emit record.erased with only record_id.
+    await withTenant(appSql, TENANT, (tx) =>
+      eraseRecordHistory(tx, TENANT, {
+        recordId: rec.recordId, actor: SYSTEM, keepCurrent: false, reason: 'commit_test',
+      }),
+    );
+    await feed.pollOnce();
+    expect(seen.some((ev) => ev.type === 'record.erased' && ev.record_id === rec.recordId)).toBe(true);
+    await feed.stop();
+  });
+
+  it('streams SSE chunks over real HTTP listen() and cleans up subscribers on client disconnect', async () => {
+    const { listen } = await import('./listen.js');
+    const eventBus = new EventBus();
+    const app = createApp({
+      eventBus,
+      secureCookies: false,
+      records: new ServerApi({
+        sql: appSql,
+        tenantId: TENANT,
+        clock: { now: () => new Date() },
+      }),
+    });
+    const running = await listen(app, { host: '127.0.0.1', port: 0 });
+    const ac = new AbortController();
     try {
-      const rec = await withTenant(appSql, TENANT, (tx) =>
-        createRecord(tx, TENANT, {
-          kind: 'mail',
-          content: {
-            fields: { subject: 'Notify Erasure Test' },
-            body: 'Body to erase',
-            attachments: [],
-            trashed: false,
-          },
-          actor: SYSTEM,
-          source: 'import',
-          action: 'mail.import',
-        }),
-      );
+      const res = await fetch(`${running.url}/api/v1/events`, { signal: ac.signal });
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      const first = await reader.read();
+      expect(decoder.decode(first.value)).toContain('event: ready');
+      expect(eventBus.size).toBe(1);
 
-      // Rollback must NOT emit record.erased.
-      await expect(
-        withTenant(appSql, TENANT, async (tx) => {
-          await eraseRecordHistory(tx, TENANT, {
-            recordId: rec.recordId, actor: SYSTEM, keepCurrent: false, reason: 'rollback_test',
-          });
-          throw new Error('force rollback');
-        }),
-      ).rejects.toThrow('force rollback');
-      await new Promise((r) => setTimeout(r, 80));
-      expect(seen).toHaveLength(0);
+      eventBus.publish('records.changed', '0190f000-0000-7000-8000-00000000beef');
+      const second = await reader.read();
+      const payload = decoder.decode(second.value);
+      expect(payload).toContain('event: records.changed');
+      expect(payload).toContain('0190f000-0000-7000-8000-00000000beef');
 
-      // Commit MUST emit record.erased with only record_id.
-      await withTenant(appSql, TENANT, (tx) =>
-        eraseRecordHistory(tx, TENANT, {
-          recordId: rec.recordId, actor: SYSTEM, keepCurrent: false, reason: 'commit_test',
-        }),
-      );
-      await new Promise((r) => setTimeout(r, 120));
-      expect(seen.some((ev) => ev.type === 'record.erased' && ev.record_id === rec.recordId)).toBe(true);
+      ac.abort();
+      await reader.cancel().catch(() => {});
+      // Give the TCP socket close handler a brief moment to propagate abort + unsubscribe.
+      for (let i = 0; i < 20 && eventBus.size > 0; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(eventBus.size).toBe(0);
     } finally {
-      await unlisten();
+      ac.abort();
+      await running.close();
     }
   });
 });

@@ -281,7 +281,16 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!session) {
         const gen = sessionCache.captureGeneration();
         session = await auth.verifySession(token);
-        if (session) sessionCache.setIfGeneration(token, session, gen);
+        if (session && !sessionCache.setIfGeneration(token, session, gen)) {
+          // An invalidation occurred while verifySession was in flight: re-verify once so a revoked
+          // session is rejected immediately (never calling next() or opening an SSE feed).
+          const gen2 = sessionCache.captureGeneration();
+          session = await auth.verifySession(token);
+          if (!session || !sessionCache.setIfGeneration(token, session, gen2)) {
+            sessionCache.deleteByToken(token);
+            return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+          }
+        }
       }
       if (!session) {
         sessionCache.deleteByToken(token);

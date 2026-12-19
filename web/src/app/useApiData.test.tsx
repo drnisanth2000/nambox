@@ -215,4 +215,40 @@ describe('useApiData', () => {
       globalThis.EventSource = prevEs
     }
   })
+
+  it('clears retained data in unkeyed readers on erasure and logout without reloading on logout', async () => {
+    const api = await setup()
+    let call = 0
+    const loader = vi.fn(async () => {
+      call += 1
+      return `unkeyed-${call}`
+    })
+    function UnkeyedProbe() {
+      const r = useApiData(() => loader(), [])
+      return <p data-testid="unkeyed">{r.status}:{r.data ?? ''}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <UnkeyedProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('unkeyed').textContent).toBe('ready:unkeyed-1')
+    expect(loader).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:record-erased'))
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('unkeyed').textContent).toBe('ready:unkeyed-2')
+    expect(loader).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:logout'))
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('unkeyed').textContent).toBe('loading:')
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
 })

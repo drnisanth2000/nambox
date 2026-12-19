@@ -104,43 +104,113 @@ export class EventBus {
   }
 }
 
-export const NAMBOX_PG_EVENTS_CHANNEL = 'nambox_events';
+import type { Sql } from 'postgres';
+import { withTenant } from '../db/tenant.js';
 
-const VALID_LIVE_EVENT_TYPES = new Set<LiveEventType>([
-  'records.changed',
-  'proposals.changed',
-  'actions.changed',
-  'record.erased',
-]);
+export interface CommittedAuditFeedOptions {
+  sql: Sql;
+  tenantId: string;
+  eventBus: EventBus;
+  intervalMs?: number;
+  onError?: (err: unknown) => void;
+}
 
 /**
- * Bridges Postgres transactional NOTIFY events (`pg_notify('nambox_events', ...)`)
- * into the in-process EventBus. Payloads carry only event type, tenant_id, and optional record_id.
+ * RLS-scoped, post-commit event feed derived strictly from canonical `audit_events`.
+ * Avoids coupling Delete Forever commits to Postgres NOTIFY queue capacity and never
+ * broadcasts identifiers across a database-wide notification channel.
  */
-export async function attachPgEventListener(
-  sql: import('postgres').Sql,
-  tenantId: string,
-  eventBus: EventBus,
-  onError?: (err: unknown) => void,
-): Promise<() => Promise<void>> {
-  const handle = await sql.listen(NAMBOX_PG_EVENTS_CHANNEL, (payload) => {
+export class CommittedAuditFeed {
+  private readonly sql: Sql;
+  private readonly tenantId: string;
+  private readonly eventBus: EventBus;
+  private readonly intervalMs: number;
+  private readonly onError?: (err: unknown) => void;
+  private lastSeq = 0n;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private inflight: Promise<number> | null = null;
+  private stopped = false;
+
+  constructor(opts: CommittedAuditFeedOptions) {
+    this.sql = opts.sql;
+    this.tenantId = opts.tenantId;
+    this.eventBus = opts.eventBus;
+    this.intervalMs = opts.intervalMs ?? 2_000;
+    if (opts.onError !== undefined) this.onError = opts.onError;
+  }
+
+  /** Positions cursor at current max audit seq so historical events are never replayed on boot. */
+  async init(): Promise<void> {
+    const maxSeq = await withTenant(this.sql, this.tenantId, async (tx) => {
+      const [row] = await tx<{ max_seq: string }[]>`
+        SELECT coalesce(max(seq), 0)::text AS max_seq FROM audit_events`;
+      return row?.max_seq ?? '0';
+    });
+    this.lastSeq = BigInt(maxSeq);
+  }
+
+  /** Reads newly committed audit rows after `lastSeq` and publishes content-free events. */
+  async pollOnce(): Promise<number> {
+    if (this.inflight) return this.inflight;
+    const run = (async () => {
+      const rows = await withTenant(this.sql, this.tenantId, (tx) =>
+        tx<{ seq: string; action: string; record_id: string | null }[]>`
+          SELECT seq::text, action, record_id
+            FROM audit_events
+           WHERE seq > ${this.lastSeq.toString()}::bigint
+           ORDER BY seq ASC
+           LIMIT 100`,
+      );
+      for (const row of rows) {
+        const seq = BigInt(row.seq);
+        if (seq > this.lastSeq) this.lastSeq = seq;
+        const recordId = row.record_id ?? undefined;
+        if (row.action === 'record.erase') {
+          this.eventBus.publish('record.erased', recordId, this.tenantId);
+        } else if (row.action.startsWith('mail.') || row.action.startsWith('record.')) {
+          this.eventBus.publish('records.changed', recordId, this.tenantId);
+        } else if (row.action.startsWith('proposal.')) {
+          this.eventBus.publish('proposals.changed', recordId, this.tenantId);
+        } else if (row.action.startsWith('action.')) {
+          this.eventBus.publish('actions.changed', recordId, this.tenantId);
+        }
+      }
+      return rows.length;
+    })();
+    this.inflight = run;
     try {
-      const parsed = JSON.parse(payload) as {
-        type?: unknown;
-        tenant_id?: unknown;
-        record_id?: unknown;
-      };
-      if (parsed.tenant_id !== tenantId) return;
-      if (typeof parsed.type !== 'string' || !VALID_LIVE_EVENT_TYPES.has(parsed.type as LiveEventType)) return;
-      const recordId = typeof parsed.record_id === 'string' && parsed.record_id.length > 0
-        ? parsed.record_id
-        : undefined;
-      eventBus.publish(parsed.type as LiveEventType, recordId, tenantId);
-    } catch (err) {
-      onError?.(err);
+      return await run;
+    } finally {
+      if (this.inflight === run) this.inflight = null;
     }
-  });
-  return async () => {
-    await handle.unlisten();
-  };
+  }
+
+  start(): void {
+    if (this.timer !== null || this.stopped) return;
+    const schedule = () => {
+      if (this.stopped) return;
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        void this.pollOnce()
+          .catch((err) => {
+            this.onError?.(err);
+          })
+          .finally(() => {
+            schedule();
+          });
+      }, this.intervalMs);
+    };
+    schedule();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    if (this.inflight) {
+      await this.inflight.catch(() => {});
+    }
+  }
 }

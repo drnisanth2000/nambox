@@ -38,8 +38,8 @@ export function useApiData<T>(
   }, [cache, cacheKey])
 
   useEffect(() => {
-    if (!cacheKey) return
     return cache.subscribeClear((reason) => {
+      if (reason === 'device-revoked' && !cacheKey) return
       setState({ status: 'loading' })
       if (reason === 'erased') setTick((n) => n + 1)
     })
@@ -78,10 +78,10 @@ export function useApiData<T>(
       setState((s) => (s.status === 'loading' ? s : { status: 'loading', data: s.data }))
       load(api).then(
         (data) => {
-          if (current) setState({ status: 'ready', data })
+          if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data })
         },
         (error: unknown) => {
-          if (current) setState({ status: 'error', error })
+          if (current && cache.getEpoch() === startEpoch) setState({ status: 'error', error })
         },
       )
     }

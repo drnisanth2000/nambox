@@ -101,6 +101,7 @@ async function toWebRequest(
   req: IncomingMessage,
   allowedHostnames: ReadonlySet<string>,
   maxBodyBytes: number,
+  signal: AbortSignal,
 ): Promise<Request> {
   const rawHost = req.headers.host ?? '127.0.0.1';
   const hostname = extractHostname(rawHost);
@@ -119,7 +120,7 @@ async function toWebRequest(
   }
   const method = (req.method ?? 'GET').toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
-  const init: RequestInit = { method, headers };
+  const init: RequestInit = { method, headers, signal };
   if (hasBody) {
     const body = await readBoundedBody(req, maxBodyBytes);
     init.body = new Uint8Array(body);
@@ -127,7 +128,7 @@ async function toWebRequest(
   return new Request(url, init);
 }
 
-async function writeWebResponse(res: ServerResponse, webRes: Response): Promise<void> {
+async function writeWebResponse(res: ServerResponse, webRes: Response, signal: AbortSignal): Promise<void> {
   res.statusCode = webRes.status;
   const setCookies = webRes.headers.getSetCookie?.() ?? [];
   for (const [key, value] of webRes.headers.entries()) {
@@ -139,8 +140,41 @@ async function writeWebResponse(res: ServerResponse, webRes: Response): Promise<
     res.end();
     return;
   }
-  const buf = Buffer.from(await webRes.arrayBuffer());
-  res.end(buf);
+  res.flushHeaders?.();
+  const reader = webRes.body.getReader();
+  const cancelReader = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (signal.aborted) {
+    cancelReader();
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  signal.addEventListener('abort', cancelReader, { once: true });
+  try {
+    while (!signal.aborted && !res.destroyed && !res.writableEnded) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (!res.write(value)) {
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            res.off('drain', finish);
+            res.off('close', finish);
+            res.off('error', finish);
+            resolve();
+          };
+          res.once('drain', finish);
+          res.once('close', finish);
+          res.once('error', finish);
+        });
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', cancelReader);
+    if (signal.aborted || res.destroyed) cancelReader();
+    if (!res.writableEnded) res.end();
+  }
 }
 
 export async function listen(app: Hono, opts: ListenOptions = {}): Promise<RunningServer> {
@@ -163,12 +197,18 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
   );
 
   const server = createServer((req, res) => {
+    const ac = new AbortController();
+    const onResClose = () => {
+      if (!res.writableEnded) ac.abort();
+    };
+    res.once('close', onResClose);
     void (async () => {
       try {
-        const webReq = await toWebRequest(req, allowedHostnames, maxBodyBytes);
+        const webReq = await toWebRequest(req, allowedHostnames, maxBodyBytes, ac.signal);
         const webRes = await app.fetch(webReq);
-        await writeWebResponse(res, webRes);
+        await writeWebResponse(res, webRes, ac.signal);
       } catch (err) {
+        if (ac.signal.aborted) return;
         if (err instanceof RequestLimitError) {
           if (!res.headersSent) {
             res.statusCode = err.status;

@@ -29,7 +29,7 @@ export const WIPE_EVENTS = [
 ] as const
 
 export type WipeEventName = (typeof WIPE_EVENTS)[number]
-export type ClearReason = 'wipe' | 'erased'
+export type ClearReason = 'wipe' | 'erased' | 'device-revoked'
 
 export function dispatchWipeEvent(name: WipeEventName): void {
   const g = globalThis as { dispatchEvent?: (ev: unknown) => boolean; CustomEvent?: new (type: string) => unknown }
@@ -182,14 +182,19 @@ export class SwrCache {
   /** Attaches automatic wipe listeners for 401/logout/device-revoke/record-erase events. */
   attachWipeListeners(target: EventTarget | undefined = typeof window !== 'undefined' ? window : undefined): () => void {
     if (!target) return () => {}
-    const onWipe = () => this.clear('wipe')
-    const onErased = () => this.clear('erased')
-    for (const eventName of WIPE_EVENTS) {
-      target.addEventListener(eventName, eventName === 'nambox:record-erased' ? onErased : onWipe)
-    }
+    const listeners: Array<[WipeEventName, EventListener]> = WIPE_EVENTS.map((eventName) => {
+      const reason: ClearReason = eventName === 'nambox:record-erased'
+        ? 'erased'
+        : eventName === 'nambox:device-revoked'
+          ? 'device-revoked'
+          : 'wipe'
+      const handler: EventListener = () => this.clear(reason)
+      target.addEventListener(eventName, handler)
+      return [eventName, handler]
+    })
     return () => {
-      for (const eventName of WIPE_EVENTS) {
-        target.removeEventListener(eventName, eventName === 'nambox:record-erased' ? onErased : onWipe)
+      for (const [eventName, handler] of listeners) {
+        target.removeEventListener(eventName, handler)
       }
     }
   }

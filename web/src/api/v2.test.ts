@@ -118,4 +118,94 @@ describe('createStandInV2Api', () => {
     expect(boot.initial_records.items).toHaveLength(50);
     expect(boot.counts.inbox).toBeGreaterThan(50);
   });
+
+  it('maps canonical metadata for normal records, suppresses for phi/vault, validates limits, and trims filters', async () => {
+    const { store, api } = await makeFixtureApi();
+    const normId = 'mail-meta-normal';
+    const normVid = 'ver-meta-normal';
+    store.records.set(normId, { id: normId, kind: 'mail', current_version_id: normVid });
+    store.versions.set(normVid, {
+      id: normVid,
+      record_id: normId,
+      seq: 1,
+      parent_version_id: null,
+      trashed: false,
+      fields: {
+        title: 'Normal Meta',
+        workspaces: ['clinic'],
+        tags: ['urgent'],
+        department: 'Cardiology',
+        retention_mode: 'ARCHIVED',
+        media_types: ['application/pdf', 'application/pdf'],
+        people: ['Dr. Meera Nair'],
+        waiting_on: 'VendorOne',
+        due_at: '2026-12-30T10:00:00Z',
+        completed_at: '2026-12-31T10:00:00Z',
+      },
+      body: 'Synthetic body',
+      content_hash: 'e'.repeat(64),
+      created_at: '2026-12-19T10:00:00Z',
+      created_by: 'owner',
+      source: 'create',
+    });
+
+    const phiId = 'mail-meta-phi';
+    const phiVid = 'ver-meta-phi';
+    store.records.set(phiId, { id: phiId, kind: 'mail', current_version_id: phiVid });
+    store.versions.set(phiVid, {
+      id: phiVid,
+      record_id: phiId,
+      seq: 1,
+      parent_version_id: null,
+      trashed: false,
+      fields: {
+        title: 'PHI Meta',
+        sensitivity: 'PHI',
+        workspaces: ['clinic'],
+        retention_mode: 'archived',
+        media_types: ['application/pdf'],
+        people: ['Patient Placeholder'],
+        waiting_on: 'Lab',
+        due_at: '2026-12-30T10:00:00Z',
+        completed_at: '2026-12-31T10:00:00Z',
+      },
+      body: 'Redacted placeholder',
+      content_hash: 'f'.repeat(64),
+      created_at: '2026-12-19T10:00:00Z',
+      created_by: 'owner',
+      source: 'create',
+    });
+
+    const v2 = createStandInV2Api(api);
+    const filtered = await v2.queryRecordsSlim({
+      workspace: ' clinic ',
+      tag: ' urgent ',
+      department: ' Cardiology ',
+    });
+    expect(filtered.items.map((r) => r.id)).toEqual([normId]);
+    expect(filtered.items[0]).toMatchObject({
+      retention_mode: 'archived',
+      media_types: ['application/pdf'],
+      people: ['Dr. Meera Nair'],
+      waiting_on: 'VendorOne',
+      due_at: '2026-12-30T10:00:00Z',
+      completed_at: '2026-12-31T10:00:00Z',
+    });
+
+    const whitespaceIgnored = await v2.queryRecordsSlim({ workspace: '   ', tag: '', department: '\t' });
+    const phiItem = whitespaceIgnored.items.find((r) => r.id === phiId);
+    expect(phiItem).toMatchObject({
+      retention_mode: 'normal',
+      media_types: [],
+      people: [],
+      workspaces: [],
+      waiting_on: null,
+      due_at: null,
+      completed_at: null,
+    });
+
+    for (const badLimit of [0, -1, 101, 1.5]) {
+      await expect(v2.queryRecordsSlim({ limit: badLimit })).rejects.toThrow(/between 1 and 100/);
+    }
+  });
 });

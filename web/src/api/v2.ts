@@ -149,16 +149,32 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
     return out;
   }
 
+  const VALID_RETENTION = new Set(['normal', 'ephemeral', 'archived']);
+
+  function stringArray(v: unknown): string[] {
+    if (!Array.isArray(v)) return [];
+    const out = new Set<string>();
+    for (const x of v) {
+      if (typeof x === 'string' && x.trim()) out.add(x.trim());
+    }
+    return [...out];
+  }
+
+  function trimOrNull(v: unknown): string | null {
+    return typeof v === 'string' && v.trim() ? v.trim() : null;
+  }
+
   function toSlimItem(r: { id: string; kind: string; current: Version }) {
-    const workspaces = Array.isArray(r.current.fields.workspaces) && (r.current.fields.workspaces as unknown[]).length > 0
-      ? (r.current.fields.workspaces as string[]).filter((x): x is string => typeof x === 'string')
-      : Array.isArray(r.current.fields.workspace_tags)
-        ? (r.current.fields.workspace_tags as string[]).filter((x): x is string => typeof x === 'string')
-        : [];
-    const tags = Array.isArray(r.current.fields.tags)
-      ? (r.current.fields.tags as string[]).filter((x): x is string => typeof x === 'string')
-      : [];
-    const department = typeof r.current.fields.department === 'string' ? r.current.fields.department : null;
+    const rawWorkspaces = stringArray(r.current.fields.workspaces);
+    const workspaces = rawWorkspaces.length > 0 ? rawWorkspaces : stringArray(r.current.fields.workspace_tags);
+    const tags = stringArray(r.current.fields.tags);
+    const mediaTypes = stringArray(r.current.fields.media_types);
+    const people = stringArray(r.current.fields.people);
+    const department = trimOrNull(r.current.fields.department);
+    const rawRetention = typeof r.current.fields.retention_mode === 'string'
+      ? r.current.fields.retention_mode.trim().toLowerCase()
+      : 'normal';
+    const retentionMode = VALID_RETENTION.has(rawRetention) ? rawRetention : 'normal';
     const sensitivity = typeof r.current.fields.sensitivity === 'string' ? r.current.fields.sensitivity.toLowerCase() : 'normal';
     const hiddenMeta = sensitivity === 'phi' || sensitivity === 'vault';
     return {
@@ -173,19 +189,19 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
       version_created_at: r.current.created_at,
       source: r.current.source,
       erased_at: null,
-      occurred_at: hiddenMeta ? null : (typeof r.current.fields.occurred_at === 'string' ? r.current.fields.occurred_at : null),
-      source_date: hiddenMeta ? null : (typeof r.current.fields.source_date === 'string' ? r.current.fields.source_date : null),
-      record_kind: hiddenMeta ? null : (typeof r.current.fields.record_kind === 'string' ? r.current.fields.record_kind : null),
-      source_channel: hiddenMeta ? null : (typeof r.current.fields.source_channel === 'string' ? r.current.fields.source_channel : null),
-      retention_mode: 'normal',
-      media_types: [],
+      occurred_at: hiddenMeta ? null : trimOrNull(r.current.fields.occurred_at),
+      source_date: hiddenMeta ? null : trimOrNull(r.current.fields.source_date),
+      record_kind: hiddenMeta ? null : trimOrNull(r.current.fields.record_kind),
+      source_channel: hiddenMeta ? null : trimOrNull(r.current.fields.source_channel),
+      retention_mode: hiddenMeta ? 'normal' : retentionMode,
+      media_types: hiddenMeta ? [] : mediaTypes,
       workspaces: hiddenMeta ? [] : workspaces,
       department: hiddenMeta ? null : department,
-      people: [],
+      people: hiddenMeta ? [] : people,
       tags: hiddenMeta ? [] : tags,
-      waiting_on: null,
-      due_at: null,
-      completed_at: null,
+      waiting_on: hiddenMeta ? null : trimOrNull(r.current.fields.waiting_on),
+      due_at: hiddenMeta ? null : trimOrNull(r.current.fields.due_at),
+      completed_at: hiddenMeta ? null : trimOrNull(r.current.fields.completed_at),
       sensitivity,
     };
   }
@@ -193,17 +209,23 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
   return {
     async queryRecordsSlim(q: SlimQuery = {}): Promise<SlimQueryPage> {
       const limit = q.limit ?? 50;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new ApiError(422, 'invalid_params', 'Page limit must be between 1 and 100');
+      }
       const kindsFilter = Array.isArray(q.kinds) && q.kinds.length > 0 ? new Set(q.kinds) : null;
-      const cursor = typeof q.cursor === 'string' && q.cursor.trim().length > 0 ? q.cursor.trim() : null;
+      const workspace = trimOrNull(q.workspace);
+      const tag = trimOrNull(q.tag);
+      const department = trimOrNull(q.department);
+      const cursor = trimOrNull(q.cursor);
       const all = await readAllRecords();
       const matching = all
         .filter((r) => r.kind !== 'study_entry')
         .filter((r) => !kindsFilter || kindsFilter.has(r.kind))
         .filter((r) => q.include_trashed === true || !r.current.trashed)
         .map(toSlimItem)
-        .filter((item) => !q.workspace || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.workspaces.includes(q.workspace)))
-        .filter((item) => !q.tag || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.tags.includes(q.tag)))
-        .filter((item) => !q.department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.department === q.department))
+        .filter((item) => !workspace || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.workspaces.includes(workspace)))
+        .filter((item) => !tag || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.tags.includes(tag)))
+        .filter((item) => !department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.department === department))
         .sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
         .filter((item) => cursor === null || item.id < cursor);
       const hasMore = matching.length > limit;

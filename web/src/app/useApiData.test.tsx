@@ -331,20 +331,58 @@ describe('useApiData', () => {
       await act(async () => Promise.resolve())
       expect(screen.getByTestId('rec').textContent).toBe('ready:rec-1')
 
-      // Initial ready does not cause extra reload; second ready (reconnect) refreshes.
-      await act(async () => {
-        for (const fn of listeners.get('ready') ?? []) fn({ data: '{}' } as MessageEvent)
-      })
-      await act(async () => Promise.resolve())
-      expect(screen.getByTestId('rec').textContent).toBe('ready:rec-1')
-
+      // Both initial ready (closes initial-read/subscribe gap) and reconnect ready refresh.
       await act(async () => {
         for (const fn of listeners.get('ready') ?? []) fn({ data: '{}' } as MessageEvent)
       })
       await act(async () => Promise.resolve())
       expect(screen.getByTestId('rec').textContent).toBe('ready:rec-2')
+
+      await act(async () => {
+        for (const fn of listeners.get('ready') ?? []) fn({ data: '{}' } as MessageEvent)
+      })
+      await act(async () => Promise.resolve())
+      expect(screen.getByTestId('rec').textContent).toBe('ready:rec-3')
     } finally {
       globalThis.EventSource = prevEs
     }
+  })
+
+  it('recovers sibling hook when invalidated request finishes before its replacement', async () => {
+    const api = await setup()
+    const first = deferred<string>()
+    const second = deferred<string>()
+    let call = 0
+    const loader = () => {
+      call += 1
+      return call === 1 ? first.promise : second.promise
+    }
+    let reloadA!: () => void
+    function ProbeA() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'shared:order' })
+      reloadA = r.reload
+      return <p data-testid="oa">{r.status}:{r.data ?? ''}</p>
+    }
+    function ProbeB() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'shared:order' })
+      return <p data-testid="ob">{r.status}:{r.data ?? ''}</p>
+    }
+    render(
+      <ApiProvider api={api}>
+        <ProbeA />
+        <ProbeB />
+      </ApiProvider>,
+    )
+    expect(call).toBe(1)
+
+    await act(async () => {
+      reloadA()
+    })
+    // Opposite order: invalidated first finishes BEFORE replacement second.
+    await act(async () => first.resolve('pre-write-stale'))
+    await act(async () => second.resolve('post-write-fresh'))
+
+    expect(screen.getByTestId('oa').textContent).toBe('ready:post-write-fresh')
+    expect(screen.getByTestId('ob').textContent).toBe('ready:post-write-fresh')
   })
 })

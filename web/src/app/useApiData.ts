@@ -73,7 +73,11 @@ export function useApiData<T>(
               setState({ status: 'ready', data: res.value })
             } else {
               const latest = cache.get<T>(cacheKey)
-              if (latest) setState({ status: 'ready', data: latest.value })
+              if (latest) {
+                setState({ status: 'ready', data: latest.value })
+              } else {
+                setTick((n) => n + 1)
+              }
             }
           },
           (error: unknown) => {

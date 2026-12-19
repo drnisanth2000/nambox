@@ -1182,6 +1182,20 @@ describe('db: GB2 canonical views, knowledge graph RLS & Decision 155', () => {
       expect(byId.get(paddedPhiId)).toEqual({ id: paddedPhiId, workspaces: [], sensitivity: 'phi' });
       expect(byId.get(heldId)).toEqual({ id: heldId, workspaces: [], sensitivity: 'phi' });
       expect(byId.get(wsBlankId)).toEqual({ id: wsBlankId, workspaces: ['Company'], sensitivity: 'normal' });
+
+      const idxRows = await migrate<{ indexname: string; indexdef: string }[]>`
+        SELECT indexname, indexdef
+          FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND indexname IN (
+             'idx_rv_tenant_occurred', 'idx_rv_tenant_due',
+             'idx_rv_workspaces_gin', 'idx_rv_tags_gin', 'idx_rv_people_gin'
+           )`;
+      expect(idxRows).toHaveLength(5);
+      for (const idx of idxRows) {
+        expect(idx.indexdef, idx.indexname).toContain('fields_enc IS NULL');
+        expect(idx.indexdef, idx.indexname).toContain("'held'");
+      }
     });
   });
 });

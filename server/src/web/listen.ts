@@ -163,11 +163,17 @@ async function writeWebResponse(res: ServerResponse, webRes: Response, signal: A
             res.off('drain', finish);
             res.off('close', finish);
             res.off('error', finish);
+            signal.removeEventListener('abort', finish);
             resolve();
           };
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
           res.once('drain', finish);
           res.once('close', finish);
           res.once('error', finish);
+          signal.addEventListener('abort', finish, { once: true });
         });
       }
     }

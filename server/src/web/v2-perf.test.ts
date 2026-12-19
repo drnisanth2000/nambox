@@ -706,7 +706,7 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
       await srv.close();
     }
 
-    // 5. CommittedAuditFeed coalesces repeated non-erasure events per poll batch while preserving record.erased.
+    // 5. CommittedAuditFeed coalesces non-erasure events, rejects bare record.erase without erased_at, and maps helper completions.
     const feedBus = new EventBus();
     const seen: string[] = [];
     feedBus.subscribe((ev) => seen.push(ev.type), { tenantId: TENANT });
@@ -716,10 +716,13 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
       for (let i = 0; i < 5; i++) {
         await appendAuditEvent(tx, TENANT, { actorId: null, actorKind: 'system', action: 'mail.import', outcome: 'committed' });
       }
+      // Bare record.erase without an erased record_versions row must NOT trigger a browser wipe.
       await appendAuditEvent(tx, TENANT, { actorId: null, actorKind: 'system', action: 'record.erase', outcome: 'committed' });
+      await appendAuditEvent(tx, TENANT, { actorId: null, actorKind: 'system', action: 'helper.job_succeeded', outcome: 'committed' });
+      await appendAuditEvent(tx, TENANT, { actorId: null, actorKind: 'system', action: 'helper.job_failed', outcome: 'failed' });
     });
-    expect(await feed.pollOnce()).toBe(6);
-    expect(seen).toEqual(['records.changed', 'record.erased']);
+    expect(await feed.pollOnce()).toBe(8);
+    expect(seen).toEqual(['records.changed', 'actions.changed']);
     await feed.stop();
   });
 });

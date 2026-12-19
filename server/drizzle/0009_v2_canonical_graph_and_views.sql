@@ -148,23 +148,39 @@ CREATE INDEX idx_rv_tenant_record_seq
 --> statement-breakpoint
 CREATE INDEX idx_rv_tenant_occurred
   ON record_versions (tenant_id, occurred_at DESC, record_id DESC)
-  WHERE sensitivity NOT IN ('phi', 'vault');
+  WHERE sensitivity NOT IN ('phi', 'vault')
+    AND fields_enc IS NULL
+    AND NOT (jsonb_typeof(fields->'held') = 'string' AND btrim(fields->>'held') <> '')
+    AND lower(btrim(coalesce(fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault');
 --> statement-breakpoint
 CREATE INDEX idx_rv_tenant_due
   ON record_versions (tenant_id, due_at ASC)
-  WHERE due_at IS NOT NULL AND completed_at IS NULL AND sensitivity NOT IN ('phi', 'vault');
+  WHERE due_at IS NOT NULL AND completed_at IS NULL
+    AND sensitivity NOT IN ('phi', 'vault')
+    AND fields_enc IS NULL
+    AND NOT (jsonb_typeof(fields->'held') = 'string' AND btrim(fields->>'held') <> '')
+    AND lower(btrim(coalesce(fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault');
 --> statement-breakpoint
 CREATE INDEX idx_rv_workspaces_gin
   ON record_versions USING gin (workspaces)
-  WHERE sensitivity NOT IN ('phi', 'vault');
+  WHERE sensitivity NOT IN ('phi', 'vault')
+    AND fields_enc IS NULL
+    AND NOT (jsonb_typeof(fields->'held') = 'string' AND btrim(fields->>'held') <> '')
+    AND lower(btrim(coalesce(fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault');
 --> statement-breakpoint
 CREATE INDEX idx_rv_tags_gin
   ON record_versions USING gin (tags)
-  WHERE sensitivity NOT IN ('phi', 'vault');
+  WHERE sensitivity NOT IN ('phi', 'vault')
+    AND fields_enc IS NULL
+    AND NOT (jsonb_typeof(fields->'held') = 'string' AND btrim(fields->>'held') <> '')
+    AND lower(btrim(coalesce(fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault');
 --> statement-breakpoint
 CREATE INDEX idx_rv_people_gin
   ON record_versions USING gin (people)
-  WHERE sensitivity NOT IN ('phi', 'vault');
+  WHERE sensitivity NOT IN ('phi', 'vault')
+    AND fields_enc IS NULL
+    AND NOT (jsonb_typeof(fields->'held') = 'string' AND btrim(fields->>'held') <> '')
+    AND lower(btrim(coalesce(fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault');
 --> statement-breakpoint
 CREATE INDEX idx_relations_from
   ON record_relations (tenant_id, from_record_id, created_at DESC);

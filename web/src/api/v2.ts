@@ -334,15 +334,10 @@ export function subscribeLiveEvents(
   const es = new EventSource(`${baseUrl}/api/v1/events`, { withCredentials: true });
   const listeners: Array<[string, EventListener]> = [];
   let closed = false;
-  let sawReady = false;
   let probingAuth = false;
 
   const onReady: EventListener = () => {
-    if (sawReady) {
-      opts.onReconnect?.();
-    } else {
-      sawReady = true;
-    }
+    opts.onReconnect?.();
   };
   es.addEventListener('ready', onReady);
   listeners.push(['ready', onReady]);
@@ -355,6 +350,7 @@ export function subscribeLiveEvents(
       .then(async (res) => {
         if (closed) return;
         const body = res.ok ? await res.json().catch(() => null) as { authenticated?: boolean } | null : null;
+        if (closed) return;
         if (res.status === 401 || (body !== null && body.authenticated === false)) {
           const g = globalThis as { dispatchEvent?: (e: unknown) => boolean; CustomEvent?: new (name: string) => unknown };
           if (typeof g.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {

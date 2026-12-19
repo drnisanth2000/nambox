@@ -161,28 +161,47 @@ export class CommittedAuditFeed {
     if (this.inflight) return this.inflight;
     const run = (async () => {
       const rows = await withTenant(this.sql, this.tenantId, (tx) =>
-        tx<{ seq: string; action: string; record_id: string | null }[]>`
-          SELECT seq::text, action, record_id
-            FROM audit_events
-           WHERE seq > ${this.lastSeq.toString()}::bigint
-           ORDER BY seq ASC
+        tx<{
+          seq: string;
+          action: string;
+          outcome: string;
+          record_id: string | null;
+          has_erased_version: boolean;
+        }[]>`
+          SELECT a.seq::text,
+                 a.action,
+                 a.outcome,
+                 a.record_id,
+                 (a.action = 'record.erase'
+                  AND a.outcome = 'committed'
+                  AND a.record_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1 FROM record_versions v
+                     WHERE v.record_id = a.record_id AND v.erased_at IS NOT NULL
+                  )) AS has_erased_version
+            FROM audit_events a
+           WHERE a.seq > ${this.lastSeq.toString()}::bigint
+           ORDER BY a.seq ASC
            LIMIT 100`,
       );
       let recordsChanged = false;
       let proposalsChanged = false;
       let actionsChanged = false;
-      const erasedIds = new Set<string | undefined>();
+      const erasedIds = new Set<string>();
       for (const row of rows) {
         const seq = BigInt(row.seq);
         if (seq > this.lastSeq) this.lastSeq = seq;
-        const recordId = row.record_id ?? undefined;
-        if (row.action === 'record.erase') {
-          erasedIds.add(recordId);
+        if (row.has_erased_version && row.record_id) {
+          erasedIds.add(row.record_id);
         } else if (row.action.startsWith('mail.') || row.action.startsWith('record.')) {
           recordsChanged = true;
         } else if (row.action.startsWith('proposal.')) {
           proposalsChanged = true;
-        } else if (row.action.startsWith('action.')) {
+        } else if (
+          row.action.startsWith('action.')
+          || row.action === 'helper.job_succeeded'
+          || row.action === 'helper.job_failed'
+        ) {
           actionsChanged = true;
         }
       }

@@ -443,6 +443,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return streamSSE(c, async (stream) => {
       let open = true;
       let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+      let pendingWrites = 0;
+      const MAX_PENDING_SSE_WRITES = 32;
       let done!: () => void;
       const closed = new Promise<void>((resolve) => {
         done = () => {
@@ -464,15 +466,27 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           scheduleExpiry();
         }, delayMs);
       };
-      const send = (type: string, data: Record<string, unknown>) => {
+      const enqueueWrite = (run: () => Promise<unknown>) => {
         if (!open) return;
         if (isExpired()) {
           done();
           return;
         }
-        void stream.writeSSE({ event: type, data: JSON.stringify(data) }).catch(() => {
+        if (pendingWrites >= MAX_PENDING_SSE_WRITES) {
           done();
-        });
+          return;
+        }
+        pendingWrites += 1;
+        void run()
+          .catch(() => {
+            done();
+          })
+          .finally(() => {
+            pendingWrites = Math.max(0, pendingWrites - 1);
+          });
+      };
+      const send = (type: string, data: Record<string, unknown>) => {
+        enqueueWrite(() => stream.writeSSE({ event: type, data: JSON.stringify(data) }));
       };
       const unsubscribe = eventBus.subscribe(
         (ev) => {
@@ -485,14 +499,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         },
       );
       const heartbeat = setInterval(() => {
-        if (!open) return;
-        if (isExpired()) {
-          done();
-          return;
-        }
-        void stream.write(': keepalive\n\n').catch(() => {
-          done();
-        });
+        enqueueWrite(() => stream.write(': keepalive\n\n'));
       }, 25_000);
       try {
         stream.onAbort(done);

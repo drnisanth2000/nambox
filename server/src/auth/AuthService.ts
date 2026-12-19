@@ -875,7 +875,7 @@ export class AuthService {
         }
         const expiredPending = await tx<{ name: string }[]>`
           SELECT s.name FROM secrets s
-          WHERE s.name LIKE 'auth_pw_pending_%'
+          WHERE starts_with(s.name, 'auth_pw_pending_')
             AND NOT EXISTS (
               SELECT 1 FROM auth_challenges c
               WHERE c.kind = 'register'

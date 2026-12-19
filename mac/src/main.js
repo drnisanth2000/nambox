@@ -251,6 +251,9 @@ async function openWindow() {
   activeAppUrl = appUrl;
   ensureHelperStarted(appUrl);
   await refreshCfCredentials();
+  if (win.isDestroyed() || !mainWindow || mainWindow.isDestroyed() || !activeAppUrl) {
+    return;
+  }
   if (!cfHeaderHookInstalled) {
     cfHeaderHookInstalled = true;
     session.defaultSession.webRequest.onBeforeSendHeaders(

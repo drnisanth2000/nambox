@@ -83,14 +83,21 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
 3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
 
 ### 4d. Isolated Oracle VM staging preview (`V2-23`)
-Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional `--profile tunnel` Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). After running role/migration/tenant bootstrap (`npm --prefix server run db:bootstrap` against `nambox_staging`), cloud agents do not deploy directly; the owner runs (seed before enabling the tunnel):
+Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional `--profile tunnel` Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). Cloud agents do not deploy directly; the owner runs these steps in order (only start the tunnel **after** seeding succeeds):
 
 ```bash
-docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --build \
+# 1. Start the isolated staging database first (no host port published).
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d postgres_staging
+# 2. Bootstrap roles, migrations, and the staging tenant inside the staging network
+#    (requires POSTGRES_ADMIN_URL + role passwords in untracked deploy/.env.staging).
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml run --rm --build nambox_staging \
+  node server/dist/server/src/db/bootstrap.js
+# 3. Start the staging server and seed 1,000 synthetic @example.test emails.
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d nambox_staging \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml exec -T nambox_staging \
-    env NAMBOX_STAGING=true node server/dist/server/scripts/seed-staging.js
-# Optional once seeded, if STAGING_CLOUDFLARE_TUNNEL_TOKEN is set in deploy/.env.staging:
-docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml --profile tunnel up -d cloudflared_staging
+    env NAMBOX_STAGING=true node server/dist/server/scripts/seed-staging.js \
+  && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml --profile tunnel up -d cloudflared_staging
+# Omit the final `&& ... --profile tunnel ...` line if STAGING_CLOUDFLARE_TUNNEL_TOKEN is not set.
 ```
 
 ---

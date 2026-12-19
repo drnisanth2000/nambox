@@ -18,12 +18,43 @@ import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/e
 import { appendAuditEvent } from '../db/audit.js';
 import { uuidv7 } from '../db/canonical.js';
 import { withTenant } from '../db/tenant.js';
+import type { SecretStore } from '../secrets/store.js';
+import { hashPassword, validatePasswordStrength, verifyPassword } from './password.js';
+import { buildOtpAuthUri, generateTotpSecret, verifyTotp } from './totp.js';
 
 const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const DEFAULT_CHALLENGE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEFAULT_MAX_PENDING_CHALLENGES = 32;
+const DEFAULT_MAX_FAILED_PASSWORD_ATTEMPTS = 5;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_RATE_LIMIT_BUCKETS = 256;
+const PASSWORD_CRED_PREFIX = 'password-totp:';
+const PASSWORD_SECRET_NAME = 'auth_password_totp';
+const PASSWORD_PENDING_SECRET_NAME = 'auth_password_totp_pending';
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DEVICE_NAME_LEN = 120;
+
+interface StoredPasswordCredential {
+  email: string;
+  passwordHash: string;
+  totpSecret: string;
+  deviceId: string;
+}
+
+interface PendingPasswordSetup {
+  challengeId: string;
+  email: string;
+  passwordHash: string;
+  totpSecret: string;
+  deviceName: string;
+  expiresAt: string;
+}
+
+interface RateLimitBucket {
+  failures: number;
+  resetAtMs: number;
+}
 
 export interface AuthServiceOptions {
   /** Postgres pool connected as nambox_app. */
@@ -35,14 +66,20 @@ export interface AuthServiceOptions {
   userName?: string;
   /**
    * One-time owner bootstrap secret (e.g. from NAMBOX_BOOTSTRAP_TOKEN) required to enroll the
-   * first passkey when 0 passkeys exist. Fails closed if omitted or blank; permanently ignored
-   * once any passkey is registered.
+   * first credential when 0 credentials exist. Fails closed if omitted or blank; permanently ignored
+   * once any credential is registered.
    */
   bootstrapToken?: string;
+  /** Optional encrypted SecretStore enabling Email + Password + TOTP 2FA (V2-06). */
+  secrets?: SecretStore;
   sessionTtlMs?: number;
   challengeTtlMs?: number;
   /** Maximum active unexpired challenges per tenant before returning 429 rate_limited. Defaults to 32. */
   maxPendingChallenges?: number;
+  /** Maximum failed password+TOTP attempts per window before 429 rate_limited. Defaults to 5. */
+  maxFailedPasswordAttempts?: number;
+  /** Rate limit window in milliseconds. Defaults to 15 minutes. */
+  rateLimitWindowMs?: number;
   now?: () => Date;
 }
 
@@ -57,6 +94,7 @@ export interface AuthSession {
 export interface AuthStatus {
   authenticated: boolean;
   has_passkeys: boolean;
+  has_password_auth: boolean;
   session: AuthSession | null;
 }
 
@@ -137,6 +175,10 @@ export class AuthService {
   private readonly sessionTtlMs: number;
   private readonly challengeTtlMs: number;
   private readonly maxPendingChallenges: number;
+  private readonly maxFailedPasswordAttempts: number;
+  private readonly rateLimitWindowMs: number;
+  private readonly secrets: SecretStore | null;
+  private readonly rateLimitBuckets = new Map<string, RateLimitBucket>();
   private readonly bootstrapTokenHash: Buffer | null;
   private readonly now: () => Date;
 
@@ -151,6 +193,9 @@ export class AuthService {
     this.sessionTtlMs = o.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.challengeTtlMs = o.challengeTtlMs ?? DEFAULT_CHALLENGE_TTL_MS;
     this.maxPendingChallenges = o.maxPendingChallenges ?? DEFAULT_MAX_PENDING_CHALLENGES;
+    this.maxFailedPasswordAttempts = o.maxFailedPasswordAttempts ?? DEFAULT_MAX_FAILED_PASSWORD_ATTEMPTS;
+    this.rateLimitWindowMs = o.rateLimitWindowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
+    this.secrets = o.secrets ?? null;
     const rawBootstrap = typeof o.bootstrapToken === 'string' ? o.bootstrapToken.trim() : '';
     this.bootstrapTokenHash = rawBootstrap
       ? createHash('sha256').update(rawBootstrap, 'utf8').digest()
@@ -168,7 +213,18 @@ export class AuthService {
     if (!Number.isInteger(this.maxPendingChallenges) || this.maxPendingChallenges <= 0) {
       throw new RangeError('maxPendingChallenges must be a positive integer');
     }
+    if (!Number.isInteger(this.maxFailedPasswordAttempts) || this.maxFailedPasswordAttempts <= 0) {
+      throw new RangeError('maxFailedPasswordAttempts must be a positive integer');
+    }
+    if (!Number.isFinite(this.rateLimitWindowMs) || this.rateLimitWindowMs <= 0) {
+      throw new RangeError('rateLimitWindowMs must be a finite positive number');
+    }
     this.now = o.now ?? (() => new Date());
+  }
+
+  /** Clears the bounded in-memory failed-attempt rate limit table (V2-25). */
+  clearRateLimits(): void {
+    this.rateLimitBuckets.clear();
   }
 
   private _verifyBootstrapToken(provided: unknown): boolean {
@@ -184,27 +240,32 @@ export class AuthService {
   }
 
   /**
-   * Returns whether any passkey has ever been registered for this tenant (closing first-passkey
-   * bootstrap permanently even if all passkeys are later revoked) and whether the caller holds
-   * a valid session.
+   * Returns whether any WebAuthn passkey or password+TOTP credential has been registered for this
+   * tenant (closing first-time bootstrap permanently even if later revoked) and whether the caller
+   * holds a valid session.
    */
   async getStatus(rawToken: string | null): Promise<AuthStatus> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      const [countRow] = await tx<{ n: number }[]>`
-        SELECT count(*)::int AS n FROM auth_passkeys`;
-      const hasPasskeys = (countRow?.n ?? 0) > 0;
+      const [counts] = await tx<{ passkeys: number; passwords: number }[]>`
+        SELECT
+          count(*) FILTER (WHERE credential_id NOT LIKE ${`${PASSWORD_CRED_PREFIX}%`})::int AS passkeys,
+          count(*) FILTER (WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`} AND revoked_at IS NULL)::int AS passwords
+        FROM auth_passkeys`;
+      const hasPasskeys = (counts?.passkeys ?? 0) > 0;
+      const hasPasswordAuth = (counts?.passwords ?? 0) > 0;
       const session = rawToken ? await this._verifySessionTx(tx, rawToken) : null;
       return {
         authenticated: session !== null,
         has_passkeys: hasPasskeys,
+        has_password_auth: hasPasswordAuth,
         session,
       };
     });
   }
 
   /**
-   * Starts passkey registration. During first-passkey bootstrap (0 passkeys ever registered),
-   * requires a valid owner bootstrap token (fail-closed if none is configured). Once any passkey
+   * Starts passkey registration. During first-passkey bootstrap (0 credentials ever registered),
+   * requires a valid owner bootstrap token (fail-closed if none is configured). Once any credential
    * exists (even if later revoked), the bootstrap token is ignored and an active authenticated
    * session verified inside the same transaction is required.
    */
@@ -217,6 +278,7 @@ export class AuthService {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
       const existing = await tx<{ credential_id: string; transports: string[] }[]>`
         SELECT credential_id, transports FROM auth_passkeys`;
+      const realPasskeys = existing.filter((c) => !c.credential_id.startsWith(PASSWORD_CRED_PREFIX));
       const verifiedSession = opts.rawSessionToken !== undefined
         ? (opts.rawSessionToken ? await this._verifySessionTx(tx, opts.rawSessionToken) : null)
         : (opts.callerSession ?? null);
@@ -239,7 +301,7 @@ export class AuthService {
           residentKey: 'required',
           userVerification: 'required',
         },
-        excludeCredentials: existing.map((c) => ({
+        excludeCredentials: realPasskeys.map((c) => ({
           id: c.credential_id,
           transports: c.transports as AuthenticatorTransport[],
         })),
@@ -372,7 +434,10 @@ export class AuthService {
   async beginAuthentication(): Promise<{ challengeId: string; options: PublicKeyCredentialRequestOptionsJSON }> {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const passkeys = await tx<{ credential_id: string; transports: string[] }[]>`
-        SELECT credential_id, transports FROM auth_passkeys WHERE revoked_at IS NULL`;
+        SELECT credential_id, transports
+        FROM auth_passkeys
+        WHERE revoked_at IS NULL
+          AND credential_id NOT LIKE ${`${PASSWORD_CRED_PREFIX}%`}`;
       if (passkeys.length === 0) {
         throw new AuthError(404, 'not_found', 'No passkeys are registered yet');
       }
@@ -666,12 +731,372 @@ export class AuthService {
             AND s.expires_at > ${now}
           LIMIT 1`;
     if (!row) return null;
-    return {
-      id: row.id,
-      passkeyId: row.passkey_id,
-      deviceName: row.device_name,
-      createdAt: row.created_at.toISOString(),
-      expiresAt: row.expires_at.toISOString(),
+      return {
+        id: row.id,
+        passkeyId: row.passkey_id,
+        deviceName: row.device_name,
+        createdAt: row.created_at.toISOString(),
+        expiresAt: row.expires_at.toISOString(),
+      };
+  }
+
+  private _requireSecrets(): SecretStore {
+    if (!this.secrets) {
+      throw new AuthError(400, 'invalid_params', 'Password and authenticator sign-in is not configured on this server');
+    }
+    return this.secrets;
+  }
+
+  private _rateLimitKey(email: string): string {
+    return createHash('sha256').update(`${this.o.tenantId}:${email.toLowerCase()}`, 'utf8').digest('hex');
+  }
+
+  private _pruneRateLimits(nowMs: number): void {
+    for (const [k, v] of this.rateLimitBuckets) {
+      if (v.resetAtMs <= nowMs) this.rateLimitBuckets.delete(k);
+    }
+    while (this.rateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+      const oldestKey = this.rateLimitBuckets.keys().next().value;
+      if (!oldestKey) break;
+      this.rateLimitBuckets.delete(oldestKey);
+    }
+  }
+
+  private _assertNotRateLimited(key: string, nowMs: number): void {
+    const bucket = this.rateLimitBuckets.get(key);
+    if (!bucket) return;
+    if (bucket.resetAtMs <= nowMs) {
+      this.rateLimitBuckets.delete(key);
+      return;
+    }
+    if (bucket.failures >= this.maxFailedPasswordAttempts) {
+      throw new AuthError(429, 'rate_limited', 'Too many failed sign-in attempts; wait before trying again');
+    }
+  }
+
+  private _recordPasswordFailure(key: string, nowMs: number): void {
+    const existing = this.rateLimitBuckets.get(key);
+    if (!existing || existing.resetAtMs <= nowMs) {
+      this._pruneRateLimits(nowMs);
+      this.rateLimitBuckets.set(key, { failures: 1, resetAtMs: nowMs + this.rateLimitWindowMs });
+      return;
+    }
+    existing.failures += 1;
+  }
+
+  /**
+   * Begins Email + Password + Authenticator TOTP enrollment (V2-06).
+   * Requires the one-time bootstrap token when 0 credentials exist; requires an active verified
+   * session once any passkey or password credential exists.
+   */
+  async beginPasswordSetup(opts: {
+    email: string;
+    password: string;
+    deviceName?: string;
+    rawSessionToken?: string | null;
+    bootstrapToken?: string | null;
+  }): Promise<{ challengeId: string; totpSecret: string; otpauthUri: string; expiresAt: string }> {
+    const secrets = this._requireSecrets();
+    const email = typeof opts.email === 'string' ? opts.email.trim().toLowerCase() : '';
+    if (!EMAIL_PATTERN.test(email) || email.length > 254) {
+      throw new AuthError(400, 'invalid_params', 'Enter a valid email address');
+    }
+    const pwErr = validatePasswordStrength(opts.password);
+    if (pwErr) {
+      throw new AuthError(400, 'invalid_params', pwErr);
+    }
+    const deviceName = cleanDeviceName(opts.deviceName ?? 'NamBox Desktop');
+    const now = this.now();
+
+    // Gate authorization BEFORE hashing password or issuing challenge.
+    const { challengeId, expiresAt } = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
+      const [countRow] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM auth_passkeys`;
+      const verifiedSession = opts.rawSessionToken
+        ? await this._verifySessionTx(tx, opts.rawSessionToken)
+        : null;
+      if ((countRow?.n ?? 0) > 0) {
+        if (!verifiedSession) {
+          throw new AuthError(401, 'unauthenticated', 'Sign in first to set up password and authenticator sign-in');
+        }
+      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to set up sign-in');
+      }
+      const id = await this._insertChallengeTx(tx, 'register', sha256Hex(`pw-setup:${email}`), now);
+      return { challengeId: id, expiresAt: new Date(now.getTime() + this.challengeTtlMs).toISOString() };
+    });
+
+    const passwordHash = await hashPassword(opts.password);
+    const totpSecret = generateTotpSecret();
+    const pending: PendingPasswordSetup = {
+      challengeId,
+      email,
+      passwordHash,
+      totpSecret,
+      deviceName,
+      expiresAt,
     };
+    await secrets.put(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, JSON.stringify(pending), {
+      id: this.o.tenantId,
+      kind: 'owner',
+    });
+
+    return {
+      challengeId,
+      totpSecret,
+      otpauthUri: buildOtpAuthUri({ issuer: this.rpName, accountName: email, secretBase32: totpSecret }),
+      expiresAt,
+    };
+  }
+
+  /**
+   * Completes Email + Password + Authenticator TOTP enrollment by verifying the first 6-digit
+   * code, sealing the credential in SecretStore, creating its logical device row, and issuing a
+   * 30-day session.
+   */
+  async finishPasswordSetup(opts: {
+    challengeId: string;
+    totpCode: string;
+    rawSessionToken?: string | null;
+    bootstrapToken?: string | null;
+  }): Promise<{ device: Device; session: AuthSession; sessionToken: string }> {
+    const secrets = this._requireSecrets();
+    if (!UUID.test(opts.challengeId)) {
+      throw new AuthError(400, 'invalid_params', 'Invalid setup challenge');
+    }
+    const now = this.now();
+
+    // Burn challenge atomically before reading/verifying pending secret.
+    await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
+      const [countRow] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM auth_passkeys`;
+      const verifiedSession = opts.rawSessionToken
+        ? await this._verifySessionTx(tx, opts.rawSessionToken)
+        : null;
+      if ((countRow?.n ?? 0) > 0) {
+        if (!verifiedSession) {
+          throw new AuthError(401, 'unauthenticated', 'Sign in first to set up password and authenticator sign-in');
+        }
+      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to set up sign-in');
+      }
+      const [ch] = await tx<{ id: string }[]>`
+        UPDATE auth_challenges
+        SET used_at = ${now}
+        WHERE id = ${opts.challengeId}
+          AND kind = 'register'
+          AND used_at IS NULL
+          AND expires_at > ${now}
+        RETURNING id`;
+      if (!ch) {
+        throw new AuthError(400, 'invalid_params', 'Setup challenge is missing, expired, or already used');
+      }
+    });
+
+    const pendingRaw = await secrets.get(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME);
+    if (!pendingRaw) {
+      throw new AuthError(400, 'invalid_params', 'No pending password setup found');
+    }
+    let pending: PendingPasswordSetup;
+    try {
+      pending = JSON.parse(pendingRaw) as PendingPasswordSetup;
+    } catch {
+      throw new AuthError(400, 'invalid_params', 'Pending password setup could not be read');
+    }
+    if (pending.challengeId !== opts.challengeId || Date.parse(pending.expiresAt) <= now.getTime()) {
+      await secrets.remove(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, { id: this.o.tenantId, kind: 'owner' });
+      throw new AuthError(400, 'invalid_params', 'Setup challenge has expired');
+    }
+
+    const matchedStep = verifyTotp(pending.totpSecret, opts.totpCode, now.getTime());
+    if (matchedStep === null) {
+      await secrets.remove(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, { id: this.o.tenantId, kind: 'owner' });
+      throw new AuthError(400, 'invalid_params', 'The 6-digit authenticator code did not match');
+    }
+
+    const deviceId = uuidv7();
+    const stored: StoredPasswordCredential = {
+      email: pending.email,
+      passwordHash: pending.passwordHash,
+      totpSecret: pending.totpSecret,
+      deviceId,
+    };
+
+    // Write the sealed credential BEFORE creating the logical auth_passkeys row (and remove it
+    // on DB failure) so an active row can never exist without its matching sealed secret.
+    const previousRaw = await secrets.get(this.o.tenantId, PASSWORD_SECRET_NAME);
+    await secrets.put(this.o.tenantId, PASSWORD_SECRET_NAME, JSON.stringify(stored), {
+      id: this.o.tenantId,
+      kind: 'owner',
+    });
+
+    let result;
+    try {
+      result = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
+        // Revoke any previous password-totp credential row so only one active password credential exists.
+        await tx`
+          UPDATE auth_passkeys
+          SET revoked_at = ${now}
+          WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`}
+            AND revoked_at IS NULL`;
+        await tx`
+          UPDATE auth_sessions s
+          SET revoked_at = ${now}
+          FROM auth_passkeys p
+          WHERE s.passkey_id = p.id
+            AND p.credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`}
+            AND s.revoked_at IS NULL`;
+
+        await tx`
+          INSERT INTO auth_passkeys
+            (id, tenant_id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at)
+          VALUES
+            (${deviceId}, ${this.o.tenantId}, ${`${PASSWORD_CRED_PREFIX}${deviceId}`}, ${Buffer.from([0])},
+             ${matchedStep}, '["internal"]'::jsonb, ${pending.deviceName}, ${now}, ${now})`;
+
+        const { session, sessionToken } = await this._createSessionTx(tx, deviceId, pending.deviceName, now);
+        await appendAuditEvent(tx, this.o.tenantId, {
+          actorId: this.o.tenantId,
+          actorKind: 'owner',
+          action: 'auth.password_register',
+          outcome: 'committed',
+          detail: { contract: true, passkey_id: deviceId, device_name: pending.deviceName, method: 'password_totp' },
+        });
+
+        return {
+          device: {
+            id: deviceId,
+            name: pending.deviceName,
+            paired_at: now.toISOString(),
+            last_seen_at: now.toISOString(),
+            revoked_at: null,
+          },
+          session,
+          sessionToken,
+        };
+      });
+    } catch (err) {
+      if (previousRaw) {
+        await secrets.put(this.o.tenantId, PASSWORD_SECRET_NAME, previousRaw, {
+          id: this.o.tenantId,
+          kind: 'owner',
+        }).catch(() => {});
+      } else {
+        await secrets.remove(this.o.tenantId, PASSWORD_SECRET_NAME, {
+          id: this.o.tenantId,
+          kind: 'owner',
+        }).catch(() => {});
+      }
+      throw err;
+    }
+
+    await secrets.remove(this.o.tenantId, PASSWORD_PENDING_SECRET_NAME, {
+      id: this.o.tenantId,
+      kind: 'owner',
+    });
+    return result;
+  }
+
+  /**
+   * Signs in with Email + Password (scrypt) + 6-digit Authenticator TOTP code (V2-06).
+   * Enforces per-email bounded rate limiting and atomic TOTP step replay protection.
+   */
+  async loginWithPasswordTotp(opts: {
+    email: string;
+    password: string;
+    totpCode: string;
+  }): Promise<{ session: AuthSession; sessionToken: string }> {
+    const secrets = this._requireSecrets();
+    const email = typeof opts.email === 'string' ? opts.email.trim().toLowerCase() : '';
+    const password = typeof opts.password === 'string' ? opts.password : '';
+    const totpCode = typeof opts.totpCode === 'string' ? opts.totpCode : '';
+    const now = this.now();
+    const nowMs = now.getTime();
+    const rlKey = this._rateLimitKey(email || 'unknown');
+    this._assertNotRateLimited(rlKey, nowMs);
+
+    const recordFailure = async (reason: string) => {
+      this._recordPasswordFailure(rlKey, nowMs);
+      await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        await appendAuditEvent(tx, this.o.tenantId, {
+          actorId: this.o.tenantId,
+          actorKind: 'owner',
+          action: 'auth.password_failed',
+          outcome: 'refused',
+          reason,
+          detail: { contract: true, method: 'password_totp' },
+        });
+      });
+    };
+
+    const rawCred = await secrets.get(this.o.tenantId, PASSWORD_SECRET_NAME);
+    if (!rawCred) {
+      await recordFailure('not_configured');
+      throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
+    }
+    let stored: StoredPasswordCredential;
+    try {
+      stored = JSON.parse(rawCred) as StoredPasswordCredential;
+    } catch {
+      await recordFailure('unreadable');
+      throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
+    }
+
+    const emailA = createHash('sha256').update(email, 'utf8').digest();
+    const emailB = createHash('sha256').update(stored.email.toLowerCase(), 'utf8').digest();
+    const emailOk = timingSafeEqual(emailA, emailB);
+    const passwordOk = await verifyPassword(password, stored.passwordHash);
+    const matchedStep = verifyTotp(stored.totpSecret, totpCode, nowMs);
+
+    if (!emailOk || !passwordOk || matchedStep === null) {
+      await recordFailure('bad_credentials');
+      throw new AuthError(401, 'unauthenticated', 'Invalid email, password, or authenticator code');
+    }
+
+    const credId = `${PASSWORD_CRED_PREFIX}${stored.deviceId}`;
+    const outcome = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const [row] = await tx<PasskeyRow[]>`
+        SELECT id, credential_id, public_key, counter, transports, device_name, created_at, last_used_at, revoked_at
+        FROM auth_passkeys
+        WHERE id = ${stored.deviceId}
+          AND credential_id = ${credId}
+          AND revoked_at IS NULL
+        FOR UPDATE`;
+      if (!row) {
+        return { ok: false as const, reason: 'device_revoked' };
+      }
+      if (matchedStep <= Number(row.counter)) {
+        return { ok: false as const, reason: 'totp_replay' };
+      }
+
+      await tx`
+        UPDATE auth_passkeys
+        SET counter = ${matchedStep}, last_used_at = ${now}
+        WHERE id = ${row.id}`;
+      const { session, sessionToken } = await this._createSessionTx(tx, row.id, row.device_name, now);
+      await appendAuditEvent(tx, this.o.tenantId, {
+        actorId: this.o.tenantId,
+        actorKind: 'owner',
+        action: 'auth.login',
+        outcome: 'committed',
+        detail: { contract: true, passkey_id: row.id, session_id: session.id, method: 'password_totp' },
+      });
+      return { ok: true as const, session, sessionToken };
+    });
+
+    if (!outcome.ok) {
+      await recordFailure(outcome.reason);
+      throw new AuthError(
+        401,
+        'unauthenticated',
+        outcome.reason === 'totp_replay'
+          ? 'This authenticator code was already used. Wait for the next 6-digit code.'
+          : 'Invalid email, password, or authenticator code',
+      );
+    }
+
+    this.rateLimitBuckets.delete(rlKey);
+    return { session: outcome.session, sessionToken: outcome.sessionToken };
   }
 }

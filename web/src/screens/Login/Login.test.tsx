@@ -75,4 +75,40 @@ describe('Login (A5)', () => {
     expect(postedBodies[0]).toEqual({ bootstrapToken: 'synthetic-bootstrap-token' })
     expect(postedBodies[1]).toMatchObject({ bootstrapToken: 'synthetic-bootstrap-token', challengeId: 'ch-2' })
   })
+
+  it('signs in with email, password, and 6-digit authenticator code (auto-selected on desktop)', async () => {
+    const onSignedIn = vi.fn()
+    const posted: Array<{ url: string; body: Record<string, unknown> }> = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.body) posted.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> })
+      if (url === '/api/v1/auth/status') {
+        return new Response(JSON.stringify({ authenticated: false, has_passkeys: true, has_password_auth: true }), { status: 200 })
+      }
+      if (url === '/api/v1/auth/password/login') {
+        return new Response(JSON.stringify({ session: { id: 's-pw-1' } }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof fetch
+
+    ;(window as unknown as { namboxDesktop?: { isDesktop: boolean } }).namboxDesktop = { isDesktop: true }
+    try {
+      render(<Login onSignedIn={onSignedIn} fetchImpl={fetchMock} />)
+      const emailInput = await screen.findByLabelText('Email')
+      const pwInput = screen.getByLabelText('Password')
+      const codeInput = screen.getByLabelText('6-digit authenticator code')
+      fireEvent.change(emailInput, { target: { value: 'owner@example.test' } })
+      fireEvent.change(pwInput, { target: { value: 'SyntheticPassword!9' } })
+      fireEvent.change(codeInput, { target: { value: '287082' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in with email & code' }))
+
+      await waitFor(() => expect(onSignedIn).toHaveBeenCalledTimes(1))
+      expect(posted[0]).toEqual({
+        url: '/api/v1/auth/password/login',
+        body: { email: 'owner@example.test', password: 'SyntheticPassword!9', totpCode: '287082' },
+      })
+    } finally {
+      delete (window as unknown as { namboxDesktop?: unknown }).namboxDesktop
+    }
+  })
 })

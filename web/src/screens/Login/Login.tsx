@@ -23,6 +23,14 @@ export interface LoginProps {
 interface AuthStatusResponse {
   authenticated: boolean
   has_passkeys: boolean
+  has_password_auth?: boolean
+}
+
+type AuthMethod = 'passkey' | 'password'
+
+function isDesktopShell(): boolean {
+  if (typeof window === 'undefined') return false
+  return Boolean((window as { namboxDesktop?: { isDesktop?: boolean } }).namboxDesktop?.isDesktop)
 }
 
 const DEFAULT_WEBAUTHN: PasskeyBrowserAdapter = {
@@ -33,8 +41,13 @@ const DEFAULT_WEBAUTHN: PasskeyBrowserAdapter = {
 export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUTHN }: LoginProps) {
   const [status, setStatus] = useState<'loading' | 'signin' | 'bootstrap' | 'error'>('loading')
   const [statusCheckAttempt, setStatusCheckAttempt] = useState(0)
-  const [deviceName, setDeviceName] = useState('This Mac')
+  const [method, setMethod] = useState<AuthMethod>(() => (isDesktopShell() ? 'password' : 'passkey'))
+  const [deviceName, setDeviceName] = useState(() => (isDesktopShell() ? 'NamBox Desktop' : 'This Mac'))
   const [bootstrapToken, setBootstrapToken] = useState('')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [totpCode, setTotpCode] = useState('')
+  const [setupChallenge, setSetupChallenge] = useState<{ challengeId: string; totpSecret: string; otpauthUri: string } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -51,7 +64,11 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
           onSignedIn()
           return
         }
-        setStatus(data.has_passkeys ? 'signin' : 'bootstrap')
+        const hasAny = data.has_passkeys || Boolean(data.has_password_auth)
+        if (data.has_password_auth && !data.has_passkeys) {
+          setMethod('password')
+        }
+        setStatus(hasAny ? 'signin' : 'bootstrap')
       })
       .catch(() => {
         if (!active) return
@@ -132,18 +149,120 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
     }
   }
 
+  async function handlePasswordSignIn() {
+    if (!email.trim() || !password || !totpCode.trim()) {
+      setError('Enter your email, password, and 6-digit authenticator code.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await postJson('/api/v1/auth/password/login', {
+        email: email.trim(),
+        password,
+        totpCode: totpCode.trim(),
+      })
+      onSignedIn()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Sign-in failed. Check your email, password, and code.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handlePasswordSetupBegin() {
+    const token = bootstrapToken.trim()
+    if (!token) {
+      setError('Enter the one-time setup token from your server.')
+      return
+    }
+    if (!email.trim() || password.length < 12) {
+      setError('Enter a valid email and a password of at least 12 characters.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      const result = await postJson<{ challengeId: string; totpSecret: string; otpauthUri: string }>(
+        '/api/v1/auth/password/setup/begin',
+        {
+          email: email.trim(),
+          password,
+          deviceName: deviceName.trim() || 'NamBox Desktop',
+          bootstrapToken: token,
+        },
+      )
+      setSetupChallenge(result)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not start desktop sign-in setup.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handlePasswordSetupFinish() {
+    if (!setupChallenge) return
+    if (!/^\d{6}$/.test(totpCode.trim())) {
+      setError('Enter the 6-digit code shown in your authenticator app.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await postJson('/api/v1/auth/password/setup/finish', {
+        challengeId: setupChallenge.challengeId,
+        totpCode: totpCode.trim(),
+        bootstrapToken: bootstrapToken.trim(),
+      })
+      onSignedIn()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Authenticator code did not match.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const showMethodSwitch = status === 'signin' || status === 'bootstrap'
+
   return (
     <div className={css.wrap}>
       <section className={css.card} aria-label="NamBox sign-in">
         <p className={css.eyebrow}>NAMBOX</p>
         <h1 className={css.title}>
-          {status === 'bootstrap' ? 'Set up your passkey' : 'Sign in to NamBox'}
+          {status === 'bootstrap'
+            ? (method === 'passkey' ? 'Set up your passkey' : 'Set up desktop sign-in')
+            : 'Sign in to NamBox'}
         </h1>
         <p className={css.lead}>
-          {status === 'bootstrap'
-            ? 'Register Touch ID, Face ID, or a security key on this device to protect your mailbox.'
-            : 'Use Touch ID, Face ID, or your security key to open your inbox.'}
+          {method === 'password'
+            ? 'Use your email, password, and 6-digit authenticator app code.'
+            : (status === 'bootstrap'
+              ? 'Register Touch ID, Face ID, or a security key on this device to protect your mailbox.'
+              : 'Use Touch ID, Face ID, or your security key to open your inbox.')}
         </p>
+
+        {showMethodSwitch ? (
+          <div className={css.tabs} role="tablist" aria-label="Sign-in method">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={method === 'passkey'}
+              className={`${css.tab} ${method === 'passkey' ? css.tabActive : ''}`}
+              onClick={() => { setMethod('passkey'); setError(null) }}
+            >
+              Passkey
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={method === 'password'}
+              className={`${css.tab} ${method === 'password' ? css.tabActive : ''}`}
+              onClick={() => { setMethod('password'); setError(null) }}
+            >
+              Email &amp; code
+            </button>
+          </div>
+        ) : null}
 
         {error ? (
           <p role="alert" className={css.error}>
@@ -161,6 +280,122 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
           >
             Retry connection
           </button>
+        ) : method === 'password' && status === 'bootstrap' ? (
+          setupChallenge ? (
+            <>
+              <div className={css.secretBox}>
+                <p className={css.label}>Add this key to your authenticator app</p>
+                <code className={css.secretCode}>{setupChallenge.totpSecret}</code>
+              </div>
+              <label className={css.field}>
+                <span className={css.label}>6-digit authenticator code</span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className={css.input}
+                  value={totpCode}
+                  onChange={(e) => setTotpCode(e.target.value)}
+                  disabled={busy}
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                />
+              </label>
+              <button type="button" className={css.button} disabled={busy} onClick={() => void handlePasswordSetupFinish()}>
+                {busy ? 'Verifying…' : 'Confirm & sign in'}
+              </button>
+            </>
+          ) : (
+            <>
+              <label className={css.field}>
+                <span className={css.label}>Setup token</span>
+                <input
+                  type="password"
+                  className={css.input}
+                  value={bootstrapToken}
+                  onChange={(e) => setBootstrapToken(e.target.value)}
+                  disabled={busy}
+                  autoComplete="one-time-code"
+                />
+              </label>
+              <label className={css.field}>
+                <span className={css.label}>Email</span>
+                <input
+                  type="email"
+                  className={css.input}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  disabled={busy}
+                  autoComplete="username"
+                />
+              </label>
+              <label className={css.field}>
+                <span className={css.label}>Password (12+ characters)</span>
+                <input
+                  type="password"
+                  className={css.input}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  disabled={busy}
+                  autoComplete="new-password"
+                />
+              </label>
+              <label className={css.field}>
+                <span className={css.label}>Device name</span>
+                <input
+                  type="text"
+                  className={css.input}
+                  value={deviceName}
+                  onChange={(e) => setDeviceName(e.target.value)}
+                  disabled={busy}
+                  maxLength={120}
+                />
+              </label>
+              <button type="button" className={css.button} disabled={busy} onClick={() => void handlePasswordSetupBegin()}>
+                {busy ? 'Generating key…' : 'Continue to authenticator setup'}
+              </button>
+            </>
+          )
+        ) : method === 'password' ? (
+          <>
+            <label className={css.field}>
+              <span className={css.label}>Email</span>
+              <input
+                type="email"
+                className={css.input}
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                disabled={busy}
+                autoComplete="username"
+              />
+            </label>
+            <label className={css.field}>
+              <span className={css.label}>Password</span>
+              <input
+                type="password"
+                className={css.input}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={busy}
+                autoComplete="current-password"
+              />
+            </label>
+            <label className={css.field}>
+              <span className={css.label}>6-digit authenticator code</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                className={css.input}
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                disabled={busy}
+                autoComplete="one-time-code"
+                maxLength={6}
+              />
+            </label>
+            <button type="button" className={css.button} disabled={busy} onClick={() => void handlePasswordSignIn()}>
+              {busy ? 'Signing in…' : 'Sign in with email & code'}
+            </button>
+          </>
         ) : status === 'bootstrap' ? (
           <>
             <label className={css.field}>

@@ -71,7 +71,7 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
    - **Path:** leave blank (covers the whole app).
    - **Policy 1 (browsers):** `Allow` — Emails = `<your-login-email>` (or your configured IdP).
    - **Policy 2 (`NamBox.app` desktop, `V2-06`):** `Service Auth` — Service Token = `nambox-mac-helper` (so `NamBox.app`'s `mainWindow` authenticates cleanly at the edge via Keychain-injected headers and lands directly on Email + Password + Authenticator TOTP sign-in without a nested Cloudflare browser popup).
-2. Result: browsers hitting `https://nambox.<your-domain>` require **Cloudflare Access** first, and then NamBox's **passkey** login; the paired `NamBox.app` desktop window injects its Keychain Service Token on same-origin requests only and signs in with Email + Password + 6-digit TOTP.
+2. Result: browsers hitting `https://nambox.<your-domain>` require **Cloudflare Access** first, and then NamBox sign-in (**passkey**, or **Email + Password + 6-digit TOTP** once enrolled — desktop Service Auth is enforced at the edge for `NamBox.app`, while browsers must pass Access Email/IdP auth first).
 
 ### 4c. Protect the Mac helper endpoints (Service Token only)
 1. In **Cloudflare Zero Trust → Access → Service Auth → Service Tokens**, create a token named `nambox-mac-helper`.
@@ -83,12 +83,14 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
 3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
 
 ### 4d. Isolated Oracle VM staging preview (`V2-23`)
-Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). After running role/migration/tenant bootstrap (`npm --prefix server run db:bootstrap` against `nambox_staging`), cloud agents do not deploy directly; the owner runs:
+Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional `--profile tunnel` Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). After running role/migration/tenant bootstrap (`npm --prefix server run db:bootstrap` against `nambox_staging`), cloud agents do not deploy directly; the owner runs (seed before enabling the tunnel):
 
 ```bash
 docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --build \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml exec -T nambox_staging \
     env NAMBOX_STAGING=true node server/dist/server/scripts/seed-staging.js
+# Optional once seeded, if STAGING_CLOUDFLARE_TUNNEL_TOKEN is set in deploy/.env.staging:
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml --profile tunnel up -d cloudflared_staging
 ```
 
 ---

@@ -34,12 +34,9 @@ let cachedCfCredentials = null;
 let cfHeaderHookInstalled = false;
 
 async function refreshCfCredentials() {
-  if (!helperRuntime) {
-    cachedCfCredentials = null;
-    return;
-  }
+  const keychain = helperRuntime?.keychain ?? new MacKeychain();
   try {
-    const creds = await loadHelperCredentials(helperRuntime.keychain);
+    const creds = await loadHelperCredentials(keychain);
     cachedCfCredentials = {
       serverOrigin: creds.serverOrigin,
       cfClientId: creds.cfClientId,

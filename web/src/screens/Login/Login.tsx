@@ -311,7 +311,7 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
               <div className={css.secretBox}>
                 <p className={css.label}>Add this key to your authenticator app</p>
                 <code className={css.secretCode}>{setupChallenge.totpSecret}</code>
-                <p className={css.hint}>Or open the setup link in your authenticator app: <a href={setupChallenge.otpauthUri}>Open authenticator link</a></p>
+                <p className={css.hint}>Copy this key into your phone&apos;s authenticator app (6 digits, 30-second rotation), then enter the current code below.</p>
               </div>
               <label className={css.field}>
                 <span className={css.label}>6-digit authenticator code</span>
@@ -392,7 +392,7 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
         ) : method === 'password' ? (
           status === 'signin' && !hasPasswordAuth && hasPasskeys ? (
             <p className={css.lead}>
-              Email &amp; code sign-in is not enabled yet. Sign in with your passkey first to enable it.
+              Email &amp; code sign-in is not set up on this account yet. Use your passkey to sign in — in-app enrollment from Settings is not added yet.
             </p>
           ) : (
             <form onSubmit={(e) => { e.preventDefault(); void handlePasswordSignIn() }}>

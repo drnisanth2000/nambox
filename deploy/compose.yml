@@ -134,73 +134,6 @@ services:
           # Tune after owner measurements in #70.
           memory: 128M
 
-  postgres_staging:
-    # Isolated synthetic staging database for Draft PR previews (V2-23).
-    # Never shares data, volumes, or networks with production postgres.
-    image: postgres:17
-    profiles:
-      - staging
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: ${STAGING_POSTGRES_DB:-nambox_staging}
-      POSTGRES_USER: ${STAGING_POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:?set STAGING_POSTGRES_PASSWORD in untracked .env.staging}
-    volumes:
-      - postgres_staging_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${STAGING_POSTGRES_USER:-postgres} -d ${STAGING_POSTGRES_DB:-nambox_staging}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
-    networks:
-      - nambox_staging_db
-    deploy:
-      resources:
-        limits:
-          memory: 384M
-
-  nambox_staging:
-    # Isolated synthetic staging server (V2-23). Deploy only with owner authorization.
-    image: ${NAMBOX_STAGING_IMAGE:-nambox-server:staging}
-    profiles:
-      - staging
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    restart: unless-stopped
-    depends_on:
-      postgres_staging:
-        condition: service_healthy
-    environment:
-      NODE_ENV: production
-      NAMBOX_STAGING: "true"
-      PORT: ${NAMBOX_STAGING_PORT:-3001}
-      DATABASE_URL: ${STAGING_DATABASE_URL:?set STAGING_DATABASE_URL in untracked .env.staging}
-      NAMBOX_SECRET_KEYS: ${STAGING_NAMBOX_SECRET_KEYS:?set STAGING_NAMBOX_SECRET_KEYS in untracked .env.staging}
-      NAMBOX_ALLOWED_HOSTS: ${STAGING_NAMBOX_ALLOWED_HOSTS:-staging.nambox.example.test}
-      NAMBOX_TENANT_ID: ${STAGING_NAMBOX_TENANT_ID:-0190e000-0000-7000-8000-000000000001}
-      NAMBOX_RP_ID: ${STAGING_NAMBOX_RP_ID:-staging.nambox.example.test}
-      NAMBOX_EXPECTED_ORIGIN: ${STAGING_NAMBOX_EXPECTED_ORIGIN:-https://staging.nambox.example.test}
-      NAMBOX_BOOTSTRAP_TOKEN: ${STAGING_NAMBOX_BOOTSTRAP_TOKEN:-}
-    healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '3001') + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\"",
-        ]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    networks:
-      - nambox_staging_edge
-      - nambox_staging_db
-    deploy:
-      resources:
-        limits:
-          memory: 384M
-
 networks:
   nambox_edge:
     # Outbound-capable bridge connecting only cloudflared and nambox (so cloudflared
@@ -215,14 +148,6 @@ networks:
     # Presidio network connecting only nambox and presidio (spec §9).
     driver: bridge
     internal: true
-  nambox_staging_edge:
-    # Staging edge network isolated from production.
-    driver: bridge
-  nambox_staging_db:
-    # Staging database network isolated from production.
-    driver: bridge
-    internal: true
 
 volumes:
   postgres_data:
-  postgres_staging_data:

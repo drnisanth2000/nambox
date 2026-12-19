@@ -164,6 +164,7 @@ export function buildSyntheticEmails(count = DEFAULT_SYNTHETIC_COUNT): Synthetic
         sender_name: tpl.senderName,
         to: [tpl.recipient],
         workspace: tpl.workspace,
+        workspace_tags: [tpl.workspace],
         tags: [...tpl.tags],
         received_at: sentAt,
         has_pdf: tpl.hasPdf,
@@ -189,13 +190,18 @@ export function assertStagingEnv(env: NodeJS.ProcessEnv): void {
   }
   const databaseUrl = env.DATABASE_URL?.trim();
   if (databaseUrl) {
-    let dbName = '';
+    let parsed: URL;
     try {
-      dbName = decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\/+/, '')).toLowerCase();
+      parsed = new URL(databaseUrl);
     } catch {
       throw new Error('Refusing to seed: DATABASE_URL is not a valid URL');
     }
-    if (!dbName.includes('staging')) {
+    const queryDb = parsed.searchParams.get('dbname') ?? parsed.searchParams.get('database');
+    if (parsed.searchParams.has('service')) {
+      throw new Error('Refusing to seed: DATABASE_URL must not use ?service= override');
+    }
+    const effectiveDb = (queryDb ?? decodeURIComponent(parsed.pathname.replace(/^\/+/, ''))).toLowerCase();
+    if (!effectiveDb.includes('staging')) {
       throw new Error('Refusing to seed: DATABASE_URL database name must contain "staging"');
     }
   }

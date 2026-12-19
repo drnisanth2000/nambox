@@ -252,7 +252,7 @@ export class AuthService {
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       const [counts] = await tx<{ passkeys: number; passwords: number; total: number }[]>`
         SELECT
-          count(*) FILTER (WHERE credential_id NOT LIKE ${`${PASSWORD_CRED_PREFIX}%`})::int AS passkeys,
+          count(*) FILTER (WHERE credential_id NOT LIKE ${`${PASSWORD_CRED_PREFIX}%`} AND revoked_at IS NULL)::int AS passkeys,
           count(*) FILTER (WHERE credential_id LIKE ${`${PASSWORD_CRED_PREFIX}%`} AND revoked_at IS NULL)::int AS passwords,
           count(*)::int AS total
         FROM auth_passkeys`;
@@ -792,29 +792,35 @@ export class AuthService {
     }
   }
 
-  private _bumpBucket(key: string, nowMs: number): void {
+  private _bumpBucket(key: string, nowMs: number): RateLimitBucket | null {
     const existing = this.rateLimitBuckets.get(key);
     if (!existing || existing.resetAtMs <= nowMs) {
       this._pruneRateLimits(nowMs);
       if (this.rateLimitBuckets.size >= MAX_RATE_LIMIT_BUCKETS && key !== '__global__' && !this.rateLimitBuckets.has(key)) {
         // Table saturated with locked-out entries; fail closed under global limit.
-        return;
+        return null;
       }
-      this.rateLimitBuckets.set(key, { failures: 1, resetAtMs: nowMs + this.rateLimitWindowMs });
-      return;
+      const fresh: RateLimitBucket = { failures: 1, resetAtMs: nowMs + this.rateLimitWindowMs };
+      this.rateLimitBuckets.set(key, fresh);
+      return fresh;
     }
     existing.failures += 1;
+    return existing;
   }
 
-  private _recordPasswordFailure(key: string, nowMs: number): void {
-    this._bumpBucket(key, nowMs);
-    this._bumpBucket('__global__', nowMs);
+  private _recordPasswordFailure(key: string, nowMs: number): Array<[string, RateLimitBucket]> {
+    const reserved: Array<[string, RateLimitBucket]> = [];
+    const userBucket = this._bumpBucket(key, nowMs);
+    if (userBucket) reserved.push([key, userBucket]);
+    const globalBucket = this._bumpBucket('__global__', nowMs);
+    if (globalBucket) reserved.push(['__global__', globalBucket]);
+    return reserved;
   }
 
-  private _refundPasswordAttempt(key: string): void {
-    for (const k of [key, '__global__']) {
-      const bucket = this.rateLimitBuckets.get(k);
-      if (!bucket) continue;
+  private _refundPasswordAttempt(reserved: Array<[string, RateLimitBucket]>): void {
+    for (const [k, bucket] of reserved) {
+      // Only refund if this exact bucket instance is still current (never erase a newer window's failure).
+      if (this.rateLimitBuckets.get(k) !== bucket) continue;
       bucket.failures -= 1;
       if (bucket.failures <= 0) this.rateLimitBuckets.delete(k);
     }
@@ -834,7 +840,7 @@ export class AuthService {
   }): Promise<{ challengeId: string; totpSecret: string; otpauthUri: string; expiresAt: string }> {
     const secrets = this._requireSecrets();
     const email = typeof opts.email === 'string' ? opts.email.trim().toLowerCase() : '';
-    if (!EMAIL_PATTERN.test(email) || email.length > 254) {
+    if (email.length > 254 || !EMAIL_PATTERN.test(email)) {
       throw new AuthError(400, 'invalid_params', 'Enter a valid email address');
     }
     const pwErr = validatePasswordStrength(opts.password);
@@ -847,27 +853,44 @@ export class AuthService {
     const deviceName = cleanDeviceName(opts.deviceName ?? 'NamBox Desktop');
     const now = this.now();
 
-    // Gate authorization BEFORE hashing password or issuing challenge.
-    const { challengeId, expiresAt } = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
-      const [countRow] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM auth_passkeys`;
-      const verifiedSession = opts.rawSessionToken
-        ? await this._verifySessionTx(tx, opts.rawSessionToken)
-        : null;
-      if ((countRow?.n ?? 0) > 0) {
-        if (!verifiedSession) {
-          throw new AuthError(401, 'unauthenticated', 'Sign in first to set up password and authenticator sign-in');
-        }
-      } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
-        throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to set up sign-in');
-      }
-      const id = await this._insertChallengeTx(tx, 'register', sha256Hex(`pw-setup:${email}`), now);
-      return { challengeId: id, expiresAt: new Date(now.getTime() + this.challengeTtlMs).toISOString() };
-    });
-
+    // Reserve scrypt slot synchronously BEFORE awaiting DB auth so concurrent calls cannot bypass the cap.
     this.activeScryptCount.value += 1;
+    let challengeId: string;
+    let expiresAt: string;
     let passwordHash: string;
     try {
+      // Gate authorization BEFORE hashing password or issuing challenge.
+      const res = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:auth_register`}, 0))`;
+        const [countRow] = await tx<{ n: number }[]>`SELECT count(*)::int AS n FROM auth_passkeys`;
+        const verifiedSession = opts.rawSessionToken
+          ? await this._verifySessionTx(tx, opts.rawSessionToken)
+          : null;
+        if ((countRow?.n ?? 0) > 0) {
+          if (!verifiedSession) {
+            throw new AuthError(401, 'unauthenticated', 'Sign in first to set up password and authenticator sign-in');
+          }
+        } else if (!this._verifyBootstrapToken(opts.bootstrapToken)) {
+          throw new AuthError(401, 'unauthenticated', 'A valid one-time setup token is required to set up sign-in');
+        }
+        const expiredPending = await tx<{ name: string }[]>`
+          SELECT s.name FROM secrets s
+          WHERE s.name LIKE 'auth_pw_pending_%'
+            AND NOT EXISTS (
+              SELECT 1 FROM auth_challenges c
+              WHERE c.kind = 'register'
+                AND c.used_at IS NULL
+                AND c.expires_at > ${now}
+                AND s.name = 'auth_pw_pending_' || replace(c.id::text, '-', '')
+            )`;
+        for (const row of expiredPending) {
+          await secrets.remove(this.o.tenantId, row.name, { id: null, kind: 'system' }, tx);
+        }
+        const id = await this._insertChallengeTx(tx, 'register', sha256Hex(`pw-setup:${email}`), now);
+        return { challengeId: id, expiresAt: new Date(now.getTime() + this.challengeTtlMs).toISOString() };
+      });
+      challengeId = res.challengeId;
+      expiresAt = res.expiresAt;
       passwordHash = await hashPassword(opts.password);
     } finally {
       this.activeScryptCount.value -= 1;
@@ -950,7 +973,10 @@ export class AuthService {
       await secrets.remove(this.o.tenantId, pendingName, { id: this.o.tenantId, kind: 'owner' });
       throw new AuthError(400, 'invalid_params', 'Pending password setup could not be read');
     }
-    if (pending.challengeId !== opts.challengeId || Date.parse(pending.expiresAt) <= now.getTime()) {
+    if (
+      pending.challengeId.toLowerCase() !== opts.challengeId.toLowerCase()
+      || Date.parse(pending.expiresAt) <= now.getTime()
+    ) {
       await secrets.remove(this.o.tenantId, pendingName, { id: this.o.tenantId, kind: 'owner' });
       throw new AuthError(400, 'invalid_params', 'Setup challenge has expired');
     }
@@ -1057,7 +1083,7 @@ export class AuthService {
     }
 
     // Reserve an attempt slot BEFORE awaiting scrypt so parallel guesses cannot race past the limit.
-    this._recordPasswordFailure(rlKey, nowMs);
+    const reservedBuckets = this._recordPasswordFailure(rlKey, nowMs);
     const auditFailure = async (reason: string) => {
       await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
         await appendAuditEvent(tx, this.o.tenantId, {
@@ -1164,8 +1190,11 @@ export class AuthService {
       );
     }
 
-    this._refundPasswordAttempt(rlKey);
-    this.rateLimitBuckets.delete(rlKey);
+    this._refundPasswordAttempt(reservedBuckets);
+    const reservedUser = reservedBuckets.find(([k]) => k === rlKey)?.[1];
+    if (reservedUser && this.rateLimitBuckets.get(rlKey) === reservedUser) {
+      this.rateLimitBuckets.delete(rlKey);
+    }
     return { session: outcome.session, sessionToken: outcome.sessionToken };
   }
 }

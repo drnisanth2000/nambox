@@ -11,6 +11,14 @@ describe('seed-staging (V2-23)', () => {
     })).toThrow(/staging/);
     expect(() => assertStagingEnv({
       NAMBOX_STAGING: 'true',
+      DATABASE_URL: 'postgres://nambox_app:pass@postgres:5432/nambox_staging?dbname=nambox',
+    })).toThrow(/staging/);
+    expect(() => assertStagingEnv({
+      NAMBOX_STAGING: 'true',
+      DATABASE_URL: 'postgres://nambox_app:pass@postgres:5432/nambox_staging?service=prod',
+    })).toThrow(/service/);
+    expect(() => assertStagingEnv({
+      NAMBOX_STAGING: 'true',
       DATABASE_URL: 'postgres://nambox_app:pass@postgres_staging:5432/nambox_staging',
     })).not.toThrow();
   });
@@ -28,6 +36,7 @@ describe('seed-staging (V2-23)', () => {
         expect(r.endsWith('@example.test')).toBe(true);
       }
       workspaces.add(String(row.content.fields.workspace));
+      expect(row.content.fields.workspace_tags).toEqual([row.content.fields.workspace]);
       expect(row.content.fields.synthetic).toBe(true);
     }
     expect(workspaces).toEqual(new Set(['Personal', 'Company', 'Clinic']));

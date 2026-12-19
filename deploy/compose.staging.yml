@@ -67,13 +67,15 @@ services:
 
   cloudflared_staging:
     image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.11.1}
+    profiles:
+      - tunnel
     restart: unless-stopped
     depends_on:
       nambox_staging:
         condition: service_healthy
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: ${STAGING_CLOUDFLARE_TUNNEL_TOKEN:?set STAGING_CLOUDFLARE_TUNNEL_TOKEN in untracked .env.staging}
+      TUNNEL_TOKEN: ${STAGING_CLOUDFLARE_TUNNEL_TOKEN:-}
       TUNNEL_URL: ${STAGING_CLOUDFLARE_TUNNEL_TARGET:-http://nambox_staging:3001}
     networks:
       - nambox_staging_edge

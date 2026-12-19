@@ -38,7 +38,15 @@ export function useApiData<T>(
   }, [cache, cacheKey])
 
   useEffect(() => {
+    if (!cacheKey) return
+    return cache.subscribeClear(() => {
+      setState({ status: 'loading' })
+    })
+  }, [cache, cacheKey])
+
+  useEffect(() => {
     let current = true // false after unmount or when deps change: a stale response is ignored
+    const startEpoch = cache.getEpoch()
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
       if (hit) {
@@ -54,15 +62,15 @@ export function useApiData<T>(
       cache
         .fetch<T>(cacheKey, () => load(api), {
           onUpdate: (next) => {
-            if (current) setState({ status: 'ready', data: next })
+            if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data: next })
           },
         })
         .then(
           (data) => {
-            if (current) setState({ status: 'ready', data })
+            if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data })
           },
           (error: unknown) => {
-            if (current && !hit) setState({ status: 'error', error })
+            if (current && !hit && cache.getEpoch() === startEpoch) setState({ status: 'error', error })
           },
         )
     } else {

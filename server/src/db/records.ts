@@ -236,9 +236,20 @@ function asStringArray(v: Json | undefined): string[] {
   return [...out];
 }
 
+function asIsoDate(v: Json | undefined): string | null {
+  const s = asString(v);
+  if (!s || !ISO_DATE.test(s)) return null;
+  const d = new Date(`${s}T00:00:00.000Z`);
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== s) return null;
+  return s;
+}
+
 function asTimestamp(v: Json | undefined): Date | null {
   if (typeof v !== 'string') return null;
-  const ms = Date.parse(v);
+  const trimmed = v.trim();
+  const datePart = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed)?.[1];
+  if (datePart && asIsoDate(datePart) === null) return null;
+  const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? new Date(ms) : null;
 }
 
@@ -249,14 +260,14 @@ function asTimestamp(v: Json | undefined): Date | null {
  */
 export function extractCanonicalMetadata(content: VersionContent): CanonicalMetadata {
   const f = content.fields;
-  const rawSensitivity = asString(f.sensitivity);
+  const rawSensitivity = asString(f.sensitivity)?.toLowerCase() ?? null;
   const hasPhi = Boolean(content.phi && Object.keys(content.phi).length > 0);
   const sensitivity: RecordSensitivity = hasPhi
     ? 'phi'
     : (rawSensitivity && VALID_SENSITIVITY.has(rawSensitivity as RecordSensitivity)
       ? rawSensitivity as RecordSensitivity
       : 'normal');
-  const rawRetention = asString(f.retention_mode);
+  const rawRetention = asString(f.retention_mode)?.toLowerCase() ?? null;
   const retentionMode: RetentionMode = rawRetention && VALID_RETENTION.has(rawRetention as RetentionMode)
     ? rawRetention as RetentionMode
     : 'normal';
@@ -267,7 +278,7 @@ export function extractCanonicalMetadata(content: VersionContent): CanonicalMeta
       sourceDate: null,
       recordKind: null,
       sourceChannel: null,
-      retentionMode,
+      retentionMode: 'normal',
       mediaTypes: [],
       workspaces: [],
       department: null,
@@ -281,15 +292,18 @@ export function extractCanonicalMetadata(content: VersionContent): CanonicalMeta
     };
   }
 
-  const rawSourceDate = asString(f.source_date);
+  const wsPrimary = asStringArray(f.workspaces);
+  const wsFallback = asStringArray(f.workspace_tags);
+  const workspaces = wsPrimary.length > 0 ? wsPrimary : wsFallback;
+
   return {
     occurredAt: asTimestamp(f.occurred_at) ?? asTimestamp(f.received_at),
-    sourceDate: rawSourceDate && ISO_DATE.test(rawSourceDate) ? rawSourceDate : null,
+    sourceDate: asIsoDate(f.source_date),
     recordKind: asString(f.record_kind),
     sourceChannel: asString(f.source_channel) ?? asString(f.channel),
     retentionMode,
     mediaTypes: asStringArray(f.media_types),
-    workspaces: asStringArray(f.workspaces ?? f.workspace_tags),
+    workspaces,
     department: asString(f.department),
     people: asStringArray(f.people),
     tags: asStringArray(f.tags),

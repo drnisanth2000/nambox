@@ -292,4 +292,60 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
     expect(missRes.status).toBe(401);
     expect(sessionCache.size).toBe(0);
   });
+
+  it('disconnects active SSE streams on logout and device revocation and handles metadata edge cases', async () => {
+    const { extractCanonicalMetadata } = await import('../db/records.js');
+
+    // Uppercase PHI/Vault never slip into indexed metadata (Decision 155).
+    const phiMeta = extractCanonicalMetadata({
+      fields: {
+        sensitivity: 'PHI',
+        retention_mode: 'ARCHIVED',
+        workspaces: ['clinic'],
+        tags: ['money'],
+        people: ['Dr. Meera Nair'],
+        source_date: '2026-12-19',
+      },
+      body: '',
+      attachments: [],
+      trashed: false,
+    });
+    expect(phiMeta.sensitivity).toBe('phi');
+    expect(phiMeta.retentionMode).toBe('normal');
+    expect(phiMeta.workspaces).toEqual([]);
+    expect(phiMeta.tags).toEqual([]);
+    expect(phiMeta.people).toEqual([]);
+    expect(phiMeta.sourceDate).toBeNull();
+
+    // Empty workspaces array falls back to workspace_tags; invalid calendar dates become null.
+    const normalMeta = extractCanonicalMetadata({
+      fields: {
+        workspaces: [],
+        workspace_tags: ['finance'],
+        source_date: '2026-02-30',
+        occurred_at: '2026-13-45T10:00:00Z',
+      },
+      body: '',
+      attachments: [],
+      trashed: false,
+    });
+    expect(normalMeta.workspaces).toEqual(['finance']);
+    expect(normalMeta.sourceDate).toBeNull();
+    expect(normalMeta.occurredAt).toBeNull();
+
+    // Active SSE stream closes on logout and on device revocation.
+    const eventBus = new EventBus();
+    const closedIds: string[] = [];
+    eventBus.subscribe(() => {}, { sessionId: 'sess-1', passkeyId: 'pk-1', onClose: () => closedIds.push('s1') });
+    eventBus.subscribe(() => {}, { sessionId: 'sess-2', passkeyId: 'pk-1', onClose: () => closedIds.push('s2') });
+    eventBus.subscribe(() => {}, { sessionId: 'sess-3', passkeyId: 'pk-2', tenantId: 't-other', onClose: () => closedIds.push('s3') });
+    expect(eventBus.size).toBe(3);
+
+    eventBus.disconnectBySession('sess-1');
+    expect(closedIds).toEqual(['s1']);
+    eventBus.disconnectByPasskey('pk-1');
+    expect(closedIds).toEqual(['s1', 's2']);
+    expect(eventBus.size).toBe(1);
+    eventBus.clear();
+  });
 });

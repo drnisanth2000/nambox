@@ -17,7 +17,8 @@ export function createApp(opts: AppOptions = {}): Hono {
 
   app.use('*', async (c, next) => {
     const accept = c.req.header('accept') ?? '';
-    if (c.req.path === '/api/v1/events' || accept.includes('text/event-stream')) {
+    const normPath = c.req.path.replace(/\/+$/, '');
+    if (normPath === '/api/v1/events' || accept.includes('text/event-stream')) {
       await next();
       return;
     }

@@ -13,7 +13,7 @@ import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import {
-  AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
+  AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService, type AuthSession,
 } from '../auth/index.js';
 import type { RelationType } from '../db/records.js';
 import {
@@ -209,9 +209,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   const secureCookies = deps.secureCookies ?? true;
   const sessionCache = deps.sessionCache ?? new SessionCache();
   const eventBus = deps.eventBus ?? new EventBus();
+  const authSessions = new WeakMap<Request, AuthSession>();
 
   api.use('*', async (c, next) => {
-    if (normalizeApiPath(c.req.path) === '/events') {
+    if (normalizeApiPath(c.req.path).replace(/\/+$/, '') === '/events') {
       await next();
       return;
     }
@@ -285,6 +286,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         sessionCache.deleteByToken(token);
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
+      authSessions.set(c.req.raw, session);
       await next();
     });
   }
@@ -367,12 +369,33 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       relation_type: body.relation_type as RelationType,
     });
     eventBus.publish('records.changed', c.req.param('id'));
+    eventBus.publish('records.changed', body.to_record_id);
     return c.json(created);
   });
 
   api.get('/bootstrap', async (c) => {
     const rec = requireRecords() as ServerApi;
     const token = readSessionCookie(c.req.header('cookie'));
+    const cachedSession = authSessions.get(c.req.raw);
+    if (deps.auth && cachedSession) {
+      const liveStatus = await deps.auth.getStatus(token);
+      if (!liveStatus.authenticated) {
+        sessionCache.deleteByToken(token);
+        eventBus.disconnectBySession(cachedSession.id);
+        return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+      }
+      const [setup, counts, initialRecords] = await Promise.all([
+        deps.setup ? deps.setup.getSetup() : Promise.resolve(null),
+        typeof rec.getBootstrapCounts === 'function' ? rec.getBootstrapCounts() : Promise.resolve({ inbox: 0, pending_proposals: 0, pending_actions: 0 }),
+        typeof rec.queryRecordsSlim === 'function' ? rec.queryRecordsSlim({ kinds: ['mail'], limit: 50 }) : Promise.resolve({ items: [], next_cursor: null }),
+      ]);
+      return c.json({
+        auth_status: liveStatus,
+        setup,
+        counts,
+        initial_records: initialRecords,
+      });
+    }
     const [authStatus, setup, counts, initialRecords] = await Promise.all([
       deps.auth ? deps.auth.getStatus(token) : Promise.resolve(null),
       deps.setup ? deps.setup.getSetup() : Promise.resolve(null),
@@ -390,32 +413,45 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.get('/events', (c) => {
     c.header('Cache-Control', 'no-cache');
     c.header('X-Accel-Buffering', 'no');
+    const authSession = authSessions.get(c.req.raw);
     return streamSSE(c, async (stream) => {
       let open = true;
+      let done!: () => void;
+      const closed = new Promise<void>((resolve) => {
+        done = () => {
+          open = false;
+          resolve();
+        };
+      });
       const send = (type: string, data: Record<string, unknown>) => {
         if (!open) return;
         void stream.writeSSE({ event: type, data: JSON.stringify(data) }).catch(() => {
-          open = false;
+          done();
         });
       };
-      const unsubscribe = eventBus.subscribe((ev) => {
-        send(ev.type, ev as unknown as Record<string, unknown>);
-      });
-      await stream.writeSSE({ event: 'ready', data: JSON.stringify({ at: new Date().toISOString() }) });
+      const unsubscribe = eventBus.subscribe(
+        (ev) => {
+          send(ev.type, ev as unknown as Record<string, unknown>);
+        },
+        {
+          ...(authSession ? { sessionId: authSession.id, passkeyId: authSession.passkeyId } : {}),
+          onClose: done,
+        },
+      );
       const heartbeat = setInterval(() => {
         if (!open) return;
         void stream.write(': keepalive\n\n').catch(() => {
-          open = false;
+          done();
         });
       }, 25_000);
-      await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
-          open = false;
-          resolve();
-        });
-      });
-      clearInterval(heartbeat);
-      unsubscribe();
+      try {
+        stream.onAbort(done);
+        await stream.writeSSE({ event: 'ready', data: JSON.stringify({ at: new Date().toISOString() }) });
+        await closed;
+      } finally {
+        clearInterval(heartbeat);
+        unsubscribe();
+      }
     });
   });
 
@@ -681,8 +717,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!deps.auth) return notBuiltResponse(c);
     await readJsonObject(c);
     const token = readSessionCookie(c.req.header('cookie'));
-    await deps.auth.logout(token);
-    sessionCache.deleteByToken(token);
+    const cachedSession = authSessions.get(c.req.raw);
+    try {
+      await deps.auth.logout(token);
+    } finally {
+      sessionCache.deleteByToken(token);
+      if (cachedSession) eventBus.disconnectBySession(cachedSession.id);
+    }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
     return c.json({ ok: true });
   });
@@ -724,6 +765,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     const revoked = await deps.auth.revokeDevice(id, key);
     sessionCache.invalidateByPasskey(id);
+    eventBus.disconnectByPasskey(id);
     return c.json(revoked);
   });
 
@@ -881,13 +923,18 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ) {
       throw new ApiError(422, 'invalid_params', 'base_version_id, base_content_hash, and string[] tags are required');
     }
-    return c.json(await records.tagMail(
+    const tagResult = await records.tagMail(
       c.req.param('id'),
       body.base_version_id,
       body.base_content_hash,
       body.tags,
       idempotencyKey(c),
-    ));
+    );
+    eventBus.publish('records.changed', c.req.param('id'));
+    if (Array.isArray(tagResult.label_actions) && tagResult.label_actions.length > 0) {
+      eventBus.publish('actions.changed');
+    }
+    return c.json(tagResult);
   });
 
   api.post('/mail/sync', async (c) => {
@@ -899,6 +946,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     try {
       const result = await deps.syncMail();
+      if (result.changed > 0 || result.imported > 0) {
+        eventBus.publish('records.changed');
+      }
       return c.json(result, 200);
     } catch (err) {
       if (err instanceof ApiError) throw err;

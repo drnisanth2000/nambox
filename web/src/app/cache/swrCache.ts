@@ -1,6 +1,7 @@
 // GB2 (V2-25): zero-dependency bounded SWR RAM cache with deterministic wipe hooks.
-// Wipes immediately on 401/logout/device-revoke/record-erase, and guards against in-flight
-// promises repopulating stale data after a wipe.
+// Wipes immediately on 401/logout/device-revoke/record-erase, clears in-flight entries on
+// invalidate() so post-write reloads never reuse stale pre-write requests, and guards against
+// pre-wipe in-flight promises repopulating cache or React state after a wipe.
 
 export interface SwrCacheOptions {
   maxEntries?: number
@@ -21,6 +22,15 @@ export const WIPE_EVENTS = [
   'nambox:record-erased',
 ] as const
 
+export type WipeEventName = (typeof WIPE_EVENTS)[number]
+
+export function dispatchWipeEvent(name: WipeEventName): void {
+  const g = globalThis as { dispatchEvent?: (ev: unknown) => boolean; CustomEvent?: new (type: string) => unknown }
+  if (typeof g.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
+    g.dispatchEvent(new g.CustomEvent(name))
+  }
+}
+
 export class SwrCache {
   private readonly maxEntries: number
   private readonly staleMs: number
@@ -28,6 +38,8 @@ export class SwrCache {
   private readonly now: () => number
   private readonly entries = new Map<string, CacheEntry<unknown>>()
   private readonly inflight = new Map<string, Promise<unknown>>()
+  private readonly keyEpochs = new Map<string, number>()
+  private readonly clearListeners = new Set<() => void>()
   private wipeEpoch = 0
 
   constructor(opts: SwrCacheOptions = {}) {
@@ -35,6 +47,17 @@ export class SwrCache {
     this.staleMs = opts.staleMs ?? 30_000
     this.maxAgeMs = opts.maxAgeMs ?? 300_000
     this.now = opts.now ?? (() => Date.now())
+  }
+
+  getEpoch(): number {
+    return this.wipeEpoch
+  }
+
+  subscribeClear(listener: () => void): () => void {
+    this.clearListeners.add(listener)
+    return () => {
+      this.clearListeners.delete(listener)
+    }
   }
 
   get<T>(key: string): { value: T; stale: boolean } | null {
@@ -65,7 +88,7 @@ export class SwrCache {
   /**
    * Returns fresh cache hits immediately with zero network call.
    * For stale hits, returns cached value immediately and revalidates in background,
-   * calling `opts.onUpdate` if the background refresh succeeds before any wipe.
+   * calling `opts.onUpdate` if the background refresh succeeds before any wipe/invalidation.
    */
   async fetch<T>(
     key: string,
@@ -99,23 +122,37 @@ export class SwrCache {
       .catch(() => undefined)
   }
 
+  /** Invalidates matching entries AND in-flight requests so subsequent loads never reuse pre-write promises. */
   invalidate(keyOrPrefix?: string): void {
     if (keyOrPrefix === undefined) {
+      this.wipeEpoch += 1
       this.entries.clear()
+      this.inflight.clear()
+      this.keyEpochs.clear()
       return
     }
-    for (const key of [...this.entries.keys()]) {
+    for (const key of new Set([...this.entries.keys(), ...this.inflight.keys()])) {
       if (key === keyOrPrefix || key.startsWith(keyOrPrefix)) {
         this.entries.delete(key)
+        this.inflight.delete(key)
+        this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1)
       }
     }
   }
 
-  /** Deterministically wipes all cached entries and bumps epoch so in-flight requests cannot repopulate. */
+  /** Deterministically wipes all cached entries, cancels in-flight commits, and notifies mounted subscribers. */
   clear(): void {
     this.wipeEpoch += 1
     this.entries.clear()
     this.inflight.clear()
+    this.keyEpochs.clear()
+    for (const listener of this.clearListeners) {
+      try {
+        listener()
+      } catch {
+        this.clearListeners.delete(listener)
+      }
+    }
   }
 
   get size(): number {
@@ -144,6 +181,7 @@ export class SwrCache {
     if (existing) return existing
 
     const epochAtStart = this.wipeEpoch
+    const keyEpochAtStart = this.keyEpochs.get(key) ?? 0
     let raw: Promise<T>
     try {
       raw = Promise.resolve(fetcher())
@@ -152,14 +190,19 @@ export class SwrCache {
     }
     const promise = raw
       .then((value) => {
-        const committed = epochAtStart === this.wipeEpoch
+        const currentKeyEpoch = this.keyEpochs.get(key) ?? 0
+        const committed = epochAtStart === this.wipeEpoch && keyEpochAtStart === currentKeyEpoch
         if (committed) {
           this.set(key, value)
         }
         return { value, committed }
       })
       .finally(() => {
-        if (epochAtStart === this.wipeEpoch && this.inflight.get(key) === promise) {
+        if (
+          epochAtStart === this.wipeEpoch
+          && (this.keyEpochs.get(key) ?? 0) === keyEpochAtStart
+          && this.inflight.get(key) === promise
+        ) {
           this.inflight.delete(key)
         }
       })

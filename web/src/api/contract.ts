@@ -325,3 +325,15 @@ export interface V2ExtendedApi {
   createRecordRelation(fromRecordId: string, toRecordId: string, relationType: RecordRelationType): Promise<RecordRelation>;
   getBootstrap(): Promise<BootstrapResponse>;
 }
+
+export type LiveEventType =
+  | 'records.changed'
+  | 'proposals.changed'
+  | 'actions.changed'
+  | 'record.erased';
+
+export interface LiveEvent {
+  type: LiveEventType;
+  record_id?: string;
+  at: string;
+}

@@ -93,4 +93,30 @@ describe('SwrCache (V2-25)', () => {
     target.dispatchEvent(new Event('nambox:logout'))
     expect(cache.size).toBe(1)
   })
+
+  it('drops matching in-flight requests on invalidate() so reloads do not reuse pre-write promises', async () => {
+    const cache = new SwrCache()
+    let resolveFirst!: (v: string) => void
+    const first = cache.fetch('inbox:page1', () => new Promise<string>((r) => { resolveFirst = r }))
+
+    cache.invalidate('inbox:')
+    const second = cache.fetch('inbox:page1', async () => 'post-write-fresh')
+    expect(await second).toBe('post-write-fresh')
+
+    resolveFirst('pre-write-stale')
+    await first
+    expect(cache.get('inbox:page1')?.value).toBe('post-write-fresh')
+  })
+
+  it('notifies subscribeClear listeners when clear() wipes the cache', () => {
+    const cache = new SwrCache()
+    const onClear = vi.fn()
+    const unsub = cache.subscribeClear(onClear)
+    cache.set('k', 'v')
+    cache.clear()
+    expect(onClear).toHaveBeenCalledTimes(1)
+    unsub()
+    cache.clear()
+    expect(onClear).toHaveBeenCalledTimes(1)
+  })
 })

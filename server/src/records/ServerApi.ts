@@ -162,7 +162,13 @@ export class ServerApi implements NamBoxApi {
       const nowCheck = this.clock.now();
       const [exp] = await tx<{ has_expired: boolean }[]>`
         SELECT EXISTS (
-          SELECT 1 FROM action_proposals WHERE state = 'pending' AND expires_at <= ${nowCheck}
+          SELECT 1 FROM action_proposals p
+           WHERE p.state = 'pending' AND p.expires_at <= ${nowCheck}
+             AND EXISTS (
+               SELECT 1 FROM action_proposals w
+                WHERE w.state = 'approved' AND w.outcome IS NULL
+                  AND w.params ->> 'after_action_id' = p.id::text
+             )
         ) AS has_expired`;
       if (exp?.has_expired) {
         await this._lockAuditHead(tx);
@@ -1319,7 +1325,7 @@ export class ServerApi implements NamBoxApi {
     return this.tx(async (tx) => {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
-          (SELECT count(*)::int FROM records WHERE kind = 'mail' AND deleted_at IS NULL) AS inbox,
+          (SELECT count(*)::int FROM v_current_records WHERE kind = 'mail' AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
           (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;
       return row ?? { inbox: 0, pending_proposals: 0, pending_actions: 0 };

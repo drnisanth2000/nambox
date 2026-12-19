@@ -56,7 +56,7 @@ button{font-family:inherit;cursor:pointer}
     <div style="width:40px;height:4px;border-radius:999px;background:#CBD5E1;margin:0 auto"></div>
     <div style="display:flex;justify-content:space-between;align-items:center">
       <div>
-        <div style="font-size:10px;font-weight:700;color:{{accent}}">SMART ROUTER · SHADOW STUDY</div>
+        <div style="font-size:9.5px;font-weight:700;color:{{accent}}">SMART ROUTER · CODEBOOK <span style="color:#B42318">· EXCLUDED FROM STUDY</span></div>
         <div style="font-size:13.5px;font-weight:700">Apex Diagnostics · Ref 4471</div>
       </div>
       <span style="background:#FEF3F2;color:#B42318;font-size:10px;font-weight:700;border-radius:6px;padding:3px 7px">Patient</span>
@@ -90,5 +90,12 @@ button{font-family:inherit;cursor:pointer}
   </nav>
 </div>
 </x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#1E63E9","options":["#1E63E9","#0F766E","#7C3AED","#C2410C"]},"$preview":{"width":390,"height":844}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return { accent: this.props.accent ?? '#1E63E9' };
+  }
+}
+</script>
 </body>
 </html>

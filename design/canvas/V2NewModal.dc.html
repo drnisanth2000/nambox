@@ -21,19 +21,19 @@ button{font-family:inherit;cursor:pointer}
 <div style="width:1360px;height:920px;position:relative;overflow:hidden;background:#DCE5F2;display:flex;align-items:center;justify-content:center">
 
   <!-- Subtle dimmed backdrop representing V2 Inbox -->
-  <div style="position:absolute;inset:20px;background:#FFFFFF;border-radius:18px;opacity:0.42;padding:24px;display:flex;gap:18px">
+  <div aria-hidden="true" style="position:absolute;inset:20px;background:#FFFFFF;border-radius:18px;opacity:0.42;padding:24px;display:flex;gap:18px">
     <div style="width:200px;background:#F1F5F9;border-radius:12px"></div>
     <div style="flex:1;background:#F8FAFC;border-radius:12px"></div>
     <div style="width:360px;background:#F1F5F9;border-radius:12px"></div>
   </div>
-  <div style="position:absolute;inset:0;background:rgba(16,42,67,0.34)"></div>
+  <div aria-hidden="true" style="position:absolute;inset:0;background:rgba(16,42,67,0.34)"></div>
 
   <!-- Centered + New Modal (V2-20, V2-33, V2-37) -->
-  <div style="position:relative;width:780px;background:#FFFFFF;border-radius:18px;box-shadow:0 24px 60px rgba(16,42,67,0.28);overflow:hidden;border:1px solid #D5E1F0">
+  <div role="dialog" aria-modal="true" aria-labelledby="new-modal-title" style="position:relative;width:780px;background:#FFFFFF;border-radius:18px;box-shadow:0 24px 60px rgba(16,42,67,0.28);overflow:hidden;border:1px solid #D5E1F0">
     <!-- Top Tabs -->
     <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 20px;background:#F7FAFE;border-bottom:1px solid #E3EBF5">
       <div style="display:flex;align-items:center;gap:10px">
-        <span style="font-size:15px;font-weight:700;color:#102A43">+ New</span>
+        <span id="new-modal-title" style="font-size:15px;font-weight:700;color:#102A43">+ New</span>
         <div style="display:inline-flex;background:#E6EDF6;border-radius:9px;padding:3px;gap:2px">
           <span style="padding:5px 14px;border-radius:7px;background:#FFFFFF;color:{{accent}};font-size:12.5px;font-weight:600;box-shadow:0 1px 2px rgba(16,42,67,0.08)">Email</span>
           <span style="padding:5px 14px;border-radius:7px;color:#486581;font-size:12.5px;font-weight:500">Capture / Note</span>
@@ -114,5 +114,12 @@ button{font-family:inherit;cursor:pointer}
   </div>
 </div>
 </x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#1E63E9","options":["#1E63E9","#0F766E","#7C3AED","#C2410C"]},"$preview":{"width":1360,"height":920}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return { accent: this.props.accent ?? '#1E63E9' };
+  }
+}
+</script>
 </body>
 </html>

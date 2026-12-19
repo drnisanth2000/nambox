@@ -107,5 +107,12 @@ button{font-family:inherit;cursor:pointer}
   </aside>
 </div>
 </x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#1E63E9","options":["#1E63E9","#0F766E","#7C3AED","#C2410C"]},"$preview":{"width":834,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return { accent: this.props.accent ?? '#1E63E9' };
+  }
+}
+</script>
 </body>
 </html>

@@ -1111,7 +1111,7 @@ export class ServerApi implements NamBoxApi {
     if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
       throw new ApiError(422, 'invalid_params', 'Page limit must be between 1 and 100');
     }
-    const cursorId = q.cursor ?? null;
+    const cursorId = typeof q.cursor === 'string' && q.cursor.trim().length > 0 ? q.cursor.trim() : null;
     if (cursorId !== null && !isUuid(cursorId)) {
       throw new ApiError(422, 'invalid_params', 'Invalid pagination cursor');
     }

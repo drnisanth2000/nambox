@@ -122,67 +122,95 @@ export function createHttpV2Api(opts: { baseUrl?: string; fetch?: typeof globalT
 
 /** Synthetic stand-in adapter matching V2ExtendedApi for tests and offline preview. */
 export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
+  const relations: RecordRelation[] = [];
+
+  async function readAllRecords(): Promise<Array<{ id: string; kind: string; current: Version }>> {
+    const maybeStandIn = api as unknown as {
+      _listAllRecordViews?: () => Array<{ id: string; kind: string; current: Version }>;
+    };
+    if (typeof maybeStandIn._listAllRecordViews === 'function') {
+      return maybeStandIn._listAllRecordViews();
+    }
+    const registry = await api.getRegistry();
+    const kinds = registry.kinds.map((k) => k.key).filter((k) => k !== 'study_entry');
+    const out: Array<{ id: string; kind: string; current: Version }> = [];
+    for (const kind of kinds) {
+      let cursor: string | null = null;
+      do {
+        const page = await api.queryRecords({
+          kinds: [kind],
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        });
+        out.push(...page.rows);
+        cursor = page.next_cursor;
+      } while (cursor !== null);
+    }
+    return out;
+  }
+
+  function toSlimItem(r: { id: string; kind: string; current: Version }) {
+    const workspaces = Array.isArray(r.current.fields.workspaces) && (r.current.fields.workspaces as unknown[]).length > 0
+      ? (r.current.fields.workspaces as string[]).filter((x): x is string => typeof x === 'string')
+      : Array.isArray(r.current.fields.workspace_tags)
+        ? (r.current.fields.workspace_tags as string[]).filter((x): x is string => typeof x === 'string')
+        : [];
+    const tags = Array.isArray(r.current.fields.tags)
+      ? (r.current.fields.tags as string[]).filter((x): x is string => typeof x === 'string')
+      : [];
+    const department = typeof r.current.fields.department === 'string' ? r.current.fields.department : null;
+    const sensitivity = typeof r.current.fields.sensitivity === 'string' ? r.current.fields.sensitivity.toLowerCase() : 'normal';
+    const hiddenMeta = sensitivity === 'phi' || sensitivity === 'vault';
+    return {
+      id: r.id,
+      kind: r.kind,
+      current_version_id: r.current.id,
+      seq: r.current.seq,
+      trashed: r.current.trashed,
+      fields: r.current.fields,
+      content_hash: r.current.content_hash,
+      created_at: r.current.created_at,
+      version_created_at: r.current.created_at,
+      source: r.current.source,
+      erased_at: null,
+      occurred_at: hiddenMeta ? null : (typeof r.current.fields.occurred_at === 'string' ? r.current.fields.occurred_at : null),
+      source_date: hiddenMeta ? null : (typeof r.current.fields.source_date === 'string' ? r.current.fields.source_date : null),
+      record_kind: hiddenMeta ? null : (typeof r.current.fields.record_kind === 'string' ? r.current.fields.record_kind : null),
+      source_channel: hiddenMeta ? null : (typeof r.current.fields.source_channel === 'string' ? r.current.fields.source_channel : null),
+      retention_mode: 'normal',
+      media_types: [],
+      workspaces: hiddenMeta ? [] : workspaces,
+      department: hiddenMeta ? null : department,
+      people: [],
+      tags: hiddenMeta ? [] : tags,
+      waiting_on: null,
+      due_at: null,
+      completed_at: null,
+      sensitivity,
+    };
+  }
+
   return {
     async queryRecordsSlim(q: SlimQuery = {}): Promise<SlimQueryPage> {
-      const kinds = q.kinds && q.kinds.length > 0 ? q.kinds : ['mail'];
-      const pages = await Promise.all(
-        kinds.map((k) =>
-          api.queryRecords({
-            kinds: [k],
-            limit: q.limit ?? 50,
-            ...(q.cursor ? { cursor: q.cursor } : {}),
-          }),
-        ),
-      );
-      const merged = pages.flatMap((p) => p.rows);
-      const mapped = merged
-        .filter((r) => q.include_trashed || !r.current.trashed)
-        .map((r) => {
-          const workspaces = Array.isArray(r.current.fields.workspaces) && (r.current.fields.workspaces as unknown[]).length > 0
-            ? (r.current.fields.workspaces as string[]).filter((x): x is string => typeof x === 'string')
-            : Array.isArray(r.current.fields.workspace_tags)
-              ? (r.current.fields.workspace_tags as string[]).filter((x): x is string => typeof x === 'string')
-              : [];
-          const tags = Array.isArray(r.current.fields.tags)
-            ? (r.current.fields.tags as string[]).filter((x): x is string => typeof x === 'string')
-            : [];
-          const department = typeof r.current.fields.department === 'string' ? r.current.fields.department : null;
-          const sensitivity = typeof r.current.fields.sensitivity === 'string' ? r.current.fields.sensitivity.toLowerCase() : 'normal';
-          const hiddenMeta = sensitivity === 'phi' || sensitivity === 'vault';
-          return {
-            id: r.id,
-            kind: r.kind,
-            current_version_id: r.current.id,
-            seq: r.current.seq,
-            trashed: r.current.trashed,
-            fields: r.current.fields,
-            content_hash: r.current.content_hash,
-            created_at: r.current.created_at,
-            version_created_at: r.current.created_at,
-            source: r.current.source,
-            erased_at: null,
-            occurred_at: hiddenMeta ? null : (typeof r.current.fields.occurred_at === 'string' ? r.current.fields.occurred_at : null),
-            source_date: hiddenMeta ? null : (typeof r.current.fields.source_date === 'string' ? r.current.fields.source_date : null),
-            record_kind: hiddenMeta ? null : (typeof r.current.fields.record_kind === 'string' ? r.current.fields.record_kind : null),
-            source_channel: hiddenMeta ? null : (typeof r.current.fields.source_channel === 'string' ? r.current.fields.source_channel : null),
-            retention_mode: 'normal',
-            media_types: [],
-            workspaces: hiddenMeta ? [] : workspaces,
-            department: hiddenMeta ? null : department,
-            people: [],
-            tags: hiddenMeta ? [] : tags,
-            waiting_on: null,
-            due_at: null,
-            completed_at: null,
-            sensitivity,
-          };
-        })
+      const limit = q.limit ?? 50;
+      const kindsFilter = Array.isArray(q.kinds) && q.kinds.length > 0 ? new Set(q.kinds) : null;
+      const cursor = typeof q.cursor === 'string' && q.cursor.trim().length > 0 ? q.cursor.trim() : null;
+      const all = await readAllRecords();
+      const matching = all
+        .filter((r) => r.kind !== 'study_entry')
+        .filter((r) => !kindsFilter || kindsFilter.has(r.kind))
+        .filter((r) => q.include_trashed === true || !r.current.trashed)
+        .map(toSlimItem)
         .filter((item) => !q.workspace || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.workspaces.includes(q.workspace)))
         .filter((item) => !q.tag || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.tags.includes(q.tag)))
-        .filter((item) => !q.department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.department === q.department));
+        .filter((item) => !q.department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.department === q.department))
+        .sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+        .filter((item) => cursor === null || item.id < cursor);
+      const hasMore = matching.length > limit;
+      const items = hasMore ? matching.slice(0, limit) : matching;
       return {
-        items: mapped.slice(0, q.limit ?? 50),
-        next_cursor: pages.length === 1 ? pages[0]!.next_cursor : null,
+        items,
+        next_cursor: hasMore && items.length > 0 ? items[items.length - 1]!.id : null,
       };
     },
     async getRecordBody(id: string): Promise<RecordBodyResponse> {
@@ -207,33 +235,45 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
     },
     async listRecordRelations(id: string): Promise<RecordRelation[]> {
       await api.getRecord(id);
-      return [];
+      return relations
+        .filter((r) => r.from_record_id === id || r.to_record_id === id)
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
     },
     async createRecordRelation(fromRecordId: string, toRecordId: string, relationType: RecordRelationType): Promise<RecordRelation> {
       await api.getRecord(fromRecordId);
       await api.getRecord(toRecordId);
       if (fromRecordId === toRecordId) throw new ApiError(422, 'invalid_params', 'A record cannot link to itself');
-      return {
-        id: `rel-${fromRecordId}-${toRecordId}`,
+      const existing = relations.find(
+        (r) => r.from_record_id === fromRecordId && r.to_record_id === toRecordId && r.relation_type === relationType,
+      );
+      if (existing) {
+        throw new ApiError(409, 'invalid_params', 'This link already exists');
+      }
+      const created: RecordRelation = {
+        id: `rel-${relations.length + 1}`,
         from_record_id: fromRecordId,
         to_record_id: toRecordId,
         relation_type: relationType,
         created_at: new Date().toISOString(),
-        audit_event_id: `audit-rel-${fromRecordId}`,
+        audit_event_id: `audit-rel-${relations.length + 1}`,
       };
+      relations.push(created);
+      return created;
     },
     async getBootstrap(): Promise<BootstrapResponse> {
-      const [setup, proposals, actions, initialRecords] = await Promise.all([
+      const [setup, proposals, actions, allRecords, initialRecords] = await Promise.all([
         api.getSetup(),
         api.listProposals({ include: 'waiting' }),
         api.listActionProposals({ include: 'waiting' }),
+        readAllRecords(),
         this.queryRecordsSlim({ kinds: ['mail'], limit: 50 }),
       ]);
+      const inboxCount = allRecords.filter((r) => r.kind === 'mail' && !r.current.trashed).length;
       return {
         auth_status: null,
         setup,
         counts: {
-          inbox: initialRecords.items.length,
+          inbox: inboxCount,
           pending_proposals: proposals.length,
           pending_actions: actions.length,
         },

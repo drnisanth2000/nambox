@@ -103,3 +103,44 @@ export class EventBus {
     this.subscribers.clear();
   }
 }
+
+export const NAMBOX_PG_EVENTS_CHANNEL = 'nambox_events';
+
+const VALID_LIVE_EVENT_TYPES = new Set<LiveEventType>([
+  'records.changed',
+  'proposals.changed',
+  'actions.changed',
+  'record.erased',
+]);
+
+/**
+ * Bridges Postgres transactional NOTIFY events (`pg_notify('nambox_events', ...)`)
+ * into the in-process EventBus. Payloads carry only event type, tenant_id, and optional record_id.
+ */
+export async function attachPgEventListener(
+  sql: import('postgres').Sql,
+  tenantId: string,
+  eventBus: EventBus,
+  onError?: (err: unknown) => void,
+): Promise<() => Promise<void>> {
+  const handle = await sql.listen(NAMBOX_PG_EVENTS_CHANNEL, (payload) => {
+    try {
+      const parsed = JSON.parse(payload) as {
+        type?: unknown;
+        tenant_id?: unknown;
+        record_id?: unknown;
+      };
+      if (parsed.tenant_id !== tenantId) return;
+      if (typeof parsed.type !== 'string' || !VALID_LIVE_EVENT_TYPES.has(parsed.type as LiveEventType)) return;
+      const recordId = typeof parsed.record_id === 'string' && parsed.record_id.length > 0
+        ? parsed.record_id
+        : undefined;
+      eventBus.publish(parsed.type as LiveEventType, recordId, tenantId);
+    } catch (err) {
+      onError?.(err);
+    }
+  });
+  return async () => {
+    await handle.unlisten();
+  };
+}

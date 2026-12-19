@@ -13,6 +13,12 @@ export interface SwrCacheOptions {
 interface CacheEntry<T> {
   value: T
   storedAtMs: number
+  versionId: number
+}
+
+interface InflightEntry<T> {
+  reqId: number
+  promise: Promise<{ value: T; committed: boolean; versionId: number | null }>
 }
 
 export const WIPE_EVENTS = [
@@ -23,6 +29,7 @@ export const WIPE_EVENTS = [
 ] as const
 
 export type WipeEventName = (typeof WIPE_EVENTS)[number]
+export type ClearReason = 'wipe' | 'erased'
 
 export function dispatchWipeEvent(name: WipeEventName): void {
   const g = globalThis as { dispatchEvent?: (ev: unknown) => boolean; CustomEvent?: new (type: string) => unknown }
@@ -37,10 +44,11 @@ export class SwrCache {
   private readonly maxAgeMs: number
   private readonly now: () => number
   private readonly entries = new Map<string, CacheEntry<unknown>>()
-  private readonly inflight = new Map<string, Promise<unknown>>()
-  private readonly keyEpochs = new Map<string, number>()
-  private readonly clearListeners = new Set<() => void>()
+  private readonly inflight = new Map<string, InflightEntry<unknown>>()
+  private readonly clearListeners = new Set<(reason: ClearReason) => void>()
   private wipeEpoch = 0
+  private nextReqId = 0
+  private nextVersionId = 0
 
   constructor(opts: SwrCacheOptions = {}) {
     this.maxEntries = opts.maxEntries ?? 200
@@ -53,7 +61,7 @@ export class SwrCache {
     return this.wipeEpoch
   }
 
-  subscribeClear(listener: () => void): () => void {
+  subscribeClear(listener: (reason: ClearReason) => void): () => void {
     this.clearListeners.add(listener)
     return () => {
       this.clearListeners.delete(listener)
@@ -74,7 +82,7 @@ export class SwrCache {
     return { value: entry.value as T, stale: ageMs >= this.staleMs }
   }
 
-  set<T>(key: string, value: T): void {
+  set<T>(key: string, value: T): number {
     this.entries.delete(key)
     this.pruneExpired()
     while (this.entries.size >= this.maxEntries) {
@@ -82,13 +90,16 @@ export class SwrCache {
       if (oldest === undefined) break
       this.entries.delete(oldest)
     }
-    this.entries.set(key, { value, storedAtMs: this.now() })
+    const versionId = ++this.nextVersionId
+    this.entries.set(key, { value, storedAtMs: this.now(), versionId })
+    return versionId
   }
 
   /**
    * Returns fresh cache hits immediately with zero network call.
    * For stale hits, returns cached value immediately and revalidates in background,
-   * calling `opts.onUpdate` if the background refresh succeeds before any wipe/invalidation.
+   * calling `opts.onUpdate` only if the background refresh commits and no wipe/invalidation
+   * replaced or cleared that entry before delivery.
    */
   async fetch<T>(
     key: string,
@@ -99,9 +110,17 @@ export class SwrCache {
       const cached = this.get<T>(key)
       if (cached) {
         if (cached.stale) {
+          const epochAtRevalidate = this.wipeEpoch
           void this.startInflight(key, fetcher)
             .then((next) => {
-              if (next.committed) opts?.onUpdate?.(next.value)
+              if (
+                next.committed
+                && next.versionId !== null
+                && epochAtRevalidate === this.wipeEpoch
+                && this.entries.get(key)?.versionId === next.versionId
+              ) {
+                opts?.onUpdate?.(next.value)
+              }
             })
             .catch(() => {
               // Background revalidation errors leave the existing cached entry untouched.
@@ -122,33 +141,34 @@ export class SwrCache {
       .catch(() => undefined)
   }
 
-  /** Invalidates matching entries AND in-flight requests so subsequent loads never reuse pre-write promises. */
+  /** Invalidates matching entries AND in-flight requests so reloads never reuse pre-write promises. */
   invalidate(keyOrPrefix?: string): void {
     if (keyOrPrefix === undefined) {
       this.wipeEpoch += 1
       this.entries.clear()
       this.inflight.clear()
-      this.keyEpochs.clear()
       return
     }
-    for (const key of new Set([...this.entries.keys(), ...this.inflight.keys()])) {
+    for (const key of this.entries.keys()) {
       if (key === keyOrPrefix || key.startsWith(keyOrPrefix)) {
         this.entries.delete(key)
+      }
+    }
+    for (const key of this.inflight.keys()) {
+      if (key === keyOrPrefix || key.startsWith(keyOrPrefix)) {
         this.inflight.delete(key)
-        this.keyEpochs.set(key, (this.keyEpochs.get(key) ?? 0) + 1)
       }
     }
   }
 
   /** Deterministically wipes all cached entries, cancels in-flight commits, and notifies mounted subscribers. */
-  clear(): void {
+  clear(reason: ClearReason = 'wipe'): void {
     this.wipeEpoch += 1
     this.entries.clear()
     this.inflight.clear()
-    this.keyEpochs.clear()
     for (const listener of this.clearListeners) {
       try {
-        listener()
+        listener(reason)
       } catch {
         this.clearListeners.delete(listener)
       }
@@ -162,13 +182,14 @@ export class SwrCache {
   /** Attaches automatic wipe listeners for 401/logout/device-revoke/record-erase events. */
   attachWipeListeners(target: EventTarget | undefined = typeof window !== 'undefined' ? window : undefined): () => void {
     if (!target) return () => {}
-    const onWipe = () => this.clear()
+    const onWipe = () => this.clear('wipe')
+    const onErased = () => this.clear('erased')
     for (const eventName of WIPE_EVENTS) {
-      target.addEventListener(eventName, onWipe)
+      target.addEventListener(eventName, eventName === 'nambox:record-erased' ? onErased : onWipe)
     }
     return () => {
       for (const eventName of WIPE_EVENTS) {
-        target.removeEventListener(eventName, onWipe)
+        target.removeEventListener(eventName, eventName === 'nambox:record-erased' ? onErased : onWipe)
       }
     }
   }
@@ -176,12 +197,12 @@ export class SwrCache {
   private startInflight<T>(
     key: string,
     fetcher: () => Promise<T>,
-  ): Promise<{ value: T; committed: boolean }> {
-    const existing = this.inflight.get(key) as Promise<{ value: T; committed: boolean }> | undefined
-    if (existing) return existing
+  ): Promise<{ value: T; committed: boolean; versionId: number | null }> {
+    const existing = this.inflight.get(key) as InflightEntry<T> | undefined
+    if (existing) return existing.promise
 
     const epochAtStart = this.wipeEpoch
-    const keyEpochAtStart = this.keyEpochs.get(key) ?? 0
+    const reqId = ++this.nextReqId
     let raw: Promise<T>
     try {
       raw = Promise.resolve(fetcher())
@@ -190,24 +211,17 @@ export class SwrCache {
     }
     const promise = raw
       .then((value) => {
-        const currentKeyEpoch = this.keyEpochs.get(key) ?? 0
-        const committed = epochAtStart === this.wipeEpoch && keyEpochAtStart === currentKeyEpoch
-        if (committed) {
-          this.set(key, value)
-        }
-        return { value, committed }
+        const committed = epochAtStart === this.wipeEpoch && this.inflight.get(key)?.reqId === reqId
+        const versionId = committed ? this.set(key, value) : null
+        return { value, committed, versionId }
       })
       .finally(() => {
-        if (
-          epochAtStart === this.wipeEpoch
-          && (this.keyEpochs.get(key) ?? 0) === keyEpochAtStart
-          && this.inflight.get(key) === promise
-        ) {
+        if (this.inflight.get(key)?.reqId === reqId) {
           this.inflight.delete(key)
         }
       })
 
-    this.inflight.set(key, promise)
+    this.inflight.set(key, { reqId, promise })
     return promise
   }
 

@@ -107,4 +107,112 @@ describe('useApiData', () => {
     await act(async () => Promise.resolve())
     expect(loader).toHaveBeenCalledTimes(2)
   })
+
+  it('reloads mounted keyed readers after record-erased while keeping logout and 401 idle', async () => {
+    const api = await setup()
+    let call = 0
+    const loader = vi.fn(async () => {
+      call += 1
+      return `value-${call}`
+    })
+    function MountedProbe() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'tab:mounted' })
+      return <p data-testid="mounted">{r.status}:{r.data ?? ''}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <MountedProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('mounted').textContent).toBe('ready:value-1')
+    expect(loader).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:record-erased'))
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('mounted').textContent).toBe('ready:value-2')
+    expect(loader).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:logout'))
+      window.dispatchEvent(new Event('nambox:unauthorized'))
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('mounted').textContent).toBe('loading:')
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
+
+  it('connects live SSE events when liveEvents=true, refreshes on change, wipes on erase, and closes on unmount', async () => {
+    const listeners = new Map<string, Set<(ev: MessageEvent) => void>>()
+    let closed = false
+    class FakeEventSource {
+      static instances: FakeEventSource[] = []
+      url: string
+      constructor(url: string) {
+        this.url = url
+        FakeEventSource.instances.push(this)
+      }
+      addEventListener(type: string, fn: EventListener) {
+        let set = listeners.get(type)
+        if (!set) {
+          set = new Set()
+          listeners.set(type, set)
+        }
+        set.add(fn as (ev: MessageEvent) => void)
+      }
+      removeEventListener(type: string, fn: EventListener) {
+        listeners.get(type)?.delete(fn as (ev: MessageEvent) => void)
+      }
+      close() {
+        closed = true
+      }
+    }
+    const prevEs = globalThis.EventSource
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource
+    try {
+      const api = await setup()
+      let call = 0
+      const loader = vi.fn(async () => {
+        call += 1
+        return `sse-${call}`
+      })
+      function SseProbe() {
+        const r = useApiData(() => loader(), [], { cacheKey: 'tab:sse' })
+        return <p data-testid="sse">{r.status}:{r.data ?? ''}</p>
+      }
+      const { unmount } = render(
+        <ApiProvider api={api} liveEvents={true}>
+          <SseProbe />
+        </ApiProvider>,
+      )
+      await act(async () => Promise.resolve())
+      expect(FakeEventSource.instances).toHaveLength(1)
+      expect(FakeEventSource.instances[0]!.url).toBe('/api/v1/events')
+      expect(screen.getByTestId('sse').textContent).toBe('ready:sse-1')
+
+      await act(async () => {
+        for (const fn of listeners.get('records.changed') ?? []) {
+          fn({ data: JSON.stringify({ type: 'records.changed', at: '2026-12-19T12:00:00Z' }) } as MessageEvent)
+        }
+      })
+      await act(async () => Promise.resolve())
+      expect(screen.getByTestId('sse').textContent).toBe('ready:sse-2')
+
+      await act(async () => {
+        for (const fn of listeners.get('record.erased') ?? []) {
+          fn({ data: JSON.stringify({ type: 'record.erased', record_id: 'r-1', at: '2026-12-19T12:00:01Z' }) } as MessageEvent)
+        }
+      })
+      await act(async () => Promise.resolve())
+      expect(screen.getByTestId('sse').textContent).toBe('ready:sse-3')
+
+      unmount()
+      expect(closed).toBe(true)
+    } finally {
+      globalThis.EventSource = prevEs
+    }
+  })
 })

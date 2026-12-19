@@ -39,8 +39,9 @@ export function useApiData<T>(
 
   useEffect(() => {
     if (!cacheKey) return
-    return cache.subscribeClear(() => {
+    return cache.subscribeClear((reason) => {
       setState({ status: 'loading' })
+      if (reason === 'erased') setTick((n) => n + 1)
     })
   }, [cache, cacheKey])
 

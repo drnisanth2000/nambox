@@ -228,4 +228,94 @@ describe('erasure is the only way to change history (decision 246)', () => {
       expect((await verifyAuditChain(tx)).ok).toBe(true);
     });
   });
+
+  it('supports legacy pre-0009 erasure UPDATEs while blanking all V2 columns and blocking rewrites', async () => {
+    const r = await withTenant(app, TENANT, (tx) =>
+      createRecord(tx, TENANT, {
+        kind: 'mail',
+        content: {
+          fields: {
+            subject: 'Legacy erase notice',
+            record_kind: 'invoice',
+            workspaces: ['finance'],
+            department: 'Ops',
+            tags: ['money'],
+            waiting_on: 'VendorTwo',
+            sensitivity: 'sensitive',
+          },
+          body: 'Legacy erase body',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    // Non-blank rewrite of a V2 column during erasure must still be refused.
+    await expect(withTenant(app, TENANT, async (tx) => {
+      await eraseEvent(tx, r.recordId);
+      await tx`
+        UPDATE record_versions
+           SET fields = '{}'::jsonb, body = '', attachments = '[]'::jsonb, erased_at = now(),
+               department = 'Tampered'
+         WHERE id = ${r.versionId}`;
+    })).rejects.toThrow(/only empties/);
+
+    // Pre-0009 worker UPDATE touching only the original 6 columns succeeds and blanks all 15 V2 columns.
+    await withTenant(app, TENANT, async (tx) => {
+      await eraseEvent(tx, r.recordId);
+      await tx`
+        UPDATE record_versions
+           SET fields = '{}'::jsonb, fields_enc = NULL, body = '', body_enc = NULL,
+               attachments = '[]'::jsonb, erased_at = now()
+         WHERE id = ${r.versionId}`;
+    });
+
+    await withTenant(app, TENANT, async (tx) => {
+      const [row] = await tx<{
+        body: string;
+        occurred_at: Date | null;
+        source_date: string | null;
+        record_kind: string | null;
+        source_channel: string | null;
+        retention_mode: string;
+        media_types: string[];
+        workspaces: string[];
+        department: string | null;
+        people: string[];
+        tags: string[];
+        participants: unknown[];
+        waiting_on: string | null;
+        due_at: Date | null;
+        completed_at: Date | null;
+        sensitivity: string;
+        erased: boolean;
+      }[]>`
+        SELECT body, occurred_at, source_date, record_kind, source_channel, retention_mode,
+               media_types, workspaces, department, people, tags, participants,
+               waiting_on, due_at, completed_at, sensitivity, erased_at IS NOT NULL AS erased
+          FROM record_versions WHERE id = ${r.versionId}`;
+      expect(row).toEqual({
+        body: '',
+        occurred_at: null,
+        source_date: null,
+        record_kind: null,
+        source_channel: null,
+        retention_mode: 'normal',
+        media_types: [],
+        workspaces: [],
+        department: null,
+        people: [],
+        tags: [],
+        participants: [],
+        waiting_on: null,
+        due_at: null,
+        completed_at: null,
+        sensitivity: 'normal',
+        erased: true,
+      });
+    });
+  });
 });

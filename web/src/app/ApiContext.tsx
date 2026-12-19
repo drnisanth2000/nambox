@@ -1,5 +1,6 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { API_METHODS, WRITE_METHODS, type NamBoxApi } from '../api/contract'
+import { subscribeLiveEvents } from '../api/v2'
 import { SwrCache } from './cache/swrCache'
 
 interface ApiContextValue {
@@ -8,6 +9,8 @@ interface ApiContextValue {
   writes: number
   /** Bounded SWR RAM cache wiped deterministically on logout/401/revoke/record.erase (V2-25). */
   cache: SwrCache
+  /** Internal demand counter toggled by authenticated AppFrame via useLiveEventsSync. */
+  setLiveEventsDemand: (delta: 1 | -1) => void
 }
 
 const ApiContext = createContext<ApiContextValue | null>(null)
@@ -28,9 +31,22 @@ function watchWrites(api: NamBoxApi, onWrite: (method: string) => void): NamBoxA
   return wrapped as unknown as NamBoxApi
 }
 
-export function ApiProvider({ api, children }: { api: NamBoxApi; children: ReactNode }) {
+export function ApiProvider({
+  api,
+  liveEvents = false,
+  children,
+}: {
+  api: NamBoxApi
+  liveEvents?: boolean
+  children: ReactNode
+}) {
   const [writes, setWrites] = useState(0)
+  const [liveEventsDemand, setDemandCount] = useState(0)
   const cache = useMemo(() => new SwrCache(), [])
+
+  const setLiveEventsDemand = useCallback((delta: 1 | -1) => {
+    setDemandCount((n) => Math.max(0, n + delta))
+  }, [])
 
   useEffect(() => {
     const detach = cache.attachWipeListeners()
@@ -39,6 +55,18 @@ export function ApiProvider({ api, children }: { api: NamBoxApi; children: React
       cache.clear()
     }
   }, [cache])
+
+  const shouldSubscribeLiveEvents = liveEvents || liveEventsDemand > 0
+
+  useEffect(() => {
+    if (!shouldSubscribeLiveEvents) return
+    return subscribeLiveEvents((ev) => {
+      if (ev.type !== 'record.erased') {
+        cache.invalidate()
+      }
+      setWrites((n) => n + 1)
+    })
+  }, [cache, shouldSubscribeLiveEvents])
 
   const wrapped = useMemo(
     () =>
@@ -52,7 +80,10 @@ export function ApiProvider({ api, children }: { api: NamBoxApi; children: React
       }),
     [api, cache],
   )
-  const value = useMemo(() => ({ api: wrapped, writes, cache }), [wrapped, writes, cache])
+  const value = useMemo(
+    () => ({ api: wrapped, writes, cache, setLiveEventsDemand }),
+    [wrapped, writes, cache, setLiveEventsDemand],
+  )
   return <ApiContext.Provider value={value}>{children}</ApiContext.Provider>
 }
 
@@ -73,4 +104,14 @@ export function useWriteCount(): number {
 
 export function useSwrCache(): SwrCache {
   return useApiContext().cache
+}
+
+/** Enables live SSE invalidation while an authenticated HTTP workspace is mounted. */
+export function useLiveEventsSync(enabled: boolean): void {
+  const { setLiveEventsDemand } = useApiContext()
+  useEffect(() => {
+    if (!enabled) return
+    setLiveEventsDemand(1)
+    return () => setLiveEventsDemand(-1)
+  }, [enabled, setLiveEventsDemand])
 }

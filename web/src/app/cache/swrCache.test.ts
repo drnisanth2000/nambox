@@ -115,8 +115,54 @@ describe('SwrCache (V2-25)', () => {
     cache.set('k', 'v')
     cache.clear()
     expect(onClear).toHaveBeenCalledTimes(1)
+    expect(onClear).toHaveBeenCalledWith('wipe')
     unsub()
     cache.clear()
     expect(onClear).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips background onUpdate when clear() or invalidate(key) happens after commit', async () => {
+    let nowMs = 0
+    const cache = new SwrCache({ staleMs: 1_000, maxAgeMs: 10_000, now: () => nowMs })
+    cache.set('k', 'v1')
+    nowMs = 2_000
+    const onUpdate = vi.fn()
+
+    await cache.fetch('k', async () => 'v2', { onUpdate })
+    cache.clear()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onUpdate).not.toHaveBeenCalled()
+
+    cache.set('k2', 'v1')
+    nowMs = 4_000
+    const onUpdate2 = vi.fn()
+    await cache.fetch('k2', async () => 'v2', { onUpdate: onUpdate2 })
+    cache.invalidate('k2')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onUpdate2).not.toHaveBeenCalled()
+  })
+
+  it('emits erased vs wipe clear reasons and keeps bookkeeping bounded across invalidations', () => {
+    const target = new EventTarget()
+    const cache = new SwrCache({ maxEntries: 5 })
+    const reasons: string[] = []
+    cache.subscribeClear((reason) => reasons.push(reason))
+    const detach = cache.attachWipeListeners(target)
+
+    target.dispatchEvent(new Event('nambox:record-erased'))
+    target.dispatchEvent(new Event('nambox:logout'))
+    expect(reasons).toEqual(['erased', 'wipe'])
+    detach()
+
+    for (let i = 0; i < 50; i++) {
+      const k = `ephemeral-${i}`
+      cache.set(k, i)
+      cache.invalidate(k)
+    }
+    expect(cache.size).toBe(0)
+    expect((cache as unknown as { inflight: Map<string, unknown> }).inflight.size).toBe(0)
+    expect('keyEpochs' in (cache as unknown as Record<string, unknown>)).toBe(false)
   })
 })

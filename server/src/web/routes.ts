@@ -279,8 +279,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       let session = sessionCache.get(token);
       if (!session) {
+        const gen = sessionCache.captureGeneration();
         session = await auth.verifySession(token);
-        if (session) sessionCache.set(token, session);
+        if (session) sessionCache.setIfGeneration(token, session, gen);
       }
       if (!session) {
         sessionCache.deleteByToken(token);
@@ -411,11 +412,16 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   api.get('/events', (c) => {
+    const authSession = authSessions.get(c.req.raw);
+    const expiresAtMs = authSession ? Date.parse(authSession.expiresAt) : Number.NaN;
+    if (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now()) {
+      return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+    }
     c.header('Cache-Control', 'no-cache');
     c.header('X-Accel-Buffering', 'no');
-    const authSession = authSessions.get(c.req.raw);
     return streamSSE(c, async (stream) => {
       let open = true;
+      let expiryTimer: ReturnType<typeof setTimeout> | null = null;
       let done!: () => void;
       const closed = new Promise<void>((resolve) => {
         done = () => {
@@ -423,8 +429,26 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           resolve();
         };
       });
+      const isExpired = () => Number.isFinite(expiresAtMs) && Date.now() >= expiresAtMs;
+      const scheduleExpiry = () => {
+        if (!Number.isFinite(expiresAtMs) || !open) return;
+        const remainingMs = expiresAtMs - Date.now();
+        if (remainingMs <= 0) {
+          done();
+          return;
+        }
+        const delayMs = Math.min(remainingMs, 2_147_483_647);
+        expiryTimer = setTimeout(() => {
+          expiryTimer = null;
+          scheduleExpiry();
+        }, delayMs);
+      };
       const send = (type: string, data: Record<string, unknown>) => {
         if (!open) return;
+        if (isExpired()) {
+          done();
+          return;
+        }
         void stream.writeSSE({ event: type, data: JSON.stringify(data) }).catch(() => {
           done();
         });
@@ -440,15 +464,22 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       );
       const heartbeat = setInterval(() => {
         if (!open) return;
+        if (isExpired()) {
+          done();
+          return;
+        }
         void stream.write(': keepalive\n\n').catch(() => {
           done();
         });
       }, 25_000);
       try {
         stream.onAbort(done);
+        scheduleExpiry();
+        if (!open) return;
         await stream.writeSSE({ event: 'ready', data: JSON.stringify({ at: new Date().toISOString() }) });
         await closed;
       } finally {
+        if (expiryTimer !== null) clearTimeout(expiryTimer);
         clearInterval(heartbeat);
         unsubscribe();
       }

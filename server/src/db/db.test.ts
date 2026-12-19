@@ -1073,4 +1073,59 @@ describe('db: GB2 canonical views, knowledge graph RLS & Decision 155', () => {
       }
     });
   });
+
+  it('projects legacy fields.workspace_tags on pre-0009 rows without exposing phi/vault', async () => {
+    const legacyId = uuidv7();
+    const legacyVerId = uuidv7();
+    const legacyEventId = uuidv7();
+    const legacyPhiId = uuidv7();
+    const legacyPhiVerId = uuidv7();
+    const legacyPhiEventId = uuidv7();
+    const hash = 'b'.repeat(64);
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      // Simulate pre-0009 rows where V2 metadata columns remained at their defaults.
+      await tx`
+        INSERT INTO record_versions (id, record_id, tenant_id, seq, fields, body, attachments, content_hash, source, audit_event_id)
+        VALUES (${legacyVerId}, ${legacyId}, ${TENANT_A}, 1,
+                ${JSON.stringify({ subject: 'Pre-0009 Company Mail', workspace_tags: ['Company', 'Company'] })}::text::jsonb,
+                'Legacy body', '[]'::jsonb, ${hash}, 'import', ${legacyEventId})`;
+      await tx`
+        INSERT INTO records (id, tenant_id, kind, current_version_id)
+        VALUES (${legacyId}, ${TENANT_A}, 'mail', ${legacyVerId})`;
+      await appendAuditEvent(tx, TENANT_A, {
+        id: legacyEventId, actorId: OWNER.id, actorKind: 'owner',
+        action: 'mail.import', outcome: 'committed', recordId: legacyId, versionId: legacyVerId, contentHash: hash,
+      });
+
+      await tx`
+        INSERT INTO record_versions (id, record_id, tenant_id, seq, fields, body, attachments, content_hash, source, audit_event_id)
+        VALUES (${legacyPhiVerId}, ${legacyPhiId}, ${TENANT_A}, 1,
+                ${JSON.stringify({ sensitivity: 'PHI', workspace_tags: ['Company'] })}::text::jsonb,
+                'Legacy redacted', '[]'::jsonb, ${hash}, 'import', ${legacyPhiEventId})`;
+      await tx`
+        INSERT INTO records (id, tenant_id, kind, current_version_id)
+        VALUES (${legacyPhiId}, ${TENANT_A}, 'mail', ${legacyPhiVerId})`;
+      await appendAuditEvent(tx, TENANT_A, {
+        id: legacyPhiEventId, actorId: OWNER.id, actorKind: 'owner',
+        action: 'mail.import', outcome: 'committed', recordId: legacyPhiId, versionId: legacyPhiVerId, contentHash: hash,
+      });
+    });
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      const rows = await tx<{ id: string; workspaces: string[]; sensitivity: string }[]>`
+        SELECT id, workspaces, sensitivity
+          FROM v_current_records
+         WHERE id IN (${legacyId}::uuid, ${legacyPhiId}::uuid)`;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      expect(byId.get(legacyId)).toEqual({ id: legacyId, workspaces: ['Company'], sensitivity: 'normal' });
+      expect(byId.get(legacyPhiId)).toEqual({ id: legacyPhiId, workspaces: [], sensitivity: 'phi' });
+
+      const wsMatches = await tx<{ id: string }[]>`
+        SELECT id FROM v_current_records
+         WHERE sensitivity NOT IN ('phi', 'vault') AND 'Company' = ANY(workspaces)`;
+      expect(wsMatches.map((r) => r.id)).toContain(legacyId);
+      expect(wsMatches.map((r) => r.id)).not.toContain(legacyPhiId);
+    });
+  });
 });

@@ -235,7 +235,11 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
       revoked_at: '2026-12-19T12:05:00.000Z',
     });
 
-    const sessionCache = new SessionCache({ maxEntries: 16, ttlMs: 20_000 });
+    const sessionCache = new SessionCache({
+      maxEntries: 16,
+      ttlMs: 20_000,
+      now: () => Date.parse('2026-12-19T12:00:00Z'),
+    });
     const app = createApp({
       auth,
       sessionCache,
@@ -347,5 +351,210 @@ describe('GB2 HTTP perf, compression, session cache, bootstrap, graph & content-
     expect(closedIds).toEqual(['s1', 's2']);
     expect(eventBus.size).toBe(1);
     eventBus.clear();
+  });
+
+  it('prevents an in-flight verifySession from re-caching after logout or passkey revocation (CWE-613)', async () => {
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: TENANT,
+      rpID: 'localhost',
+      expectedOrigin: 'http://localhost',
+      secureCookies: false,
+    } as ConstructorParameters<typeof AuthService>[0]);
+
+    const revokedSession = {
+      id: '0190f000-0000-7000-8000-000000003333',
+      passkeyId: '0190f000-0000-7000-8000-000000004444',
+      deviceName: 'Synthetic Laptop',
+      createdAt: '2026-12-19T12:00:00.000Z',
+      expiresAt: '2027-01-18T12:00:00.000Z',
+    };
+    const freshSession = {
+      id: '0190f000-0000-7000-8000-000000005555',
+      passkeyId: '0190f000-0000-7000-8000-000000006666',
+      deviceName: 'Synthetic New Device',
+      createdAt: '2026-12-19T12:01:00.000Z',
+      expiresAt: '2027-01-18T12:01:00.000Z',
+    };
+
+    const verifySpy = vi.spyOn(auth, 'verifySession');
+    vi.spyOn(auth, 'logout').mockResolvedValue();
+    vi.spyOn(auth, 'revokeDevice').mockResolvedValue({
+      id: revokedSession.passkeyId,
+      name: 'Synthetic Laptop',
+      paired_at: revokedSession.createdAt,
+      last_seen_at: revokedSession.createdAt,
+      revoked_at: '2026-12-19T12:05:00.000Z',
+    });
+
+    const sessionCache = new SessionCache({
+      maxEntries: 16,
+      ttlMs: 20_000,
+      now: () => Date.parse('2026-12-19T12:00:00Z'),
+    });
+    const app = createApp({
+      auth,
+      sessionCache,
+      secureCookies: false,
+      records: new ServerApi({
+        sql: appSql,
+        tenantId: TENANT,
+        clock: { now: () => new Date('2026-12-19T12:00:00Z') },
+      }),
+    });
+
+    const cookie = 'nambox_session=synthetic-race-token';
+    // 1. Race across logout.
+    let resolveDelayed!: (v: typeof revokedSession | null) => void;
+    let startedResolve!: () => void;
+    const verifyStarted = new Promise<void>((r) => { startedResolve = r; });
+    verifySpy.mockImplementationOnce(() => new Promise((r) => {
+      resolveDelayed = r;
+      startedResolve();
+    }));
+
+    const inflightReq = app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
+    await verifyStarted;
+    // Simulate logout invalidation while verifySession is still in flight.
+    sessionCache.deleteByToken(cookie.slice('nambox_session='.length));
+    resolveDelayed(revokedSession);
+    expect((await inflightReq).status).toBe(200);
+    expect(sessionCache.size).toBe(0);
+
+    verifySpy.mockResolvedValueOnce(null);
+    const afterLogout = await app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
+    expect(afterLogout.status).toBe(401);
+
+    // 2. Race across passkey revocation.
+    const verifyStarted2 = new Promise<void>((r) => { startedResolve = r; });
+    verifySpy.mockImplementationOnce(() => new Promise((r) => {
+      resolveDelayed = r;
+      startedResolve();
+    }));
+    const inflightReq2 = app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
+    await verifyStarted2;
+    sessionCache.invalidateByPasskey(revokedSession.passkeyId);
+    resolveDelayed(revokedSession);
+    expect((await inflightReq2).status).toBe(200);
+    expect(sessionCache.size).toBe(0);
+
+    verifySpy.mockResolvedValueOnce(null);
+    const afterRevoke = await app.request('http://localhost/api/v1/account', { headers: { Cookie: cookie } });
+    expect(afterRevoke.status).toBe(401);
+
+    // 3. A session created afterward is still accepted and cached.
+    verifySpy.mockResolvedValueOnce(freshSession);
+    const freshRes = await app.request('http://localhost/api/v1/account', {
+      headers: { Cookie: 'nambox_session=synthetic-fresh-token' },
+    });
+    expect(freshRes.status).toBe(200);
+    expect(sessionCache.size).toBe(1);
+  });
+
+  it('closes SSE /events when session expires and rejects already-expired sessions (CWE-613)', async () => {
+    const auth = new AuthService({
+      sql: appSql,
+      tenantId: TENANT,
+      rpID: 'localhost',
+      expectedOrigin: 'http://localhost',
+      secureCookies: false,
+    } as ConstructorParameters<typeof AuthService>[0]);
+
+    const shortExpiry = new Date(Date.now() + 80).toISOString();
+    const verifySpy = vi.spyOn(auth, 'verifySession').mockResolvedValue({
+      id: '0190f000-0000-7000-8000-000000007777',
+      passkeyId: '0190f000-0000-7000-8000-000000008888',
+      deviceName: 'Synthetic Short Session',
+      createdAt: new Date().toISOString(),
+      expiresAt: shortExpiry,
+    });
+
+    const eventBus = new EventBus();
+    const app = createApp({
+      auth,
+      eventBus,
+      secureCookies: false,
+      records: new ServerApi({
+        sql: appSql,
+        tenantId: TENANT,
+        clock: { now: () => new Date() },
+      }),
+    });
+
+    const cookie = 'nambox_session=synthetic-expiring-sse';
+    const res = await app.request('http://localhost/api/v1/events', { headers: { Cookie: cookie } });
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain('event: ready');
+    expect(eventBus.size).toBe(1);
+
+    // Wait past expiry and confirm the stream closes cleanly and unsubscribes.
+    const next = await reader.read();
+    expect(next.done).toBe(true);
+    expect(eventBus.size).toBe(0);
+
+    // Already-expired session returns 401 before opening SSE.
+    verifySpy.mockResolvedValueOnce({
+      id: '0190f000-0000-7000-8000-000000009999',
+      passkeyId: '0190f000-0000-7000-8000-000000008888',
+      deviceName: 'Synthetic Expired Session',
+      createdAt: new Date(Date.now() - 10_000).toISOString(),
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    const expiredRes = await app.request('http://localhost/api/v1/events', {
+      headers: { Cookie: 'nambox_session=synthetic-expired-sse' },
+    });
+    expect(expiredRes.status).toBe(401);
+  });
+
+  it('delivers record.erased via Postgres NOTIFY only after commit, never on rollback', async () => {
+    const { attachPgEventListener } = await import('./events.js');
+    const { eraseRecordHistory } = await import('../db/erasure.js');
+
+    const eventBus = new EventBus();
+    const seen: Array<{ type: string; record_id?: string }> = [];
+    eventBus.subscribe((ev) => seen.push(ev), { tenantId: TENANT });
+    const unlisten = await attachPgEventListener(appSql, TENANT, eventBus);
+
+    try {
+      const rec = await withTenant(appSql, TENANT, (tx) =>
+        createRecord(tx, TENANT, {
+          kind: 'mail',
+          content: {
+            fields: { subject: 'Notify Erasure Test' },
+            body: 'Body to erase',
+            attachments: [],
+            trashed: false,
+          },
+          actor: SYSTEM,
+          source: 'import',
+          action: 'mail.import',
+        }),
+      );
+
+      // Rollback must NOT emit record.erased.
+      await expect(
+        withTenant(appSql, TENANT, async (tx) => {
+          await eraseRecordHistory(tx, TENANT, {
+            recordId: rec.recordId, actor: SYSTEM, keepCurrent: false, reason: 'rollback_test',
+          });
+          throw new Error('force rollback');
+        }),
+      ).rejects.toThrow('force rollback');
+      await new Promise((r) => setTimeout(r, 80));
+      expect(seen).toHaveLength(0);
+
+      // Commit MUST emit record.erased with only record_id.
+      await withTenant(appSql, TENANT, (tx) =>
+        eraseRecordHistory(tx, TENANT, {
+          recordId: rec.recordId, actor: SYSTEM, keepCurrent: false, reason: 'commit_test',
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      expect(seen.some((ev) => ev.type === 'record.erased' && ev.record_id === rec.recordId)).toBe(true);
+    } finally {
+      await unlisten();
+    }
   });
 });

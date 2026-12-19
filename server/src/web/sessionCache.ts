@@ -23,11 +23,16 @@ export class SessionCache {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly entries = new Map<string, CacheEntry>();
+  private generation = 0;
 
   constructor(opts: SessionCacheOptions = {}) {
     this.maxEntries = opts.maxEntries ?? 128;
     this.ttlMs = opts.ttlMs ?? 20_000;
     this.now = opts.now ?? (() => Date.now());
+  }
+
+  captureGeneration(): number {
+    return this.generation;
   }
 
   get(rawToken: string): AuthSession | null {
@@ -64,12 +69,21 @@ export class SessionCache {
     this.entries.set(key, { session, expiresAtMs });
   }
 
+  /** Stores the verified session only if no revocation or clear happened since captureGeneration(). */
+  setIfGeneration(rawToken: string, session: AuthSession, expectedGeneration: number): boolean {
+    if (this.generation !== expectedGeneration) return false;
+    this.set(rawToken, session);
+    return true;
+  }
+
   deleteByToken(rawToken: string | null | undefined): void {
     if (!rawToken) return;
+    this.generation += 1;
     this.entries.delete(hashSessionToken(rawToken));
   }
 
   invalidateByPasskey(passkeyId: string): void {
+    this.generation += 1;
     for (const [k, entry] of this.entries) {
       if (entry.session.passkeyId === passkeyId) {
         this.entries.delete(k);
@@ -78,6 +92,7 @@ export class SessionCache {
   }
 
   clear(): void {
+    this.generation += 1;
     this.entries.clear();
   }
 

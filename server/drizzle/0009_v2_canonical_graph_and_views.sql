@@ -36,19 +36,21 @@ BEGIN
      OR NEW.erased_at IS NULL
      OR NEW.fields <> '{}'::jsonb OR NEW.fields_enc IS NOT NULL
      OR NEW.body <> '' OR NEW.body_enc IS NOT NULL OR NEW.attachments <> '[]'::jsonb
-     OR NEW.occurred_at IS NOT NULL OR NEW.source_date IS NOT NULL
-     OR NEW.record_kind IS NOT NULL OR NEW.source_channel IS NOT NULL
-     OR NEW.retention_mode <> 'normal'
-     OR NEW.media_types <> '{}'::text[]
-     OR NEW.workspaces <> '{}'::text[]
-     OR NEW.department IS NOT NULL
-     OR NEW.people <> '{}'::text[]
-     OR NEW.tags <> '{}'::text[]
-     OR NEW.participants <> '[]'::jsonb
-     OR NEW.waiting_on IS NOT NULL
-     OR NEW.due_at IS NOT NULL
-     OR NEW.completed_at IS NOT NULL
-     OR NEW.sensitivity <> 'normal'
+     OR (NEW.occurred_at IS NOT NULL AND NEW.occurred_at IS DISTINCT FROM OLD.occurred_at)
+     OR (NEW.source_date IS NOT NULL AND NEW.source_date IS DISTINCT FROM OLD.source_date)
+     OR (NEW.record_kind IS NOT NULL AND NEW.record_kind IS DISTINCT FROM OLD.record_kind)
+     OR (NEW.source_channel IS NOT NULL AND NEW.source_channel IS DISTINCT FROM OLD.source_channel)
+     OR (NEW.retention_mode <> 'normal' AND NEW.retention_mode IS DISTINCT FROM OLD.retention_mode)
+     OR (NEW.media_types <> '{}'::text[] AND NEW.media_types IS DISTINCT FROM OLD.media_types)
+     OR (NEW.workspaces <> '{}'::text[] AND NEW.workspaces IS DISTINCT FROM OLD.workspaces)
+     OR (NEW.department IS NOT NULL AND NEW.department IS DISTINCT FROM OLD.department)
+     OR (NEW.people <> '{}'::text[] AND NEW.people IS DISTINCT FROM OLD.people)
+     OR (NEW.tags <> '{}'::text[] AND NEW.tags IS DISTINCT FROM OLD.tags)
+     OR (NEW.participants <> '[]'::jsonb AND NEW.participants IS DISTINCT FROM OLD.participants)
+     OR (NEW.waiting_on IS NOT NULL AND NEW.waiting_on IS DISTINCT FROM OLD.waiting_on)
+     OR (NEW.due_at IS NOT NULL AND NEW.due_at IS DISTINCT FROM OLD.due_at)
+     OR (NEW.completed_at IS NOT NULL AND NEW.completed_at IS DISTINCT FROM OLD.completed_at)
+     OR (NEW.sensitivity <> 'normal' AND NEW.sensitivity IS DISTINCT FROM OLD.sensitivity)
      OR (to_jsonb(NEW)
          - 'fields' - 'fields_enc' - 'body' - 'body_enc' - 'attachments' - 'erased_at'
          - 'occurred_at' - 'source_date' - 'record_kind' - 'source_channel' - 'retention_mode'
@@ -63,6 +65,23 @@ BEGIN
     RAISE EXCEPTION 'an erasure only empties a version''s content, once'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
+  -- Ensure legacy (pre-0009) erasure UPDATEs that only clear the original 6 columns
+  -- still leave every V2 metadata column completely blanked.
+  NEW.occurred_at := NULL;
+  NEW.source_date := NULL;
+  NEW.record_kind := NULL;
+  NEW.source_channel := NULL;
+  NEW.retention_mode := 'normal';
+  NEW.media_types := '{}'::text[];
+  NEW.workspaces := '{}'::text[];
+  NEW.department := NULL;
+  NEW.people := '{}'::text[];
+  NEW.tags := '{}'::text[];
+  NEW.participants := '[]'::jsonb;
+  NEW.waiting_on := NULL;
+  NEW.due_at := NULL;
+  NEW.completed_at := NULL;
+  NEW.sensitivity := 'normal';
   RETURN NEW;
 END
 $$;
@@ -177,7 +196,26 @@ SELECT r.id,
        v.source_channel,
        v.retention_mode,
        v.media_types,
-       v.workspaces,
+       CASE
+         WHEN v.erased_at IS NOT NULL
+           OR v.sensitivity IN ('phi', 'vault')
+           OR lower(coalesce(v.fields->>'sensitivity', 'normal')) IN ('phi', 'vault')
+         THEN '{}'::text[]
+         WHEN cardinality(v.workspaces) > 0 THEN v.workspaces
+         WHEN jsonb_typeof(v.fields->'workspaces') = 'array' AND jsonb_array_length(v.fields->'workspaces') > 0
+         THEN ARRAY(
+           SELECT DISTINCT btrim(elem #>> '{}')
+             FROM jsonb_array_elements(v.fields->'workspaces') AS elem
+            WHERE jsonb_typeof(elem) = 'string' AND btrim(elem #>> '{}') <> ''
+         )
+         WHEN jsonb_typeof(v.fields->'workspace_tags') = 'array' AND jsonb_array_length(v.fields->'workspace_tags') > 0
+         THEN ARRAY(
+           SELECT DISTINCT btrim(elem #>> '{}')
+             FROM jsonb_array_elements(v.fields->'workspace_tags') AS elem
+            WHERE jsonb_typeof(elem) = 'string' AND btrim(elem #>> '{}') <> ''
+         )
+         ELSE '{}'::text[]
+       END AS workspaces,
        v.department,
        v.people,
        v.tags,
@@ -185,7 +223,12 @@ SELECT r.id,
        v.waiting_on,
        v.due_at,
        v.completed_at,
-       v.sensitivity
+       CASE
+         WHEN v.sensitivity <> 'normal' THEN v.sensitivity
+         WHEN v.erased_at IS NULL AND lower(coalesce(v.fields->>'sensitivity', 'normal')) IN ('sensitive', 'phi', 'vault')
+         THEN lower(v.fields->>'sensitivity')
+         ELSE v.sensitivity
+       END AS sensitivity
   FROM records r
   JOIN record_versions v
     ON v.id = r.current_version_id

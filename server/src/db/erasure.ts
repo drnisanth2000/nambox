@@ -83,6 +83,7 @@ export async function eraseRecordHistory(
   const telemetry = await tx`
     UPDATE telemetry.engine_events SET object_id = NULL WHERE object_id = ${o.recordId}`;
   await tx`SELECT set_config('nambox.erase_event', '', true)`;
+  await tx`SELECT pg_notify('nambox_events', ${JSON.stringify({ type: 'record.erased', tenant_id: tenantId, record_id: o.recordId })})`;
   return {
     versions: versions.count, proposalItems: items.count, proposals: proposals.count,
     actions: actions.count, telemetryRows: telemetry.count,

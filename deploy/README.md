@@ -69,8 +69,9 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
 1. In **Cloudflare Zero Trust → Access → Applications**, create a **Self-hosted** application:
    - **Application domain:** `nambox.<your-domain>`
    - **Path:** leave blank (covers the whole app).
-   - **Policy:** `Allow` — Emails = `<your-login-email>` (or your configured IdP).
-2. Result: visiting `https://nambox.<your-domain>` requires **Cloudflare Access** first, and then NamBox's **passkey** login.
+   - **Policy 1 (browsers):** `Allow` — Emails = `<your-login-email>` (or your configured IdP).
+   - **Policy 2 (`NamBox.app` desktop, `V2-06`):** `Service Auth` — Service Token = `nambox-mac-helper` (so `NamBox.app`'s `mainWindow` authenticates cleanly at the edge via Keychain-injected headers and lands directly on Email + Password + Authenticator TOTP sign-in without a nested Cloudflare browser popup).
+2. Result: browsers hitting `https://nambox.<your-domain>` require **Cloudflare Access** first, and then NamBox's **passkey** login; the paired `NamBox.app` desktop window injects its Keychain Service Token on same-origin requests only and signs in with Email + Password + 6-digit TOTP.
 
 ### 4c. Protect the Mac helper endpoints (Service Token only)
 1. In **Cloudflare Zero Trust → Access → Service Auth → Service Tokens**, create a token named `nambox-mac-helper`.
@@ -80,6 +81,15 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
    - **Path:** `/api/v1/helper/*`
    - **Policy:** `Service Auth` — Service Token = `nambox-mac-helper` (do **not** add an `Allow` email policy here).
 3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
+
+### 4d. Isolated Oracle VM staging preview (`V2-23`)
+Draft PRs are previewed against the isolated `staging` profile (separate volume, network, and 100% synthetic data — never production). Cloud agents do not deploy directly; the owner runs:
+
+```bash
+docker compose --env-file deploy/.env.staging -f deploy/compose.yml --profile staging up -d --build postgres_staging nambox_staging \
+  && docker compose --env-file deploy/.env.staging -f deploy/compose.yml --profile staging exec -T nambox_staging \
+    env NAMBOX_STAGING=true node dist/server/scripts/seed-staging.js
+```
 
 ---
 

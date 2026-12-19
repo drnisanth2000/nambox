@@ -121,11 +121,13 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const studyService = new StudyService({ sql, tenantId, studyStart });
       appOpts.study = studyService;
       appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
+      const secrets = new SecretStore(sql, keyring);
       appOpts.auth = new AuthService({
         sql,
         tenantId,
         rpID,
         expectedOrigin,
+        secrets,
         ...(bootstrapToken ? { bootstrapToken } : {}),
       });
       appOpts.devices = new DevicePairingService({ sql, tenantId });
@@ -143,7 +145,6 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
       const gmailAddress = env.NAMBOX_GMAIL_ADDRESS?.trim();
       if (gmailAddress) {
-        const secrets = new SecretStore(sql, keyring);
         const login = gmailLogin(secrets, tenantId, gmailAddress);
         const sender = createGmailSender({ login, verifiedSendAs });
         appOpts.fetchJobAttachment = async ({ mailId, attachmentHash }) => {

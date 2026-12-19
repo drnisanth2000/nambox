@@ -143,4 +143,89 @@ describe('erasure is the only way to change history (decision 246)', () => {
       expect(p!.erased_at).toBeNull();
     });
   });
+
+  it('blanks all V2-34 metadata columns when erasing a record version', async () => {
+    const r = await withTenant(app, TENANT, (tx) =>
+      createRecord(tx, TENANT, {
+        kind: 'mail',
+        content: {
+          fields: {
+            subject: 'Synthetic billing notice',
+            record_kind: 'invoice',
+            source_channel: 'gmail',
+            retention_mode: 'archived',
+            media_types: ['application/pdf'],
+            workspaces: ['finance'],
+            department: 'Ops',
+            people: ['Rakesh Verma'],
+            tags: ['money'],
+            participants: [{ role: 'from', email: 'vendor@example.test' }],
+            waiting_on: 'VendorOne',
+            due_at: '2026-12-30T10:00:00Z',
+            completed_at: '2026-12-31T10:00:00Z',
+            occurred_at: '2026-12-19T08:00:00Z',
+            source_date: '2026-12-19',
+            sensitivity: 'sensitive',
+          },
+          body: 'Synthetic body to erase',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    const counts = await withTenant(app, TENANT, (tx) => eraseRecordHistory(tx, TENANT, {
+      recordId: r.recordId, actor: SYSTEM, keepCurrent: false, reason: 'deleted_for_good',
+    }));
+    expect(counts.versions).toBe(1);
+
+    await withTenant(app, TENANT, async (tx) => {
+      const [row] = await tx<{
+        body: string;
+        occurred_at: Date | null;
+        source_date: string | null;
+        record_kind: string | null;
+        source_channel: string | null;
+        retention_mode: string;
+        media_types: string[];
+        workspaces: string[];
+        department: string | null;
+        people: string[];
+        tags: string[];
+        participants: unknown[];
+        waiting_on: string | null;
+        due_at: Date | null;
+        completed_at: Date | null;
+        sensitivity: string;
+        erased: boolean;
+      }[]>`
+        SELECT body, occurred_at, source_date, record_kind, source_channel, retention_mode,
+               media_types, workspaces, department, people, tags, participants,
+               waiting_on, due_at, completed_at, sensitivity, erased_at IS NOT NULL AS erased
+          FROM record_versions WHERE id = ${r.versionId}`;
+      expect(row).toEqual({
+        body: '',
+        occurred_at: null,
+        source_date: null,
+        record_kind: null,
+        source_channel: null,
+        retention_mode: 'normal',
+        media_types: [],
+        workspaces: [],
+        department: null,
+        people: [],
+        tags: [],
+        participants: [],
+        waiting_on: null,
+        due_at: null,
+        completed_at: null,
+        sensitivity: 'normal',
+        erased: true,
+      });
+      expect((await verifyAuditChain(tx)).ok).toBe(true);
+    });
+  });
 });

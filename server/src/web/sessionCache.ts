@@ -1,0 +1,93 @@
+// GB2 (V2-25): bounded short-TTL in-memory session cache keyed by SHA-256 of the opaque token.
+// Never stores raw session tokens. Flushed deterministically on logout, device revocation, or 401.
+import { createHash } from 'node:crypto';
+import type { AuthSession } from '../auth/index.js';
+
+interface CacheEntry {
+  session: AuthSession;
+  expiresAtMs: number;
+}
+
+export interface SessionCacheOptions {
+  maxEntries?: number;
+  ttlMs?: number;
+  now?: () => number;
+}
+
+export function hashSessionToken(rawToken: string): string {
+  return createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+export class SessionCache {
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+  private readonly entries = new Map<string, CacheEntry>();
+
+  constructor(opts: SessionCacheOptions = {}) {
+    this.maxEntries = opts.maxEntries ?? 128;
+    this.ttlMs = opts.ttlMs ?? 20_000;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  get(rawToken: string): AuthSession | null {
+    const key = hashSessionToken(rawToken);
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    const nowMs = this.now();
+    if (entry.expiresAtMs <= nowMs || Date.parse(entry.session.expiresAt) <= nowMs) {
+      this.entries.delete(key);
+      return null;
+    }
+    // Refresh insertion order for lightweight LRU behavior.
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    return entry.session;
+  }
+
+  set(rawToken: string, session: AuthSession): void {
+    const nowMs = this.now();
+    const sessionExpiryMs = Date.parse(session.expiresAt);
+    const expiresAtMs = Number.isFinite(sessionExpiryMs)
+      ? Math.min(nowMs + this.ttlMs, sessionExpiryMs)
+      : nowMs + this.ttlMs;
+    if (expiresAtMs <= nowMs) return;
+
+    const key = hashSessionToken(rawToken);
+    this.entries.delete(key);
+    this.prune(nowMs);
+    while (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key, { session, expiresAtMs });
+  }
+
+  deleteByToken(rawToken: string | null | undefined): void {
+    if (!rawToken) return;
+    this.entries.delete(hashSessionToken(rawToken));
+  }
+
+  invalidateByPasskey(passkeyId: string): void {
+    for (const [k, entry] of this.entries) {
+      if (entry.session.passkeyId === passkeyId) {
+        this.entries.delete(k);
+      }
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  private prune(nowMs: number): void {
+    for (const [k, entry] of this.entries) {
+      if (entry.expiresAtMs <= nowMs) this.entries.delete(k);
+    }
+  }
+}

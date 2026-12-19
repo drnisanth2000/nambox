@@ -16,7 +16,15 @@ import { runQuery } from '../../../web/src/api/core/query.js';
 import { checkActionParams, isHelperAction, isMailCleanup, isMailRunnerAction, isMailSend } from '../../../web/src/api/core/actions.js';
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
-import { contentHash as storedContentHash, type Attachment } from '../db/records.js';
+import {
+  contentHash as storedContentHash,
+  createRecordRelation as dbCreateRecordRelation,
+  extractCanonicalMetadata,
+  getRecordVersionAsOf as dbGetRecordVersionAsOf,
+  listRecordRelations as dbListRecordRelations,
+  type Attachment,
+  type RelationType,
+} from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 
 const DAY = 24 * 3600 * 1000;
@@ -151,8 +159,15 @@ export class ServerApi implements NamBoxApi {
   async listActionProposals(opts: ListOptions = {}): Promise<ActionProposal[]> {
     const waiting = waitingOnly(opts);
     return this.tx(async (tx) => {
-      await this._lockAuditHead(tx);
-      await this._settleExpired(tx);
+      const nowCheck = this.clock.now();
+      const [exp] = await tx<{ has_expired: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM action_proposals WHERE state = 'pending' AND expires_at <= ${nowCheck}
+        ) AS has_expired`;
+      if (exp?.has_expired) {
+        await this._lockAuditHead(tx);
+        await this._settleExpired(tx);
+      }
       const now = this.clock.now();
       const rows = await tx<ActionRow[]>`
         SELECT * FROM action_proposals
@@ -551,15 +566,28 @@ export class ServerApi implements NamBoxApi {
       const [carried] = parent
         ? await tx<{ attachments: Json[] }[]>`SELECT attachments FROM record_versions WHERE id = ${parent.id}`
         : [];
+      const meta = extractCanonicalMetadata({
+        fields: item.fields as { [key: string]: Json },
+        body: item.body,
+        attachments: (carried?.attachments ?? []) as unknown as Attachment[],
+        trashed: item.trashed,
+      });
       await tx`
         INSERT INTO record_versions
           (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at, fields, body, attachments,
-           content_hash, created_by, source, audit_event_id)
+           content_hash, created_by, source, audit_event_id,
+           occurred_at, source_date, record_kind, source_channel, retention_mode,
+           media_types, workspaces, department, people, tags, participants,
+           waiting_on, due_at, completed_at, sensitivity)
         VALUES
           (${versionId}, ${item.record_id}, ${this.tenantId}, ${seq}, ${parent ? parent.id : null},
            ${item.trashed}, ${item.trashed ? tx`now()` : null}, ${JSON.stringify(item.fields)}::text::jsonb,
            ${item.body}, ${JSON.stringify(carried?.attachments ?? [])}::text::jsonb, ${item.content_hash}, null,
-           ${source}, ${eventId})`;
+           ${source}, ${eventId},
+           ${meta.occurredAt}, ${meta.sourceDate}, ${meta.recordKind}, ${meta.sourceChannel}, ${meta.retentionMode},
+           ${meta.mediaTypes}::text[], ${meta.workspaces}::text[], ${meta.department},
+           ${meta.people}::text[], ${meta.tags}::text[], ${JSON.stringify(meta.participants)}::text::jsonb,
+           ${meta.waitingOn}, ${meta.dueAt}, ${meta.completedAt}, ${meta.sensitivity})`;
       if (rec) {
         await tx`
           UPDATE records SET current_version_id = ${versionId},
@@ -1030,6 +1058,271 @@ export class ServerApi implements NamBoxApi {
         labelActions.push(action);
       }
       return { version: version!, label_actions: labelActions };
+    });
+  }
+
+  // ------------------------------------------------------------------ V2 canonical views & graph (GB2)
+
+  async queryRecordsSlim(q: {
+    kinds?: string[];
+    workspace?: string;
+    tag?: string;
+    department?: string;
+    include_trashed?: boolean;
+    limit?: number;
+    cursor?: string | null;
+  } = {}): Promise<{
+    items: Array<{
+      id: string;
+      kind: string;
+      current_version_id: string;
+      seq: number;
+      trashed: boolean;
+      fields: Fields;
+      content_hash: string;
+      created_at: string;
+      version_created_at: string;
+      source: string;
+      erased_at: string | null;
+      occurred_at: string | null;
+      source_date: string | null;
+      record_kind: string | null;
+      source_channel: string | null;
+      retention_mode: string;
+      media_types: string[];
+      workspaces: string[];
+      department: string | null;
+      people: string[];
+      tags: string[];
+      waiting_on: string | null;
+      due_at: string | null;
+      completed_at: string | null;
+      sensitivity: string;
+    }>;
+    next_cursor: string | null;
+  }> {
+    const rawLimit = q.limit ?? 50;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
+      throw new ApiError(422, 'invalid_params', 'Page limit must be between 1 and 100');
+    }
+    const cursorId = q.cursor ?? null;
+    if (cursorId !== null && !isUuid(cursorId)) {
+      throw new ApiError(422, 'invalid_params', 'Invalid pagination cursor');
+    }
+    const kinds = Array.isArray(q.kinds) && q.kinds.length > 0 ? q.kinds : null;
+    const workspace = typeof q.workspace === 'string' && q.workspace.trim() ? q.workspace.trim() : null;
+    const tag = typeof q.tag === 'string' && q.tag.trim() ? q.tag.trim() : null;
+    const department = typeof q.department === 'string' && q.department.trim() ? q.department.trim() : null;
+    const includeTrashed = q.include_trashed === true;
+
+    return this.tx(async (tx) => {
+      const rows = await tx<{
+        id: string; kind: string; current_version_id: string; seq: number; trashed: boolean;
+        fields: Fields; content_hash: string; created_at: Date; version_created_at: Date;
+        source: string; erased_at: Date | null; occurred_at: Date | null; source_date: string | null;
+        record_kind: string | null; source_channel: string | null; retention_mode: string;
+        media_types: string[]; workspaces: string[]; department: string | null; people: string[];
+        tags: string[]; waiting_on: string | null; due_at: Date | null; completed_at: Date | null;
+        sensitivity: string;
+      }[]>`
+        SELECT id, kind, current_version_id, seq, trashed, fields, content_hash,
+               created_at, version_created_at, source, erased_at,
+               occurred_at, source_date, record_kind, source_channel, retention_mode,
+               media_types, workspaces, department, people, tags,
+               waiting_on, due_at, completed_at, sensitivity
+          FROM v_current_records
+         WHERE kind <> 'study_entry'
+           AND ${includeTrashed ? tx`true` : tx`NOT trashed AND deleted_at IS NULL`}
+           AND ${kinds ? tx`kind = ANY(${kinds}::text[])` : tx`true`}
+           AND ${workspace ? tx`sensitivity NOT IN ('phi', 'vault') AND ${workspace} = ANY(workspaces)` : tx`true`}
+           AND ${tag ? tx`sensitivity NOT IN ('phi', 'vault') AND ${tag} = ANY(tags)` : tx`true`}
+           AND ${department ? tx`sensitivity NOT IN ('phi', 'vault') AND department = ${department}` : tx`true`}
+           AND ${cursorId ? tx`id < ${cursorId}::uuid` : tx`true`}
+         ORDER BY id DESC
+         LIMIT ${rawLimit + 1}`;
+      const hasMore = rows.length > rawLimit;
+      const slice = hasMore ? rows.slice(0, rawLimit) : rows;
+      return {
+        items: slice.map((r) => ({
+          id: r.id,
+          kind: r.kind,
+          current_version_id: r.current_version_id,
+          seq: r.seq,
+          trashed: r.trashed,
+          fields: r.fields,
+          content_hash: r.content_hash,
+          created_at: r.created_at.toISOString(),
+          version_created_at: r.version_created_at.toISOString(),
+          source: r.source,
+          erased_at: iso(r.erased_at),
+          occurred_at: iso(r.occurred_at),
+          source_date: r.source_date,
+          record_kind: r.record_kind,
+          source_channel: r.source_channel,
+          retention_mode: r.retention_mode,
+          media_types: r.media_types,
+          workspaces: r.workspaces,
+          department: r.department,
+          people: r.people,
+          tags: r.tags,
+          waiting_on: r.waiting_on,
+          due_at: iso(r.due_at),
+          completed_at: iso(r.completed_at),
+          sensitivity: r.sensitivity,
+        })),
+        next_cursor: hasMore && slice.length > 0 ? slice[slice.length - 1]!.id : null,
+      };
+    });
+  }
+
+  async getRecordBody(id: string): Promise<{
+    record_id: string;
+    version_id: string;
+    body: string;
+    content_hash: string;
+    erased_at: string | null;
+  }> {
+    if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such record');
+    return this.tx(async (tx) => {
+      const [row] = await tx<{
+        record_id: string; version_id: string; body: string; content_hash: string; erased_at: Date | null;
+      }[]>`
+        SELECT r.id AS record_id, v.id AS version_id, v.body, v.content_hash, v.erased_at
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id AND v.tenant_id = r.tenant_id
+         WHERE r.id = ${id} AND r.kind <> 'study_entry'`;
+      if (!row) throw new ApiError(404, 'not_found', 'No such record');
+      return {
+        record_id: row.record_id,
+        version_id: row.version_id,
+        body: row.body,
+        content_hash: row.content_hash,
+        erased_at: iso(row.erased_at),
+      };
+    });
+  }
+
+  async getRecordAsOf(id: string, asOfIso: string): Promise<Version & { erased_at: string | null }> {
+    if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such record');
+    const ms = Date.parse(asOfIso);
+    if (!Number.isFinite(ms)) {
+      throw new ApiError(422, 'invalid_params', 'Provide a valid ISO timestamp for as-of replay');
+    }
+    return this.tx(async (tx) => {
+      const rec = await this._record(tx, id);
+      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
+      const row = await dbGetRecordVersionAsOf(tx, id, new Date(ms));
+      if (!row) throw new ApiError(404, 'not_found', 'No version existed at that time');
+      const source = row.source as Version['source'];
+      return {
+        id: row.id,
+        record_id: row.record_id,
+        seq: row.seq,
+        parent_version_id: row.parent_version_id,
+        fields: row.fields as Fields,
+        body: row.body,
+        trashed: row.trashed,
+        content_hash: row.content_hash,
+        created_at: row.created_at.toISOString(),
+        created_by: source === 'create' ? 'system' : 'owner',
+        source,
+        erased_at: iso(row.erased_at),
+      };
+    });
+  }
+
+  async listRecordRelations(id: string): Promise<Array<{
+    id: string;
+    from_record_id: string;
+    to_record_id: string;
+    relation_type: RelationType;
+    created_at: string;
+    audit_event_id: string;
+  }>> {
+    if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such record');
+    return this.tx(async (tx) => {
+      const rec = await this._record(tx, id);
+      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
+      const rows = await dbListRecordRelations(tx, id);
+      return rows.map((r) => ({
+        id: r.id,
+        from_record_id: r.from_record_id,
+        to_record_id: r.to_record_id,
+        relation_type: r.relation_type,
+        created_at: r.created_at.toISOString(),
+        audit_event_id: r.audit_event_id,
+      }));
+    });
+  }
+
+  async createRecordRelation(input: {
+    from_record_id: string;
+    to_record_id: string;
+    relation_type: RelationType;
+  }): Promise<{
+    id: string;
+    from_record_id: string;
+    to_record_id: string;
+    relation_type: RelationType;
+    created_at: string;
+    audit_event_id: string;
+  }> {
+    if (!isUuid(input.from_record_id) || !isUuid(input.to_record_id)) {
+      throw new ApiError(422, 'invalid_params', 'Valid source and target record IDs are required');
+    }
+    if (input.from_record_id === input.to_record_id) {
+      throw new ApiError(422, 'invalid_params', 'A record cannot link to itself');
+    }
+    const allowed = new Set<RelationType>([
+      'references', 'replies_to', 'depends_on', 'blocks',
+      'supersedes', 'related_to', 'part_of', 'derived_from',
+    ]);
+    if (!allowed.has(input.relation_type)) {
+      throw new ApiError(422, 'invalid_params', 'Unknown relation type');
+    }
+    return this.tx(async (tx) => {
+      const fromRec = await this._record(tx, input.from_record_id);
+      const toRec = await this._record(tx, input.to_record_id);
+      if (!fromRec || !toRec || fromRec.kind === 'study_entry' || toRec.kind === 'study_entry') {
+        throw new ApiError(404, 'not_found', 'Source or target record not found');
+      }
+      try {
+        const r = await dbCreateRecordRelation(tx, this.tenantId, {
+          fromRecordId: input.from_record_id,
+          toRecordId: input.to_record_id,
+          relationType: input.relation_type,
+          actor: { id: this.tenantId, kind: 'owner' },
+        });
+        return {
+          id: r.id,
+          from_record_id: r.from_record_id,
+          to_record_id: r.to_record_id,
+          relation_type: r.relation_type,
+          created_at: r.created_at.toISOString(),
+          audit_event_id: r.audit_event_id,
+        };
+      } catch (err) {
+        if (typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505') {
+          throw new ApiError(409, 'invalid_params', 'This link already exists');
+        }
+        throw err;
+      }
+    });
+  }
+
+  async getBootstrapCounts(): Promise<{
+    inbox: number;
+    pending_proposals: number;
+    pending_actions: number;
+  }> {
+    const now = this.clock.now();
+    return this.tx(async (tx) => {
+      const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
+        SELECT
+          (SELECT count(*)::int FROM records WHERE kind = 'mail' AND deleted_at IS NULL) AS inbox,
+          (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
+          (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;
+      return row ?? { inbox: 0, pending_proposals: 0, pending_actions: 0 };
     });
   }
 

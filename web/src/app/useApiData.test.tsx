@@ -55,4 +55,56 @@ describe('useApiData', () => {
     expect(errors).not.toHaveBeenCalled()
     errors.mockRestore()
   })
+
+  it('serves instant cached data across tab remounts and wipes on logout', async () => {
+    const api = await setup()
+    const loader = vi.fn(async () => 'cached-inbox-list')
+    function CachedProbe() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'tab:inbox' })
+      return <p data-testid="cached">{r.status}:{r.data ?? ''}</p>
+    }
+    function Switcher({ show }: { show: boolean }) {
+      return show ? <CachedProbe /> : <p data-testid="other">other-tab</p>
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <Switcher show={true} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('cached').textContent).toBe('ready:cached-inbox-list')
+    expect(loader).toHaveBeenCalledTimes(1)
+
+    // Switch away and back: cache hit renders immediately with zero extra fetch.
+    rerender(
+      <ApiProvider api={api}>
+        <Switcher show={false} />
+      </ApiProvider>,
+    )
+    rerender(
+      <ApiProvider api={api}>
+        <Switcher show={true} />
+      </ApiProvider>,
+    )
+    expect(screen.getByTestId('cached').textContent).toBe('ready:cached-inbox-list')
+    expect(loader).toHaveBeenCalledTimes(1)
+
+    // Logout wipes cache cleanly.
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:logout'))
+    })
+    rerender(
+      <ApiProvider api={api}>
+        <Switcher show={false} />
+      </ApiProvider>,
+    )
+    rerender(
+      <ApiProvider api={api}>
+        <Switcher show={true} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
 })

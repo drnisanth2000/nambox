@@ -2,7 +2,9 @@
 // Every method in API_METHODS has a route under /api/v1; core routes call ServerApi,
 // setup routes call SetupService, and later tickets replace the 501 not_built routes.
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { Hono, type Context } from 'hono';
+import { streamSSE } from 'hono/streaming';
 import type {
   ActionType, BudgetAnswer, BudgetName, DecodeResolution, IntentItem, ListOptions, MailChoice, NamBoxApi, ProposalIntent, RecordQuery, RefusalReason,
   RuleInput, RulePatch, SetupInput,
@@ -13,6 +15,7 @@ import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import {
   AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService,
 } from '../auth/index.js';
+import type { RelationType } from '../db/records.js';
 import {
   DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
@@ -23,6 +26,8 @@ import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
+import { EventBus } from './events.js';
+import { SessionCache } from './sessionCache.js';
 
 export type ApiMethodName = (typeof API_METHODS)[number];
 
@@ -169,6 +174,10 @@ export interface ApiRouterDeps {
   }>;
   /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
   secureCookies?: boolean;
+  /** Optional bounded session verification cache (V2-25). Defaults to a per-router instance. */
+  sessionCache?: SessionCache;
+  /** Optional content-free SSE event bus for live invalidation. Defaults to a per-router instance. */
+  eventBus?: EventBus;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -198,6 +207,19 @@ function isHelperPath(path: string): boolean {
 export function createApiRouter(deps: ApiRouterDeps): Hono {
   const api = new Hono();
   const secureCookies = deps.secureCookies ?? true;
+  const sessionCache = deps.sessionCache ?? new SessionCache();
+  const eventBus = deps.eventBus ?? new EventBus();
+
+  api.use('*', async (c, next) => {
+    if (normalizeApiPath(c.req.path) === '/events') {
+      await next();
+      return;
+    }
+    const startMs = performance.now();
+    await next();
+    const dur = (performance.now() - startMs).toFixed(2);
+    c.header('Server-Timing', `app;dur=${dur}`);
+  });
 
   api.onError((err, c) => {
     if (err instanceof ApiError) {
@@ -251,8 +273,16 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         return;
       }
       const token = readSessionCookie(c.req.header('cookie'));
-      const session = await auth.verifySession(token);
+      if (!token) {
+        return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
+      }
+      let session = sessionCache.get(token);
       if (!session) {
+        session = await auth.verifySession(token);
+        if (session) sessionCache.set(token, session);
+      }
+      if (!session) {
+        sessionCache.deleteByToken(token);
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       await next();
@@ -288,12 +318,115 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.get('/records/:id/versions/:vid', async (c) =>
     c.json(await requireRecords().getVersion(c.req.param('id'), c.req.param('vid'))));
 
+  // --- GB2 canonical views, graph, bootstrap & content-free SSE ---
+
+  api.post('/records/slim-query', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.queryRecordsSlim !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await rec.queryRecordsSlim({
+      ...(Array.isArray(body.kinds) && body.kinds.every((x): x is string => typeof x === 'string') ? { kinds: body.kinds } : {}),
+      ...(typeof body.workspace === 'string' ? { workspace: body.workspace } : {}),
+      ...(typeof body.tag === 'string' ? { tag: body.tag } : {}),
+      ...(typeof body.department === 'string' ? { department: body.department } : {}),
+      ...(typeof body.include_trashed === 'boolean' ? { include_trashed: body.include_trashed } : {}),
+      ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+      ...(typeof body.cursor === 'string' || body.cursor === null ? { cursor: body.cursor } : {}),
+    }));
+  });
+
+  api.get('/records/:id/body', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.getRecordBody !== 'function') return notBuiltResponse(c);
+    return c.json(await rec.getRecordBody(c.req.param('id')));
+  });
+
+  api.get('/records/:id/as-of', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.getRecordAsOf !== 'function') return notBuiltResponse(c);
+    const at = c.req.query('at') ?? '';
+    return c.json(await rec.getRecordAsOf(c.req.param('id'), at));
+  });
+
+  api.get('/records/:id/relations', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.listRecordRelations !== 'function') return notBuiltResponse(c);
+    return c.json(await rec.listRecordRelations(c.req.param('id')));
+  });
+
+  api.post('/records/:id/relations', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.createRecordRelation !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    if (typeof body.to_record_id !== 'string' || typeof body.relation_type !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'Target record ID and relation type are required');
+    }
+    const created = await rec.createRecordRelation({
+      from_record_id: c.req.param('id'),
+      to_record_id: body.to_record_id,
+      relation_type: body.relation_type as RelationType,
+    });
+    eventBus.publish('records.changed', c.req.param('id'));
+    return c.json(created);
+  });
+
+  api.get('/bootstrap', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    const token = readSessionCookie(c.req.header('cookie'));
+    const [authStatus, setup, counts, initialRecords] = await Promise.all([
+      deps.auth ? deps.auth.getStatus(token) : Promise.resolve(null),
+      deps.setup ? deps.setup.getSetup() : Promise.resolve(null),
+      typeof rec.getBootstrapCounts === 'function' ? rec.getBootstrapCounts() : Promise.resolve({ inbox: 0, pending_proposals: 0, pending_actions: 0 }),
+      typeof rec.queryRecordsSlim === 'function' ? rec.queryRecordsSlim({ kinds: ['mail'], limit: 50 }) : Promise.resolve({ items: [], next_cursor: null }),
+    ]);
+    return c.json({
+      auth_status: authStatus,
+      setup,
+      counts,
+      initial_records: initialRecords,
+    });
+  });
+
+  api.get('/events', (c) => {
+    c.header('Cache-Control', 'no-cache');
+    c.header('X-Accel-Buffering', 'no');
+    return streamSSE(c, async (stream) => {
+      let open = true;
+      const send = (type: string, data: Record<string, unknown>) => {
+        if (!open) return;
+        void stream.writeSSE({ event: type, data: JSON.stringify(data) }).catch(() => {
+          open = false;
+        });
+      };
+      const unsubscribe = eventBus.subscribe((ev) => {
+        send(ev.type, ev as unknown as Record<string, unknown>);
+      });
+      await stream.writeSSE({ event: 'ready', data: JSON.stringify({ at: new Date().toISOString() }) });
+      const heartbeat = setInterval(() => {
+        if (!open) return;
+        void stream.write(': keepalive\n\n').catch(() => {
+          open = false;
+        });
+      }, 25_000);
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          open = false;
+          resolve();
+        });
+      });
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
   api.get('/proposals', async (c) => c.json(await requireRecords().listProposals(listOptions(c))));
 
   api.post('/proposals', async (c) => {
     const body = await readJsonObject(c);
     validateProposalIntent(body);
-    return c.json(await requireRecords().createProposal(body as unknown as ProposalIntent, idempotencyKey(c)));
+    const out = await requireRecords().createProposal(body as unknown as ProposalIntent, idempotencyKey(c));
+    eventBus.publish('proposals.changed');
+    return c.json(out);
   });
 
   api.post('/proposals/:id/approve', async (c) => {
@@ -302,7 +435,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!Array.isArray(hashes) || !hashes.every((h) => typeof h === 'string')) {
       throw new ApiError(422, 'invalid_params', 'Shown content hashes must be a list of text hashes');
     }
-    return c.json(await requireRecords().approveProposal(c.req.param('id'), hashes, idempotencyKey(c)));
+    const out = await requireRecords().approveProposal(c.req.param('id'), hashes, idempotencyKey(c));
+    eventBus.publish('proposals.changed');
+    eventBus.publish('records.changed');
+    return c.json(out);
   });
 
   api.post('/proposals/:id/refuse', async (c) => {
@@ -311,12 +447,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       || typeof body.note !== 'string') {
       throw new ApiError(422, 'invalid_params', 'Refusing requires a valid reason and a note');
     }
-    return c.json(await requireRecords().refuseProposal(
+    const out = await requireRecords().refuseProposal(
       c.req.param('id'),
       body.reason as RefusalReason,
       body.note,
       idempotencyKey(c),
-    ));
+    );
+    eventBus.publish('proposals.changed');
+    return c.json(out);
   });
 
   api.post('/records/:id/edit', async (c) => {
@@ -326,13 +464,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       throw new ApiError(422, 'invalid_params', 'Editing requires a base version, hash, and change');
     }
     validateIntentChangeFields(body.intent);
-    return c.json(await requireRecords().editRecord(
+    const out = await requireRecords().editRecord(
       c.req.param('id'),
       body.base_version_id,
       body.base_content_hash,
       body.intent as Omit<IntentItem, 'record_id' | 'base_version_id'>,
       idempotencyKey(c),
-    ));
+    );
+    eventBus.publish('records.changed', c.req.param('id'));
+    return c.json(out);
   });
 
   api.get('/actions', async (c) => c.json(await requireRecords().listActionProposals(listOptions(c))));
@@ -345,7 +485,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       || (body.about_record_id !== null && typeof body.about_record_id !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'An action requires a valid type, parameters, and rationale');
     }
-    return c.json(await (requireRecords().createActionProposal as (
+    const out = await (requireRecords().createActionProposal as (
       type: ActionType,
       params: Record<string, unknown>,
       rationale: string,
@@ -357,7 +497,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.rationale,
       body.about_record_id,
       idempotencyKey(c),
-    ));
+    );
+    eventBus.publish('actions.changed');
+    return c.json(out);
   });
 
   api.post('/actions/:id/approve', async (c) => {
@@ -365,11 +507,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (typeof body.shown_action_hash !== 'string') {
       throw new ApiError(422, 'invalid_params', 'Approving an action requires the shown action hash');
     }
-    return c.json(await requireRecords().approveAction(
+    const out = await requireRecords().approveAction(
       c.req.param('id'),
       body.shown_action_hash,
       idempotencyKey(c),
-    ));
+    );
+    eventBus.publish('actions.changed');
+    return c.json(out);
   });
 
   api.post('/actions/:id/refuse', async (c) => {
@@ -378,12 +522,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       || typeof body.note !== 'string') {
       throw new ApiError(422, 'invalid_params', 'Refusing requires a valid reason and a note');
     }
-    return c.json(await requireRecords().refuseAction(
+    const out = await requireRecords().refuseAction(
       c.req.param('id'),
       body.reason as RefusalReason,
       body.note,
       idempotencyKey(c),
-    ));
+    );
+    eventBus.publish('actions.changed');
+    return c.json(out);
   });
 
   api.get('/audit', async (c) => c.json(await requireRecords().getAudit()));
@@ -536,6 +682,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await readJsonObject(c);
     const token = readSessionCookie(c.req.header('cookie'));
     await deps.auth.logout(token);
+    sessionCache.deleteByToken(token);
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
     return c.json({ ok: true });
   });
@@ -575,7 +722,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (deps.devices && await deps.devices.hasDevice(id)) {
       return c.json(await deps.devices.revokeDevice(id, key));
     }
-    return c.json(await deps.auth.revokeDevice(id, key));
+    const revoked = await deps.auth.revokeDevice(id, key);
+    sessionCache.invalidateByPasskey(id);
+    return c.json(revoked);
   });
 
   // --- D2: Mac helper outbound channel (pairing + single-claim job polling) ---

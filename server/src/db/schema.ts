@@ -47,6 +47,21 @@ export const recordVersions = pgTable('record_versions', {
   source: text('source').notNull(),
   auditEventId: uuid('audit_event_id').notNull(),
   erasedAt: timestamp('erased_at', tz),
+  occurredAt: timestamp('occurred_at', tz),
+  sourceDate: date('source_date'),
+  recordKind: text('record_kind'),
+  sourceChannel: text('source_channel'),
+  retentionMode: text('retention_mode').notNull(),
+  mediaTypes: text('media_types').array().notNull(),
+  workspaces: text('workspaces').array().notNull(),
+  department: text('department'),
+  people: text('people').array().notNull(),
+  tags: text('tags').array().notNull(),
+  participants: jsonb('participants').notNull(),
+  waitingOn: text('waiting_on'),
+  dueAt: timestamp('due_at', tz),
+  completedAt: timestamp('completed_at', tz),
+  sensitivity: text('sensitivity').notNull(),
 });
 
 export const auditEvents = pgTable('audit_events', {
@@ -332,11 +347,23 @@ export const suggestionOverrides = pgTable('suggestion_overrides', {
   createdAt: timestamp('created_at', tz).notNull(),
 });
 
+export const recordRelations = pgTable('record_relations', {
+  id: uuid('id').primaryKey(),
+  tenantId: uuid('tenant_id').notNull(),
+  fromRecordId: uuid('from_record_id').notNull(),
+  toRecordId: uuid('to_record_id').notNull(),
+  relationType: text('relation_type').notNull(),
+  createdAt: timestamp('created_at', tz).notNull(),
+  createdBy: uuid('created_by'),
+  auditEventId: uuid('audit_event_id').notNull(),
+});
+
 /** Every table defined above, for the column check. */
 export const ALL_TABLES = {
   'public.tenants': tenants,
   'public.records': records,
   'public.record_versions': recordVersions,
+  'public.record_relations': recordRelations,
   'public.audit_events': auditEvents,
   'public.audit_heads': auditHeads,
   'telemetry.engine_events': engineEvents,

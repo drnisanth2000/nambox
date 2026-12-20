@@ -33,11 +33,11 @@ export class SecretStore {
   ) {}
 
   /** Saves or replaces a secret, and writes an audit event that names it but never holds it. */
-  async put(tenantId: string, name: string, value: string, actor: Actor): Promise<void> {
+  async put(tenantId: string, name: string, value: string, actor: Actor, outerTx?: TransactionSql): Promise<void> {
     checkName(name);
     if (typeof value !== 'string' || value.length === 0) throw new Error(`the secret "${name}" is empty`);
     const sealed = this.#seal(tenantId, name, value);
-    await withTenant(this.sql, tenantId, async (tx) => {
+    const run = async (tx: TransactionSql) => {
       // xmax = 0 only on a fresh insert: this tells save from replace in the same statement, so two
       // saves of a new name at once are logged as one save and one replace.
       const [row] = await tx<{ inserted: boolean }[]>`
@@ -49,28 +49,32 @@ export class SecretStore {
               ciphertext = EXCLUDED.ciphertext, auth_tag = EXCLUDED.auth_tag, updated_at = now()
         RETURNING (xmax = 0) AS inserted`;
       await audit(tx, tenantId, actor, row!.inserted ? 'secret.save' : 'secret.replace', name);
-    });
+    };
+    if (outerTx) await run(outerTx);
+    else await withTenant(this.sql, tenantId, run);
   }
 
   /** The plain value, or null when no secret has this name. */
-  async get(tenantId: string, name: string): Promise<string | null> {
+  async get(tenantId: string, name: string, outerTx?: TransactionSql): Promise<string | null> {
     checkName(name);
-    return withTenant(this.sql, tenantId, async (tx) => {
+    const run = async (tx: TransactionSql) => {
       const [row] = await tx<SealedRow[]>`
         SELECT key_version, nonce, ciphertext, auth_tag FROM secrets WHERE name = ${name}`;
       return row ? this.#open(tenantId, name, row) : null;
-    });
+    };
+    return outerTx ? run(outerTx) : withTenant(this.sql, tenantId, run);
   }
 
   /** Removes a secret. Returns false when there was none. */
-  async remove(tenantId: string, name: string, actor: Actor): Promise<boolean> {
+  async remove(tenantId: string, name: string, actor: Actor, outerTx?: TransactionSql): Promise<boolean> {
     checkName(name);
-    return withTenant(this.sql, tenantId, async (tx) => {
+    const run = async (tx: TransactionSql) => {
       const gone = await tx`DELETE FROM secrets WHERE name = ${name} RETURNING 1`;
       if (gone.length === 0) return false;
       await audit(tx, tenantId, actor, 'secret.remove', name);
       return true;
-    });
+    };
+    return outerTx ? run(outerTx) : withTenant(this.sql, tenantId, run);
   }
 
   /**

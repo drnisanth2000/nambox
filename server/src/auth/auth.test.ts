@@ -213,7 +213,13 @@ describe('A5: Passkey login & sessions', () => {
     // 2. Public auth status reports unauthenticated + no passkeys yet.
     const status0 = await webApp.request('/api/v1/auth/status');
     expect(status0.status).toBe(200);
-    expect(await status0.json()).toEqual({ authenticated: false, has_passkeys: false, session: null });
+    expect(await status0.json()).toEqual({
+      authenticated: false,
+      has_passkeys: false,
+      has_password_auth: false,
+      has_credentials: false,
+      session: null,
+    });
 
     // 2b. First-passkey bootstrap requires a valid setup token (CWE-862).
     const noTokenOpts = await webApp.request('/api/v1/auth/register/options', {

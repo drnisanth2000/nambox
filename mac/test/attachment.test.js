@@ -125,6 +125,43 @@ test('createQpdfUnlocker pipes password over stdin (never argv or disk), accepts
   await assert.rejects(() => fs.stat(capturedDir), /ENOENT/);
 });
 
+test('createQpdfUnlocker cleans up temp dir on wrong password and timeout', async () => {
+  const encrypted = Buffer.from('%PDF-1.4\nENCRYPTED\n%%EOF');
+
+  // Case 1: wrong password (non-zero exit code other than 3)
+  let errDir = '';
+  const failSpawn = (_bin, args) => {
+    const child = new EventEmitter();
+    child.kill = () => {};
+    child.stdin = new EventEmitter();
+    child.stdin.end = () => {};
+    errDir = path.dirname(args[args.length - 1]);
+    queueMicrotask(() => child.emit('close', 2));
+    return child;
+  };
+  const failUnlock = createQpdfUnlocker({ qpdfBin: '/usr/local/bin/qpdf', spawnImpl: failSpawn });
+  await assert.rejects(() => failUnlock(encrypted, 'wrong-pass-synthetic'), /exit 2/);
+  await assert.rejects(() => fs.stat(errDir), /ENOENT/);
+
+  // Case 2: hung qpdf process times out and cleans up temp dir
+  let timeoutDir = '';
+  const hangSpawn = (_bin, args) => {
+    const child = new EventEmitter();
+    child.kill = () => {};
+    child.stdin = new EventEmitter();
+    child.stdin.end = () => {};
+    timeoutDir = path.dirname(args[args.length - 1]);
+    return child;
+  };
+  const timeoutUnlock = createQpdfUnlocker({
+    qpdfBin: '/usr/local/bin/qpdf',
+    spawnImpl: hangSpawn,
+    timeoutMs: 25,
+  });
+  await assert.rejects(() => timeoutUnlock(encrypted, 'slow-pass-synthetic'), /timed out/);
+  await assert.rejects(() => fs.stat(timeoutDir), /ENOENT/);
+});
+
 test('createHelperRuntime with createAttachmentFetcher advertises pdf.file and files downloaded PDF end-to-end', async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'nambox-att-rt-'));
   try {

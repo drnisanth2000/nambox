@@ -1,11 +1,13 @@
 // NamBox for Mac (D1): an unsigned Electron shell that loads the NamBox web client.
 // The local helper (PDF filing, Keychain, pairing) comes in D2–D6.
-import { app, BrowserWindow, ipcMain, Menu, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, session, shell } from 'electron';
 import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildCloudflareHeaderInjector } from './cfHeaders.js';
 import { CONFIG_FILE_NAME, resolveAddress } from './config.js';
+import { isMainWindowSender, pickSafeFilingFolder } from './folderPicker.js';
 import {
   MacKeychain,
   assertSafeRootDir,
@@ -24,6 +26,26 @@ let helperRuntime = null;
 let mainWindow = null;
 /** @type {BrowserWindow | null} */
 let pairingWindow = null;
+/** @type {URL | null} */
+let activeAppUrl = null;
+/** @type {{ serverOrigin: string | null, cfClientId: string | null, cfClientSecret: string | null } | null} */
+let cachedCfCredentials = null;
+/** @type {boolean} */
+let cfHeaderHookInstalled = false;
+
+async function refreshCfCredentials() {
+  const keychain = helperRuntime?.keychain ?? new MacKeychain();
+  try {
+    const creds = await loadHelperCredentials(keychain);
+    cachedCfCredentials = {
+      serverOrigin: creds.serverOrigin,
+      cfClientId: creds.cfClientId,
+      cfClientSecret: creds.cfClientSecret,
+    };
+  } catch {
+    cachedCfCredentials = null;
+  }
+}
 
 function readSettings() {
   try {
@@ -41,6 +63,7 @@ function ensureHelperStarted(appUrl) {
     }
     helperRuntime.stop();
     helperRuntime = null;
+    cachedCfCredentials = null;
   }
   try {
     const rawRoot = process.env.NAMBOX_FILING_ROOT?.trim() || path.join(app.getPath('documents'), 'NamBox');
@@ -125,8 +148,18 @@ function registerPairingIpc() {
       cfClientId,
       cfClientSecret,
     });
+    await refreshCfCredentials();
     if (!helperRuntime.running) helperRuntime.start();
     return { deviceName: device?.name ?? deviceName };
+  });
+
+  ipcMain.handle('nambox:pick-filing-folder', async (event) => {
+    return pickSafeFilingFolder({
+      isValidSender: () => isMainWindowSender(event, mainWindow, activeAppUrl),
+      openDialog: (opts) => (mainWindow && !mainWindow.isDestroyed()
+        ? dialog.showOpenDialog(mainWindow, opts)
+        : dialog.showOpenDialog(opts)),
+    });
   });
 }
 
@@ -175,22 +208,31 @@ function installAppMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-function openWindow() {
+async function openWindow() {
   const win = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 720,
     minHeight: 520,
     title: 'NamBox',
-    webPreferences: { ...WEB_PREFERENCES },
+    webPreferences: {
+      ...WEB_PREFERENCES,
+      preload: path.join(here, 'main-preload.cjs'),
+    },
   });
   mainWindow = win;
   win.on('closed', () => {
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) {
+      mainWindow = null;
+      activeAppUrl = null;
+      cachedCfCredentials = null;
+    }
   });
 
   const address = resolveAddress({ env: process.env, fileText: readSettings() });
   if (!address.ok) {
+    activeAppUrl = null;
+    cachedCfCredentials = null;
     win.loadFile(path.join(here, 'not-set.html'), {
       query: {
         reason: address.reason,
@@ -206,7 +248,22 @@ function openWindow() {
   }
 
   const appUrl = address.url;
+  activeAppUrl = appUrl;
   ensureHelperStarted(appUrl);
+  await refreshCfCredentials();
+  if (win.isDestroyed() || !mainWindow || mainWindow.isDestroyed() || !activeAppUrl) {
+    return;
+  }
+  if (!cfHeaderHookInstalled) {
+    cfHeaderHookInstalled = true;
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+      buildCloudflareHeaderInjector({
+        getAppOrigin: () => activeAppUrl?.origin ?? null,
+        getMainWebContentsId: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null),
+        getCredentials: () => cachedCfCredentials,
+      }),
+    );
+  }
   const route = (target) => {
     const decision = decideNavigation(target, appUrl, win.webContents.getURL());
     if (decision === 'browser') shell.openExternal(target);
@@ -259,13 +316,15 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.setPermissionCheckHandler(() => false);
     registerPairingIpc();
     installAppMenu();
-    openWindow();
+    void openWindow();
     app.on('activate', () => {
-      if (!mainWindow || mainWindow.isDestroyed()) openWindow();
+      if (!mainWindow || mainWindow.isDestroyed()) void openWindow();
     });
   });
 
   app.on('before-quit', () => {
+    cachedCfCredentials = null;
+    activeAppUrl = null;
     helperRuntime?.stop();
     helperRuntime = null;
   });

@@ -240,3 +240,100 @@ export interface NamBoxApi {
 type Equal<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type Assert<T extends true> = T;
 export type ApiMethodsMatchInterface = Assert<Equal<(typeof API_METHODS)[number], keyof NamBoxApi>>;
+
+// GB2 (V2-24, V2-25, V2-34): slim read DTOs, lazy body, knowledge graph edges, and bootstrap contract.
+export type RecordRelationType =
+  | 'references' | 'replies_to' | 'depends_on' | 'blocks'
+  | 'supersedes' | 'related_to' | 'part_of' | 'derived_from';
+
+export interface SlimRecordItem {
+  id: string;
+  kind: string;
+  current_version_id: string;
+  seq: number;
+  trashed: boolean;
+  fields: Fields;
+  content_hash: string;
+  created_at: string;
+  version_created_at: string;
+  source: string;
+  erased_at: string | null;
+  occurred_at: string | null;
+  source_date: string | null;
+  record_kind: string | null;
+  source_channel: string | null;
+  retention_mode: string;
+  media_types: string[];
+  workspaces: string[];
+  department: string | null;
+  people: string[];
+  tags: string[];
+  waiting_on: string | null;
+  due_at: string | null;
+  completed_at: string | null;
+  sensitivity: string;
+}
+
+export interface SlimQuery {
+  kinds?: string[];
+  workspace?: string;
+  tag?: string;
+  department?: string;
+  include_trashed?: boolean;
+  limit?: number;
+  cursor?: string | null;
+}
+
+export interface SlimQueryPage {
+  items: SlimRecordItem[];
+  next_cursor: string | null;
+}
+
+export interface RecordBodyResponse {
+  record_id: string;
+  version_id: string;
+  body: string;
+  content_hash: string;
+  erased_at: string | null;
+}
+
+export interface RecordRelation {
+  id: string;
+  from_record_id: string;
+  to_record_id: string;
+  relation_type: RecordRelationType;
+  created_at: string;
+  audit_event_id: string;
+}
+
+export interface BootstrapResponse {
+  auth_status: unknown | null;
+  setup: SetupState | null;
+  counts: {
+    inbox: number;
+    pending_proposals: number;
+    pending_actions: number;
+  };
+  initial_records: SlimQueryPage;
+}
+
+export interface V2ExtendedApi {
+  queryRecordsSlim(q?: SlimQuery): Promise<SlimQueryPage>;
+  getRecordBody(id: string): Promise<RecordBodyResponse>;
+  getRecordAsOf(id: string, asOfIso: string): Promise<Version & { erased_at: string | null }>;
+  listRecordRelations(id: string): Promise<RecordRelation[]>;
+  createRecordRelation(fromRecordId: string, toRecordId: string, relationType: RecordRelationType): Promise<RecordRelation>;
+  getBootstrap(): Promise<BootstrapResponse>;
+}
+
+export type LiveEventType =
+  | 'records.changed'
+  | 'proposals.changed'
+  | 'actions.changed'
+  | 'record.erased';
+
+export interface LiveEvent {
+  type: LiveEventType;
+  record_id?: string;
+  at: string;
+}

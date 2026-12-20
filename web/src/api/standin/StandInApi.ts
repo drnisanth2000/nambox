@@ -83,8 +83,12 @@ export class StandInApi implements NamBoxApi {
     return { id: rec.id, kind: rec.kind, current: structuredClone(current) };
   }
 
+  _listAllRecordViews(): RecordView[] {
+    return [...this.store.records.keys()].map((id) => this._view(id));
+  }
+
   async queryRecords(q: RecordQuery): Promise<QueryPage> {
-    const all = [...this.store.records.keys()].map((id) => this._view(id));
+    const all = this._listAllRecordViews();
     return runQuery(this.store.registry, all, q);
   }
 

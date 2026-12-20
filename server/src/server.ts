@@ -27,6 +27,7 @@ import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
 import { BudgetService, StudyService } from './study/index.js';
+import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -76,10 +77,13 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let sql: Sql | null = null;
   let mailWorker: MailWorker | null = null;
   let mailSyncWorker: MailSyncWorker | null = null;
+  let auditFeed: CommittedAuditFeed | null = null;
   let shuttingDown = false;
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
+  const eventBus = new EventBus();
   const appOpts: AppOptions = {
+    eventBus,
     ...(staticDir ? { staticDir } : {}),
   };
 
@@ -97,6 +101,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const keyring = keyringFromEnv(env);
 
       sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
+      appOpts.tenantId = tenantId;
+      auditFeed = new CommittedAuditFeed({
+        sql,
+        tenantId,
+        eventBus,
+        onError: (err) => {
+          const kind = err instanceof Error ? err.name : 'Error';
+          console.error(`NamBox audit event feed error (${kind})`);
+        },
+      });
+      await auditFeed.init();
+      auditFeed.start();
       const studyStart = env.NAMBOX_STUDY_START ? new Date(env.NAMBOX_STUDY_START) : new Date();
       if (Number.isNaN(studyStart.getTime())) {
         throw new Error('Invalid NAMBOX_STUDY_START date');
@@ -317,11 +333,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   console.error(`NamBox post-import triage error (${kind})`);
                 },
               });
+              if (mailIds.length > 0) {
+                eventBus.publish('proposals.changed', undefined, tenantId);
+                eventBus.publish('actions.changed', undefined, tenantId);
+              }
               return { failed: report.failed, failedIds: report.failedIds };
             },
             onRound: (round) => {
               if (!round.failed && (round.imported?.failed ?? 0) === 0) {
                 lastMailSyncErr = '';
+              }
+              if (!round.failed && ((round.imported?.imported ?? 0) > 0 || (round.synced?.changed ?? 0) > 0)) {
+                eventBus.publish('records.changed', undefined, tenantId);
               }
               if (!shuttingDown) {
                 void drainQueuedAiCalls();
@@ -358,6 +381,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     await drainAiOnShutdown().catch(() => {});
+    if (auditFeed) await auditFeed.stop().catch(() => {});
     if (sql) await sql.end({ timeout: 5 }).catch(() => {});
     throw err;
   }
@@ -368,6 +392,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       await Promise.allSettled([
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
         mailWorker ? mailWorker.stop() : Promise.resolve(),
+        auditFeed ? auditFeed.stop() : Promise.resolve(),
       ]);
       // Await any in-flight AI queue drain AFTER workers have stopped so no new drain
       // can start from onRound() while sql.end() is closing the pool.
@@ -376,6 +401,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       try {
         await running.close();
       } finally {
+        if (auditFeed) await auditFeed.stop().catch(() => {});
         if (sql) await sql.end({ timeout: 5 });
       }
     }

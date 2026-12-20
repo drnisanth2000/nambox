@@ -175,16 +175,236 @@ async function insertVersion(
     hash: string; eventId: string; content: VersionContent; actor: Actor; source: VersionSource;
   },
 ): Promise<void> {
+  const meta = extractCanonicalMetadata(v.content);
   await tx`
     INSERT INTO record_versions
       (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at, fields,
-       body, attachments, content_hash, created_by, source, audit_event_id)
+       body, attachments, content_hash, created_by, source, audit_event_id,
+       occurred_at, source_date, record_kind, source_channel, retention_mode,
+       media_types, workspaces, department, people, tags, participants,
+       waiting_on, due_at, completed_at, sensitivity)
     VALUES
       (${v.versionId}, ${v.recordId}, ${tenantId}, ${v.seq}, ${v.parentVersionId},
        ${v.content.trashed}, ${v.content.trashed ? tx`now()` : null},
        ${JSON.stringify(v.content.fields)}::text::jsonb, ${v.content.body},
        ${JSON.stringify(storedAttachments(v.content.attachments))}::text::jsonb, ${v.hash}, ${v.actor.id},
-       ${v.source}, ${v.eventId})`;
+       ${v.source}, ${v.eventId},
+       ${meta.occurredAt}, ${meta.sourceDate}, ${meta.recordKind}, ${meta.sourceChannel}, ${meta.retentionMode},
+       ${meta.mediaTypes}::text[], ${meta.workspaces}::text[], ${meta.department},
+       ${meta.people}::text[], ${meta.tags}::text[], ${JSON.stringify(meta.participants)}::text::jsonb,
+       ${meta.waitingOn}, ${meta.dueAt}, ${meta.completedAt}, ${meta.sensitivity})`;
+}
+
+export type RecordSensitivity = 'normal' | 'sensitive' | 'phi' | 'vault';
+export type RetentionMode = 'normal' | 'ephemeral' | 'archived';
+export type RelationType =
+  | 'references' | 'replies_to' | 'depends_on' | 'blocks'
+  | 'supersedes' | 'related_to' | 'part_of' | 'derived_from';
+
+export interface CanonicalMetadata {
+  occurredAt: Date | null;
+  sourceDate: string | null;
+  recordKind: string | null;
+  sourceChannel: string | null;
+  retentionMode: RetentionMode;
+  mediaTypes: string[];
+  workspaces: string[];
+  department: string | null;
+  people: string[];
+  tags: string[];
+  participants: Json[];
+  waitingOn: string | null;
+  dueAt: Date | null;
+  completedAt: Date | null;
+  sensitivity: RecordSensitivity;
+}
+
+const VALID_SENSITIVITY = new Set<RecordSensitivity>(['normal', 'sensitive', 'phi', 'vault']);
+const VALID_RETENTION = new Set<RetentionMode>(['normal', 'ephemeral', 'archived']);
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function asString(v: Json | undefined): string | null {
+  return typeof v === 'string' && v.trim() ? v.trim() : null;
+}
+
+function asStringArray(v: Json | undefined): string[] {
+  if (!Array.isArray(v)) return [];
+  const out = new Set<string>();
+  for (const item of v) {
+    if (typeof item === 'string' && item.trim()) out.add(item.trim());
+  }
+  return [...out];
+}
+
+function asIsoDate(v: Json | undefined): string | null {
+  const s = asString(v);
+  if (!s || !ISO_DATE.test(s)) return null;
+  const d = new Date(`${s}T00:00:00.000Z`);
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== s) return null;
+  return s;
+}
+
+function asTimestamp(v: Json | undefined): Date | null {
+  if (typeof v !== 'string') return null;
+  const trimmed = v.trim();
+  const datePart = /^(\d{4}-\d{2}-\d{2})/.exec(trimmed)?.[1];
+  if (datePart && asIsoDate(datePart) === null) return null;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
+/**
+ * Extracts V2-34 indexed columns from version fields.
+ * Decision 155 invariant: when sensitivity is 'phi' or 'vault' (or encrypted phi facets exist),
+ * zero filter/sort/group metadata is indexed in plain columns.
+ */
+export function extractCanonicalMetadata(content: VersionContent): CanonicalMetadata {
+  const f = content.fields;
+  const rawSensitivity = typeof f.sensitivity === 'string'
+    ? f.sensitivity.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().toLowerCase()
+    : null;
+  const hasPhi = Boolean(content.phi && Object.keys(content.phi).length > 0);
+  const isHeld = typeof f.held === 'string' && f.held.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().length > 0;
+  const sensitivity: RecordSensitivity = hasPhi || isHeld
+    ? 'phi'
+    : !rawSensitivity
+      ? 'normal'
+      : VALID_SENSITIVITY.has(rawSensitivity as RecordSensitivity)
+        ? rawSensitivity as RecordSensitivity
+        : 'phi';
+  const rawRetention = asString(f.retention_mode)?.toLowerCase() ?? null;
+  const retentionMode: RetentionMode = rawRetention && VALID_RETENTION.has(rawRetention as RetentionMode)
+    ? rawRetention as RetentionMode
+    : 'normal';
+
+  if (sensitivity === 'phi' || sensitivity === 'vault') {
+    return {
+      occurredAt: null,
+      sourceDate: null,
+      recordKind: null,
+      sourceChannel: null,
+      retentionMode: 'normal',
+      mediaTypes: [],
+      workspaces: [],
+      department: null,
+      people: [],
+      tags: [],
+      participants: [],
+      waitingOn: null,
+      dueAt: null,
+      completedAt: null,
+      sensitivity,
+    };
+  }
+
+  const wsPrimary = asStringArray(f.workspaces);
+  const wsFallback = asStringArray(f.workspace_tags);
+  const workspaces = wsPrimary.length > 0 ? wsPrimary : wsFallback;
+
+  return {
+    occurredAt: asTimestamp(f.occurred_at) ?? asTimestamp(f.received_at),
+    sourceDate: asIsoDate(f.source_date),
+    recordKind: asString(f.record_kind),
+    sourceChannel: asString(f.source_channel) ?? asString(f.channel),
+    retentionMode,
+    mediaTypes: asStringArray(f.media_types),
+    workspaces,
+    department: asString(f.department),
+    people: asStringArray(f.people),
+    tags: asStringArray(f.tags),
+    participants: Array.isArray(f.participants) ? f.participants : [],
+    waitingOn: asString(f.waiting_on),
+    dueAt: asTimestamp(f.due_at),
+    completedAt: asTimestamp(f.completed_at),
+    sensitivity,
+  };
+}
+
+export interface RecordRelationRow {
+  id: string;
+  tenant_id: string;
+  from_record_id: string;
+  to_record_id: string;
+  relation_type: RelationType;
+  created_at: Date;
+  created_by: string | null;
+  audit_event_id: string;
+}
+
+/** Creates an audited append-only knowledge graph edge between two records in the same tenant. */
+export async function createRecordRelation(
+  tx: TransactionSql,
+  tenantId: string,
+  input: {
+    fromRecordId: string;
+    toRecordId: string;
+    relationType: RelationType;
+    actor: Actor;
+  },
+): Promise<RecordRelationRow> {
+  const id = uuidv7();
+  const eventId = uuidv7();
+  // Insert first (audit_event_id FK is DEFERRABLE INITIALLY DEFERRED) so audit_heads lock is held last.
+  const [row] = await tx<RecordRelationRow[]>`
+    INSERT INTO record_relations
+      (id, tenant_id, from_record_id, to_record_id, relation_type, created_by, audit_event_id)
+    VALUES
+      (${id}, ${tenantId}, ${input.fromRecordId}, ${input.toRecordId}, ${input.relationType},
+       ${input.actor.id}, ${eventId})
+    RETURNING *`;
+  await appendAuditEvent(tx, tenantId, {
+    id: eventId,
+    actorId: input.actor.id,
+    actorKind: input.actor.kind,
+    action: 'record.relation_add',
+    outcome: 'committed',
+    recordId: input.fromRecordId,
+    detail: {
+      contract: true,
+      relation_id: id,
+      from_record_id: input.fromRecordId,
+      to_record_id: input.toRecordId,
+      relation_type: input.relationType,
+    },
+  });
+  return row!;
+}
+
+/** Lists incoming and outgoing knowledge graph edges for a record within the current tenant. */
+export async function listRecordRelations(
+  tx: TransactionSql,
+  recordId: string,
+): Promise<RecordRelationRow[]> {
+  return tx<RecordRelationRow[]>`
+    SELECT id, tenant_id, from_record_id, to_record_id, relation_type, created_at, created_by, audit_event_id
+      FROM record_relations
+     WHERE from_record_id = ${recordId} OR to_record_id = ${recordId}
+     ORDER BY created_at DESC, id DESC`;
+}
+
+/** Returns the version of a record active at `asOf` (or null if none existed yet). */
+export async function getRecordVersionAsOf(
+  tx: TransactionSql,
+  recordId: string,
+  asOf: Date,
+): Promise<{
+  id: string; record_id: string; seq: number; parent_version_id: string | null;
+  fields: Json; body: string; trashed: boolean; content_hash: string;
+  created_at: Date; created_by: string | null; source: string; erased_at: Date | null;
+} | null> {
+  const [row] = await tx<{
+    id: string; record_id: string; seq: number; parent_version_id: string | null;
+    fields: Json; body: string; trashed: boolean; content_hash: string;
+    created_at: Date; created_by: string | null; source: string; erased_at: Date | null;
+  }[]>`
+    SELECT id, record_id, seq, parent_version_id, fields, body, trashed, content_hash,
+           created_at, created_by, source, erased_at
+      FROM record_versions
+     WHERE record_id = ${recordId}
+       AND date_trunc('milliseconds', created_at) <= ${asOf}
+     ORDER BY seq DESC
+     LIMIT 1`;
+  return row ?? null;
 }
 
 /** Exactly the attachment keys the content hash covers, so nothing is stored unhashed. */

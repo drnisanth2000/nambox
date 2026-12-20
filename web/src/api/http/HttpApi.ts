@@ -128,6 +128,10 @@ export class HttpApi implements NamBoxApi {
 
     if (!res.ok) {
       if (res.status === 401) {
+        const g = globalThis as { dispatchEvent?: (ev: unknown) => boolean; CustomEvent?: new (type: string) => unknown };
+        if (typeof g.dispatchEvent === 'function' && typeof g.CustomEvent === 'function') {
+          g.dispatchEvent(new g.CustomEvent('nambox:unauthorized'));
+        }
         this._onUnauthorized?.();
       }
       const env = (parsed !== null && typeof parsed === 'object' ? parsed : {}) as ErrorEnvelope;

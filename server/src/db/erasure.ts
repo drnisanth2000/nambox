@@ -38,7 +38,12 @@ export async function eraseRecordHistory(
   const versions = await tx`
     UPDATE record_versions v
        SET fields = '{}'::jsonb, fields_enc = NULL, body = '', body_enc = NULL,
-           attachments = '[]'::jsonb, erased_at = now()
+           attachments = '[]'::jsonb, erased_at = now(),
+           occurred_at = NULL, source_date = NULL, record_kind = NULL, source_channel = NULL,
+           retention_mode = 'normal', media_types = '{}'::text[], workspaces = '{}'::text[],
+           department = NULL, people = '{}'::text[], tags = '{}'::text[],
+           participants = '[]'::jsonb, waiting_on = NULL, due_at = NULL, completed_at = NULL,
+           sensitivity = 'normal'
      WHERE v.record_id = ${o.recordId} AND v.erased_at IS NULL
        AND (NOT ${o.keepCurrent}
             OR v.id <> (SELECT r.current_version_id FROM records r WHERE r.id = ${o.recordId}))`;

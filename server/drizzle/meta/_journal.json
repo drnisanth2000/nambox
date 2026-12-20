@@ -64,6 +64,13 @@
       "when": 1766448000000,
       "tag": "0008_helper_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1766534400000,
+      "tag": "0009_v2_canonical_graph_and_views",
+      "breakpoints": true
     }
   ]
 }

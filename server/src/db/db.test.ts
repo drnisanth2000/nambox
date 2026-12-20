@@ -922,3 +922,280 @@ describe('db: canonical form', () => {
     expect(uuidv7(Date.UTC(2026, 11, 16)) > id).toBe(true);
   });
 });
+
+describe('db: GB2 canonical views, knowledge graph RLS & Decision 155', () => {
+  const V2_VIEWS = [
+    'v_current_records',
+    'v_outbox_ledger',
+    'v_lifemap_open_loops',
+    'v_lifemap_money',
+    'v_lifemap_subscriptions',
+    'v_lifemap_deals',
+  ];
+
+  it('enforces security_invoker=true on all public v_* views and creates zero materialized views', async () => {
+    const rows = await migrate<{ name: string; kind: string; invoker: boolean }[]>`
+      SELECT c.relname AS name, c.relkind AS kind,
+             coalesce('security_invoker=true' = ANY (c.reloptions), false) AS invoker
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname IN ('public', 'telemetry') AND c.relkind IN ('v', 'm')`;
+    const names = new Set(rows.map((r) => r.name));
+    for (const v of V2_VIEWS) {
+      expect(names.has(v), v).toBe(true);
+    }
+    for (const r of rows) {
+      expect(r.kind, r.name).toBe('v');
+      expect(r.invoker, r.name).toBe(true);
+    }
+  });
+
+  it('isolates record_relations and all v_* views per tenant and blocks cross-tenant graph edges', async () => {
+    const a2 = await withTenant(app, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            subject: 'Invoice from VendorOne',
+            record_kind: 'invoice',
+            workspaces: ['finance'],
+            tags: ['money', 'subscription', 'deal'],
+            waiting_on: 'VendorOne',
+            due_at: '2026-12-30T10:00:00Z',
+            occurred_at: '2026-12-19T10:00:00Z',
+          },
+          body: 'Synthetic invoice body',
+          attachments: [],
+          trashed: false,
+        },
+        actor: OWNER,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      const eventId = uuidv7();
+      const relId = uuidv7();
+      await appendAuditEvent(tx, TENANT_A, {
+        id: eventId, actorId: OWNER.id, actorKind: 'owner',
+        action: 'record.relation_add', outcome: 'committed', recordId: a2.recordId,
+      });
+      await tx`
+        INSERT INTO record_relations (id, tenant_id, from_record_id, to_record_id, relation_type, created_by, audit_event_id)
+        VALUES (${relId}, ${TENANT_A}, ${recordA.recordId}, ${a2.recordId}, 'references', ${OWNER.id}, ${eventId})`;
+    });
+
+    // Tenant A sees its own rows in every view.
+    await withTenant(app, TENANT_A, async (tx) => {
+      const rels = await tx<{ tenant_id: string }[]>`SELECT tenant_id FROM record_relations`;
+      expect(rels.length).toBeGreaterThanOrEqual(1);
+      for (const r of rels) expect(r.tenant_id).toBe(TENANT_A);
+      for (const v of ['v_current_records', 'v_lifemap_open_loops', 'v_lifemap_money', 'v_lifemap_subscriptions', 'v_lifemap_deals']) {
+        const rows = await tx.unsafe(`SELECT tenant_id FROM ${v}`);
+        expect(rows.length, v).toBeGreaterThanOrEqual(1);
+        for (const row of rows) expect(row.tenant_id, v).toBe(TENANT_A);
+      }
+    });
+
+    // Tenant B sees ZERO rows from Tenant A in record_relations and every v_* view.
+    await withTenant(app, TENANT_B, async (tx) => {
+      const rels = await tx`SELECT 1 FROM record_relations`;
+      expect(rels.length).toBe(0);
+      for (const v of V2_VIEWS) {
+        const rows = await tx.unsafe(`SELECT id, tenant_id FROM ${v}`);
+        for (const row of rows) expect(row.tenant_id, v).toBe(TENANT_B);
+      }
+    });
+
+    // Tenant A cannot create a relation pointing at Tenant B's record (composite FK).
+    const code = await fails(
+      withTenant(app, TENANT_A, async (tx) => {
+        const eventId = uuidv7();
+        await appendAuditEvent(tx, TENANT_A, {
+          id: eventId, actorId: OWNER.id, actorKind: 'owner',
+          action: 'record.relation_add', outcome: 'committed', recordId: recordA.recordId,
+        });
+        await tx`
+          INSERT INTO record_relations (id, tenant_id, from_record_id, to_record_id, relation_type, created_by, audit_event_id)
+          VALUES (${uuidv7()}, ${TENANT_A}, ${recordA.recordId}, ${recordB.recordId}, 'related_to', ${OWNER.id}, ${eventId})`;
+      }),
+    );
+    expect(['23503', '42501']).toContain(code);
+  });
+
+  it('keeps phi and vault records unindexed per Decision 155 and excluded from lifemap views', async () => {
+    const phiRec = await withTenant(app, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            sensitivity: 'phi',
+            record_kind: 'invoice',
+            workspaces: ['clinic', 'finance'],
+            tags: ['money', 'deal', 'subscription'],
+            people: ['Dr. Meera Nair'],
+            department: 'Cardiology',
+            waiting_on: 'Apex Diagnostics',
+            due_at: '2026-12-25T10:00:00Z',
+            occurred_at: '2026-12-19T10:00:00Z',
+          },
+          body: 'Synthetic redacted placeholder',
+          attachments: [],
+          trashed: false,
+        },
+        actor: OWNER,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      const [row] = await tx<{
+        sensitivity: string; workspaces: string[]; tags: string[]; people: string[];
+        department: string | null; waiting_on: string | null; due_at: Date | null; occurred_at: Date | null;
+      }[]>`
+        SELECT sensitivity, workspaces, tags, people, department, waiting_on, due_at, occurred_at
+          FROM record_versions WHERE id = ${phiRec.versionId}`;
+      expect(row).toEqual({
+        sensitivity: 'phi',
+        workspaces: [],
+        tags: [],
+        people: [],
+        department: null,
+        waiting_on: null,
+        due_at: null,
+        occurred_at: null,
+      });
+
+      for (const v of ['v_lifemap_open_loops', 'v_lifemap_money', 'v_lifemap_subscriptions', 'v_lifemap_deals']) {
+        const hit = await tx.unsafe(`SELECT 1 FROM ${v} WHERE id = $1`, [phiRec.recordId]);
+        expect(hit.length, v).toBe(0);
+      }
+    });
+  });
+
+  it('projects legacy fields.workspace_tags on pre-0009 rows without exposing phi/vault', async () => {
+    const legacyId = uuidv7();
+    const legacyVerId = uuidv7();
+    const legacyEventId = uuidv7();
+    const legacyPhiId = uuidv7();
+    const legacyPhiVerId = uuidv7();
+    const legacyPhiEventId = uuidv7();
+    const hash = 'b'.repeat(64);
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      // Simulate pre-0009 rows where V2 metadata columns remained at their defaults.
+      await tx`
+        INSERT INTO record_versions (id, record_id, tenant_id, seq, fields, body, attachments, content_hash, source, audit_event_id)
+        VALUES (${legacyVerId}, ${legacyId}, ${TENANT_A}, 1,
+                ${JSON.stringify({ subject: 'Pre-0009 Company Mail', workspace_tags: ['Company', 'Company'] })}::text::jsonb,
+                'Legacy body', '[]'::jsonb, ${hash}, 'import', ${legacyEventId})`;
+      await tx`
+        INSERT INTO records (id, tenant_id, kind, current_version_id)
+        VALUES (${legacyId}, ${TENANT_A}, 'mail', ${legacyVerId})`;
+      await appendAuditEvent(tx, TENANT_A, {
+        id: legacyEventId, actorId: OWNER.id, actorKind: 'owner',
+        action: 'mail.import', outcome: 'committed', recordId: legacyId, versionId: legacyVerId, contentHash: hash,
+      });
+
+      await tx`
+        INSERT INTO record_versions (id, record_id, tenant_id, seq, fields, body, attachments, content_hash, source, audit_event_id)
+        VALUES (${legacyPhiVerId}, ${legacyPhiId}, ${TENANT_A}, 1,
+                ${JSON.stringify({ sensitivity: 'PHI', workspace_tags: ['Company'] })}::text::jsonb,
+                'Legacy redacted', '[]'::jsonb, ${hash}, 'import', ${legacyPhiEventId})`;
+      await tx`
+        INSERT INTO records (id, tenant_id, kind, current_version_id)
+        VALUES (${legacyPhiId}, ${TENANT_A}, 'mail', ${legacyPhiVerId})`;
+      await appendAuditEvent(tx, TENANT_A, {
+        id: legacyPhiEventId, actorId: OWNER.id, actorKind: 'owner',
+        action: 'mail.import', outcome: 'committed', recordId: legacyPhiId, versionId: legacyPhiVerId, contentHash: hash,
+      });
+    });
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      const rows = await tx<{ id: string; workspaces: string[]; sensitivity: string }[]>`
+        SELECT id, workspaces, sensitivity
+          FROM v_current_records
+         WHERE id IN (${legacyId}::uuid, ${legacyPhiId}::uuid)`;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      expect(byId.get(legacyId)).toEqual({ id: legacyId, workspaces: ['Company'], sensitivity: 'normal' });
+      expect(byId.get(legacyPhiId)).toEqual({ id: legacyPhiId, workspaces: [], sensitivity: 'phi' });
+
+      const wsMatches = await tx<{ id: string }[]>`
+        SELECT id FROM v_current_records
+         WHERE sensitivity NOT IN ('phi', 'vault') AND 'Company' = ANY(workspaces)`;
+      expect(wsMatches.map((r) => r.id)).toContain(legacyId);
+      expect(wsMatches.map((r) => r.id)).not.toContain(legacyPhiId);
+    });
+  });
+
+  it('suppresses held, padded, invisible-char, fullwidth, and unknown sensitivity values (Decision 155)', async () => {
+    const { extractCanonicalMetadata } = await import('./records.js');
+    for (const fields of [
+      { held: 'patient', workspace_tags: ['clinic'], tags: ['money'] },
+      { sensitivity: '\u200bphi', workspaces: ['clinic'] },
+      { sensitivity: 'ｐｈｉ', workspaces: ['clinic'] },
+      { sensitivity: 'unknown_tier', workspaces: ['clinic'] },
+    ] as Array<Record<string, import('./canonical.js').Json>>) {
+      const meta = extractCanonicalMetadata({ fields, body: '', attachments: [], trashed: false });
+      expect(meta.sensitivity).toBe('phi');
+      expect(meta.workspaces).toEqual([]);
+      expect(meta.tags).toEqual([]);
+    }
+
+    const paddedPhiId = uuidv7();
+    const paddedPhiVerId = uuidv7();
+    const paddedPhiEv = uuidv7();
+    const heldId = uuidv7();
+    const heldVerId = uuidv7();
+    const heldEv = uuidv7();
+    const wsBlankId = uuidv7();
+    const wsBlankVerId = uuidv7();
+    const wsBlankEv = uuidv7();
+    const hash = 'c'.repeat(64);
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      for (const [rid, vid, ev, fields] of [
+        [paddedPhiId, paddedPhiVerId, paddedPhiEv, { sensitivity: ' PHI ', workspace_tags: ['Company'] }],
+        [heldId, heldVerId, heldEv, { held: 'unsure', workspace_tags: ['Company'] }],
+        [wsBlankId, wsBlankVerId, wsBlankEv, { workspaces: ['   '], workspace_tags: ['Company'] }],
+      ] as const) {
+        await tx`
+          INSERT INTO record_versions (id, record_id, tenant_id, seq, fields, body, attachments, content_hash, source, audit_event_id)
+          VALUES (${vid}, ${rid}, ${TENANT_A}, 1, ${JSON.stringify(fields)}::text::jsonb, 'Synthetic', '[]'::jsonb, ${hash}, 'import', ${ev})`;
+        await tx`
+          INSERT INTO records (id, tenant_id, kind, current_version_id)
+          VALUES (${rid}, ${TENANT_A}, 'mail', ${vid})`;
+        await appendAuditEvent(tx, TENANT_A, {
+          id: ev, actorId: OWNER.id, actorKind: 'owner',
+          action: 'mail.import', outcome: 'committed', recordId: rid, versionId: vid, contentHash: hash,
+        });
+      }
+    });
+
+    await withTenant(app, TENANT_A, async (tx) => {
+      const rows = await tx<{ id: string; workspaces: string[]; sensitivity: string }[]>`
+        SELECT id, workspaces, sensitivity
+          FROM v_current_records
+         WHERE id IN (${paddedPhiId}::uuid, ${heldId}::uuid, ${wsBlankId}::uuid)`;
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      expect(byId.get(paddedPhiId)).toEqual({ id: paddedPhiId, workspaces: [], sensitivity: 'phi' });
+      expect(byId.get(heldId)).toEqual({ id: heldId, workspaces: [], sensitivity: 'phi' });
+      expect(byId.get(wsBlankId)).toEqual({ id: wsBlankId, workspaces: ['Company'], sensitivity: 'normal' });
+
+      const idxRows = await migrate<{ indexname: string; indexdef: string }[]>`
+        SELECT indexname, indexdef
+          FROM pg_indexes
+         WHERE schemaname = 'public'
+           AND indexname IN (
+             'idx_rv_tenant_occurred', 'idx_rv_tenant_due',
+             'idx_rv_workspaces_gin', 'idx_rv_tags_gin', 'idx_rv_people_gin'
+           )`;
+      expect(idxRows).toHaveLength(5);
+      for (const idx of idxRows) {
+        expect(idx.indexdef, idx.indexname).toContain('fields_enc IS NULL');
+        expect(idx.indexdef, idx.indexname).toContain("'held'");
+      }
+    });
+  });
+});

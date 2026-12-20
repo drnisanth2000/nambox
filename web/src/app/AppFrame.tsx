@@ -8,6 +8,7 @@ import { Rules } from '../screens/Rules/Rules'
 import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { Today } from '../screens/Today/Today'
+import { useLiveEventsSync } from './ApiContext'
 import { Sidebar } from './Sidebar'
 import { Link, replaceRoute, useRoute } from './router'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
@@ -125,6 +126,7 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn }: AppFr
   }
 
   const handleSignedIn = useCallback(() => setSignedIn(true), [])
+  useLiveEventsSync(Boolean(requireAuth && signedIn))
 
   useEffect(() => {
     if (!requireAuth) return

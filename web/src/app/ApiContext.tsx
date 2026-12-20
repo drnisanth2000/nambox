@@ -1,10 +1,16 @@
-import { createContext, useContext, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { API_METHODS, WRITE_METHODS, type NamBoxApi } from '../api/contract'
+import { subscribeLiveEvents } from '../api/v2'
+import { SwrCache } from './cache/swrCache'
 
 interface ApiContextValue {
   api: NamBoxApi
   /** Counts successful writes through `api`. Reads that depend on it load again after any write. */
   writes: number
+  /** Bounded SWR RAM cache wiped deterministically on logout/401/revoke/record.erase (V2-25). */
+  cache: SwrCache
+  /** Internal demand counter toggled by authenticated AppFrame via useLiveEventsSync. */
+  setLiveEventsDemand: (delta: 1 | -1) => void
 }
 
 const ApiContext = createContext<ApiContextValue | null>(null)
@@ -12,23 +18,79 @@ const ApiContext = createContext<ApiContextValue | null>(null)
 const WRITES: ReadonlySet<string> = new Set(WRITE_METHODS)
 
 /** The same api, except that each successful write method call bumps `onWrite`. */
-function watchWrites(api: NamBoxApi, onWrite: () => void): NamBoxApi {
+function watchWrites(api: NamBoxApi, onWrite: (method: string) => void): NamBoxApi {
   const wrapped: Record<string, unknown> = {}
   for (const name of API_METHODS) {
     wrapped[name] = async (...args: unknown[]) => {
       // Looked up at call time, so a method replaced on the api later is still the one called.
       const result = await (api as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[name]!(...args)
-      if (WRITES.has(name)) onWrite()
+      if (WRITES.has(name)) onWrite(name)
       return result
     }
   }
   return wrapped as unknown as NamBoxApi
 }
 
-export function ApiProvider({ api, children }: { api: NamBoxApi; children: ReactNode }) {
+export function ApiProvider({
+  api,
+  liveEvents = false,
+  children,
+}: {
+  api: NamBoxApi
+  liveEvents?: boolean
+  children: ReactNode
+}) {
   const [writes, setWrites] = useState(0)
-  const wrapped = useMemo(() => watchWrites(api, () => setWrites((n) => n + 1)), [api])
-  const value = useMemo(() => ({ api: wrapped, writes }), [wrapped, writes])
+  const [liveEventsDemand, setDemandCount] = useState(0)
+  const cache = useMemo(() => new SwrCache(), [])
+
+  const setLiveEventsDemand = useCallback((delta: 1 | -1) => {
+    setDemandCount((n) => Math.max(0, n + delta))
+  }, [])
+
+  useEffect(() => {
+    const detach = cache.attachWipeListeners()
+    return () => {
+      detach()
+      cache.clear()
+    }
+  }, [cache])
+
+  const shouldSubscribeLiveEvents = liveEvents || liveEventsDemand > 0
+
+  useEffect(() => {
+    if (!shouldSubscribeLiveEvents) return
+    return subscribeLiveEvents(
+      (ev) => {
+        if (ev.type === 'record.erased') return
+        cache.invalidate()
+        setWrites((n) => n + 1)
+      },
+      {
+        onReconnect: () => {
+          cache.invalidate()
+          setWrites((n) => n + 1)
+        },
+      },
+    )
+  }, [cache, shouldSubscribeLiveEvents])
+
+  const wrapped = useMemo(
+    () =>
+      watchWrites(api, (method) => {
+        if (method === 'revokeDevice' && typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
+          globalThis.dispatchEvent(new CustomEvent('nambox:device-revoked'))
+        } else {
+          cache.invalidate()
+        }
+        setWrites((n) => n + 1)
+      }),
+    [api, cache],
+  )
+  const value = useMemo(
+    () => ({ api: wrapped, writes, cache, setLiveEventsDemand }),
+    [wrapped, writes, cache, setLiveEventsDemand],
+  )
   return <ApiContext.Provider value={value}>{children}</ApiContext.Provider>
 }
 
@@ -45,4 +107,18 @@ export function useApi(): NamBoxApi {
 /** How many writes have succeeded through the provider's api so far. */
 export function useWriteCount(): number {
   return useApiContext().writes
+}
+
+export function useSwrCache(): SwrCache {
+  return useApiContext().cache
+}
+
+/** Enables live SSE invalidation while an authenticated HTTP workspace is mounted. */
+export function useLiveEventsSync(enabled: boolean): void {
+  const { setLiveEventsDemand } = useApiContext()
+  useEffect(() => {
+    if (!enabled) return
+    setLiveEventsDemand(1)
+    return () => setLiveEventsDemand(-1)
+  }, [enabled, setLiveEventsDemand])
 }

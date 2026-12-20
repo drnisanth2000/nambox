@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import { health } from './health.js';
 import { createApiRouter, type ApiRouterDeps } from './web/routes.js';
 import { mountStaticClient } from './web/static.js';
@@ -12,6 +13,17 @@ export interface AppOptions extends ApiRouterDeps {
 // served from the same origin when staticDir is provided.
 export function createApp(opts: AppOptions = {}): Hono {
   const app = new Hono();
+  const compressMw = compress();
+
+  app.use('*', async (c, next) => {
+    const accept = c.req.header('accept') ?? '';
+    const normPath = c.req.path.replace(/\/+$/, '');
+    if (normPath === '/api/v1/events' || accept.includes('text/event-stream')) {
+      await next();
+      return;
+    }
+    return compressMw(c, next);
+  });
 
   app.onError((err, c) => {
     if (opts.onError) {
@@ -57,6 +69,9 @@ export function createApp(opts: AppOptions = {}): Hono {
         : {}),
       ...(opts.syncMail !== undefined ? { syncMail: opts.syncMail } : {}),
       ...(opts.secureCookies !== undefined ? { secureCookies: opts.secureCookies } : {}),
+      ...(opts.sessionCache !== undefined ? { sessionCache: opts.sessionCache } : {}),
+      ...(opts.eventBus !== undefined ? { eventBus: opts.eventBus } : {}),
+      ...(opts.tenantId !== undefined ? { tenantId: opts.tenantId } : {}),
     }));
   }
 

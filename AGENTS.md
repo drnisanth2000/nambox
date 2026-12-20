@@ -40,11 +40,12 @@ frozen. Decisions, brainstorming, specs and plans are written here.
 
 | Path | What it is |
 |---|---|
-| `server/` | Node 22 + TypeScript + Hono + Postgres 17 backend, Drizzle SQL migrations (`server/drizzle/`), auth, Gmail IMAP/SMTP workers, AI encode/leak/ask, PDF filing, helper device channel, backups CLI |
-| `web/` | React + TypeScript + Vite web client (served same-origin by `server/`) |
-| `mac/` | Unsigned Apple-silicon Electron shell, first-run pairing modal, and local helper runtime (`mac/src/helper/`) |
+| `server/` | Node 22 + TypeScript + Hono + Postgres 17 backend, Drizzle SQL migrations `0000`–`0009` (`server/drizzle/`), canonical `security_invoker` views & `record_relations` graph, passkey + password/TOTP auth, `SessionCache`, content-free SSE, Gmail IMAP/SMTP workers, AI encode/leak/ask, PDF filing, helper device channel, backups CLI, `server/scripts/seed-staging.ts` |
+| `web/` | React + TypeScript + Vite web client (served same-origin by `server/`), `SwrCache`, SSE client, dev-only Playwright E2E (`web/e2e/`) |
+| `mac/` | Unsigned Apple-silicon Electron shell (`cfHeaders.js`, `folderPicker.js`, `main-preload.cjs`), first-run pairing modal, and local helper runtime (`mac/src/helper/`) |
 | `presidio/` | Python 3.12 Presidio analyzer + Indian ID recognizers (no anonymizer; replacement lives in `server/src/ai/encode/`) |
-| `deploy/` | Production Arm64 Dockerfiles, `compose.yml`, Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |
+| `deploy/` | Production Arm64 Dockerfiles, `compose.yml`, isolated staging stack (`compose.staging.yml`), Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |
+| `.agents/agents/nambox-adversarial-reviewer/` | NamBox-specific v2 3-Pass + Reflexion adversarial reviewer agent definition |
 | `STATUS.md` | Standing telemetry authorization, retention, and study governance rules |
 | `docs/product-notes-brief.md` | The live brief: philosophy, decision register (§4), open questions (§5), week-zero specs (§11), screens (§12), updates log |
 | `docs/product-notes-history.md` | Rounds 1–43, frozen. Read only for background |

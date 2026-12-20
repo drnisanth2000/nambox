@@ -37,6 +37,13 @@ runtime (design §7–§8, tickets D1–D6).
   NamBox (verified by server-side `pdf.file` receipt + SHA-256).
 - **Filing root (`NAMBOX_FILING_ROOT`):** defaults to `~/Documents/NamBox`.
   Paths inside `Downloads` or `Desktop` (including symlinks) are refused.
+- **Cloudflare Access header injection (`mac/src/cfHeaders.js`):** injects the
+  Keychain-stored Cloudflare Access Service Token on same-origin `mainWindow`
+  requests only (never cross-origin), enabling Email + Password + 6-digit TOTP
+  sign-in without a nested Cloudflare browser popup.
+- **Native filing-folder picker (`mac/src/folderPicker.js`):** handles
+  `nambox:pick-filing-folder` IPC for the `mainWindow` top frame only, refusing
+  `Downloads`, `Desktop`, and symlink bypasses.
 - **Agent hand-off & Downloads counter (`mac/src/helper/handoff.js`,
   `downloadsCounter.js`):** local modules ready for Agent hand-off wiring.
 
@@ -50,9 +57,11 @@ runtime (design §7–§8, tickets D1–D6).
   including links unrelated to the login, so the login can finish and return
   to NamBox. Plain http links from such a page still open in the browser.
 - Files, scripts and other kinds of link are blocked. The main web window runs
-  sandboxed with no preload and no Node.js access; the local **Pair This Mac…**
-  modal runs in a separate locked-down window with `script-src 'self'` CSP and
-  strict IPC sender verification.
+  sandboxed with no Node.js access and a narrow preload
+  (`mac/src/main-preload.cjs`) exposing only `namboxDesktop.isDesktop` and
+  `namboxDesktop.pickFilingFolder`; the local **Pair This Mac…** modal runs in
+  a separate locked-down window with `script-src 'self'` CSP and strict IPC
+  sender verification.
 
 ## Develop
 

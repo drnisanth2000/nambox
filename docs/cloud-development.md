@@ -47,7 +47,7 @@ for all of them are in `AGENTS.md` under "Review guidelines".
 | Cursor Bugbot | every push to a PR | `.cursor/BUGBOT.md` | turn on Bugbot for `nambox` in the Cursor dashboard (paid plan) |
 | Gemini Code Assist | when a PR opens; ask again with `/gemini review` | `.gemini/config.yaml`, `.gemini/styleguide.md` | install the Gemini Code Assist GitHub app on `nambox` |
 | Grok Build | by the builder, before opening a PR | reads `AGENTS.md` | none; it has no GitHub app, so it runs locally |
-| Antigravity | as a builder + adversarial pre-review subagents | reads `GEMINI.md` → `AGENTS.md` | none |
+| Antigravity | as a builder + adversarial pre-review subagents (`.agents/agents/nambox-adversarial-reviewer/agent.md`) | reads `GEMINI.md` → `AGENTS.md` | none |
 
 ## Review routine (decision 234)
 
@@ -92,5 +92,7 @@ CI (`.github/workflows/checks.yml` and `.github/workflows/mac-dmg.yml`) runs
 secret scanning (`secrets`), screen-source verification (`screens match their
 sources`), Python tests (`presidio checks`), TypeScript typecheck/build/vitest
 (`server checks`, `web client checks`), Mac helper tests (`mac app checks`),
-Arm64 Docker image builds (`arm64 image builds`), and ad-hoc Apple-silicon DMG
-packaging (`unsigned dmg (Apple silicon)`).
+Arm64 Docker image builds + `deploy/compose.yml` validation (`arm64 image
+builds`), and ad-hoc Apple-silicon DMG packaging (`unsigned dmg (Apple
+silicon)`). It does **not** yet run `web`'s Playwright `test:e2e` or validate
+`deploy/compose.staging.yml`.

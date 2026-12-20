@@ -197,10 +197,12 @@ NAMBOX_SECRET_KEYS=unused-for-postgres \
   docker compose -f deploy/compose.yml up -d postgres
 ```
 
-Run the idempotent one-shot database bootstrap (creates `nambox_migrate`, `nambox_app`, `nambox_verify`, and `nambox_purge` with `NOBYPASSRLS`, applies all Drizzle migrations, and initializes the owner tenant + registry; optionally pass `NAMBOX_TENANT_NAME`, defaulting to `"Owner"`). Pass the admin URL and four role passwords in the shell (never commit them):
+Run the idempotent one-shot database bootstrap (creates `nambox_migrate`, `nambox_app`, `nambox_verify`, and `nambox_purge` with `NOBYPASSRLS`, applies all Drizzle migrations, and initializes the owner tenant + registry; optionally pass `NAMBOX_TENANT_NAME`, defaulting to `"Owner"`). Source `deploy/.env` first so `${POSTGRES_USER}`, `${POSTGRES_DB}`, and `${NAMBOX_TENANT_ID}` match it, and pass `-e POSTGRES_DB` explicitly (otherwise `server/src/db/bootstrap.ts` falls back to `'nambox'`). Pass the four role passwords safely from the shell (never commit or echo them):
 
 ```bash
-POSTGRES_ADMIN_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}" \
+set -a; source deploy/.env; set +a
+POSTGRES_DB="${POSTGRES_DB:-nambox}" \
+POSTGRES_ADMIN_URL="postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nambox}" \
 NAMBOX_MIGRATE_PASSWORD="<strong-migrate-password>" \
 NAMBOX_APP_PASSWORD="<same-password-as-DATABASE_URL>" \
 NAMBOX_VERIFY_PASSWORD="<strong-verify-password>" \
@@ -208,7 +210,7 @@ NAMBOX_PURGE_PASSWORD="<strong-purge-password>" \
 NAMBOX_TENANT_ID="${NAMBOX_TENANT_ID}" \
 NAMBOX_TENANT_NAME="${NAMBOX_TENANT_NAME:-Owner}" \
   docker compose -f deploy/compose.yml run --rm --no-deps \
-    -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
+    -e POSTGRES_DB -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
     -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_ID \
     -e NAMBOX_TENANT_NAME \
     nambox node server/dist/server/src/db/bootstrap.js

@@ -83,17 +83,50 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
 3. Result: any browser hitting `https://nambox.<your-domain>/api/v1/helper/...` without the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers is **refused at Cloudflare's edge**.
 
 ### 4d. Isolated Oracle VM staging preview (`V2-23`)
-Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional `--profile tunnel` Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). Cloud agents do not deploy directly; the owner runs these steps in order (only start the tunnel **after** seeding succeeds):
+Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional `--profile tunnel` Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). Cloud agents do not deploy directly; the owner runs these steps in order (only start the tunnel **after** seeding succeeds).
+
+Create an untracked `deploy/.env.staging` file (mode `0600`) with these staging-only values — never commit it, and quote any value containing spaces or parentheses (such as `NAMBOX_TENANT_NAME="NamBox Staging (Synthetic)"`) if you `source` it in bash:
+
+```dotenv
+STAGING_POSTGRES_DB=nambox_staging
+STAGING_POSTGRES_USER=postgres
+STAGING_POSTGRES_PASSWORD=<strong-staging-pg-password>
+STAGING_DATABASE_URL=postgres://nambox_app:<strong-staging-app-password>@postgres_staging:5432/nambox_staging
+STAGING_NAMBOX_SECRET_KEYS=1:<base64-32-byte-staging-key>
+# Optional overrides (defaults shown):
+STAGING_NAMBOX_ALLOWED_HOSTS=staging.nambox.example.test
+STAGING_NAMBOX_TENANT_ID=0190e000-0000-7000-8000-000000000001
+STAGING_NAMBOX_RP_ID=staging.nambox.example.test
+STAGING_NAMBOX_EXPECTED_ORIGIN=https://staging.nambox.example.test
+STAGING_NAMBOX_BOOTSTRAP_TOKEN=<one-time-staging-bootstrap-token>
+NAMBOX_STAGING_PORT=3001
+# Optional (only used with --profile tunnel; named Zero Trust tunnels route to http://nambox_staging:3001 in Cloudflare Zero Trust):
+STAGING_CLOUDFLARE_TUNNEL_TOKEN=<staging-tunnel-token>
+```
+
+> `docker compose ps` may still show `3000/tcp` from the shared `deploy/Dockerfile` `EXPOSE 3000` line even though staging listens on `PORT: 3001` — this is cosmetic only, and no host ports are published.
 
 ```bash
-# 1. Start the isolated staging database first (no host port published).
-docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d postgres_staging
-# 2. Bootstrap roles, migrations, and the staging tenant inside the staging network
-#    (requires POSTGRES_ADMIN_URL + role passwords in untracked deploy/.env.staging).
-docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml run --rm --build nambox_staging \
-  node server/dist/server/src/db/bootstrap.js
-# 3. Start the staging server and seed 1,000 synthetic @example.test emails.
-docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d nambox_staging \
+# 1. Start the isolated staging database first and wait until healthy (no host port published).
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --wait postgres_staging
+# 2. Bootstrap roles, migrations, and the staging tenant inside the staging network.
+#    These vars are NOT mapped into nambox_staging.environment in compose.staging.yml,
+#    so pass them explicitly via -e from your shell environment (never commit or echo them).
+POSTGRES_DB=nambox_staging \
+POSTGRES_ADMIN_URL="postgres://postgres:<strong-staging-pg-password>@postgres_staging:5432/nambox_staging" \
+NAMBOX_MIGRATE_PASSWORD="<strong-staging-migrate-password>" \
+NAMBOX_APP_PASSWORD="<strong-staging-app-password>" \
+NAMBOX_VERIFY_PASSWORD="<strong-staging-verify-password>" \
+NAMBOX_PURGE_PASSWORD="<strong-staging-purge-password>" \
+NAMBOX_TENANT_ID="${STAGING_NAMBOX_TENANT_ID:-0190e000-0000-7000-8000-000000000001}" \
+NAMBOX_TENANT_NAME="NamBox Staging (Synthetic)" \
+  docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml run --rm --no-deps --build \
+    -e POSTGRES_DB -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
+    -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_ID \
+    -e NAMBOX_TENANT_NAME \
+    nambox_staging node server/dist/server/src/db/bootstrap.js
+# 3. Start the staging server, wait until healthy, and seed 1,000 synthetic @example.test emails.
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --wait nambox_staging \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml exec -T nambox_staging \
     env NAMBOX_STAGING=true node server/dist/server/scripts/seed-staging.js \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml --profile tunnel up -d cloudflared_staging

@@ -7,13 +7,13 @@ proposes what to do, and acts only after you approve.
 
 ## What is in this repository
 
-First Release code, tests, containers, and product records live here:
+First Release and V2 Core Wave A (`GB1` + `GB2`) code, tests, containers, and product records live here:
 
-- **[`server/`](server/)** — Node 22 + TypeScript + Hono + Postgres 17 (Drizzle migrations, RLS, hash-chained audit log, passkey auth, Gmail IMAP/SMTP sync & outbox worker, Presidio encoder + leak check, OpenRouter AI + rules/study/budgets, PDF filing proposals, helper device pairing & attachment streaming, encrypted backups)
-- **[`web/`](web/)** — React + TypeScript + Vite web client (Today, Approvals, Outbox, Clean-up, Rules, Settings, Setup, Passkey login)
-- **[`mac/`](mac/README.md)** — Unsigned ad-hoc-signed Electron shell for Apple silicon plus local helper runtime (first-run pairing modal, origin-bound Keychain credentials, PDF filing & folder clean-up, local `qpdf` unlock adapter)
+- **[`server/`](server/)** — Node 22 + TypeScript + Hono + Postgres 17 (Drizzle migrations `0000`–`0009` with `WITH (security_invoker = true)` canonical views & `record_relations` graph, RLS, hash-chained audit log, passkey + Email/Password/`scrypt`/TOTP auth, `SessionCache`, content-free SSE `EventBus`/`CommittedAuditFeed`, Gmail IMAP/SMTP sync & outbox worker, Presidio encoder + leak check, OpenRouter AI + rules/study/budgets, PDF filing proposals, helper device pairing & attachment streaming, encrypted backups, synthetic staging seed script `server/scripts/seed-staging.ts`)
+- **[`web/`](web/)** — React + TypeScript + Vite web client (Today, Inbox, Approvals, Outbox, Clean-up, Rules, Settings, Setup, Passkey & Email/Password/TOTP login, `SwrCache` + SSE live invalidation, dev-only Playwright 3-viewport E2E in `web/e2e/viewports.spec.ts`)
+- **[`mac/`](mac/README.md)** — Unsigned ad-hoc-signed Electron shell for Apple silicon plus local helper runtime (first-run pairing modal, same-origin Keychain Cloudflare Access header injection, sandboxed native folder picker IPC, PDF filing & folder clean-up, local `qpdf` unlock adapter)
 - **[`presidio/`](presidio/README.md)** — Python 3.12 + spaCy + Presidio analyzer with custom Indian ID recognizers (Aadhaar, PAN, GSTIN, IFSC, phone/account patterns)
-- **[`deploy/`](deploy/README.md)** — Production Docker Compose stack (Arm64), Cloudflare Tunnel/Access + Oracle Vault runbook, and encrypted nightly backups + weekly restore checks ([`deploy/BACKUPS.md`](deploy/BACKUPS.md))
+- **[`deploy/`](deploy/README.md)** — Production Arm64 Docker Compose stack (`deploy/compose.yml`), isolated Oracle VM staging stack (`deploy/compose.staging.yml`), Cloudflare Tunnel/Access + Oracle Vault runbook, and encrypted nightly backups + weekly restore checks ([`deploy/BACKUPS.md`](deploy/BACKUPS.md))
 - **[`design/screens/`](design/screens/README.md)** — Every screen as a picture and as plain HTML
 - **[`docs/product-notes-brief.md`](docs/product-notes-brief.md)** — Live product brief, decision register (§4), and §11 contracts
 - **[`docs/product-notes-history.md`](docs/product-notes-history.md)** — Earlier discussion (rounds 1–43, frozen)
@@ -32,8 +32,9 @@ python3 -m pip install -r presidio/requirements.txt
 Then run the local checks:
 
 ```sh
-npm --prefix server run typecheck && npm --prefix server run build
+npm --prefix server run typecheck && npm --prefix server test && npm --prefix server run build   # tests require a running Docker-compatible container runtime
 npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build
+npm --prefix web run test:e2e   # optional: requires Playwright Chromium installed
 npm --prefix mac test
 PYTHONPATH=presidio python3 -m unittest discover -s presidio/tests
 ```

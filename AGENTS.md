@@ -147,13 +147,27 @@ resolve it yourself.
    the owner the 1-command staging step) so the owner verifies on the isolated
    Oracle VM `staging` container before marking Ready. Follow the review
    routine in `docs/cloud-development.md` (234).
-5. Run independent adversarial subagent review (`AGENTS.md` §1–7) plus free
-   reviewers (Codex, Gemini, Qodo) in **draft** first. Promote **at most 1
+5. **Always** run the v2 3-Pass + Reflexion adversarial review
+   (`.agents/agents/nambox-adversarial-reviewer/agent.md`, `AGENTS.md` §1–7)
+   alongside free reviewers (Codex, Gemini, Qodo) on **every** pull request —
+   including tiny docs-only PRs — in **draft** first. Promote **at most 1
    Ready pull request per ~60 minutes** so CodeRabbit reviews it once; batch
-   all fixes in **one push** (and ask `@coderabbitai review` again only after
-   a Major or Critical finding). Answer **every** comment: fix it, or reply why
-   not. All conversations must be resolved before merge.
-6. Only the owner merges.
+   all fixes in **one push**. After fixing any **Major or Critical** finding,
+   **re-review** (re-run adversarial review, and ask `@coderabbitai review`
+   again once its hourly slot opens). Answer **every** comment: fix it, or
+   reply why not. All conversations must be resolved before merge.
+6. When 2+ pull requests are open against `main`, dry-run their combined merge
+   (`git merge-tree`) to catch cross-PR conflicts early. Build unrelated Goal
+   Blocks **in parallel** using isolated `git worktree` folders on disjoint
+   paths.
+7. Only the owner merges. Once all CI checks pass, re-reviews are clean, and
+   zero threads remain unresolved, offer a **one-click merge option** for
+   explicit owner approval (never self-merge).
+8. **Owner updates & project sync:** Report all timestamps in **12-hour AM/PM
+   IST first** with UTC in parentheses (e.g. `4:15 PM IST (10:45 AM UTC)`).
+   Periodically run the `full-project-sync` skill (from
+   `drnisanth2000/drnambison-skills`) after each wave milestone or batch of
+   merges to keep docs reconciled with the code.
 
 ## Review guidelines
 

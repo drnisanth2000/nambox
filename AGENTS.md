@@ -44,7 +44,7 @@ frozen. Decisions, brainstorming, specs and plans are written here.
 | `web/` | React + TypeScript + Vite web client (served same-origin by `server/`), `SwrCache`, SSE client, dev-only Playwright E2E (`web/e2e/`) |
 | `mac/` | Unsigned Apple-silicon Electron shell (`cfHeaders.js`, `folderPicker.js`, `main-preload.cjs`), first-run pairing modal, and local helper runtime (`mac/src/helper/`) |
 | `presidio/` | Python 3.12 Presidio analyzer + Indian ID recognizers (no anonymizer; replacement lives in `server/src/ai/encode/`) |
-| `deploy/` | Production Arm64 Dockerfiles, `compose.yml`, isolated staging stack (`compose.staging.yml`), Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |
+| `deploy/` | Production Arm64 Dockerfile, `compose.yml`, isolated staging stack (`compose.staging.yml`), Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |
 | `.agents/agents/nambox-adversarial-reviewer/` | NamBox-specific v2 3-Pass + Reflexion adversarial reviewer agent definition |
 | `STATUS.md` | Standing telemetry authorization, retention, and study governance rules |
 | `docs/product-notes-brief.md` | The live brief: philosophy, decision register (§4), open questions (§5), week-zero specs (§11), screens (§12), updates log |

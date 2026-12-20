@@ -85,12 +85,13 @@ Both `deploy/Dockerfile` (`nambox-server`) and `presidio/Dockerfile` (`nambox-pr
 ### 4d. Isolated Oracle VM staging preview (`V2-23`)
 Draft PRs are previewed against the standalone `deploy/compose.staging.yml` stack (separate project, volume, network, optional `--profile tunnel` Cloudflare staging tunnel, and 100% synthetic data — zero production variables required). Cloud agents do not deploy directly; the owner runs these steps in order (only start the tunnel **after** seeding succeeds).
 
-Create an untracked `deploy/.env.staging` file (mode `0600`) with these staging-only values — never commit it, and quote any value containing spaces or parentheses (such as `NAMBOX_TENANT_NAME="NamBox Staging (Synthetic)"`) if you `source` it in bash:
+Create an untracked `deploy/.env.staging` file (mode `0600`) with these staging-only values — never commit it, and quote any value containing spaces or special characters (avoid unescaped `$`, which Docker Compose interpolates in `--env-file`, and quote values with spaces/parentheses such as passwords or `STAGING_DATABASE_URL` if you `source` the file in bash):
 
 ```dotenv
 STAGING_POSTGRES_DB=nambox_staging
 STAGING_POSTGRES_USER=postgres
 STAGING_POSTGRES_PASSWORD=<strong-staging-pg-password>
+# Percent-encode reserved URI characters (@ : / ? # % +) in URL passwords; keep NAMBOX_APP_PASSWORD raw in step 2.
 STAGING_DATABASE_URL=postgres://nambox_app:<strong-staging-app-password>@postgres_staging:5432/nambox_staging
 STAGING_NAMBOX_SECRET_KEYS=1:<base64-32-byte-staging-key>
 # Optional overrides (defaults shown):
@@ -99,9 +100,12 @@ STAGING_NAMBOX_TENANT_ID=0190e000-0000-7000-8000-000000000001
 STAGING_NAMBOX_RP_ID=staging.nambox.example.test
 STAGING_NAMBOX_EXPECTED_ORIGIN=https://staging.nambox.example.test
 STAGING_NAMBOX_BOOTSTRAP_TOKEN=<one-time-staging-bootstrap-token>
+# If you change NAMBOX_STAGING_PORT, also update the named Zero Trust tunnel route to http://nambox_staging:<port>.
 NAMBOX_STAGING_PORT=3001
-# Optional (only used with --profile tunnel; named Zero Trust tunnels route to http://nambox_staging:3001 in Cloudflare Zero Trust):
+# Optional (only used with --profile tunnel; named Zero Trust tunnels route to http://nambox_staging:3001 by default in Cloudflare Zero Trust):
 STAGING_CLOUDFLARE_TUNNEL_TOKEN=<staging-tunnel-token>
+# Optional quick-tunnel target (unused for token-authenticated named `tunnel run`):
+STAGING_CLOUDFLARE_TUNNEL_TARGET=http://nambox_staging:3001
 ```
 
 > `docker compose ps` may still show `3000/tcp` from the shared `deploy/Dockerfile` `EXPOSE 3000` line even though staging listens on `PORT: 3001` — this is cosmetic only, and no host ports are published.
@@ -111,20 +115,31 @@ STAGING_CLOUDFLARE_TUNNEL_TOKEN=<staging-tunnel-token>
 docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --wait postgres_staging
 # 2. Bootstrap roles, migrations, and the staging tenant inside the staging network.
 #    These vars are NOT mapped into nambox_staging.environment in compose.staging.yml,
-#    so pass them explicitly via -e from your shell environment (never commit or echo them).
-POSTGRES_DB=nambox_staging \
-POSTGRES_ADMIN_URL="postgres://postgres:<strong-staging-pg-password>@postgres_staging:5432/nambox_staging" \
-NAMBOX_MIGRATE_PASSWORD="<strong-staging-migrate-password>" \
-NAMBOX_APP_PASSWORD="<strong-staging-app-password>" \
-NAMBOX_VERIFY_PASSWORD="<strong-staging-verify-password>" \
-NAMBOX_PURGE_PASSWORD="<strong-staging-purge-password>" \
-NAMBOX_TENANT_ID="${STAGING_NAMBOX_TENANT_ID:-0190e000-0000-7000-8000-000000000001}" \
-NAMBOX_TENANT_NAME="NamBox Staging (Synthetic)" \
+#    so pass them explicitly via -e (never commit or echo them).
+#    Do NOT pass -e NAMBOX_TENANT_ID — let bootstrap inherit Compose's mapping from deploy/.env.staging
+#    so bootstrap, server, and seed-staging.js always use the exact same tenant UUID.
+#    Read passwords silently (avoids ~/.bash_history and shell expansion of $, `, \, !).
+#    Match POSTGRES_DB / POSTGRES_ADMIN_URL user & db to STAGING_POSTGRES_DB / STAGING_POSTGRES_USER
+#    if overridden in deploy/.env.staging. Percent-encode reserved URI characters in POSTGRES_ADMIN_URL,
+#    and pass the raw (unencoded) password matching STAGING_DATABASE_URL in NAMBOX_APP_PASSWORD.
+read -r -p "STAGING_POSTGRES_DB [nambox_staging]: " POSTGRES_DB; POSTGRES_DB="${POSTGRES_DB:-nambox_staging}"
+read -rsp "POSTGRES_ADMIN_URL (match STAGING_POSTGRES_USER/DB; percent-encode URI chars): " POSTGRES_ADMIN_URL; echo
+read -rsp "NAMBOX_MIGRATE_PASSWORD (raw): " NAMBOX_MIGRATE_PASSWORD; echo
+read -rsp "NAMBOX_APP_PASSWORD (raw, matching decoded STAGING_DATABASE_URL): " NAMBOX_APP_PASSWORD; echo
+read -rsp "NAMBOX_VERIFY_PASSWORD (raw): " NAMBOX_VERIFY_PASSWORD; echo
+read -rsp "NAMBOX_PURGE_PASSWORD (raw): " NAMBOX_PURGE_PASSWORD; echo
+POSTGRES_DB="$POSTGRES_DB" \
+POSTGRES_ADMIN_URL="$POSTGRES_ADMIN_URL" \
+NAMBOX_MIGRATE_PASSWORD="$NAMBOX_MIGRATE_PASSWORD" \
+NAMBOX_APP_PASSWORD="$NAMBOX_APP_PASSWORD" \
+NAMBOX_VERIFY_PASSWORD="$NAMBOX_VERIFY_PASSWORD" \
+NAMBOX_PURGE_PASSWORD="$NAMBOX_PURGE_PASSWORD" \
+NAMBOX_TENANT_NAME='NamBox Staging (Synthetic)' \
   docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml run --rm --no-deps --build \
     -e POSTGRES_DB -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
-    -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_ID \
-    -e NAMBOX_TENANT_NAME \
+    -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_NAME \
     nambox_staging node server/dist/server/src/db/bootstrap.js
+unset POSTGRES_ADMIN_URL NAMBOX_MIGRATE_PASSWORD NAMBOX_APP_PASSWORD NAMBOX_VERIFY_PASSWORD NAMBOX_PURGE_PASSWORD
 # 3. Start the staging server, wait until healthy, and seed 1,000 synthetic @example.test emails.
 docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --wait nambox_staging \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml exec -T nambox_staging \

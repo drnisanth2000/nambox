@@ -77,8 +77,8 @@ services:
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${STAGING_CLOUDFLARE_TUNNEL_TOKEN:-}
-      # Quick tunnels only; named Zero Trust tunnels configure http://nambox_staging:3001 in Cloudflare Zero Trust.
-      TUNNEL_URL: ${STAGING_CLOUDFLARE_TUNNEL_TARGET:-http://nambox_staging:3001}
+      # Unused for token-authenticated named `tunnel run`; quick tunnels require overriding `command:` (without `run` or `TUNNEL_TOKEN`).
+      TUNNEL_URL: ${STAGING_CLOUDFLARE_TUNNEL_TARGET:-http://nambox_staging:${NAMBOX_STAGING_PORT:-3001}}
     networks:
       - nambox_staging_edge
     deploy:

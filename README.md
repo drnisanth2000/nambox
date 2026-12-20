@@ -32,7 +32,7 @@ python3 -m pip install -r presidio/requirements.txt
 Then run the local checks:
 
 ```sh
-npm --prefix server run typecheck && npm --prefix server test && npm --prefix server run build
+npm --prefix server run typecheck && npm --prefix server test && npm --prefix server run build   # tests require a running Docker-compatible container runtime
 npm --prefix web run typecheck && npm --prefix web test && npm --prefix web run build
 npm --prefix web run test:e2e   # optional: requires Playwright Chromium installed
 npm --prefix mac test

@@ -200,12 +200,12 @@ NAMBOX_SECRET_KEYS=unused-for-postgres \
 Run the idempotent one-shot database bootstrap (creates `nambox_migrate`, `nambox_app`, `nambox_verify`, and `nambox_purge` with `NOBYPASSRLS`, applies all Drizzle migrations, and initializes the owner tenant + registry; optionally pass `NAMBOX_TENANT_NAME`, defaulting to `"Owner"`). Pass `NAMBOX_SECRET_KEYS=unused-for-bootstrap` (so Compose interpolation in `deploy/compose.yml` does not require Vault yet; `bootstrap.ts` never reads it), pass `-e POSTGRES_DB` explicitly (otherwise `bootstrap.ts` falls back to `'nambox'`), and **omit** `-e NAMBOX_TENANT_ID` so Compose inherits `NAMBOX_TENANT_ID` from `deploy/.env`. Read passwords silently to avoid `~/.bash_history` and shell expansion, percent-encode reserved URI characters in `POSTGRES_ADMIN_URL`, and keep `NAMBOX_*_PASSWORD` raw (matching the decoded `DATABASE_URL` password):
 
 ```bash
-read -r -p "POSTGRES_DB [nambox]: " POSTGRES_DB; POSTGRES_DB="${POSTGRES_DB:-nambox}"
-read -rsp "POSTGRES_ADMIN_URL (match POSTGRES_USER/DB; percent-encode URI chars): " POSTGRES_ADMIN_URL; echo
-read -rsp "NAMBOX_MIGRATE_PASSWORD (raw): " NAMBOX_MIGRATE_PASSWORD; echo
-read -rsp "NAMBOX_APP_PASSWORD (raw, matching decoded DATABASE_URL): " NAMBOX_APP_PASSWORD; echo
-read -rsp "NAMBOX_VERIFY_PASSWORD (raw): " NAMBOX_VERIFY_PASSWORD; echo
-read -rsp "NAMBOX_PURGE_PASSWORD (raw): " NAMBOX_PURGE_PASSWORD; echo
+IFS= read -r -p "POSTGRES_DB (must match deploy/.env) [nambox]: " POSTGRES_DB; POSTGRES_DB="${POSTGRES_DB:-nambox}"
+IFS= read -rsp "POSTGRES_ADMIN_URL (match POSTGRES_USER/DB; percent-encode URI chars): " POSTGRES_ADMIN_URL; echo
+IFS= read -rsp "NAMBOX_MIGRATE_PASSWORD (raw): " NAMBOX_MIGRATE_PASSWORD; echo
+IFS= read -rsp "NAMBOX_APP_PASSWORD (raw, matching decoded DATABASE_URL): " NAMBOX_APP_PASSWORD; echo
+IFS= read -rsp "NAMBOX_VERIFY_PASSWORD (raw): " NAMBOX_VERIFY_PASSWORD; echo
+IFS= read -rsp "NAMBOX_PURGE_PASSWORD (raw): " NAMBOX_PURGE_PASSWORD; echo
 NAMBOX_SECRET_KEYS=unused-for-bootstrap \
 POSTGRES_DB="$POSTGRES_DB" \
 POSTGRES_ADMIN_URL="$POSTGRES_ADMIN_URL" \
@@ -213,7 +213,7 @@ NAMBOX_MIGRATE_PASSWORD="$NAMBOX_MIGRATE_PASSWORD" \
 NAMBOX_APP_PASSWORD="$NAMBOX_APP_PASSWORD" \
 NAMBOX_VERIFY_PASSWORD="$NAMBOX_VERIFY_PASSWORD" \
 NAMBOX_PURGE_PASSWORD="$NAMBOX_PURGE_PASSWORD" \
-NAMBOX_TENANT_NAME='Owner' \
+NAMBOX_TENANT_NAME="${NAMBOX_TENANT_NAME:-Owner}" \
   docker compose -f deploy/compose.yml run --rm --no-deps \
     -e POSTGRES_DB -e POSTGRES_ADMIN_URL -e NAMBOX_MIGRATE_PASSWORD -e NAMBOX_APP_PASSWORD \
     -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_NAME \

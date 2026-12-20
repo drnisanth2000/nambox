@@ -13,7 +13,8 @@ import { API_METHODS } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { DecodeMismatchService } from '../ai/decode/mismatches.js';
 import {
-  AuthError, buildSessionCookie, clearSessionCookie, readSessionCookie, type AuthService, type AuthSession,
+  AuthError, buildSessionCookie, clearSessionCookie, mountPasswordAuthRoutes,
+  PUBLIC_PASSWORD_AUTH_SUFFIXES, readSessionCookie, type AuthService, type AuthSession,
 } from '../auth/index.js';
 import type { RelationType } from '../db/records.js';
 import {
@@ -188,6 +189,7 @@ const PUBLIC_AUTH_SUFFIXES = new Set([
   '/auth/register/verify',
   '/auth/login/options',
   '/auth/login/verify',
+  ...PUBLIC_PASSWORD_AUTH_SUFFIXES,
 ]);
 
 function normalizeApiPath(path: string): string {
@@ -786,6 +788,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
     return c.json({ ok: true });
+  });
+
+  mountPasswordAuthRoutes(api, deps.auth, {
+    secureCookies,
+    readJsonObject,
+    notBuiltResponse,
   });
 
   api.get('/devices', async (c) => {

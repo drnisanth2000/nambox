@@ -57,11 +57,10 @@ export function assertSafeRootDir(rootDir) {
   if (typeof rootDir !== 'string' || rootDir.trim().length === 0 || CONTROL_OR_NULL.test(rootDir)) {
     throw new Error('Helper runtime requires a non-empty absolute rootDir');
   }
-  const trimmed = rootDir.trim();
-  if (!path.isAbsolute(trimmed)) {
+  if (!path.isAbsolute(rootDir)) {
     throw new Error('Helper runtime requires an absolute rootDir');
   }
-  const resolved = path.resolve(trimmed);
+  const resolved = path.resolve(rootDir);
   checkPathSegments(resolved);
   const realResolved = resolveDeepestExistingRealpath(resolved);
   checkPathSegments(realResolved);

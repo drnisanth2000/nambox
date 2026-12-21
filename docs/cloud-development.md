@@ -77,6 +77,13 @@ CodeRabbit reviews each pull request once.
 6. **Take turns.** When several pull requests wait, the oldest ready one is
    reviewed first. The owner merges only after its review is handled.
 
+For the full standing workflow — mandatory v2 adversarial review (including
+docs-only PRs), re-review after Major/Critical fixes, `git merge-tree
+--write-tree` dry-runs, parallel `git worktree` builds, the explicit
+owner-approved `gh pr merge` carve-out, 12-hour AM/PM IST timestamps in owner
+updates, and pinned `full-project-sync` — see `AGENTS.md` (`## Workflow:
+milestone, branch, review`, Steps 5–8), which is the single source of truth.
+
 Paying per review (about $1 per 25 files) stays an option if waiting slows the
 build (233).
 

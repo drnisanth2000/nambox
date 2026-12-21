@@ -17,7 +17,9 @@ a browser profile or any credential.
 
 - Every task starts from a written contract: outcome, files in scope, what
   must not change, how to check it, and when to stop.
-- One task, one branch, one pull request. The owner merges.
+- One task, one branch, one pull request. Only the owner merges (or an agent
+  runs `gh pr merge` only after explicit owner approval per `AGENTS.md` Step 7
+  and Decision 249).
 - Branch protection on `main`: pull request required, no force-push.
 - Secrets, if ever needed for CI, live in GitHub Actions secrets, never in
   the repository.
@@ -27,16 +29,18 @@ a browser profile or any credential.
   vertical Goal-Block issues in the **`V2 Core`** Milestone linked via
   `Closes #N` (skipping manual GitHub Projects v2 board dragging). Every Draft
   PR runs synthetic seed data + Playwright Desktop/Tablet/Phone viewport E2E
-  checks (no local preview workflow). Cloud agents never deploy directly to
-  the Oracle VM: stop and obtain owner authorization (or hand the owner the
-  1-command staging step) so the isolated `staging` container is verified by
-  the owner before marking Ready.
+  checks (no local preview workflow; docs-only PRs skip E2E/staging per
+  `AGENTS.md` Step 4). Cloud agents never deploy directly to the Oracle VM:
+  stop and obtain owner authorization (or hand the owner the 1-command staging
+  step) so the isolated `staging` container is verified by the owner before
+  marking Ready.
 
 ## AI reviewers on every pull request
 
 Every pull request gets several independent reviews. Their comments are
-advice: the builder answers each one, and only the owner merges. Review rules
-for all of them are in `AGENTS.md` under "Review guidelines".
+advice: the builder answers each one, and only the owner merges (Decision 249
+carve-out in `AGENTS.md` Step 7). Review rules for all of them are in
+`AGENTS.md` under "Review guidelines".
 
 | Reviewer | When it runs | Config in this repo | Owner sets up once |
 |---|---|---|---|
@@ -58,12 +62,13 @@ CodeRabbit reviews each pull request once.
 1. **Build in draft.** Open every pull request as a draft. CodeRabbit skips
    drafts, so pushes while building cost nothing.
 2. **Free checks first.** Tests, types, build, and Playwright viewport E2E
-   pass (plus Oracle VM `staging` preview for V2 Goal Blocks, `V2-23`); then
-   the builder's own review (adversarial subagent or `/code-review`), Qodo
-   (`/review`), Codex, and Gemini (`/gemini review`). On the owner's Mac the
-   CodeRabbit CLI (`coderabbit review`) or VS Code extension may run too; it is
-   not used in cloud sessions, because its key would have to live inside the
-   session.
+   pass (skip E2E and Oracle VM `staging` preview for docs-only PRs per
+   `AGENTS.md` Step 4); then the mandatory v2 3-Pass + Reflexion adversarial
+   review (`.agents/agents/nambox-adversarial-reviewer/agent.md`, on **every**
+   PR including tiny docs-only PRs), Qodo (`/review`), Codex, and Gemini
+   (`/gemini review`). On the owner's Mac the CodeRabbit CLI
+   (`coderabbit review`) or VS Code extension may run too; it is not used in
+   cloud sessions, because its key would have to live inside the session.
 3. **Batch the tiny ones.** Tiny, related tickets (decision records, short
    notes, small doc fixes) share one pull request that closes each issue.
    Larger work stays one Goal Block / ticket per pull request.
@@ -72,17 +77,22 @@ CodeRabbit reviews each pull request once.
    automatically. If CodeRabbit does not review because of its rate limit,
    comment `@coderabbitai review` when capacity returns.
 5. **Fixes in one push.** Answer every comment and push all fixes together.
-   Ask `@coderabbitai review` again only after a Major or Critical finding;
-   for smaller ones, the builder's review or Qodo/Codex checks the fix.
+   After fixing any Major or Critical finding, re-run adversarial review (in
+   draft or Ready); ask `@coderabbitai review` again **only** if the PR is
+   already **Ready** (post-CodeRabbit review), once its hourly slot opens, and
+   with no older Ready PR waiting.
 6. **Take turns.** When several pull requests wait, the oldest ready one is
-   reviewed first. The owner merges only after its review is handled.
+   reviewed first. Once Ready, CI green, required reviews/re-reviews clean
+   (not merely rate-limited), staging verified where required, and zero threads
+   unresolved, offer the one-click merge option (`AGENTS.md` Step 7 / Decision
+   249; never self-merge).
 
-For the full standing workflow — mandatory v2 adversarial review (including
-docs-only PRs), re-review after Major/Critical fixes, `git merge-tree
---write-tree` dry-runs, parallel `git worktree` builds, the explicit
-owner-approved `gh pr merge` carve-out, 12-hour AM/PM IST timestamps in owner
-updates, and pinned `full-project-sync` — see `AGENTS.md` (`## Workflow:
-milestone, branch, review`, Steps 5–8), which is the single source of truth.
+For the full standing workflow — docs-only gate, mandatory v2 adversarial
+review, `git merge-tree --write-tree` dry-runs, parallel `git worktree` builds,
+the explicit owner-approved `gh pr merge` carve-out, 12-hour AM/PM IST
+timestamps in owner updates, and pinned `full-project-sync` — see `AGENTS.md`
+(`## Workflow: milestone, branch, review`, Steps 4–8), which is the single
+source of truth.
 
 Paying per review (about $1 per 25 files) stays an option if waiting slows the
 build (233).

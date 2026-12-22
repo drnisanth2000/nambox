@@ -22,6 +22,7 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
 const CONTROL_OR_NULL_GLOBAL = /[\u0000-\u001f\u007f]/g;
 const INVISIBLE_FORMAT = /\p{Cf}/gu;
+const INVISIBLE_FORMAT_TEST = /\p{Cf}/u;
 const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)[\s.]*$/iu;
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const ILLEGAL_FILENAME_CHARS = /[<>:"/\\|?*]+/g;
@@ -127,14 +128,17 @@ export function isBlockedFilingPath(rawPath: string): boolean {
   if (!cleaned || CONTROL_OR_NULL.test(cleaned)) return true;
 
   const normalized = cleaned.replaceAll('\\', '/');
+  // Reject absolute POSIX/UNC/root-relative paths explicitly instead of silently stripping '/'.
+  if (normalized.startsWith('/')) return true;
+
   const rawSegments = normalized.split('/');
   let meaningful = 0;
 
   for (let i = 0; i < rawSegments.length; i += 1) {
     const seg = rawSegments[i]!.trim();
     if (!seg) continue;
-    // Reject tilde and Windows drive-letter prefixes outright for relative filing paths.
-    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) return true;
+    // Reject tilde and Windows drive-letter prefixes outright (even after leading slashes/spaces).
+    if (meaningful === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) return true;
     meaningful += 1;
     if (seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg)) return true;
     if (seg.includes(':')) return true;
@@ -143,11 +147,11 @@ export function isBlockedFilingPath(rawPath: string): boolean {
   return meaningful === 0;
 }
 
-/** Validates and normalizes a folder path into clean forward-slash segments. */
+/** Validates and normalizes a relative folder path into clean forward-slash segments. */
 export function assertAllowedFilingPath(rawPath: string): string {
   if (isBlockedFilingPath(rawPath)) {
     throw new FilingPathError(
-      'Downloads, Desktop, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders.',
+      'Downloads, Desktop, absolute paths, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders. Use a relative subfolder inside your NamBox root.',
     );
   }
   const cleaned = rawPath
@@ -155,12 +159,17 @@ export function assertAllowedFilingPath(rawPath: string): string {
     .replace(INVISIBLE_FORMAT, '')
     .trim()
     .replaceAll('\\', '/');
+  if (cleaned.startsWith('/')) {
+    throw new FilingPathError(
+      'Use a relative subfolder path inside your NamBox root (absolute paths starting with / or \\ are not allowed).',
+    );
+  }
   const rawParts = cleaned.split('/');
   const segments: string[] = [];
   for (let i = 0; i < rawParts.length; i += 1) {
     const seg = rawParts[i]!.trim();
     if (!seg) continue;
-    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) {
+    if (segments.length === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) {
       throw new FilingPathError(
         'Filing paths must be relative to the NamBox root or a validated folder without drive/tilde prefixes.',
       );
@@ -224,11 +233,9 @@ export function sanitizeDirectPdfFileName(raw: string): string {
   if (typeof raw !== 'string') {
     throw new FilingPathError('Filing filename must be text.');
   }
-  if (CONTROL_OR_NULL.test(raw) || INVISIBLE_FORMAT.test(raw)) {
+  if (CONTROL_OR_NULL.test(raw) || INVISIBLE_FORMAT_TEST.test(raw)) {
     throw new FilingPathError('Filing filename contains disallowed control or invisible characters.');
   }
-  // Reset lastIndex after .test() on global regex.
-  INVISIBLE_FORMAT.lastIndex = 0;
 
   const trimmed = raw.normalize('NFKC').trim();
   if (!trimmed) {

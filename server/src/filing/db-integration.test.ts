@@ -1,15 +1,18 @@
 // GB5 real Postgres integration test (Testcontainers):
-// 1. Proves createDbFilingStore obeys live CHECK ((outcome IS NULL) = (receipt IS NULL))
-//    and check_action_decision() write-once trigger across target='both' partial progress + finalization.
-// 2. Proves ServerApi.approveAction does NOT enqueue helper_jobs for target='gdrive',
-//    while target='mac', omitted target, and target='both' DO enqueue helper_jobs.
-// 3. Proves recordMacDestinationComplete enforces approved state, target, exact-depth path, and SHA-256.
+// 1. Proves createDbFilingStore obeys live CHECK ((outcome IS NULL) = (receipt IS NULL)),
+//    check_action_decision() write-once trigger, and audit_heads -> action_proposals lock order.
+// 2. Proves ServerApi.approveAction & DevicePairingService.enqueueApprovedJob do NOT enqueue
+//    helper_jobs for target='gdrive', while target='mac', omitted, and target='both' DO.
+// 3. Proves DevicePairingService.reportJobResult & revokeDevice on target='both' append
+//    pdf.mac_done / pdf.mac_failed without prematurely finalizing action_proposals (so Drive is never locked out).
+// 4. Proves never-purged audit_events.receipt contains ZERO raw filenames, paths, entity names, or Drive file IDs.
 import { createHash } from 'node:crypto';
 import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { systemClock } from '../../../web/src/api/clock.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
+import { DevicePairingService } from '../devices/DevicePairingService.js';
 import { ServerApi } from '../records/ServerApi.js';
 import { FakeGDriveClient } from './gdrive.js';
 import {
@@ -42,16 +45,17 @@ async function newTenant(): Promise<string> {
 const samplePdf = Buffer.from('%PDF-1.4\n%synthetic-gb5-pg-test\n', 'utf8');
 const sampleHash = createHash('sha256').update(samplePdf).digest('hex');
 
-describe('GB5 Postgres constraints & helper_jobs gating (Testcontainers)', () => {
-  it('does not enqueue helper_jobs for target=gdrive, and does enqueue for mac, omitted, and both', async () => {
+describe('GB5 Postgres constraints, helper_jobs gating & non-identifying audit receipts (Testcontainers)', () => {
+  it('blocks helper_jobs for target=gdrive across ServerApi and enqueueApprovedJob, and branches action.approve reason', async () => {
     const tenantId = await newTenant();
     const api = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
 
     const cases = [
-      { key: 'gdrive', params: { target: 'gdrive' as const }, expectJob: false },
-      { key: 'mac', params: { target: 'mac' as const }, expectJob: true },
-      { key: 'both', params: { target: 'both' as const }, expectJob: true },
-      { key: 'omitted', params: {}, expectJob: true },
+      { key: 'gdrive', params: { target: 'gdrive' as const }, expectJob: false, expectReason: 'Google Drive filing runner' },
+      { key: 'mac', params: { target: 'mac' as const }, expectJob: true, expectReason: 'Mac helper' },
+      { key: 'both', params: { target: 'both' as const }, expectJob: true, expectReason: 'Google Drive and the Mac helper' },
+      { key: 'omitted', params: {}, expectJob: true, expectReason: 'Mac helper' },
     ];
 
     for (const c of cases) {
@@ -76,10 +80,19 @@ describe('GB5 Postgres constraints & helper_jobs gating (Testcontainers)', () =>
       const jobs = await withTenant(appSql, tenantId, (tx) => tx<{ id: string }[]>`
         SELECT id FROM helper_jobs WHERE action_proposal_id = ${prop.id}::uuid`);
       expect(jobs.length, c.key).toBe(c.expectJob ? 1 : 0);
+
+      const approvalAudit = (await api.getAudit()).find(
+        (e) => e.action_proposal_id === prop.id && e.action === 'action.approve',
+      );
+      expect(approvalAudit?.reason).toContain(c.expectReason);
+
+      if (c.key === 'gdrive') {
+        await expect(devices.enqueueApprovedJob(prop.id)).rejects.toThrow(/Google Drive-only/);
+      }
     }
   });
 
-  it('persists target=both intermediate progress in audit_events and finalizes action_proposals once', async () => {
+  it('persists target=both non-identifying progress in audit_events and finalizes action_proposals once', async () => {
     const tenantId = await newTenant();
     const api = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
     const store = createDbFilingStore(appSql, tenantId, api);
@@ -152,18 +165,111 @@ describe('GB5 Postgres constraints & helper_jobs gating (Testcontainers)', () =>
     });
     expect(replay.outcome).toBe('committed');
 
-    const auditActions = await withTenant(appSql, tenantId, (tx) => tx<{ action: string }[]>`
-      SELECT action FROM audit_events
+    const auditRows = await withTenant(appSql, tenantId, (tx) => tx<{ action: string; receipt: Record<string, unknown> | null }[]>`
+      SELECT action, receipt FROM audit_events
        WHERE detail ->> 'action_proposal_id' = ${proposed.id}
        ORDER BY seq`);
-    expect(auditActions.map((r) => r.action)).toContain('pdf.filed_gdrive');
-    expect(auditActions.map((r) => r.action)).toContain('pdf.mac_queued');
-    expect(auditActions.map((r) => r.action)).toContain('pdf.filed_both');
+    expect(auditRows.map((r) => r.action)).toContain('pdf.filed_gdrive');
+    expect(auditRows.map((r) => r.action)).toContain('pdf.mac_queued');
+    expect(auditRows.map((r) => r.action)).toContain('pdf.filed_both');
 
-    // ServerApi.getAudit() projects detail.action_proposal_id directly as action_proposal_id.
+    // Never-purged audit_events.receipt MUST NOT contain raw filenames, paths, entity names, or Drive file IDs.
+    for (const row of auditRows) {
+      if (!row.receipt) continue;
+      const serialized = JSON.stringify(row.receipt);
+      expect(serialized).not.toContain('Horizon');
+      expect(serialized).not.toContain('PG-1');
+      expect(serialized).not.toContain('.pdf');
+      expect(serialized).not.toContain('gdrive-file-');
+      expect(row.receipt).not.toHaveProperty('mac_path');
+      expect(row.receipt).not.toHaveProperty('gdrive_folder_path');
+      expect(row.receipt).not.toHaveProperty('gdrive_file_id');
+    }
+
     const apiAudit = (await api.getAudit()).filter((e) => e.action_proposal_id === proposed.id);
     expect(apiAudit.map((e) => e.action)).toContain('pdf.filed_gdrive');
     expect(apiAudit.map((e) => e.action)).toContain('pdf.mac_queued');
     expect(apiAudit.map((e) => e.action)).toContain('pdf.filed_both');
+  });
+
+  it('target=both Mac finishing first via reportJobResult does not lock out Drive, and revokeDevice leaves target=both open', async () => {
+    const tenantId = await newTenant();
+    const api = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+    const store = createDbFilingStore(appSql, tenantId, api);
+    const gdrive = new FakeGDriveClient('NamBox');
+
+    const pairCode = await devices.createPairingCode({ deviceName: 'Clinic Mac' });
+    const paired = await devices.exchangePairingCode({ code: pairCode.code });
+
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-mac-first',
+      attachmentName: 'bill.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-02',
+      entity: 'Metro',
+      docType: 'Bill',
+      shortRef: 'M-1',
+      idempotencyKey: 'gb5-mac-first-1',
+    });
+    await api.approveAction(proposed.id, proposed.action_hash, 'gb5-mac-first-approve');
+
+    const claimed = await devices.claimNextJob(paired.device.id, ['pdf.file']);
+    expect(claimed?.action_proposal_id).toBe(proposed.id);
+
+    // Mac completes FIRST while Drive is still pending -> action_proposals.outcome MUST remain NULL!
+    await devices.reportJobResult(paired.device.id, claimed!.id, {
+      ok: true,
+      claim_id: claimed!.claim_id!,
+      receipt: {
+        saved: true,
+        path: 'Clinic/FY2026-27/Invoices & Receipts/2026-04-02 Metro Bill M-1.pdf',
+        sha256: sampleHash,
+        size_bytes: samplePdf.byteLength,
+      },
+    });
+    const afterMac = await store.getActionProposal(proposed.id);
+    expect(afterMac?.outcome).toBeNull();
+
+    // Drive runs SECOND -> skips Mac and finalizes cleanly as pdf.filed_both!
+    const finalOut = await executeApprovedFiling(
+      {
+        store,
+        gdrive,
+        fetchPdfBytes: async () => Buffer.from(samplePdf),
+        enqueueMacFiling: async () => {
+          throw new Error('must not re-enqueue Mac once mac_done');
+        },
+      },
+      proposed.id,
+    );
+    expect(finalOut.skippedMac).toBe(true);
+    expect(finalOut.proposal.outcome).toBe('committed');
+    expect(finalOut.receipt.destinations).toEqual({ gdrive: 'done', mac: 'done' });
+
+    // Revoking a target device with a queued target='both' job leaves action_proposals.outcome NULL!
+    const second = await proposeUnifiedFiling(store, {
+      mailId: 'mail-revoke-both',
+      attachmentName: 'bill2.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-03',
+      entity: 'Metro',
+      docType: 'Bill',
+      shortRef: 'M-2',
+      idempotencyKey: 'gb5-revoke-both-1',
+    });
+    await api.approveAction(second.id, second.action_hash, 'gb5-revoke-both-approve');
+    await withTenant(appSql, tenantId, (tx) => tx`
+      UPDATE helper_jobs SET target_device_id = ${paired.device.id}::uuid
+       WHERE action_proposal_id = ${second.id}::uuid`);
+    await devices.revokeDevice(paired.device.id, 'gb5-revoke-dev-1');
+    const afterRevoke = await store.getActionProposal(second.id);
+    expect(afterRevoke?.outcome).toBeNull();
   });
 });

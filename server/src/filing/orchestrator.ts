@@ -2,11 +2,14 @@
 // - All writes require an approved §11 `pdf.file` action proposal and kill switch OFF.
 // - No server-side qpdf: Mac unlocking stays strictly on the Mac helper (GB1).
 // - Zero DB schema migrations: intermediate multi-step progress (e.g. `gdrive: 'done', mac: 'pending'`)
-//   is appended to canonical `audit_events` (`action_proposal_id`, `receipt`) while leaving
-//   `action_proposals.outcome` and `action_proposals.receipt` BOTH NULL (obeying
+//   is appended to canonical `audit_events` (`detail.action_proposal_id`, non-identifying `receipt`)
+//   while leaving `action_proposals.outcome` and `action_proposals.receipt` BOTH NULL (obeying
 //   `CHECK ((outcome IS NULL) = (receipt IS NULL))` and the write-once `check_action_decision()` trigger).
 //   `action_proposals` is finalized ONLY once ALL requested destinations are done (or hard terminal failure).
-// - Deduplicates concurrent executions per `proposal.id` and locks the row on finalize.
+// - Lock ordering: `audit_heads` FIRST, then `action_proposals FOR UPDATE` (matches ServerApi & DevicePairingService).
+// - Never-purged `audit_events.receipt` stores ONLY non-identifying structured metadata (no raw filenames,
+//   `mac_path`, `gdrive_folder_path`, entity/doc names, or `gdrive_file_id`).
+// - Deduplicates concurrent executions per `proposal.id`.
 // - Stores ONLY structured error codes in audit receipts (never raw `err.message`).
 // - Always wipes in-flight PDF byte buffers via `.fill(0)` in `finally`.
 import type { Sql } from 'postgres';
@@ -30,6 +33,8 @@ export type FilingAuditAction =
   | 'pdf.filed_mac'
   | 'pdf.filed_both'
   | 'pdf.mac_queued'
+  | 'pdf.mac_done'
+  | 'pdf.mac_failed'
   | 'pdf.filing_failed';
 
 export type FilingErrorCode =
@@ -49,8 +54,26 @@ export interface UnifiedFilingReceipt {
   sha256?: string;
   size_bytes?: number;
   filed_at?: string;
+  has_gdrive_file_id?: boolean;
+  has_mac_path?: boolean;
   destinations: Partial<Record<'gdrive' | 'mac', DestinationStatus>>;
   error_code?: FilingErrorCode | null;
+}
+
+/**
+ * Strips all erasable/identifying fields (raw filenames, paths, Drive file IDs)
+ * before writing to never-purged `audit_events.receipt`.
+ */
+export function toNonIdentifyingAuditReceipt(receipt: UnifiedFilingReceipt): Record<string, unknown> {
+  return {
+    target: receipt.target,
+    destinations: { ...receipt.destinations },
+    has_gdrive_file_id: receipt.has_gdrive_file_id === true || Boolean(receipt.gdrive_file_id),
+    has_mac_path: receipt.has_mac_path === true || Boolean(receipt.mac_path),
+    ...(receipt.sha256 ? { sha256: receipt.sha256 } : {}),
+    ...(receipt.size_bytes !== undefined ? { size_bytes: receipt.size_bytes } : {}),
+    ...(receipt.error_code !== undefined ? { error_code: receipt.error_code } : {}),
+  };
 }
 
 export interface FilingProposalStore {
@@ -60,7 +83,7 @@ export interface FilingProposalStore {
   /** Reads latest intermediate filing progress receipt from canonical `audit_events` (or `proposal.receipt` if finalized). */
   getLatestProgress(proposalId: string): Promise<UnifiedFilingReceipt | null>;
   /**
-   * Appends intermediate progress strictly to canonical `audit_events`.
+   * Appends intermediate progress strictly to canonical `audit_events` (non-identifying metadata only).
    * Leaves `action_proposals.outcome` and `action_proposals.receipt` NULL to obey
    * `CHECK ((outcome IS NULL) = (receipt IS NULL))` and the write-once trigger.
    */
@@ -74,7 +97,7 @@ export interface FilingProposalStore {
   }): Promise<void>;
   /**
    * Finalizes the canonical `action_proposals` row ONCE (`WHERE outcome IS NULL`)
-   * with both non-null `outcome` and non-null `receipt`, plus its final `audit_events` row.
+   * with both non-null `outcome` and non-null `receipt`, plus its final non-identifying `audit_events` row.
    */
   finalizeActionOutcome(opts: {
     proposalId: string;
@@ -92,6 +115,8 @@ const FILING_PROGRESS_ACTIONS = [
   'pdf.filed_mac',
   'pdf.filed_both',
   'pdf.mac_queued',
+  'pdf.mac_done',
+  'pdf.mac_failed',
   'pdf.filing_failed',
 ] as const;
 
@@ -164,6 +189,7 @@ export function createDbFilingStore(sql: Sql, tenantId: string, api: ServerApi):
       });
     },
     async recordProgressEvent(opts): Promise<void> {
+      const safeAuditReceipt = toNonIdentifyingAuditReceipt(opts.receipt);
       await withTenant(sql, tenantId, async (tx) => {
         await appendAuditEvent(tx, tenantId, {
           actorId: null,
@@ -179,13 +205,16 @@ export function createDbFilingStore(sql: Sql, tenantId: string, api: ServerApi):
             action_proposal_id: opts.proposalId,
             target: opts.receipt.target,
           },
-          receipt: opts.receipt as unknown as Json,
+          receipt: safeAuditReceipt as Json,
         });
       });
     },
     async finalizeActionOutcome(opts): Promise<ActionProposal> {
+      const safeAuditReceipt = toNonIdentifyingAuditReceipt(opts.receipt);
       return withTenant(sql, tenantId, async (tx) => {
-        // Lock the row first so concurrent finalizers serialize cleanly on the write-once trigger.
+        // Lock audit_heads BEFORE action_proposals to match ServerApi and DevicePairingService (prevents 40P01).
+        await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${tenantId} FOR UPDATE`;
+
         const [locked] = await tx<ActionRow[]>`
           SELECT * FROM action_proposals
            WHERE id = ${opts.proposalId}::uuid
@@ -222,7 +251,7 @@ export function createDbFilingStore(sql: Sql, tenantId: string, api: ServerApi):
             action_proposal_id: updated.id,
             target: opts.receipt.target,
           },
-          receipt: opts.receipt as unknown as Json,
+          receipt: safeAuditReceipt as Json,
         });
         return rowToProposal(updated);
       });
@@ -247,7 +276,7 @@ export interface ProposeUnifiedFilingInput {
   extension?: string;
   /** Direct folder override; still strictly checked against Downloads/Desktop blocklist. */
   folder?: string;
-  /** Direct filename override (strictly validated: non-hidden .pdf, no UUIDs/controls/reserved names, <= 255 UTF-8 bytes). */
+  /** Direct filename override (strictly validated: YYYY-MM-DD prefix, non-hidden .pdf, no UUIDs/controls/reserved names, <= 255 UTF-8 bytes). */
   fileName?: string | null;
   passwordProtected?: boolean;
   rationale?: string;
@@ -262,6 +291,11 @@ function assertValidTarget(target: unknown): FilingTarget {
     throw new FilingPathError('Filing target must be one of "gdrive", "mac", or "both".');
   }
   return target as FilingTarget;
+}
+
+function resolveProposalTarget(rawTarget: unknown): FilingTarget {
+  if (rawTarget === undefined || rawTarget === null) return 'mac';
+  return assertValidTarget(rawTarget);
 }
 
 /**
@@ -405,6 +439,8 @@ export interface ExecuteFilingDeps {
   store: FilingProposalStore;
   gdrive?: GDriveClient;
   fetchPdfBytes?: (proposal: ActionProposal) => Promise<Buffer>;
+  /** Required for password-protected `target: 'both'` after Mac unlock (never reuses encrypted Gmail bytes). */
+  fetchUnlockedPdfBytes?: (proposal: ActionProposal) => Promise<Buffer>;
   enqueueMacFiling?: (proposal: ActionProposal) => Promise<MacEnqueueOutcome>;
   now?: () => Date;
 }
@@ -449,6 +485,12 @@ function normalizeReceipt(raw: Record<string, unknown> | UnifiedFilingReceipt | 
     ...(typeof obj.sha256 === 'string' ? { sha256: obj.sha256 } : {}),
     ...(typeof obj.size_bytes === 'number' ? { size_bytes: obj.size_bytes } : {}),
     ...(typeof obj.filed_at === 'string' ? { filed_at: obj.filed_at } : {}),
+    ...(obj.has_gdrive_file_id === true || typeof obj.gdrive_file_id === 'string'
+      ? { has_gdrive_file_id: true }
+      : {}),
+    ...(obj.has_mac_path === true || typeof obj.mac_path === 'string'
+      ? { has_mac_path: true }
+      : {}),
     destinations,
     ...(typeof obj.error_code === 'string' || obj.error_code === null
       ? { error_code: obj.error_code as FilingErrorCode | null }
@@ -464,11 +506,10 @@ const inFlightExecutions = new Map<string, Promise<ExecuteFilingOutcome>>();
  * - Rejects unapproved proposals and blocks execution when kill switch is ON.
  * - Re-validates Downloads/Desktop blocklist before any write.
  * - Deduplicates concurrent calls for the same `proposalId`.
- * - Intermediate multi-step progress is appended strictly to `audit_events` (leaving
- *   `action_proposals.outcome` and `receipt` NULL until all destinations finalize).
- * - Guarantees partial-failure idempotency: if GDrive succeeded and Mac failed/is offline
- *   on a `both` filing, retrying skips GDrive upload and only retries Mac.
- * - Defers GDrive until after Mac unlock when `passwordProtected && target === 'both'`.
+ * - Intermediate multi-step progress is appended strictly to `audit_events` (non-identifying metadata only).
+ * - Guarantees partial-failure idempotency and keeps transient/401/5xx Drive failures retryable.
+ * - Defers GDrive until after Mac unlock when `passwordProtected && target === 'both'`, requiring explicit
+ *   `fetchUnlockedPdfBytes` so raw encrypted Gmail bytes are never uploaded by mistake.
  * - Zeroes in-flight PDF buffers via `.fill(0)` in `finally`.
  */
 export async function executeApprovedFiling(
@@ -509,9 +550,7 @@ async function runExecuteApprovedFiling(
 
   const rawFolder = typeof proposal.params.folder === 'string' ? proposal.params.folder : '';
   const safeFolder = assertAllowedFilingPath(rawFolder);
-  const target = typeof proposal.params.target === 'string'
-    ? assertValidTarget(proposal.params.target)
-    : 'mac';
+  const target = resolveProposalTarget(proposal.params.target);
   const expectedHash = typeof proposal.params.attachment_hash === 'string'
     ? proposal.params.attachment_hash.trim().toLowerCase()
     : '';
@@ -530,7 +569,7 @@ async function runExecuteApprovedFiling(
   let skippedGDrive = false;
   let skippedMac = false;
 
-  // Minor #10: Password-protected PDFs with target === 'both' defer GDrive until Mac finishes unlocking.
+  // Password-protected PDFs with target === 'both' defer GDrive until Mac finishes unlocking.
   const deferGDriveForMacUnlock = isPasswordProtected
     && target === 'both'
     && receipt.destinations.mac !== 'done';
@@ -542,17 +581,27 @@ async function runExecuteApprovedFiling(
     } else if (deferGDriveForMacUnlock) {
       skippedGDrive = true;
     } else {
-      if (!deps.gdrive || !deps.fetchPdfBytes) {
-        throw new Error('Google Drive filing requires both gdrive client and fetchPdfBytes.');
+      if (!deps.gdrive) {
+        throw new Error('Google Drive filing requires a configured gdrive client.');
       }
       if (isPasswordProtected && target === 'gdrive') {
         throw new Error('Password-protected PDFs must be unlocked on your Mac helper first (no server-side qpdf).');
+      }
+      const byteFetcher = isPasswordProtected
+        ? deps.fetchUnlockedPdfBytes
+        : deps.fetchPdfBytes;
+      if (!byteFetcher) {
+        throw new Error(
+          isPasswordProtected
+            ? 'Password-protected target="both" filing requires explicit fetchUnlockedPdfBytes after Mac unlock.'
+            : 'Google Drive filing requires fetchPdfBytes.',
+        );
       }
 
       let bytes: Buffer | null = null;
       let gdriveUploaded = false;
       try {
-        bytes = await deps.fetchPdfBytes(proposal);
+        bytes = await byteFetcher(proposal);
         const actualSha256 = hashPdfBytes(bytes);
         if (!isPasswordProtected && expectedHash && actualSha256 !== expectedHash) {
           throw new Error('Attachment SHA-256 hash mismatch before Google Drive upload.');
@@ -569,6 +618,7 @@ async function runExecuteApprovedFiling(
           target,
           gdrive_file_id: uploaded.fileId,
           gdrive_folder_path: uploaded.folderPath,
+          has_gdrive_file_id: true,
           sha256: uploaded.sha256,
           size_bytes: uploaded.sizeBytes,
           filed_at: receipt.filed_at ?? nowIso(),
@@ -590,7 +640,9 @@ async function runExecuteApprovedFiling(
           },
           error_code: code,
         };
-        if (target === 'gdrive') {
+        // Only seal outcome = 'failed' on terminal hash_mismatch for gdrive-only; keep transient/401/5xx retryable!
+        const isTerminalFailure = target === 'gdrive' && code === 'hash_mismatch';
+        if (isTerminalFailure) {
           currentProposal = await deps.store.finalizeActionOutcome({
             proposalId: proposal.id,
             receipt,
@@ -662,7 +714,7 @@ async function runExecuteApprovedFiling(
         receipt = {
           ...receipt,
           target,
-          ...(macOutcome.macPath ? { mac_path: macOutcome.macPath } : {}),
+          ...(macOutcome.macPath ? { mac_path: macOutcome.macPath, has_mac_path: true } : {}),
           ...(macOutcome.status === 'done' && !receipt.filed_at ? { filed_at: nowIso() } : {}),
           destinations: {
             ...receipt.destinations,
@@ -684,7 +736,7 @@ async function runExecuteApprovedFiling(
             proposalId: proposal.id,
             aboutRecordId: proposal.about_record_id,
             receipt,
-            auditAction: macOutcome.status === 'done' ? 'pdf.filed_mac' : 'pdf.mac_queued',
+            auditAction: macOutcome.status === 'done' ? 'pdf.mac_done' : 'pdf.mac_queued',
             auditOutcome: 'committed',
             reason: deferGDriveForMacUnlock ? 'password_unlock_required' : null,
           });
@@ -721,7 +773,8 @@ async function runExecuteApprovedFiling(
 
 /**
  * Marks the Mac half of a `mac` or `both` filing proposal as verified and complete,
- * enforcing approval state, target eligibility, exact-depth folder confinement, and SHA-256 verification.
+ * enforcing approval state, non-failed outcome, target eligibility, exact-depth folder
+ * confinement, and SHA-256 verification.
  * Finalizes the single canonical `action_proposals` row ONCE when all requested destinations are `'done'`.
  */
 export async function recordMacDestinationComplete(
@@ -737,10 +790,11 @@ export async function recordMacDestinationComplete(
   if (proposal.state !== 'approved') {
     throw new Error('Cannot record Mac filing completion for an unapproved action proposal.');
   }
+  if (proposal.outcome === 'failed') {
+    throw new Error('Cannot record Mac filing completion on a proposal that already failed.');
+  }
 
-  const target = typeof proposal.params.target === 'string'
-    ? assertValidTarget(proposal.params.target)
-    : 'mac';
+  const target = resolveProposalTarget(proposal.params.target);
   if (target !== 'mac' && target !== 'both') {
     throw new Error('Cannot record Mac filing completion for a Google Drive-only proposal.');
   }
@@ -776,6 +830,7 @@ export async function recordMacDestinationComplete(
     ...existing,
     target,
     mac_path: normalizedMacPath,
+    has_mac_path: true,
     sha256: existing.sha256 ?? macReceipt.sha256.toLowerCase(),
     ...(macReceipt.sizeBytes !== undefined ? { size_bytes: macReceipt.sizeBytes } : {}),
     filed_at: existing.filed_at ?? now().toISOString(),
@@ -800,7 +855,7 @@ export async function recordMacDestinationComplete(
     proposalId: proposal.id,
     aboutRecordId: proposal.about_record_id,
     receipt: nextReceipt,
-    auditAction: 'pdf.filed_mac',
+    auditAction: 'pdf.mac_done',
     auditOutcome: 'committed',
   });
   return proposal;

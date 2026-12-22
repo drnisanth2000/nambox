@@ -121,6 +121,9 @@ describe('India FY folder tree & document-date naming (GB5, V2-26, V2-29)', () =
       '~/Downloads',
       '~/desktop/bills',
       '~/Clinic/FY2026-27/General',
+      '/~/Clinic/FY2026-27/General',
+      '\\~/Clinic/FY2026-27/General',
+      '/Users/owner/Clinic/FY2026-27/General',
       '/Users/owner/Downloads',
       '/Users/owner/Desktop/Taxes',
       'C:\\Users\\owner\\Downloads',
@@ -149,7 +152,7 @@ describe('India FY folder tree & document-date naming (GB5, V2-26, V2-29)', () =
     expect(assertAllowedFilingPath('Clinic\\FY2026-27\\Tax & GST')).toBe('Clinic/FY2026-27/Tax & GST');
   });
 
-  it('validates direct PDF filenames and enforces 255-byte UTF-8 cap', async () => {
+  it('validates direct PDF filenames and enforces 255-byte UTF-8 cap (including repeated invisible-char calls)', async () => {
     const { sanitizeDirectPdfFileName, MAX_FILENAME_UTF8_BYTES } = await import('./indiaFy.js');
     expect(sanitizeDirectPdfFileName('2026-04-01 Horizon Invoice.pdf')).toBe('2026-04-01 Horizon Invoice.pdf');
     for (const bad of [
@@ -162,7 +165,8 @@ describe('India FY folder tree & document-date naming (GB5, V2-26, V2-29)', () =
       '2026-04-01.pdf',
       '0190e000-0000-7000-8000-000000000001.pdf',
       'bad\u0007name.pdf',
-      'bad\u200Bname.pdf',
+      '2026-04-01 bad\u200Bname.pdf',
+      '2026-04-01 bad\u200Bname.pdf',
       `2026-04-01 ${'é'.repeat(130)}.pdf`,
     ]) {
       expect(() => sanitizeDirectPdfFileName(bad), bad).toThrow(FilingPathError);

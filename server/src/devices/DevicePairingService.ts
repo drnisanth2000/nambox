@@ -377,16 +377,59 @@ export class DevicePairingService {
 
       // Fail any outstanding queued/claimed jobs bound specifically to this revoked device,
       // settle their parent action proposals as failed, and cascade to waiting dependents.
-      const orphanedJobs = await tx<{ id: string; action_proposal_id: string; action_type: string }[]>`
+      const orphanedJobs = await tx<{
+        id: string;
+        action_proposal_id: string;
+        action_type: string;
+        params: Record<string, unknown>;
+      }[]>`
         UPDATE helper_jobs
            SET state = 'failed',
                completed_at = ${now},
                error_message = 'Target helper device was revoked'
          WHERE target_device_id = ${id}
            AND state IN ('queued', 'claimed')
-        RETURNING id, action_proposal_id, action_type
+        RETURNING id, action_proposal_id, action_type, params
       `;
       for (const job of orphanedJobs) {
+        if (job.action_type === 'pdf.file' && job.params?.target === 'both') {
+          const [prevRow] = await tx<{ receipt: Record<string, unknown> | null }[]>`
+            SELECT receipt
+              FROM audit_events
+             WHERE detail ->> 'action_proposal_id' = ${job.action_proposal_id}
+               AND action = ANY(${['pdf.filed_gdrive', 'pdf.filed_mac', 'pdf.filed_both', 'pdf.mac_queued', 'pdf.mac_done', 'pdf.mac_failed', 'pdf.filing_failed']}::text[])
+               AND receipt IS NOT NULL
+             ORDER BY seq DESC
+             LIMIT 1
+          `;
+          const prevDest = (prevRow?.receipt?.destinations && typeof prevRow.receipt.destinations === 'object')
+            ? prevRow.receipt.destinations as Record<string, unknown>
+            : {};
+          const gdriveState = prevDest.gdrive === 'done' || prevDest.gdrive === 'failed' ? prevDest.gdrive : 'pending';
+          await appendAuditEvent(tx, this.tenantId, {
+            actorId: this.tenantId,
+            actorKind: 'system',
+            action: 'pdf.mac_failed',
+            outcome: 'failed',
+            reason: 'target_device_revoked',
+            detail: {
+              contract: true,
+              actor: 'system',
+              job_id: job.id,
+              action_proposal_id: job.action_proposal_id,
+              device_id: id,
+              action_type: job.action_type,
+              target: 'both',
+            },
+            receipt: {
+              target: 'both',
+              destinations: { gdrive: gdriveState, mac: 'failed' },
+              has_gdrive_file_id: prevRow?.receipt?.has_gdrive_file_id === true,
+              error_code: 'mac_dispatch_failed',
+            },
+          });
+          continue;
+        }
         const failReceipt = {
           provider: 'server',
           at: now.toISOString(),
@@ -470,6 +513,13 @@ export class DevicePairingService {
           422,
           'invalid_params',
           'This action type is not executed by the Mac helper',
+        );
+      }
+      if (proposal.action_type === 'pdf.file' && proposal.params?.target === 'gdrive') {
+        throw new ApiError(
+          422,
+          'invalid_params',
+          'Google Drive-only pdf.file actions are not executed by the Mac helper',
         );
       }
 
@@ -842,27 +892,116 @@ export class DevicePairingService {
                   completed_at, receipt, error_message, created_at
       `;
 
-      const parentOutcome = effectiveOk ? 'committed' : 'failed';
-      const parentReceipt = {
-        provider: 'mac_helper',
-        at: now.toISOString(),
-        job_id: jobId,
-        ok: effectiveOk,
-      };
-      await tx`
-        UPDATE action_proposals
-           SET outcome = ${parentOutcome},
-               receipt = ${JSON.stringify(parentReceipt)}::text::jsonb
-         WHERE id = ${updated!.action_proposal_id}
-           AND outcome IS NULL
-      `;
+      const isBothPdf = updated!.action_type === 'pdf.file' && updated!.params?.target === 'both';
+      let finalizedBoth = false;
+      if (isBothPdf) {
+        const [prevRow] = await tx<{ receipt: Record<string, unknown> | null }[]>`
+          SELECT receipt
+            FROM audit_events
+           WHERE detail ->> 'action_proposal_id' = ${updated!.action_proposal_id}
+             AND action = ANY(${['pdf.filed_gdrive', 'pdf.filed_mac', 'pdf.filed_both', 'pdf.mac_queued', 'pdf.mac_done', 'pdf.mac_failed', 'pdf.filing_failed']}::text[])
+             AND receipt IS NOT NULL
+           ORDER BY seq DESC
+           LIMIT 1
+        `;
+        const prevReceipt = prevRow?.receipt ?? {};
+        const prevDest = (prevReceipt.destinations && typeof prevReceipt.destinations === 'object')
+          ? prevReceipt.destinations as Record<string, unknown>
+          : {};
+        const gdriveState = prevDest.gdrive === 'done' || prevDest.gdrive === 'failed'
+          ? prevDest.gdrive
+          : 'pending';
+        const sha256 = typeof receipt?.sha256 === 'string'
+          ? receipt.sha256.toLowerCase()
+          : (typeof prevReceipt.sha256 === 'string' ? prevReceipt.sha256 : undefined);
+        const sizeBytes = typeof receipt?.size_bytes === 'number'
+          ? receipt.size_bytes
+          : (typeof prevReceipt.size_bytes === 'number' ? prevReceipt.size_bytes : undefined);
+        const hasGDriveId = prevReceipt.has_gdrive_file_id === true || typeof prevReceipt.gdrive_file_id === 'string';
+        const hasMacPath = typeof receipt?.path === 'string' && receipt.path.length > 0;
+        const progressReceipt: Record<string, unknown> = {
+          target: 'both',
+          destinations: {
+            gdrive: gdriveState,
+            mac: effectiveOk ? 'done' : 'failed',
+          },
+          has_gdrive_file_id: hasGDriveId,
+          has_mac_path: hasMacPath,
+          ...(sha256 ? { sha256 } : {}),
+          ...(sizeBytes !== undefined ? { size_bytes: sizeBytes } : {}),
+          error_code: effectiveOk ? null : 'mac_dispatch_failed',
+        };
 
-      // If this helper job failed, transitively fail any approved actions waiting on it via
-      // after_action_id so a dependent mail.delete_forever (or chained step) never executes.
-      if (!effectiveOk) {
-        await this.failWaitingDependents(tx, deviceId, updated!.action_proposal_id, now);
+        if (effectiveOk && gdriveState === 'done') {
+          finalizedBoth = true;
+          await tx`
+            UPDATE action_proposals
+               SET outcome = 'committed',
+                   receipt = ${JSON.stringify(progressReceipt)}::text::jsonb
+             WHERE id = ${updated!.action_proposal_id}
+               AND outcome IS NULL
+          `;
+          await appendAuditEvent(tx, this.tenantId, {
+            actorId: deviceId,
+            actorKind: 'system',
+            action: 'pdf.filed_both',
+            outcome: 'committed',
+            contentHash: sha256 ?? null,
+            detail: {
+              contract: true,
+              actor: 'system',
+              job_id: jobId,
+              action_proposal_id: updated!.action_proposal_id,
+              device_id: deviceId,
+              action_type: updated!.action_type,
+              target: 'both',
+            },
+            receipt: progressReceipt as never,
+          });
+        } else {
+          // Do NOT prematurely finalize action_proposals when Drive is still pending or Mac failed transiently.
+          await appendAuditEvent(tx, this.tenantId, {
+            actorId: deviceId,
+            actorKind: 'system',
+            action: effectiveOk ? 'pdf.mac_done' : 'pdf.mac_failed',
+            outcome: effectiveOk ? 'committed' : 'failed',
+            contentHash: sha256 ?? null,
+            reason: effectiveOk ? null : 'mac_dispatch_failed',
+            detail: {
+              contract: true,
+              actor: 'system',
+              job_id: jobId,
+              action_proposal_id: updated!.action_proposal_id,
+              device_id: deviceId,
+              action_type: updated!.action_type,
+              target: 'both',
+            },
+            receipt: progressReceipt as never,
+          });
+        }
       } else {
-        // If this helper job succeeded, settle approved waiting dependents:
+        const parentOutcome = effectiveOk ? 'committed' : 'failed';
+        const parentReceipt = {
+          provider: 'mac_helper',
+          at: now.toISOString(),
+          job_id: jobId,
+          ok: effectiveOk,
+        };
+        await tx`
+          UPDATE action_proposals
+             SET outcome = ${parentOutcome},
+                 receipt = ${JSON.stringify(parentReceipt)}::text::jsonb
+           WHERE id = ${updated!.action_proposal_id}
+             AND outcome IS NULL
+        `;
+      }
+
+      // If this helper job failed (and isn't a retryable target='both' partial step), transitively fail waiting dependents.
+      if (!effectiveOk && !isBothPdf) {
+        await this.failWaitingDependents(tx, deviceId, updated!.action_proposal_id, now);
+      } else if (effectiveOk && (!isBothPdf || finalizedBoth)) {
+        // If this helper job succeeded (and for target='both', both destinations are now done), settle waiting dependents:
+        // - gdrive-only pdf.file -> stay outcome = NULL for server-side Google Drive runner
         // - helper actions -> validate target_device_id and enqueue into helper_jobs
         // - mail runner / mail cleanup actions -> stay outcome = NULL for their runner
         // - other legacy/non-runner actions -> settle as committed
@@ -874,6 +1013,9 @@ export class DevicePairingService {
              AND params ->> 'after_action_id' = ${updated!.action_proposal_id}::text
         `;
         for (const dep of waiting) {
+          if (dep.action_type === 'pdf.file' && dep.params?.target === 'gdrive') {
+            continue;
+          }
           if (HELPER_ACTION_TYPES.has(dep.action_type as HelperActionType)) {
             let depTargetDeviceId: string | null = null;
             if (dep.params.device_id !== undefined) {

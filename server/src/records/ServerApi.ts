@@ -776,9 +776,13 @@ export class ServerApi implements NamBoxApi {
           contentHash: a.action_hash,
           reason: typeof a.params.after_action_id === 'string'
             ? 'approved; waits for the action it depends on'
-            : isHelperAction(a.action_type)
-              ? 'approved; the Mac helper carries it out'
-              : 'approved; the mail runner carries it out' });
+            : a.action_type === 'pdf.file' && a.params.target === 'gdrive'
+              ? 'approved; the Google Drive filing runner carries it out'
+              : a.action_type === 'pdf.file' && a.params.target === 'both'
+                ? 'approved; Google Drive and the Mac helper carry it out'
+                : isHelperAction(a.action_type)
+                  ? 'approved; the Mac helper carries it out'
+                  : 'approved; the mail runner carries it out' });
       }
       return after;
     });

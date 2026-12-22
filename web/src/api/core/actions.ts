@@ -113,7 +113,7 @@ export function isForbiddenFolder(path: string): boolean {
   for (let i = 0; i < rawSteps.length; i += 1) {
     const step = rawSteps[i]!.trim();
     if (!step) continue;
-    if (i === 0 && (step === '~' || /^[a-z]:$/i.test(step))) return true;
+    if (meaningful === 0 && (step === '~' || /^[a-z]:$/i.test(step))) return true;
     meaningful += 1;
     if (step === '..' || step === '.' || step.includes(':') || /^(?:downloads|desktop)[\s.]*$/iu.test(step)) {
       return true;

@@ -334,6 +334,101 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     });
     expect(afterMac.outcome).toBeNull();
 
+    // After Mac unlock, password-protected target='both' MUST require explicit fetchUnlockedPdfBytes.
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchPdfBytes: async () => {
+            throw new Error('must never call raw fetchPdfBytes for password-protected PDF');
+          },
+        },
+        locked.id,
+      ),
+    ).rejects.toThrow(/fetchUnlockedPdfBytes/);
+
+    const unlockedDone = await executeApprovedFiling(
+      {
+        store,
+        gdrive,
+        fetchUnlockedPdfBytes: async () => Buffer.from(samplePdf),
+      },
+      locked.id,
+    );
+    expect(unlockedDone.proposal.outcome).toBe('committed');
+    expect(gdrive.uploadCalls).toBe(1);
+
+    // Transient GDrive failure leaves target='gdrive' retryable (outcome stays NULL), while hash_mismatch seals failed.
+    const transient = await proposeUnifiedFiling(store, {
+      mailId: 'mail-transient',
+      attachmentName: 't.pdf',
+      attachmentHash: sampleHash,
+      target: 'gdrive',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-01',
+      entity: 'Apex',
+      docType: 'Invoice',
+      idempotencyKey: 'retry-1',
+    });
+    proposals.set(transient.id, { ...transient, state: 'approved' });
+    gdrive.failNextUpload = new Error('503 temporary outage');
+    await expect(
+      executeApprovedFiling({ store, gdrive, fetchPdfBytes: async () => Buffer.from(samplePdf) }, transient.id),
+    ).rejects.toThrow(/503/);
+    expect(proposals.get(transient.id)?.outcome).toBeNull();
+
+    const hashFail = await proposeUnifiedFiling(store, {
+      mailId: 'mail-hash-fail',
+      attachmentName: 'h.pdf',
+      attachmentHash: 'd'.repeat(64),
+      target: 'gdrive',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-01',
+      entity: 'Apex',
+      docType: 'Invoice',
+      idempotencyKey: 'gb5-hash-fail-1',
+    });
+    proposals.set(hashFail.id, { ...hashFail, state: 'approved' });
+    await expect(
+      executeApprovedFiling({ store, gdrive, fetchPdfBytes: async () => Buffer.from(samplePdf) }, hashFail.id),
+    ).rejects.toThrow(/hash mismatch/i);
+    expect(proposals.get(hashFail.id)?.outcome).toBe('failed');
+
+    // recordMacDestinationComplete rejects an already-failed proposal.
+    const failedMac = await proposeUnifiedFiling(store, {
+      mailId: 'mail-failed-mac',
+      attachmentName: 'm.pdf',
+      attachmentHash: sampleHash,
+      target: 'mac',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-01',
+      entity: 'Apex',
+      docType: 'Invoice',
+      idempotencyKey: 'gb5-failed-mac-1',
+    });
+    proposals.set(failedMac.id, { ...failedMac, state: 'approved', outcome: 'failed' });
+    await expect(
+      recordMacDestinationComplete(store, failedMac.id, {
+        path: 'Clinic/FY2026-27/Invoices & Receipts/2026-04-01 Apex Invoice.pdf',
+        sha256: sampleHash,
+      }),
+    ).rejects.toThrow(/already failed/);
+
+    // Non-null non-string params.target throws FilingPathError.
+    const badTarget = {
+      ...failedMac,
+      id: '0190e000-0000-7000-8000-000000009999',
+      state: 'approved' as const,
+      outcome: null,
+      params: { ...failedMac.params, target: 123 },
+    };
+    proposals.set(badTarget.id, badTarget);
+    await expect(executeApprovedFiling({ store, gdrive }, badTarget.id)).rejects.toThrow(/Filing target must be/);
+
     // Concurrent executeApprovedFiling calls for the same proposal deduplicate to 1 upload.
     const normal = await proposeUnifiedFiling(store, {
       mailId: 'mail-dedup',
@@ -349,6 +444,7 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     });
     proposals.set(normal.id, { ...normal, state: 'approved' });
 
+    const beforeDedupCalls = gdrive.uploadCalls;
     const [r1, r2] = await Promise.all([
       executeApprovedFiling(
         {
@@ -372,7 +468,7 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     ]);
     expect(r1.proposal.outcome).toBe('committed');
     expect(r2.proposal.outcome).toBe('committed');
-    expect(gdrive.uploadCalls).toBe(1);
+    expect(gdrive.uploadCalls).toBe(beforeDedupCalls + 1);
   });
 
   it('does not overwrite gdrive=done with failed if audit persistence throws after uploadPdf succeeds', async () => {

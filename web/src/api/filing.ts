@@ -74,12 +74,13 @@ export function isBlockedFilingPath(rawPath: string): boolean {
   const cleaned = rawPath.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim()
   if (!cleaned || CONTROL_OR_NULL.test(cleaned)) return true
   const normalized = cleaned.replaceAll('\\', '/')
+  if (normalized.startsWith('/')) return true
   const rawSegments = normalized.split('/')
   let meaningful = 0
   for (let i = 0; i < rawSegments.length; i += 1) {
     const seg = rawSegments[i]!.trim()
     if (!seg) continue
-    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) return true
+    if (meaningful === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) return true
     meaningful += 1
     if (seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg) || seg.includes(':')) {
       return true
@@ -141,7 +142,7 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
         folderPath: custom,
         fileName: '',
         fullPath: '',
-        error: 'Downloads, Desktop, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders.',
+        error: 'Use a relative subfolder inside your NamBox root (absolute paths, Downloads, Desktop, drive/tilde prefixes, and traversal are not allowed).',
       }
     }
   } else if (!workspace || isBlockedFilingPath(workspace)) {
@@ -154,7 +155,7 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
       fullPath: '',
       error: !workspace
         ? 'Enter a workspace name.'
-        : 'Downloads, Desktop, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders.',
+        : 'Use a relative subfolder inside your NamBox root (absolute paths, Downloads, Desktop, drive/tilde prefixes, and traversal are not allowed).',
     }
   }
 
@@ -198,7 +199,7 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
     .replace(INVISIBLE_FORMAT, '')
     .trim()
     .replaceAll('\\', '/')
-    .replace(/^\/+|\/+$/g, '')
+    .replace(/\/+$/g, '')
     .split('/')
     .map((s) => s.trim())
     .filter(Boolean)

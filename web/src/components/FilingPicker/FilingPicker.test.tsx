@@ -144,7 +144,7 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
   it('rejects tilde/drive prefixes with blocked=true and requires document date on non-password Permanent previews (5017425009, 5017424922)', async () => {
     const { buildClientFilingPreview } = await import('../../api/filing')
 
-    for (const bad of ['~/Clinic', 'C:/Clinic', 'C:\\Users\\owner\\Clinic', '/']) {
+    for (const bad of ['~/Clinic', '/~/Clinic', '\\~/Clinic', '/Users/owner/Clinic', 'C:/Clinic', 'C:\\Users\\owner\\Clinic', '/']) {
       const res = buildClientFilingPreview({
         workspace: 'Clinic',
         category: 'General',

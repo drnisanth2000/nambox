@@ -105,13 +105,21 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
  * (Mac disks ignore case), and any path with a ".." step, which could climb back into them.
  */
 export function isForbiddenFolder(path: string): boolean {
-  if (/[\u0000-\u001f\u007f]/.test(path)) return true;
+  if (typeof path !== 'string' || /[\u0000-\u001f\u007f]/.test(path)) return true;
   const cleaned = path.normalize('NFKC').replace(/\p{Cf}/gu, '').trim();
-  if (!cleaned) return true;
-  return cleaned.split(/[\\/]/).some((rawStep) => {
-    const step = rawStep.trim();
-    return step === '..' || step === '.' || /^(downloads|desktop)\.?$/i.test(step);
-  });
+  if (!cleaned || /[\u0000-\u001f\u007f]/.test(cleaned)) return true;
+  const rawSteps = cleaned.replaceAll('\\', '/').split('/');
+  let meaningful = 0;
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const step = rawSteps[i]!.trim();
+    if (!step) continue;
+    if (i === 0 && (step === '~' || /^[a-z]:$/i.test(step))) return true;
+    meaningful += 1;
+    if (step === '..' || step === '.' || step.includes(':') || /^(?:downloads|desktop)[\s.]*$/iu.test(step)) {
+      return true;
+    }
+  }
+  return meaningful === 0;
 }
 
 function invalid(message: string): ApiError {

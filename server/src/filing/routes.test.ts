@@ -182,6 +182,44 @@ describe('Filing HTTP routes (GB5)', () => {
     });
     expect(pwRes.status).toBe(422);
 
+    const nestedPwRes = await app.request('/api/v1/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'pw-2' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'locked.pdf',
+        attachment_hash: fakeHash,
+        target: 'mac',
+        workspace: 'Personal',
+        document_date: '2026-04-01',
+        meta: { pdf_pw: 'must-never-be-sent' },
+      }),
+    });
+    expect(nestedPwRes.status).toBe(422);
+
+    const badHashRes = await app.request('/api/v1/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'hash-1' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'bill.pdf',
+        attachment_hash: 'not-a-sha256-hash',
+        target: 'gdrive',
+        workspace: 'Clinic',
+        document_date: '2026-04-01',
+        entity: 'Apex',
+        doc_type: 'Bill',
+      }),
+    });
+    expect(badHashRes.status).toBe(422);
+
+    const nonStringScopeRes = await app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: ['https://www.googleapis.com/auth/drive'] }),
+    });
+    expect(nonStringScopeRes.status).toBe(422);
+
     const okRes = await app.request('/api/v1/filing/propose', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'ok-1' },
@@ -202,5 +240,16 @@ describe('Filing HTTP routes (GB5)', () => {
     expect(createdProposals).toHaveLength(1);
     expect(createdProposals[0]!.state).toBe('pending');
     expect(gdrive.uploadCalls).toBe(0); // never files directly!
+
+    // Disconnect without gdrive client reports cache_cleared: false honestly.
+    const noClientApi = new Hono();
+    mountFilingRoutes(noClientApi, {});
+    const noClientRes = await noClientApi.request('/filing/drive/disconnect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(noClientRes.status).toBe(200);
+    expect(await noClientRes.json()).toMatchObject({ ok: true, cache_cleared: false });
   });
 });

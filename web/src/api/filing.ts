@@ -23,13 +23,29 @@ export const DEFAULT_WORKSPACES = [
 ] as const
 
 export const PERMANENT_FOLDER = 'Permanent'
+const MAX_FILENAME_UTF8_BYTES = 255
 
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/
 const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/
+const CONTROL_OR_NULL_GLOBAL = /[\u0000-\u001f\u007f]/g
 const INVISIBLE_FORMAT = /\p{Cf}/gu
-const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i
+const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)[\s.]*$/iu
 const ILLEGAL_FILENAME_CHARS = /[<>:"/\\|?*]+/g
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+const utf8Encoder = new TextEncoder()
+
+function truncateUtf8(input: string, maxBytes: number): string {
+  if (utf8Encoder.encode(input).byteLength <= maxBytes) return input
+  let out = ''
+  let used = 0
+  for (const ch of input) {
+    const size = utf8Encoder.encode(ch).byteLength
+    if (used + size > maxBytes) break
+    out += ch
+    used += size
+  }
+  return out.trimEnd()
+}
 
 /** Computes the India FY label (April 1 – March 31) from a YYYY-MM-DD calendar date. */
 export function computeIndiaFyLabel(isoDate: string): string | null {
@@ -52,7 +68,7 @@ export function computeIndiaFyLabel(isoDate: string): string | null {
   return `FY${startYear}-${endShort}`
 }
 
-/** Rejects Downloads, Desktop (any case/variant/Unicode fold), traversal, and control chars. */
+/** Rejects Downloads, Desktop (any case/variant/Unicode fold/trailing dots & spaces), drive/tilde prefixes, traversal, and control chars. */
 export function isBlockedFilingPath(rawPath: string): boolean {
   if (CONTROL_OR_NULL.test(rawPath)) return true
   const cleaned = rawPath.normalize('NFKC').replace(INVISIBLE_FORMAT, '').trim()
@@ -63,7 +79,7 @@ export function isBlockedFilingPath(rawPath: string): boolean {
   for (let i = 0; i < rawSegments.length; i += 1) {
     const seg = rawSegments[i]!.trim()
     if (!seg) continue
-    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) continue
+    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) return true
     meaningful += 1
     if (seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg) || seg.includes(':')) {
       return true
@@ -76,7 +92,7 @@ export function sanitizeFilenameToken(raw: string, maxLen = 48): string {
   return raw
     .normalize('NFKC')
     .replace(INVISIBLE_FORMAT, '')
-    .replace(CONTROL_OR_NULL, '')
+    .replace(CONTROL_OR_NULL_GLOBAL, '')
     .replace(UUID_RE, '')
     .replace(ILLEGAL_FILENAME_CHARS, ' ')
     .replace(/\.\.+/g, ' ')
@@ -122,7 +138,7 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
         folderPath: custom,
         fileName: '',
         fullPath: '',
-        error: 'Downloads and Desktop (and unsafe traversal paths) are never allowed as filing folders.',
+        error: 'Downloads, Desktop, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders.',
       }
     }
   } else if (!workspace || isBlockedFilingPath(workspace)) {
@@ -169,7 +185,7 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
     .replace(/^\/+|\/+$/g, '')
     .split('/')
     .map((s) => s.trim())
-    .filter((s) => s && s !== '~' && !/^[a-z]:$/i.test(s))
+    .filter(Boolean)
     .join('/')
 
   const folderPath = cleanCustom
@@ -179,7 +195,12 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
   const docType = sanitizeFilenameToken(input.docType, 40) || 'PDF'
   const shortRef = sanitizeFilenameToken(input.shortRef, 32)
   const datePart = computeIndiaFyLabel(input.documentDate) ? input.documentDate.trim() : 'YYYY-MM-DD'
-  const fileName = [datePart, entity, docType, shortRef].filter(Boolean).join(' ') + '.pdf'
+  const suffix = '.pdf'
+  const baseName = truncateUtf8(
+    [datePart, entity, docType, shortRef].filter(Boolean).join(' '),
+    MAX_FILENAME_UTF8_BYTES - suffix.length,
+  )
+  const fileName = `${baseName}${suffix}`
 
   return {
     ok: true,

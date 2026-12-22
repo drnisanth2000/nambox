@@ -15,12 +15,15 @@ export type CaCategory = (typeof CA_CATEGORIES)[number];
 
 export const PERMANENT_FOLDER = 'Permanent';
 export const DEFAULT_FILING_ROOT = 'NamBox';
+export const MAX_FILENAME_UTF8_BYTES = 255;
 
 const IST_OFFSET_MS = 330 * 60 * 1000; // UTC+05:30 (India Standard Time)
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CONTROL_OR_NULL = /[\u0000-\u001f\u007f]/;
+const CONTROL_OR_NULL_GLOBAL = /[\u0000-\u001f\u007f]/g;
 const INVISIBLE_FORMAT = /\p{Cf}/gu;
-const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)\.?$/i;
+const FORBIDDEN_SEGMENT = /^(?:downloads|desktop)[\s.]*$/iu;
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const ILLEGAL_FILENAME_CHARS = /[<>:"/\\|?*]+/g;
 const EXTENSION_RE = /^[a-z0-9]{1,10}$/;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
@@ -37,6 +40,23 @@ export interface IndiaFinancialYear {
   endYear: number;
   /** Human-readable India FY label, e.g. `FY2026-27`. */
   label: string;
+}
+
+/**
+ * Truncates a UTF-8 string cleanly at code-point boundaries to at most `maxBytes`.
+ */
+function truncateUtf8(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  let out = '';
+  let used = 0;
+  for (const ch of input) {
+    const size = Buffer.byteLength(ch, 'utf8');
+    if (used + size > maxBytes) break;
+    out += ch;
+    used += size;
+  }
+  return out.trimEnd();
 }
 
 /**
@@ -94,10 +114,11 @@ export function getIndiaFinancialYear(dateInput: string | Date): IndiaFinancialY
 
 /**
  * Checks whether a filing path or folder segment violates NamBox safety rules:
- * - Rejects `Downloads` and `Desktop` in any casing, unicode NFKC fold, trailing dot,
- *   invisible-character disguise, POSIX, Mac (`/Users/x/Desktop`), tilde (`~/Downloads`),
- *   or Windows (`C:\Users\x\Downloads`) variant.
- * - Rejects path traversal (`.`, `..`), control chars, and empty paths.
+ * - Rejects `Downloads` and `Desktop` in any casing, unicode NFKC fold, trailing dots/spaces
+ *   (e.g. `Downloads..`, `Desktop...`, `Downloads. .`), invisible-character disguise, POSIX,
+ *   Mac (`/Users/x/Desktop`), tilde (`~/Downloads`), or Windows (`C:\Users\x\Downloads`) variant.
+ * - Rejects drive/tilde prefixes (`C:/Clinic`, `~/Clinic`), colon segments, path traversal (`.`, `..`),
+ *   control chars, empty paths, and empty-segment-only paths (`'/'`, `'///'`, `'\\\\'`).
  */
 export function isBlockedFilingPath(rawPath: string): boolean {
   if (typeof rawPath !== 'string') return true;
@@ -112,8 +133,8 @@ export function isBlockedFilingPath(rawPath: string): boolean {
   for (let i = 0; i < rawSegments.length; i += 1) {
     const seg = rawSegments[i]!.trim();
     if (!seg) continue;
-    // Skip leading tilde or Windows drive root when checking segments, still inspect the rest.
-    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) continue;
+    // Reject tilde and Windows drive-letter prefixes outright for relative filing paths.
+    if (i === 0 && (seg === '~' || /^[a-z]:$/i.test(seg))) return true;
     meaningful += 1;
     if (seg === '.' || seg === '..' || FORBIDDEN_SEGMENT.test(seg)) return true;
     if (seg.includes(':')) return true;
@@ -126,7 +147,7 @@ export function isBlockedFilingPath(rawPath: string): boolean {
 export function assertAllowedFilingPath(rawPath: string): string {
   if (isBlockedFilingPath(rawPath)) {
     throw new FilingPathError(
-      'Downloads, Desktop, and unsafe traversal paths are never allowed as filing folders.',
+      'Downloads, Desktop, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders.',
     );
   }
   const cleaned = rawPath
@@ -159,7 +180,7 @@ export function assertAllowedFilingPath(rawPath: string): string {
 
 /**
  * Sanitizes a single human-readable folder segment or filename token against
- * path traversal, separators, control chars, invisible chars, and machine UUIDs.
+ * path traversal, separators, control chars (global), invisible chars, and machine UUIDs.
  */
 export function sanitizePathSegment(raw: string, label: string, maxLen = 80): string {
   if (typeof raw !== 'string') {
@@ -168,7 +189,7 @@ export function sanitizePathSegment(raw: string, label: string, maxLen = 80): st
   const cleaned = raw
     .normalize('NFKC')
     .replace(INVISIBLE_FORMAT, '')
-    .replace(CONTROL_OR_NULL, '')
+    .replace(CONTROL_OR_NULL_GLOBAL, '')
     .replace(UUID_RE, '')
     .replace(ILLEGAL_FILENAME_CHARS, ' ')
     .replace(/\.\.+/g, ' ')
@@ -185,7 +206,62 @@ export function sanitizePathSegment(raw: string, label: string, maxLen = 80): st
       'Downloads and Desktop are never allowed as filing folder names.',
     );
   }
+  if (WINDOWS_RESERVED_RE.test(cleaned)) {
+    throw new FilingPathError(`${label} cannot use a reserved system name.`);
+  }
   return cleaned.slice(0, maxLen).trim();
+}
+
+/**
+ * Strictly validates a caller-provided direct PDF filename:
+ * - No control chars or invisible Unicode format chars (`\p{Cf}`)
+ * - No path separators (`/`, `\`), traversal (`..`), or illegal filename chars
+ * - No leading dot (hidden file), must end in `.pdf`, length > 4
+ * - No machine UUIDs and no Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`LPT9`)
+ * - Final UTF-8 length <= 255 bytes
+ */
+export function sanitizeDirectPdfFileName(raw: string): string {
+  if (typeof raw !== 'string') {
+    throw new FilingPathError('Filing filename must be text.');
+  }
+  if (CONTROL_OR_NULL.test(raw) || INVISIBLE_FORMAT.test(raw)) {
+    throw new FilingPathError('Filing filename contains disallowed control or invisible characters.');
+  }
+  // Reset lastIndex after .test() on global regex.
+  INVISIBLE_FORMAT.lastIndex = 0;
+
+  const trimmed = raw.normalize('NFKC').trim();
+  if (!trimmed) {
+    throw new FilingPathError('Filing filename cannot be empty.');
+  }
+  if (
+    trimmed.includes('/')
+    || trimmed.includes('\\')
+    || trimmed.includes('..')
+    || ILLEGAL_FILENAME_CHARS.test(trimmed)
+  ) {
+    ILLEGAL_FILENAME_CHARS.lastIndex = 0;
+    throw new FilingPathError('Filing filename must not contain path separators, traversal, or illegal characters.');
+  }
+  ILLEGAL_FILENAME_CHARS.lastIndex = 0;
+
+  if (trimmed.startsWith('.') || !trimmed.toLowerCase().endsWith('.pdf') || trimmed.length <= 4) {
+    throw new FilingPathError('Filing filename must be a non-hidden .pdf file name.');
+  }
+  if (UUID_RE.test(trimmed)) {
+    UUID_RE.lastIndex = 0;
+    throw new FilingPathError('Filing filename must be human-readable and must not contain machine UUIDs.');
+  }
+  UUID_RE.lastIndex = 0;
+
+  const stem = trimmed.slice(0, -4).trim();
+  if (!stem || WINDOWS_RESERVED_RE.test(stem) || WINDOWS_RESERVED_RE.test(trimmed)) {
+    throw new FilingPathError('Filing filename cannot be empty or use a reserved system name.');
+  }
+  if (Buffer.byteLength(trimmed, 'utf8') > MAX_FILENAME_UTF8_BYTES) {
+    throw new FilingPathError(`Filing filename must not exceed ${MAX_FILENAME_UTF8_BYTES} UTF-8 bytes.`);
+  }
+  return trimmed;
 }
 
 export interface FilingFolderOptions {
@@ -289,6 +365,7 @@ export interface DocumentFileNameOptions {
  * Formats a human-readable document-date filename:
  * `YYYY-MM-DD <Entity/MainWord> <DocType> [<ShortRef>].<ext>`
  * Never uses today's date or download date unless `allowMissingDocumentDate: true` and `fallbackDate` are explicit.
+ * Guarantees final UTF-8 byte length <= 255 bytes.
  */
 export function buildDocumentFileName(opts: DocumentFileNameOptions): string {
   const dateIso = resolveDocumentDate(opts);
@@ -304,10 +381,18 @@ export function buildDocumentFileName(opts: DocumentFileNameOptions): string {
 
   const parts = [dateIso, entity, docType];
   if (shortRef) parts.push(shortRef);
-  const baseName = parts.join(' ').replace(/\s+/g, ' ').trim();
-  const fullName = `${baseName}.${ext}`;
+  const suffix = `.${ext}`;
+  const maxBaseBytes = MAX_FILENAME_UTF8_BYTES - Buffer.byteLength(suffix, 'utf8');
+  const baseName = truncateUtf8(parts.join(' ').replace(/\s+/g, ' ').trim(), maxBaseBytes);
+  const fullName = `${baseName}${suffix}`;
 
-  if (fullName.includes('/') || fullName.includes('\\') || fullName.includes('..') || CONTROL_OR_NULL.test(fullName)) {
+  if (
+    fullName.includes('/')
+    || fullName.includes('\\')
+    || fullName.includes('..')
+    || CONTROL_OR_NULL.test(fullName)
+    || Buffer.byteLength(fullName, 'utf8') > MAX_FILENAME_UTF8_BYTES
+  ) {
     throw new FilingPathError('Generated filename failed safety validation.');
   }
   return fullName;

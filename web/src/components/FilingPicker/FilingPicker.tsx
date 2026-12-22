@@ -37,17 +37,23 @@ export interface FilingPickerProps {
   onPropose?: (draft: FilingProposalDraft) => void | Promise<void>
   /** Optional handler for "Open PDF" preview button on password-protected PDFs. */
   onOpenPdf?: () => void
-  /** Whether Google Drive is connected (display badge only). */
+  /** Whether Google Drive is connected (display badge only; omit when status is unknown). */
   driveConnected?: boolean
 }
 
-interface NamBoxMacBridge {
-  selectFilingFolder?: () => Promise<string | null>
+interface NamBoxPickFolderResult {
+  canceled: boolean
+  folder: string | null
 }
 
-function getMacBridge(): NamBoxMacBridge | undefined {
+interface NamBoxDesktopBridge {
+  isDesktop?: boolean
+  pickFilingFolder?: () => Promise<NamBoxPickFolderResult | null>
+}
+
+function getDesktopBridge(): NamBoxDesktopBridge | undefined {
   if (typeof window === 'undefined') return undefined
-  return (window as unknown as { nambox?: NamBoxMacBridge }).nambox
+  return (window as unknown as { namboxDesktop?: NamBoxDesktopBridge }).namboxDesktop
 }
 
 const TARGET_OPTIONS: { key: FilingTarget; label: string }[] = [
@@ -58,15 +64,15 @@ const TARGET_OPTIONS: { key: FilingTarget; label: string }[] = [
 
 export function FilingPicker({
   initialTarget = 'both',
-  initialWorkspace = 'Clinic',
-  initialCategory = 'Tax & GST',
-  initialDocumentDate = '2026-04-01',
-  initialEntity = 'Horizon',
-  initialDocType = 'Invoice',
-  initialShortRef = 'INV-104',
+  initialWorkspace = 'Personal',
+  initialCategory = 'General',
+  initialDocumentDate = '',
+  initialEntity = '',
+  initialDocType = '',
+  initialShortRef = '',
   onPropose,
   onOpenPdf,
-  driveConnected = false,
+  driveConnected,
 }: FilingPickerProps = {}) {
   const [target, setTarget] = useState<FilingTarget>(initialTarget)
   const [workspace, setWorkspace] = useState(initialWorkspace)
@@ -84,8 +90,8 @@ export function FilingPicker({
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [submitError, setSubmitError] = useState<string | null>(null)
 
-  const macBridge = getMacBridge()
-  const hasMacFolderPicker = typeof macBridge?.selectFilingFolder === 'function'
+  const desktopBridge = getDesktopBridge()
+  const hasMacFolderPicker = typeof desktopBridge?.pickFilingFolder === 'function'
 
   // Clear transient password whenever unchecked or unmounted.
   useEffect(() => {
@@ -126,12 +132,13 @@ export function FilingPicker({
   async function handleSelectMacFolder() {
     setSubmitError(null)
     setStatusMessage(null)
-    const picker = getMacBridge()?.selectFilingFolder
+    const picker = getDesktopBridge()?.pickFilingFolder
     if (typeof picker !== 'function') return
     try {
-      const picked = await picker()
-      if (typeof picked === 'string' && picked.trim()) {
-        setCustomFolderPath(picked.trim())
+      const result = await picker()
+      if (!result || result.canceled) return
+      if (typeof result.folder === 'string' && result.folder.trim()) {
+        setCustomFolderPath(result.folder.trim())
       }
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : 'Could not open the Mac folder picker.')
@@ -415,7 +422,7 @@ export function FilingPicker({
       <div className="nb-fp-preview-box" aria-live="polite">
         <div className="nb-fp-preview-label">
           Target path preview ({targetSummary}
-          {target === 'gdrive' || target === 'both'
+          {(target === 'gdrive' || target === 'both') && driveConnected !== undefined
             ? ` · Drive ${driveConnected ? 'connected' : 'not connected yet'}`
             : ''}
           )
@@ -430,9 +437,15 @@ export function FilingPicker({
       </div>
 
       {!preview.ok && preview.error ? (
-        <p role="alert" className="nb-fp-alert" data-testid="filing-path-error">
-          {preview.error}
-        </p>
+        (!permanent && !documentDate.trim() && preview.error.includes('document date')) ? (
+          <p className="nb-fp-meta" style={{ margin: '10px 0 0' }}>
+            Select a document date to preview its India financial year folder.
+          </p>
+        ) : (
+          <p role="alert" className="nb-fp-alert" data-testid="filing-path-error">
+            {preview.error}
+          </p>
+        )
       ) : null}
 
       {submitError ? (

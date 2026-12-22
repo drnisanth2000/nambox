@@ -11,16 +11,17 @@ import {
   proposeUnifiedFiling,
   recordMacDestinationComplete,
   type FilingProposalStore,
+  type UnifiedFilingReceipt,
 } from './orchestrator.js';
 
 function makeMemoryFilingStore(): {
   store: FilingProposalStore;
   proposals: Map<string, ActionProposal>;
-  audits: { action: string; outcome: string; receipt: Record<string, unknown> }[];
+  audits: { proposalId: string; action: string; outcome: string; reason: string | null; receipt: UnifiedFilingReceipt }[];
   killSwitch: KillSwitchState;
 } {
   const proposals = new Map<string, ActionProposal>();
-  const audits: { action: string; outcome: string; receipt: Record<string, unknown> }[] = [];
+  const audits: { proposalId: string; action: string; outcome: string; reason: string | null; receipt: UnifiedFilingReceipt }[] = [];
   const killSwitch: KillSwitchState = { on: false, changed_at: null };
   let seq = 0;
 
@@ -55,9 +56,25 @@ function makeMemoryFilingStore(): {
     async getKillSwitch() {
       return { ...killSwitch };
     },
-    async recordFilingProgress(opts) {
+    async getLatestProgress(proposalId: string) {
+      for (let i = audits.length - 1; i >= 0; i -= 1) {
+        if (audits[i]!.proposalId === proposalId) return audits[i]!.receipt;
+      }
+      return null;
+    },
+    async recordProgressEvent(opts) {
+      audits.push({
+        proposalId: opts.proposalId,
+        action: opts.auditAction,
+        outcome: opts.auditOutcome,
+        reason: opts.reason ?? null,
+        receipt: { ...opts.receipt },
+      });
+    },
+    async finalizeActionOutcome(opts) {
       const existing = proposals.get(opts.proposalId);
       if (!existing) throw new Error('not found');
+      if (existing.outcome !== null) return existing;
       const updated: ActionProposal = {
         ...existing,
         outcome: opts.outcome,
@@ -65,8 +82,10 @@ function makeMemoryFilingStore(): {
       };
       proposals.set(opts.proposalId, updated);
       audits.push({
+        proposalId: opts.proposalId,
         action: opts.auditAction,
-        outcome: opts.auditOutcome,
+        outcome: opts.outcome,
+        reason: opts.reason ?? null,
         receipt: { ...opts.receipt },
       });
       return updated;
@@ -79,7 +98,7 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
   const samplePdf = Buffer.from('%PDF-1.4\n%synthetic-gb5-doc\n', 'utf8');
   const sampleHash = createHash('sha256').update(samplePdf).digest('hex');
 
-  it('always creates a pending pdf.file proposal and rejects Downloads/Desktop', async () => {
+  it('always creates a pending pdf.file proposal and rejects Downloads/Desktop & unsafe filenames', async () => {
     const { store } = makeMemoryFilingStore();
 
     const proposed = await proposeUnifiedFiling(store, {
@@ -119,6 +138,18 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
         idempotencyKey: 'gb5-prop-bad',
       }),
     ).rejects.toThrow(/Downloads/);
+
+    await expect(
+      proposeUnifiedFiling(store, {
+        mailId: 'mail-1',
+        attachmentName: 'invoice.pdf',
+        attachmentHash: sampleHash,
+        target: 'gdrive',
+        folder: 'Clinic/FY2026-27/Tax & GST',
+        fileName: '.hidden.pdf',
+        idempotencyKey: 'gb5-prop-bad-name',
+      }),
+    ).rejects.toThrow(/non-hidden \.pdf/);
   });
 
   it('blocks execution unless approved and while kill switch is ON', async () => {
@@ -138,7 +169,6 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
       idempotencyKey: 'gb5-gate-1',
     });
 
-    // Unapproved proposal cannot execute.
     await expect(
       executeApprovedFiling(
         {
@@ -151,7 +181,6 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     ).rejects.toThrow(/approved action proposal/);
     expect(gdrive.uploadCalls).toBe(0);
 
-    // Approve it, then turn kill switch ON -> still blocked!
     proposals.set(proposed.id, { ...proposed, state: 'approved' });
     killSwitch.on = true;
     await expect(
@@ -167,7 +196,7 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     expect(gdrive.uploadCalls).toBe(0);
   });
 
-  it('executes target=both with partial-failure idempotency (GDrive done, Mac pending -> retry skips GDrive) and wipes PDF buffers', async () => {
+  it('executes target=both with partial-failure idempotency (audit_events progress, outcome stays NULL until final), structured error codes, and buffer wipe', async () => {
     const { store, proposals, audits } = makeMemoryFilingStore();
     const gdrive = new FakeGDriveClient();
 
@@ -188,10 +217,10 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
 
     let fetchedRef: Buffer | null = null;
     const enqueueMacFiling = vi.fn()
-      .mockRejectedValueOnce(new Error('Mac helper offline'))
+      .mockRejectedValueOnce(new Error('sensitive internal host detail'))
       .mockResolvedValueOnce({ status: 'pending' as const });
 
-    // First attempt: GDrive succeeds, Mac fails (offline) -> outcome stays null, gdrive='done', mac='pending'
+    // First attempt: GDrive succeeds, Mac fails (offline) -> action_proposals keeps outcome/receipt NULL!
     const first = await executeApprovedFiling(
       {
         store,
@@ -206,14 +235,16 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     );
 
     expect(fetchedRef).not.toBeNull();
-    expect(fetchedRef!.every((b) => b === 0)).toBe(true); // buffer wiped in finally!
+    expect(fetchedRef!.every((b) => b === 0)).toBe(true);
     expect(gdrive.uploadCalls).toBe(1);
     expect(first.skippedGDrive).toBe(false);
     expect(first.proposal.outcome).toBeNull();
+    expect(first.proposal.receipt).toBeNull();
     expect(first.receipt.destinations).toEqual({ gdrive: 'done', mac: 'pending' });
-    expect(first.receipt.gdrive_file_id).toBeDefined();
+    expect(first.receipt.error_code).toBe('mac_pending_retry');
+    expect(JSON.stringify(audits)).not.toContain('sensitive internal host detail');
 
-    // Second attempt (retry): MUST skip GDrive upload completely and only retry Mac!
+    // Second attempt (retry): skips GDrive completely and logs pdf.mac_queued (never pdf.filed_gdrive).
     const retry = await executeApprovedFiling(
       {
         store,
@@ -228,9 +259,24 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     expect(retry.skippedGDrive).toBe(true);
     expect(gdrive.uploadCalls).toBe(1);
     expect(enqueueMacFiling).toHaveBeenCalledTimes(2);
-    expect(retry.receipt.destinations).toEqual({ gdrive: 'done', mac: 'pending' });
+    expect(audits.some((a) => a.action === 'pdf.mac_queued')).toBe(true);
 
-    // When Mac helper confirms verified save -> canonical row commits as pdf.filed_both!
+    // Confinement/auth checks on recordMacDestinationComplete.
+    await expect(
+      recordMacDestinationComplete(store, proposed.id, {
+        path: 'Clinic/FY2026-27/Tax & GST/nested/2026-04-01 Horizon Invoice INV-90.pdf',
+        sha256: sampleHash,
+      }),
+    ).rejects.toThrow(/directly inside/);
+
+    await expect(
+      recordMacDestinationComplete(store, proposed.id, {
+        path: 'Clinic/FY2026-27/Tax & GST/2026-04-01 Horizon Invoice INV-90.pdf',
+        sha256: 'f'.repeat(64),
+      }),
+    ).rejects.toThrow(/does not match/);
+
+    // Verified Mac save finalizes the canonical proposal row ONCE as committed.
     const completed = await recordMacDestinationComplete(store, proposed.id, {
       path: 'Clinic/FY2026-27/Tax & GST/2026-04-01 Horizon Invoice INV-90.pdf',
       sha256: sampleHash,
@@ -242,6 +288,133 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     expect(audits.some((a) => a.action === 'pdf.filed_both' && a.outcome === 'committed')).toBe(true);
   });
 
+  it('defers GDrive on password-protected target=both until Mac unlocks, and deduplicates concurrent executeApprovedFiling calls', async () => {
+    const { store, proposals } = makeMemoryFilingStore();
+    const gdrive = new FakeGDriveClient();
+
+    const locked = await proposeUnifiedFiling(store, {
+      mailId: 'mail-locked',
+      attachmentName: 'locked.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-04-01',
+      passwordProtected: true,
+      idempotencyKey: 'gb5-locked-both',
+    });
+    proposals.set(locked.id, { ...locked, state: 'approved' });
+
+    const out = await executeApprovedFiling(
+      {
+        store,
+        gdrive,
+        fetchPdfBytes: async () => Buffer.from(samplePdf),
+        enqueueMacFiling: async () => ({ status: 'pending' }),
+      },
+      locked.id,
+    );
+    expect(out.skippedGDrive).toBe(true);
+    expect(gdrive.uploadCalls).toBe(0);
+    expect(out.receipt.destinations).toEqual({ gdrive: 'pending', mac: 'pending' });
+
+    // Record unlocked Mac completion -> still pending GDrive until GDrive runs!
+    const unlockedHash = 'b'.repeat(64);
+    await expect(
+      recordMacDestinationComplete(store, locked.id, {
+        path: 'Personal/FY2026-27/Bank Statements/2026-04-01 Bank Statement.pdf',
+        sha256: unlockedHash,
+      }),
+    ).rejects.toThrow(/unlocked: true/);
+
+    const afterMac = await recordMacDestinationComplete(store, locked.id, {
+      path: 'Personal/FY2026-27/Bank Statements/2026-04-01 Bank Statement.pdf',
+      sha256: unlockedHash,
+      unlocked: true,
+    });
+    expect(afterMac.outcome).toBeNull();
+
+    // Concurrent executeApprovedFiling calls for the same proposal deduplicate to 1 upload.
+    const normal = await proposeUnifiedFiling(store, {
+      mailId: 'mail-dedup',
+      attachmentName: 'inv.pdf',
+      attachmentHash: sampleHash,
+      target: 'gdrive',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-01',
+      entity: 'Apex',
+      docType: 'Invoice',
+      idempotencyKey: 'gb5-dedup-1',
+    });
+    proposals.set(normal.id, { ...normal, state: 'approved' });
+
+    const [r1, r2] = await Promise.all([
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchPdfBytes: async () => {
+            await new Promise((r) => setTimeout(r, 15));
+            return Buffer.from(samplePdf);
+          },
+        },
+        normal.id,
+      ),
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchPdfBytes: async () => Buffer.from(samplePdf),
+        },
+        normal.id,
+      ),
+    ]);
+    expect(r1.proposal.outcome).toBe('committed');
+    expect(r2.proposal.outcome).toBe('committed');
+    expect(gdrive.uploadCalls).toBe(1);
+  });
+
+  it('does not overwrite gdrive=done with failed if audit persistence throws after uploadPdf succeeds', async () => {
+    const { store, proposals, audits } = makeMemoryFilingStore();
+    const gdrive = new FakeGDriveClient();
+
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-db-blip',
+      attachmentName: 'inv.pdf',
+      attachmentHash: sampleHash,
+      target: 'gdrive',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-01',
+      entity: 'Apex',
+      docType: 'Invoice',
+      idempotencyKey: 'gb5-db-blip',
+    });
+    proposals.set(proposed.id, { ...proposed, state: 'approved' });
+
+    const flakyStore: FilingProposalStore = {
+      ...store,
+      async finalizeActionOutcome() {
+        throw new Error('transient DB disconnect');
+      },
+    };
+
+    await expect(
+      executeApprovedFiling(
+        {
+          store: flakyStore,
+          gdrive,
+          fetchPdfBytes: async () => Buffer.from(samplePdf),
+        },
+        proposed.id,
+      ),
+    ).rejects.toThrow(/transient DB disconnect/);
+    expect(gdrive.uploadCalls).toBe(1);
+    expect(audits.some((a) => a.action === 'pdf.filing_failed')).toBe(false);
+    expect(proposals.get(proposed.id)?.outcome).toBeNull();
+  });
+
   it('audits server/src/pdf/ for ZERO qpdf calls and confirms fetched source buffer wipe in finally', async () => {
     const pdfDir = join(import.meta.dirname, '..', 'pdf');
     for (const file of readdirSync(pdfDir)) {
@@ -250,7 +423,6 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
       expect(content.toLowerCase(), `qpdf must never appear in server/src/pdf/${file}`).not.toContain('qpdf');
     }
 
-    // Confirm createGmailAttachmentFetcher wipes fetched.source in finally.
     const rawMail = Buffer.from(
       [
         'From: billing@example.test',

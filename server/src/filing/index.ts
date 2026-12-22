@@ -1,6 +1,7 @@
 export {
   CA_CATEGORIES,
   DEFAULT_FILING_ROOT,
+  MAX_FILENAME_UTF8_BYTES,
   PERMANENT_FOLDER,
   FilingPathError,
   assertAllowedFilingPath,
@@ -10,6 +11,7 @@ export {
   getIndiaFinancialYear,
   isBlockedFilingPath,
   parseIsoCalendarDate,
+  sanitizeDirectPdfFileName,
   sanitizePathSegment,
   type CaCategory,
   type DocumentFileNameOptions,
@@ -20,6 +22,7 @@ export {
   type IndiaFinancialYear,
 } from './indiaFy.js';
 export {
+  DEFAULT_GDRIVE_TIMEOUT_MS,
   GDRIVE_AUTH_ENDPOINT,
   GDRIVE_FILES_ENDPOINT,
   GDRIVE_REQUIRED_SCOPE,
@@ -56,6 +59,8 @@ export {
   type DestinationStatus,
   type ExecuteFilingDeps,
   type ExecuteFilingOutcome,
+  type FilingAuditAction,
+  type FilingErrorCode,
   type FilingProposalStore,
   type MacEnqueueOutcome,
   type ProposeUnifiedFilingInput,

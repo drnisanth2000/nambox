@@ -248,5 +248,39 @@ describe('Google Drive least-privilege OAuth & REST client (GB5, V2-10, V2-25, V
     );
     expect(cache.size).toBe(0);
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
+
+    // Root query scopes to 'root' in parents and attaches an AbortSignal timeout.
+    const capturedInits: { url: string; hasSignal: boolean }[] = [];
+    const dedupFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      capturedInits.push({ url, hasSignal: init?.signal instanceof AbortSignal });
+      await new Promise((r) => setTimeout(r, 15));
+      if ((init?.method ?? 'GET') === 'GET') {
+        return new Response(JSON.stringify({ files: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 'dedup-root' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const dedupClient = new HttpGDriveClient({
+      rootFolderName: 'NamBox',
+      getAccessToken: async () => 'synthetic-token',
+      fetchFn: dedupFetch as unknown as typeof globalThis.fetch,
+      timeoutMs: 5_000,
+    });
+    const [a, b] = await Promise.all([
+      dedupClient.ensureFolderPath('Clinic'),
+      dedupClient.ensureFolderPath('Clinic'),
+    ]);
+    expect(a.folderId).toBe(b.folderId);
+    const rootSearch = capturedInits.find((c) => c.url.includes('NamBox'));
+    expect(rootSearch?.url).toContain('root');
+    expect(capturedInits.every((c) => c.hasSignal)).toBe(true);
+    // 2 folders (NamBox + Clinic) x (1 GET + 1 POST) = 4 total requests (deduplicated!).
+    expect(dedupFetch).toHaveBeenCalledTimes(4);
   });
 });

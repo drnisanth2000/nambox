@@ -288,6 +288,8 @@ function validateFileName(raw: string): string {
   return trimmed;
 }
 
+export const DEFAULT_GDRIVE_TIMEOUT_MS = 30_000;
+
 export interface HttpGDriveClientOptions {
   rootFolderName?: string;
   getAccessToken: () => Promise<string>;
@@ -296,6 +298,8 @@ export interface HttpGDriveClientOptions {
   cache?: FolderIdCache;
   cacheTtlMs?: number;
   maxCacheEntries?: number;
+  /** Per-request timeout in milliseconds (default 30_000). */
+  timeoutMs?: number;
 }
 
 /**
@@ -308,12 +312,16 @@ export class HttpGDriveClient implements GDriveClient {
   private readonly fetchFn: typeof globalThis.fetch;
   private readonly onUnauthorized: (() => void) | undefined;
   private readonly cache: FolderIdCache;
+  private readonly timeoutMs: number;
+  private readonly inFlightFolders = new Map<string, Promise<string>>();
+  private cacheGen = 0;
 
   constructor(opts: HttpGDriveClientOptions) {
     this.rootFolderName = sanitizePathSegment(opts.rootFolderName ?? DEFAULT_FILING_ROOT, 'Root folder', 60);
     this.getAccessToken = opts.getAccessToken;
     this.fetchFn = opts.fetchFn ?? ((...args) => globalThis.fetch(...args));
     this.onUnauthorized = opts.onUnauthorized;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_GDRIVE_TIMEOUT_MS;
     this.cache = opts.cache ?? new FolderIdCache({
       ...(opts.cacheTtlMs !== undefined ? { ttlMs: opts.cacheTtlMs } : {}),
       ...(opts.maxCacheEntries !== undefined ? { maxEntries: opts.maxCacheEntries } : {}),
@@ -325,7 +333,9 @@ export class HttpGDriveClient implements GDriveClient {
   }
 
   clearCache(): void {
+    this.cacheGen += 1;
     this.cache.clear();
+    this.inFlightFolders.clear();
   }
 
   private async request(url: string, init: RequestInit): Promise<Response> {
@@ -336,7 +346,11 @@ export class HttpGDriveClient implements GDriveClient {
     }
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${token}`);
-    const res = await this.fetchFn(url, { ...init, headers });
+    const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+    const signal = init.signal
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
+    const res = await this.fetchFn(url, { ...init, headers, signal });
     if (res.status === 401) {
       // Deterministic cache flush on auth expiry or revocation (V2-25).
       this.clearCache();
@@ -354,44 +368,55 @@ export class HttpGDriveClient implements GDriveClient {
     const cached = this.cache.get(cacheKey);
     if (cached) return cached;
 
-    const queryParts = [
-      `name = '${escapeDriveQueryValue(name)}'`,
-      `mimeType = '${GDRIVE_FOLDER_MIME}'`,
-      'trashed = false',
-    ];
-    if (parentId) {
-      queryParts.push(`'${escapeDriveQueryValue(parentId)}' in parents`);
-    }
+    const existingPromise = this.inFlightFolders.get(cacheKey);
+    if (existingPromise) return existingPromise;
 
-    const searchUrl = new URL(GDRIVE_FILES_ENDPOINT);
-    searchUrl.searchParams.set('q', queryParts.join(' and '));
-    searchUrl.searchParams.set('fields', 'files(id,name)');
-    searchUrl.searchParams.set('pageSize', '1');
-    searchUrl.searchParams.set('spaces', 'drive');
+    const gen = this.cacheGen;
+    const work = (async () => {
+      const queryParts = [
+        `name = '${escapeDriveQueryValue(name)}'`,
+        `mimeType = '${GDRIVE_FOLDER_MIME}'`,
+        'trashed = false',
+        parentId ? `'${escapeDriveQueryValue(parentId)}' in parents` : `'root' in parents`,
+      ];
 
-    const searchRes = await this.request(searchUrl.toString(), { method: 'GET' });
-    const searchJson = (await searchRes.json()) as { files?: Array<{ id?: string }> };
-    const existingId = searchJson.files?.[0]?.id;
-    if (typeof existingId === 'string' && existingId.length > 0) {
-      this.cache.set(cacheKey, existingId);
-      return existingId;
-    }
+      const searchUrl = new URL(GDRIVE_FILES_ENDPOINT);
+      searchUrl.searchParams.set('q', queryParts.join(' and '));
+      searchUrl.searchParams.set('fields', 'files(id,name)');
+      searchUrl.searchParams.set('pageSize', '1');
+      searchUrl.searchParams.set('spaces', 'drive');
 
-    const createRes = await this.request(`${GDRIVE_FILES_ENDPOINT}?fields=id,name`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name,
-        mimeType: GDRIVE_FOLDER_MIME,
-        ...(parentId ? { parents: [parentId] } : {}),
-      }),
+      const searchRes = await this.request(searchUrl.toString(), { method: 'GET' });
+      const searchJson = (await searchRes.json()) as { files?: Array<{ id?: string }> };
+      const existingId = searchJson.files?.[0]?.id;
+      if (typeof existingId === 'string' && existingId.length > 0) {
+        if (gen === this.cacheGen) this.cache.set(cacheKey, existingId);
+        return existingId;
+      }
+
+      const createRes = await this.request(`${GDRIVE_FILES_ENDPOINT}?fields=id,name`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          mimeType: GDRIVE_FOLDER_MIME,
+          parents: [parentId ?? 'root'],
+        }),
+      });
+      const created = (await createRes.json()) as { id?: string };
+      if (typeof created.id !== 'string' || !created.id) {
+        throw new GDriveApiError('Google Drive did not return a folder ID.', 502);
+      }
+      if (gen === this.cacheGen) this.cache.set(cacheKey, created.id);
+      return created.id;
+    })().finally(() => {
+      if (this.inFlightFolders.get(cacheKey) === work) {
+        this.inFlightFolders.delete(cacheKey);
+      }
     });
-    const created = (await createRes.json()) as { id?: string };
-    if (typeof created.id !== 'string' || !created.id) {
-      throw new GDriveApiError('Google Drive did not return a folder ID.', 502);
-    }
-    this.cache.set(cacheKey, created.id);
-    return created.id;
+
+    this.inFlightFolders.set(cacheKey, work);
+    return work;
   }
 
   async ensureFolderPath(folderPath: string): Promise<{ folderId: string; folderPath: string }> {

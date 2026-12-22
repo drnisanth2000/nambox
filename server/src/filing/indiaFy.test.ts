@@ -120,10 +120,18 @@ describe('India FY folder tree & document-date naming (GB5, V2-26, V2-29)', () =
       'downloads/sub',
       '~/Downloads',
       '~/desktop/bills',
+      '~/Clinic/FY2026-27/General',
       '/Users/owner/Downloads',
       '/Users/owner/Desktop/Taxes',
       'C:\\Users\\owner\\Downloads',
       'C:\\Users\\owner\\Desktop\\2026',
+      'C:/Clinic/FY2026-27/General',
+      'Clinic/Downloads..',
+      'Clinic/Desktop...',
+      'Clinic/Downloads. .',
+      '/',
+      '///',
+      '\\\\',
       'Clinic/\uFF24ownloads',
       'Clinic/Downloads\u200B',
       'Clinic/Desktop.',
@@ -139,6 +147,33 @@ describe('India FY folder tree & document-date naming (GB5, V2-26, V2-29)', () =
 
     expect(isBlockedFilingPath('Clinic/FY2026-27/Tax & GST')).toBe(false);
     expect(assertAllowedFilingPath('Clinic\\FY2026-27\\Tax & GST')).toBe('Clinic/FY2026-27/Tax & GST');
+  });
+
+  it('validates direct PDF filenames and enforces 255-byte UTF-8 cap', async () => {
+    const { sanitizeDirectPdfFileName, MAX_FILENAME_UTF8_BYTES } = await import('./indiaFy.js');
+    expect(sanitizeDirectPdfFileName('2026-04-01 Horizon Invoice.pdf')).toBe('2026-04-01 Horizon Invoice.pdf');
+    for (const bad of [
+      '.hidden.pdf',
+      'note.txt',
+      'CON.pdf',
+      'nul.pdf',
+      '0190e000-0000-7000-8000-000000000001.pdf',
+      'bad\u0007name.pdf',
+      'bad\u200Bname.pdf',
+      `${'é'.repeat(130)}.pdf`,
+    ]) {
+      expect(() => sanitizeDirectPdfFileName(bad), bad).toThrow(FilingPathError);
+    }
+
+    const built = buildDocumentFileName({
+      documentDate: '2026-04-01',
+      entity: 'रसीद'.repeat(20),
+      docType: 'चालान'.repeat(20),
+      shortRef: 'बिल'.repeat(20),
+    });
+    expect(Buffer.byteLength(built, 'utf8')).toBeLessThanOrEqual(MAX_FILENAME_UTF8_BYTES);
+    expect(built.endsWith('.pdf')).toBe(true);
+    expect(sanitizePathSegment('a\u0001b\u0002c', 'Test')).toBe('abc');
   });
 
   it('builds validated end-to-end target previews', () => {

@@ -5,12 +5,21 @@ import { FilingPicker } from './FilingPicker'
 
 afterEach(() => {
   cleanup()
-  delete (window as unknown as { nambox?: unknown }).nambox
+  delete (window as unknown as { namboxDesktop?: unknown }).namboxDesktop
 })
 
 describe('FilingPicker (GB5, V2-10, V2-26)', () => {
   it('switches 3-way target, rolls India FY live between Mar 31 and Apr 1, and toggles Permanent folder', () => {
-    render(<FilingPicker initialDocumentDate="2026-03-31" />)
+    render(
+      <FilingPicker
+        initialWorkspace="Clinic"
+        initialCategory="Tax & GST"
+        initialDocumentDate="2026-03-31"
+        initialEntity="Horizon"
+        initialDocType="Invoice"
+        initialShortRef="INV-104"
+      />,
+    )
 
     expect(screen.getByTestId('filing-fy-badge').textContent).toBe('FY2025-26')
     expect(screen.getByTestId('filing-path-preview').textContent).toBe(
@@ -36,39 +45,46 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     )
   })
 
-  it('rejects Downloads and Desktop inline and disables Propose Filing', () => {
-    render(<FilingPicker />)
+  it('rejects Downloads, Desktop, Downloads.., and drive prefixes inline and disables Propose Filing', () => {
+    render(<FilingPicker initialDocumentDate="2026-04-01" />)
     const folderInput = screen.getByLabelText('Custom folder path (optional override)')
     const proposeBtn = screen.getByRole('button', { name: 'Propose Filing' }) as HTMLButtonElement
 
-    fireEvent.change(folderInput, { target: { value: '~/Downloads/Bills' } })
-    expect(screen.getByTestId('filing-path-error').textContent).toMatch(/Downloads and Desktop/i)
-    expect(proposeBtn.disabled).toBe(true)
-
-    fireEvent.change(folderInput, { target: { value: '/Users/owner/Desktop' } })
-    expect(screen.getByTestId('filing-path-error').textContent).toMatch(/Downloads and Desktop/i)
-    expect(proposeBtn.disabled).toBe(true)
+    for (const bad of ['~/Downloads/Bills', '/Users/owner/Desktop', 'Clinic/Downloads..', 'C:/Clinic']) {
+      fireEvent.change(folderInput, { target: { value: bad } })
+      expect(screen.getByTestId('filing-path-error').textContent).toMatch(/Downloads, Desktop/i)
+      expect(proposeBtn.disabled).toBe(true)
+    }
 
     fireEvent.change(folderInput, { target: { value: 'Clinic/FY2026-27/Insurance' } })
     expect(screen.queryByTestId('filing-path-error')).toBeNull()
     expect(proposeBtn.disabled).toBe(false)
   })
 
-  it('invokes GB1 Mac folder picker IPC when available and falls back gracefully in browsers', async () => {
-    const { unmount } = render(<FilingPicker />)
+  it('invokes GB1 Electron window.namboxDesktop.pickFilingFolder IPC ({ canceled, folder }) and falls back gracefully', async () => {
+    const { unmount } = render(<FilingPicker initialDocumentDate="2026-04-01" />)
     expect((screen.getByRole('button', { name: 'Select…' }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText(/available inside the NamBox Mac app/i)).toBeTruthy()
     unmount()
 
-    const selectFilingFolder = vi.fn(async () => 'Clinic/FY2026-27/Bank Statements')
-    ;(window as unknown as { nambox: { selectFilingFolder: typeof selectFilingFolder } }).nambox = {
-      selectFilingFolder,
+    const pickFilingFolder = vi.fn()
+      .mockResolvedValueOnce({ canceled: true, folder: null })
+      .mockResolvedValueOnce({ canceled: false, folder: 'Clinic/FY2026-27/Bank Statements' })
+    ;(window as unknown as { namboxDesktop: { isDesktop: true; pickFilingFolder: typeof pickFilingFolder } }).namboxDesktop = {
+      isDesktop: true,
+      pickFilingFolder,
     }
-    render(<FilingPicker />)
+    render(<FilingPicker initialDocumentDate="2026-04-01" />)
     const selectBtn = screen.getByRole('button', { name: 'Select…' }) as HTMLButtonElement
     expect(selectBtn.disabled).toBe(false)
-    fireEvent.click(selectBtn)
 
+    // Cancel leaves input untouched.
+    fireEvent.click(selectBtn)
+    await waitFor(() => expect(pickFilingFolder).toHaveBeenCalledTimes(1))
+    expect((screen.getByLabelText('Custom folder path (optional override)') as HTMLInputElement).value).toBe('')
+
+    // Selection populates folder path.
+    fireEvent.click(selectBtn)
     await waitFor(() => {
       expect((screen.getByLabelText('Custom folder path (optional override)') as HTMLInputElement).value).toBe(
         'Clinic/FY2026-27/Bank Statements',
@@ -76,9 +92,11 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     })
   })
 
-  it('never includes the local PDF password in onPropose payloads', async () => {
+  it('never includes the local PDF password in onPropose payloads and omits misleading defaults when blank', async () => {
     const onPropose = vi.fn()
-    render(<FilingPicker onPropose={onPropose} />)
+    render(<FilingPicker initialDocumentDate="2026-04-01" onPropose={onPropose} />)
+
+    expect(screen.getByTestId('filing-path-preview').textContent).not.toContain('Drive not connected')
 
     fireEvent.click(screen.getByLabelText(/Password-protected PDF/i))
     const pwInput = screen.getByLabelText('Local PDF password') as HTMLInputElement

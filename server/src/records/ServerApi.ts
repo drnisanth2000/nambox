@@ -816,6 +816,11 @@ export class ServerApi implements NamBoxApi {
     } else if (isMailRunnerAction(a.action_type) || isMailCleanup(a.action_type)) {
       return; // B3/B4/B5: approved, and left for the mail/cleanup runner, which carries it out outside this transaction
     } else if (isHelperAction(a.action_type)) {
+      // GB5: Google Drive-only pdf.file actions never go to the Mac helper queue.
+      // Omitted target defaults to 'mac' for full backwards compatibility; 'mac' and 'both' enqueue below.
+      if (a.action_type === 'pdf.file' && a.params.target === 'gdrive') {
+        return;
+      }
       // D2/D4/D5/D6: approved, atomically queued as a durable helper job, and left with outcome = null
       // until the paired Mac helper reports execution via DevicePairingService.reportJobResult.
       let targetDeviceId: string | null = null;

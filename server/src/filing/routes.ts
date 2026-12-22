@@ -40,6 +40,21 @@ export interface FilingRouteDeps {
 }
 
 const DEFAULT_ACTOR: Actor = { id: null, kind: 'owner' };
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const SENSITIVE_PASSWORD_KEY_RE = /(?:pass(?:word|phrase)|pdf_?pw)/i;
+
+/** Recursively checks request JSON for any password/passphrase key so PDF passwords never reach the server. */
+function containsSensitivePasswordKey(value: unknown, depth = 0): boolean {
+  if (depth > 8 || value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => containsSensitivePasswordKey(item, depth + 1));
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_PASSWORD_KEY_RE.test(k)) return true;
+    if (containsSensitivePasswordKey(v, depth + 1)) return true;
+  }
+  return false;
+}
 
 async function readJson(c: Context): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
   let raw: unknown;
@@ -144,6 +159,12 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     const parsed = await readJson(c);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
+    if (body.scope !== undefined && typeof body.scope !== 'string') {
+      return c.json(
+        { code: 'invalid_scope', message: `Scope must be "${GDRIVE_REQUIRED_SCOPE}" only.` },
+        422,
+      );
+    }
     const clientId = deps.oauthClientId?.trim();
     const redirectUri = deps.oauthRedirectUri?.trim();
     if (!clientId || !redirectUri) {
@@ -185,13 +206,14 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     if (deps.secretStore && deps.tenantId) {
       removed = await deleteGDriveToken(deps.secretStore, deps.tenantId, actor);
     }
+    const cacheCleared = Boolean(deps.gdrive);
     deps.gdrive?.clearCache();
     await deps.onDisconnected?.();
     return c.json({
       ok: true,
       connected: false,
       removed,
-      cache_cleared: true,
+      cache_cleared: cacheCleared,
     });
   });
 
@@ -202,8 +224,8 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     const parsed = await readJson(c);
     if (!parsed.ok) return parsed.response;
     const body = parsed.value;
-    // Explicitly reject any attempt to send a PDF password to the server for persistence (Decision A2).
-    if ('password' in body || 'pdf_password' in body) {
+    // Recursively reject any attempt to send a PDF password/passphrase to the server (Decision A2).
+    if (containsSensitivePasswordKey(body)) {
       return c.json(
         { code: 'password_not_allowed', message: 'PDF passwords stay strictly on your Mac and are never sent to the server.' },
         422,
@@ -218,10 +240,16 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
 
     const mailId = typeof body.mail_id === 'string' ? body.mail_id : '';
     const attachmentName = typeof body.attachment_name === 'string' ? body.attachment_name : '';
-    const attachmentHash = typeof body.attachment_hash === 'string' ? body.attachment_hash : '';
-    if (!mailId.trim() || !attachmentName.trim() || !attachmentHash.trim()) {
+    const attachmentHash = typeof body.attachment_hash === 'string' ? body.attachment_hash.trim() : '';
+    if (!mailId.trim() || !attachmentName.trim() || !attachmentHash) {
       return c.json(
         { code: 'invalid_params', message: 'mail_id, attachment_name, and attachment_hash are required.' },
+        422,
+      );
+    }
+    if (!SHA256_HEX_RE.test(attachmentHash)) {
+      return c.json(
+        { code: 'invalid_params', message: 'attachment_hash must be a valid 64-character hex SHA-256 digest.' },
         422,
       );
     }
@@ -232,7 +260,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         {
           mailId,
           attachmentName,
-          attachmentHash,
+          attachmentHash: attachmentHash.toLowerCase(),
           target: body.target as FilingTarget,
           ...(typeof body.workspace === 'string' ? { workspace: body.workspace } : {}),
           ...(typeof body.category === 'string' ? { category: body.category } : {}),

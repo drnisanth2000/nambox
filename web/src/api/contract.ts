@@ -41,6 +41,7 @@ export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail
   | 'pdf.file' | 'file.cleanup' | 'agent.handoff';
 export type ActionType = LegacyActionType | FirstReleaseActionType;
 
+export type FilingTarget = 'gdrive' | 'mac' | 'both';
 // PROVISIONAL: parameter shapes of the first-release actions (A7); the server tickets may refine them.
 interface MailRef { mail_id: string }
 interface Outgoing { from_address: string; to: string[]; cc?: string[]; subject: string; body: string }
@@ -65,7 +66,8 @@ export interface ActionParamsByType {
   'mail.untrash_batch': { mail_ids: string[]; undoes_action_id: string };
   /** A password PDF binds folder, naming rule and attachment hash; its file name is set after unlock (§7). */
   'pdf.file': MailRef & { attachment_name: string; attachment_hash: string; folder: string;
-    naming: 'iso_date_content'; file_name: string | null; password_protected: boolean };
+    naming: 'iso_date_content'; file_name: string | null; password_protected: boolean;
+    target?: FilingTarget; fy_folder?: string; workspace?: string; category?: string; permanent?: boolean };
   /** Names every file; only files NamBox filed, each by its filing action (218). */
   'file.cleanup': { folder: string; files: { path: string; filed_by_action_id: string; sha256?: string }[]; device_id?: string };
   'agent.handoff': { filed_action_id: string; document: 'bank_statement' | 'invoice'; device_id?: string };

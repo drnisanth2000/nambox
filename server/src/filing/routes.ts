@@ -1,0 +1,263 @@
+// GB5 (V2-10, V2-26, V2-29): HTTP routes for unified Google Drive + Mac filing.
+// Mounted under `/api/v1` via `mountFilingRoutes(api, deps)`.
+import type { Context, Hono } from 'hono';
+import type { FilingTarget, NamBoxApi } from '../../../web/src/api/contract.js';
+import { ApiError } from '../../../web/src/api/errors.js';
+import type { Actor } from '../db/records.js';
+import {
+  buildDriveAuthUrl,
+  createDrivePkceState,
+  deleteGDriveToken,
+  GDRIVE_REQUIRED_SCOPE,
+  GDriveScopeError,
+  loadGDriveToken,
+  type GDriveClient,
+  type GDriveSecretStore,
+} from './gdrive.js';
+import {
+  buildFilingTargetPreview,
+  DEFAULT_FILING_ROOT,
+  FilingPathError,
+} from './indiaFy.js';
+import { proposeUnifiedFiling } from './orchestrator.js';
+
+export interface FilingRouteDeps {
+  records?: Pick<NamBoxApi, 'createActionProposal'>;
+  secretStore?: GDriveSecretStore;
+  tenantId?: string;
+  gdrive?: GDriveClient;
+  oauthClientId?: string;
+  oauthRedirectUri?: string;
+  rootFolderName?: string;
+  /** Whether a Mac helper device is available/paired. */
+  macAvailable?: boolean | (() => boolean | Promise<boolean>);
+  /** Called with generated PKCE verifier (never returned in HTTP response). */
+  onPkceCreated?: (state: string, codeVerifier: string) => void | Promise<void>;
+  /** Called after token removal and cache flush on disconnect. */
+  onDisconnected?: () => void | Promise<void>;
+  /** Resolves the actor for SecretStore audit events. */
+  actor?: Actor;
+}
+
+const DEFAULT_ACTOR: Actor = { id: null, kind: 'owner' };
+
+async function readJson(c: Context): Promise<{ ok: true; value: Record<string, unknown> } | { ok: false; response: Response }> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    return {
+      ok: false,
+      response: c.json({ code: 'invalid_json', message: 'Request body must be valid JSON' }, 400),
+    };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError(422, 'invalid_params', 'Request body must be a JSON object');
+  }
+  return { ok: true, value: raw as Record<string, unknown> };
+}
+
+/**
+ * Mounts GB5 filing endpoints under `/api/v1`:
+ * - GET  `/filing/status`
+ * - POST `/filing/preview`
+ * - POST `/filing/drive/auth-url`
+ * - POST `/filing/drive/disconnect`
+ * - POST `/filing/propose`
+ */
+export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
+  const rootFolderName = deps.rootFolderName ?? deps.gdrive?.getStatus().rootFolderName ?? DEFAULT_FILING_ROOT;
+  const actor = deps.actor ?? DEFAULT_ACTOR;
+
+  api.get('/filing/status', async (c) => {
+    let connected = false;
+    let scope: string = GDRIVE_REQUIRED_SCOPE;
+    let resolvedRoot = rootFolderName;
+
+    if (deps.secretStore && deps.tenantId) {
+      try {
+        const token = await loadGDriveToken(deps.secretStore, deps.tenantId);
+        if (token) {
+          connected = true;
+          scope = token.scope;
+          if (token.root_folder_name) resolvedRoot = token.root_folder_name;
+        }
+      } catch {
+        // Never leak token parsing errors or secrets to client.
+        connected = false;
+      }
+    }
+
+    const macAvailable = typeof deps.macAvailable === 'function'
+      ? await deps.macAvailable()
+      : (deps.macAvailable ?? false);
+
+    return c.json({
+      gdrive: {
+        connected,
+        scope,
+        root_folder_name: resolvedRoot,
+      },
+      mac: {
+        available: macAvailable,
+      },
+    });
+  });
+
+  api.post('/filing/preview', async (c) => {
+    const parsed = await readJson(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value;
+    try {
+      const preview = buildFilingTargetPreview({
+        workspace: typeof body.workspace === 'string' ? body.workspace : 'General',
+        category: typeof body.category === 'string' ? body.category : 'General',
+        permanent: body.permanent === true,
+        documentDate: typeof body.document_date === 'string' ? body.document_date : null,
+        allowMissingDocumentDate: body.allow_missing_document_date === true,
+        fallbackDate: typeof body.fallback_date === 'string' ? body.fallback_date : null,
+        entity: typeof body.entity === 'string' ? body.entity : 'Document',
+        docType: typeof body.doc_type === 'string' ? body.doc_type : 'File',
+        shortRef: typeof body.short_ref === 'string' ? body.short_ref : null,
+        ...(typeof body.extension === 'string' ? { extension: body.extension } : {}),
+        ...(typeof body.root_folder === 'string' ? { rootFolder: body.root_folder } : {}),
+        ...(typeof body.custom_folder_path === 'string' ? { customFolderPath: body.custom_folder_path } : {}),
+      });
+      return c.json({
+        fy_folder: preview.fyFolder,
+        folder_path: preview.folderPath,
+        file_name: preview.fileName,
+        full_path: preview.fullPath,
+        segments: preview.segments,
+        permanent: preview.permanent,
+        document_date_used: preview.documentDateUsed,
+      });
+    } catch (err) {
+      if (err instanceof FilingPathError) {
+        return c.json({ code: 'invalid_filing_path', message: err.message }, 422);
+      }
+      throw err;
+    }
+  });
+
+  api.post('/filing/drive/auth-url', async (c) => {
+    const parsed = await readJson(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value;
+    const clientId = deps.oauthClientId?.trim();
+    const redirectUri = deps.oauthRedirectUri?.trim();
+    if (!clientId || !redirectUri) {
+      return c.json(
+        { code: 'gdrive_not_configured', message: 'Google Drive OAuth is not configured on this server.' },
+        503,
+      );
+    }
+
+    const pkce = createDrivePkceState();
+    try {
+      const authUrl = buildDriveAuthUrl({
+        clientId,
+        redirectUri,
+        codeChallenge: pkce.codeChallenge,
+        state: pkce.state,
+        ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
+      });
+      await deps.onPkceCreated?.(pkce.state, pkce.codeVerifier);
+      // Never return code_verifier over HTTP.
+      return c.json({
+        auth_url: authUrl,
+        state: pkce.state,
+        scope: GDRIVE_REQUIRED_SCOPE,
+        code_challenge_method: pkce.codeChallengeMethod,
+      });
+    } catch (err) {
+      if (err instanceof GDriveScopeError) {
+        return c.json({ code: 'invalid_scope', message: err.message }, 422);
+      }
+      throw err;
+    }
+  });
+
+  api.post('/filing/drive/disconnect', async (c) => {
+    const parsed = await readJson(c);
+    if (!parsed.ok) return parsed.response;
+    let removed = false;
+    if (deps.secretStore && deps.tenantId) {
+      removed = await deleteGDriveToken(deps.secretStore, deps.tenantId, actor);
+    }
+    deps.gdrive?.clearCache();
+    await deps.onDisconnected?.();
+    return c.json({
+      ok: true,
+      connected: false,
+      removed,
+      cache_cleared: true,
+    });
+  });
+
+  api.post('/filing/propose', async (c) => {
+    if (!deps.records) {
+      return c.json({ code: 'not_built', message: 'Filing proposals require a configured record store.' }, 501);
+    }
+    const parsed = await readJson(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value;
+    // Explicitly reject any attempt to send a PDF password to the server for persistence (Decision A2).
+    if ('password' in body || 'pdf_password' in body) {
+      return c.json(
+        { code: 'password_not_allowed', message: 'PDF passwords stay strictly on your Mac and are never sent to the server.' },
+        422,
+      );
+    }
+
+    const idempotencyKey = c.req.header('idempotency-key')
+      ?? (typeof body.idempotency_key === 'string' ? body.idempotency_key : '');
+    if (!idempotencyKey.trim()) {
+      return c.json({ code: 'invalid_params', message: 'Idempotency-Key header is required.' }, 422);
+    }
+
+    const mailId = typeof body.mail_id === 'string' ? body.mail_id : '';
+    const attachmentName = typeof body.attachment_name === 'string' ? body.attachment_name : '';
+    const attachmentHash = typeof body.attachment_hash === 'string' ? body.attachment_hash : '';
+    if (!mailId.trim() || !attachmentName.trim() || !attachmentHash.trim()) {
+      return c.json(
+        { code: 'invalid_params', message: 'mail_id, attachment_name, and attachment_hash are required.' },
+        422,
+      );
+    }
+
+    try {
+      const proposal = await proposeUnifiedFiling(
+        { createActionProposal: deps.records.createActionProposal.bind(deps.records) },
+        {
+          mailId,
+          attachmentName,
+          attachmentHash,
+          target: body.target as FilingTarget,
+          ...(typeof body.workspace === 'string' ? { workspace: body.workspace } : {}),
+          ...(typeof body.category === 'string' ? { category: body.category } : {}),
+          permanent: body.permanent === true,
+          documentDate: typeof body.document_date === 'string' ? body.document_date : null,
+          allowMissingDocumentDate: body.allow_missing_document_date === true,
+          fallbackDate: typeof body.fallback_date === 'string' ? body.fallback_date : null,
+          ...(typeof body.entity === 'string' ? { entity: body.entity } : {}),
+          ...(typeof body.doc_type === 'string' ? { docType: body.doc_type } : {}),
+          shortRef: typeof body.short_ref === 'string' ? body.short_ref : null,
+          ...(typeof body.extension === 'string' ? { extension: body.extension } : {}),
+          ...(typeof body.folder === 'string' ? { folder: body.folder } : {}),
+          fileName: typeof body.file_name === 'string' ? body.file_name : null,
+          passwordProtected: body.password_protected === true,
+          ...(typeof body.rationale === 'string' ? { rationale: body.rationale } : {}),
+          aboutRecordId: typeof body.about_record_id === 'string' ? body.about_record_id : null,
+          idempotencyKey,
+        },
+      );
+      return c.json(proposal, 201);
+    } catch (err) {
+      if (err instanceof FilingPathError) {
+        return c.json({ code: 'invalid_filing_path', message: err.message }, 422);
+      }
+      throw err;
+    }
+  });
+}

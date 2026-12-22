@@ -1,0 +1,243 @@
+.nb-fp-card {
+  background: var(--card);
+  border: 1px solid var(--hairline);
+  border-radius: 16px;
+  padding: 18px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+
+.nb-fp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.nb-fp-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.nb-fp-lead {
+  margin: 6px 0 14px;
+  font-size: 13px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.nb-fp-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--label);
+  white-space: nowrap;
+}
+
+.nb-fp-badge-permanent {
+  background: color-mix(in oklab, var(--ok) 16%, transparent);
+  color: var(--ok);
+}
+
+.nb-fp-badge-danger {
+  background: color-mix(in oklab, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.nb-fp-segmented {
+  display: flex;
+  gap: 4px;
+  background: var(--rail);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 4px;
+  margin-bottom: 14px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.nb-fp-segment {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  padding: 6px 8px;
+  background: transparent;
+  border: 0;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nb-fp-segment[aria-pressed='true'] {
+  background: var(--window);
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(16, 42, 67, 0.08);
+}
+
+.nb-fp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 680px) {
+  .nb-fp-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .nb-fp-segment {
+    font-size: 12px;
+    padding: 6px 4px;
+  }
+}
+
+.nb-fp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.nb-fp-field-full {
+  grid-column: 1 / -1;
+}
+
+.nb-fp-label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.nb-fp-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--window);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.nb-fp-row-nowrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nb-fp-row-nowrap > .nb-fp-input {
+  flex: 1;
+}
+
+.nb-fp-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.nb-fp-preview-box {
+  margin-top: 14px;
+  background: var(--window);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.nb-fp-preview-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--text-3);
+  margin-bottom: 4px;
+}
+
+.nb-fp-preview-path {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.nb-fp-password-panel {
+  margin-top: 12px;
+  background: var(--window);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nb-fp-alert {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--danger);
+}
+
+.nb-fp-status {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: var(--ok);
+}
+
+.nb-fp-meta {
+  font-size: 12px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+.nb-fp-footer {
+  margin-top: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.nb-fp-button {
+  border: 1px solid var(--hairline);
+  background: var(--window);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 8px 14px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.nb-fp-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.nb-fp-primary-button {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+}

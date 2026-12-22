@@ -85,8 +85,17 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   'mail.delete_forever': { required: { mail_id: text }, optional: { after_action_id: text } },
   'mail.trash_batch': { required: { mail_ids: uniqueTexts } },
   'mail.untrash_batch': { required: { mail_ids: uniqueTexts, undoes_action_id: text } },
-  'pdf.file': { required: { mail_id: text, attachment_name: text, attachment_hash: text, folder: text,
-    naming: oneOf('iso_date_content'), file_name: textOrNull, password_protected: bool } },
+  'pdf.file': {
+    required: { mail_id: text, attachment_name: text, attachment_hash: text, folder: text,
+      naming: oneOf('iso_date_content'), file_name: textOrNull, password_protected: bool },
+    optional: {
+      target: oneOf('gdrive', 'mac', 'both'),
+      fy_folder: text,
+      workspace: text,
+      category: text,
+      permanent: bool,
+    },
+  },
   'file.cleanup': { required: { folder: text, files: list(filedFile, 1) }, optional: { device_id: uuid } },
   'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') }, optional: { device_id: uuid } },
 };
@@ -96,7 +105,13 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
  * (Mac disks ignore case), and any path with a ".." step, which could climb back into them.
  */
 export function isForbiddenFolder(path: string): boolean {
-  return path.split(/[\\/]/).some((step) => step === '..' || /^(downloads|desktop)$/i.test(step));
+  if (/[\u0000-\u001f\u007f]/.test(path)) return true;
+  const cleaned = path.normalize('NFKC').replace(/\p{Cf}/gu, '').trim();
+  if (!cleaned) return true;
+  return cleaned.split(/[\\/]/).some((rawStep) => {
+    const step = rawStep.trim();
+    return step === '..' || step === '.' || /^(downloads|desktop)\.?$/i.test(step);
+  });
 }
 
 function invalid(message: string): ApiError {

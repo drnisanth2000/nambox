@@ -12,6 +12,7 @@ import {
 } from '../../app/preferences'
 import { useApiData } from '../../app/useApiData'
 import { ACCENTS } from '../../theme/accents'
+import { FilingPicker } from '../../components/FilingPicker'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import css from './Settings.module.css'
 
@@ -586,6 +587,10 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
             </div>
           </section>
         </div>
+      </div>
+
+      <div style={{ marginTop: 18 }}>
+        <FilingPicker />
       </div>
     </div>
   )

@@ -23,11 +23,14 @@ import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
 import { createCachedLabelLoader } from './mail/routes.js';
 import { createGmailAttachmentFetcher } from './pdf/index.js';
+import { ContextCardsService } from './context/index.js';
+import { StructuralClassifier } from './ml/index.js';
 import { ServerApi } from './records/ServerApi.js';
+import { SmartRouter } from './router/index.js';
 import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
-import { BudgetService, StudyService } from './study/index.js';
+import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 
@@ -139,6 +142,21 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const studyService = new StudyService({ sql, tenantId, studyStart });
       appOpts.study = studyService;
       appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
+      const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
+      const contextCards = new ContextCardsService({ sql, tenantId });
+      const smartRouter = new SmartRouter({
+        rules: appOpts.rules as RulesService,
+        classifier: new StructuralClassifier(),
+        ...(env.NAMBOX_OPENROUTER_MODEL?.trim() ? { generativeModelId: env.NAMBOX_OPENROUTER_MODEL.trim() } : {}),
+        ...(env.NAMBOX_DECISION_MODEL?.trim() ? { pinnedDecisionModelId: env.NAMBOX_DECISION_MODEL.trim() } : {}),
+        shadowMode: true,
+      });
+      appOpts.routerV2 = {
+        router: smartRouter,
+        threeWayStudy,
+        contextCards,
+        tenantId,
+      };
       const secrets = new SecretStore(sql, keyring);
       appOpts.auth = new AuthService({
         sql,

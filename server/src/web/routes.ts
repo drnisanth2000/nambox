@@ -29,6 +29,7 @@ import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
+import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
 
@@ -187,6 +188,8 @@ export interface ApiRouterDeps {
   tenantId?: string;
   /** Optional GB5 unified Google Drive + Mac filing route dependencies. */
   filing?: FilingRouteDeps;
+  /** Optional GB6 V2 router, 3-way study, and Workspace Context Cards dependencies. */
+  routerV2?: RouterV2RouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -679,6 +682,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await readJsonObject(c);
     await requireRules().removeRule(c.req.param('id'), idempotencyKey(c));
     return c.json(null);
+  });
+
+  // --- GB6 V2 Smart Router, 3-way study, and Workspace Context Cards ---
+  // Mounted BEFORE /study/:mailId so /study/scorecard is never matched as :mailId.
+  mountRouterV2Routes(api, {
+    ...deps.routerV2,
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
   });
 
   // --- Unbuilt first-release routes (replaced by C5, C7, C8, D2, B6) ---

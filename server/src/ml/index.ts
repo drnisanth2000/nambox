@@ -1,0 +1,31 @@
+export {
+  ALLOWED_FEATURE_KEYS,
+  ALLOWED_SUBJECT_SHAPE_KEYS,
+  ALLOWED_TOKEN_PREFIXES,
+  PHI_CLINICAL_DOMAIN,
+  assertAllowlistedFeatures,
+  extractSenderDomain,
+  extractStructuralFeatures,
+  extractSubjectShape,
+  isClinicalDomain,
+  isValidStructuralToken,
+  sanitizeDept,
+  toFeatureTokens,
+  type FeatureExtractionInput,
+  type LengthBucket,
+  type StructuralFeatures,
+  type SubjectShape,
+} from './features.js';
+export {
+  DEFAULT_MAX_CLASSES,
+  DEFAULT_MAX_VOCAB_SIZE,
+  StructuralClassifier,
+  auditModelWeightsSnapshot,
+  choiceToLabelKey,
+  labelKeyToChoice,
+  type ClassifierPrediction,
+  type ModelWeightsSnapshot,
+  type StructuralClassifierOptions,
+  type TokenEntry,
+} from './classifier.js';
+export { ML_WEIGHTS_KIND, ModelWeightsStore } from './store.js';

@@ -16,7 +16,8 @@ import { assignStudySlot, type Rng } from './random.js';
 
 export const STUDY_MAX_MAILS = 1000;
 const STUDY_WINDOW_MONTHS = 6;
-const ENTRY_KIND = 'study_entry';
+export const STUDY_ENTRY_KIND = 'study_entry';
+const ENTRY_KIND = STUDY_ENTRY_KIND;
 const SYSTEM = { id: null, kind: 'system' } as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ALLOWED_ACTIONS = new Set(['keep', 'archive', 'reply', 'trash']);
@@ -411,7 +412,7 @@ export class StudyService {
   }
 }
 
-function validateAndNormalizeChoice(c: unknown): MailChoice {
+export function validateAndNormalizeChoice(c: unknown): MailChoice {
   if (c === null || typeof c !== 'object' || Array.isArray(c)) {
     throw new ApiError(422, 'invalid_params', 'Choice must be an object with tags and action');
   }
@@ -433,7 +434,7 @@ function validateAndNormalizeChoice(c: unknown): MailChoice {
   };
 }
 
-function sameChoice(a: MailChoice, b: MailChoice): boolean {
+export function sameChoice(a: MailChoice, b: MailChoice): boolean {
   if (a.action !== b.action) return false;
   const aTags = [...a.tags].sort();
   const bTags = [...b.tags].sort();

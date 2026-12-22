@@ -19,7 +19,7 @@ export function isSafeModelTag(tag: string, allowedTags?: ReadonlySet<string>): 
   if (typeof tag !== 'string') return false;
   const normalized = tag.trim().toLowerCase();
   if (!SAFE_MODEL_TAG_RE.test(normalized)) return false;
-  if (allowedTags && allowedTags.size > 0 && !allowedTags.has(normalized)) return false;
+  if (allowedTags !== undefined && !allowedTags.has(normalized)) return false;
   // Reject PAN / Aadhaar / phone / health_id / doctor tokens even if lowercase slug-shaped.
   return checkLeak({ tag: normalized }, { names: [], addresses: [], strict: true }).ok;
 }
@@ -70,14 +70,14 @@ export function choiceToLabelKey(choice: MailChoice, allowedTags?: ReadonlySet<s
   return JSON.stringify([action, [...safeTags].sort()]);
 }
 
-function isValidClassKey(key: string): boolean {
+function isValidClassKey(key: string, allowedTags?: ReadonlySet<string>): boolean {
   if (!key || key.length > 512 || !key.startsWith('[')) return false;
   try {
     const parsed: unknown = JSON.parse(key);
     if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;
     const [act, tags] = parsed as [unknown, unknown[]];
     if (act !== null && (typeof act !== 'string' || !ALLOWED_ACTIONS.has(act))) return false;
-    return tags.every((t) => typeof t === 'string' && isSafeModelTag(t));
+    return tags.every((t) => typeof t === 'string' && isSafeModelTag(t, allowedTags));
   } catch {
     return false;
   }
@@ -127,18 +127,21 @@ function isNonNegativeFinite(v: unknown): v is number {
 }
 
 /** Validates that a snapshot contains strictly structural tokens, safe class keys, and finite non-negative counts. */
-export function auditModelWeightsSnapshot(snapshot: ModelWeightsSnapshot): { ok: true } | { ok: false; invalidTokens: string[] } {
+export function auditModelWeightsSnapshot(
+  snapshot: ModelWeightsSnapshot,
+  allowedTags?: ReadonlySet<string>,
+): { ok: true } | { ok: false; invalidTokens: string[] } {
   const invalidTokens: string[] = [];
   if (!isNonNegativeFinite(snapshot.total_examples) || !isNonNegativeFinite(snapshot.step_seq)) {
     invalidTokens.push('metadata:counters');
   }
   for (const [cls, cnt] of Object.entries(snapshot.class_counts)) {
-    if (!isValidClassKey(cls) || !isNonNegativeFinite(cnt)) {
+    if (!isValidClassKey(cls, allowedTags) || !isNonNegativeFinite(cnt)) {
       invalidTokens.push(`class_count:${cls}`);
     }
   }
   for (const [cls, cnt] of Object.entries(snapshot.class_token_totals)) {
-    if (!isValidClassKey(cls) || !isNonNegativeFinite(cnt)) {
+    if (!isValidClassKey(cls, allowedTags) || !isNonNegativeFinite(cnt)) {
       invalidTokens.push(`class_total:${cls}`);
     }
   }
@@ -152,7 +155,7 @@ export function auditModelWeightsSnapshot(snapshot: ModelWeightsSnapshot): { ok:
       continue;
     }
     for (const [lbl, cnt] of Object.entries(entry.counts ?? {})) {
-      if (!isValidClassKey(lbl) || !isNonNegativeFinite(cnt)) {
+      if (!isValidClassKey(lbl, allowedTags) || !isNonNegativeFinite(cnt)) {
         invalidTokens.push(`count:${token}`);
       }
     }
@@ -310,14 +313,21 @@ export class StructuralClassifier {
   }
 
   /** Restores a classifier from a validated structural-only snapshot. */
-  static fromSnapshot(snapshot: ModelWeightsSnapshot): StructuralClassifier {
-    const audit = auditModelWeightsSnapshot(snapshot);
+  static fromSnapshot(
+    snapshot: ModelWeightsSnapshot,
+    opts?: Pick<StructuralClassifierOptions, 'allowedTags'>,
+  ): StructuralClassifier {
+    const allowedSet = opts?.allowedTags !== undefined
+      ? new Set([...opts.allowedTags].map((t) => t.trim().toLowerCase()).filter((t) => SAFE_MODEL_TAG_RE.test(t)))
+      : undefined;
+    const audit = auditModelWeightsSnapshot(snapshot, allowedSet);
     if (!audit.ok) {
       throw new Error(`Refusing to load non-structural tokens: ${audit.invalidTokens.join(', ')}`);
     }
     const clf = new StructuralClassifier({
       maxVocabSize: snapshot.max_vocab_size,
       maxClasses: snapshot.max_classes,
+      ...(opts?.allowedTags !== undefined ? { allowedTags: opts.allowedTags } : {}),
     });
     clf.totalExamples = Math.max(0, snapshot.total_examples);
     clf.stepSeq = Math.max(0, snapshot.step_seq);

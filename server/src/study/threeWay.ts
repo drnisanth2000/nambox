@@ -17,9 +17,15 @@ import { withTenant } from '../db/tenant.js';
 import {
   STUDY_ENTRY_KIND,
   STUDY_MAX_MAILS,
-  sameChoice,
   validateAndNormalizeChoice,
 } from './study.js';
+
+function sameChoiceIgnoreCase(a: MailChoice, b: MailChoice): boolean {
+  if (a.action !== b.action) return false;
+  const aTags = [...new Set(a.tags.map((t) => t.trim().toLowerCase()))].sort();
+  const bTags = [...new Set(b.tags.map((t) => t.trim().toLowerCase()))].sort();
+  return aTags.length === bTags.length && aTags.every((t, i) => t === bTags[i]);
+}
 
 export type ThreeWayEngineKey = 'generative_llm' | 'decision_model' | 'local_ml_rules';
 export type OptionLabel = 'Option A' | 'Option B' | 'Option C';
@@ -577,7 +583,7 @@ export class ThreeWayStudyService {
         const matchFor = (key: ThreeWayEngineKey): boolean | null => {
           const eng = row.fields.engines[key];
           if (eng.status !== 'completed' || eng.choice === null) return null;
-          return sameChoice(normalized, eng.choice);
+          return sameChoiceIgnoreCase(normalized, eng.choice);
         };
 
         const genMatched = matchFor('generative_llm');
@@ -587,7 +593,7 @@ export class ThreeWayStudyService {
         let resolvedChosenOption: OptionLabel | 'edited' | 'custom';
         if (chosenOption === 'Option A' || chosenOption === 'Option B' || chosenOption === 'Option C') {
           const eng = row.fields.engines[row.fields.option_map[chosenOption]];
-          resolvedChosenOption = eng.status === 'completed' && eng.choice !== null && sameChoice(normalized, eng.choice)
+          resolvedChosenOption = eng.status === 'completed' && eng.choice !== null && sameChoiceIgnoreCase(normalized, eng.choice)
             ? chosenOption
             : 'edited';
         } else if (chosenOption === 'edited' || chosenOption === 'custom') {
@@ -595,7 +601,7 @@ export class ThreeWayStudyService {
         } else {
           resolvedChosenOption = OPTION_LABELS.find((lbl) => {
             const eng = row.fields.engines[row.fields.option_map[lbl]];
-            return eng.status === 'completed' && eng.choice !== null && sameChoice(normalized, eng.choice);
+            return eng.status === 'completed' && eng.choice !== null && sameChoiceIgnoreCase(normalized, eng.choice);
           }) ?? 'custom';
         }
 

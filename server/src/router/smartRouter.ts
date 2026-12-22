@@ -427,6 +427,13 @@ export class SmartRouter {
       });
       const pred = this.o.classifier.predict(features);
       t2Latency = elapsedMs(t2Start);
+      const canonicalTagMap = new Map(input.workspaceTags.map((t) => [t.trim().toLowerCase(), t]));
+      const predChoice: MailChoice | null = pred
+        ? {
+            tags: pred.choice.tags.map((t) => canonicalTagMap.get(t.trim().toLowerCase()) ?? t).sort(),
+            action: pred.choice.action,
+          }
+        : null;
       const t2MeetsThreshold = pred !== null && pred.confidence >= this.mlThreshold;
 
       trace.push({
@@ -436,7 +443,7 @@ export class SmartRouter {
         would_short_circuit: t2MeetsThreshold,
         confidence: pred?.confidence ?? null,
         latency_ms: t2Latency,
-        choice: pred?.choice ?? null,
+        choice: predChoice,
         cost_micros: 0,
       });
       if (!isPhi) {
@@ -456,7 +463,7 @@ export class SmartRouter {
 
       if (t2MeetsThreshold && chosenTier === 'none') {
         chosenTier = 'ml';
-        proposal = pred.choice;
+        proposal = predChoice;
         chosenConfidence = pred.confidence;
       }
       if (t2MeetsThreshold && !shadowMode) {

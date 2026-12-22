@@ -49,7 +49,7 @@ export class ModelWeightsStore {
         };
       }
       return {
-        classifier: StructuralClassifier.fromSnapshot(row.fields.snapshot),
+        classifier: StructuralClassifier.fromSnapshot(row.fields.snapshot, opts),
         recordId: row.record_id,
         versionId: row.version_id,
       };

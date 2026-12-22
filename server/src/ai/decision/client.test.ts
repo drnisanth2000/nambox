@@ -38,6 +38,14 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
       'vendor/model@free',
       'vendor/model@edge',
       'vendor/model:2024-07-18-latest',
+      'vendor/model-20999999',
+      'vendor/model-20123456',
+      'vendor/model@2099-99-99',
+      'vendor/model-2099-13-45',
+      'vendor/model:latest-2024-07-18',
+      'vendor/model:free-2024-07-18',
+      'vendor/model:free:2024-07-18',
+      'vendor/model:beta-v1.0',
     ]) {
       expect(() => assertPinnedModelVersion(bad)).toThrow(UnpinnedDecisionModelError);
     }

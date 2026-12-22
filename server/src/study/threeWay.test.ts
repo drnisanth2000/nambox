@@ -195,7 +195,12 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
   it('keeps existing 2-way StudyService fully backwards-compatible on the same tenant', async () => {
     const tenant = await newTenant();
     const twoWay = new StudyService({ sql: app, tenantId: tenant, studyStart: STUDY_START });
-    const threeWay = new ThreeWayStudyService({ sql: app, tenantId: tenant, studyStart: STUDY_START });
+    const threeWay = new ThreeWayStudyService({
+      sql: app,
+      tenantId: tenant,
+      studyStart: STUDY_START,
+      randomInt: (max) => Math.min(1, max - 1), // deterministic non-blind (1 !== 0)
+    });
 
     const card2 = await twoWay.enrollMail({
       mailId: 'legacy-2way-1',
@@ -241,5 +246,35 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
     expect(decidedMismatch.options?.some((o) => o.status === 'paused')).toBe(true);
     expect(decidedMismatch.protocol_deviations).toHaveLength(1);
     expect(decidedMismatch.protocol_deviations[0]?.engine).toBe('decision_model');
+  });
+
+  it('matches tags case-insensitively between canonical display casing and lowercase ML predictions', async () => {
+    const tenant = await newTenant();
+    const svc = new ThreeWayStudyService({
+      sql: app,
+      tenantId: tenant,
+      studyStart: STUDY_START,
+      randomInt: (max) => Math.min(1, max - 1),
+    });
+    await svc.enrollThreeWayMail({
+      mailId: 'tw-case-1',
+      phi: false,
+      arrivedAt: new Date('2027-01-07T09:00:00Z'),
+      engines: {
+        generative_llm: { status: 'completed', choice: { tags: ['Company'], action: 'archive' }, latencyMs: 300, costMicros: 500 },
+        decision_model: { status: 'completed', choice: { tags: ['Company'], action: 'archive' }, latencyMs: 120, costMicros: 200 },
+        local_ml_rules: { status: 'completed', choice: { tags: ['company'], action: 'archive' }, latencyMs: 0.3, costMicros: 0, confidence: 0.9 },
+      },
+    });
+    const decided = await svc.decideThreeWayMail(
+      'tw-case-1',
+      { tags: ['Company'], action: 'archive' },
+      'tw-case-key-1',
+    );
+    expect(decided.outcomes).toEqual({
+      generative_llm_matched: true,
+      decision_model_matched: true,
+      local_ml_rules_matched: true,
+    });
   });
 });

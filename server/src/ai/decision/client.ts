@@ -22,11 +22,29 @@ import type { GenericCaseQuestion } from '../patient/types.js';
 
 export const DEFAULT_DECISION_CONTEXT_TOKENS = 500;
 const MAX_RATIONALE_CHARS = 500;
-const FLOATING_TAG_RE = /(?:[:@-](?:latest|auto|default|preview|nightly|beta|edge|free|extended|thinking|nitro|dev|canary|alpha|rc|stable|main|master))$/i;
-const PINNED_DATE_SUFFIX_RE = /[-:@](20\d{2}-?\d{2}-?\d{2}|20\d{2}-\d{2})$/;
+const FLOATING_VARIANT_SEGMENT_RE = /[:@-](?:latest|auto|default|preview|nightly|beta|edge|free|extended|thinking|nitro|dev|canary|alpha|rc|stable|main|master)(?=[:@-]|$)/i;
+const PINNED_DATE_SUFFIX_RE = /[-:@](20\d{2})-?(\d{2})(?:-?(\d{2}))?$/;
 const PINNED_SUFFIX_RE = /(?:[-:@]20\d{2}-?\d{2}-?\d{2}|[-:@]20\d{2}-\d{2}|@(?:v?\d+\.\d+(?:\.\d+)?|[0-9a-f]{7,40})|:v?\d+(?:\.\d+)+|-v?\d+(?:\.\d+)+)$/i;
 // `@` is restricted strictly to the trailing pin segment (never email addresses in provider/model names).
 const MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}\/[a-z0-9][a-z0-9._:-]{0,95}(?:@[a-z0-9._-]{4,40})?$/i;
+
+function isValidCalendarYearMonthDay(year: number, month: number, day?: number): boolean {
+  if (!Number.isInteger(year) || year < 2000 || year > 2099) return false;
+  if (!Number.isInteger(month) || month < 1 || month > 12) return false;
+  if (day === undefined) return true;
+  if (!Number.isInteger(day) || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
+}
+
+function hasValidTrailingDatePin(model: string): boolean {
+  const m = PINNED_DATE_SUFFIX_RE.exec(model);
+  if (!m) return true;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = m[3] !== undefined ? Number(m[3]) : undefined;
+  return isValidCalendarYearMonthDay(year, month, day);
+}
 
 export const DecisionResponseSchema = z.object({
   workspace_tags: z.array(z.string().max(64)).max(16),
@@ -59,9 +77,15 @@ export class UnpinnedDecisionModelError extends Error {
   }
 }
 
-/** Strips ONLY a verified trailing snapshot date pin (e.g. -2024-07-18, @2026-12) for strict C3 scanning. */
+/** Strips ONLY a verified, valid calendar trailing snapshot date pin (e.g. -2024-07-18, @2026-12) for strict C3 scanning. */
 export function stripTrailingModelDatePin(model: string): string {
-  return model.replace(PINNED_DATE_SUFFIX_RE, '');
+  const m = PINNED_DATE_SUFFIX_RE.exec(model);
+  if (!m) return model;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = m[3] !== undefined ? Number(m[3]) : undefined;
+  if (!isValidCalendarYearMonthDay(year, month, day)) return model;
+  return model.slice(0, m.index);
 }
 
 /** Validates that a hosted Decision Model identifier carries an explicit pinned version/date and contains no PII/IDs. */
@@ -70,9 +94,10 @@ export function assertPinnedModelVersion(model: string): string {
   const trimmed = model.trim();
   if (!trimmed || /\s/.test(trimmed)) throw new UnpinnedDecisionModelError(model);
   if (trimmed.toLowerCase() === 'openrouter/auto') throw new UnpinnedDecisionModelError(trimmed);
-  if (FLOATING_TAG_RE.test(trimmed)) throw new UnpinnedDecisionModelError(trimmed);
+  if (FLOATING_VARIANT_SEGMENT_RE.test(trimmed)) throw new UnpinnedDecisionModelError(trimmed);
   if (!MODEL_SLUG_RE.test(trimmed)) throw new UnpinnedDecisionModelError(trimmed);
   if (!PINNED_SUFFIX_RE.test(trimmed)) throw new UnpinnedDecisionModelError(trimmed);
+  if (!hasValidTrailingDatePin(trimmed)) throw new UnpinnedDecisionModelError(trimmed);
   // Ensure provider/model slug itself never embeds emails, Aadhaar, PAN, phone numbers, health IDs, or doctor names.
   const modelForScan = stripTrailingModelDatePin(trimmed);
   const slugLeak = checkLeak({ model: modelForScan }, { names: [], addresses: [], strict: true });
@@ -222,6 +247,8 @@ export class DecisionModelClient {
 
     // 3. Fail closed on phi=true BEFORE budget check or outbound call if no generic case question
     //    or if explicit codebook phiLeakContext (names & addresses) was omitted.
+    let phiNames: string[] = [];
+    let phiAddresses: string[] = [];
     if (isPhi) {
       if (!isGenericCaseQuestion(input.genericCaseQuestion)) {
         return { ok: false, reason: 'phi_blocked', hits: [], latencyMs: elapsed() };
@@ -235,6 +262,9 @@ export class DecisionModelClient {
       ) {
         return { ok: false, reason: 'phi_blocked', hits: [], latencyMs: elapsed() };
       }
+      // Snapshot before any await so caller mutation mid-flight cannot weaken leak checking (TOCTOU).
+      phiNames = [...input.phiLeakContext.names];
+      phiAddresses = [...input.phiLeakContext.addresses];
     } else if (!input.encodeInput) {
       return { ok: false, reason: 'malformed_answer', latencyMs: elapsed() };
     }
@@ -257,8 +287,8 @@ export class DecisionModelClient {
 
     if (isPhi) {
       const q = input.genericCaseQuestion!;
-      leakNames = [...input.phiLeakContext!.names];
-      leakAddresses = [...input.phiLeakContext!.addresses];
+      leakNames = phiNames;
+      leakAddresses = phiAddresses;
       const sysParts = [
         'You are NamBox Decision Model classifying an anonymous generic clinical case question.',
         'Respond strictly with JSON: {"workspace_tags": string[], "action": "keep"|"archive"|"reply"|"trash"|null, "confidence": number (0..1), "rationale": string}.',
@@ -370,7 +400,10 @@ export class DecisionModelClient {
     }
 
     // 7. Charge budget atomically ONLY AFTER encode() and C3 checkLeak() succeeded, immediately before transport.send().
-    const estimatedCostUsd = input.estimatedCostUsd ?? 0.0005;
+    const estimatedCostUsd =
+      typeof input.estimatedCostUsd === 'number' && Number.isFinite(input.estimatedCostUsd) && input.estimatedCostUsd >= 0
+        ? input.estimatedCostUsd
+        : 0.0005;
     if (this.o.budgets) {
       const spend = await this.o.budgets.trySpend({
         budget: input.budget,
@@ -401,8 +434,14 @@ export class DecisionModelClient {
         zeroDataRetention: true,
       });
       rawContent = response.content;
-      promptTokens = Math.max(0, Math.floor(response.usage?.promptTokens ?? 0));
-      completionTokens = Math.max(0, Math.floor(response.usage?.completionTokens ?? 0));
+      const rawPrompt = response.usage?.promptTokens;
+      const rawCompletion = response.usage?.completionTokens;
+      promptTokens = typeof rawPrompt === 'number' && Number.isFinite(rawPrompt) && rawPrompt >= 0
+        ? Math.floor(rawPrompt)
+        : 0;
+      completionTokens = typeof rawCompletion === 'number' && Number.isFinite(rawCompletion) && rawCompletion >= 0
+        ? Math.floor(rawCompletion)
+        : 0;
     } catch (err) {
       return {
         ok: false,

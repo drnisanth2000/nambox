@@ -231,5 +231,34 @@ describe('ml: ModelWeightsStore canonical records persistence', () => {
       WHERE r.kind = ${ML_WEIGHTS_KIND}
       ORDER BY a.seq ASC`);
     expect(rows.map((r) => r.action)).toEqual(['ml.weights_created', 'ml.weights_updated']);
+
+    // Round-trip save() -> load({ allowedTags }) preserves allowlist across restart and drops 'aarav_mehta'.
+    const restrictedStore = new ModelWeightsStore({ sql: app, tenantId, modelKey: 'restricted_nb' });
+    const allowed = ['company', 'finance'];
+    const rClf = new StructuralClassifier({ allowedTags: allowed });
+    rClf.train(
+      extractStructuralFeatures({ sender: 'a@vendor.example.test', subject: 'Hi', hasPdf: false, dept: 'company', phi: false }),
+      { tags: ['company', 'aarav_mehta'], action: 'archive' },
+    );
+    await restrictedStore.save(rClf);
+    const reloaded = await restrictedStore.load({ allowedTags: allowed });
+    reloaded.classifier.train(
+      extractStructuralFeatures({ sender: 'b@vendor.example.test', subject: 'Hi', hasPdf: false, dept: 'company', phi: false }),
+      { tags: ['aarav_mehta'], action: 'keep' },
+    );
+    expect(JSON.stringify(reloaded.classifier.toSnapshot())).not.toContain('aarav_mehta');
+
+    // Tampered snapshot containing 'aarav_mehta' must be rejected when loaded with allowedTags.
+    const tampered = rClf.toSnapshot();
+    tampered.class_counts['["keep",["aarav_mehta"]]'] = 1;
+    expect(() => StructuralClassifier.fromSnapshot(tampered, { allowedTags: allowed })).toThrow();
+
+    // Empty allowedTags fails closed (denies all tags in class labels).
+    const denyAll = new StructuralClassifier({ allowedTags: [] });
+    denyAll.train(
+      extractStructuralFeatures({ sender: 'c@vendor.example.test', subject: 'Hi', hasPdf: false, dept: 'company', phi: false }),
+      { tags: ['company'], action: 'keep' },
+    );
+    expect(Object.keys(denyAll.toSnapshot().class_counts)).toEqual(['["keep",[]]']);
   });
 });

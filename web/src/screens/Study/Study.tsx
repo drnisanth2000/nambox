@@ -50,6 +50,16 @@ export function Study({
   const [busy, setBusy] = useState(false)
   const [decideError, setDecideError] = useState<string | null>(null)
   const pendingKey = useRef<{ sig: string; key: string } | null>(null)
+  const mountedRef = useRef(true)
+  const activeMailIdRef = useRef(mailId)
+  activeMailIdRef.current = mailId
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -73,27 +83,35 @@ export function Study({
   }, [mailId, initialStatus, initialCard, initialScorecard, initialContextCards])
 
   async function handleDecide(choice: MailChoice, chosenOption: OptionLabel | 'custom') {
+    const reqMailId = mailId
     setBusy(true)
     setDecideError(null)
-    const sig = decisionSignature(mailId, choice, chosenOption)
+    const sig = decisionSignature(reqMailId, choice, chosenOption)
     const key = pendingKey.current?.sig === sig
       ? pendingKey.current.key
-      : `three-way-${mailId}-${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now()}`
+      : `three-way-${reqMailId}-${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now()}`
     pendingKey.current = { sig, key }
     try {
       const updated = onDecide
         ? await onDecide(choice, chosenOption)
-        : await decideThreeWayStudy(mailId, choice, key, chosenOption, apiOptions)
+        : await decideThreeWayStudy(reqMailId, choice, key, chosenOption, apiOptions)
       pendingKey.current = null
+      if (!mountedRef.current || activeMailIdRef.current !== reqMailId) return
       setCard(updated)
       if (!onDecide) {
         const nextScorecard = await fetchStudyScorecard(apiOptions).catch(() => null)
-        if (nextScorecard) setScorecard(nextScorecard)
+        if (nextScorecard && mountedRef.current && activeMailIdRef.current === reqMailId) {
+          setScorecard(nextScorecard)
+        }
       }
     } catch (err) {
-      setDecideError(err instanceof Error ? err.message : 'Your decision could not be saved.')
+      if (mountedRef.current && activeMailIdRef.current === reqMailId) {
+        setDecideError(err instanceof Error ? err.message : 'Your decision could not be saved.')
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current && activeMailIdRef.current === reqMailId) {
+        setBusy(false)
+      }
     }
   }
 

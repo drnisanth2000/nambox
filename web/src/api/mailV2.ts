@@ -87,14 +87,32 @@ export function deriveWorkspaces(registry: Registry | undefined): string[] {
   return deriveWorkspaceOptions(registry).map((o) => o.label);
 }
 
+const EXACT_BIN_FOLDERS = new Set([
+  '[gmail]/trash',
+  '[gmail]/bin',
+  '[google mail]/trash',
+  '[google mail]/bin',
+]);
+
+const EXACT_SPAM_FOLDERS = new Set([
+  '[gmail]/spam',
+  '[gmail]/junk',
+  '[google mail]/spam',
+  '[google mail]/junk',
+]);
+
 /** Returns canonical Gmail tab bucket for a mail record without mutating anything. */
 export function tabOfMailRecord(row: Pick<RecordView, 'current'>): GmailTabKey {
   const gmail = row.current.fields.gmail as { folder_kind?: unknown; category?: unknown; folder?: unknown } | undefined;
-  const folderKind = typeof gmail?.folder_kind === 'string' ? gmail.folder_kind.toLowerCase() : '';
-  const folder = typeof gmail?.folder === 'string' ? gmail.folder.toLowerCase() : '';
-  if (folderKind === 'bin' || folder.includes('trash') || folder.includes('bin')) return 'bin';
-  if (folderKind === 'spam' || folder.includes('spam') || folder.includes('junk')) return 'spam';
-  const category = typeof gmail?.category === 'string' ? gmail.category.toLowerCase() : '';
+  const folderKind = typeof gmail?.folder_kind === 'string' ? gmail.folder_kind.trim().toLowerCase() : '';
+  if (folderKind === 'bin') return 'bin';
+  if (folderKind === 'spam') return 'spam';
+  if (folderKind !== 'inbox' && folderKind !== 'all_mail') {
+    const folder = typeof gmail?.folder === 'string' ? gmail.folder.trim().toLowerCase() : '';
+    if (EXACT_BIN_FOLDERS.has(folder)) return 'bin';
+    if (EXACT_SPAM_FOLDERS.has(folder)) return 'spam';
+  }
+  const category = typeof gmail?.category === 'string' ? gmail.category.trim().toLowerCase() : '';
   if (category === 'promotions') return 'promotions';
   return 'primary';
 }

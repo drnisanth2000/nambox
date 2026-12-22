@@ -52,17 +52,16 @@ function firstSender(value: AddressObject | AddressObject[] | undefined): { from
 }
 
 function extractDeliveredTo(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): string[] {
-  const out = new Set<string>();
   for (const h of headerLines ?? []) {
     if (h.key.toLowerCase() !== 'delivered-to') continue;
     const raw = h.line.replace(/^delivered-to:\s*/i, '').trim();
     const angle = raw.match(/<([^>\s]+@[^>\s]+)>/);
     const candidate = (angle?.[1] ?? raw).trim().toLowerCase();
     if (candidate && /^[^\s<>@]+@[^\s<>@]+$/.test(candidate)) {
-      out.add(candidate);
+      return [candidate];
     }
   }
-  return [...out];
+  return [];
 }
 
 /** Resolves Gmail tab category: IMAP X-GM-LABELS first, then List-Unsubscribe header fallback, else primary. */

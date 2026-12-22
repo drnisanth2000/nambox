@@ -2,7 +2,7 @@
 // Searches screens, workspaces, Gmail tabs/labels, and cached synthetic/ordinary records.
 // Held possible patient mail is never surfaced beyond its generic held title.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { GMAIL_TABS, type WorkspaceOption } from '../api/mailV2'
+import { GMAIL_TABS, tabOfMailRecord, type WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
 import { navigate, workspacePath } from './router'
 import { useApiData } from './useApiData'
@@ -13,7 +13,7 @@ export interface CommandPaletteProps {
   workspaces: readonly WorkspaceOption[]
   labels: readonly string[]
   onClose: () => void
-  onOpenNew?: () => void
+  onOpenNew?: (opener?: HTMLElement | null) => void
 }
 
 interface PaletteItem {
@@ -61,6 +61,8 @@ function OpenCommandPalette({
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+  const handedOffRef = useRef(false)
 
   const mailRows = useApiData(
     (api) => api.queryRecords({ kinds: ['mail'], limit: 30 }),
@@ -74,7 +76,8 @@ function OpenCommandPalette({
   )
 
   useEffect(() => {
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    handedOffRef.current = false
     const timer = setTimeout(() => inputRef.current?.focus(), 0)
     const onWindowKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -86,7 +89,9 @@ function OpenCommandPalette({
     return () => {
       clearTimeout(timer)
       window.removeEventListener('keydown', onWindowKey)
-      opener?.focus()
+      if (!handedOffRef.current) {
+        openerRef.current?.focus()
+      }
     }
   }, [onClose])
 
@@ -100,8 +105,10 @@ function OpenCommandPalette({
         keywords: 'compose create draft new',
         icon: 'plus',
         run: () => {
+          handedOffRef.current = true
+          const opener = openerRef.current
           onClose()
-          onOpenNew()
+          onOpenNew(opener)
         },
       })
     }
@@ -164,6 +171,7 @@ function OpenCommandPalette({
         ? 'Held: possible patient mail'
         : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
       const sender = held ? '' : (typeof row.current.fields.sender === 'string' ? row.current.fields.sender : '')
+      const tab = tabOfMailRecord(row)
       all.push({
         id: `mail:${row.id}`,
         label: title,
@@ -171,7 +179,7 @@ function OpenCommandPalette({
         keywords: `mail ${sender.toLowerCase()} ${title.toLowerCase()}`,
         icon: held ? 'shield' : 'inbox',
         run: () => {
-          navigate('/inbox')
+          navigate(tab === 'primary' ? '/inbox' : `/inbox?tab=${encodeURIComponent(tab)}`)
           onClose()
         },
       })

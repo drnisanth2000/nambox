@@ -547,7 +547,7 @@ export class MailSyncWorker {
           }
 
           if (sessionFailed && !signal.aborted) {
-            this.notifyError(new Error('Inbound mail sync round failed; reconnecting'));
+            this.notifyError(new Error('Inbound mail sync round failed; reconnecting'), { preserveExisting: true });
           }
         }
       } catch (err) {

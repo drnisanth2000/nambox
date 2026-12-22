@@ -17,6 +17,7 @@ import {
 import { PretendMailbox, SPAM, syntheticMail, TRASH } from './in/fixtures/pretendMailbox.js';
 import { backfillMissingRecipients, MailImporter } from './in/import.js';
 import { parseMail, resolveGmailCategory } from './in/parse.js';
+import { GmailSync } from './live/sync.js';
 import { MailSyncWorker } from './live/worker.js';
 import { createCompoundChange, GmailRefused, wrapGmailWriter } from './out/writer.js';
 import { cleanOwnerLabels, createCachedLabelLoader, mountMailV2Routes } from './routes.js';
@@ -558,10 +559,11 @@ describe('GB3 adversarial fixes: label caching, trimming, system-folder guards, 
     });
   });
 
-  it('parses Delivered-To fallback addresses when To/Cc headers are absent', async () => {
+  it('parses only the topmost Delivered-To address to block forged trailing headers', async () => {
     const rawBcc = [
       'From: Sender <sender@vendor.example.test>',
       'Delivered-To: Owner <OWNER@EXAMPLE.TEST>',
+      'Delivered-To: Forged <forged@attacker.example.test>',
       'Subject: BCC receipt',
       'Date: Fri, 15 Jan 2027 09:00:00 GMT',
       'Message-ID: <bcc-1@example.test>',
@@ -649,5 +651,52 @@ describe('GB3 Qodo delta: trash sync mirrors folder_kind bin & Delivered-To back
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ${created.recordId}::uuid`);
     expect(updated?.to).toEqual(['desk@example.test']);
+  });
+
+  it('syncs folder_kind bin on trash, skips held mail, restores to inbox, and updates to all_mail on archive', async () => {
+    const tenantId = '0190e000-0000-7000-8000-00000000b306';
+    await createTenant(db.as('nambox_migrate'), tenantId, 'GB3 Bin RoundTrip Tenant');
+
+    const box = new PretendMailbox();
+    const uidOrdinary = box.deliver('INBOX', syntheticMail(50, { subject: 'Roundtrip ordinary' }));
+    const uidHeld = box.deliver('INBOX', syntheticMail(51, { subject: 'Patient private check' }));
+
+    const gate = (m: { subject: string }) => (m.subject.includes('Patient') ? 'patient' : 'ordinary');
+    await new MailImporter({ sql: app, tenantId, client: box, gate, folder: 'INBOX' }).importUnread();
+    const sync = new GmailSync({ sql: app, tenantId, client: box, folder: 'INBOX' });
+
+    const readKinds = () => withTenant(app, tenantId, (tx) => tx<{ title: string; held: string | null; folder_kind: string; location: string }[]>`
+      SELECT v.fields->>'title' AS title,
+             v.fields->>'held' AS held,
+             v.fields->'gmail'->>'folder_kind' AS folder_kind,
+             v.fields->'gmail_state'->>'location' AS location
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = 'mail'
+      ORDER BY v.fields->>'title'`);
+
+    // 1. Move both mails to Trash: ordinary becomes folder_kind='bin', held stays 'inbox'.
+    const trashOrdinaryUid = box.trash('INBOX', uidOrdinary);
+    box.trash('INBOX', uidHeld);
+    await sync.run();
+
+    const afterTrash = await readKinds();
+    expect(afterTrash.find((r) => r.title === 'Roundtrip ordinary')).toMatchObject({ folder_kind: 'bin', location: 'trash' });
+    expect(afterTrash.find((r) => r.held === 'patient')).toMatchObject({ folder_kind: 'inbox', location: 'trash' });
+
+    // 2. Restore ordinary mail to INBOX: folder_kind resets to 'inbox'.
+    const restoredUid = box.move(TRASH, trashOrdinaryUid, 'INBOX');
+    await sync.run();
+
+    const afterRestore = await readKinds();
+    expect(afterRestore.find((r) => r.title === 'Roundtrip ordinary')).toMatchObject({ folder_kind: 'inbox', location: 'in_folder' });
+
+    // 3. Move to Trash, mark bin, then archive from Trash to All Mail: folder_kind updates to 'all_mail'.
+    const trashAgainUid = box.trash('INBOX', restoredUid);
+    await sync.run();
+    expect((await readKinds()).find((r) => r.title === 'Roundtrip ordinary')).toMatchObject({ folder_kind: 'bin', location: 'trash' });
+
+    box.move(TRASH, trashAgainUid, '[Gmail]/All Mail');
+    await sync.run();
+    expect((await readKinds()).find((r) => r.title === 'Roundtrip ordinary')).toMatchObject({ folder_kind: 'all_mail', location: 'archived' });
   });
 });

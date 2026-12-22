@@ -9,7 +9,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import type { Json } from '../../db/canonical.js';
 import { changeRecord, RecordConflict, type VersionContent } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
-import type { GmailCategory, GmailFolderKind, MailClient, ObservedMail } from '../in/client.js';
+import { classifyFolderKind, type GmailCategory, type GmailFolderKind, type MailClient, type ObservedMail } from '../in/client.js';
 import { backfillMissingRecipients, stateOf, type BackfillRecipientsReport, type GmailState, type MailLocation } from '../in/import.js';
 
 export { backfillMissingRecipients, type BackfillRecipientsReport };
@@ -98,11 +98,14 @@ export class GmailSync {
       if (now) {
         state = stateOf(now, 'in_folder', held);
         const categoryChanged = !held && Boolean(now.category) && ref.category !== now.category;
+        const expectedFolderKind = classifyFolderKind(this.folder);
+        const folderKindRestored = !held && ref.folder_kind === 'bin' && expectedFolderKind !== 'bin';
         if (
           now.uid !== ref.uid
           || ref.uid_validity !== uidValidity
           || (now.gmailId && ref.gmail_id !== now.gmailId)
           || categoryChanged
+          || folderKindRestored
         ) {
           nextRef = {
             ...ref,
@@ -110,6 +113,7 @@ export class GmailSync {
             uid: now.uid,
             uid_validity: uidValidity,
             ...(categoryChanged && now.category ? { category: now.category } : {}),
+            ...(folderKindRestored ? { folder_kind: expectedFolderKind } : {}),
           };
         }
       } else {
@@ -122,6 +126,8 @@ export class GmailSync {
         if (held) delete state.labels;
         if (!held && location === 'trash' && ref.folder_kind !== 'bin') {
           nextRef = { ...ref, folder_kind: 'bin' };
+        } else if (!held && location === 'archived' && ref.folder_kind === 'bin') {
+          nextRef = { ...ref, folder_kind: 'all_mail' };
         }
       }
 

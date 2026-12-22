@@ -86,8 +86,12 @@
   cursor: pointer;
   white-space: nowrap;
   max-width: 100%;
+}
+
+.pill > span {
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .pillActive {

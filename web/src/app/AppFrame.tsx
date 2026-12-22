@@ -359,8 +359,11 @@ function AuthenticatedShell({
   const newDialogOpenerRef = useRef<HTMLElement | null>(null)
   const closePalette = useCallback(() => setPaletteOpen(false), [])
 
-  const openNewDialog = useCallback(() => {
-    newDialogOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const openNewDialog = useCallback((opener?: HTMLElement | null) => {
+    const validOpener = opener instanceof HTMLElement
+      ? opener
+      : (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    newDialogOpenerRef.current = validOpener
     setNewDialogOpen(true)
   }, [])
 
@@ -521,7 +524,7 @@ function AuthenticatedShell({
         onPreferences={change}
         onToggleCollapsed={toggleCollapsed}
         onOpenSearch={() => setPaletteOpen(true)}
-        onOpenNew={openNewDialog}
+        onOpenNew={() => openNewDialog()}
         {...(compact ? { onCloseMobile: () => setExpandedWhileCompact(false) } : {})}
       />
 

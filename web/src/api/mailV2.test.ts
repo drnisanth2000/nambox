@@ -21,16 +21,26 @@ describe('mailV2 client helpers', () => {
     expect(formatLastPulled('2026-12-20T12:00:00.000Z', now)).toBe('2d ago')
   })
 
-  it('classifies mail records into Primary, Promotions, Bin, and Spam tabs', () => {
+  it('classifies mail records into Primary, Promotions, Bin, and Spam tabs without substring false positives', () => {
     const mk = (gmail: Record<string, unknown>) => ({
       current: { fields: { gmail } } as never,
     })
     expect(tabOfMailRecord(mk({ folder_kind: 'bin' }))).toBe('bin')
     expect(tabOfMailRecord(mk({ folder: '[Gmail]/Trash' }))).toBe('bin')
+    expect(tabOfMailRecord(mk({ folder: '[Gmail]/Bin' }))).toBe('bin')
     expect(tabOfMailRecord(mk({ folder_kind: 'spam' }))).toBe('spam')
     expect(tabOfMailRecord(mk({ folder: '[Gmail]/Spam' }))).toBe('spam')
+    expect(tabOfMailRecord(mk({ folder: '[Google Mail]/Junk' }))).toBe('spam')
     expect(tabOfMailRecord(mk({ category: 'promotions' }))).toBe('promotions')
     expect(tabOfMailRecord(mk({ category: 'primary' }))).toBe('primary')
+    // Explicit non-bin/spam folder_kind returns early even if folder string resembles trash/spam.
+    expect(tabOfMailRecord(mk({ folder_kind: 'inbox', folder: '[Gmail]/Trash' }))).toBe('primary')
+    expect(tabOfMailRecord(mk({ folder_kind: 'all_mail', folder: '[Gmail]/Spam', category: 'promotions' }))).toBe('promotions')
+    // Substring false positives must stay in primary.
+    expect(tabOfMailRecord(mk({ folder: 'Webinars' }))).toBe('primary')
+    expect(tabOfMailRecord(mk({ folder: 'Cabinet' }))).toBe('primary')
+    expect(tabOfMailRecord(mk({ folder: 'Anti-Spam' }))).toBe('primary')
+    expect(tabOfMailRecord(mk({ folder: 'Junket' }))).toBe('primary')
     expect(isReadOnlyMailTab('bin')).toBe(true)
     expect(isReadOnlyMailTab('spam')).toBe(true)
     expect(isReadOnlyMailTab('primary')).toBe(false)

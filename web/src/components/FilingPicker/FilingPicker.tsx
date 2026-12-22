@@ -104,6 +104,8 @@ export function FilingPicker({
     }
   }, [])
 
+  const effectiveCustomFolderPath = target === 'gdrive' ? '' : customFolderPath
+
   const preview = useMemo(
     () =>
       buildClientFilingPreview({
@@ -114,9 +116,10 @@ export function FilingPicker({
         entity,
         docType,
         shortRef,
-        customFolderPath,
+        customFolderPath: effectiveCustomFolderPath,
+        passwordProtected,
       }),
-    [workspace, category, permanent, documentDate, entity, docType, shortRef, customFolderPath],
+    [workspace, category, permanent, documentDate, entity, docType, shortRef, effectiveCustomFolderPath, passwordProtected],
   )
 
   const targetSummary = target === 'both'
@@ -437,7 +440,7 @@ export function FilingPicker({
       </div>
 
       {!preview.ok && preview.error ? (
-        (!permanent && !documentDate.trim() && preview.error.includes('document date')) ? (
+        (!documentDate.trim() && preview.error.includes('document date')) ? (
           <p className="nb-fp-meta" style={{ margin: '10px 0 0' }}>
             Select a document date to preview its India financial year folder.
           </p>

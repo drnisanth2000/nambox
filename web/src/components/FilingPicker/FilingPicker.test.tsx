@@ -112,4 +112,79 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     expect(JSON.stringify(payload)).not.toContain('secret-local-only')
     expect(pwInput.value).toBe('')
   })
+
+  it('ignores hidden Mac custom folder when switched to Google Drive-only mode (5017425021)', async () => {
+    const onPropose = vi.fn()
+    render(
+      <FilingPicker
+        initialWorkspace="Clinic"
+        initialCategory="Tax & GST"
+        initialDocumentDate="2026-04-01"
+        onPropose={onPropose}
+      />,
+    )
+
+    fireEvent.change(screen.getByLabelText('Custom folder path (optional override)'), {
+      target: { value: 'MacOnly/Subfolder' },
+    })
+    expect(screen.getByTestId('filing-path-preview').textContent).toContain('MacOnly/Subfolder/')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }))
+    expect(screen.getByTestId('filing-path-preview').textContent).toContain('Clinic/FY2026-27/Tax & GST/')
+    expect(screen.getByTestId('filing-path-preview').textContent).not.toContain('MacOnly')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Propose Filing' }))
+    await waitFor(() => expect(onPropose).toHaveBeenCalledTimes(1))
+    expect(onPropose.mock.calls[0]![0]).toMatchObject({
+      target: 'gdrive',
+      folder: 'Clinic/FY2026-27/Tax & GST',
+    })
+  })
+
+  it('rejects tilde/drive prefixes with blocked=true and requires document date on non-password Permanent previews (5017425009, 5017424922)', async () => {
+    const { buildClientFilingPreview } = await import('../../api/filing')
+
+    for (const bad of ['~/Clinic', 'C:/Clinic', 'C:\\Users\\owner\\Clinic', '/']) {
+      const res = buildClientFilingPreview({
+        workspace: 'Clinic',
+        category: 'General',
+        permanent: false,
+        documentDate: '2026-04-01',
+        entity: 'Apex',
+        docType: 'Invoice',
+        shortRef: '',
+        customFolderPath: bad,
+      })
+      expect(res.ok, bad).toBe(false)
+      expect(res.blocked, bad).toBe(true)
+    }
+
+    const permMissingDate = buildClientFilingPreview({
+      workspace: 'Personal',
+      category: 'General',
+      permanent: true,
+      documentDate: '',
+      entity: 'Passport',
+      docType: 'Scan',
+      shortRef: '',
+      customFolderPath: '',
+      passwordProtected: false,
+    })
+    expect(permMissingDate.ok).toBe(false)
+    expect(permMissingDate.fileName).not.toContain('YYYY-MM-DD')
+
+    const permPassword = buildClientFilingPreview({
+      workspace: 'Personal',
+      category: 'General',
+      permanent: true,
+      documentDate: '',
+      entity: 'Deed',
+      docType: 'Scan',
+      shortRef: '',
+      customFolderPath: '',
+      passwordProtected: true,
+    })
+    expect(permPassword.ok).toBe(true)
+    expect(permPassword.folderPath).toBe('Personal/Permanent')
+  })
 })

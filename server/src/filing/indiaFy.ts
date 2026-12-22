@@ -258,6 +258,11 @@ export function sanitizeDirectPdfFileName(raw: string): string {
   if (!stem || WINDOWS_RESERVED_RE.test(stem) || WINDOWS_RESERVED_RE.test(trimmed)) {
     throw new FilingPathError('Filing filename cannot be empty or use a reserved system name.');
   }
+  const datePrefixMatch = /^(\d{4}-\d{2}-\d{2})\s+\S/.exec(stem);
+  if (!datePrefixMatch) {
+    throw new FilingPathError('Filing filename must begin with a valid YYYY-MM-DD document date prefix.');
+  }
+  parseIsoCalendarDate(datePrefixMatch[1]!);
   if (Buffer.byteLength(trimmed, 'utf8') > MAX_FILENAME_UTF8_BYTES) {
     throw new FilingPathError(`Filing filename must not exceed ${MAX_FILENAME_UTF8_BYTES} UTF-8 bytes.`);
   }

@@ -159,5 +159,11 @@ describe('GB5 Postgres constraints & helper_jobs gating (Testcontainers)', () =>
     expect(auditActions.map((r) => r.action)).toContain('pdf.filed_gdrive');
     expect(auditActions.map((r) => r.action)).toContain('pdf.mac_queued');
     expect(auditActions.map((r) => r.action)).toContain('pdf.filed_both');
+
+    // ServerApi.getAudit() projects detail.action_proposal_id directly as action_proposal_id.
+    const apiAudit = (await api.getAudit()).filter((e) => e.action_proposal_id === proposed.id);
+    expect(apiAudit.map((e) => e.action)).toContain('pdf.filed_gdrive');
+    expect(apiAudit.map((e) => e.action)).toContain('pdf.mac_queued');
+    expect(apiAudit.map((e) => e.action)).toContain('pdf.filed_both');
   });
 });

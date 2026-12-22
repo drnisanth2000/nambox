@@ -113,10 +113,12 @@ export interface ClientFilingPreviewInput {
   docType: string
   shortRef: string
   customFolderPath: string
+  passwordProtected?: boolean
 }
 
 export interface ClientFilingPreview {
   ok: boolean
+  blocked?: boolean
   fyLabel: string | null
   folderPath: string
   fileName: string
@@ -134,6 +136,7 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
     if (isBlockedFilingPath(custom)) {
       return {
         ok: false,
+        blocked: true,
         fyLabel: input.permanent ? null : computeIndiaFyLabel(input.documentDate),
         folderPath: custom,
         fileName: '',
@@ -144,19 +147,21 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
   } else if (!workspace || isBlockedFilingPath(workspace)) {
     return {
       ok: false,
+      blocked: Boolean(workspace),
       fyLabel: input.permanent ? null : computeIndiaFyLabel(input.documentDate),
       folderPath: '',
       fileName: '',
       fullPath: '',
       error: !workspace
         ? 'Enter a workspace name.'
-        : 'Downloads and Desktop (and unsafe traversal paths) are never allowed as filing folders.',
+        : 'Downloads, Desktop, drive/tilde prefixes, and unsafe traversal paths are never allowed as filing folders.',
     }
   }
 
   if (FORBIDDEN_SEGMENT.test(category)) {
     return {
       ok: false,
+      blocked: true,
       fyLabel: input.permanent ? null : computeIndiaFyLabel(input.documentDate),
       folderPath: '',
       fileName: '',
@@ -165,8 +170,9 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
     }
   }
 
-  const fyLabel = input.permanent ? null : computeIndiaFyLabel(input.documentDate)
-  if (!input.permanent && !fyLabel) {
+  const parsedFy = computeIndiaFyLabel(input.documentDate)
+  const fyLabel = input.permanent ? null : parsedFy
+  if (!input.permanent && !parsedFy) {
     return {
       ok: false,
       fyLabel: null,
@@ -174,6 +180,16 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
       fileName: '',
       fullPath: '',
       error: 'Enter a valid document date (YYYY-MM-DD) to compute the India financial year.',
+    }
+  }
+  if (input.permanent && !input.passwordProtected && !parsedFy) {
+    return {
+      ok: false,
+      fyLabel: null,
+      folderPath: '',
+      fileName: '',
+      fullPath: '',
+      error: 'Enter a valid document date (YYYY-MM-DD) for the document filename.',
     }
   }
 
@@ -191,10 +207,21 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
   const folderPath = cleanCustom
     || (input.permanent ? `${workspace}/${PERMANENT_FOLDER}` : `${workspace}/${fyLabel}/${category}`)
 
+  if (input.passwordProtected) {
+    return {
+      ok: true,
+      fyLabel,
+      folderPath,
+      fileName: '',
+      fullPath: `${folderPath}/`,
+      error: null,
+    }
+  }
+
   const entity = sanitizeFilenameToken(input.entity, 48) || 'Document'
   const docType = sanitizeFilenameToken(input.docType, 40) || 'PDF'
   const shortRef = sanitizeFilenameToken(input.shortRef, 32)
-  const datePart = computeIndiaFyLabel(input.documentDate) ? input.documentDate.trim() : 'YYYY-MM-DD'
+  const datePart = input.documentDate.trim()
   const suffix = '.pdf'
   const baseName = truncateUtf8(
     [datePart, entity, docType, shortRef].filter(Boolean).join(' '),

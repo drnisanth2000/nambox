@@ -157,10 +157,13 @@ describe('India FY folder tree & document-date naming (GB5, V2-26, V2-29)', () =
       'note.txt',
       'CON.pdf',
       'nul.pdf',
+      'Invoice.pdf',
+      '2026-02-30 Bad Date.pdf',
+      '2026-04-01.pdf',
       '0190e000-0000-7000-8000-000000000001.pdf',
       'bad\u0007name.pdf',
       'bad\u200Bname.pdf',
-      `${'é'.repeat(130)}.pdf`,
+      `2026-04-01 ${'é'.repeat(130)}.pdf`,
     ]) {
       expect(() => sanitizeDirectPdfFileName(bad), bad).toThrow(FilingPathError);
     }

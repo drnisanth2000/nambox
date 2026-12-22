@@ -62,6 +62,11 @@ export function Study({
   }, [])
 
   useEffect(() => {
+    setBusy(false)
+    setDecideError(null)
+  }, [mailId])
+
+  useEffect(() => {
     let cancelled = false
     const tasks: Array<Promise<void>> = []
     if (initialStatus === undefined) {
@@ -95,7 +100,9 @@ export function Study({
       const updated = onDecide
         ? await onDecide(choice, chosenOption)
         : await decideThreeWayStudy(reqMailId, choice, key, chosenOption, apiOptions)
-      pendingKey.current = null
+      if (pendingKey.current?.key === key) {
+        pendingKey.current = null
+      }
       if (!mountedRef.current || activeMailIdRef.current !== reqMailId) return
       setCard(updated)
       if (!onDecide) {

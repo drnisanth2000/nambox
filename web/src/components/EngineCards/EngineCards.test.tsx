@@ -227,4 +227,47 @@ describe('EngineCards & ContextCardsPanel', () => {
     expect(requestedPaths.some((p) => p.endsWith('/scorecard'))).toBe(true)
     expect(requestedPaths.some((p) => p.endsWith('/context-cards'))).toBe(true)
   })
+
+  it('Study resets busy and keeps buttons enabled when mailId switches while a decide request is pending', async () => {
+    let resolveFirst!: (card: ThreeWayStudyCard) => void
+    const firstPromise = new Promise<ThreeWayStudyCard>((resolve) => {
+      resolveFirst = resolve
+    })
+    const onDecide = vi.fn(() => firstPromise)
+    const secondCard: ThreeWayStudyCard = { ...UNDECIDED_CARD, mail_id: 'mail-ui-2' }
+
+    const { rerender } = render(
+      <Study
+        mailId="mail-ui-1"
+        initialStatus={STATUS}
+        initialCard={UNDECIDED_CARD}
+        initialScorecard={SCORECARD}
+        initialContextCards={[]}
+        onDecide={onDecide}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Choose Option A' }))
+    expect((screen.getByRole('button', { name: 'Choose Option A' }) as HTMLButtonElement).disabled).toBe(true)
+
+    rerender(
+      <Study
+        mailId="mail-ui-2"
+        initialStatus={STATUS}
+        initialCard={secondCard}
+        initialScorecard={SCORECARD}
+        initialContextCards={[]}
+        onDecide={onDecide}
+      />,
+    )
+
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: 'Choose Option A' }) as HTMLButtonElement).disabled).toBe(false)
+    })
+
+    resolveFirst(DECIDED_CARD)
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: 'Choose Option A' }) as HTMLButtonElement).disabled).toBe(false)
+    })
+  })
 })

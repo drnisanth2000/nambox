@@ -1,6 +1,7 @@
 // V2-12, V2-38: Pure-TypeScript online Multinomial Naive Bayes classifier
 // with bounded vocabulary and deterministic pruning. Zero external ML dependencies.
 import type { MailChoice } from '../../../web/src/api/contract.js';
+import { checkLeak } from '../ai/leak/leak.js';
 import {
   isValidStructuralToken,
   toFeatureTokens,
@@ -11,6 +12,17 @@ export const DEFAULT_MAX_VOCAB_SIZE = 512;
 export const DEFAULT_MAX_CLASSES = 64;
 const LAPLACE_ALPHA = 1.0;
 const ALLOWED_ACTIONS = new Set(['keep', 'archive', 'reply', 'trash']);
+export const SAFE_MODEL_TAG_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/** Checks that a workspace tag token is safe to persist inside ml_model_weights class labels. */
+export function isSafeModelTag(tag: string, allowedTags?: ReadonlySet<string>): boolean {
+  if (typeof tag !== 'string') return false;
+  const normalized = tag.trim().toLowerCase();
+  if (!SAFE_MODEL_TAG_RE.test(normalized)) return false;
+  if (allowedTags && allowedTags.size > 0 && !allowedTags.has(normalized)) return false;
+  // Reject PAN / Aadhaar / phone / health_id / doctor tokens even if lowercase slug-shaped.
+  return checkLeak({ tag: normalized }, { names: [], addresses: [], strict: true }).ok;
+}
 
 export interface ClassifierPrediction {
   choice: MailChoice;
@@ -40,13 +52,35 @@ export interface ModelWeightsSnapshot {
 export interface StructuralClassifierOptions {
   maxVocabSize?: number;
   maxClasses?: number;
+  /** Optional explicit registry allowlist of safe lowercase workspace tag keys. */
+  allowedTags?: readonly string[] | ReadonlySet<string>;
 }
 
-/** Canonicalizes a MailChoice into a collision-free JSON class key. */
-export function choiceToLabelKey(choice: MailChoice): string {
+/** Canonicalizes a MailChoice into a collision-free JSON class key, dropping unsafe or disallowed tags. */
+export function choiceToLabelKey(choice: MailChoice, allowedTags?: ReadonlySet<string>): string {
   const action = choice.action ?? null;
-  const tags = [...new Set(choice.tags.map((t) => t.trim()).filter(Boolean))].sort();
-  return JSON.stringify([action, tags]);
+  const safeTags = new Set<string>();
+  for (const raw of choice.tags) {
+    if (typeof raw !== 'string') continue;
+    const normalized = raw.trim().toLowerCase();
+    if (isSafeModelTag(normalized, allowedTags)) {
+      safeTags.add(normalized);
+    }
+  }
+  return JSON.stringify([action, [...safeTags].sort()]);
+}
+
+function isValidClassKey(key: string): boolean {
+  if (!key || key.length > 512 || !key.startsWith('[')) return false;
+  try {
+    const parsed: unknown = JSON.parse(key);
+    if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;
+    const [act, tags] = parsed as [unknown, unknown[]];
+    if (act !== null && (typeof act !== 'string' || !ALLOWED_ACTIONS.has(act))) return false;
+    return tags.every((t) => typeof t === 'string' && isSafeModelTag(t));
+  } catch {
+    return false;
+  }
 }
 
 /** Parses a canonical JSON class key back into a MailChoice (with legacy fallback). */
@@ -59,7 +93,12 @@ export function labelKeyToChoice(key: string): MailChoice {
         const action = ALLOWED_ACTIONS.has(rawAction)
           ? (rawAction as MailChoice['action'])
           : null;
-        const tags = [...new Set(parsed[1].filter((t): t is string => typeof t === 'string' && t.length > 0))].sort();
+        const tags = [...new Set(
+          parsed[1]
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim().toLowerCase())
+            .filter((t) => isSafeModelTag(t)),
+        )].sort();
         return { tags, action };
       }
     } catch {
@@ -73,7 +112,13 @@ export function labelKeyToChoice(key: string): MailChoice {
   const action = ALLOWED_ACTIONS.has(rawAction)
     ? (rawAction as MailChoice['action'])
     : null;
-  const tags = rawTags ? rawTags.split(',').filter(Boolean).sort() : [];
+  const tags = rawTags
+    ? rawTags
+      .split(',')
+      .map((t) => t.trim().toLowerCase())
+      .filter((t) => isSafeModelTag(t))
+      .sort()
+    : [];
   return { tags, action };
 }
 
@@ -81,19 +126,19 @@ function isNonNegativeFinite(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
-/** Validates that a snapshot contains strictly structural tokens, valid class keys, and finite non-negative counts. */
+/** Validates that a snapshot contains strictly structural tokens, safe class keys, and finite non-negative counts. */
 export function auditModelWeightsSnapshot(snapshot: ModelWeightsSnapshot): { ok: true } | { ok: false; invalidTokens: string[] } {
   const invalidTokens: string[] = [];
   if (!isNonNegativeFinite(snapshot.total_examples) || !isNonNegativeFinite(snapshot.step_seq)) {
     invalidTokens.push('metadata:counters');
   }
   for (const [cls, cnt] of Object.entries(snapshot.class_counts)) {
-    if (!cls || cls.length > 512 || !isNonNegativeFinite(cnt)) {
+    if (!isValidClassKey(cls) || !isNonNegativeFinite(cnt)) {
       invalidTokens.push(`class_count:${cls}`);
     }
   }
   for (const [cls, cnt] of Object.entries(snapshot.class_token_totals)) {
-    if (!cls || cls.length > 512 || !isNonNegativeFinite(cnt)) {
+    if (!isValidClassKey(cls) || !isNonNegativeFinite(cnt)) {
       invalidTokens.push(`class_total:${cls}`);
     }
   }
@@ -107,7 +152,7 @@ export function auditModelWeightsSnapshot(snapshot: ModelWeightsSnapshot): { ok:
       continue;
     }
     for (const [lbl, cnt] of Object.entries(entry.counts ?? {})) {
-      if (!lbl || lbl.length > 512 || !isNonNegativeFinite(cnt)) {
+      if (!isValidClassKey(lbl) || !isNonNegativeFinite(cnt)) {
         invalidTokens.push(`count:${token}`);
       }
     }
@@ -118,6 +163,7 @@ export function auditModelWeightsSnapshot(snapshot: ModelWeightsSnapshot): { ok:
 export class StructuralClassifier {
   private readonly maxVocabSize: number;
   private readonly maxClasses: number;
+  private readonly allowedTags: ReadonlySet<string> | undefined;
   private totalExamples = 0;
   private stepSeq = 0;
   private classCounts = new Map<string, number>();
@@ -136,6 +182,9 @@ export class StructuralClassifier {
     }
     this.maxVocabSize = maxVocab;
     this.maxClasses = maxClasses;
+    this.allowedTags = opts.allowedTags
+      ? new Set([...opts.allowedTags].map((t) => t.trim().toLowerCase()).filter((t) => SAFE_MODEL_TAG_RE.test(t)))
+      : undefined;
   }
 
   get vocabSize(): number {
@@ -150,7 +199,7 @@ export class StructuralClassifier {
     return this.classCounts.size;
   }
 
-  /** Updates online weights using strictly allowlisted structural features only. */
+  /** Updates online weights using strictly allowlisted structural features and safe tag labels only. */
   train(features: StructuralFeatures, choice: MailChoice, nowIso = new Date().toISOString()): void {
     const tokens = toFeatureTokens(features);
     for (const token of tokens) {
@@ -159,7 +208,7 @@ export class StructuralClassifier {
       }
     }
 
-    const label = choiceToLabelKey(choice);
+    const label = choiceToLabelKey(choice, this.allowedTags);
     if (!this.classCounts.has(label) && this.classCounts.size >= this.maxClasses) {
       this.evictOneClass();
     }

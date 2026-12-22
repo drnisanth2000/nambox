@@ -220,16 +220,17 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
         local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'archive' }, latencyMs: 0.3, costMicros: 0 },
       },
     });
-    // Pre-decision: paused status reason must be masked as 'unavailable' to avoid partial unblinding.
+    // Pre-decision: paused status reason must be masked as 'unavailable' AND protocol_deviations hidden.
     expect(c3.options?.some((o) => o.status === 'unavailable')).toBe(true);
     expect(c3.options?.some((o) => o.status === 'paused')).toBe(false);
+    expect(c3.protocol_deviations).toEqual([]);
 
     const legacyLookup = await twoWay.getStudyCard('three-way-only-1');
     expect(legacyLookup.in_study).toBe(false);
     const interim = await twoWay.interimLook(30);
     expect(interim.enrolled).toBe(1);
 
-    // Deciding with mismatched chosen_option records 'edited'.
+    // Deciding with mismatched chosen_option records 'edited' and reveals protocol_deviations.
     const decidedMismatch = await threeWay.decideThreeWayMail(
       'three-way-only-1',
       { tags: ['Finance'], action: 'keep' },
@@ -238,5 +239,7 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
     );
     expect(decidedMismatch.chosen_option).toBe('edited');
     expect(decidedMismatch.options?.some((o) => o.status === 'paused')).toBe(true);
+    expect(decidedMismatch.protocol_deviations).toHaveLength(1);
+    expect(decidedMismatch.protocol_deviations[0]?.engine).toBe('decision_model');
   });
 });

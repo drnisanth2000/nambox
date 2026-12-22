@@ -283,7 +283,7 @@ function toThreeWayCard(f: ThreeWayEntryFields): ThreeWayStudyCard {
       outcomes: null,
       option_map: null,
       chosen_option: null,
-      protocol_deviations: f.protocol_deviations,
+      protocol_deviations: [],
     };
   }
 
@@ -324,7 +324,7 @@ function toThreeWayCard(f: ThreeWayEntryFields): ThreeWayStudyCard {
       : null,
     option_map: decided ? { ...f.option_map } : null,
     chosen_option: f.chosen_option,
-    protocol_deviations: f.protocol_deviations,
+    protocol_deviations: decided ? f.protocol_deviations : [],
   };
 }
 

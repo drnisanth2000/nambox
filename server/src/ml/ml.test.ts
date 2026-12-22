@@ -98,7 +98,7 @@ describe('ml: structural-only feature extractor & Local ML (V2-12, V2-38)', () =
       }),
     );
     expect(predPhi).not.toBeNull();
-    expect(predPhi?.choice).toEqual({ tags: ['Clinic'], action: 'keep' });
+    expect(predPhi?.choice).toEqual({ tags: ['clinic'], action: 'keep' });
     expect(predPhi!.confidence).toBeGreaterThan(0.5);
   });
 
@@ -146,7 +146,7 @@ describe('ml: structural-only feature extractor & Local ML (V2-12, V2-38)', () =
     expect(restored.exampleCount).toBe(20);
   });
 
-  it('caps oversized domains, allowlists dept, uses collision-free label keys, and rejects invalid snapshot numbers', () => {
+  it('caps oversized domains, allowlists dept, strips PII tags from class labels, and rejects invalid snapshot numbers', () => {
     const hugeDomain = `${'a'.repeat(55)}.${'b'.repeat(55)}.${'c'.repeat(55)}.example.test`;
     expect(extractSenderDomain(`u@${hugeDomain}`, false)).toBe('long_domain');
     expect(extractSenderDomain(`u@${hugeDomain}`, true)).toBe(PHI_CLINICAL_DOMAIN);
@@ -160,13 +160,17 @@ describe('ml: structural-only feature extractor & Local ML (V2-12, V2-38)', () =
     });
     expect(features.dept).toBe('other');
 
-    const c = new StructuralClassifier({ maxClasses: 2 });
-    c.train(features, { tags: ['a,b'], action: 'archive' });
-    c.train(features, { tags: ['a', 'b'], action: 'archive' });
-    expect(c.classCount).toBe(2);
+    const c = new StructuralClassifier({ maxClasses: 4, allowedTags: ['company', 'finance'] });
+    c.train(features, {
+      tags: ['company', '234567890123', 'patient@example.test', 'Aarav Mehta', 'abcpk1234f', 'unlisted'],
+      action: 'archive',
+    });
+    const serialized = JSON.stringify(c.toSnapshot());
+    expect(serialized).not.toMatch(/234567890123|patient@example\.test|aarav|mehta|abcpk1234f|unlisted/i);
+    expect(serialized).toContain('company');
 
     const badSnap = c.toSnapshot();
-    badSnap.class_counts['bad'] = Number.NaN;
+    badSnap.class_counts['["archive",["234567890123"]]'] = 1;
     expect(auditModelWeightsSnapshot(badSnap).ok).toBe(false);
     expect(() => StructuralClassifier.fromSnapshot(badSnap)).toThrow();
   });

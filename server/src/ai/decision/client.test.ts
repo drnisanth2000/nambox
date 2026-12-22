@@ -165,6 +165,7 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
       budget: 'ordinary',
       phi: true,
       workspaceTags: ['Clinic'],
+      phiLeakContext: { names: ['Dr. Rao'], addresses: [] },
       genericCaseQuestion: {
         kind: 'generic_case_question',
         ageBand: '30s',
@@ -187,7 +188,7 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
     expect(buildDecisionTelemetryEvent({ phi: true, pinnedModel: PINNED_MODEL, outcome: 'resolved' })).toBeNull();
   });
 
-  it('allows a clean Codebook genericCaseQuestion on phi=true with null telemetryEvent', async () => {
+  it('allows a clean Codebook genericCaseQuestion on phi=true with explicit phiLeakContext and null telemetryEvent', async () => {
     const transport = new FakeOpenRouterTransport(() =>
       JSON.stringify({
         workspace_tags: ['Clinic'],
@@ -207,6 +208,7 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
       budget: 'ordinary',
       phi: true,
       workspaceTags: ['Clinic'],
+      phiLeakContext: { names: ['Synthetic Patient'], addresses: ['patient@example.test'] },
       genericCaseQuestion: {
         kind: 'generic_case_question',
         ageBand: '30s',
@@ -220,6 +222,41 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
     if (!res.ok) return;
     expect(res.telemetryEvent).toBeNull();
     expect(transport.sent).toHaveLength(1);
+  });
+
+  it('fails closed on phi=true when phiLeakContext is omitted (zero spend, zero HTTP)', async () => {
+    const transport = new FakeOpenRouterTransport(() => '{}');
+    let spendCalls = 0;
+    const client = new DecisionModelClient({
+      pinnedModel: PINNED_MODEL,
+      presidio: fakePresidio,
+      transport,
+      blockLog: new InMemoryBlockLog(),
+      budgets: {
+        async trySpend() {
+          spendCalls += 1;
+          return { allowed: true, paused: false, warning: false };
+        },
+      },
+    });
+    const res = await client.classify({
+      mailId: 'mail-phi-missing-ctx',
+      budget: 'ordinary',
+      phi: true,
+      workspaceTags: ['Clinic'],
+      genericCaseQuestion: {
+        kind: 'generic_case_question',
+        ageBand: '30s',
+        sex: 'female',
+        clinicalSentences: ['Low-grade fever for 2 days.'],
+        question: CASE_QUESTION_PROMPT,
+        label: CLINICAL_DISCLAIMER,
+      },
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.reason).toBe('phi_blocked');
+    expect(spendCalls).toBe(0);
+    expect(transport.sent).toHaveLength(0);
   });
 
   it('does NOT call budgets.trySpend on phi_blocked or leak_blocked, and catches newline-split IDs', async () => {
@@ -277,6 +314,7 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
       budget: 'ordinary',
       phi: true,
       workspaceTags: ['Clinic'],
+      phiLeakContext: { names: [], addresses: [] },
       genericCaseQuestion: {
         kind: 'generic_case_question',
         ageBand: '30s',

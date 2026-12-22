@@ -367,4 +367,86 @@ describe('router: 4-Tier Smart Router (V2-03, V2-12, V2-15, V2-16)', () => {
     const afterReset = await nanRouter.recordOutcome('ml', false);
     expect(afterReset.tightened).toBe(false);
   });
+
+  it('falls through to Tier 4 on empty high-confidence Decision Model answer, records generative usage, and keeps warm fast-path <1ms median', async () => {
+    const emptyDmSpy = vi.fn<DecisionRunner['classify']>(async () => ({
+      ok: true as const,
+      answer: { workspace_tags: [], action: null, confidence: 0.99, rationale: 'Uncertain' },
+      pinnedModel: 'openai/gpt-4o-mini-2024-07-18',
+      latencyMs: 90,
+      promptTokens: 80,
+      completionTokens: 12,
+      costMicros: 200,
+      telemetryEvent: {
+        event_id: '0190e000-0000-7000-8000-00000000d099',
+        attempt_seq: 2 as const,
+        engine: 'llm' as const,
+        outcome: 'abstained' as const,
+        confidence: null,
+        model: 'decision/openai/gpt-4o-mini-2024-07-18',
+        prompt_tokens: 80,
+        completion_tokens: 12,
+        cost_micros: 200,
+        phi: false as const,
+      },
+    }));
+    const genWithUsage = vi.fn<GenerativeRunner['ask']>(async () => ({
+      ok: true as const,
+      suggestion: {
+        exchangeId: 'ex-usage',
+        knownTags: ['Company'],
+        newSuggestions: [],
+        action: 'keep' as const,
+        summary: 'Needs follow up',
+        promptTokens: 320,
+        completionTokens: 48,
+        costMicros: 1100,
+      } as unknown as import('../ai/ask/ask.js').DecodedSuggestion,
+    }));
+
+    const router = new SmartRouter({
+      rules: { evaluateMail: () => emptyRuleEval() },
+      classifier: new StructuralClassifier(),
+      decisionModel: { pinnedModel: 'openai/gpt-4o-mini-2024-07-18', classify: emptyDmSpy },
+      generativeModel: { ask: genWithUsage },
+      generativeModelId: 'anthropic/claude-3.5-haiku-20241022',
+      shadowMode: false,
+      dmThreshold: 0.85,
+    });
+
+    // Warm-up call
+    const res = await router.route({
+      mailId: 'mail-empty-dm',
+      phi: false,
+      budget: 'ordinary',
+      sender: 'desk@vendor.example.test',
+      subject: 'Update',
+      workspaceTags: ['Company'],
+      encodeInput: { parties: [], fields: { subject: 'Update', body: 'Routine message' } },
+    });
+    expect(res.shortCircuited).toBe(false);
+    expect(res.chosenTier).toBe('generative_llm');
+    expect(genWithUsage).toHaveBeenCalledTimes(1);
+    const genEvent = res.telemetryEvents.find((e) => e.attempt_seq === 3);
+    expect(genEvent?.prompt_tokens).toBe(320);
+    expect(genEvent?.completion_tokens).toBe(48);
+    expect(genEvent?.cost_micros).toBe(1100);
+
+    // Warm fast-path latency check (median < 1ms, max < 10ms)
+    const fastSamples: number[] = [];
+    for (let i = 0; i < 7; i += 1) {
+      const r = await router.route({
+        mailId: `mail-fast-${i}`,
+        phi: true,
+        budget: 'ordinary',
+        sender: 'desk@example.test',
+        subject: 'Ping',
+        workspaceTags: ['Company'],
+      });
+      fastSamples.push(r.fastPathMs);
+    }
+    const sorted = [...fastSamples].sort((a, b) => a - b);
+    expect(sorted[Math.floor(sorted.length / 2)]!).toBeLessThan(1);
+    expect(sorted[sorted.length - 1]!).toBeLessThan(10);
+  });
 });

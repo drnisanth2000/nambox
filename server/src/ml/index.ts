@@ -20,9 +20,11 @@ export {
 export {
   DEFAULT_MAX_CLASSES,
   DEFAULT_MAX_VOCAB_SIZE,
+  SAFE_MODEL_TAG_RE,
   StructuralClassifier,
   auditModelWeightsSnapshot,
   choiceToLabelKey,
+  isSafeModelTag,
   labelKeyToChoice,
   type ClassifierPrediction,
   type ModelWeightsSnapshot,

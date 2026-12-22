@@ -220,9 +220,19 @@ export class DecisionModelClient {
     // 2. Snapshot phi before any await so callers cannot weaken the boundary mid-flight.
     const isPhi = input.phi === true;
 
-    // 3. Fail closed on phi=true BEFORE budget check or outbound call if no generic case question.
+    // 3. Fail closed on phi=true BEFORE budget check or outbound call if no generic case question
+    //    or if explicit codebook phiLeakContext (names & addresses) was omitted.
     if (isPhi) {
       if (!isGenericCaseQuestion(input.genericCaseQuestion)) {
+        return { ok: false, reason: 'phi_blocked', hits: [], latencyMs: elapsed() };
+      }
+      if (
+        !input.phiLeakContext
+        || !Array.isArray(input.phiLeakContext.names)
+        || !Array.isArray(input.phiLeakContext.addresses)
+        || !input.phiLeakContext.names.every((x) => typeof x === 'string')
+        || !input.phiLeakContext.addresses.every((x) => typeof x === 'string')
+      ) {
         return { ok: false, reason: 'phi_blocked', hits: [], latencyMs: elapsed() };
       }
     } else if (!input.encodeInput) {
@@ -247,8 +257,8 @@ export class DecisionModelClient {
 
     if (isPhi) {
       const q = input.genericCaseQuestion!;
-      leakNames = [...(input.phiLeakContext?.names ?? [])];
-      leakAddresses = [...(input.phiLeakContext?.addresses ?? [])];
+      leakNames = [...input.phiLeakContext!.names];
+      leakAddresses = [...input.phiLeakContext!.addresses];
       const sysParts = [
         'You are NamBox Decision Model classifying an anonymous generic clinical case question.',
         'Respond strictly with JSON: {"workspace_tags": string[], "action": "keep"|"archive"|"reply"|"trash"|null, "confidence": number (0..1), "rationale": string}.',

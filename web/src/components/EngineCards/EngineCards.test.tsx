@@ -8,6 +8,7 @@ import {
   type ThreeWayStudyCard,
   type WorkspaceContextCard,
 } from '../../api/router'
+import { Study } from '../../screens/Study/Study'
 import { ContextCardsPanel, EngineCards } from './index'
 
 afterEach(() => cleanup())
@@ -196,5 +197,34 @@ describe('EngineCards & ContextCardsPanel', () => {
       />,
     )
     expect((screen.getByLabelText(/Title/i) as HTMLInputElement).value).toBe('My Draft Title')
+  })
+
+  it('Study fetches omitted resources independently even when one initial* prop is supplied', async () => {
+    const requestedPaths: string[] = []
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      requestedPaths.push(url)
+      const payload = url.endsWith('/context-cards')
+        ? []
+        : url.endsWith('/scorecard')
+          ? SCORECARD
+          : url.endsWith('/three-way')
+            ? UNDECIDED_CARD
+            : STATUS
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+
+    render(<Study mailId="partial-1" initialStatus={STATUS} apiOptions={{ fetch: fakeFetch }} />)
+    await waitFor(() => {
+      expect(screen.getByTestId('study-scorecard')).toBeTruthy()
+      expect(screen.getByTestId('engine-card-option-a')).toBeTruthy()
+    })
+    expect(requestedPaths.some((p) => p.endsWith('/router/status'))).toBe(false)
+    expect(requestedPaths.some((p) => p.endsWith('/three-way'))).toBe(true)
+    expect(requestedPaths.some((p) => p.endsWith('/scorecard'))).toBe(true)
+    expect(requestedPaths.some((p) => p.endsWith('/context-cards'))).toBe(true)
   })
 })

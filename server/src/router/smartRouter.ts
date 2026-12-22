@@ -498,11 +498,12 @@ export class SmartRouter {
           tags: [...dmRes.answer.workspace_tags].sort(),
           action: dmRes.answer.action,
         };
-        const dmMeets = dmRes.answer.confidence >= this.dmThreshold;
+        const dmHasChoice = dmChoice.tags.length > 0 || dmChoice.action !== null;
+        const dmMeets = dmHasChoice && dmRes.answer.confidence >= this.dmThreshold;
         trace.push({
           tier: 'decision_model',
           ran: true,
-          matched: dmChoice.tags.length > 0 || dmChoice.action !== null,
+          matched: dmHasChoice,
           would_short_circuit: dmMeets,
           confidence: dmRes.answer.confidence,
           latency_ms: dmRes.latencyMs,
@@ -583,6 +584,25 @@ export class SmartRouter {
 
       if (askRes.ok) {
         const genChoice = suggestionToChoice(askRes.suggestion);
+        const sugMeta = askRes.suggestion as unknown as {
+          promptTokens?: unknown;
+          completionTokens?: unknown;
+          costMicros?: unknown;
+          usage?: { promptTokens?: unknown; completionTokens?: unknown; costMicros?: unknown };
+        };
+        const rawPromptTokens = sugMeta.usage?.promptTokens ?? sugMeta.promptTokens;
+        const rawCompletionTokens = sugMeta.usage?.completionTokens ?? sugMeta.completionTokens;
+        const rawCostMicros = sugMeta.usage?.costMicros ?? sugMeta.costMicros;
+        const promptTokens = typeof rawPromptTokens === 'number' && Number.isFinite(rawPromptTokens) && rawPromptTokens >= 0
+          ? Math.floor(rawPromptTokens)
+          : 0;
+        const completionTokens = typeof rawCompletionTokens === 'number' && Number.isFinite(rawCompletionTokens) && rawCompletionTokens >= 0
+          ? Math.floor(rawCompletionTokens)
+          : 0;
+        const costMicros = typeof rawCostMicros === 'number' && Number.isFinite(rawCostMicros) && rawCostMicros >= 0
+          ? Math.floor(rawCostMicros)
+          : 0;
+
         trace.push({
           tier: 'generative_llm',
           ran: true,
@@ -591,7 +611,7 @@ export class SmartRouter {
           confidence: null,
           latency_ms: t4Latency,
           choice: genChoice,
-          cost_micros: 0,
+          cost_micros: costMicros,
         });
         telemetryEvents.push({
           event_id: uuidv7(),
@@ -600,9 +620,9 @@ export class SmartRouter {
           outcome: genChoice.tags.length > 0 || genChoice.action !== null ? 'resolved' : 'abstained',
           confidence: null,
           model: this.generativeModelId,
-          prompt_tokens: 0,
-          completion_tokens: 0,
-          cost_micros: 0,
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          cost_micros: costMicros,
           phi: false,
         });
         if (chosenTier === 'none') {

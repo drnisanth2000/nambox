@@ -36,42 +36,41 @@ function decisionSignature(mailId: string, choice: MailChoice, chosenOption: Opt
 export function Study({
   mailId = 'study-active',
   apiOptions,
-  initialStatus = null,
-  initialCard = null,
-  initialScorecard = null,
+  initialStatus,
+  initialCard,
+  initialScorecard,
   initialContextCards,
   onSaveContextCard,
   onDecide,
 }: StudyProps = {}) {
-  const [status, setStatus] = useState<RouterStatusSnapshot | null>(initialStatus)
-  const [card, setCard] = useState<ThreeWayStudyCard | null>(initialCard)
-  const [scorecard, setScorecard] = useState<ThreeWayScorecard | null>(initialScorecard)
+  const [status, setStatus] = useState<RouterStatusSnapshot | null>(initialStatus ?? null)
+  const [card, setCard] = useState<ThreeWayStudyCard | null>(initialCard ?? null)
+  const [scorecard, setScorecard] = useState<ThreeWayScorecard | null>(initialScorecard ?? null)
   const [contextCards, setContextCards] = useState<WorkspaceContextCard[]>(initialContextCards ?? [])
   const [busy, setBusy] = useState(false)
   const [decideError, setDecideError] = useState<string | null>(null)
   const pendingKey = useRef<{ sig: string; key: string } | null>(null)
 
   useEffect(() => {
-    if (initialStatus !== null || initialCard !== null || initialScorecard !== null || initialContextCards !== undefined) {
-      return
-    }
     let cancelled = false
-    void Promise.allSettled([
-      fetchRouterStatus(apiOptions),
-      fetchThreeWayCard(mailId, apiOptions),
-      fetchStudyScorecard(apiOptions),
-      fetchContextCards(apiOptions),
-    ]).then(([s, c, sc, ctx]) => {
-      if (cancelled) return
-      if (s.status === 'fulfilled') setStatus(s.value)
-      if (c.status === 'fulfilled') setCard(c.value)
-      if (sc.status === 'fulfilled') setScorecard(sc.value)
-      if (ctx.status === 'fulfilled') setContextCards(ctx.value)
-    })
+    const tasks: Array<Promise<void>> = []
+    if (initialStatus === undefined) {
+      tasks.push(fetchRouterStatus(apiOptions).then((v) => { if (!cancelled) setStatus(v) }).catch(() => {}))
+    }
+    if (initialCard === undefined) {
+      tasks.push(fetchThreeWayCard(mailId, apiOptions).then((v) => { if (!cancelled) setCard(v) }).catch(() => {}))
+    }
+    if (initialScorecard === undefined) {
+      tasks.push(fetchStudyScorecard(apiOptions).then((v) => { if (!cancelled) setScorecard(v) }).catch(() => {}))
+    }
+    if (initialContextCards === undefined) {
+      tasks.push(fetchContextCards(apiOptions).then((v) => { if (!cancelled) setContextCards(v) }).catch(() => {}))
+    }
+    void Promise.allSettled(tasks)
     return () => {
       cancelled = true
     }
-  }, [mailId])
+  }, [mailId, initialStatus, initialCard, initialScorecard, initialContextCards])
 
   async function handleDecide(choice: MailChoice, chosenOption: OptionLabel | 'custom') {
     setBusy(true)

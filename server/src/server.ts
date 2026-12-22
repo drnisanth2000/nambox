@@ -6,6 +6,7 @@ import postgres, { type Sql } from 'postgres';
 import { systemClock } from '../../web/src/api/clock.js';
 import { ApiError } from '../../web/src/api/errors.js';
 import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
+import { assertPinnedModelVersion } from './ai/decision/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { HttpPresidio } from './ai/encode/index.js';
 import {
@@ -144,11 +145,13 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
       const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
       const contextCards = new ContextCardsService({ sql, tenantId });
+      const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();
+      const validatedDecisionModel = decisionModelEnv ? assertPinnedModelVersion(decisionModelEnv) : undefined;
       const smartRouter = new SmartRouter({
         rules: appOpts.rules as RulesService,
         classifier: new StructuralClassifier(),
         ...(env.NAMBOX_OPENROUTER_MODEL?.trim() ? { generativeModelId: env.NAMBOX_OPENROUTER_MODEL.trim() } : {}),
-        ...(env.NAMBOX_DECISION_MODEL?.trim() ? { pinnedDecisionModelId: env.NAMBOX_DECISION_MODEL.trim() } : {}),
+        ...(validatedDecisionModel ? { pinnedDecisionModelId: validatedDecisionModel } : {}),
         shadowMode: true,
       });
       appOpts.routerV2 = {

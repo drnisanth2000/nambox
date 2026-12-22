@@ -1,5 +1,5 @@
 // GB6 Study screen mounting the 3-way blinded EngineCards and Workspace ContextCardsPanel.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { MailChoice } from '../../api/contract'
 import {
   decideThreeWayStudy,
@@ -29,6 +29,10 @@ export interface StudyProps {
   onDecide?: (choice: MailChoice, chosenOption: OptionLabel | 'custom') => Promise<ThreeWayStudyCard>
 }
 
+function decisionSignature(mailId: string, choice: MailChoice, chosenOption: OptionLabel | 'custom'): string {
+  return JSON.stringify([mailId, chosenOption, choice.action ?? null, [...choice.tags].sort()])
+}
+
 export function Study({
   mailId = 'study-active',
   apiOptions,
@@ -44,6 +48,8 @@ export function Study({
   const [scorecard, setScorecard] = useState<ThreeWayScorecard | null>(initialScorecard)
   const [contextCards, setContextCards] = useState<WorkspaceContextCard[]>(initialContextCards ?? [])
   const [busy, setBusy] = useState(false)
+  const [decideError, setDecideError] = useState<string | null>(null)
+  const pendingKey = useRef<{ sig: string; key: string } | null>(null)
 
   useEffect(() => {
     if (initialStatus !== null || initialCard !== null || initialScorecard !== null || initialContextCards !== undefined) {
@@ -69,16 +75,24 @@ export function Study({
 
   async function handleDecide(choice: MailChoice, chosenOption: OptionLabel | 'custom') {
     setBusy(true)
+    setDecideError(null)
+    const sig = decisionSignature(mailId, choice, chosenOption)
+    const key = pendingKey.current?.sig === sig
+      ? pendingKey.current.key
+      : `three-way-${mailId}-${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now()}`
+    pendingKey.current = { sig, key }
     try {
-      const key = `three-way-${mailId}-${Date.now()}`
       const updated = onDecide
         ? await onDecide(choice, chosenOption)
         : await decideThreeWayStudy(mailId, choice, key, chosenOption, apiOptions)
+      pendingKey.current = null
       setCard(updated)
       if (!onDecide) {
         const nextScorecard = await fetchStudyScorecard(apiOptions).catch(() => null)
         if (nextScorecard) setScorecard(nextScorecard)
       }
+    } catch (err) {
+      setDecideError(err instanceof Error ? err.message : 'Your decision could not be saved.')
     } finally {
       setBusy(false)
     }
@@ -106,6 +120,11 @@ export function Study({
         Smart Router &amp; 3-Way Study
       </h1>
       <div className="nb6-stack">
+        {decideError ? (
+          <div role="alert" className="nb6-alert" data-testid="study-decide-error">
+            {decideError}
+          </div>
+        ) : null}
         <EngineCards
           status={status}
           card={card}

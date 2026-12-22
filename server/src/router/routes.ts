@@ -71,8 +71,8 @@ export function mountRouterV2Routes(api: Hono, deps: RouterV2RouteDeps = {}): vo
     }
     const chosenOptionRaw = body.chosen_option;
     let chosenOption: OptionLabel | 'edited' | 'custom' | undefined;
-    if (typeof chosenOptionRaw === 'string') {
-      if (!VALID_OPTION_LABELS.has(chosenOptionRaw)) {
+    if (chosenOptionRaw !== undefined) {
+      if (typeof chosenOptionRaw !== 'string' || !VALID_OPTION_LABELS.has(chosenOptionRaw)) {
         throw new ApiError(422, 'invalid_params', 'chosen_option must be Option A, Option B, Option C, edited, or custom');
       }
       chosenOption = chosenOptionRaw as OptionLabel | 'edited' | 'custom';

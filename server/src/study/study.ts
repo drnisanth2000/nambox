@@ -364,7 +364,8 @@ export class StudyService {
       const rows = await tx<{ outcome: StudyOutcome | null }[]>`
         SELECT v.fields->>'outcome' AS outcome
         FROM records r JOIN record_versions v ON v.id = r.current_version_id
-        WHERE r.kind = ${ENTRY_KIND}`;
+        WHERE r.kind = ${ENTRY_KIND}
+          AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'`;
       const outcomes: Record<StudyOutcome, number> = {
         both_agreed: 0,
         only_rules: 0,
@@ -392,7 +393,10 @@ export class StudyService {
         WHERE r.kind = ${ENTRY_KIND}
           AND EXISTS (
             SELECT 1 FROM record_versions v
-            WHERE v.record_id = r.id AND v.fields->>'mail_id' = ${mailId}
+            WHERE v.record_id = r.id
+              AND v.id = r.current_version_id
+              AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'
+              AND v.fields->>'mail_id' = ${mailId}
           )
         LIMIT 1
         FOR NO KEY UPDATE OF r`;
@@ -400,13 +404,16 @@ export class StudyService {
       const [row] = await tx<EntryRow[]>`
         SELECT ${locked.id}::uuid AS record_id, v.id AS version_id, v.fields
         FROM record_versions v
-        WHERE v.id = ${locked.current_version_id}`;
+        WHERE v.id = ${locked.current_version_id}
+          AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'`;
       return row;
     }
     const [row] = await tx<EntryRow[]>`
       SELECT r.id AS record_id, v.id AS version_id, v.fields
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
-      WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
+      WHERE r.kind = ${ENTRY_KIND}
+        AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'
+        AND v.fields->>'mail_id' = ${mailId}
       LIMIT 1`;
     return row;
   }

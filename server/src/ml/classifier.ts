@@ -42,15 +42,30 @@ export interface StructuralClassifierOptions {
   maxClasses?: number;
 }
 
-/** Canonicalizes a MailChoice into a stable class key. */
+/** Canonicalizes a MailChoice into a collision-free JSON class key. */
 export function choiceToLabelKey(choice: MailChoice): string {
-  const action = choice.action ?? 'null';
+  const action = choice.action ?? null;
   const tags = [...new Set(choice.tags.map((t) => t.trim()).filter(Boolean))].sort();
-  return `${action}::${tags.join(',')}`;
+  return JSON.stringify([action, tags]);
 }
 
-/** Parses a canonical class key back into a MailChoice. */
+/** Parses a canonical JSON class key back into a MailChoice (with legacy fallback). */
 export function labelKeyToChoice(key: string): MailChoice {
+  if (key.startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (Array.isArray(parsed) && parsed.length === 2 && Array.isArray(parsed[1])) {
+        const rawAction = typeof parsed[0] === 'string' ? parsed[0] : 'null';
+        const action = ALLOWED_ACTIONS.has(rawAction)
+          ? (rawAction as MailChoice['action'])
+          : null;
+        const tags = [...new Set(parsed[1].filter((t): t is string => typeof t === 'string' && t.length > 0))].sort();
+        return { tags, action };
+      }
+    } catch {
+      return { tags: [], action: null };
+    }
+  }
   const sep = key.indexOf('::');
   if (sep < 0) return { tags: [], action: null };
   const rawAction = key.slice(0, sep);
@@ -62,12 +77,39 @@ export function labelKeyToChoice(key: string): MailChoice {
   return { tags, action };
 }
 
-/** Validates that a snapshot contains strictly structural tokens and bounded numeric counts. */
+function isNonNegativeFinite(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+/** Validates that a snapshot contains strictly structural tokens, valid class keys, and finite non-negative counts. */
 export function auditModelWeightsSnapshot(snapshot: ModelWeightsSnapshot): { ok: true } | { ok: false; invalidTokens: string[] } {
   const invalidTokens: string[] = [];
-  for (const token of Object.keys(snapshot.vocab)) {
+  if (!isNonNegativeFinite(snapshot.total_examples) || !isNonNegativeFinite(snapshot.step_seq)) {
+    invalidTokens.push('metadata:counters');
+  }
+  for (const [cls, cnt] of Object.entries(snapshot.class_counts)) {
+    if (!cls || cls.length > 512 || !isNonNegativeFinite(cnt)) {
+      invalidTokens.push(`class_count:${cls}`);
+    }
+  }
+  for (const [cls, cnt] of Object.entries(snapshot.class_token_totals)) {
+    if (!cls || cls.length > 512 || !isNonNegativeFinite(cnt)) {
+      invalidTokens.push(`class_total:${cls}`);
+    }
+  }
+  for (const [token, entry] of Object.entries(snapshot.vocab)) {
     if (!isValidStructuralToken(token)) {
       invalidTokens.push(token);
+      continue;
+    }
+    if (!entry || typeof entry !== 'object' || !isNonNegativeFinite(entry.total) || !isNonNegativeFinite(entry.lastSeq)) {
+      invalidTokens.push(`entry:${token}`);
+      continue;
+    }
+    for (const [lbl, cnt] of Object.entries(entry.counts ?? {})) {
+      if (!lbl || lbl.length > 512 || !isNonNegativeFinite(cnt)) {
+        invalidTokens.push(`count:${token}`);
+      }
     }
   }
   return invalidTokens.length === 0 ? { ok: true } : { ok: false, invalidTokens };
@@ -243,6 +285,9 @@ export class StructuralClassifier {
         counts.set(lbl, cnt);
       }
       clf.vocab.set(token, { counts, total: entry.total, lastSeq: entry.lastSeq });
+    }
+    while (clf.classCounts.size > clf.maxClasses) {
+      clf.evictOneClass();
     }
     clf.pruneVocab();
     return clf;

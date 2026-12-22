@@ -109,7 +109,7 @@ export interface ThreeWayOptionCard {
   label: OptionLabel;
   /** Hidden (null) before owner decision so blinding holds. */
   engine: ThreeWayEngineKey | null;
-  status: ThreeWayEngineStatus;
+  status: ThreeWayEngineStatus | 'unavailable';
   choice: MailChoice | null;
   /** Nullable three-state match outcome; revealed after decision only. */
   matched: boolean | null;
@@ -296,10 +296,11 @@ function toThreeWayCard(f: ThreeWayEntryFields): ThreeWayStudyCard {
   const options = OPTION_LABELS.map((label): ThreeWayOptionCard => {
     const engineKey = f.option_map[label];
     const engineData = f.engines[engineKey];
+    const isComplete = engineData.status === 'completed' && engineData.choice !== null;
     return {
       label,
       engine: decided ? engineKey : null,
-      status: engineData.status,
+      status: !decided && !isComplete ? 'unavailable' : engineData.status,
       choice: engineData.choice,
       matched: decided ? matchedByEngine[engineKey] : null,
       latency_ms: decided ? engineData.latency_ms : null,
@@ -583,12 +584,20 @@ export class ThreeWayStudyService {
         const dmMatched = matchFor('decision_model');
         const mlMatched = matchFor('local_ml_rules');
 
-        const resolvedChosenOption: OptionLabel | 'edited' | 'custom' = chosenOption
-          ?? OPTION_LABELS.find((lbl) => {
+        let resolvedChosenOption: OptionLabel | 'edited' | 'custom';
+        if (chosenOption === 'Option A' || chosenOption === 'Option B' || chosenOption === 'Option C') {
+          const eng = row.fields.engines[row.fields.option_map[chosenOption]];
+          resolvedChosenOption = eng.status === 'completed' && eng.choice !== null && sameChoice(normalized, eng.choice)
+            ? chosenOption
+            : 'edited';
+        } else if (chosenOption === 'edited' || chosenOption === 'custom') {
+          resolvedChosenOption = chosenOption;
+        } else {
+          resolvedChosenOption = OPTION_LABELS.find((lbl) => {
             const eng = row.fields.engines[row.fields.option_map[lbl]];
             return eng.status === 'completed' && eng.choice !== null && sameChoice(normalized, eng.choice);
-          })
-          ?? 'custom';
+          }) ?? 'custom';
+        }
 
         const nextFields: ThreeWayEntryFields = {
           ...row.fields,
@@ -709,7 +718,7 @@ export class ThreeWayStudyService {
           if (eng) {
             perEngineAcc[key].costMicros += eng.cost_micros ?? 0;
             totalCostMicros += eng.cost_micros ?? 0;
-            if (eng.status === 'completed') {
+            if (eng.status === 'completed' && eng.choice !== null) {
               perEngineAcc[key].latencies.push(eng.latency_ms ?? 0);
             }
           }

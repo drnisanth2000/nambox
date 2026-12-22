@@ -97,7 +97,11 @@ export function EngineCards({ status, card, scorecard, busy = false, onDecide }:
       {/* 1-line Smart Router status pill */}
       {status ? (
         <div className="nb6-status-pill" data-testid="router-status-pill" aria-label="Smart Router status">
-          <span className="nb6-pill-badge nb6-pill-zdr">ZDR pinned</span>
+          {status.zdr_enforced && status.pinned_decision_model !== 'decision/unconfigured' ? (
+            <span className="nb6-pill-badge nb6-pill-zdr" data-testid="router-zdr-badge">ZDR pinned</span>
+          ) : (
+            <span className="nb6-pill-badge nb6-match-null" data-testid="router-zdr-badge">ZDR unconfigured</span>
+          )}
           <span className="nb6-pill-badge nb6-pill-shadow">
             {status.shadow_mode ? 'Shadow mode' : 'Live routing'}
           </span>
@@ -177,7 +181,9 @@ export function EngineCards({ status, card, scorecard, busy = false, onDecide }:
                       <div className="nb6-card-body">
                         {opt.status !== 'completed' || !opt.choice ? (
                           <p className="nb6-muted">
-                            Skipped ({opt.status.replace('_', ' ')}) — recorded as null (not coerced to missed).
+                            {card.decided
+                              ? `Skipped (${opt.status.replace('_', ' ')}) — recorded as null (not coerced to missed).`
+                              : 'Unavailable'}
                           </p>
                         ) : (
                           <>
@@ -229,6 +235,7 @@ export function EngineCards({ status, card, scorecard, busy = false, onDecide }:
                 value={customAction ?? ''}
                 onChange={(e) => setCustomAction((e.target.value || null) as MailChoice['action'])}
               >
+                <option value="">none</option>
                 <option value="keep">keep</option>
                 <option value="archive">archive</option>
                 <option value="reply">reply</option>

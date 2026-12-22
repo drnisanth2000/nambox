@@ -95,7 +95,28 @@ const CLINICAL_TLDS = new Set<string>([
 ]);
 
 const DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/;
+const MAX_DOMAIN_LENGTH = 153;
 const DEPT_RE = /^[a-z0-9_-]{1,32}$/;
+
+/** Explicit allowlist of non-identifying department slugs permitted in Local ML weights. */
+export const ALLOWED_DEPTS = new Set<string>([
+  'none',
+  'general',
+  'company',
+  'clinic',
+  'college',
+  'finance',
+  'family',
+  'personal',
+  'admin',
+  'billing',
+  'hr',
+  'legal',
+  'ops',
+  'tax',
+  'travel',
+  'other',
+]);
 
 /** Checks whether a normalized domain contains specialty/clinical labels or TLDs. */
 export function isClinicalDomain(domain: string): boolean {
@@ -114,7 +135,7 @@ export function isClinicalDomain(domain: string): boolean {
   return false;
 }
 
-/** Extracts only the normalized sender domain, bucketing PHI clinical/private domains. */
+/** Extracts only the normalized sender domain, bucketing PHI clinical/private and oversized domains. */
 export function extractSenderDomain(sender: string | null | undefined, phi: boolean): string {
   if (typeof sender !== 'string') return phi ? PHI_CLINICAL_DOMAIN : 'unknown_domain';
   const trimmed = sender.trim().toLowerCase();
@@ -127,6 +148,9 @@ export function extractSenderDomain(sender: string | null | undefined, phi: bool
   const rawDomain = atIdx >= 0 ? candidate.slice(atIdx + 1).trim() : candidate;
   const domain = rawDomain.replace(/\.+$/, '');
 
+  if (domain.length > MAX_DOMAIN_LENGTH) {
+    return phi ? PHI_CLINICAL_DOMAIN : 'long_domain';
+  }
   if (!DOMAIN_RE.test(domain)) {
     return phi ? PHI_CLINICAL_DOMAIN : 'unknown_domain';
   }
@@ -158,11 +182,12 @@ export function extractSubjectShape(subject: string | null | undefined): Subject
   };
 }
 
-/** Sanitizes a department key to a bounded lowercase slug. */
+/** Restricts department keys to an explicit non-identifying allowlist (unknown -> 'other'). */
 export function sanitizeDept(dept: string | null | undefined): string {
   if (typeof dept !== 'string') return 'none';
-  const normalized = dept.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 32);
-  return DEPT_RE.test(normalized) ? normalized : 'none';
+  const normalized = dept.trim().toLowerCase();
+  if (!normalized) return 'none';
+  return ALLOWED_DEPTS.has(normalized) ? normalized : 'other';
 }
 
 /** Builds strictly allowlisted structural features from mail metadata. */
@@ -187,14 +212,14 @@ export function assertAllowlistedFeatures(features: unknown): asserts features i
       throw new TypeError(`Disallowed ML feature key: ${key}`);
     }
   }
-  if (typeof obj.sender_domain !== 'string' || /\s|@/.test(obj.sender_domain)) {
+  if (typeof obj.sender_domain !== 'string' || /\s|@/.test(obj.sender_domain) || obj.sender_domain.length > MAX_DOMAIN_LENGTH) {
     throw new TypeError('sender_domain must be a sanitized domain token without spaces or @');
   }
   if (typeof obj.has_pdf !== 'boolean') {
     throw new TypeError('has_pdf must be a boolean');
   }
-  if (typeof obj.dept !== 'string' || !DEPT_RE.test(obj.dept)) {
-    throw new TypeError('dept must be a sanitized lowercase slug');
+  if (typeof obj.dept !== 'string' || !ALLOWED_DEPTS.has(obj.dept)) {
+    throw new TypeError('dept must be an allowlisted department slug');
   }
   if (obj.subject_shape === null || typeof obj.subject_shape !== 'object' || Array.isArray(obj.subject_shape)) {
     throw new TypeError('subject_shape must be a plain object');
@@ -243,10 +268,15 @@ export function isValidStructuralToken(token: string): boolean {
   const value = token.slice(colonIdx + 1);
   if (!ALLOWED_TOKEN_PREFIXES.has(prefix) || value.length === 0) return false;
   if (prefix === 'domain') {
-    return value === PHI_CLINICAL_DOMAIN || value === 'unknown_domain' || DOMAIN_RE.test(value);
+    return (
+      value === PHI_CLINICAL_DOMAIN
+      || value === 'unknown_domain'
+      || value === 'long_domain'
+      || (value.length <= MAX_DOMAIN_LENGTH && DOMAIN_RE.test(value))
+    );
   }
   if (prefix === 'dept') {
-    return DEPT_RE.test(value);
+    return DEPT_RE.test(value) && ALLOWED_DEPTS.has(value);
   }
   if (prefix === 'len') {
     return value === 'empty' || value === 'short' || value === 'medium' || value === 'long';

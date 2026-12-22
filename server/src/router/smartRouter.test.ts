@@ -331,5 +331,40 @@ describe('router: 4-Tier Smart Router (V2-03, V2-12, V2-15, V2-16)', () => {
     const errBody = await cardRes.json() as { code: string; hits: string[] };
     expect(errBody.code).toBe('context_card_pii_blocked');
     expect(errBody.hits).toEqual(['aadhaar']);
+
+    const badOptionRes = await app.request('/api/v1/study/m1/three-way/decide', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'sec-fetch-site': 'same-origin',
+        'idempotency-key': 'k-bad-opt-1',
+      },
+      body: JSON.stringify({ choice: { tags: ['Company'], action: 'archive' }, chosen_option: 123 }),
+    });
+    expect(badOptionRes.status).toBe(422);
+
+    // Unpinned pinnedDecisionModelId rejected in SmartRouter constructor.
+    expect(
+      () => new SmartRouter({
+        rules: { evaluateMail: () => emptyRuleEval() },
+        classifier: new StructuralClassifier(),
+        pinnedDecisionModelId: 'vendor/model:latest',
+      }),
+    ).toThrow();
+
+    // NaN threshold safely falls back to default.
+    const nanRouter = new SmartRouter({
+      rules: { evaluateMail: () => emptyRuleEval() },
+      classifier: new StructuralClassifier(),
+      mlThreshold: Number.NaN,
+    });
+    expect(nanRouter.getStatus().ml_threshold).toBe(DEFAULT_ML_THRESHOLD);
+
+    // Rolling counter resets after tighten so 1 subsequent override does not re-tighten.
+    await nanRouter.recordOutcome('ml', false);
+    const tightened = await nanRouter.recordOutcome('ml', false);
+    expect(tightened.tightened).toBe(true);
+    const afterReset = await nanRouter.recordOutcome('ml', false);
+    expect(afterReset.tightened).toBe(false);
   });
 });

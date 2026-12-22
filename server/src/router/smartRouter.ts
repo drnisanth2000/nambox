@@ -14,7 +14,7 @@
 //   - Zero PHI telemetry: `telemetryEvents` is always empty when `phi === true`.
 import type { BudgetName, MailChoice } from '../../../web/src/api/contract.js';
 import type { AskResult, DecodedSuggestion } from '../ai/ask/ask.js';
-import type { DecisionClassifyResult } from '../ai/decision/client.js';
+import { assertPinnedModelVersion, type DecisionClassifyResult } from '../ai/decision/client.js';
 import type { EncodeInput } from '../ai/encode/encoder.js';
 import type { GenericCaseQuestion } from '../ai/patient/types.js';
 import type { WorkspaceContextCard } from '../context/cards.js';
@@ -173,6 +173,7 @@ export interface SmartRouterOptions {
 }
 
 function clampThreshold(n: number): number {
+  if (!Number.isFinite(n)) return DEFAULT_ML_THRESHOLD;
   return Math.round(Math.min(MAX_THRESHOLD, Math.max(MIN_THRESHOLD, n)) * 1000) / 1000;
 }
 
@@ -239,7 +240,12 @@ export class SmartRouter {
     this.dmThreshold = clampThreshold(o.dmThreshold ?? DEFAULT_DM_THRESHOLD);
     this.now = o.now ?? (() => new Date());
     this.generativeModelId = o.generativeModelId ?? 'openrouter/unconfigured';
-    this.fallbackDecisionModelId = o.pinnedDecisionModelId ?? o.decisionModel?.pinnedModel ?? 'decision/unconfigured';
+    const rawDecisionId = o.pinnedDecisionModelId?.trim();
+    if (rawDecisionId && rawDecisionId !== 'decision/unconfigured') {
+      this.fallbackDecisionModelId = assertPinnedModelVersion(rawDecisionId);
+    } else {
+      this.fallbackDecisionModelId = o.decisionModel?.pinnedModel ?? 'decision/unconfigured';
+    }
   }
 
   getStatus(): RouterStatusSnapshot {
@@ -275,7 +281,8 @@ export class SmartRouter {
 
   /**
    * Records an owner decision outcome for Tier 2 (ML) or Tier 3 (Decision Model).
-   * Automatically tightens the tier's confidence threshold upward when drift/overrides spike.
+   * Automatically tightens the tier's confidence threshold upward when drift/overrides spike,
+   * and resets that tier's rolling window after tightening to avoid a permanent monotonic ratchet.
    */
   async recordOutcome(tier: 'ml' | 'dm', matched: boolean): Promise<{ tightened: boolean; newThreshold: number }> {
     const isMl = tier === 'ml';
@@ -317,12 +324,17 @@ export class SmartRouter {
 
     const oldThreshold = isMl ? this.mlThreshold : this.dmThreshold;
     const newThreshold = clampThreshold(oldThreshold + DRIFT_STEP_UP);
+    // Reset the rolling window counters after tightening so a single burst does not ratchet forever.
     if (isMl) {
       this.mlThreshold = newThreshold;
       this.mlConsecutiveOverrides = 0;
+      this.mlTotal = 0;
+      this.mlOverrides = 0;
     } else {
       this.dmThreshold = newThreshold;
       this.dmConsecutiveOverrides = 0;
+      this.dmTotal = 0;
+      this.dmOverrides = 0;
     }
 
     const tightened = newThreshold > oldThreshold;

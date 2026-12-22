@@ -143,4 +143,58 @@ describe('EngineCards & ContextCardsPanel', () => {
       expect(screen.getByTestId('context-card-error').textContent).toContain('aadhaar, phone')
     })
   })
+
+  it('shows ZDR unconfigured badge when decision model is unconfigured and masks skip reasons before decide', () => {
+    const unconfiguredStatus: RouterStatusSnapshot = {
+      ...STATUS,
+      pinned_decision_model: 'decision/unconfigured',
+    }
+    const { container } = render(
+      <EngineCards status={unconfiguredStatus} card={UNDECIDED_CARD} scorecard={null} onDecide={vi.fn()} />,
+    )
+    expect(screen.getByTestId('router-zdr-badge').textContent).toBe('ZDR unconfigured')
+    expect(container.textContent).toContain('Unavailable')
+    expect(container.textContent).not.toContain('paused')
+  })
+
+  it('hydrates async cards into ContextCardsPanel without clobbering dirty user edits', async () => {
+    const onSave = vi.fn(async (input) => ({
+      id: 'c1',
+      version_id: 'v1',
+      ...input,
+      word_count: 2,
+      updated_by_owner: true,
+      updated_at: '2026-12-22T10:00:00Z',
+    }))
+    const { rerender } = render(<ContextCardsPanel cards={[]} onSave={onSave} />)
+    expect((screen.getByLabelText(/Title/i) as HTMLInputElement).value).toBe('')
+
+    const hydrated: WorkspaceContextCard[] = [
+      {
+        id: 'c1',
+        version_id: 'v1',
+        workspace_key: 'company',
+        title: 'Hydrated Company',
+        summary: 'Hydrated summary text.',
+        pinned_facts: ['Fact A'],
+        word_count: 3,
+        updated_by_owner: true,
+        updated_at: '2026-12-22T10:00:00Z',
+      },
+    ]
+    rerender(<ContextCardsPanel cards={hydrated} onSave={onSave} />)
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Title/i) as HTMLInputElement).value).toBe('Hydrated Company')
+    })
+
+    // User edits the title -> subsequent prop refresh must NOT clobber their draft.
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: 'My Draft Title' } })
+    rerender(
+      <ContextCardsPanel
+        cards={[{ ...hydrated[0]!, title: 'Server Overwrite Attempt' }]}
+        onSave={onSave}
+      />,
+    )
+    expect((screen.getByLabelText(/Title/i) as HTMLInputElement).value).toBe('My Draft Title')
+  })
 })

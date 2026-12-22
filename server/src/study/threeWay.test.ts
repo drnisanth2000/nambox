@@ -208,5 +208,35 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
 
     const scorecard = await threeWay.getStudyScorecard();
     expect(scorecard.total_enrolled).toBe(0);
+
+    // Reverse direction: enroll a 3-way mail and verify legacy 2-way StudyService ignores it completely.
+    const c3 = await threeWay.enrollThreeWayMail({
+      mailId: 'three-way-only-1',
+      phi: false,
+      arrivedAt: new Date('2027-01-06T10:00:00Z'),
+      engines: {
+        generative_llm: { status: 'completed', choice: { tags: ['Company'], action: 'archive' }, latencyMs: 300, costMicros: 500 },
+        decision_model: { status: 'paused', choice: null, latencyMs: 0, costMicros: 0 },
+        local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'archive' }, latencyMs: 0.3, costMicros: 0 },
+      },
+    });
+    // Pre-decision: paused status reason must be masked as 'unavailable' to avoid partial unblinding.
+    expect(c3.options?.some((o) => o.status === 'unavailable')).toBe(true);
+    expect(c3.options?.some((o) => o.status === 'paused')).toBe(false);
+
+    const legacyLookup = await twoWay.getStudyCard('three-way-only-1');
+    expect(legacyLookup.in_study).toBe(false);
+    const interim = await twoWay.interimLook(30);
+    expect(interim.enrolled).toBe(1);
+
+    // Deciding with mismatched chosen_option records 'edited'.
+    const decidedMismatch = await threeWay.decideThreeWayMail(
+      'three-way-only-1',
+      { tags: ['Finance'], action: 'keep' },
+      'tw-mismatch-key-1',
+      'Option A',
+    );
+    expect(decidedMismatch.chosen_option).toBe('edited');
+    expect(decidedMismatch.options?.some((o) => o.status === 'paused')).toBe(true);
   });
 });

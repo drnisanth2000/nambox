@@ -29,11 +29,13 @@ describe('context: Workspace Context Cards & strict PII leak check (V2-16, V2-38
   });
 
   it('saves and updates canonical versioned cards and respects owner-locked pinned facts', async () => {
+    const owner = { id: tenantId, kind: 'owner' as const };
     const first = await service.saveCard({
       workspace_key: 'company',
       title: 'Company operations',
       summary: 'Routine vendor statements and statutory tax reminders belong in the Company workspace.',
       pinned_facts: ['GST notices require reply', 'Receipts archive after filing'],
+      actor: owner,
     });
     expect(first.workspace_key).toBe('company');
     expect(first.pinned_facts).toHaveLength(2);
@@ -49,12 +51,23 @@ describe('context: Workspace Context Cards & strict PII leak check (V2-16, V2-38
       }),
     ).rejects.toBeInstanceOf(ContextCardValidationError);
 
+    // Omitted actor defaults to system and cannot mutate pinned_facts either.
+    await expect(
+      service.saveCard({
+        workspace_key: 'company',
+        title: 'Company operations',
+        summary: 'Updated summary.',
+        pinned_facts: ['GST notices require reply', 'Receipts archive after filing', 'Sneaky added fact'],
+      }),
+    ).rejects.toBeInstanceOf(ContextCardValidationError);
+
     // Owner update succeeds as a new version on the same canonical record.
     const second = await service.saveCard({
       workspace_key: 'company',
       title: 'Company operations',
       summary: 'Updated summary for vendor invoices and monthly compliance reminders.',
       pinned_facts: ['GST notices require reply'],
+      actor: owner,
     });
     expect(second.id).toBe(first.id);
     expect(second.version_id).not.toBe(first.version_id);
@@ -131,5 +144,28 @@ describe('context: Workspace Context Cards & strict PII leak check (V2-16, V2-38
     expect(promptBlock.length).toBeLessThanOrEqual(300 * 4);
     expect(promptBlock).toContain('Monthly GST reminder stays active');
     expect(promptBlock).toContain('Bank statements belong in Finance');
+  });
+
+  it('redacts PII-bearing workspace_key values before writing context_card.leak_blocked audit events', async () => {
+    const piiKeys = ['9876543210', '234567890123', 'abcpk1234f', 'dr_rao'];
+    for (const key of piiKeys) {
+      await expect(
+        service.saveCard({
+          workspace_key: key,
+          title: 'Unsafe key card',
+          summary: 'Normal summary.',
+          pinned_facts: [],
+        }),
+      ).rejects.toBeInstanceOf(ContextCardPiiBlockedError);
+    }
+    const audits = await withTenant(app, tenantId, async (tx) => tx<{ detail: Record<string, unknown> }[]>`
+      SELECT detail
+      FROM audit_events
+      WHERE action = 'context_card.leak_blocked'
+      ORDER BY seq DESC
+      LIMIT 4`);
+    const serialized = JSON.stringify(audits);
+    expect(serialized).not.toMatch(/9876543210|234567890123|abcpk1234f|dr_rao/i);
+    expect(audits.every((a) => a.detail.workspace_key === 'redacted')).toBe(true);
   });
 });

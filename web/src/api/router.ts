@@ -29,7 +29,7 @@ export interface RouterStatusSnapshot {
 export interface ThreeWayOptionCard {
   label: OptionLabel
   engine: ThreeWayEngineKey | null
-  status: ThreeWayEngineStatus
+  status: ThreeWayEngineStatus | 'unavailable'
   choice: MailChoice | null
   matched: boolean | null
   latency_ms: number | null

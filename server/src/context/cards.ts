@@ -131,9 +131,18 @@ function rowToCard(row: StoredCardRow): WorkspaceContextCard {
   };
 }
 
+function sanitizePromptText(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/[<>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
  * Formats Workspace Context Cards into a concise prompt block capped at `maxTokens`
  * (default 500 tokens, ~2000 chars). Owner-locked Pinned Facts are prioritized before summary prose.
+ * Control chars, newlines, and angle-bracket delimiters are stripped to prevent prompt breakout.
  */
 export function formatContextForPrompt(
   cards: readonly Pick<WorkspaceContextCard, 'workspace_key' | 'title' | 'summary' | 'pinned_facts'>[],
@@ -156,14 +165,18 @@ export function formatContextForPrompt(
     const remaining = maxChars - used - 1;
     if (remaining < 40) break;
 
-    const lines: string[] = [`[${card.workspace_key}]${card.title ? ` ${card.title}` : ''}`];
+    const key = sanitizePromptText(card.workspace_key);
+    const title = sanitizePromptText(card.title);
+    const lines: string[] = [`[${key}]${title ? ` ${title}` : ''}`];
     if (card.pinned_facts.length > 0) {
-      const factsLine = `Pinned facts: ${card.pinned_facts.join('; ')}`;
-      lines.push(factsLine);
+      const cleanedFacts = card.pinned_facts.map(sanitizePromptText).filter(Boolean);
+      if (cleanedFacts.length > 0) {
+        lines.push(`Pinned facts: ${cleanedFacts.join('; ')}`);
+      }
     }
 
     const baseBlock = lines.join('\n');
-    const summaryText = card.summary.trim().replace(/\s+/g, ' ');
+    const summaryText = sanitizePromptText(card.summary);
     let block = baseBlock;
 
     if (summaryText) {
@@ -243,9 +256,14 @@ export class ContextCardsService {
       );
     }
     const pinnedFacts = normalizePinnedFacts(input.pinned_facts);
-    const actor = input.actor ?? { id: this.o.tenantId, kind: 'owner' as const };
+    const actor = input.actor ?? { id: null, kind: 'system' as const };
     const isOwner = actor.kind === 'owner';
 
+    const leakCtx = {
+      names: input.knownNames ?? [],
+      addresses: input.knownAddresses ?? [],
+      strict: true,
+    };
     // Hard fail-closed C3 strict leak check BEFORE any save.
     const leakPayload = {
       workspace_key: workspaceKey,
@@ -253,13 +271,12 @@ export class ContextCardsService {
       summary,
       pinned_facts: pinnedFacts,
     };
-    const leakResult = checkLeak(leakPayload, {
-      names: input.knownNames ?? [],
-      addresses: input.knownAddresses ?? [],
-      strict: true,
-    });
+    const leakResult = checkLeak(leakPayload, leakCtx);
 
     if (!leakResult.ok) {
+      // Never write raw PII-bearing workspace_key into append-only audit_events (CWE-532).
+      const keyLeak = checkLeak({ workspace_key: workspaceKey }, leakCtx);
+      const safeWorkspaceKey = keyLeak.ok ? workspaceKey : 'redacted';
       await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
         await appendAuditEvent(tx, this.o.tenantId, {
           actorId: actor.id,
@@ -268,7 +285,7 @@ export class ContextCardsService {
           outcome: 'refused',
           reason: 'leak_check_hit',
           detail: {
-            workspace_key: workspaceKey,
+            workspace_key: safeWorkspaceKey,
             strict: true,
             hits: [...leakResult.hits],
           },
@@ -283,17 +300,18 @@ export class ContextCardsService {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:context_card:${workspaceKey}`}, 0))`;
       const existing = await this.loadByWorkspaceKey(tx, workspaceKey, true);
 
-      // Owner-locked pinned_facts guard: non-owner / AI proposals cannot silently drop or overwrite them.
-      if (existing && !isOwner) {
-        const existingFacts = Array.isArray(existing.fields.pinned_facts)
+      // Owner-locked pinned_facts guard: non-owner / AI proposals cannot add, remove, or alter them.
+      if (!isOwner) {
+        const existingFacts = existing && Array.isArray(existing.fields.pinned_facts)
           ? existing.fields.pinned_facts.filter((x): x is string => typeof x === 'string')
           : [];
-        const nextSet = new Set(pinnedFacts.map((f) => f.toLowerCase()));
-        const removedAny = existingFacts.some((f) => !nextSet.has(f.toLowerCase()));
-        if (removedAny) {
+        const prevNorm = existingFacts.map((f) => f.trim().toLowerCase()).sort();
+        const nextNorm = pinnedFacts.map((f) => f.trim().toLowerCase()).sort();
+        const sameFacts = prevNorm.length === nextNorm.length && prevNorm.every((f, i) => f === nextNorm[i]);
+        if (!sameFacts) {
           throw new ContextCardValidationError(
             'pinned_facts_locked',
-            'Pinned facts are locked by the owner and cannot be overwritten by an AI proposal',
+            'Pinned facts are locked by the owner and cannot be modified by an AI or system actor',
           );
         }
       }

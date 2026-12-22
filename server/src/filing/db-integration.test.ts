@@ -272,4 +272,91 @@ describe('GB5 Postgres constraints, helper_jobs gating & non-identifying audit r
     const afterRevoke = await store.getActionProposal(second.id);
     expect(afterRevoke?.outcome).toBeNull();
   });
+
+  it('merges monotonically and finalizes pdf.filed_both when Mac finishes while Drive upload is in flight', async () => {
+    const tenantId = await newTenant();
+    const api = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+    const store = createDbFilingStore(appSql, tenantId, api);
+    const baseGDrive = new FakeGDriveClient('NamBox');
+
+    const pairCode = await devices.createPairingCode({ deviceName: 'Race Mac' });
+    const paired = await devices.exchangePairingCode({ code: pairCode.code });
+
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-race-both',
+      attachmentName: 'race.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Clinic',
+      category: 'Tax & GST',
+      documentDate: '2026-04-04',
+      entity: 'Nova',
+      docType: 'Invoice',
+      shortRef: 'R-1',
+      idempotencyKey: 'gb5-race-both-1',
+    });
+    await api.approveAction(proposed.id, proposed.action_hash, 'gb5-race-both-approve');
+
+    const claimed = await devices.claimNextJob(paired.device.id, ['pdf.file']);
+    expect(claimed?.action_proposal_id).toBe(proposed.id);
+
+    // Wrap gdrive.uploadPdf so Mac completes & commits pdf.mac_done WHILE Drive upload is in flight!
+    const racingGDrive = {
+      ...baseGDrive,
+      getStatus: () => baseGDrive.getStatus(),
+      clearCache: () => baseGDrive.clearCache(),
+      ensureFolderPath: (p: string) => baseGDrive.ensureFolderPath(p),
+      downloadPdf: <T,>(id: string, fn: (b: Buffer) => Promise<T>) => baseGDrive.downloadPdf(id, fn),
+      async uploadPdf(input: Parameters<FakeGDriveClient['uploadPdf']>[0]) {
+        await devices.reportJobResult(paired.device.id, claimed!.id, {
+          ok: true,
+          claim_id: claimed!.claim_id!,
+          receipt: {
+            saved: true,
+            path: 'Clinic/FY2026-27/Tax & GST/2026-04-04 Nova Invoice R-1.pdf',
+            sha256: sampleHash,
+            size_bytes: samplePdf.byteLength,
+          },
+        });
+        return baseGDrive.uploadPdf(input);
+      },
+    };
+
+    const result = await executeApprovedFiling(
+      {
+        store,
+        gdrive: racingGDrive,
+        fetchPdfBytes: async () => Buffer.from(samplePdf),
+        enqueueMacFiling: async () => {
+          throw new Error('must not re-enqueue Mac after concurrent pdf.mac_done');
+        },
+      },
+      proposed.id,
+    );
+
+    expect(result.proposal.outcome).toBe('committed');
+    expect(result.receipt.destinations).toEqual({ gdrive: 'done', mac: 'done' });
+    expect(result.skippedMac).toBe(true);
+
+    const dbRow = await store.getActionProposal(proposed.id);
+    expect(dbRow?.outcome).toBe('committed');
+    expect(dbRow?.receipt?.destinations).toEqual({ gdrive: 'done', mac: 'done' });
+
+    const auditRows = await withTenant(appSql, tenantId, (tx) => tx<{ action: string; receipt: Record<string, unknown> | null }[]>`
+      SELECT action, receipt FROM audit_events
+       WHERE detail ->> 'action_proposal_id' = ${proposed.id}
+       ORDER BY seq`);
+    expect(auditRows.map((r) => r.action)).toContain('pdf.mac_done');
+    expect(auditRows.map((r) => r.action)).toContain('pdf.filed_both');
+
+    for (const row of auditRows) {
+      if (!row.receipt) continue;
+      const serialized = JSON.stringify(row.receipt);
+      expect(serialized).not.toContain('Nova');
+      expect(serialized).not.toContain('R-1');
+      expect(serialized).not.toContain('.pdf');
+      expect(serialized).not.toContain('gdrive-file-');
+    }
+  });
 });

@@ -406,6 +406,8 @@ export class DevicePairingService {
             ? prevRow.receipt.destinations as Record<string, unknown>
             : {};
           const gdriveState = prevDest.gdrive === 'done' || prevDest.gdrive === 'failed' ? prevDest.gdrive : 'pending';
+          const prevSha = typeof prevRow?.receipt?.sha256 === 'string' ? prevRow.receipt.sha256 : undefined;
+          const prevSize = typeof prevRow?.receipt?.size_bytes === 'number' ? prevRow.receipt.size_bytes : undefined;
           await appendAuditEvent(tx, this.tenantId, {
             actorId: this.tenantId,
             actorKind: 'system',
@@ -425,6 +427,8 @@ export class DevicePairingService {
               target: 'both',
               destinations: { gdrive: gdriveState, mac: 'failed' },
               has_gdrive_file_id: prevRow?.receipt?.has_gdrive_file_id === true,
+              ...(prevSha ? { sha256: prevSha } : {}),
+              ...(prevSize !== undefined ? { size_bytes: prevSize } : {}),
               error_code: 'mac_dispatch_failed',
             },
           });

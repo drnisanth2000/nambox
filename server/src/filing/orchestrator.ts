@@ -94,7 +94,7 @@ export interface FilingProposalStore {
     auditAction: FilingAuditAction;
     auditOutcome: 'committed' | 'failed';
     reason?: FilingErrorCode | null;
-  }): Promise<void>;
+  }): Promise<ActionProposal | null | void>;
   /**
    * Finalizes the canonical `action_proposals` row ONCE (`WHERE outcome IS NULL`)
    * with both non-null `outcome` and non-null `receipt`, plus its final non-identifying `audit_events` row.
@@ -119,6 +119,64 @@ const FILING_PROGRESS_ACTIONS = [
   'pdf.mac_failed',
   'pdf.filing_failed',
 ] as const;
+
+function mergeDestinationState(
+  prev: unknown,
+  next: DestinationStatus | undefined,
+): DestinationStatus | undefined {
+  // Monotonic/sticky: once a destination is 'done', never downgrade it to 'pending' or 'failed'.
+  if (prev === 'done' || next === 'done') return 'done';
+  if (next === 'pending' || next === 'failed') return next;
+  if (prev === 'pending' || prev === 'failed') return prev;
+  return undefined;
+}
+
+/**
+ * Merges incoming receipt monotonically over the latest persisted `audit_events` receipt
+ * so concurrent Drive + Mac completions never overwrite `'done'` back to `'pending'`.
+ */
+export function mergeMonotonicReceipt(
+  prevRaw: Record<string, unknown> | null | undefined,
+  incoming: UnifiedFilingReceipt,
+): UnifiedFilingReceipt {
+  const prev = prevRaw ?? {};
+  const prevDest = (prev.destinations && typeof prev.destinations === 'object')
+    ? prev.destinations as Record<string, unknown>
+    : {};
+  const destinations: Partial<Record<'gdrive' | 'mac', DestinationStatus>> = {};
+  const mergedGDrive = mergeDestinationState(prevDest.gdrive, incoming.destinations.gdrive);
+  const mergedMac = mergeDestinationState(prevDest.mac, incoming.destinations.mac);
+  if (mergedGDrive) destinations.gdrive = mergedGDrive;
+  if (mergedMac) destinations.mac = mergedMac;
+
+  const sha256 = incoming.sha256
+    ?? (typeof prev.sha256 === 'string' ? prev.sha256 : undefined);
+  const sizeBytes = incoming.size_bytes
+    ?? (typeof prev.size_bytes === 'number' ? prev.size_bytes : undefined);
+  const hasGDriveId = incoming.has_gdrive_file_id === true
+    || Boolean(incoming.gdrive_file_id)
+    || prev.has_gdrive_file_id === true
+    || typeof prev.gdrive_file_id === 'string';
+  const hasMacPath = incoming.has_mac_path === true
+    || Boolean(incoming.mac_path)
+    || prev.has_mac_path === true
+    || typeof prev.mac_path === 'string';
+  const allDone = incoming.target === 'both'
+    ? (destinations.gdrive === 'done' && destinations.mac === 'done')
+    : incoming.target === 'gdrive'
+      ? destinations.gdrive === 'done'
+      : destinations.mac === 'done';
+
+  return {
+    ...incoming,
+    destinations,
+    ...(hasGDriveId ? { has_gdrive_file_id: true } : {}),
+    ...(hasMacPath ? { has_mac_path: true } : {}),
+    ...(sha256 ? { sha256 } : {}),
+    ...(sizeBytes !== undefined ? { size_bytes: sizeBytes } : {}),
+    ...(allDone ? { error_code: null } : {}),
+  };
+}
 
 interface ActionRow {
   id: string;
@@ -188,29 +246,93 @@ export function createDbFilingStore(sql: Sql, tenantId: string, api: ServerApi):
         return row?.receipt ? (row.receipt as unknown as UnifiedFilingReceipt) : null;
       });
     },
-    async recordProgressEvent(opts): Promise<void> {
-      const safeAuditReceipt = toNonIdentifyingAuditReceipt(opts.receipt);
-      await withTenant(sql, tenantId, async (tx) => {
+    async recordProgressEvent(opts): Promise<ActionProposal | null> {
+      return withTenant(sql, tenantId, async (tx) => {
+        // Canonical lock order: audit_heads FIRST before any row reads/locks (prevents 40P01 & TOCTOU races).
+        await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${tenantId} FOR UPDATE`;
+
+        const [prevRow] = await tx<{ receipt: Record<string, unknown> | null }[]>`
+          SELECT receipt
+            FROM audit_events
+           WHERE detail ->> 'action_proposal_id' = ${opts.proposalId}
+             AND action = ANY(${[...FILING_PROGRESS_ACTIONS]}::text[])
+             AND receipt IS NOT NULL
+           ORDER BY seq DESC
+           LIMIT 1`;
+
+        const merged = mergeMonotonicReceipt(prevRow?.receipt, opts.receipt);
+        const safeAuditReceipt = toNonIdentifyingAuditReceipt(merged);
+        const mergedComplete = merged.target === 'both'
+          ? (merged.destinations.gdrive === 'done' && merged.destinations.mac === 'done')
+          : merged.target === 'gdrive'
+            ? merged.destinations.gdrive === 'done'
+            : merged.destinations.mac === 'done';
+
+        // If a concurrent destination finished while we awaited I/O, finalize atomically right here!
+        if (mergedComplete && UUID_RE.test(opts.proposalId)) {
+          const [locked] = await tx<ActionRow[]>`
+            SELECT * FROM action_proposals
+             WHERE id = ${opts.proposalId}::uuid
+               AND action_type = 'pdf.file'
+             FOR UPDATE`;
+          if (locked && locked.outcome === null) {
+            const finalAction: FilingAuditAction = merged.target === 'both'
+              ? 'pdf.filed_both'
+              : merged.target === 'gdrive'
+                ? 'pdf.filed_gdrive'
+                : 'pdf.filed_mac';
+            const [updated] = await tx<ActionRow[]>`
+              UPDATE action_proposals
+                 SET outcome = 'committed',
+                     receipt = ${JSON.stringify(merged)}::text::jsonb
+               WHERE id = ${opts.proposalId}::uuid
+                 AND outcome IS NULL
+               RETURNING *`;
+            if (updated) {
+              await appendAuditEvent(tx, tenantId, {
+                actorId: null,
+                actorKind: 'system',
+                action: finalAction,
+                outcome: 'committed',
+                recordId: updated.about_record_id,
+                contentHash: merged.sha256 ?? null,
+                reason: null,
+                detail: {
+                  contract: true,
+                  actor: 'system',
+                  action_proposal_id: updated.id,
+                  target: merged.target,
+                },
+                receipt: safeAuditReceipt as Json,
+              });
+              return rowToProposal(updated);
+            }
+          }
+          if (locked && locked.outcome !== null) {
+            return rowToProposal(locked);
+          }
+        }
+
         await appendAuditEvent(tx, tenantId, {
           actorId: null,
           actorKind: 'system',
           action: opts.auditAction,
           outcome: opts.auditOutcome,
           recordId: opts.aboutRecordId,
-          contentHash: opts.receipt.sha256 ?? null,
+          contentHash: merged.sha256 ?? null,
           reason: opts.reason ?? null,
           detail: {
             contract: true,
             actor: 'system',
             action_proposal_id: opts.proposalId,
-            target: opts.receipt.target,
+            target: merged.target,
           },
           receipt: safeAuditReceipt as Json,
         });
+        return null;
       });
     },
     async finalizeActionOutcome(opts): Promise<ActionProposal> {
-      const safeAuditReceipt = toNonIdentifyingAuditReceipt(opts.receipt);
       return withTenant(sql, tenantId, async (tx) => {
         // Lock audit_heads BEFORE action_proposals to match ServerApi and DevicePairingService (prevents 40P01).
         await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${tenantId} FOR UPDATE`;
@@ -227,10 +349,20 @@ export function createDbFilingStore(sql: Sql, tenantId: string, api: ServerApi):
           // Already finalized by another worker — return existing canonical state without tripping trigger.
           return rowToProposal(locked);
         }
+        const [prevRow] = await tx<{ receipt: Record<string, unknown> | null }[]>`
+          SELECT receipt
+            FROM audit_events
+           WHERE detail ->> 'action_proposal_id' = ${opts.proposalId}
+             AND action = ANY(${[...FILING_PROGRESS_ACTIONS]}::text[])
+             AND receipt IS NOT NULL
+           ORDER BY seq DESC
+           LIMIT 1`;
+        const merged = mergeMonotonicReceipt(prevRow?.receipt, opts.receipt);
+        const safeAuditReceipt = toNonIdentifyingAuditReceipt(merged);
         const [updated] = await tx<ActionRow[]>`
           UPDATE action_proposals
              SET outcome = ${opts.outcome},
-                 receipt = ${JSON.stringify(opts.receipt)}::text::jsonb
+                 receipt = ${JSON.stringify(merged)}::text::jsonb
            WHERE id = ${opts.proposalId}::uuid
              AND outcome IS NULL
            RETURNING *`;
@@ -243,13 +375,13 @@ export function createDbFilingStore(sql: Sql, tenantId: string, api: ServerApi):
           action: opts.auditAction,
           outcome: opts.outcome,
           recordId: updated.about_record_id,
-          contentHash: opts.receipt.sha256 ?? null,
+          contentHash: merged.sha256 ?? null,
           reason: opts.reason ?? null,
           detail: {
             contract: true,
             actor: 'system',
             action_proposal_id: updated.id,
-            target: opts.receipt.target,
+            target: merged.target,
           },
           receipt: safeAuditReceipt as Json,
         });
@@ -676,13 +808,17 @@ async function runExecuteApprovedFiling(
           auditAction: target === 'both' ? 'pdf.filed_both' : 'pdf.filed_gdrive',
         });
       } else {
-        await deps.store.recordProgressEvent({
+        const maybeFinalized = await deps.store.recordProgressEvent({
           proposalId: proposal.id,
           aboutRecordId: proposal.about_record_id,
           receipt,
           auditAction: 'pdf.filed_gdrive',
           auditOutcome: 'committed',
         });
+        if (maybeFinalized) {
+          currentProposal = maybeFinalized;
+          receipt = normalizeReceipt(maybeFinalized.receipt, target);
+        }
       }
     }
   }
@@ -732,7 +868,7 @@ async function runExecuteApprovedFiling(
             auditAction: target === 'both' ? 'pdf.filed_both' : 'pdf.filed_mac',
           });
         } else {
-          await deps.store.recordProgressEvent({
+          const maybeFinalized = await deps.store.recordProgressEvent({
             proposalId: proposal.id,
             aboutRecordId: proposal.about_record_id,
             receipt,
@@ -740,6 +876,10 @@ async function runExecuteApprovedFiling(
             auditOutcome: 'committed',
             reason: deferGDriveForMacUnlock ? 'password_unlock_required' : null,
           });
+          if (maybeFinalized) {
+            currentProposal = maybeFinalized;
+            receipt = normalizeReceipt(maybeFinalized.receipt, target);
+          }
         }
       } catch {
         // Retryable Mac dispatch failure: leave action_proposals.outcome = NULL and preserve gdrive: 'done'!
@@ -751,7 +891,7 @@ async function runExecuteApprovedFiling(
           },
           error_code: 'mac_pending_retry',
         };
-        await deps.store.recordProgressEvent({
+        const maybeFinalized = await deps.store.recordProgressEvent({
           proposalId: proposal.id,
           aboutRecordId: proposal.about_record_id,
           receipt,
@@ -759,6 +899,10 @@ async function runExecuteApprovedFiling(
           auditOutcome: 'failed',
           reason: 'mac_pending_retry',
         });
+        if (maybeFinalized) {
+          currentProposal = maybeFinalized;
+          receipt = normalizeReceipt(maybeFinalized.receipt, target);
+        }
       }
     }
   }
@@ -851,12 +995,12 @@ export async function recordMacDestinationComplete(
     });
   }
 
-  await store.recordProgressEvent({
+  const maybeFinalized = await store.recordProgressEvent({
     proposalId: proposal.id,
     aboutRecordId: proposal.about_record_id,
     receipt: nextReceipt,
     auditAction: 'pdf.mac_done',
     auditOutcome: 'committed',
   });
-  return proposal;
+  return maybeFinalized ?? proposal;
 }

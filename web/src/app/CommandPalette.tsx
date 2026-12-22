@@ -2,7 +2,7 @@
 // Searches screens, workspaces, Gmail tabs/labels, and cached synthetic/ordinary records.
 // Held possible patient mail is never surfaced beyond its generic held title.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { GMAIL_TABS } from '../api/mailV2'
+import { GMAIL_TABS, type WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
 import { navigate, workspacePath } from './router'
 import { useApiData } from './useApiData'
@@ -10,7 +10,7 @@ import css from './CommandPalette.module.css'
 
 export interface CommandPaletteProps {
   open: boolean
-  workspaces: readonly string[]
+  workspaces: readonly WorkspaceOption[]
   labels: readonly string[]
   onClose: () => void
   onOpenNew?: () => void
@@ -120,13 +120,13 @@ function OpenCommandPalette({
     }
     for (const ws of workspaces) {
       all.push({
-        id: `ws:${ws}`,
-        label: ws,
+        id: `ws:${ws.key}`,
+        label: ws.label,
         group: 'Workspaces',
-        keywords: `workspace tag ${ws.toLowerCase()}`,
+        keywords: `workspace tag ${ws.key.toLowerCase()} ${ws.label.toLowerCase()}`,
         icon: 'bldg',
         run: () => {
-          navigate(workspacePath(ws))
+          navigate(workspacePath(ws.key))
           onClose()
         },
       })

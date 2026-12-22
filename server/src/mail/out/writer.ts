@@ -34,11 +34,19 @@ export function createCompoundChange(opts: { label?: string; markRead?: boolean;
   };
 }
 
+export type CompoundStep = 'label_add' | 'mark_read' | 'archive';
+
 /** A refusal from Gmail, in words safe to keep: never the mail's content. */
 export class GmailRefused extends Error {
-  constructor(readonly code: 'not_found' | 'refused' | 'unreachable') {
-    super(code === 'not_found' ? 'the mail is no longer in Gmail'
-      : code === 'unreachable' ? 'Gmail could not be reached' : 'Gmail refused the change');
+  constructor(
+    readonly code: 'not_found' | 'refused' | 'unreachable',
+    readonly completedSteps?: readonly CompoundStep[],
+  ) {
+    const base = code === 'not_found' ? 'the mail is no longer in Gmail'
+      : code === 'unreachable' ? 'Gmail could not be reached' : 'Gmail refused the change';
+    super(completedSteps && completedSteps.length > 0
+      ? `${base} (completed: ${completedSteps.join(', ')})`
+      : base);
     this.name = 'GmailRefused';
   }
 }
@@ -228,21 +236,37 @@ async function applyWith(
           }
           await ensureGmailLabel(client, labelName);
         }
-        done = await inFolder(client, allMail, gmailId, async (uid) => {
-          if (hasLabel) {
-            const added = await client.messageFlagsAdd(uid, [labelName], labels);
-            if (added === false) return false;
+        const completedSteps: CompoundStep[] = [];
+        try {
+          done = await inFolder(client, allMail, gmailId, async (uid) => {
+            if (hasLabel) {
+              const added = await client.messageFlagsAdd(uid, [labelName], labels);
+              if (added === false) return false;
+              completedSteps.push('label_add');
+            }
+            if (hasRead) {
+              const marked = await client.messageFlagsAdd(uid, ['\\Seen'], opts);
+              if (marked === false) return false;
+              completedSteps.push('mark_read');
+            }
+            if (hasArchive) {
+              const archived = await client.messageFlagsRemove(uid, ['\\Inbox'], labels);
+              if (archived === false) return false;
+              completedSteps.push('archive');
+            }
+            return true;
+          });
+        } catch (err) {
+          if (err instanceof GmailRefused) {
+            throw new GmailRefused(err.code, completedSteps.length > 0 ? completedSteps : err.completedSteps);
           }
-          if (hasRead) {
-            const marked = await client.messageFlagsAdd(uid, ['\\Seen'], opts);
-            if (marked === false) return false;
-          }
-          if (hasArchive) {
-            const archived = await client.messageFlagsRemove(uid, ['\\Inbox'], labels);
-            if (archived === false) return false;
-          }
-          return true;
-        });
+          const code = (err as { code?: string }).code;
+          const kind = code === 'NoConnection' || code === 'ETIMEDOUT' || code === 'ECONNRESET' ? 'unreachable' : 'refused';
+          throw new GmailRefused(kind, completedSteps);
+        }
+        if (done === false) {
+          throw new GmailRefused('refused', completedSteps);
+        }
         break;
       }
       case 'trash':

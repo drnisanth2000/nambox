@@ -52,24 +52,39 @@ export function formatLastPulled(lastPulledAt: string | null, nowMs: number = Da
   return `${days}d ago`;
 }
 
-/** Derives workspace navigation list from the registry, ensuring V2-07 defaults are always present. */
-export function deriveWorkspaces(registry: Registry | undefined): string[] {
+export interface WorkspaceOption {
+  key: string;
+  label: string;
+}
+
+/** Derives workspace navigation options preserving opt.key for routing/matching and opt.label for display. */
+export function deriveWorkspaceOptions(registry: Registry | undefined): WorkspaceOption[] {
   const seen = new Set<string>();
-  const out: string[] = [];
-  const add = (raw: string) => {
-    const trimmed = raw.trim();
-    if (!trimmed) return;
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push(trimmed);
+  const out: WorkspaceOption[] = [];
+  const add = (rawKey: string, rawLabel?: string) => {
+    const key = rawKey.trim();
+    if (!key) return;
+    const norm = key.toLowerCase();
+    const label = (rawLabel ?? key).trim() || key;
+    if (seen.has(norm)) {
+      const existing = out.find((o) => o.key.toLowerCase() === norm);
+      if (existing && rawLabel && rawLabel.trim()) existing.label = label;
+      return;
+    }
+    seen.add(norm);
+    out.push({ key, label });
   };
-  for (const name of DEFAULT_WORKSPACES) add(name);
+  for (const name of DEFAULT_WORKSPACES) add(name, name);
   const wsFacet = registry?.facets.find((f) => f.key === 'workspace_tags');
   if (wsFacet?.options) {
-    for (const opt of wsFacet.options) add(opt.label || opt.key);
+    for (const opt of wsFacet.options) add(opt.key, opt.label || opt.key);
   }
   return out;
+}
+
+/** Derives workspace navigation list from the registry, ensuring V2-07 defaults are always present. */
+export function deriveWorkspaces(registry: Registry | undefined): string[] {
+  return deriveWorkspaceOptions(registry).map((o) => o.label);
 }
 
 /** Returns canonical Gmail tab bucket for a mail record without mutating anything. */

@@ -120,6 +120,9 @@ export class GmailSync {
         const location: MailLocation = ref.gmail_id ? await this.o.client.locate(ref.gmail_id) : 'gone';
         state = { ...(before ?? { read: false, starred: false }), location };
         if (held) delete state.labels;
+        if (!held && location === 'trash' && ref.folder_kind !== 'bin') {
+          nextRef = { ...ref, folder_kind: 'bin' };
+        }
       }
 
       if (before && sameState(before, state) && nextRef === ref) continue;

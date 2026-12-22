@@ -516,7 +516,8 @@ export async function backfillMissingRecipients(opts: {
         }
         for (const row of matches) {
           const ref = row.fields.gmail as { message_key?: string } | undefined;
-          if (!ref?.message_key || parsed.messageKey !== ref.message_key || parsed.to.length === 0) {
+          const recipients = parsed.to.length > 0 ? parsed.to : (parsed.deliveredTo ?? []);
+          if (!ref?.message_key || parsed.messageKey !== ref.message_key || recipients.length === 0) {
             report.skipped += 1;
             continue;
           }
@@ -526,7 +527,7 @@ export async function backfillMissingRecipients(opts: {
                 recordId: row.record_id,
                 baseVersionId: row.version_id,
                 content: {
-                  fields: { ...row.fields, to: parsed.to },
+                  fields: { ...row.fields, to: recipients },
                   body: row.body,
                   attachments: row.attachments,
                   trashed: row.trashed,

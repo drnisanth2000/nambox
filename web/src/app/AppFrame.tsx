@@ -3,11 +3,12 @@ import type { NamBoxApi, RecordView } from '../api/contract'
 import {
   createHttpMailV2Api,
   createStandInMailV2Api,
-  deriveWorkspaces,
+  deriveWorkspaceOptions,
   formatLastPulled,
   isGmailTabKey,
   type GmailTabKey,
   type MailV2Api,
+  type WorkspaceOption,
 } from '../api/mailV2'
 import { Approvals } from '../screens/Approvals/Approvals'
 import { Cleanup } from '../screens/Cleanup/Cleanup'
@@ -112,7 +113,7 @@ function MyBoxShellView() {
   )
 }
 
-function WorkspaceView({ tag }: { tag: string }) {
+function WorkspaceView({ tag, displayLabel }: { tag: string; displayLabel: string }) {
   const mail = useApiData(
     (api) => loadAllKindRecords(api, 'mail'),
     [tag],
@@ -124,13 +125,13 @@ function WorkspaceView({ tag }: { tag: string }) {
   })
   return (
     <div>
-      <ScreenHeader eyebrow="WORKSPACE" title={tag} />
+      <ScreenHeader eyebrow="WORKSPACE" title={displayLabel} />
       <p className={css.recordMeta}>
-        Showing mail tagged with <strong>{tag}</strong>. Changes still go through your approval queue.
+        Showing mail tagged with <strong>{displayLabel}</strong>. Changes still go through your approval queue.
       </p>
       {matching.length === 0 ? (
         <div className={css.shellCard}>
-          <p style={{ margin: 0, color: 'var(--text-2)' }}>No mail is tagged in {tag} yet.</p>
+          <p style={{ margin: 0, color: 'var(--text-2)' }}>No mail is tagged in {displayLabel} yet.</p>
           <p style={{ margin: '8px 0 0' }}>
             <Link to="/inbox">Open Inbox</Link>
           </p>
@@ -145,7 +146,7 @@ function WorkspaceView({ tag }: { tag: string }) {
             return (
               <li key={row.id} className={css.recordRow}>
                 <span>{title}</span>
-                <span className={css.recordMeta}>{held ? 'held' : tag}</span>
+                <span className={css.recordMeta}>{held ? 'held' : displayLabel}</span>
               </li>
             )
           })}
@@ -199,18 +200,21 @@ function Screen({
   route,
   search,
   labels,
+  workspaces,
   preferences,
   onPreferences,
 }: {
   route: string
   search: string
   labels: readonly string[]
+  workspaces: readonly WorkspaceOption[]
   preferences: UiPreferences
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
 }) {
   const workspaceTag = matchWorkspaceRoute(route)
   if (workspaceTag) {
-    return <WorkspaceView tag={workspaceTag} />
+    const matched = workspaces.find((w) => w.key.toLowerCase() === workspaceTag.toLowerCase())
+    return <WorkspaceView tag={matched?.key ?? workspaceTag} displayLabel={matched?.label ?? workspaceTag} />
   }
 
   switch (route) {
@@ -380,7 +384,7 @@ function AuthenticatedShell({
   )
 
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
-  const workspaces = useMemo(() => deriveWorkspaces(registry.data), [registry.data])
+  const workspaces = useMemo(() => deriveWorkspaceOptions(registry.data), [registry.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -574,6 +578,7 @@ function AuthenticatedShell({
               route={route}
               search={search}
               labels={labels}
+              workspaces={workspaces}
               preferences={preferences}
               onPreferences={change}
             />

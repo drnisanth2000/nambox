@@ -525,4 +525,129 @@ describe('GB3 adversarial fixes: label caching, trimming, system-folder guards, 
     expect(created).toEqual(['Receipts']);
     expect(addedFlags).toEqual([['Receipts']]);
   });
+
+  it('reports completedSteps on mid-compound partial failure without leaking mail data', async () => {
+    let flagAddCalls = 0;
+    const fake = {
+      list: async () => [
+        { path: '[Gmail]/All Mail', specialUse: '\\All' },
+        { path: 'Receipts' },
+      ],
+      getMailboxLock: async () => ({ release: () => {} }),
+      search: async () => [12],
+      messageFlagsAdd: async () => {
+        flagAddCalls += 1;
+        // First call (label_add) succeeds, second call (mark_read) fails.
+        return flagAddCalls === 1;
+      },
+      messageFlagsRemove: async () => true,
+      logout: async () => undefined,
+    };
+
+    const writer = wrapGmailWriter(fake as never);
+    await expect(
+      writer.apply('gm-12', { kind: 'compound', addLabel: 'Receipts', markRead: true, archive: true }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(GmailRefused);
+      const refused = err as GmailRefused;
+      expect(refused.code).toBe('refused');
+      expect(refused.completedSteps).toEqual(['label_add']);
+      expect(refused.message).toContain('completed: label_add');
+      expect(refused.message).not.toContain('Receipts');
+      return true;
+    });
+  });
+
+  it('parses Delivered-To fallback addresses when To/Cc headers are absent', async () => {
+    const rawBcc = [
+      'From: Sender <sender@vendor.example.test>',
+      'Delivered-To: Owner <OWNER@EXAMPLE.TEST>',
+      'Subject: BCC receipt',
+      'Date: Fri, 15 Jan 2027 09:00:00 GMT',
+      'Message-ID: <bcc-1@example.test>',
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Synthetic BCC body.',
+      '',
+    ].join('\r\n');
+    const parsed = await parseMail(Buffer.from(rawBcc));
+    expect(parsed.to).toEqual([]);
+    expect(parsed.deliveredTo).toEqual(['owner@example.test']);
+  });
+});
+
+describe('GB3 Qodo delta: trash sync mirrors folder_kind bin & Delivered-To backfill', () => {
+  let db: TestDatabase;
+  let app: Sql;
+
+  beforeAll(async () => {
+    db = await startTestDatabase();
+    app = db.as('nambox_app');
+  }, 180_000);
+
+  afterAll(async () => {
+    await db?.stop();
+  });
+
+  it('backfills recipients from Delivered-To when To/Cc are empty', async () => {
+    const tenantId = '0190e000-0000-7000-8000-00000000b305';
+    await createTenant(db.as('nambox_migrate'), tenantId, 'GB3 DeliveredTo Tenant');
+
+    const rawBcc = [
+      'From: Billing <billing@vendor.example.test>',
+      'Delivered-To: Desk <desk@example.test>',
+      'Subject: BCC statement',
+      'Date: Fri, 15 Jan 2027 09:00:00 GMT',
+      'Message-ID: <bcc-backfill-1@example.test>',
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Synthetic body.',
+      '',
+    ].join('\r\n');
+    const box = new PretendMailbox();
+    const uid = box.deliver('INBOX', rawBcc);
+    const parsed = await parseMail(Buffer.from(rawBcc));
+    const f = await box.openReadOnly('INBOX');
+    const uidValidity = f.state.uidValidity;
+    await f.close();
+
+    const created = await withTenant(app, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'BCC statement',
+            sender: parsed.from,
+            to: [],
+            gmail: {
+              message_key: parsed.messageKey,
+              message_id: parsed.messageId,
+              gmail_id: '1',
+              folder: 'INBOX',
+              uid,
+              uid_validity: uidValidity,
+            },
+            gmail_state: { read: false, starred: false, labels: [], location: 'in_folder' },
+          },
+          body: parsed.text,
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    const res = await backfillMissingRecipients({ sql: app, tenantId, client: box });
+    expect(res).toEqual({ scanned: 1, updated: 1, skipped: 0, failed: 0, nextCursor: null });
+
+    const [updated] = await withTenant(app, tenantId, (tx) => tx<{ to: string[] }[]>`
+      SELECT ARRAY(SELECT jsonb_array_elements_text(v.fields->'to')) AS to
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.id = ${created.recordId}::uuid`);
+    expect(updated?.to).toEqual(['desk@example.test']);
+  });
 });

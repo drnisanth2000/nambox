@@ -26,6 +26,8 @@ export interface ParsedMail {
   attachments: AttachmentInfo[];
   /** True when the message contains a List-Unsubscribe header (fallback promotions signal). */
   listUnsubscribe?: boolean;
+  /** Lowercased addresses from Delivered-To headers (fallback for recipient backfill on BCC mail). */
+  deliveredTo?: string[];
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
@@ -47,6 +49,20 @@ function firstSender(value: AddressObject | AddressObject[] | undefined): { from
     }
   }
   return { from: '' };
+}
+
+function extractDeliveredTo(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): string[] {
+  const out = new Set<string>();
+  for (const h of headerLines ?? []) {
+    if (h.key.toLowerCase() !== 'delivered-to') continue;
+    const raw = h.line.replace(/^delivered-to:\s*/i, '').trim();
+    const angle = raw.match(/<([^>\s]+@[^>\s]+)>/);
+    const candidate = (angle?.[1] ?? raw).trim().toLowerCase();
+    if (candidate && /^[^\s<>@]+@[^\s<>@]+$/.test(candidate)) {
+      out.add(candidate);
+    }
+  }
+  return [...out];
 }
 
 /** Resolves Gmail tab category: IMAP X-GM-LABELS first, then List-Unsubscribe header fallback, else primary. */
@@ -75,6 +91,7 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
     const value = h.line.replace(/^list-unsubscribe:\s*/i, '').trim();
     return value.length > 0;
   });
+  const deliveredTo = extractDeliveredTo(mail.headerLines);
   // A mail with no Message-ID is recognised by its headers plus a digest of its content.
   const contentDigest = sha256(JSON.stringify({ text, attachments }));
   const rawMessageId = mail.messageId?.trim() || null;
@@ -90,5 +107,6 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
     text,
     attachments,
     ...(hasListUnsubscribe ? { listUnsubscribe: true } : {}),
+    ...(deliveredTo.length > 0 ? { deliveredTo } : {}),
   };
 }

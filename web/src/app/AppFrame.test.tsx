@@ -485,5 +485,40 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     // Unrelated write invalidated SwrCache, wait — ensure ignoreWrites prevents refetch when cached.
     expect(listLabels).toHaveBeenCalledTimes(1)
   })
+
+  it('routes renamed workspace links by opt.key while displaying opt.label so tagged mail still appears', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origGetRegistry = api.getRegistry.bind(api)
+    api.getRegistry = async () => {
+      const reg = await origGetRegistry()
+      return {
+        ...reg,
+        facets: reg.facets.map((f) =>
+          f.key === 'workspace_tags'
+            ? {
+              ...f,
+              options: (f.options ?? []).map((o) =>
+                o.key === 'Company' ? { ...o, label: 'Acme Corp' } : o,
+              ),
+            }
+            : f,
+        ),
+      }
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+    const wsNav = await screen.findByRole('navigation', { name: 'Workspace links' })
+    const renamedLink = await within(wsNav).findByRole('link', { name: 'Acme Corp' })
+    expect(renamedLink.getAttribute('href')).toBe('/workspaces/Company')
+    fireEvent.click(renamedLink)
+    expect(window.location.pathname).toBe('/workspaces/Company')
+    expect(await screen.findByRole('heading', { name: 'Acme Corp' })).toBeTruthy()
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+  })
 })
 

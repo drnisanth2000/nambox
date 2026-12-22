@@ -3,6 +3,7 @@
 // Workspace group: Clinic, Home & Bills, Education, Personal (merged with registry tags).
 // Bottom utility Settings groups Devices, Rules, Study, Audit while keeping all legacy routes alive.
 import { useState } from 'react'
+import type { WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
 import { Link, matchWorkspaceRoute, useRoute, workspacePath } from './router'
 import { useApiData } from './useApiData'
@@ -60,7 +61,7 @@ function LiveItem({
 export interface SidebarProps {
   collapsed: boolean
   preferences: UiPreferences
-  workspaces: readonly string[]
+  workspaces: readonly WorkspaceOption[]
   onToggleCollapsed: () => void
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   onOpenSearch: () => void
@@ -171,19 +172,19 @@ export function Sidebar({
           {workspacesOpen ? (
             <nav aria-label="Workspace links" className={css.places}>
               {workspaces.map((ws) => {
-                const to = workspacePath(ws)
-                const active = activeWorkspace?.toLowerCase() === ws.toLowerCase()
+                const to = workspacePath(ws.key)
+                const active = activeWorkspace?.toLowerCase() === ws.key.toLowerCase()
                 return (
                   <Link
-                    key={ws}
+                    key={ws.key}
                     to={to}
-                    aria-label={ws}
+                    aria-label={ws.label}
                     aria-current={active ? 'page' : undefined}
                     className={`${css.item} ${active ? css.active : ''}`}
                     {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
                   >
                     <span className={css.wsDot} aria-hidden="true" />
-                    <span className={css.label}>{ws}</span>
+                    <span className={css.label}>{ws.label}</span>
                   </Link>
                 )
               })}

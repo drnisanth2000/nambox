@@ -11,6 +11,8 @@ export type ApiData<T> = {
 
 export interface UseApiDataOptions {
   cacheKey?: string
+  /** When true, skips automatic refetches on unrelated context write/SSE bumps. */
+  ignoreWrites?: boolean
 }
 
 type State<T> = { status: 'loading' | 'ready' | 'error'; data?: T; error?: unknown }
@@ -24,6 +26,7 @@ export function useApiData<T>(
   const writes = useWriteCount()
   const cache = useSwrCache()
   const cacheKey = options?.cacheKey
+  const effectiveWrites = options?.ignoreWrites ? 0 : writes
   const [state, setState] = useState<State<T>>(() => {
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
@@ -99,7 +102,7 @@ export function useApiData<T>(
       current = false
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, cache, cacheKey, tick, writes, ...deps])
+  }, [api, cache, cacheKey, tick, effectiveWrites, ...deps])
 
   return { ...state, reload }
 }

@@ -19,7 +19,7 @@ import { backfillMissingRecipients, MailImporter } from './in/import.js';
 import { parseMail, resolveGmailCategory } from './in/parse.js';
 import { MailSyncWorker } from './live/worker.js';
 import { createCompoundChange, GmailRefused, wrapGmailWriter } from './out/writer.js';
-import { mountMailV2Routes } from './routes.js';
+import { cleanOwnerLabels, createCachedLabelLoader, mountMailV2Routes } from './routes.js';
 
 describe('GB3 Gmail category, folder kind, and label helpers (pure unit)', () => {
   it('detects Gmail category from X-GM-LABELS and strips system/smartlabel tokens from ownLabels', () => {
@@ -295,7 +295,7 @@ describe('GB3 Postgres integration: category/folder_kind import, backfillMissing
     );
 
     const first = await backfillMissingRecipients({ sql: app, tenantId, client: box });
-    expect(first).toEqual({ scanned: 1, updated: 1, skipped: 0, failed: 0 });
+    expect(first).toEqual({ scanned: 1, updated: 1, skipped: 0, failed: 0, nextCursor: null });
     expect(box.opens.every((o) => o.readOnly)).toBe(true);
 
     const [updatedRow] = await withTenant(app, tenantId, (tx) => tx<{ to: string[] }[]>`
@@ -311,7 +311,7 @@ describe('GB3 Postgres integration: category/folder_kind import, backfillMissing
     // Second run is a clean no-op and opens zero IMAP folders.
     box.opens.length = 0;
     const second = await backfillMissingRecipients({ sql: app, tenantId, client: box });
-    expect(second).toEqual({ scanned: 0, updated: 0, skipped: 0, failed: 0 });
+    expect(second).toEqual({ scanned: 0, updated: 0, skipped: 0, failed: 0, nextCursor: null });
     expect(box.opens).toHaveLength(0);
   });
 
@@ -349,5 +349,180 @@ describe('GB3 Postgres integration: category/folder_kind import, backfillMissing
     expect(errStatus.lastPulledAt).toBe('2026-12-22T11:30:00.000Z');
     expect(errStatus.lastError).toBe('Gmail sync failed; will retry.');
     expect(errStatus.lastError).not.toContain('secret');
+
+    // Unsafe err.code values must not be echoed into lastError.
+    const unsafeErr = Object.assign(new Error('boom'), { code: 'LEAKED TOKEN\n<script>' });
+    const unsafeWorker = new MailSyncWorker({
+      sql: app,
+      tenantId,
+      connectClient: async () => {
+        throw unsafeErr;
+      },
+    });
+    await expect(unsafeWorker.syncNow()).rejects.toThrow();
+    expect(unsafeWorker.getSyncStatus().lastError).toBe('Gmail sync failed; will retry.');
+  });
+
+  it('supports cursor pagination and skips invalid non-integer uid in backfillMissingRecipients', async () => {
+    const tenantId = '0190e000-0000-7000-8000-00000000b304';
+    await createTenant(db.as('nambox_migrate'), tenantId, 'GB3 Backfill Cursor Tenant');
+
+    const box = new PretendMailbox();
+    const raw1 = syntheticMail(30, { subject: 'Cursor mail 1', to: ['one@example.test'] });
+    const raw2 = syntheticMail(31, { subject: 'Cursor mail 2', to: ['two@example.test'] });
+    const uid1 = box.deliver('INBOX', raw1);
+    const uid2 = box.deliver('INBOX', raw2);
+    const parsed1 = await parseMail(Buffer.from(raw1));
+    const parsed2 = await parseMail(Buffer.from(raw2));
+    const f = await box.openReadOnly('INBOX');
+    const uidValidity = f.state.uidValidity;
+    await f.close();
+
+    // First record has a non-integer uid (should be skipped without failing).
+    await withTenant(app, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Cursor mail 1',
+            sender: parsed1.from,
+            to: [],
+            gmail: {
+              message_key: parsed1.messageKey,
+              message_id: parsed1.messageId,
+              gmail_id: '1',
+              folder: 'INBOX',
+              uid: 1.5,
+              uid_validity: uidValidity,
+            },
+            gmail_state: { read: false, starred: false, labels: [], location: 'in_folder' },
+          },
+          body: parsed1.text,
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    await withTenant(app, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Cursor mail 2',
+            sender: parsed2.from,
+            to: [],
+            gmail: {
+              message_key: parsed2.messageKey,
+              message_id: parsed2.messageId,
+              gmail_id: '2',
+              folder: 'INBOX',
+              uid: uid2,
+              uid_validity: uidValidity,
+            },
+            gmail_state: { read: false, starred: false, labels: [], location: 'in_folder' },
+          },
+          body: parsed2.text,
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    void uid1;
+
+    const page1 = await backfillMissingRecipients({ sql: app, tenantId, client: box, limit: 1 });
+    expect(page1.scanned).toBe(1);
+    expect(page1.skipped).toBe(1);
+    expect(page1.updated).toBe(0);
+    expect(typeof page1.nextCursor).toBe('string');
+
+    const page2 = await backfillMissingRecipients({ sql: app, tenantId, client: box, limit: 1, afterId: page1.nextCursor ?? null });
+    expect(page2.scanned).toBe(1);
+    expect(page2.updated).toBe(1);
+  });
+});
+
+describe('GB3 adversarial fixes: label caching, trimming, system-folder guards, and missing-mail ordering', () => {
+  it('strips ^smartlabel_*, category_*, and system folders consistently in ownLabels and cleanOwnerLabels', () => {
+    expect(ownLabels(['  Clinic  ', 'CATEGORY_PROMOTIONS', '^SmartLabel_Receipt', '\\Important', 'Clinic'])).toEqual(['Clinic']);
+    expect(cleanOwnerLabels(['  Receipts ', 'category_social', '^SMARTLABEL_PROMO', 'INBOX', '[Gmail]/Bin', 'Receipts'])).toEqual(['Receipts']);
+  });
+
+  it('coalesces concurrent listLabels calls, respects TTL, and supports invalidation', async () => {
+    let now = 1_000;
+    let calls = 0;
+    const loader = createCachedLabelLoader(async () => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return ['Clinic', '[Gmail]/Spam', `Run${calls}`];
+    }, { ttlMs: 60_000, now: () => now });
+
+    const [a, b] = await Promise.all([loader.load(), loader.load()]);
+    expect(calls).toBe(1);
+    expect(a).toEqual(['Clinic', 'Run1']);
+    expect(b).toEqual(['Clinic', 'Run1']);
+
+    // Inside TTL: cached hit.
+    now += 30_000;
+    expect(await loader.load()).toEqual(['Clinic', 'Run1']);
+    expect(calls).toBe(1);
+
+    // Invalidated: refreshes.
+    loader.invalidate();
+    expect(await loader.load()).toEqual(['Clinic', 'Run2']);
+    expect(calls).toBe(2);
+
+    // Expired TTL: refreshes.
+    now += 61_000;
+    expect(await loader.load()).toEqual(['Clinic', 'Run3']);
+    expect(calls).toBe(3);
+  });
+
+  it('trims label_add once, rejects forbidden/localized system labels, and never creates labels for missing mail', async () => {
+    const created: string[] = [];
+    const addedFlags: string[][] = [];
+    let mailPresent = false;
+    const fake = {
+      list: async () => [
+        { path: '[Gmail]/All Mail', specialUse: '\\All' },
+        { path: 'Corbeille', specialUse: '\\Trash' },
+        { path: 'Clinic' },
+      ],
+      mailboxCreate: async (path: string) => {
+        created.push(path);
+      },
+      getMailboxLock: async () => ({ release: () => {} }),
+      search: async () => (mailPresent ? [9] : []),
+      messageFlagsAdd: async (_uid: number, flags: string[]) => {
+        addedFlags.push(flags);
+        return true;
+      },
+      messageFlagsRemove: async () => true,
+      logout: async () => undefined,
+    };
+
+    const writer = wrapGmailWriter(fake as never);
+
+    // Missing mail MUST fail with not_found and MUST NOT call mailboxCreate.
+    await expect(writer.apply('gm-missing', { kind: 'label_add', label: 'Orphaned' })).rejects.toMatchObject({ code: 'not_found' });
+    await expect(writer.apply('gm-missing', { kind: 'compound', addLabel: 'Orphaned2', archive: true })).rejects.toMatchObject({ code: 'not_found' });
+    expect(created).toEqual([]);
+
+    // Forbidden names & localized system box rejected even when mail exists.
+    mailPresent = true;
+    for (const bad of ['INBOX', '^smartlabel_promo', 'CATEGORY_SOCIAL', 'Bad\nLabel', 'Corbeille']) {
+      await expect(writer.apply('gm-9', { kind: 'label_add', label: bad })).rejects.toBeInstanceOf(GmailRefused);
+    }
+    expect(created).toEqual([]);
+
+    // Untrimmed valid label is trimmed once for both mailboxCreate and messageFlagsAdd.
+    await writer.apply('gm-9', { kind: 'label_add', label: '  Receipts  ' });
+    expect(created).toEqual(['Receipts']);
+    expect(addedFlags).toEqual([['Receipts']]);
   });
 });

@@ -398,5 +398,92 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     })
     expect(screen.queryByText('[YOUR NAME]')).toBeNull()
   })
+
+  it('fires zero pre-login registry/labels/sync-status fetches when requireAuth is true, then loads post-login', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const getRegistrySpy = vi.spyOn(api, 'getRegistry')
+    const getSyncStatus = vi.fn(async () => ({
+      lastPulledAt: new Date(Date.now() - 60_000).toISOString(),
+      syncing: false,
+      lastError: null,
+    }))
+    const listLabels = vi.fn(async () => ['Clinic'])
+    const unauthFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ authenticated: false, has_passkeys: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    const { unmount } = render(
+      <ApiProvider api={api}>
+        <AppFrame
+          requireAuth
+          authFetchImpl={unauthFetch}
+          mailV2Api={{ getSyncStatus, listLabels }}
+        />
+      </ApiProvider>,
+    )
+    expect(await screen.findByRole('button', { name: /sign in with passkey/i })).toBeTruthy()
+    expect(getRegistrySpy).not.toHaveBeenCalled()
+    expect(listLabels).not.toHaveBeenCalled()
+    expect(getSyncStatus).not.toHaveBeenCalled()
+    unmount()
+
+    const authedFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ authenticated: true, has_passkeys: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          requireAuth
+          authFetchImpl={authedFetch}
+          mailV2Api={{ getSyncStatus, listLabels }}
+        />
+      </ApiProvider>,
+    )
+    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+    expect(getRegistrySpy).toHaveBeenCalledTimes(1)
+    expect(listLabels).toHaveBeenCalledTimes(1)
+    expect(getSyncStatus).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not refetch mail labels on unrelated writes (prevents IMAP connection storms)', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const listLabels = vi.fn(async () => ['Clinic', 'Receipts'])
+
+    function TriggerWrite() {
+      const ctxApi = useApi()
+      return (
+        <button type="button" onClick={() => void ctxApi.setKillSwitch(true, 'gb3-write-label-check')}>
+          Toggle kill switch
+        </button>
+      )
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: null }),
+            listLabels,
+          }}
+        />
+        <TriggerWrite />
+      </ApiProvider>,
+    )
+    await screen.findByText('[YOUR NAME]')
+    expect(listLabels).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle kill switch' }))
+    expect(await screen.findByTestId('kill-switch-on')).toBeTruthy()
+    // Unrelated write invalidated SwrCache, wait — ensure ignoreWrites prevents refetch when cached.
+    expect(listLabels).toHaveBeenCalledTimes(1)
+  })
 })
 

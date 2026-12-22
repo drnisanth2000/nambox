@@ -158,7 +158,7 @@ export class MailSyncWorker {
   private readonly inFlightTriageIds = new Set<string>();
   private readonly triageAttempts = new Map<string, number>();
   private lastPulledAt: string | null = null;
-  private syncing = false;
+  private activeSyncOps = 0;
   private lastError: string | null = null;
 
   constructor(private readonly o: MailSyncWorkerOptions) {
@@ -183,9 +183,17 @@ export class MailSyncWorker {
   getSyncStatus(): MailSyncStatus {
     return {
       lastPulledAt: this.lastPulledAt,
-      syncing: this.syncing,
+      syncing: this.activeSyncOps > 0,
       lastError: this.lastError,
     };
+  }
+
+  private beginSyncOp(): void {
+    this.activeSyncOps += 1;
+  }
+
+  private endSyncOp(): void {
+    this.activeSyncOps = Math.max(0, this.activeSyncOps - 1);
   }
 
   private nowIso(): string {
@@ -204,7 +212,7 @@ export class MailSyncWorker {
     if (this.syncNowPromise) return this.syncNowPromise;
     const ctrl = new AbortController();
     this.syncNowController = ctrl;
-    this.syncing = true;
+    this.beginSyncOp();
     const p = this.runSyncNow(ctrl.signal).then(
       (summary) => {
         if (!ctrl.signal.aborted) {
@@ -220,7 +228,7 @@ export class MailSyncWorker {
         throw err;
       },
     ).finally(() => {
-      this.syncing = false;
+      this.endSyncOp();
       if (this.syncNowPromise === p) {
         this.syncNowPromise = null;
         this.syncNowController = null;
@@ -395,8 +403,10 @@ export class MailSyncWorker {
     ]);
   }
 
-  private notifyError(err: unknown): void {
-    this.lastError = sanitizeSyncError(err);
+  private notifyError(err: unknown, opts?: { preserveExisting?: boolean }): void {
+    if (!opts?.preserveExisting || !this.lastError) {
+      this.lastError = sanitizeSyncError(err);
+    }
     try {
       this.o.onError?.(err);
     } catch {
@@ -412,6 +422,8 @@ export class MailSyncWorker {
       } else {
         this.lastError = 'Some messages could not be synced; will retry.';
       }
+    } else if ((round.imported?.failed ?? 0) > 0) {
+      this.lastError = 'Some messages could not be synced; will retry.';
     }
     try {
       this.o.onRound?.(round);
@@ -423,7 +435,14 @@ export class MailSyncWorker {
   private async loop(myRunId: number, signal: AbortSignal): Promise<void> {
     while (this.running && this.runId === myRunId && !signal.aborted) {
       let client: MailClient | null = null;
-      this.syncing = true;
+      let opActive = true;
+      this.beginSyncOp();
+      const releaseOp = () => {
+        if (opActive) {
+          opActive = false;
+          this.endSyncOp();
+        }
+      };
       try {
         client = await connectWithAbort(this.o.connectClient, signal);
         if (!client || !this.running || this.runId !== myRunId || signal.aborted) break;
@@ -465,7 +484,7 @@ export class MailSyncWorker {
             } else {
               this.unreadFailures += 1;
               this.notifyRound({ imported: unreadReport, failed: true });
-              this.notifyError(new Error('Inbound unread import had failed messages'));
+              this.notifyError(new Error('Inbound unread import had failed messages'), { preserveExisting: true });
               if (this.unreadFailures < MAX_UNREAD_RETRIES) {
                 // Retry unread bootstrap with backoff before entering live mode so transient failures
                 // on older unread mail are not bypassed by importNew()'s 24h fallback window.
@@ -498,7 +517,7 @@ export class MailSyncWorker {
           let sessionFailed = false;
           try {
             const liveClient = client;
-            this.syncing = false;
+            releaseOp();
             const live = new LiveMail({
               client,
               importer,
@@ -517,7 +536,7 @@ export class MailSyncWorker {
                     await this.drainPendingTriage(round.imported, liveClient);
                   }
                   if ((round.imported?.failed ?? 0) > 0) {
-                    this.notifyError(new Error('Inbound live import had failed messages'));
+                    this.notifyError(new Error('Inbound live import had failed messages'), { preserveExisting: true });
                   }
                 }
               },
@@ -536,7 +555,7 @@ export class MailSyncWorker {
           this.notifyError(err);
         }
       } finally {
-        this.syncing = false;
+        releaseOp();
         if (client) {
           await safeLogout(client);
         }
@@ -549,9 +568,13 @@ export class MailSyncWorker {
   }
 }
 
+const SAFE_ERROR_CODE = /^[A-Za-z0-9_.-]{1,40}$/;
+
 function sanitizeSyncError(err: unknown): string {
-  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
-    ? (err as { code: string }).code
+  const raw = err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+    ? (err as { code: string }).code.trim()
     : '';
-  return code ? `Gmail sync failed (${code}); will retry.` : 'Gmail sync failed; will retry.';
+  return raw && SAFE_ERROR_CODE.test(raw)
+    ? `Gmail sync failed (${raw}); will retry.`
+    : 'Gmail sync failed; will retry.';
 }

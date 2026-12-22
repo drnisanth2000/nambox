@@ -397,12 +397,16 @@ export interface BackfillRecipientsReport {
   updated: number;
   skipped: number;
   failed: number;
+  nextCursor?: string | null;
 }
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Idempotent read-only backfill for existing ordinary mail records with missing/empty `fields.to`.
  * Opens Gmail strictly read-only, verifies `messageKey` before writing, and records each update
  * through canonical `changeRecord` with audit action `mail.backfill_recipients`.
+ * Supports keyset pagination via `afterId` / `nextCursor` to avoid head-of-line starvation.
  */
 export async function backfillMissingRecipients(opts: {
   sql: Sql;
@@ -410,11 +414,16 @@ export async function backfillMissingRecipients(opts: {
   client: MailClient;
   folder?: string;
   limit?: number;
+  afterId?: string | null;
 }): Promise<BackfillRecipientsReport> {
-  const report: BackfillRecipientsReport = { scanned: 0, updated: 0, skipped: 0, failed: 0 };
+  const report: BackfillRecipientsReport = { scanned: 0, updated: 0, skipped: 0, failed: 0, nextCursor: null };
   const limit = opts.limit ?? 100;
   if (!Number.isInteger(limit) || limit < 1) {
     throw new RangeError('limit must be a positive integer');
+  }
+  const afterId = opts.afterId?.trim() || null;
+  if (afterId !== null && !UUID_RE.test(afterId)) {
+    throw new RangeError('afterId must be a valid UUID');
   }
 
   interface CandidateRow {
@@ -442,10 +451,14 @@ export async function backfillMissingRecipients(opts: {
       AND v.fields->'gmail'->>'uid' IS NOT NULL
       AND v.fields->'gmail'->>'uid_validity' IS NOT NULL
       ${opts.folder ? tx`AND v.fields->'gmail'->>'folder' = ${opts.folder}` : tx``}
+      ${afterId ? tx`AND r.id > ${afterId}::uuid` : tx``}
     ORDER BY r.id
     LIMIT ${limit}`);
 
   if (candidates.length === 0) return report;
+  if (candidates.length === limit) {
+    report.nextCursor = candidates[candidates.length - 1]!.record_id;
+  }
 
   const byFolder = new Map<string, CandidateRow[]>();
   for (const row of candidates) {
@@ -475,6 +488,8 @@ export async function backfillMissingRecipients(opts: {
         if (
           !ref
           || typeof ref.uid !== 'number'
+          || !Number.isInteger(ref.uid)
+          || ref.uid < 1
           || ref.uid_validity !== folder.state.uidValidity
         ) {
           report.skipped += 1;

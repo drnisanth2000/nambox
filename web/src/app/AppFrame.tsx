@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { NamBoxApi, RecordView } from '../api/contract'
 import {
   createHttpMailV2Api,
   createStandInMailV2Api,
@@ -49,9 +50,28 @@ function useCompact(): boolean {
   return compact
 }
 
+/** Cursor-paginated loader with cycle protection so shell views never silently truncate at 50 rows. */
+async function loadAllKindRecords(api: NamBoxApi, kind: string): Promise<RecordView[]> {
+  const rows: RecordView[] = []
+  const seen = new Set<string>()
+  let cursor: string | null = null
+  do {
+    const page = await api.queryRecords({ kinds: [kind], limit: 100, cursor })
+    for (const row of page.rows) {
+      if (!row.current.trashed) rows.push(row)
+    }
+    cursor = page.next_cursor
+    if (cursor !== null && seen.has(cursor)) throw new Error('The record list repeated a page')
+    if (cursor !== null) seen.add(cursor)
+  } while (cursor)
+  return rows
+}
+
 function MyBoxShellView() {
-  const mail = useApiData((api) => api.queryRecords({ kinds: ['mail'], limit: 25 }), [], { cacheKey: 'mybox:mail' })
-  const matters = useApiData((api) => api.queryRecords({ kinds: ['matter'], limit: 25 }), [], { cacheKey: 'mybox:matters' })
+  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [], { cacheKey: 'mybox:mail' })
+  const matters = useApiData((api) => loadAllKindRecords(api, 'matter'), [], { cacheKey: 'mybox:matters' })
+  const mailRows = mail.data ?? []
+  const matterRows = matters.data ?? []
   return (
     <div>
       <ScreenHeader eyebrow="MYBOX" title="MyBox" />
@@ -59,9 +79,9 @@ function MyBoxShellView() {
         Unified view of your matters and filed mail across workspaces. All edits remain versioned in canonical records.
       </p>
       <div className={css.shellCard}>
-        <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Matters ({matters.data?.rows.length ?? 0})</h2>
+        <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Matters ({matterRows.length})</h2>
         <ul className={css.recordList}>
-          {(matters.data?.rows ?? []).map((row) => (
+          {matterRows.map((row) => (
             <li key={row.id} className={css.recordRow}>
               <span>{typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'}</span>
               <span className={css.recordMeta}>
@@ -72,9 +92,9 @@ function MyBoxShellView() {
         </ul>
       </div>
       <div className={css.shellCard}>
-        <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Mail ({mail.data?.rows.length ?? 0})</h2>
+        <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Mail ({mailRows.length})</h2>
         <ul className={css.recordList}>
-          {(mail.data?.rows ?? []).map((row) => {
+          {mailRows.map((row) => {
             const held = typeof row.current.fields.held === 'string'
             const title = held
               ? 'Held: possible patient mail'
@@ -94,11 +114,11 @@ function MyBoxShellView() {
 
 function WorkspaceView({ tag }: { tag: string }) {
   const mail = useApiData(
-    (api) => api.queryRecords({ kinds: ['mail'], limit: 50 }),
+    (api) => loadAllKindRecords(api, 'mail'),
     [tag],
     { cacheKey: `workspace:${tag}` },
   )
-  const matching = (mail.data?.rows ?? []).filter((row) => {
+  const matching = (mail.data ?? []).filter((row) => {
     const tags = row.current.fields.workspace_tags
     return Array.isArray(tags) && tags.some((t) => typeof t === 'string' && t.toLowerCase() === tag.toLowerCase())
   })
@@ -136,13 +156,13 @@ function WorkspaceView({ tag }: { tag: string }) {
 }
 
 function StudyShellView() {
-  const mail = useApiData((api) => api.queryRecords({ kinds: ['mail'], limit: 50 }), [], { cacheKey: 'shell:study-mail' })
+  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [], { cacheKey: 'shell:study-mail' })
   return (
     <div>
       <ScreenHeader eyebrow="SETTINGS" title="Study" />
       <div className={css.shellCard}>
         <p style={{ margin: '0 0 8px', color: 'var(--text-2)' }}>
-          Review side-by-side Rules vs AI suggestions directly inside the Inbox ({mail.data?.rows.length ?? 0} mail records loaded).
+          Review side-by-side Rules vs AI suggestions directly inside the Inbox ({mail.data?.length ?? 0} mail records loaded).
         </p>
         <Link to="/inbox">Open Inbox study queue</Link>
       </div>
@@ -235,7 +255,7 @@ function Screen({
             onSelectTab={setTab}
             onSelectLabel={setLabel}
           />
-          <Inbox />
+          <Inbox activeTab={activeTab} activeLabel={activeLabel} />
         </>
       )
     }
@@ -269,10 +289,57 @@ export interface AppFrameProps {
 }
 
 export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2Api }: AppFrameProps = {}) {
+  const [signedIn, setSignedIn] = useState(!requireAuth)
+  const handleSignedIn = useCallback(() => setSignedIn(true), [])
+  const handleUnauthorized = useCallback(() => {
+    if (requireAuth) setSignedIn(false)
+  }, [requireAuth])
+
+  useEffect(() => {
+    if (!requireAuth) return
+    const onSignOut = () => setSignedIn(false)
+    window.addEventListener('nambox:unauthorized', onSignOut)
+    window.addEventListener('nambox:logout', onSignOut)
+    return () => {
+      window.removeEventListener('nambox:unauthorized', onSignOut)
+      window.removeEventListener('nambox:logout', onSignOut)
+    }
+  }, [requireAuth])
+
+  if (requireAuth && !signedIn) {
+    return (
+      <Login
+        onSignedIn={handleSignedIn}
+        {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        {...(webauthn ? { webauthn } : {})}
+      />
+    )
+  }
+
+  return (
+    <AuthenticatedShell
+      requireAuth={requireAuth}
+      onUnauthorized={handleUnauthorized}
+      {...(authFetchImpl ? { authFetchImpl } : {})}
+      {...(mailV2Api ? { mailV2Api } : {})}
+    />
+  )
+}
+
+function AuthenticatedShell({
+  requireAuth,
+  onUnauthorized,
+  authFetchImpl,
+  mailV2Api,
+}: {
+  requireAuth: boolean
+  onUnauthorized: () => void
+  authFetchImpl?: typeof fetch
+  mailV2Api?: MailV2Api
+}) {
   const api = useApi()
   const cache = useSwrCache()
   const writes = useWriteCount()
-  const [signedIn, setSignedIn] = useState(!requireAuth)
   const route = useRoute()
   const search = useLocationSearch()
   const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(browserStorage()))
@@ -285,6 +352,19 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
   const [syncError, setSyncError] = useState<string | null>(null)
   const [manualPulledAt, setManualPulledAt] = useState<string | null>(null)
   const [clockTick, setClockTick] = useState(() => Date.now())
+  const newDialogOpenerRef = useRef<HTMLElement | null>(null)
+  const closePalette = useCallback(() => setPaletteOpen(false), [])
+
+  const openNewDialog = useCallback(() => {
+    newDialogOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setNewDialogOpen(true)
+  }, [])
+
+  const closeNewDialog = useCallback(() => {
+    setNewDialogOpen(false)
+    newDialogOpenerRef.current?.focus()
+    newDialogOpenerRef.current = null
+  }, [])
 
   const mailV2 = useMemo<MailV2Api>(
     () =>
@@ -292,57 +372,80 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
         requireAuth
           ? createHttpMailV2Api({
             ...(authFetchImpl ? { fetch: authFetchImpl } : {}),
-            onUnauthorized: () => setSignedIn(false),
+            onUnauthorized,
           })
           : createStandInMailV2Api(api)
       ),
-    [api, authFetchImpl, mailV2Api, requireAuth],
+    [api, authFetchImpl, mailV2Api, onUnauthorized, requireAuth],
   )
 
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
   const workspaces = useMemo(() => deriveWorkspaces(registry.data), [registry.data])
 
+  // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
-    () => (signedIn ? mailV2.listLabels() : Promise.resolve([])),
-    [mailV2, signedIn],
-    { cacheKey: 'mail:labels' },
+    () => mailV2.listLabels(),
+    [mailV2],
+    { cacheKey: 'mail:labels', ignoreWrites: true },
   )
   const labels = labelsState.data ?? []
 
   const syncStatusState = useApiData(
-    () => (signedIn ? mailV2.getSyncStatus() : Promise.resolve({ lastPulledAt: null, syncing: false, lastError: null })),
-    [mailV2, signedIn, writes],
+    () => mailV2.getSyncStatus(),
+    [mailV2, writes],
     { cacheKey: 'mail:sync-status' },
   )
 
+  useLiveEventsSync(requireAuth)
+
+  // Clear local shell state immediately on logout or 401 even in non-auth stand-in mode.
   useEffect(() => {
-    if (!signedIn) return
+    const clearShellState = () => {
+      setManualPulledAt(null)
+      setSyncError(null)
+      setPaletteOpen(false)
+      setNewDialogOpen(false)
+      setExpandedWhileCompact(false)
+    }
+    window.addEventListener('nambox:unauthorized', clearShellState)
+    window.addEventListener('nambox:logout', clearShellState)
+    return () => {
+      window.removeEventListener('nambox:unauthorized', clearShellState)
+      window.removeEventListener('nambox:logout', clearShellState)
+    }
+  }, [])
+
+  useEffect(() => {
     const timer = setInterval(() => {
       setClockTick(Date.now())
       syncStatusState.reload()
     }, SYNC_POLL_MS)
     return () => clearInterval(timer)
-  }, [signedIn, syncStatusState.reload])
+  }, [syncStatusState.reload])
 
   useEffect(() => {
-    if (signedIn && route === '/') replaceRoute('/today')
-  }, [signedIn, route])
+    if (route === '/') replaceRoute('/today')
+  }, [route])
 
   useEffect(() => {
-    if (!signedIn) return
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setNewDialogOpen(false)
         setPaletteOpen((open) => !open)
-      } else if (e.key === 'Escape' && newDialogOpen) {
-        e.preventDefault()
-        setNewDialogOpen(false)
+      } else if (e.key === 'Escape') {
+        if (newDialogOpen) {
+          e.preventDefault()
+          closeNewDialog()
+        } else if (expandedWhileCompact && compact) {
+          e.preventDefault()
+          setExpandedWhileCompact(false)
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [signedIn, newDialogOpen])
+  }, [closeNewDialog, compact, expandedWhileCompact, newDialogOpen])
 
   const latest = useRef(preferences)
 
@@ -396,26 +499,6 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
     }
   }, [api, cache, labelsState.reload, syncStatusState.reload, syncingManual])
 
-  const handleSignedIn = useCallback(() => setSignedIn(true), [])
-  useLiveEventsSync(Boolean(requireAuth && signedIn))
-
-  useEffect(() => {
-    if (!requireAuth) return
-    const onUnauthorized = () => setSignedIn(false)
-    window.addEventListener('nambox:unauthorized', onUnauthorized)
-    return () => window.removeEventListener('nambox:unauthorized', onUnauthorized)
-  }, [requireAuth])
-
-  if (requireAuth && !signedIn) {
-    return (
-      <Login
-        onSignedIn={handleSignedIn}
-        {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
-        {...(webauthn ? { webauthn } : {})}
-      />
-    )
-  }
-
   const effectiveLastPulled = manualPulledAt && (!syncStatusState.data?.lastPulledAt || manualPulledAt > syncStatusState.data.lastPulledAt)
     ? manualPulledAt
     : (syncStatusState.data?.lastPulledAt ?? null)
@@ -434,7 +517,7 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
         onPreferences={change}
         onToggleCollapsed={toggleCollapsed}
         onOpenSearch={() => setPaletteOpen(true)}
-        onOpenNew={() => setNewDialogOpen(true)}
+        onOpenNew={openNewDialog}
         {...(compact ? { onCloseMobile: () => setExpandedWhileCompact(false) } : {})}
       />
 
@@ -504,15 +587,15 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
         open={paletteOpen}
         workspaces={workspaces}
         labels={labels}
-        onClose={() => setPaletteOpen(false)}
-        onOpenNew={() => setNewDialogOpen(true)}
+        onClose={closePalette}
+        onOpenNew={openNewDialog}
       />
 
       {newDialogOpen ? (
         <div
           className={css.modalBackdrop}
           onClick={(e) => {
-            if (e.target === e.currentTarget) setNewDialogOpen(false)
+            if (e.target === e.currentTarget) closeNewDialog()
           }}
         >
           <div role="dialog" aria-modal="true" aria-label="New item" className={css.modal}>
@@ -522,7 +605,7 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
                 type="button"
                 aria-label="Close new item dialog"
                 className={css.modalClose}
-                onClick={() => setNewDialogOpen(false)}
+                onClick={closeNewDialog}
               >
                 <Icon name="close" size={16} />
               </button>
@@ -534,7 +617,7 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
               <Link
                 to="/outbox"
                 className={css.modalAction}
-                onClick={() => setNewDialogOpen(false)}
+                onClick={closeNewDialog}
               >
                 <Icon name="out" size={16} />
                 <span>Open Outbox to review or send drafts</span>
@@ -542,7 +625,7 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
               <Link
                 to="/inbox"
                 className={css.modalAction}
-                onClick={() => setNewDialogOpen(false)}
+                onClick={closeNewDialog}
               >
                 <Icon name="inbox" size={16} />
                 <span>Open Inbox to triage or propose actions</span>
@@ -550,7 +633,7 @@ export function AppFrame({ requireAuth = false, authFetchImpl, webauthn, mailV2A
               <Link
                 to="/approvals"
                 className={css.modalAction}
-                onClick={() => setNewDialogOpen(false)}
+                onClick={closeNewDialog}
               >
                 <Icon name="action" size={16} />
                 <span>Review pending approvals</span>

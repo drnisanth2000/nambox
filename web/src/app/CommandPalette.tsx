@@ -74,9 +74,21 @@ function OpenCommandPalette({
   )
 
   useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     const timer = setTimeout(() => inputRef.current?.focus(), 0)
-    return () => clearTimeout(timer)
-  }, [])
+    const onWindowKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onWindowKey)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('keydown', onWindowKey)
+      opener?.focus()
+    }
+  }, [onClose])
 
   const items = useMemo<PaletteItem[]>(() => {
     const all: PaletteItem[] = []
@@ -146,6 +158,7 @@ function OpenCommandPalette({
       })
     }
     for (const row of mailRows.data?.rows ?? []) {
+      if (row.current.trashed) continue
       const held = typeof row.current.fields.held === 'string'
       const title = held
         ? 'Held: possible patient mail'
@@ -164,6 +177,7 @@ function OpenCommandPalette({
       })
     }
     for (const row of matterRows.data?.rows ?? []) {
+      if (row.current.trashed) continue
       const title = typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'
       all.push({
         id: `matter:${row.id}`,

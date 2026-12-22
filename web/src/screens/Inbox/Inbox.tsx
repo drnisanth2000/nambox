@@ -2,8 +2,15 @@
 // two tags shows in both (design §2). Suggestions show where they came from.
 import { useState } from 'react'
 import type { FacetOption, MailSyncResult, NamBoxApi, Proposal, RecordView } from '../../api/contract'
+import {
+  isGmailTabKey,
+  isReadOnlyMailTab,
+  labelsOfMailRecord,
+  tabOfMailRecord,
+  type GmailTabKey,
+} from '../../api/mailV2'
 import { useApi } from '../../app/ApiContext'
-import { Link } from '../../app/router'
+import { Link, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import { proposalSource } from './describe'
@@ -41,8 +48,20 @@ function formatSyncSummary(res: MailSyncResult): string {
   return `Synced: ${parts.join(', ')}.`
 }
 
-export function Inbox() {
+export interface InboxProps {
+  activeTab?: GmailTabKey
+  activeLabel?: string | null
+}
+
+export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps = {}) {
   const api = useApi()
+  const search = useLocationSearch()
+  const params = new URLSearchParams(search)
+  const rawTab = params.get('tab')
+  const activeTab: GmailTabKey = propTab ?? (isGmailTabKey(rawTab) ? rawTab : 'primary')
+  const activeLabel = propLabel !== undefined ? propLabel : (params.get('label') || null)
+  const readOnlyTab = isReadOnlyMailTab(activeTab)
+
   const registry = useApiData((a) => a.getRegistry(), [])
   const mail = useApiData(loadMail, [])
   const proposals = useApiData((a) => a.listProposals(), [])
@@ -56,7 +75,17 @@ export function Inbox() {
     .sort((a, b) => a.position - b.position)
   const labelOf = (key: string) => tagOptions.find((o) => o.key === key)?.label ?? key
   const all = (mail.data ?? []).filter((m) => !m.current.trashed)
-  const shown = view === null ? all : all.filter((m) => tagsOf(m).includes(view))
+  const byTabAndLabel = all.filter((m) => {
+    if (tabOfMailRecord(m) !== activeTab) return false
+    if (activeLabel) {
+      const needle = activeLabel.toLowerCase()
+      const matchesLabel = labelsOfMailRecord(m).some((l) => l.toLowerCase() === needle)
+        || tagsOf(m).some((t) => t.toLowerCase() === needle)
+      if (!matchesLabel) return false
+    }
+    return true
+  })
+  const shown = view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))
   const current = shown.find((m) => m.id === selected) ?? null
 
   async function handleRefresh() {
@@ -108,7 +137,15 @@ export function Inbox() {
 
       {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
       {mail.status === 'ready' && shown.length === 0 ? (
-        <p className={css.note}>{view === null ? 'No mail yet.' : `No mail in ${labelOf(view)}.`}</p>
+        <p className={css.note}>
+          {view !== null
+            ? `No mail in ${labelOf(view)}.`
+            : activeLabel
+              ? `No mail labeled ${activeLabel}.`
+              : activeTab !== 'primary'
+                ? `No mail in ${activeTab}.`
+                : 'No mail yet.'}
+        </p>
       ) : null}
 
       <div className={css.layout}>
@@ -126,8 +163,14 @@ export function Inbox() {
         </ul>
 
         {current ? (
-          <MailPanel mail={current} labelOf={labelOf} tagOptions={tagOptions}
-            suggestions={(proposals.data ?? []).filter((p) => p.items.some((i) => i.record_id === current.id))} />
+          <MailPanel
+            mail={current}
+            labelOf={labelOf}
+            tagOptions={tagOptions}
+            readOnlyTab={readOnlyTab}
+            activeTab={activeTab}
+            suggestions={(proposals.data ?? []).filter((p) => p.items.some((i) => i.record_id === current.id))}
+          />
         ) : shown.length ? (
           <p className={css.note}>Pick a mail to see its suggestions.</p>
         ) : null}
@@ -136,27 +179,42 @@ export function Inbox() {
   )
 }
 
-function MailPanel({ mail, labelOf, tagOptions, suggestions }: {
-  mail: RecordView; labelOf: (k: string) => string; tagOptions: FacetOption[]; suggestions: Proposal[] }) {
+function MailPanel({ mail, labelOf, tagOptions, readOnlyTab, activeTab, suggestions }: {
+  mail: RecordView
+  labelOf: (k: string) => string
+  tagOptions: FacetOption[]
+  readOnlyTab: boolean
+  activeTab: GmailTabKey
+  suggestions: Proposal[]
+}) {
   const tags = tagsOf(mail)
+  const restoreLabel = activeTab === 'bin' ? 'Restore to Inbox' : 'Not Spam'
   return (
     <section className={css.panel} aria-label="Selected mail">
       <h2 style={{ margin: 0, fontSize: 18 }}>{text(mail.current.fields.title) || '(no subject)'}</h2>
       <div className={css.meta}>{text(mail.current.fields.sender)}</div>
       <div className={css.meta}>In: {tags.length ? tags.map(labelOf).join(', ') : 'All workspaces only'}</div>
 
-      {suggestions.map((p) => (
-        <div key={p.id} className={css.card} style={{ marginTop: 12 }} data-testid="suggestion">
-          <div className={css.cardLabel}>SUGGESTION</div>
-          <div>{p.rationale}</div>
-          <div className={css.source}>{proposalSource(p)}</div>
-          <Link to="/approvals" className={css.button}>Decide in Approvals</Link>
-        </div>
-      ))}
+      {readOnlyTab ? (
+        <p role="status" className={css.note} data-testid="inbox-panel-readonly" style={{ marginTop: 12 }}>
+          Read-only view. Actions stay disabled until you approve {restoreLabel}.
+        </p>
+      ) : (
+        <>
+          {suggestions.map((p) => (
+            <div key={p.id} className={css.card} style={{ marginTop: 12 }} data-testid="suggestion">
+              <div className={css.cardLabel}>SUGGESTION</div>
+              <div>{p.rationale}</div>
+              <div className={css.source}>{proposalSource(p)}</div>
+              <Link to="/approvals" className={css.button}>Decide in Approvals</Link>
+            </div>
+          ))}
 
-      <div style={{ marginTop: 16 }}>
-        <StudyPanel key={mail.id} mailId={mail.id} tagOptions={tagOptions} />
-      </div>
+          <div style={{ marginTop: 16 }}>
+            <StudyPanel key={mail.id} mailId={mail.id} tagOptions={tagOptions} />
+          </div>
+        </>
+      )}
     </section>
   )
 }

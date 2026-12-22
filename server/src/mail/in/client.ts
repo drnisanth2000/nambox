@@ -110,7 +110,17 @@ const SYSTEM_FLAGS = new Set([
 ]);
 
 export function ownLabels(labels: Iterable<string> | undefined): string[] {
-  return [...(labels ?? [])].filter((l) => !l.startsWith('\\') && !l.startsWith('^smartlabel_')).sort();
+  const out = new Set<string>();
+  for (const raw of labels ?? []) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('\\') || lower.startsWith('^smartlabel_') || lower.startsWith('category_')) {
+      continue;
+    }
+    out.add(trimmed);
+  }
+  return [...out].sort((a, b) => a.localeCompare(b));
 }
 
 /** Extracts Gmail's category tab from raw IMAP X-GM-LABELS tokens. */

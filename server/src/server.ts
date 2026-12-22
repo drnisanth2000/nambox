@@ -21,6 +21,7 @@ import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
 import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
+import { createCachedLabelLoader } from './mail/routes.js';
 import { createGmailAttachmentFetcher } from './pdf/index.js';
 import { ServerApi } from './records/ServerApi.js';
 import { RulesService } from './rules/RulesService.js';
@@ -80,6 +81,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let auditFeed: CommittedAuditFeed | null = null;
   let shuttingDown = false;
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
+  let invalidateLabelsOnShutdown: () => void = () => {};
   let running;
   const eventBus = new EventBus();
   const appOpts: AppOptions = {
@@ -359,17 +361,23 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
             },
           });
           const activeSyncWorker = mailSyncWorker;
-          appOpts.syncMail = () => activeSyncWorker.syncNow();
+          const labelLoader = createCachedLabelLoader(async () => {
+            const client = await connectGmail(login);
+            try {
+              return client.listLabels ? await client.listLabels() : [];
+            } finally {
+              await client.logout().catch(() => {});
+            }
+          }, { ttlMs: 60_000 });
+          invalidateLabelsOnShutdown = () => labelLoader.invalidate();
+          appOpts.syncMail = async () => {
+            const res = await activeSyncWorker.syncNow();
+            labelLoader.invalidate();
+            return res;
+          };
           appOpts.mailV2 = {
             getSyncStatus: () => activeSyncWorker.getSyncStatus(),
-            listLabels: async () => {
-              const client = await connectGmail(login);
-              try {
-                return client.listLabels ? await client.listLabels() : [];
-              } finally {
-                await client.logout().catch(() => {});
-              }
-            },
+            listLabels: () => labelLoader.load(),
             onError: (err, path) => {
               const kind = err instanceof Error ? err.name : 'Error';
               console.error(`NamBox mail v2 error (${kind}) on ${path}`);
@@ -393,6 +401,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     mailSyncWorker?.start();
   } catch (err) {
     shuttingDown = true;
+    invalidateLabelsOnShutdown();
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     await drainAiOnShutdown().catch(() => {});
@@ -403,6 +412,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
   const closeAll = async () => {
     shuttingDown = true;
+    invalidateLabelsOnShutdown();
     try {
       await Promise.allSettled([
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),

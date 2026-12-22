@@ -235,3 +235,102 @@ describe('loadMail', () => {
     await expect(loadMail(fake)).rejects.toThrow('The mail list repeated a page')
   })
 })
+
+describe('Inbox GB3 tab/label filtering and read-only Bin/Spam', () => {
+  it('filters rows by activeTab and case-insensitive activeLabel and hides StudyPanel on Bin/Spam', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    api.queryRecords = async (q) => {
+      const page = await origQuery(q)
+      if (q.kinds[0] !== 'mail') return page
+      return {
+        ...page,
+        rows: page.rows.map((r) => {
+          if (r.id === 'mail-1') {
+            return {
+              ...r,
+              current: {
+                ...r.current,
+                fields: {
+                  ...r.current.fields,
+                  gmail: { folder_kind: 'inbox', category: 'primary' },
+                  gmail_state: { read: false, starred: false, labels: ['Invoices'], location: 'in_folder' },
+                },
+              },
+            }
+          }
+          if (r.id === 'mail-2') {
+            return {
+              ...r,
+              current: {
+                ...r.current,
+                fields: {
+                  ...r.current.fields,
+                  gmail: { folder_kind: 'bin' },
+                },
+              },
+            }
+          }
+          if (r.id === 'mail-3') {
+            return {
+              ...r,
+              current: {
+                ...r.current,
+                fields: {
+                  ...r.current.fields,
+                  gmail: { folder_kind: 'inbox', category: 'promotions' },
+                },
+              },
+            }
+          }
+          return r
+        }),
+      }
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <Inbox activeTab="primary" />
+      </ApiProvider>,
+    )
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+    expect(screen.queryByText('Timetable change')).toBeNull()
+    expect(screen.queryByText('Weekly newsletter')).toBeNull()
+
+    // Case-insensitive label filter.
+    rerender(
+      <ApiProvider api={api}>
+        <Inbox activeTab="primary" activeLabel="invoices" />
+      </ApiProvider>,
+    )
+    expect(screen.getByText('Invoice for November')).toBeTruthy()
+
+    rerender(
+      <ApiProvider api={api}>
+        <Inbox activeTab="primary" activeLabel="NonExistentLabel" />
+      </ApiProvider>,
+    )
+    expect(screen.getByText('No mail labeled NonExistentLabel.')).toBeTruthy()
+
+    // Promotions tab shows only promotions mail.
+    rerender(
+      <ApiProvider api={api}>
+        <Inbox activeTab="promotions" />
+      </ApiProvider>,
+    )
+    expect(screen.getByText('Weekly newsletter')).toBeTruthy()
+    expect(screen.queryByText('Invoice for November')).toBeNull()
+
+    // Bin tab shows only Bin mail and hides StudyPanel mutation controls.
+    rerender(
+      <ApiProvider api={api}>
+        <Inbox activeTab="bin" />
+      </ApiProvider>,
+    )
+    expect(screen.getByText('Timetable change')).toBeTruthy()
+    fireEvent.click(screen.getByText('Timetable change', { selector: 'div' }))
+    expect(await screen.findByTestId('inbox-panel-readonly')).toBeTruthy()
+    expect(screen.queryByRole('region', { name: 'Side-by-side suggestions' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Save my choice' })).toBeNull()
+  })
+})

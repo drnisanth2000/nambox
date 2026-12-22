@@ -28,35 +28,43 @@ describe('AppFrame', () => {
     expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
   })
 
-  it('sidebar lists the round 89 places in order', async () => {
+  it('sidebar lists the V2-07 primary places in order', async () => {
     await renderAt('/today')
     const nav = screen.getByRole('navigation', { name: 'Places' })
     const ordered = Array.from(nav.querySelectorAll('a, button')).map((el) => el.getAttribute('aria-label') ?? el.textContent)
-    expect(ordered).toEqual(['Inbox', 'Today', 'Outbox', 'Life map', 'Search'])
+    expect(ordered).toEqual(['Today', 'Inbox', 'MyBox', 'Outbox'])
     expect(within(nav).getByRole('link', { name: 'Today' }).getAttribute('aria-current')).toBe('page')
   })
 
-  it('sidebar links to each first-release placeholder, and to the Inbox (E2)', async () => {
+  it('sidebar groups Devices, Rules, Study, and Audit under Settings utility and keeps legacy routes working', async () => {
     await renderAt('/today')
-    const nav = screen.getByRole('navigation', { name: 'First release' })
+    const nav = screen.getByRole('navigation', { name: 'Settings links' })
     const links = within(nav).getAllByRole('link').map((el) => [el.getAttribute('aria-label'), el.getAttribute('href')])
-    expect(links).toEqual([['Approvals', '/approvals'], ['Clean-up', '/cleanup'], ['Rules', '/rules'], ['First-run setup', '/setup']])
+    expect(links).toEqual([
+      ['Devices', '/devices'],
+      ['Rules', '/rules'],
+      ['Study', '/study'],
+      ['Audit', '/audit'],
+    ])
     fireEvent.click(within(nav).getByRole('link', { name: 'Rules' }))
     expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy()
-    expect(screen.getByRole('link', { name: 'Inbox' }).getAttribute('href')).toBe('/inbox')
+    expect(screen.getByRole('navigation', { name: 'Places' }).querySelector('a[href="/inbox"]')).toBeTruthy()
   })
 
-  it('disabled entries do not navigate', async () => {
+  it('workspaces group lists V2-07 defaults and navigates to /workspaces/:tag', async () => {
     await renderAt('/today')
-    const lifeMap = screen.getByRole('button', { name: 'Life map' })
-    expect(lifeMap.getAttribute('aria-disabled')).toBe('true')
-    fireEvent.click(lifeMap)
-    expect(window.location.pathname).toBe('/today')
+    const wsNav = screen.getByRole('navigation', { name: 'Workspace links' })
+    for (const ws of ['Clinic', 'Home & Bills', 'Education', 'Personal']) {
+      expect(within(wsNav).getByRole('link', { name: ws })).toBeTruthy()
+    }
+    fireEvent.click(within(wsNav).getByRole('link', { name: 'Home & Bills' }))
+    expect(window.location.pathname).toBe('/workspaces/Home%20%26%20Bills')
+    expect(await screen.findByRole('heading', { name: 'Home & Bills' })).toBeTruthy()
   })
 
   it('Outbox link navigates', async () => {
     await renderAt('/today')
-    fireEvent.click(screen.getByRole('link', { name: 'Outbox' }))
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Places' })).getByRole('link', { name: 'Outbox' }))
     expect(window.location.pathname).toBe('/outbox')
     expect(await screen.findByRole('heading', { name: 'Outbox' })).toBeTruthy()
   })
@@ -272,3 +280,123 @@ describe('AppFrame, reads refresh after writes', () => {
     expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
   })
 })
+
+describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', () => {
+  it('opens CommandPalette via Ctrl+K, navigates with keyboard, and closes on Escape', async () => {
+    await renderAt('/today')
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+    const dialog = await screen.findByRole('dialog', { name: 'Search NamBox' })
+    const input = within(dialog).getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'Promotions' } })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(window.location.pathname).toBe('/inbox')
+    expect(window.location.search).toBe('?tab=promotions')
+    expect(screen.queryByRole('dialog', { name: 'Search NamBox' })).toBeNull()
+
+    // Reopen with Meta+K and close with Escape.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    expect(await screen.findByRole('dialog', { name: 'Search NamBox' })).toBeTruthy()
+    fireEvent.keyDown(within(screen.getByRole('dialog', { name: 'Search NamBox' })).getByRole('combobox'), { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Search NamBox' })).toBeNull()
+  })
+
+  it('renders Primary | Promotions | Bin | Spam tabs with read-only banners and label pills on /inbox', async () => {
+    await renderAt('/inbox')
+    const tablist = await screen.findByRole('tablist', { name: 'Mail tabs' })
+    expect(within(tablist).getAllByRole('tab').map((t) => t.textContent)).toEqual([
+      'Primary',
+      'Promotions',
+      'BinRead-only',
+      'SpamRead-only',
+    ])
+
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Bin/i }))
+    expect(await screen.findByTestId('mail-readonly-banner')).toBeTruthy()
+    expect(screen.getByTestId('mail-readonly-banner').textContent).toContain('Restore to Inbox')
+
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Spam/i }))
+    expect(screen.getByTestId('mail-readonly-banner').textContent).toContain('Not Spam')
+
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Primary/i }))
+    expect(screen.queryByTestId('mail-readonly-banner')).toBeNull()
+
+    const labelsGroup = await screen.findByRole('group', { name: 'Gmail labels' })
+    fireEvent.click(within(labelsGroup).getByRole('button', { name: 'Company' }))
+    expect(window.location.search).toContain('label=Company')
+  })
+
+  it('renders Last pulled status chip and triggers manual sync on Refresh', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const syncSpy = vi.spyOn(api, 'syncMail')
+    const fiveMinAgo = new Date(Date.now() - 5 * 60_000 - 10_000).toISOString()
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({
+              lastPulledAt: fiveMinAgo,
+              syncing: false,
+              lastError: null,
+            }),
+            listLabels: async () => ['Clinic'],
+          }}
+        />
+      </ApiProvider>,
+    )
+    const chip = await screen.findByTestId('last-pulled-chip')
+    expect(chip.textContent).toContain('Last pulled: 5m ago')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(/Last pulled:\s*Just now/i)).toBeTruthy()
+  })
+
+  it('opens non-mutating + New dialog and closes on Escape', async () => {
+    await renderAt('/today')
+    fireEvent.click(screen.getByRole('button', { name: 'New item' }))
+    const dialog = await screen.findByRole('dialog', { name: 'New item' })
+    expect(dialog.textContent).toContain('Nothing is sent or changed in Gmail without your approval.')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'New item' })).toBeNull()
+  })
+
+  it('routes legacy /devices, /study, /audit, and /mybox cleanly and adopts SwrCache wipe on logout/401/erase', async () => {
+    await renderAt('/mybox')
+    expect(await screen.findByRole('heading', { name: 'MyBox' })).toBeTruthy()
+    await screen.findByText('[YOUR NAME]')
+
+    window.history.replaceState({}, '', '/audit')
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')))
+    expect(await screen.findByRole('heading', { name: 'Audit' })).toBeTruthy()
+
+    window.history.replaceState({}, '', '/study')
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')))
+    expect(await screen.findByRole('heading', { name: 'Study' })).toBeTruthy()
+
+    window.history.replaceState({}, '', '/devices')
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')))
+    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy()
+
+    // record-erased wipes cache and reloads fresh data.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:record-erased'))
+    })
+    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+
+    // logout and 401 wipe cached shell state immediately without repopulating.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+    })
+    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+  })
+})
+

@@ -2,7 +2,10 @@
 // at example.test addresses. It keeps each mail's read and starred flags and labels, so a test can
 // show that importing left every mail unread; it moves mail, archives, trashes and renumbers the way
 // Gmail does; and it can tell a waiting reader that something changed (IDLE).
-import type { FetchedMail, MailClient, ObservedMail, ReadOnlyFolder, Whereabouts } from '../client.js';
+import {
+  detectCategoryFromLabels, isSystemFolder, ownLabels,
+  type FetchedMail, type MailClient, type ObservedMail, type ReadOnlyFolder, type Whereabouts,
+} from '../client.js';
 import {
   DRAFTS, GmailRefused, type DraftMessage, type DraftSaved, type GmailChange, type GmailWriter,
 } from '../../out/writer.js';
@@ -28,6 +31,7 @@ interface Folder {
 
 export const TRASH = '[Gmail]/Trash';
 export const ALL_MAIL = '[Gmail]/All Mail';
+export const SPAM = '[Gmail]/Spam';
 
 export class PretendMailbox implements MailClient, GmailWriter, MailSender {
   private readonly folders = new Map<string, Folder>();
@@ -44,6 +48,8 @@ export class PretendMailbox implements MailClient, GmailWriter, MailSender {
   readonly drafts: (DraftMessage & { uid: number; gmailId: string })[] = [];
   /** Verified Gmail send-as addresses. Defaults to the personal address. */
   readonly verifiedSendAs = new Set<string>(['owner@example.test']);
+  /** Optional custom Gmail labels returned by listLabels(). */
+  readonly customLabels = new Set<string>();
   /** The next write fails, as a refused or broken IMAP call. */
   failNextWrite = false;
   /** Writes for these Gmail ids fail once, to test partial failure inside a batch. */
@@ -78,11 +84,11 @@ export class PretendMailbox implements MailClient, GmailWriter, MailSender {
     for (const wake of waiting) wake();
   }
 
-  deliver(folder: string, raw: string | Buffer, opts: { seen?: boolean; receivedAt?: Date } = {}): number {
+  deliver(folder: string, raw: string | Buffer, opts: { seen?: boolean; receivedAt?: Date; labels?: string[] } = {}): number {
     const f = this.folder(folder);
     const uid = f.nextUid++;
     f.mails.push({ uid, gmailId: String(this.nextGmailId++), raw: Buffer.from(raw), seen: opts.seen ?? false,
-      starred: false, labels: new Set(), receivedAt: opts.receivedAt ?? this.clock() });
+      starred: false, labels: new Set(opts.labels ?? []), receivedAt: opts.receivedAt ?? this.clock() });
     this.changed();
     return uid;
   }
@@ -141,12 +147,32 @@ export class PretendMailbox implements MailClient, GmailWriter, MailSender {
     return this.folder(folder).mails.filter((m) => !m.seen).length;
   }
 
+  async listLabels(): Promise<string[]> {
+    const out = new Set<string>();
+    for (const name of this.folders.keys()) {
+      if (!isSystemFolder({ path: name })) out.add(name);
+    }
+    for (const name of this.customLabels) {
+      if (!isSystemFolder({ path: name })) out.add(name);
+    }
+    return [...out].sort((a, b) => a.localeCompare(b));
+  }
+
   async openReadOnly(name: string): Promise<ReadOnlyFolder> {
     this.opens.push({ folder: name, readOnly: true });
     const f = this.folder(name);
     const sorted = () => f.mails.map((m) => m.uid).sort((a, b) => a - b);
-    const observed = (m: StoredMail): ObservedMail =>
-      ({ uid: m.uid, gmailId: m.gmailId, read: m.seen, starred: m.starred, labels: [...m.labels].sort() });
+    const observed = (m: StoredMail): ObservedMail => {
+      const category = detectCategoryFromLabels(m.labels);
+      return {
+        uid: m.uid,
+        gmailId: m.gmailId,
+        read: m.seen,
+        starred: m.starred,
+        labels: ownLabels(m.labels),
+        ...(category ? { category } : {}),
+      };
+    };
     return {
       state: { uidValidity: String(f.uidValidity), uidNext: f.nextUid },
       unreadUids: async () => f.mails.filter((m) => !m.seen).map((m) => m.uid).sort((a, b) => a - b),

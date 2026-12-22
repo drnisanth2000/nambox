@@ -360,6 +360,21 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           });
           const activeSyncWorker = mailSyncWorker;
           appOpts.syncMail = () => activeSyncWorker.syncNow();
+          appOpts.mailV2 = {
+            getSyncStatus: () => activeSyncWorker.getSyncStatus(),
+            listLabels: async () => {
+              const client = await connectGmail(login);
+              try {
+                return client.listLabels ? await client.listLabels() : [];
+              } finally {
+                await client.logout().catch(() => {});
+              }
+            },
+            onError: (err, path) => {
+              const kind = err instanceof Error ? err.name : 'Error';
+              console.error(`NamBox mail v2 error (${kind}) on ${path}`);
+            },
+          };
         } else {
           console.info('NamBox inbound mail sync disabled (set NAMBOX_INBOUND_MAIL_SYNC=true to enable)');
         }

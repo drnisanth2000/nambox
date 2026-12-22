@@ -14,7 +14,24 @@ export type GmailChange =
   | { kind: 'mark_unread' }
   | { kind: 'trash' }
   | { kind: 'untrash'; to?: string }
-  | { kind: 'delete_forever' };
+  | { kind: 'delete_forever' }
+  | { kind: 'compound'; addLabel?: string; markRead?: boolean; archive?: boolean };
+
+/** Builds a single compound GmailChange (label_add + mark_read + archive) bound to one approved proposal. */
+export function createCompoundChange(opts: { label?: string; markRead?: boolean; archive?: boolean }): GmailChange {
+  const label = opts.label?.trim();
+  const markRead = Boolean(opts.markRead);
+  const archive = Boolean(opts.archive);
+  if (!label && !markRead && !archive) {
+    throw new GmailRefused('refused');
+  }
+  return {
+    kind: 'compound',
+    ...(label ? { addLabel: label } : {}),
+    ...(markRead ? { markRead: true } : {}),
+    ...(archive ? { archive: true } : {}),
+  };
+}
 
 /** A refusal from Gmail, in words safe to keep: never the mail's content. */
 export class GmailRefused extends Error {
@@ -112,6 +129,27 @@ async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
   }
 }
 
+async function ensureGmailLabel(client: ImapFlow, label: string): Promise<void> {
+  const trimmed = label.trim();
+  if (!trimmed || trimmed.startsWith('\\') || /^\[gmail\](\/|$)/i.test(trimmed) || /^\[google mail\](\/|$)/i.test(trimmed)) {
+    throw new GmailRefused('refused');
+  }
+  if (typeof client.list !== 'function') return;
+  const boxes = await client.list();
+  const exists = boxes.some((b) => typeof b.path === 'string' && b.path.toLowerCase() === trimmed.toLowerCase());
+  if (exists) return;
+  if (typeof client.mailboxCreate !== 'function') return;
+  try {
+    await client.mailboxCreate(trimmed);
+  } catch (err) {
+    // Ignore benign races where another client created the label between LIST and CREATE.
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    const code = (err as { serverResponseCode?: string; code?: string } | null)?.serverResponseCode?.toLowerCase() ?? '';
+    if (code === 'alreadyexists' || msg.includes('already exists')) return;
+    throw err;
+  }
+}
+
 async function applyWith(
   client: ImapFlow,
   gmailId: string,
@@ -128,6 +166,7 @@ async function applyWith(
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
         break;
       case 'label_add':
+        await ensureGmailLabel(client, change.label);
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
         break;
       case 'label_remove':
@@ -139,6 +178,34 @@ async function applyWith(
       case 'mark_unread':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
         break;
+      case 'compound': {
+        const hasLabel = Boolean(change.addLabel?.trim());
+        const hasRead = Boolean(change.markRead);
+        const hasArchive = Boolean(change.archive);
+        if (!hasLabel && !hasRead && !hasArchive) {
+          throw new GmailRefused('refused');
+        }
+        const labelName = change.addLabel?.trim();
+        if (labelName) {
+          await ensureGmailLabel(client, labelName);
+        }
+        done = await inFolder(client, allMail, gmailId, async (uid) => {
+          if (labelName) {
+            const added = await client.messageFlagsAdd(uid, [labelName], labels);
+            if (added === false) return false;
+          }
+          if (hasRead) {
+            const marked = await client.messageFlagsAdd(uid, ['\\Seen'], opts);
+            if (marked === false) return false;
+          }
+          if (hasArchive) {
+            const archived = await client.messageFlagsRemove(uid, ['\\Inbox'], labels);
+            if (archived === false) return false;
+          }
+          return true;
+        });
+        break;
+      }
       case 'trash':
         done = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
         if (done === undefined) {

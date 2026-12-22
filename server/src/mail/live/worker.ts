@@ -9,6 +9,12 @@ import { LiveMail } from './live.js';
 import { DatabaseOwnWrites } from './ownWrites.js';
 import { GmailSync, type SyncReport } from './sync.js';
 
+export interface MailSyncStatus {
+  lastPulledAt: string | null;
+  syncing: boolean;
+  lastError: string | null;
+}
+
 export interface MailSyncSummary {
   imported: number;
   already_had: number;
@@ -151,6 +157,9 @@ export class MailSyncWorker {
   private readonly pendingTriageIds = new Set<string>();
   private readonly inFlightTriageIds = new Set<string>();
   private readonly triageAttempts = new Map<string, number>();
+  private lastPulledAt: string | null = null;
+  private syncing = false;
+  private lastError: string | null = null;
 
   constructor(private readonly o: MailSyncWorkerOptions) {
     this.pollMs = o.pollMs ?? DEFAULT_POLL_MS;
@@ -170,6 +179,19 @@ export class MailSyncWorker {
     return this.running;
   }
 
+  /** Returns live sync status for GET /api/v1/mail/sync-status (V2-33). */
+  getSyncStatus(): MailSyncStatus {
+    return {
+      lastPulledAt: this.lastPulledAt,
+      syncing: this.syncing,
+      lastError: this.lastError,
+    };
+  }
+
+  private nowIso(): string {
+    return (this.o.now?.() ?? new Date()).toISOString();
+  }
+
   /**
    * Runs one immediate inbound sync round on demand (e.g. Inbox Refresh button).
    * Concurrent calls coalesce onto the same in-flight promise so double-clicks
@@ -182,7 +204,23 @@ export class MailSyncWorker {
     if (this.syncNowPromise) return this.syncNowPromise;
     const ctrl = new AbortController();
     this.syncNowController = ctrl;
-    const p = this.runSyncNow(ctrl.signal).finally(() => {
+    this.syncing = true;
+    const p = this.runSyncNow(ctrl.signal).then(
+      (summary) => {
+        if (!ctrl.signal.aborted) {
+          this.lastPulledAt = this.nowIso();
+          this.lastError = summary.failed > 0 ? 'Some messages could not be synced; will retry.' : null;
+        }
+        return summary;
+      },
+      (err) => {
+        if (!ctrl.signal.aborted) {
+          this.lastError = sanitizeSyncError(err);
+        }
+        throw err;
+      },
+    ).finally(() => {
+      this.syncing = false;
       if (this.syncNowPromise === p) {
         this.syncNowPromise = null;
         this.syncNowController = null;
@@ -358,6 +396,7 @@ export class MailSyncWorker {
   }
 
   private notifyError(err: unknown): void {
+    this.lastError = sanitizeSyncError(err);
     try {
       this.o.onError?.(err);
     } catch {
@@ -366,6 +405,14 @@ export class MailSyncWorker {
   }
 
   private notifyRound(round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }): void {
+    if (!round.failed) {
+      this.lastPulledAt = this.nowIso();
+      if ((round.imported?.failed ?? 0) === 0) {
+        this.lastError = null;
+      } else {
+        this.lastError = 'Some messages could not be synced; will retry.';
+      }
+    }
     try {
       this.o.onRound?.(round);
     } catch {
@@ -376,6 +423,7 @@ export class MailSyncWorker {
   private async loop(myRunId: number, signal: AbortSignal): Promise<void> {
     while (this.running && this.runId === myRunId && !signal.aborted) {
       let client: MailClient | null = null;
+      this.syncing = true;
       try {
         client = await connectWithAbort(this.o.connectClient, signal);
         if (!client || !this.running || this.runId !== myRunId || signal.aborted) break;
@@ -450,6 +498,7 @@ export class MailSyncWorker {
           let sessionFailed = false;
           try {
             const liveClient = client;
+            this.syncing = false;
             const live = new LiveMail({
               client,
               importer,
@@ -487,6 +536,7 @@ export class MailSyncWorker {
           this.notifyError(err);
         }
       } finally {
+        this.syncing = false;
         if (client) {
           await safeLogout(client);
         }
@@ -497,4 +547,11 @@ export class MailSyncWorker {
       }
     }
   }
+}
+
+function sanitizeSyncError(err: unknown): string {
+  const code = err && typeof err === 'object' && 'code' in err && typeof (err as { code: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : '';
+  return code ? `Gmail sync failed (${code}); will retry.` : 'Gmail sync failed; will retry.';
 }

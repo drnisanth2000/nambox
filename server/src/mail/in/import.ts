@@ -11,8 +11,8 @@ import type { Sql, TransactionSql } from 'postgres';
 import type { Json } from '../../db/canonical.js';
 import { changeRecord, createRecord, type Attachment, type VersionContent } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
-import type { FolderState, MailClient, ObservedMail } from './client.js';
-import { parseMail, type ParsedMail } from './parse.js';
+import { classifyFolderKind, type FolderState, type GmailCategory, type GmailFolderKind, type MailClient, type ObservedMail } from './client.js';
+import { parseMail, resolveGmailCategory, type ParsedMail } from './parse.js';
 
 export type GateVerdict = 'ordinary' | 'patient' | 'unsure';
 /** C1's gate. Anything but 'ordinary', or an error, holds the mail. */
@@ -189,7 +189,11 @@ export class MailImporter {
           uid?: number;
           uid_validity?: string;
           gmail_id?: string | null;
+          category?: GmailCategory;
+          folder_kind?: GmailFolderKind;
         } | undefined;
+        const folderKind = classifyFolderKind(at.folder);
+        const category = resolveGmailCategory(fetched.category, mail);
         // Only relocate when the same Gmail message moved (matching gmail_id) and is ordinary;
         // a different Gmail message reusing a Message-ID must never overwrite the stored location.
         const sameGmailMessage = Boolean(
@@ -198,13 +202,25 @@ export class MailImporter {
         if (
           !held
           && sameGmailMessage
-          && (prev!.folder !== at.folder || prev!.uid !== at.uid || prev!.uid_validity !== at.uid_validity)
+          && (
+            prev!.folder !== at.folder
+            || prev!.uid !== at.uid
+            || prev!.uid_validity !== at.uid_validity
+            || prev!.folder_kind !== folderKind
+            || (fetched.category && prev!.category !== category)
+          )
         ) {
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
             baseVersionId: existing.versionId,
             content: {
-              fields: { ...existing.fields, gmail: gmail(mail, at, fetched.gmailId) },
+              fields: {
+                ...existing.fields,
+                gmail: gmail(mail, at, fetched.gmailId, {
+                  folderKind,
+                  category: fetched.category ? category : (prev?.category ?? category),
+                }),
+              },
               body: existing.body,
               attachments: existing.attachments,
               trashed: existing.trashed,
@@ -321,12 +337,27 @@ export class MailImporter {
 
 type FetchedMailLike = Omit<ObservedMail, 'uid'> & { source: Buffer };
 
-function gmail(mail: ParsedMail, at: Location, gmailId: string | null): Json {
-  return { message_key: mail.messageKey, message_id: mail.messageId, gmail_id: gmailId, folder: at.folder, uid: at.uid,
-    uid_validity: at.uid_validity };
+function gmail(
+  mail: ParsedMail,
+  at: Location,
+  gmailId: string | null,
+  meta: { folderKind: GmailFolderKind; category?: GmailCategory },
+): Json {
+  return {
+    message_key: mail.messageKey,
+    message_id: mail.messageId,
+    gmail_id: gmailId,
+    folder: at.folder,
+    folder_kind: meta.folderKind,
+    uid: at.uid,
+    uid_validity: at.uid_validity,
+    ...(meta.category ? { category: meta.category } : {}),
+  };
 }
 
 function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): VersionContent {
+  const folderKind = classifyFolderKind(at.folder);
+  const category = resolveGmailCategory(seen.category, mail);
   return {
     fields: {
       title: mail.subject || '(no subject)',
@@ -336,7 +367,7 @@ function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): Ver
       sent_at: mail.sentAt,
       attachments: mail.attachments.map((a) => ({ name: a.name, size: a.size, type: a.type })),
       workspace_tags: [],
-      gmail: gmail(mail, at, seen.gmailId),
+      gmail: gmail(mail, at, seen.gmailId, { folderKind, category }),
       gmail_state: stateOf(seen, 'in_folder', false) as unknown as Json,
     },
     body: mail.text,
@@ -347,15 +378,164 @@ function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): Ver
 }
 
 function heldContent(mail: ParsedMail, at: Location, seen: FetchedMailLike, verdict: GateVerdict): VersionContent {
+  const folderKind = classifyFolderKind(at.folder);
   return {
     fields: {
       title: 'Held: possible patient mail',
       held: verdict === 'patient' ? 'patient' : 'unsure',
-      gmail: gmail(mail, at, seen.gmailId),
+      gmail: gmail(mail, at, seen.gmailId, { folderKind }),
       gmail_state: stateOf(seen, 'in_folder', true) as unknown as Json,
     },
     body: '',
     attachments: [],
     trashed: false,
   };
+}
+
+export interface BackfillRecipientsReport {
+  scanned: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+}
+
+/**
+ * Idempotent read-only backfill for existing ordinary mail records with missing/empty `fields.to`.
+ * Opens Gmail strictly read-only, verifies `messageKey` before writing, and records each update
+ * through canonical `changeRecord` with audit action `mail.backfill_recipients`.
+ */
+export async function backfillMissingRecipients(opts: {
+  sql: Sql;
+  tenantId: string;
+  client: MailClient;
+  folder?: string;
+  limit?: number;
+}): Promise<BackfillRecipientsReport> {
+  const report: BackfillRecipientsReport = { scanned: 0, updated: 0, skipped: 0, failed: 0 };
+  const limit = opts.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new RangeError('limit must be a positive integer');
+  }
+
+  interface CandidateRow {
+    record_id: string;
+    version_id: string;
+    fields: Record<string, Json>;
+    body: string;
+    attachments: Attachment[];
+    trashed: boolean;
+  }
+
+  const candidates = await withTenant(opts.sql, opts.tenantId, (tx) => tx<CandidateRow[]>`
+    SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments, v.trashed
+    FROM records r
+    JOIN record_versions v ON v.id = r.current_version_id
+    WHERE r.kind = 'mail'
+      AND v.trashed = false
+      AND v.fields->>'held' IS NULL
+      AND (
+        v.fields->'to' IS NULL
+        OR jsonb_typeof(v.fields->'to') <> 'array'
+        OR jsonb_array_length(v.fields->'to') = 0
+      )
+      AND v.fields->'gmail'->>'folder' IS NOT NULL
+      AND v.fields->'gmail'->>'uid' IS NOT NULL
+      AND v.fields->'gmail'->>'uid_validity' IS NOT NULL
+      ${opts.folder ? tx`AND v.fields->'gmail'->>'folder' = ${opts.folder}` : tx``}
+    ORDER BY r.id
+    LIMIT ${limit}`);
+
+  if (candidates.length === 0) return report;
+
+  const byFolder = new Map<string, CandidateRow[]>();
+  for (const row of candidates) {
+    const folder = (row.fields.gmail as { folder?: string } | undefined)?.folder;
+    if (!folder) {
+      report.skipped += 1;
+      continue;
+    }
+    const list = byFolder.get(folder) ?? [];
+    list.push(row);
+    byFolder.set(folder, list);
+  }
+
+  for (const [folderName, rows] of byFolder.entries()) {
+    let folder;
+    try {
+      folder = await opts.client.openReadOnly(folderName);
+    } catch {
+      report.failed += rows.length;
+      continue;
+    }
+    try {
+      const uidMap = new Map<number, CandidateRow[]>();
+      for (const row of rows) {
+        report.scanned += 1;
+        const ref = row.fields.gmail as { uid?: number; uid_validity?: string; message_key?: string } | undefined;
+        if (
+          !ref
+          || typeof ref.uid !== 'number'
+          || ref.uid_validity !== folder.state.uidValidity
+        ) {
+          report.skipped += 1;
+          continue;
+        }
+        const bucket = uidMap.get(ref.uid) ?? [];
+        bucket.push(row);
+        uidMap.set(ref.uid, bucket);
+      }
+
+      const uids = [...uidMap.keys()].sort((a, b) => a - b);
+      if (uids.length === 0) continue;
+
+      const seenUids = new Set<number>();
+      for await (const fetched of folder.fetch(uids)) {
+        seenUids.add(fetched.uid);
+        const matches = uidMap.get(fetched.uid) ?? [];
+        let parsed: ParsedMail;
+        try {
+          parsed = await parseMail(fetched.source);
+        } catch {
+          report.failed += matches.length;
+          continue;
+        }
+        for (const row of matches) {
+          const ref = row.fields.gmail as { message_key?: string } | undefined;
+          if (!ref?.message_key || parsed.messageKey !== ref.message_key || parsed.to.length === 0) {
+            report.skipped += 1;
+            continue;
+          }
+          try {
+            await withTenant(opts.sql, opts.tenantId, (tx) =>
+              changeRecord(tx, opts.tenantId, {
+                recordId: row.record_id,
+                baseVersionId: row.version_id,
+                content: {
+                  fields: { ...row.fields, to: parsed.to },
+                  body: row.body,
+                  attachments: row.attachments,
+                  trashed: row.trashed,
+                },
+                actor: IMPORTER,
+                source: 'import',
+                action: 'mail.backfill_recipients',
+              }),
+            );
+            report.updated += 1;
+          } catch {
+            report.failed += 1;
+          }
+        }
+      }
+      for (const uid of uids) {
+        if (!seenUids.has(uid)) {
+          report.skipped += (uidMap.get(uid) ?? []).length;
+        }
+      }
+    } finally {
+      await folder.close();
+    }
+  }
+
+  return report;
 }

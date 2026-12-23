@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as guardsApi from '../../api/guards'
 import type {
   DedupResult,
   MixedSenderGuardResult,
   SpamRescueScanResult,
 } from '../../api/guards'
-import { DedupBanner, GuardBanners, MixedSenderBadge, SpamRescuePill } from './index'
+import { DedupBanner, GuardBanners, InboxGuardBannerHost, MixedSenderBadge, SpamRescuePill } from './index'
 
-afterEach(() => cleanup())
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
 
 const DEDUP_MATCH: DedupResult = {
   is_duplicate: true,
@@ -238,5 +242,43 @@ describe('GB7 GuardBanners', () => {
     expect(screen.getByTestId('spam-rescue-pill')).toBeTruthy()
     expect(screen.getByTestId('dedup-guard-banner')).toBeTruthy()
     expect(screen.getByTestId('mixed-sender-badge')).toBeTruthy()
+  })
+
+  it('InboxGuardBannerHost surfaces proposeSpamRescue errors with Retry/Refresh and refreshes on window focus', async () => {
+    const fetchSpy = vi.spyOn(guardsApi, 'fetchSpamRescue').mockResolvedValue(SPAM_SCAN)
+    const proposeSpy = vi
+      .spyOn(guardsApi, 'proposeSpamRescue')
+      .mockRejectedValueOnce(new Error('Scan cache expired — refresh to retry'))
+
+    render(<InboxGuardBannerHost />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('spam-rescue-pill')).toBeTruthy()
+    })
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
+
+    // Expand drawer and click Propose rescue -> error banner surfaces cleanly
+    fireEvent.click(screen.getByTestId('spam-rescue-toggle'))
+    fireEvent.click(screen.getByTestId('spam-propose-btn-gm-verified-1'))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('spam-rescue-proposal-error').textContent).toContain(
+        'Scan cache expired — refresh to retry',
+      )
+    })
+    expect(proposeSpy).toHaveBeenCalledTimes(1)
+
+    // Clicking Refresh clears the error and re-fetches scan
+    fireEvent.click(screen.getByTestId('spam-rescue-error-refresh'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('spam-rescue-proposal-error')).toBeNull()
+      expect(fetchSpy).toHaveBeenCalledTimes(2)
+    })
+
+    // Window focus triggers background refresh
+    fireEvent(window, new Event('focus'))
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(3)
+    })
   })
 })

@@ -919,7 +919,9 @@ export async function recordDedupDecisionInDb(
          AND v.tenant_id = r.tenant_id
        WHERE r.id IN (${input.incoming_record_id}::uuid, ${input.matched_record_id}::uuid)
          AND r.kind = 'mail'
-         AND r.deleted_at IS NULL`;
+         AND r.deleted_at IS NULL
+       ORDER BY r.id ASC
+       FOR UPDATE OF r`;
 
     const incomingRow = foundRecords.find((r) => r.record_id === input.incoming_record_id);
     const matchedRow = foundRecords.find((r) => r.record_id === input.matched_record_id);

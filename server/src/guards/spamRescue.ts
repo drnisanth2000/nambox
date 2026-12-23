@@ -578,11 +578,15 @@ function hasDisplayNameIdentityMismatch(
     }
   }
 
-  // 2. Display name claims a specific named institution/brand that is completely absent from
-  //    the actual sender domain (e.g. "CoastalBank Alerts" sent from `random-promo.example.test`).
+  // 2. Display name claims a specific named institution/brand that does not match the exact
+  //    organizational-domain SLD (CWE-290: blocks lookalikes like coastalbank-login.example.test
+  //    while allowing exact organizational SLDs such as hdfcbank.com or coastalbank.example.test).
   if (!trusted) {
+    const orgDomain = organizationalDomain(lowerDomain);
+    const sld = orgDomain ? (orgDomain.split('.')[0] ?? '') : '';
     for (const brand of SPECIFIC_BRAND_TOKENS) {
-      if (new RegExp(`\\b${brand}\\b`, 'i').test(lowerDisplay) && !lowerDomain.includes(brand)) {
+      const sldMatchesBrand = sld === brand || sld === `${brand}bank`;
+      if (new RegExp(`\\b${brand}\\b`, 'i').test(lowerDisplay) && !sldMatchesBrand) {
         return true;
       }
     }
@@ -885,10 +889,11 @@ export async function createUnspamProposalInDb(
     throw new ApiError(422, 'invalid_params', 'Candidate is missing a Gmail message id');
   }
 
-  const safeSubject = (candidate.subject || '(No subject)')
+  const cleanedSubject = (candidate.subject ?? '')
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .trim()
     .slice(0, 120);
+  const safeSubject = cleanedSubject || '(No subject)';
   const safeSender = (candidate.sender || candidate.sender_domain)
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
     .trim()
@@ -1186,7 +1191,9 @@ export class SpamRescueScanCache {
 
   getLatest(nowMs = Date.now()): SpamRescueScanResult | null {
     if (!this.latest || nowMs >= this.expiresAtMs) {
-      this.clear();
+      this.latest = null;
+      this.expiresAtMs = 0;
+      this.dismissedIds.clear();
       return null;
     }
     return this.latest;

@@ -655,6 +655,20 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
     expect(encodedSpoof.spoof_status).toBe('spoofed');
     expect(encodedSpoof.rescue_blocked).toBe(true);
 
+    // 3b. CWE-290 regression: lookalike domain "coastalbank-login.example.test" claiming "CoastalBank" MUST be flagged spoofed
+    const lookalikeSpoof = evaluateSpamCandidate({
+      uid: 604,
+      gmail_id: 'gm-lookalike-spoof',
+      from: 'CoastalBank <alerts@coastalbank-login.example.test>',
+      subject: 'Account XX4471 Statement December 2026',
+      received_at: '2026-12-22T09:25:00Z',
+      authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=alerts@coastalbank-login.example.test; dkim=pass header.d=coastalbank-login.example.test; dmarc=pass header.from=coastalbank-login.example.test',
+      raw_snippet: 'Your statement for A/c XX4471 is ready.',
+    });
+    expect(lookalikeSpoof.spoof_status).toBe('spoofed');
+    expect(lookalikeSpoof.rescue_blocked).toBe(true);
+    expect(lookalikeSpoof.rescue_recommended).toBe(false);
+
     // 4. CR #28 & Qodo #16: Base64-encoded MIME text part decoded before anchor detection
     const rawBase64Mail = [
       'From: Shop Billing <billing@shop.example.test>',
@@ -778,8 +792,8 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     expect(unspamGeneric.status).toBe(422);
   });
 
-  it('V2-25 & Qodo #10 & CR #29 regressions: cookie-less 401 does NOT wipe cache, invalid-session 401/logout/revoke DO wipe cache, and stale in-flight scan is discarded', async () => {
-    const cache = new SpamRescueScanCache();
+  it('V2-25 & CWE-862 & CR #29 regressions: unauthenticated 401s (cookie-less or bogus cookie) do NOT wipe cache, logout/revoke DO wipe cache, and getLatest() expiry does not discard in-flight scans', async () => {
+    const cache = new SpamRescueScanCache(1_000);
     const makeScan = () => ({
       scanned_at: '2026-12-22T10:00:00Z',
       folder: SPAM_FOLDER_PATH,
@@ -799,13 +813,23 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
         }),
       ],
     });
-    const seedScan = () => cache.store(makeScan());
+    const seedScan = (nowMs = Date.now()) => cache.store(makeScan(), nowMs);
 
-    // CR #29: Generation counter discards in-flight scan started before clear()
+    // CR #29: Generation counter discards in-flight scan started before explicit clear()
     const genBeforeClear = cache.captureGeneration();
     cache.clear();
     expect(cache.storeIfGeneration(makeScan(), genBeforeClear)).toBeNull();
     expect(cache.getLatest()).toBeNull();
+
+    // Minor #5: getLatest() on expired entry clears stale data WITHOUT incrementing generation,
+    // so an in-flight scan captured before getLatest() still commits cleanly.
+    const t0 = 1_000_000;
+    seedScan(t0);
+    const genDuringInFlight = cache.captureGeneration();
+    expect(cache.getLatest(t0 + 2_000)).toBeNull();
+    expect(cache.storeIfGeneration(makeScan(), genDuringInFlight, t0 + 2_100)).not.toBeNull();
+    expect(cache.getLatest(t0 + 2_200)).not.toBeNull();
+    cache.clear();
 
     // Dismissing on an empty cache must be a no-op
     cache.dismiss('gm-flush-801');
@@ -855,15 +879,14 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     expect(anonUnauth.status).toBe(401);
     expect(cache.getLatest()).not.toBeNull();
 
-    // 2. Invalid/expired session cookie 401 DOES wipe SpamRescueScanCache
+    // 2. CWE-862: Unauthenticated bogus/unknown cookie 401 MUST NOT wipe the owner's scan cache!
     const badCookieUnauth = await app.request('/api/v1/guards/spam-rescue', {
-      headers: { Cookie: 'nambox_session=revoked-tok' },
+      headers: { Cookie: 'nambox_session=garbage-unauthenticated-tok' },
     });
     expect(badCookieUnauth.status).toBe(401);
-    expect(cache.getLatest()).toBeNull();
+    expect(cache.getLatest()).not.toBeNull();
 
     // 3. POST /api/v1/auth/logout flushes SpamRescueScanCache
-    seedScan();
     const logoutRes = await app.request('/api/v1/auth/logout', {
       method: 'POST',
       headers: {

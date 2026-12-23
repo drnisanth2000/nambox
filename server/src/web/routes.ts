@@ -330,7 +330,6 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!session) {
         sessionCache.deleteByToken(token, { onlyIfPresent: true });
         workflowsDigestCache.flushAll();
-        deps.guards?.clearSpamCache?.();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);

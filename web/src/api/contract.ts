@@ -70,7 +70,9 @@ export interface ActionParamsByType {
   'mail.unspam': {
     gmail_id: string;
     mail_id?: string;
+    sender?: string;
     sender_domain?: string;
+    subject_preview?: string;
     target_folder?: 'INBOX' | '[Gmail]/All Mail';
     uid?: number;
     auth_spf?: string;

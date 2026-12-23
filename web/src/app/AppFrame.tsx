@@ -19,6 +19,7 @@ import { Rules } from '../screens/Rules/Rules'
 import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { Today } from '../screens/Today/Today'
+import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
 import { ScreenHeader } from '../ui/ScreenHeader'
 import { useApi, useLiveEventsSync, useSwrCache, useWriteCount } from './ApiContext'
@@ -264,6 +265,7 @@ function Screen({
       }
       return (
         <>
+          <InboxGuardBannerHost refreshTick={refreshTick} />
           <MailTabsBar
             activeTab={activeTab}
             activeLabel={activeLabel}

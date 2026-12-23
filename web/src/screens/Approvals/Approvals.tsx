@@ -482,6 +482,27 @@ function ActionParams({
       }
       break
     }
+    case 'mail.unspam': {
+      const sender = str(p.sender).trim() || str(p.sender_domain).trim() || '(unknown sender)'
+      const subject = str(p.subject_preview).trim()
+      const targetFolder = str(p.target_folder).trim() || 'INBOX'
+      const spf = str(p.auth_spf).trim()
+      const dkim = str(p.auth_dkim).trim()
+      const dmarc = str(p.auth_dmarc).trim()
+      rows.push({ label: 'From', value: sender })
+      if (subject) rows.push({ label: 'Subject', value: subject })
+      rows.push({
+        label: 'Move to',
+        value: targetFolder === '[Gmail]/All Mail' ? 'All Mail (archive)' : 'Inbox (out of Spam)',
+      })
+      if (spf || dkim || dmarc) {
+        rows.push({
+          label: 'Verification',
+          value: `SPF: ${spf || 'none'} · DKIM: ${dkim || 'none'} · DMARC: ${dmarc || 'none'}`,
+        })
+      }
+      break
+    }
     case 'mail.label_add':
     case 'mail.label_remove': {
       const targetId = str(p.mail_id) || action.about_record_id || ''

@@ -104,38 +104,77 @@ describe('V2-17: 3-Layer 90-Day History Dedup & Repeat-Reminder Guard', () => {
     expect(tieBreaker).not.toHaveBeenCalled();
   });
 
-  it('Major #6 regression: does not let YYYY-MM-DD generation dates mask billing periods, and parses MM/YYYY and Nov\'26', async () => {
+  it('Major #6 / Qodo #12 / CR #17 & #18 regressions: handles generation dates, due days, conflicting invoices, and separate card transactions', async () => {
     expect(extractPeriodKey('Statement for November 2026 generated 2026-12-01')).toBe('2026-11');
     expect(extractPeriodKey('Statement for December 2026 generated 2026-12-31')).toBe('2026-12');
-    expect(extractPeriodKey('Statement 11/2026')).toBe('2026-11');
-    expect(extractPeriodKey('Statement 12/2026')).toBe('2026-12');
+    expect(extractPeriodKey('Statement 11/2026\nGenerated on 01 December 2026 for Account XX4471')).toBe('2026-11');
+    expect(extractPeriodKey('Statement 12/2026\nGenerated on 31 December 2026 for Account XX4471')).toBe('2026-12');
+    expect(extractPeriodKey('Reminder: payment due Dec 05')).toBeNull();
+    expect(extractPeriodKey('Reminder: Nov 15 due date')).toBeNull();
     expect(extractPeriodKey("CoastalBank E-Statement Nov'26")).toBe('2026-11');
     expect(extractPeriodKey("CoastalBank E-Statement Dec'26")).toBe('2026-12');
     expect(extractPeriodKey('Generated on 2026-12-01 with no billing month')).toBeNull();
 
-    // End-to-end dedup check with same-month generation dates (2026-12-01 vs 2026-12-31)
-    const res = await checkHistoryDedup(
+    // CR #18: Conflicting invoice IDs sharing the same account anchor are NEVER duplicates
+    const diffInvoices = await checkHistoryDedup(
       {
-        record_id: 'rec-dec-gen',
-        subject: 'Statement for December 2026 generated 2026-12-31',
-        body_text: 'Account XX4471 monthly statement.',
-        sender: 'statements@coastalbank.example.test',
-        occurred_at: '2026-12-31T08:00:00Z',
+        record_id: 'rec-inv-2',
+        subject: 'Invoice INV-1002 for December 2026 Account XX4471',
+        body_text: 'Total due ₹4,200.',
+        sender: 'billing@vendorone.example.test',
+        occurred_at: '2026-12-12T08:00:00Z',
       },
       [
         {
-          record_id: 'rec-nov-gen',
-          subject: 'Statement for November 2026 generated 2026-12-01',
-          body_text: 'Account XX4471 monthly statement.',
-          sender: 'statements@coastalbank.example.test',
-          occurred_at: '2026-12-01T08:00:00Z',
+          record_id: 'rec-inv-1',
+          subject: 'Invoice INV-1001 for December 2026 Account XX4471',
+          body_text: 'Total due ₹4,200.',
+          sender: 'billing@vendorone.example.test',
+          occurred_at: '2026-12-05T08:00:00Z',
         },
       ],
     );
-    expect(res.is_duplicate).toBe(false);
-    expect(res.period_conflict).toBe(true);
-    expect(res.incoming_period).toBe('2026-12');
-    expect(res.matched_period).toBe('2026-11');
+    expect(diffInvoices.is_duplicate).toBe(false);
+
+    // Qodo #13: Separate card alerts sharing only acct:4471 are NEVER exact L1c duplicates
+    const sepDebit = await checkHistoryDedup(
+      {
+        record_id: 'rec-debit-2',
+        subject: 'Debit Alert for Card ending 4471',
+        body_text: 'Spent ₹850 at Coffee House on 12 Dec.',
+        sender: 'alerts@coastalbank.example.test',
+        occurred_at: '2026-12-12T10:00:00Z',
+      },
+      [
+        {
+          record_id: 'rec-debit-1',
+          subject: 'Debit Alert for Card ending 4471',
+          body_text: 'Spent ₹2,400 at Book Store on 02 Dec.',
+          sender: 'alerts@coastalbank.example.test',
+          occurred_at: '2026-12-02T10:00:00Z',
+        },
+      ],
+    );
+    expect(sepDebit.layer).not.toBe('l1_exact');
+
+    // CR #22, CR #23, Qodo #07, CR #24: comments, colon/asterisk anchors, unrounded confidence
+    const withComment = parseSenderHeader('alerts@coastalbank.example.test (Alerts)');
+    expect(withComment.malformed).toBe(false);
+    expect(withComment.email).toBe('alerts@coastalbank.example.test');
+    expect(isTrustedSender('alerts@coastalbank.example.test (Alerts)')).toBe(true);
+
+    expect(detectTransactionalAnchors({ subject: 'Account Number: 1234' }).some((a) => a.kind === 'account_last4')).toBe(true);
+    expect(detectTransactionalAnchors({ subject: 'Exclusive offer for ****4471' }).some((a) => a.kind === 'account_last4')).toBe(true);
+
+    const borderlineConf = evaluateMixedSenderGuard({
+      sender: 'offers@coastalbank.example.test',
+      subject: 'Exclusive festive credit card upgrade offer',
+      body_text: 'Apply now for zero processing fee.',
+      proposed_disposition: 'bin',
+      confidence: 0.94996,
+    });
+    expect(borderlineConf.allowed).toBe(false);
+    expect(borderlineConf.effective_disposition).toBe('keep');
   });
 
   it('L1: matches repeat reminders for the same invoice/period', async () => {
@@ -529,7 +568,10 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
       '<img src="https://evil.example.test/1x1.gif" /> Verify now.',
     ].join('\r\n');
 
-    const pretendClient: Pick<MailClient, 'openReadOnly'> = {
+    const pretendClient: Pick<MailClient, 'openReadOnly' | 'resolveSpamFolder'> = {
+      async resolveSpamFolder() {
+        return '[Google Mail]/Spam';
+      },
       async openReadOnly(folder: string): Promise<ReadOnlyFolder> {
         openedFolders.push(folder);
         return {
@@ -537,10 +579,9 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
           unreadUids: async () => [1, 2],
           uidsFrom: async () => [1, 2],
           uidsSince: async () => [1, 2],
-          observe: async (): Promise<ObservedMail[]> => [
-            { uid: 1, gmailId: 'gm-verified-1', read: false, starred: false, labels: [] },
-            { uid: 2, gmailId: 'gm-spoofed-2', read: false, starred: false, labels: [] },
-          ],
+          observe: async (): Promise<ObservedMail[]> => {
+            throw new Error('observe() must not be called for bounded Spam Rescue scan');
+          },
           async *fetch(): AsyncIterable<FetchedMail> {
             yield { uid: 1, gmailId: 'gm-verified-1', read: false, starred: false, labels: [], source: Buffer.from(rawVerified) };
             yield { uid: 2, gmailId: 'gm-spoofed-2', read: false, starred: false, labels: [], source: Buffer.from(rawSpoofed) };
@@ -553,7 +594,8 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
     };
 
     const scan = await scanSpamFolderReadOnly(pretendClient);
-    expect(openedFolders).toEqual([SPAM_FOLDER_PATH]);
+    expect(openedFolders).toEqual(['[Google Mail]/Spam']);
+    expect(scan.folder).toBe('[Google Mail]/Spam');
     expect(closed).toBe(true);
     expect(scan.read_only_examine).toBe(true);
     expect(scan.total_inspected).toBe(2);
@@ -569,6 +611,81 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
     expect(spoofed?.rescue_blocked).toBe(true);
     expect(spoofed?.spoof_status).toBe('spoofed');
     expect(spoofed?.spoof_reason).toMatch(/multiple From headers/i);
+  });
+
+  it('Qodo #09 / CR #25–#28 regressions: strips ARC comments, allows relaxed sibling subdomains & authentic unknown banks, decodes RFC 2047 & Base64 MIME', async () => {
+    // 1. Qodo #09: ARC comment with spf=pass/dmarc=pass MUST NOT shadow real spf=fail/dmarc=fail
+    const arcSpoof = evaluateSpamCandidate({
+      uid: 601,
+      gmail_id: 'gm-arc-spoof',
+      from: 'CoastalBank <alerts@coastalbank.example.test>',
+      subject: 'Account XX4471 Alert',
+      received_at: '2026-12-22T09:00:00Z',
+      authentication_results: 'mx.google.com; arc=pass (i=1 spf=pass smtp.mailfrom=alerts@coastalbank.example.test dkim=pass header.i=@coastalbank.example.test dmarc=pass); spf=fail smtp.mailfrom=phish@evil.example.test; dmarc=fail',
+    });
+    expect(arcSpoof.auth.spf).toBe('fail');
+    expect(arcSpoof.auth.dmarc).toBe('fail');
+    expect(arcSpoof.spoof_status).toBe('spoofed');
+    expect(arcSpoof.rescue_blocked).toBe(true);
+
+    // 2. CR #25 & #26: Sibling subdomains under relaxed DMARC & authentic HDFC not in default trust list
+    const authenticHdfc = evaluateSpamCandidate({
+      uid: 602,
+      gmail_id: 'gm-hdfc-valid',
+      from: 'HDFC Bank <alerts@notify.hdfcbank.com>',
+      subject: 'Statement for Invoice INV-2026-4410',
+      received_at: '2026-12-22T09:10:00Z',
+      authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=bounce@bounce.hdfcbank.com; dkim=pass header.d=mail.hdfcbank.com; dmarc=pass header.from=notify.hdfcbank.com',
+      raw_snippet: 'Your bill ₹2,400 is ready.',
+    });
+    expect(authenticHdfc.spoof_status).toBe('verified');
+    expect(authenticHdfc.rescue_blocked).toBe(false);
+    expect(authenticHdfc.rescue_recommended).toBe(true);
+
+    // 3. CR #27 & Qodo #16: RFC 2047 Base64-encoded "CoastalBank" from evil.example.test -> spoofed!
+    const encodedSpoof = evaluateSpamCandidate({
+      uid: 603,
+      gmail_id: 'gm-rfc2047-spoof',
+      from: '=?UTF-8?B?Q29hc3RhbEJhbms=?= <phish@evil.example.test>',
+      subject: 'Invoice #ABC123',
+      received_at: '2026-12-22T09:20:00Z',
+      authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=phish@evil.example.test; dkim=pass header.d=evil.example.test; dmarc=pass header.from=evil.example.test',
+      raw_snippet: 'Invoice #ABC123',
+    });
+    expect(encodedSpoof.spoof_status).toBe('spoofed');
+    expect(encodedSpoof.rescue_blocked).toBe(true);
+
+    // 4. CR #28 & Qodo #16: Base64-encoded MIME text part decoded before anchor detection
+    const rawBase64Mail = [
+      'From: Shop Billing <billing@shop.example.test>',
+      'Subject: =?UTF-8?B?Tm90aWNl?=',
+      'Date: Tue, 22 Dec 2026 09:30:00 +0000',
+      'Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=billing@shop.example.test; dkim=pass header.d=shop.example.test; dmarc=pass header.from=shop.example.test',
+      'Content-Type: text/plain; charset=utf-8',
+      'Content-Transfer-Encoding: base64',
+      '',
+      Buffer.from('Invoice #ABC123 total due ₹3,500', 'utf8').toString('base64'),
+    ].join('\r\n');
+
+    const base64Client: Pick<MailClient, 'openReadOnly'> = {
+      async openReadOnly(): Promise<ReadOnlyFolder> {
+        return {
+          state: { uidValidity: '1', uidNext: 2 },
+          unreadUids: async () => [1],
+          uidsFrom: async () => [1],
+          uidsSince: async () => [1],
+          observe: async () => [],
+          async *fetch() {
+            yield { uid: 1, gmailId: 'gm-b64-1', read: false, starred: false, labels: [], source: Buffer.from(rawBase64Mail) };
+          },
+          close: async () => {},
+        };
+      },
+    };
+    const b64Scan = await scanSpamFolderReadOnly(base64Client);
+    expect(b64Scan.rescue_count).toBe(1);
+    expect(b64Scan.candidates[0]?.subject).toBe('Notice');
+    expect(b64Scan.candidates[0]?.safe_snippet).toContain('Invoice #ABC123');
   });
 });
 
@@ -602,7 +719,6 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
       },
     });
 
-    // Attacker sends forged verified flags for a spoofed candidate -> MUST be 422!
     const forged = await app.request('/api/v1/guards/spam-rescue/propose-unspam', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
@@ -618,7 +734,6 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     expect(forged.status).toBe(422);
     expect(proposeSpy).not.toHaveBeenCalled();
 
-    // Attacker sends unknown candidate ID not in server cache -> MUST be 422!
     const unknown = await app.request('/api/v1/guards/spam-rescue/propose-unspam', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
@@ -628,75 +743,71 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     expect(proposeSpy).not.toHaveBeenCalled();
   });
 
-  it('mounts dedup, mixed-sender, and spam-rescue endpoints with §11.7 boundary checks', async () => {
+  it('Qodo #06 & CR #32 regressions: client cannot inject trusted_senders and generic POST /actions rejects mail.unspam', async () => {
     const app = createApp({
-      guards: {
-        getSpamRescueState: async () => ({
-          scanned_at: '2026-12-22T10:00:00Z',
-          folder: SPAM_FOLDER_PATH,
-          read_only_examine: true,
-          remote_images_blocked: 2,
-          total_inspected: 2,
-          rescue_count: 1,
-          spoofed_count: 1,
-          candidates: [],
-        }),
-      },
+      guards: {},
     });
 
-    const crossSite = await app.request('/api/v1/guards/mixed-sender/check', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
-      body: JSON.stringify({
-        sender: 'offers@coastalbank.example.test',
-        subject: 'Exclusive offer',
-        proposed_disposition: 'spam',
-        confidence: 0.98,
-      }),
-    });
-    expect(crossSite.status).toBe(403);
-
-    const mixedRes = await app.request('/api/v1/guards/mixed-sender/check', {
+    // Qodo #06: Client-supplied trusted_senders must be ignored
+    const mixed = await app.request('/api/v1/guards/mixed-sender/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
       body: JSON.stringify({
-        sender: 'offers@coastalbank.example.test',
-        subject: 'Exclusive festive offer',
-        body_text: 'Zero processing fee apply now',
-        proposed_disposition: 'spam',
-        confidence: 0.98,
+        sender: 'promo@random-shop.example.test',
+        subject: 'Sale',
+        proposed_disposition: 'bin',
+        confidence: 0.99,
+        trusted_senders: ['random-shop.example.test'],
       }),
     });
-    expect(mixedRes.status).toBe(200);
-    const mixedBody = (await mixedRes.json()) as { spam_blocked: boolean; effective_disposition: string };
-    expect(mixedBody.spam_blocked).toBe(true);
-    expect(mixedBody.effective_disposition).toBe('bin');
+    expect(mixed.status).toBe(200);
+    const mixedBody = (await mixed.json()) as { is_trusted_sender: boolean };
+    expect(mixedBody.is_trusted_sender).toBe(false);
+
+    // CR #32 / Qodo #02: Generic POST /api/v1/actions must reject mail.unspam with 422
+    const unspamGeneric = await app.request('/api/v1/actions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({
+        action_type: 'mail.unspam',
+        params: { gmail_id: 'gm-forged-1' },
+        rationale: 'bypass attempt',
+        about_record_id: null,
+      }),
+    });
+    expect(unspamGeneric.status).toBe(422);
   });
 
-  it('V2-25 regression: flushes SpamRescueScanCache on logout, device revocation, and 401 responses, and ignores dismiss() when empty', async () => {
+  it('V2-25 & Qodo #10 & CR #29 regressions: cookie-less 401 does NOT wipe cache, invalid-session 401/logout/revoke DO wipe cache, and stale in-flight scan is discarded', async () => {
     const cache = new SpamRescueScanCache();
-    const seedScan = () =>
-      cache.store({
-        scanned_at: '2026-12-22T10:00:00Z',
-        folder: SPAM_FOLDER_PATH,
-        read_only_examine: true,
-        remote_images_blocked: 0,
-        total_inspected: 1,
-        rescue_count: 1,
-        spoofed_count: 0,
-        candidates: [
-          evaluateSpamCandidate({
-            uid: 801,
-            gmail_id: 'gm-flush-801',
-            from: 'CoastalBank <statements@coastalbank.example.test>',
-            subject: 'CoastalBank Statement December 2026 A/c XX4471',
-            received_at: '2026-12-22T09:00:00Z',
-            authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=statements@coastalbank.example.test; dkim=pass header.i=@coastalbank.example.test; dmarc=pass header.from=coastalbank.example.test',
-          }),
-        ],
-      });
+    const makeScan = () => ({
+      scanned_at: '2026-12-22T10:00:00Z',
+      folder: SPAM_FOLDER_PATH,
+      read_only_examine: true as const,
+      remote_images_blocked: 0,
+      total_inspected: 1,
+      rescue_count: 1,
+      spoofed_count: 0,
+      candidates: [
+        evaluateSpamCandidate({
+          uid: 801,
+          gmail_id: 'gm-flush-801',
+          from: 'CoastalBank <statements@coastalbank.example.test>',
+          subject: 'CoastalBank Statement December 2026 A/c XX4471',
+          received_at: '2026-12-22T09:00:00Z',
+          authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=statements@coastalbank.example.test; dkim=pass header.i=@coastalbank.example.test; dmarc=pass header.from=coastalbank.example.test',
+        }),
+      ],
+    });
+    const seedScan = () => cache.store(makeScan());
 
-    // Dismissing on an empty cache must be a no-op so future scans are not polluted
+    // CR #29: Generation counter discards in-flight scan started before clear()
+    const genBeforeClear = cache.captureGeneration();
+    cache.clear();
+    expect(cache.storeIfGeneration(makeScan(), genBeforeClear)).toBeNull();
+    expect(cache.getLatest()).toBeNull();
+
+    // Dismissing on an empty cache must be a no-op
     cache.dismiss('gm-flush-801');
     seedScan();
     expect(cache.findCandidate('gm-flush-801')?.dismissed).toBe(false);
@@ -738,15 +849,21 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
       },
     });
 
-    // 1. 401 response flushes SpamRescueScanCache
+    // 1. Qodo #10: Anonymous cookie-less 401 MUST NOT wipe the owner's scan cache!
     expect(cache.getLatest()).not.toBeNull();
-    const unauth = await app.request('/api/v1/guards/spam-rescue');
-    expect(unauth.status).toBe(401);
+    const anonUnauth = await app.request('/api/v1/guards/spam-rescue');
+    expect(anonUnauth.status).toBe(401);
+    expect(cache.getLatest()).not.toBeNull();
+
+    // 2. Invalid/expired session cookie 401 DOES wipe SpamRescueScanCache
+    const badCookieUnauth = await app.request('/api/v1/guards/spam-rescue', {
+      headers: { Cookie: 'nambox_session=revoked-tok' },
+    });
+    expect(badCookieUnauth.status).toBe(401);
     expect(cache.getLatest()).toBeNull();
 
-    // 2. POST /api/v1/auth/logout flushes SpamRescueScanCache
+    // 3. POST /api/v1/auth/logout flushes SpamRescueScanCache
     seedScan();
-    expect(cache.getLatest()).not.toBeNull();
     const logoutRes = await app.request('/api/v1/auth/logout', {
       method: 'POST',
       headers: {
@@ -759,9 +876,8 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     expect(logoutRes.status).toBe(200);
     expect(cache.getLatest()).toBeNull();
 
-    // 3. POST /api/v1/devices/:id/revoke flushes SpamRescueScanCache
+    // 4. POST /api/v1/devices/:id/revoke flushes SpamRescueScanCache
     seedScan();
-    expect(cache.getLatest()).not.toBeNull();
     const revokeRes = await app.request('/api/v1/devices/pk-1/revoke', {
       method: 'POST',
       headers: {

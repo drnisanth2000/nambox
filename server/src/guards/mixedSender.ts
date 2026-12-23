@@ -119,9 +119,54 @@ function stripQuotedStrings(raw: string): { unquoted: string; quotedParts: strin
 }
 
 /**
+ * Strips RFC-5322 parenthesized comments `(comment)` outside quoted strings, preserving
+ * comment text for display-name inspection while leaving the address structure clean.
+ */
+function stripRfc5322Comments(raw: string): { text: string; comments: string[]; unclosedComment: boolean } {
+  let out = '';
+  const comments: string[] = [];
+  let depth = 0;
+  let current = '';
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (depth > 0) {
+      if (escaped) {
+        current += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '(') {
+        depth += 1;
+        current += ch;
+      } else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          comments.push(current.trim());
+          current = '';
+          out += ' ';
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '(') {
+      depth = 1;
+    } else {
+      out += ch;
+    }
+  }
+
+  return { text: out, comments, unclosedComment: depth > 0 };
+}
+
+/**
  * Safely parses an RFC-5322 `From:` header value:
- * - Strips quoted display-name strings first so `"CoastalBank <alerts@coastalbank.example.test>" <phish@evil.example.test>`
- *   extracts `phish@evil.example.test` and preserves `"CoastalBank <alerts@coastalbank.example.test>"` as displayName.
+ * - Strips quoted display-name strings and RFC-5322 comments first so
+ *   `"CoastalBank <alerts@coastalbank.example.test>" <phish@evil.example.test>` extracts
+ *   `phish@evil.example.test` and `alerts@coastalbank.example.test (Alerts)` parses cleanly.
  * - Rejects multiple angle-bracketed addresses or comma-separated multiple addr-specs (`malformed: true`).
  */
 export function parseSenderHeader(raw: string): ParsedSenderHeader {
@@ -135,14 +180,29 @@ export function parseSenderHeader(raw: string): ParsedSenderHeader {
     return { email: '', domain: '', displayName: trimmed, malformed: true };
   }
 
-  // Reject comma-separated multiple addresses in unquoted text.
-  if (unquoted.includes(',')) {
-    return { email: '', domain: '', displayName: [...quotedParts, unquoted].join(' ').trim(), malformed: true };
+  const { text: cleanedUnquoted, comments, unclosedComment } = stripRfc5322Comments(unquoted);
+  if (unclosedComment) {
+    return { email: '', domain: '', displayName: trimmed, malformed: true };
   }
 
-  const angleMatches = [...unquoted.matchAll(/<([^<>]*)>/g)];
+  // Reject comma-separated multiple addresses in unquoted, uncommented text.
+  if (cleanedUnquoted.includes(',')) {
+    return {
+      email: '',
+      domain: '',
+      displayName: [...quotedParts, ...comments, cleanedUnquoted].filter(Boolean).join(' ').trim(),
+      malformed: true,
+    };
+  }
+
+  const angleMatches = [...cleanedUnquoted.matchAll(/<([^<>]*)>/g)];
   if (angleMatches.length > 1) {
-    return { email: '', domain: '', displayName: [...quotedParts, unquoted].join(' ').trim(), malformed: true };
+    return {
+      email: '',
+      domain: '',
+      displayName: [...quotedParts, ...comments, cleanedUnquoted].filter(Boolean).join(' ').trim(),
+      malformed: true,
+    };
   }
 
   let email = '';
@@ -150,16 +210,21 @@ export function parseSenderHeader(raw: string): ParsedSenderHeader {
 
   if (angleMatches.length === 1) {
     email = angleMatches[0]![1]!.trim().toLowerCase();
-    const withoutAngle = unquoted.replace(/<[^<>]*>/g, ' ').trim();
-    displayName = [...quotedParts, withoutAngle].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    const withoutAngle = cleanedUnquoted.replace(/<[^<>]*>/g, ' ').trim();
+    displayName = [...quotedParts, withoutAngle, ...comments].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
   } else {
-    // Bare addr-spec (no angle brackets)
-    const tokens = unquoted.trim().split(/\s+/).filter(Boolean);
+    // Bare addr-spec (no angle brackets), with optional comments already stripped
+    const tokens = cleanedUnquoted.trim().split(/\s+/).filter(Boolean);
     if (tokens.length !== 1) {
-      return { email: '', domain: '', displayName: [...quotedParts, unquoted].join(' ').trim(), malformed: true };
+      return {
+        email: '',
+        domain: '',
+        displayName: [...quotedParts, ...comments, cleanedUnquoted].filter(Boolean).join(' ').trim(),
+        malformed: true,
+      };
     }
     email = tokens[0]!.toLowerCase();
-    displayName = quotedParts.join(' ').trim();
+    displayName = [...quotedParts, ...comments].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
   }
 
   if (!ADDR_SPEC_RE.test(email)) {
@@ -172,9 +237,9 @@ export function parseSenderHeader(raw: string): ParsedSenderHeader {
 }
 
 const ACCOUNT_LAST4_RE =
-  /\b(?:a\/c|acct|account|card)\s*(?:no\.?|number|ending(?:\s+in)?|xx+|\*{2,4})?\s*(?:x{2,4}|\*{2,4})?\s*(\d{4})\b/i;
+  /\b(?:a\/c|acct|account|card)\s*(?:no\.?|number|ending(?:\s+in)?|xx+|\*{2,4})?\s*[:#-]?\s*(?:in\s+)?(?:x{2,4}|\*{2,4})?\s*(\d{4})\b/i;
 
-const MASKED_LAST4_RE = /\b(?:x{2,4}|\*{2,4})\s*\d{4}\b/i;
+const MASKED_LAST4_RE = /(?<![a-z0-9])(?:x{2,4}|\*{2,4})\s*\d{4}\b/i;
 
 const FOLIO_RE = /\b(?:folio\s*(?:no\.?|number|#)?\s*[:#-]?\s*[a-z0-9][a-z0-9/-]{3,}|dp\s*id\s*[:#-]?\s*[a-z0-9]{6,})\b/i;
 
@@ -314,9 +379,10 @@ export function evaluateMixedSenderGuard(input: MixedSenderInput): MixedSenderGu
     ...(input.body_text !== undefined ? { body_text: input.body_text } : {}),
     anchors,
   });
-  const confidence = Number.isFinite(input.confidence)
-    ? Math.max(0, Math.min(1, Number(input.confidence.toFixed(4))))
+  const rawConfidence = Number.isFinite(input.confidence)
+    ? Math.max(0, Math.min(1, input.confidence))
     : 0;
+  const confidence = Number(rawConfidence.toFixed(4));
   const compoundKey = `${email || domain || 'unknown'}::${subIntent}`;
 
   // Non-trusted sender: no trusted-sender block applies.
@@ -364,7 +430,7 @@ export function evaluateMixedSenderGuard(input: MixedSenderInput): MixedSenderGu
   const promoEligibleForBin =
     subIntent === 'promotional'
     && anchors.length === 0
-    && confidence >= TAU_DELETE_FROM_TRUSTED;
+    && rawConfidence >= TAU_DELETE_FROM_TRUSTED;
 
   // Hard rule: NEVER route trusted senders to Gmail Mark Spam.
   if (input.proposed_disposition === 'spam') {
@@ -456,7 +522,7 @@ export function evaluateMixedSenderGuard(input: MixedSenderInput): MixedSenderGu
     };
   }
 
-  if (confidence < TAU_DELETE_FROM_TRUSTED) {
+  if (rawConfidence < TAU_DELETE_FROM_TRUSTED) {
     return {
       sender: email || input.sender,
       sender_domain: domain,

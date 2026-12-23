@@ -612,7 +612,9 @@ function after(a: ActionRow, mail: MailRow): VersionContent {
       }
       break;
     }
-    case 'mail.unspam': state.location = 'in_folder'; break;
+    case 'mail.unspam':
+      state.location = a.params.target_folder === '[Gmail]/All Mail' ? 'archived' : 'in_folder';
+      break;
     case 'mail.mark_read': state.read = true; break;
     case 'mail.mark_unread': state.read = false; break;
     case 'mail.label_add': labels.add(String(a.params.label).trim()); break;

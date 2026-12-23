@@ -129,6 +129,15 @@ describe('GB7 canonical Postgres integration (RLS, action_proposals, audit_event
     expect(dedup.is_duplicate).toBe(true);
     expect(dedup.matched_record_id).toBe(orig.recordId);
 
+    // Qodo #05: Reject unrelated/missing record IDs with 404
+    await expect(
+      recordDedupDecisionInDb(appSql, tenantA, {
+        incoming_record_id: incoming.recordId,
+        matched_record_id: uuidv7(),
+        choice: 'delete_only',
+      }),
+    ).rejects.toMatchObject({ status: 404, code: 'not_found' });
+
     // Choosing delete_only creates a PENDING mail.trash action_proposal with strict { mail_id } params
     const decision = await recordDedupDecisionInDb(appSql, tenantA, {
       incoming_record_id: incoming.recordId,
@@ -137,6 +146,27 @@ describe('GB7 canonical Postgres integration (RLS, action_proposals, audit_event
     });
     expect(decision.state).toBe('pending_approval');
     expect(decision.action_proposal_id).toBeTruthy();
+
+    // Qodo #15: Repeated click reuses the same pending mail.trash proposal (zero duplicates)
+    const repeatDecision = await recordDedupDecisionInDb(appSql, tenantA, {
+      incoming_record_id: incoming.recordId,
+      matched_record_id: orig.recordId,
+      choice: 'delete_only',
+    });
+    expect(repeatDecision.action_proposal_id).toBe(decision.action_proposal_id);
+
+    // Qodo #14 / CR #21: update_and_delete creates a canonical pending update proposal on matched_record_id
+    const updateDecision = await recordDedupDecisionInDb(appSql, tenantA, {
+      incoming_record_id: incoming.recordId,
+      matched_record_id: orig.recordId,
+      choice: 'update_and_delete',
+    });
+    expect(updateDecision.update_proposal_id).toBeTruthy();
+    expect(updateDecision.action_proposal_id).toBe(decision.action_proposal_id);
+
+    const [updateProposal] = await withTenant(appSql, tenantA, (tx) => tx<{ state: string }[]>`
+      SELECT state FROM proposals WHERE id = ${updateDecision.update_proposal_id!}`);
+    expect(updateProposal).toEqual({ state: 'pending' });
 
     const [proposalRow] = await withTenant(appSql, tenantA, (tx) => tx<{
       state: string;
@@ -194,6 +224,12 @@ describe('GB7 canonical Postgres integration (RLS, action_proposals, audit_event
     });
     const pending = await createUnspamProposalInDb(appSql, tenantA, verified);
     expect(pending.state).toBe('pending');
+    expect(pending.params.sender).toBe('statements@coastalbank.example.test');
+    expect(pending.params.subject_preview).toBe('CoastalBank Statement December 2026 A/c XX4471');
+
+    // Qodo #15: Repeated unspam proposal for same verified candidate reuses existing live pending proposal
+    const pendingRepeat = await createUnspamProposalInDb(appSql, tenantA, verified);
+    expect(pendingRepeat.id).toBe(pending.id);
 
     // Wrong hash -> 422 AND refusal audit row MUST be persisted (committed before throw)
     await expect(
@@ -224,10 +260,18 @@ describe('GB7 canonical Postgres integration (RLS, action_proposals, audit_event
     // Turn kill switch OFF and test an already-expired pending proposal -> 409 AND state='expired' + decided_at + audit persisted!
     await withTenant(appSql, tenantA, (tx) => tx`
       UPDATE kill_switches SET is_on = false, changed_at = now() WHERE tenant_id = ${tenantA}`);
+    const expiredCandidate = evaluateSpamCandidate({
+      uid: 903,
+      gmail_id: 'gm-db-expired',
+      from: 'CoastalBank Statements <statements@coastalbank.example.test>',
+      subject: 'CoastalBank Statement November 2026 A/c XX4471',
+      received_at: new Date().toISOString(),
+      authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=statements@coastalbank.example.test; dkim=pass header.i=@coastalbank.example.test; dmarc=pass header.from=coastalbank.example.test',
+    });
     const expiredProposal = await createUnspamProposalInDb(
       appSql,
       tenantA,
-      verified,
+      expiredCandidate,
       { id: tenantA, kind: 'owner' },
       { now: new Date(Date.now() - 48 * 60 * 60 * 1000) },
     );

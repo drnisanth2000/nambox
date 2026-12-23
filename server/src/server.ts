@@ -30,6 +30,8 @@ import {
   recordDedupDecisionInDb,
   scanSpamFolderReadOnly,
   SPAM_FOLDER_PATH,
+  SPAM_SCAN_MAX_INTERVAL_MS,
+  SPAM_SCAN_MIN_INTERVAL_MS,
   SpamRescueScanCache,
 } from './guards/index.js';
 import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
@@ -101,6 +103,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let invalidateLabelsOnShutdown: () => void = () => {};
   let clearSpamCacheOnShutdown: () => void = () => {};
+  let stopSpamWatchdogOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const eventBus = new EventBus();
   const appOpts: AppOptions = {
@@ -280,19 +283,54 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       if (gmailAddress) {
         const login = gmailLogin(secrets, tenantId, gmailAddress);
         const sender = createGmailSender({ login, verifiedSendAs });
-        appOpts.guards = {
-          ...appOpts.guards,
-          scanSpamRescue: async () => {
+        let activeSpamScan: Promise<import('./guards/index.js').SpamRescueScanResult> | null = null;
+        const runSpamRescueScan = async (): Promise<import('./guards/index.js').SpamRescueScanResult> => {
+          if (activeSpamScan) return activeSpamScan;
+          const gen = spamRescueCache.captureGeneration();
+          const task = (async () => {
             const client = await connectGmail(login);
             try {
               const scan = await scanSpamFolderReadOnly(client, {
                 ...(trustedSendersEnv.length > 0 ? { trustedSenders: trustedSendersEnv } : {}),
               });
-              return spamRescueCache.store(scan);
+              if (!shuttingDown) {
+                spamRescueCache.storeIfGeneration(scan, gen);
+              }
+              return scan;
             } finally {
-              await client.logout();
+              await client.logout().catch(() => {});
             }
-          },
+          })();
+          activeSpamScan = task;
+          try {
+            return await task;
+          } finally {
+            if (activeSpamScan === task) activeSpamScan = null;
+          }
+        };
+
+        const rawIntervalMin = Number(env.NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES ?? '20');
+        const spamIntervalMs = Number.isFinite(rawIntervalMin)
+          ? Math.max(SPAM_SCAN_MIN_INTERVAL_MS, Math.min(SPAM_SCAN_MAX_INTERVAL_MS, Math.round(rawIntervalMin * 60_000)))
+          : 20 * 60_000;
+        const spamTimer = setInterval(() => {
+          if (shuttingDown) return;
+          void runSpamRescueScan().catch((err) => {
+            const kind = err instanceof Error ? err.name : 'Error';
+            console.error(`NamBox Spam Rescue background scan error (${kind})`);
+          });
+        }, spamIntervalMs);
+        spamTimer.unref();
+        stopSpamWatchdogOnShutdown = async () => {
+          clearInterval(spamTimer);
+          if (activeSpamScan) {
+            await activeSpamScan.catch(() => {});
+          }
+        };
+
+        appOpts.guards = {
+          ...appOpts.guards,
+          scanSpamRescue: runSpamRescueScan,
         };
         appOpts.fetchJobAttachment = async ({ mailId, attachmentHash }) => {
           const gmailId = await withTenant(sql!, tenantId, async (tx) => {
@@ -589,6 +627,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
     clearSpamCacheOnShutdown();
+    await stopSpamWatchdogOnShutdown().catch(() => {});
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     await drainAiOnShutdown().catch(() => {});
@@ -603,6 +642,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     clearSpamCacheOnShutdown();
     try {
       await Promise.allSettled([
+        stopSpamWatchdogOnShutdown(),
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
         mailWorker ? mailWorker.stop() : Promise.resolve(),
         auditFeed ? auditFeed.stop() : Promise.resolve(),

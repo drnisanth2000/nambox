@@ -38,6 +38,7 @@ export interface DedupDecisionResult {
   choice: DedupChoiceId
   action_proposal_id: string | null
   action_hash: string | null
+  update_proposal_id?: string | null
   state: 'pending_approval' | 'kept_separate'
   audit_event_id: string
 }
@@ -112,7 +113,7 @@ export interface SpamRescueCandidate {
 
 export interface SpamRescueScanResult {
   scanned_at: string
-  folder: '[Gmail]/Spam'
+  folder: string
   read_only_examine: true
   remote_images_blocked: number
   total_inspected: number

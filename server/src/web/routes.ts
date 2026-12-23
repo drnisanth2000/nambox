@@ -294,7 +294,6 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       const token = readSessionCookie(c.req.header('cookie'));
       if (!token) {
-        deps.guards?.clearSpamCache?.();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       let session = sessionCache.get(token);
@@ -1115,7 +1114,7 @@ const KNOWN_ACTION_TYPES = new Set<ActionType>([
   'browser.open', 'email.send', 'archive.copy', 'trash.move',
   'mail.reply', 'mail.new', 'mail.forward', 'mail.archive',
   'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
-  'mail.save_draft', 'mail.trash', 'mail.delete_forever', 'mail.unspam',
+  'mail.save_draft', 'mail.trash', 'mail.delete_forever',
   'mail.trash_batch', 'mail.untrash_batch',
   'pdf.file', 'file.cleanup', 'agent.handoff',
 ]);

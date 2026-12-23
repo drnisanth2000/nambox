@@ -33,7 +33,7 @@ export function firstReleaseSuite(make: MakeHarness): void {
 
   const out = { from_address: 'me@example.test', to: ['vendor@example.test'], subject: 'Re: Invoice', body: '[MESSAGE TEXT]' };
 
-  const VALID: Record<Exclude<ActionType, 'browser.open' | 'email.send' | 'archive.copy' | 'trash.move'>, Record<string, unknown>> = {
+  const VALID: Record<Exclude<ActionType, 'browser.open' | 'email.send' | 'archive.copy' | 'trash.move' | 'mail.unspam'>, Record<string, unknown>> = {
     'mail.reply': { mail_id: id('mail-1'), ...out },
     'mail.new': out,
     'mail.forward': { mail_id: id('mail-1'), from_address: out.from_address, to: out.to, body: out.body },
@@ -45,7 +45,6 @@ export function firstReleaseSuite(make: MakeHarness): void {
     'mail.save_draft': { mail_id: null, ...out },
     'mail.trash': { mail_id: id('mail-1') },
     'mail.delete_forever': { mail_id: id('mail-1') },
-    'mail.unspam': { gmail_id: 'gm-spam-1' },
     'mail.trash_batch': { mail_ids: [id('mail-3'), id('mail-2')] },
     'mail.untrash_batch': { mail_ids: [id('mail-3')], undoes_action_id: id('action-9') },
     'pdf.file': { mail_id: id('mail-1'), attachment_name: 'statement.pdf', attachment_hash: 'abc123',

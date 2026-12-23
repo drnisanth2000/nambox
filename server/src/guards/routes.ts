@@ -193,11 +193,7 @@ export function mountGuardRoutes(api: Hono, deps: GuardsRouteDeps = {}): void {
       ? (body.sub_intent as MixedSenderSubIntent)
       : undefined;
     const attachmentNames = stringArray(body.attachment_names);
-    const bodyTrusted = stringArray(body.trusted_senders);
-    const trustedSenders = [
-      ...(deps.trustedSenders ?? []),
-      ...(bodyTrusted ?? []),
-    ];
+    const trustedSenders = deps.trustedSenders ?? [];
 
     const result = evaluateMixedSenderGuard({
       sender,

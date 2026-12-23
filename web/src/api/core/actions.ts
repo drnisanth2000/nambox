@@ -95,7 +95,9 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
     required: { gmail_id: text },
     optional: {
       mail_id: text,
+      sender: text,
       sender_domain: text,
+      subject_preview: text,
       target_folder: oneOf('INBOX', '[Gmail]/All Mail'),
       uid: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0,
       auth_spf: text,

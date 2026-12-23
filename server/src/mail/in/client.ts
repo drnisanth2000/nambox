@@ -57,6 +57,8 @@ export interface MailClient {
   locate(gmailId: string): Promise<Whereabouts>;
   /** Read-only list of owner Gmail labels (system folders filtered out). */
   listLabels?(): Promise<string[]>;
+  /** Resolves the account's Spam/Junk folder via IMAP LIST \Junk special-use (falls back to [Gmail]/Spam). */
+  resolveSpamFolder?(): Promise<string>;
   /**
    * Waits for Gmail to say something changed in the folder (IMAP IDLE), up to `ms`. True when it
    * did, false on time-out or abort.
@@ -186,31 +188,42 @@ export function isSystemFolder(folder: { path: string; specialUse?: string; flag
   return false;
 }
 
+const SPAM = '[Gmail]/Spam';
+
 class ImapFlowClient implements MailClient {
-  private specialFolders: { trash: string; allMail: string } | null = null;
+  private specialFolders: { trash: string; allMail: string; spam: string } | null = null;
 
   constructor(
     private readonly client: ImapFlow,
     private readonly connectionError: () => Error | null = () => null,
   ) {}
 
-  private async resolveSpecialFolders(): Promise<{ trash: string; allMail: string }> {
+  private async resolveSpecialFolders(): Promise<{ trash: string; allMail: string; spam: string }> {
     if (this.specialFolders) return this.specialFolders;
     let trash = TRASH;
     let allMail = ALL_MAIL;
+    let spam = SPAM;
     if (typeof this.client.list === 'function') {
       try {
         const boxes = await this.client.list();
         for (const box of boxes) {
           if (box.specialUse === '\\Trash' && box.path) trash = box.path;
           if (box.specialUse === '\\All' && box.path) allMail = box.path;
+          if ((box.specialUse === '\\Junk' || box.specialUse === '\\Spam') && box.path) spam = box.path;
         }
       } catch {
         // Fall back to standard Gmail folder names if LIST is unavailable.
       }
     }
-    this.specialFolders = { trash, allMail };
+    this.specialFolders = { trash, allMail, spam };
     return this.specialFolders;
+  }
+
+  async resolveSpamFolder(): Promise<string> {
+    const err = this.connectionError();
+    if (err) throw err;
+    const { spam } = await this.resolveSpecialFolders();
+    return spam;
   }
 
   async listLabels(): Promise<string[]> {

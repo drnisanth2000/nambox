@@ -9,6 +9,7 @@ import type { Sql } from 'postgres';
 import { ApiError } from '../../../web/src/api/errors.js';
 import { appendAuditEvent, type ActorKind } from '../db/audit.js';
 import { type Json, sha256Canonical, uuidv7 } from '../db/canonical.js';
+import { contentHash, type VersionContent } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -172,31 +173,50 @@ export function extractSenderDomain(raw: string): string {
   return at >= 0 ? email.slice(at + 1).trim() : email;
 }
 
+const GENERATION_OR_DUE_DATE_RE =
+  /\b(?:generated|issued|printed|created|sent|due)\s+(?:on\s+|by\s+)?(?:\d{1,2}[-/\s]+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[-/\s]+(?:20\d{2}|\d{2})|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*20\d{2})?|20\d{2}[-/]\d{2}[-/]\d{2}|\d{1,2}[-/]\d{1,2}[-/]20\d{2})\b/gi;
+
 /**
  * Extracts a canonical billing/statement period key from text or an explicit period_key.
- * Priority order prevents generation dates like "generated 2026-12-01" from masking the
- * actual billing month ("Statement for November 2026"):
+ * Priority order prevents generation/due dates ("generated on 01 December 2026", "due Dec 05")
+ * from masking the actual billing month ("Statement 11/2026", "Statement for November 2026"):
  *  1. Explicit `period_key`
- *  2. Month name + 4-digit year ("November 2026", "Nov 2026", "Nov-2026") or 4-digit year + month name
- *  3. Month name + 2-digit year ("Nov'26", "Nov-26", "Nov 26")
- *  4. MM/YYYY or MM-YYYY ("11/2026", "12-2026") not preceded by a day component
- *  5. Standalone ISO YYYY-MM (strictly NOT followed by -DD or /DD)
- *  6. Quarter ("Q3 2026") and India FY ("FY2026-27")
+ *  2. Strip generation/due date clauses before matching
+ *  3. MM/YYYY or MM-YYYY ("11/2026", "12-2026")
+ *  4. Standalone ISO YYYY-MM (strictly NOT followed by -DD or /DD)
+ *  5. Month name + 4-digit year ("November 2026", not preceded by a day-of-month like "01 December 2026")
+ *  6. Month name + 2-digit year ONLY with apostrophe ("Nov'26") or hyphen+year>=24 ("Nov-26"), NEVER "Dec 05" / "Nov 15"
+ *  7. Quarter ("Q3 2026") and India FY ("FY2026-27")
  */
 export function extractPeriodKey(text: string, explicit?: string | null): string | null {
   if (explicit && explicit.trim()) {
     return normalizePeriodString(explicit.trim());
   }
 
-  const monthNameYear4 = text.match(
-    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,.\s-]+(20\d{2})\b/i,
+  const cleaned = text.replace(GENERATION_OR_DUE_DATE_RE, ' ');
+
+  // 1. Numeric billing month MM/YYYY or MM-YYYY (e.g. "Statement 11/2026")
+  const monthSlashYear = cleaned.match(/(?<![\d/-])\b(0[1-9]|1[0-2])[-/](20\d{2})\b/);
+  if (monthSlashYear) {
+    return `${monthSlashYear[2]}-${monthSlashYear[1]}`;
+  }
+
+  // 2. Standalone ISO YYYY-MM (never full YYYY-MM-DD dates)
+  const isoYearMonth = cleaned.match(/\b(20\d{2})[-/](0[1-9]|1[0-2])\b(?![-/]\d{1,2}\b)/);
+  if (isoYearMonth) {
+    return `${isoYearMonth[1]}-${isoYearMonth[2]}`;
+  }
+
+  // 3. Month name + 4-digit year (ignore full "DD Month YYYY" dates when not a billing month)
+  const monthNameYear4 = cleaned.match(
+    /(?<!\b\d{1,2}[\s-])\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,.\s-]+(20\d{2})\b/i,
   );
   if (monthNameYear4) {
     const mm = MONTH_MAP[monthNameYear4[1]!.toLowerCase()];
     if (mm) return `${monthNameYear4[2]}-${mm}`;
   }
 
-  const year4MonthName = text.match(
+  const year4MonthName = cleaned.match(
     /\b(20\d{2})[,.\s-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i,
   );
   if (year4MonthName) {
@@ -204,30 +224,30 @@ export function extractPeriodKey(text: string, explicit?: string | null): string
     if (mm) return `${year4MonthName[1]}-${mm}`;
   }
 
-  const monthNameYear2 = text.match(
-    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:['’]|[-/\s]+)(\d{2})\b/i,
+  // 4. Month name + 2-digit year: require apostrophe ("Nov'26") or hyphen with year >= 24 ("Nov-26").
+  //    Never treat "due Dec 05" or "Nov 15" (day of month) as a year!
+  const monthNameApostropheYear2 = cleaned.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*['’]\s*(\d{2})\b/i,
   );
-  if (monthNameYear2) {
-    const mm = MONTH_MAP[monthNameYear2[1]!.toLowerCase()];
-    if (mm) return `20${monthNameYear2[2]}-${mm}`;
+  if (monthNameApostropheYear2) {
+    const mm = MONTH_MAP[monthNameApostropheYear2[1]!.toLowerCase()];
+    if (mm) return `20${monthNameApostropheYear2[2]}-${mm}`;
   }
 
-  const monthSlashYear = text.match(/(?<![\d/-])\b(0[1-9]|1[0-2])[-/](20\d{2})\b/);
-  if (monthSlashYear) {
-    return `${monthSlashYear[2]}-${monthSlashYear[1]}`;
+  const monthNameHyphenYear2 = cleaned.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)-(2[4-9]|[3-9]\d)\b/i,
+  );
+  if (monthNameHyphenYear2) {
+    const mm = MONTH_MAP[monthNameHyphenYear2[1]!.toLowerCase()];
+    if (mm) return `20${monthNameHyphenYear2[2]}-${mm}`;
   }
 
-  const isoYearMonth = text.match(/\b(20\d{2})[-/](0[1-9]|1[0-2])\b(?![-/]\d{1,2}\b)/);
-  if (isoYearMonth) {
-    return `${isoYearMonth[1]}-${isoYearMonth[2]}`;
-  }
-
-  const quarter = text.match(/\bQ([1-4])[\s-]*(20\d{2})\b/i);
+  const quarter = cleaned.match(/\bQ([1-4])[\s-]*(20\d{2})\b/i);
   if (quarter) {
     return `${quarter[2]}-Q${quarter[1]}`;
   }
 
-  const fy = text.match(/\bFY[\s-]*(20\d{2})[-/](\d{2})\b/i);
+  const fy = cleaned.match(/\bFY[\s-]*(20\d{2})[-/](\d{2})\b/i);
   if (fy) {
     return `FY${fy[1]}-${fy[2]}`;
   }
@@ -440,6 +460,19 @@ export async function checkHistoryDedup(
       continue;
     }
 
+    // CR #18 / Qodo #13: Conflicting specific transactional IDs (e.g. inv:1001 vs inv:1002,
+    // ord:A vs ord:B, bill:1 vs bill:2) are distinct transactions even on the same account/month.
+    const SPECIFIC_PREFIXES = ['inv:', 'ord:', 'bill:', 'ref:'] as const;
+    const hasConflictingSpecificId = SPECIFIC_PREFIXES.some((prefix) => {
+      const incIds = incomingAnchors.filter((a) => a.startsWith(prefix));
+      const candIds = candAnchors.filter((a) => a.startsWith(prefix));
+      if (incIds.length === 0 || candIds.length === 0) return false;
+      return !incIds.some((id) => candIds.includes(id));
+    });
+    if (hasConflictingSpecificId) {
+      continue;
+    }
+
     // L1a: Exact PDF / attachment SHA-256 match
     if (incomingHashes.size > 0 && candHashes.size > 0) {
       for (const h of incomingHashes) {
@@ -471,13 +504,15 @@ export async function checkHistoryDedup(
       && incoming.thread_id === candidate.thread_id;
 
     const sharedAnchors = candAnchors.filter((a) => incomingAnchorSet.has(a));
+    // Qodo #13: Account/card last-4 identifies the account, NOT a unique transaction or invoice.
+    const sharedSpecificAnchors = sharedAnchors.filter((a) => !a.startsWith('acct:'));
     const samePeriod =
       incomingPeriod !== null && candPeriod !== null && incomingPeriod === candPeriod;
     const sameDomain = incomingDomain !== '' && incomingDomain === candDomain;
     const sameSubjectCore =
       incomingSubjectCore.length >= 6 && incomingSubjectCore === normalizeSubjectCore(candidate.subject);
 
-    if (sameThread && (samePeriod || sharedAnchors.length > 0 || incomingIsReminder)) {
+    if (sameThread && (samePeriod || sharedSpecificAnchors.length > 0 || incomingIsReminder)) {
       return {
         is_duplicate: true,
         layer: 'l1_exact',
@@ -498,8 +533,8 @@ export async function checkHistoryDedup(
       };
     }
 
-    // L1c: Same sender domain + shared anchor (invoice/bill/ref/order) + no period conflict
-    if (sameDomain && sharedAnchors.length > 0 && (samePeriod || incomingIsReminder || sameSubjectCore)) {
+    // L1c: Same sender domain + shared specific anchor (invoice/bill/ref/order/folio, NEVER acct alone) + no period conflict
+    if (sameDomain && sharedSpecificAnchors.length > 0 && (samePeriod || incomingIsReminder || sameSubjectCore)) {
       return {
         is_duplicate: true,
         layer: 'l1_exact',
@@ -514,8 +549,8 @@ export async function checkHistoryDedup(
         tfidf_score: null,
         l3_invoked: false,
         reason: incomingIsReminder
-          ? `Repeat reminder from ${incomingDomain} sharing reference ${sharedAnchors[0]}.`
-          : `Matching sender (${incomingDomain}), reference (${sharedAnchors[0]}), and period.`,
+          ? `Repeat reminder from ${incomingDomain} sharing reference ${sharedSpecificAnchors[0]}.`
+          : `Matching sender (${incomingDomain}), reference (${sharedSpecificAnchors[0]}), and period.`,
         choices: DEDUP_CHOICES,
       };
     }
@@ -739,8 +774,31 @@ export async function loadRecentMailCandidatesFromDb(
          AND r.deleted_at IS NULL
          AND v.trashed = false
          AND v.created_at >= now() - (${lookbackDays}::int * interval '1 day')
-       ORDER BY v.created_at DESC
-       LIMIT 500`;
+       ORDER BY v.created_at DESC`;
+
+    // CR #20: Also harvest PDF SHA-256 hashes populated by the `pdf.file` proposal workflow
+    // (server/src/pdf/propose.ts stores computed attachment_hash in action_proposals.params).
+    const pdfHashRows = await tx<{ mail_id: string; attachment_hash: string }[]>`
+      SELECT params ->> 'mail_id' AS mail_id,
+             params ->> 'attachment_hash' AS attachment_hash
+        FROM action_proposals
+       WHERE action_type = 'pdf.file'
+         AND created_at >= now() - (${lookbackDays}::int * interval '1 day')
+         AND params ->> 'mail_id' IS NOT NULL
+         AND params ->> 'attachment_hash' IS NOT NULL`;
+
+    const pdfHashesByMailId = new Map<string, Set<string>>();
+    for (const row of pdfHashRows) {
+      if (!row.mail_id || !row.attachment_hash) continue;
+      const hash = row.attachment_hash.trim().toLowerCase();
+      if (!SHA256_RE.test(hash)) continue;
+      let set = pdfHashesByMailId.get(row.mail_id);
+      if (!set) {
+        set = new Set<string>();
+        pdfHashesByMailId.set(row.mail_id, set);
+      }
+      set.add(hash);
+    }
 
     return rows.map((row) => {
       const f = row.fields ?? {};
@@ -759,11 +817,27 @@ export async function loadRecentMailCandidatesFromDb(
           : (typeof f.received_at === 'string' && f.received_at.trim()
             ? f.received_at
             : (row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at))));
-      const attachmentHashes = Array.isArray(row.attachments)
-        ? row.attachments
-          .map((a) => (typeof a?.blob_sha256 === 'string' ? a.blob_sha256 : ''))
-          .filter((h) => SHA256_RE.test(h))
-        : [];
+
+      const hashSet = new Set<string>();
+      if (Array.isArray(row.attachments)) {
+        for (const a of row.attachments) {
+          const h = typeof a?.blob_sha256 === 'string' ? a.blob_sha256.trim().toLowerCase() : '';
+          if (SHA256_RE.test(h)) hashSet.add(h);
+        }
+      }
+      if (Array.isArray(f.attachments)) {
+        for (const a of f.attachments as Array<Record<string, unknown>>) {
+          const h = typeof a?.sha256 === 'string'
+            ? a.sha256.trim().toLowerCase()
+            : (typeof a?.blob_sha256 === 'string' ? a.blob_sha256.trim().toLowerCase() : '');
+          if (SHA256_RE.test(h)) hashSet.add(h);
+        }
+      }
+      const fromProposals = pdfHashesByMailId.get(row.record_id);
+      if (fromProposals) {
+        for (const h of fromProposals) hashSet.add(h);
+      }
+
       const phi = f.phi === true || f.sensitivity === 'phi' || Boolean(f.held);
 
       return {
@@ -774,7 +848,7 @@ export async function loadRecentMailCandidatesFromDb(
         thread_id: threadId,
         occurred_at: occurredAt,
         period_key: periodKey,
-        attachment_hashes: attachmentHashes,
+        attachment_hashes: [...hashSet],
         phi,
       };
     });
@@ -792,15 +866,19 @@ export interface RecordDedupDecisionResult {
   choice: DedupChoiceId;
   action_proposal_id: string | null;
   action_hash: string | null;
+  /** Present when choice === 'update_and_delete': pending §11 record update proposal for matched_record_id. */
+  update_proposal_id: string | null;
   state: 'pending_approval' | 'kept_separate';
   audit_event_id: string;
 }
 
 /**
- * Records the owner's 3-option dedup decision onto canonical `action_proposals` + `audit_events`.
- * Never auto-deletes: `delete_only` and `update_and_delete` create a PENDING §11 `mail.trash`
- * proposal whose `params` strictly match `checkActionParams('mail.trash', ...)` (`{ mail_id }`),
- * storing dedup choice & original record reference in `rationale` and `audit_events.detail`.
+ * Records the owner's 3-option dedup decision onto canonical `proposals`, `action_proposals`, and `audit_events`.
+ * - Validates BOTH `incoming_record_id` and `matched_record_id` exist as tenant-owned mail records (Qodo #05).
+ * - Deduplicates repeated clicks by reusing an existing live pending `mail.trash` proposal (Qodo #15).
+ * - For `update_and_delete` (Qodo #14 / CR #21), creates a pending §11 `proposals` + `proposal_items` update
+ *   on `matched_record_id` (merging dedup linkage/metadata onto its current version) alongside the pending
+ *   `mail.trash` proposal for `incoming_record_id`. Never auto-deletes or auto-updates without approval.
  */
 export async function recordDedupDecisionInDb(
   sql: Sql,
@@ -810,35 +888,152 @@ export async function recordDedupDecisionInDb(
   if (!UUID_RE.test(input.incoming_record_id) || !UUID_RE.test(input.matched_record_id)) {
     throw new ApiError(422, 'invalid_params', 'incoming_record_id and matched_record_id must be valid UUIDs');
   }
+  if (input.incoming_record_id === input.matched_record_id) {
+    throw new ApiError(422, 'invalid_params', 'incoming_record_id and matched_record_id must refer to distinct records');
+  }
   const actor = input.actor ?? { id: tenantId, kind: 'owner' as ActorKind };
 
   return withTenant(sql, tenantId, async (tx) => {
+    // Qodo #05: Verify BOTH incoming and matched records exist in this tenant (RLS-enforced).
+    const foundRecords = await tx<{
+      record_id: string;
+      version_id: string;
+      kind: string;
+      fields: { [key: string]: Json };
+      body: string;
+      attachments: VersionContent['attachments'];
+      trashed: boolean;
+      content_hash: string;
+    }[]>`
+      SELECT r.id AS record_id,
+             v.id AS version_id,
+             r.kind,
+             v.fields,
+             v.body,
+             v.attachments,
+             v.trashed,
+             v.content_hash
+        FROM records r
+        JOIN record_versions v
+          ON v.id = r.current_version_id
+         AND v.tenant_id = r.tenant_id
+       WHERE r.id IN (${input.incoming_record_id}::uuid, ${input.matched_record_id}::uuid)
+         AND r.kind = 'mail'
+         AND r.deleted_at IS NULL`;
+
+    const incomingRow = foundRecords.find((r) => r.record_id === input.incoming_record_id);
+    const matchedRow = foundRecords.find((r) => r.record_id === input.matched_record_id);
+    if (!incomingRow || !matchedRow) {
+      throw new ApiError(404, 'not_found', 'Incoming or matched mail record was not found in this workspace');
+    }
+
     let actionProposalId: string | null = null;
     let actionHashHex: string | null = null;
+    let updateProposalId: string | null = null;
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + DEDUP_PROPOSAL_TTL_MS);
+
+    if (input.choice === 'update_and_delete') {
+      // Qodo #14 / CR #21: Create a canonical pending §11 proposal updating the matched original record.
+      const prevMerged = Array.isArray(matchedRow.fields.dedup_merged_from)
+        ? (matchedRow.fields.dedup_merged_from as Json[])
+        : [];
+      const mergedIds = prevMerged.includes(input.incoming_record_id)
+        ? prevMerged
+        : [...prevMerged, input.incoming_record_id];
+
+      const nextFields: { [key: string]: Json } = {
+        ...matchedRow.fields,
+        dedup_merged_from: mergedIds,
+        dedup_last_merged_at: now.toISOString(),
+      };
+      const nextContent: VersionContent = {
+        fields: nextFields,
+        body: matchedRow.body,
+        attachments: matchedRow.attachments,
+        trashed: matchedRow.trashed,
+      };
+      const nextHash = contentHash(matchedRow.record_id, matchedRow.kind, nextContent);
+
+      // Idempotency: reuse an existing pending update proposal for the same target & hash if present.
+      const [existingUpdate] = await tx<{ proposal_id: string }[]>`
+        SELECT pi.proposal_id
+          FROM proposal_items pi
+          JOIN proposals p ON p.id = pi.proposal_id AND p.tenant_id = pi.tenant_id
+         WHERE pi.record_id = ${matchedRow.record_id}::uuid
+           AND pi.content_hash = ${nextHash}
+           AND p.state = 'pending'
+           AND p.expires_at > now()
+         LIMIT 1`;
+
+      if (existingUpdate) {
+        updateProposalId = existingUpdate.proposal_id;
+      } else {
+        updateProposalId = uuidv7();
+        const updateRationale = `History Dedup Guard (update_and_delete): record duplicate linkage from ${input.incoming_record_id} onto original record`;
+        const changes = [
+          { facet: 'dedup_merged_from', old: matchedRow.fields.dedup_merged_from ?? null, new: mergedIds },
+          { facet: 'dedup_last_merged_at', old: matchedRow.fields.dedup_last_merged_at ?? null, new: now.toISOString() },
+        ];
+        await tx`
+          INSERT INTO proposals (
+            id, tenant_id, state, origin, on_behalf_of, rationale, expires_at, created_at
+          ) VALUES (
+            ${updateProposalId}, ${tenantId}, 'pending', 'rule', null,
+            ${updateRationale}, ${expiresAt.toISOString()}, ${now.toISOString()}
+          )`;
+        await tx`
+          INSERT INTO proposal_items (
+            proposal_id, tenant_id, position, record_id, kind,
+            base_version_id, base_content_hash, fields, body, attachments, trashed,
+            content_hash, changes
+          ) VALUES (
+            ${updateProposalId}, ${tenantId}, 0, ${matchedRow.record_id}::uuid, ${matchedRow.kind},
+            ${matchedRow.version_id}::uuid, ${matchedRow.content_hash},
+            ${JSON.stringify(nextFields)}::text::jsonb, ${matchedRow.body},
+            ${JSON.stringify(matchedRow.attachments)}::text::jsonb, ${matchedRow.trashed},
+            ${nextHash}, ${JSON.stringify(changes)}::text::jsonb
+          )`;
+      }
+    }
 
     if (input.choice === 'delete_only' || input.choice === 'update_and_delete') {
       const params: { [key: string]: Json } = {
         mail_id: input.incoming_record_id,
       };
-      actionProposalId = uuidv7();
       actionHashHex = sha256Canonical({ action_type: 'mail.trash', params });
-      const now = new Date();
-      const expiresAt = new Date(now.getTime() + DEDUP_PROPOSAL_TTL_MS);
-      const rationale = input.choice === 'delete_only'
-        ? `History Dedup Guard (${input.choice}): move duplicate mail to Bin (original record ${input.matched_record_id})`
-        : `History Dedup Guard (${input.choice}): update original record ${input.matched_record_id} and move duplicate mail to Bin`;
 
-      await tx`
-        INSERT INTO action_proposals (
-          id, tenant_id, action_type, params, action_hash, state, origin,
-          on_behalf_of, rationale, expires_at, about_record_id, created_at
-        ) VALUES (
-          ${actionProposalId}, ${tenantId}, 'mail.trash',
-          ${JSON.stringify(params)}::text::jsonb,
-          ${actionHashHex}, 'pending', 'owner',
-          null, ${rationale}, ${expiresAt.toISOString()},
-          ${input.incoming_record_id}, ${now.toISOString()}
-        )`;
+      // Qodo #15: Reuse existing live pending mail.trash proposal with same hash instead of duplicating.
+      const [existingTrash] = await tx<{ id: string; action_hash: string }[]>`
+        SELECT id, action_hash
+          FROM action_proposals
+         WHERE action_type = 'mail.trash'
+           AND action_hash = ${actionHashHex}
+           AND state = 'pending'
+           AND expires_at > now()
+         LIMIT 1`;
+
+      if (existingTrash) {
+        actionProposalId = existingTrash.id;
+        actionHashHex = existingTrash.action_hash;
+      } else {
+        actionProposalId = uuidv7();
+        const rationale = input.choice === 'delete_only'
+          ? `History Dedup Guard (${input.choice}): move duplicate mail to Bin (original record ${input.matched_record_id})`
+          : `History Dedup Guard (${input.choice}): update original record ${input.matched_record_id} (proposal ${updateProposalId}) and move duplicate mail to Bin`;
+
+        await tx`
+          INSERT INTO action_proposals (
+            id, tenant_id, action_type, params, action_hash, state, origin,
+            on_behalf_of, rationale, expires_at, about_record_id, created_at
+          ) VALUES (
+            ${actionProposalId}, ${tenantId}, 'mail.trash',
+            ${JSON.stringify(params)}::text::jsonb,
+            ${actionHashHex}, 'pending', 'owner',
+            null, ${rationale}, ${expiresAt.toISOString()},
+            ${input.incoming_record_id}, ${now.toISOString()}
+          )`;
+      }
     }
 
     const auditEventId = await appendAuditEvent(tx, tenantId, {
@@ -852,6 +1047,7 @@ export async function recordDedupDecisionInDb(
         choice: input.choice,
         matched_record_id: input.matched_record_id,
         action_proposal_id: actionProposalId,
+        update_proposal_id: updateProposalId,
       },
     });
 
@@ -859,6 +1055,7 @@ export async function recordDedupDecisionInDb(
       choice: input.choice,
       action_proposal_id: actionProposalId,
       action_hash: actionHashHex,
+      update_proposal_id: updateProposalId,
       state: actionProposalId ? 'pending_approval' : 'kept_separate',
       audit_event_id: auditEventId,
     };

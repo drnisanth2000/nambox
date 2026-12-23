@@ -33,6 +33,19 @@ const MAX_SUBSCRIBERS = 64;
 
 export class EventBus {
   private readonly subscribers = new Set<SubscriberEntry>();
+  private readonly internalListeners = new Set<{ fn: (event: LiveEvent) => void; tenantId?: string }>();
+
+  /** Registers an internal server-side listener (e.g. cache invalidation) outside SSE subscriber limits/size. */
+  onInternal(fn: (event: LiveEvent) => void, opts: { tenantId?: string } = {}): () => void {
+    const entry = {
+      fn,
+      ...(opts.tenantId !== undefined ? { tenantId: opts.tenantId } : {}),
+    };
+    this.internalListeners.add(entry);
+    return () => {
+      this.internalListeners.delete(entry);
+    };
+  }
 
   subscribe(fn: (event: LiveEvent) => void, opts: SubscriptionOptions = {}): () => void {
     if (this.subscribers.size >= MAX_SUBSCRIBERS) {
@@ -61,6 +74,14 @@ export class EventBus {
       ...(recordId ? { record_id: recordId } : {}),
       at: new Date().toISOString(),
     };
+    for (const internal of this.internalListeners) {
+      if (internal.tenantId !== tenantId) continue;
+      try {
+        internal.fn(event);
+      } catch {
+        // Internal cache hooks must never break SSE broadcast.
+      }
+    }
     for (const entry of this.subscribers) {
       if (entry.tenantId !== tenantId) {
         continue;

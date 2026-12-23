@@ -1079,7 +1079,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...deps.workflows,
   });
 
-  eventBus.subscribe(
+  eventBus.onInternal(
     (ev) => {
       if (ev.type === 'record.erased' && ev.record_id) {
         workflowsDigestCache.flushRecord(deps.tenantId ?? 'default-tenant', ev.record_id);

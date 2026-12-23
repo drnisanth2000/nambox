@@ -199,8 +199,10 @@ export class MailImporter {
         const sameGmailMessage = Boolean(
           prev?.gmail_id && fetched.gmailId && prev.gmail_id === fetched.gmailId,
         );
+        const storedHeld = typeof existing.fields.held === 'string';
         if (
           !held
+          && !storedHeld
           && sameGmailMessage
           && (
             prev!.folder !== at.folder

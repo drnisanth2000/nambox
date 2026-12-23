@@ -106,7 +106,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   }
 
   return (
-    <div>
+    <div role="tabpanel" id="nambox-inbox-tabpanel" aria-labelledby={`nambox-mail-tab-${activeTab}`}>
       <ScreenHeader
         eyebrow="INBOX"
         title="Inbox"

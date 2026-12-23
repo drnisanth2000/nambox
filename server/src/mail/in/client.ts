@@ -120,7 +120,7 @@ export function ownLabels(labels: Iterable<string> | undefined): string[] {
     }
     out.add(trimmed);
   }
-  return [...out].sort((a, b) => a.localeCompare(b));
+  return [...out].sort();
 }
 
 /** Extracts Gmail's category tab from raw IMAP X-GM-LABELS tokens. */

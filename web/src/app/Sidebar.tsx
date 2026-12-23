@@ -245,10 +245,20 @@ export function Sidebar({
           >
             <Icon name={THEME_ICON[preferences.theme]} />
           </button>
-          <Link to="/settings" aria-label="Settings" className={`${css.square} ${route === '/settings' ? css.active : ''}`}>
+          <Link
+            to="/settings"
+            aria-label="Settings"
+            className={`${css.square} ${route === '/settings' ? css.active : ''}`}
+            {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+          >
             <Icon name="gear" strokeWidth={1.8} />
           </Link>
-          <Link to="/settings" aria-label={killLabel} className={`${css.square} ${css.power}`}>
+          <Link
+            to="/settings"
+            aria-label={killLabel}
+            className={`${css.square} ${css.power}`}
+            {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+          >
             <Icon name="power" />
             {kill.status === 'error' ? <span className={`${css.killDot} ${css.killUnknown}`} data-testid="kill-switch-unknown" /> : null}
             {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}

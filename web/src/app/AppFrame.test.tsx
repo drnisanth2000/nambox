@@ -5,6 +5,7 @@ import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
 import { ApiProvider, useApi } from './ApiContext'
 import { AppFrame } from './AppFrame'
+import { matchWorkspaceRoute, workspacePath } from './router'
 
 async function renderAt(path: string, prepare?: (api: StandInApi) => Promise<void>) {
   window.history.replaceState({}, '', path)
@@ -519,6 +520,130 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     expect(window.location.pathname).toBe('/workspaces/Company')
     expect(await screen.findByRole('heading', { name: 'Acme Corp' })).toBeTruthy()
     expect(await screen.findByText('Invoice for November')).toBeTruthy()
+  })
+
+  it('searches paginated records beyond row 30 in CommandPalette and ignores Enter when focus is outside the input', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const makeMail = (n: number) => ({
+      ...sample,
+      id: `0190e000-0000-7000-8000-${String(n).padStart(12, '0')}`,
+      current: {
+        ...sample.current,
+        fields: {
+          title: `Paginated synthetic mail #${n}`,
+          sender: `sender${n}@example.test`,
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    })
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail')) {
+        if (!q.cursor) {
+          return {
+            rows: Array.from({ length: 30 }, (_, i) => makeMail(i + 1)),
+            next_cursor: 'page-2',
+          }
+        }
+        return {
+          rows: Array.from({ length: 5 }, (_, i) => makeMail(31 + i)),
+          next_cursor: null,
+        }
+      }
+      return origQuery(q)
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open search' }))
+    const input = await screen.findByRole('combobox', { name: 'Search screens, workspaces, labels, and records' })
+    fireEvent.change(input, { target: { value: '#35' } })
+    expect(await screen.findByText('Paginated synthetic mail #35')).toBeTruthy()
+
+    // Pressing Enter while focused on the Close button must NOT select/navigate to the active search result.
+    const closeBtn = screen.getByRole('button', { name: 'Close search' })
+    closeBtn.focus()
+    fireEvent.keyDown(closeBtn, { key: 'Enter', bubbles: true })
+    expect(window.location.pathname).toBe('/today')
+  })
+
+  it('round-trips dot-only workspace keys via workspacePath and matchWorkspaceRoute', () => {
+    expect(workspacePath('.')).toBe('/workspaces/%2E')
+    expect(workspacePath('..')).toBe('/workspaces/%2E%2E')
+    expect(matchWorkspaceRoute(workspacePath('.'))).toBe('.')
+    expect(matchWorkspaceRoute(workspacePath('..'))).toBe('..')
+  })
+
+  it('supports arrow/Home/End keyboard navigation in MailTabsBar linked to Inbox tabpanel', async () => {
+    await renderAt('/inbox')
+    const primaryTab = await screen.findByRole('tab', { name: 'Primary' })
+    expect(primaryTab.getAttribute('aria-controls')).toBe('nambox-inbox-tabpanel')
+    const panel = await screen.findByRole('tabpanel')
+    expect(panel.getAttribute('id')).toBe('nambox-inbox-tabpanel')
+
+    primaryTab.focus()
+    fireEvent.keyDown(primaryTab, { key: 'ArrowRight' })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('promotions')
+
+    const endTab = await screen.findByRole('tab', { name: 'Promotions' })
+    fireEvent.keyDown(endTab, { key: 'End' })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('spam')
+
+    const spamTab = await screen.findByRole('tab', { name: /Spam/i })
+    fireEvent.keyDown(spamTab, { key: 'Home' })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBeNull()
+  })
+
+  it('shows error state with Retry on MyBox load failure and refreshes labels on manual Refresh', async () => {
+    window.history.replaceState({}, '', '/mybox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    let failOnce = true
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail') && failOnce) {
+        failOnce = false
+        throw new Error('temporary network error')
+      }
+      return origQuery(q)
+    }
+    const listLabels = vi.fn(async () => ['Clinic'])
+    const syncSpy = vi.spyOn(api, 'syncMail').mockResolvedValue({
+      imported: 0,
+      already_had: 0,
+      held: 0,
+      failed: 0,
+      changed: 0,
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: null }),
+            listLabels,
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Could not load mail.')
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+    expect(listLabels).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))
+    await act(async () => Promise.resolve())
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(listLabels.mock.calls.length).toBeGreaterThanOrEqual(2)
   })
 })
 

@@ -99,7 +99,9 @@ export class GmailSync {
         state = stateOf(now, 'in_folder', held);
         const categoryChanged = !held && Boolean(now.category) && ref.category !== now.category;
         const expectedFolderKind = classifyFolderKind(this.folder);
-        const folderKindRestored = !held && ref.folder_kind === 'bin' && expectedFolderKind !== 'bin';
+        const folderKindRestored = !held
+          && (ref.folder_kind === 'bin' || ref.folder_kind === 'spam')
+          && expectedFolderKind !== ref.folder_kind;
         if (
           now.uid !== ref.uid
           || ref.uid_validity !== uidValidity
@@ -126,7 +128,7 @@ export class GmailSync {
         if (held) delete state.labels;
         if (!held && location === 'trash' && ref.folder_kind !== 'bin') {
           nextRef = { ...ref, folder_kind: 'bin' };
-        } else if (!held && location === 'archived' && ref.folder_kind === 'bin') {
+        } else if (!held && location === 'archived' && (ref.folder_kind === 'bin' || ref.folder_kind === 'spam')) {
           nextRef = { ...ref, folder_kind: 'all_mail' };
         }
       }

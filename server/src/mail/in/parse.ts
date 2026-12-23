@@ -57,9 +57,7 @@ function extractDeliveredTo(headerLines: ReadonlyArray<{ key: string; line: stri
     const raw = h.line.replace(/^delivered-to:\s*/i, '').trim();
     const angle = raw.match(/<([^>\s]+@[^>\s]+)>/);
     const candidate = (angle?.[1] ?? raw).trim().toLowerCase();
-    if (candidate && /^[^\s<>@]+@[^\s<>@]+$/.test(candidate)) {
-      return [candidate];
-    }
+    return candidate && /^[^\s<>@]+@[^\s<>@]+$/.test(candidate) ? [candidate] : [];
   }
   return [];
 }

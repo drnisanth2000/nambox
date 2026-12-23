@@ -13,8 +13,12 @@ export interface LiveMailOptions {
   idle?: boolean;
   /** How often to look without news; also the longest IDLE wait. */
   pollMs?: number;
+  /** Optional hook fired right before an active import/sync round starts (never during IDLE sleep). */
+  onRoundStart?: () => void;
   /** Told after each round; never given mail content. May be async and is awaited before IDLE/next round. */
   onRound?: (round: { imported?: ImportReport; synced?: SyncReport; failed: boolean }) => Promise<void> | void;
+  /** Optional hook fired when an active round finishes (including abort/error). */
+  onRoundEnd?: () => void;
 }
 
 export class LiveMail {
@@ -51,12 +55,23 @@ export class LiveMail {
     while (!signal.aborted) {
       let failed = false;
       try {
+        this.o.onRoundStart?.();
+      } catch {
+        // Observer errors must never stop the live mail loop.
+      }
+      try {
         const result = await this.round(signal);
         if (signal.aborted) break;
         await notify({ ...result, failed: false });
       } catch {
         failed = true;
         await notify({ failed: true }); // no detail: an error here may quote a mail
+      } finally {
+        try {
+          this.o.onRoundEnd?.();
+        } catch {
+          // Observer errors must never stop the live mail loop.
+        }
       }
       if (signal.aborted) break;
       if (this.o.idle && !failed) {

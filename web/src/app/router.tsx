@@ -30,7 +30,10 @@ export function useLocationSearch(): string {
 }
 
 export function workspacePath(tag: string): string {
-  return `/workspaces/${encodeURIComponent(tag)}`
+  const encoded = tag === '.' || tag === '..'
+    ? tag.replace(/\./g, '%2E')
+    : encodeURIComponent(tag)
+  return `/workspaces/${encoded}`
 }
 
 export function matchWorkspaceRoute(path: string): string | null {

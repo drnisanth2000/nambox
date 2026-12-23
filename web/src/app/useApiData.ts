@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { NamBoxApi } from '../api/contract'
 import { useApi, useSwrCache, useWriteCount } from './ApiContext'
 
@@ -26,7 +26,9 @@ export function useApiData<T>(
   const writes = useWriteCount()
   const cache = useSwrCache()
   const cacheKey = options?.cacheKey
-  const effectiveWrites = options?.ignoreWrites ? 0 : writes
+  const ignoreWrites = Boolean(options?.ignoreWrites)
+  const effectiveWrites = ignoreWrites ? 0 : writes
+  const wipedRef = useRef(false)
   const [state, setState] = useState<State<T>>(() => {
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
@@ -36,6 +38,7 @@ export function useApiData<T>(
   })
   const [tick, setTick] = useState(0)
   const reload = useCallback(() => {
+    wipedRef.current = false
     if (cacheKey) cache.invalidate(cacheKey)
     setTick((n) => n + 1)
   }, [cache, cacheKey])
@@ -43,6 +46,7 @@ export function useApiData<T>(
   useEffect(() => {
     return cache.subscribeClear((reason) => {
       if (reason === 'device-revoked' && !cacheKey) return
+      wipedRef.current = reason !== 'erased'
       setState({ status: 'loading' })
       if (reason === 'erased') setTick((n) => n + 1)
     })
@@ -71,7 +75,15 @@ export function useApiData<T>(
         })
         .then(
           (res) => {
-            if (!current || cache.getEpoch() !== startEpoch) return
+            if (!current) return
+            if (cache.getEpoch() !== startEpoch) {
+              // An ordinary cache.invalidate() (not logout/401/device-revoked wipe) bumped epoch
+              // while an ignoreWrites read was in-flight; retry once instead of hanging in loading.
+              if (ignoreWrites && !wipedRef.current && !cache.get<T>(cacheKey)) {
+                setTick((n) => n + 1)
+              }
+              return
+            }
             if (res.committed) {
               setState({ status: 'ready', data: res.value })
             } else {
@@ -84,7 +96,14 @@ export function useApiData<T>(
             }
           },
           (error: unknown) => {
-            if (current && !hit && cache.getEpoch() === startEpoch) setState({ status: 'error', error })
+            if (!current) return
+            if (cache.getEpoch() !== startEpoch) {
+              if (ignoreWrites && !wipedRef.current && !cache.get<T>(cacheKey)) {
+                setTick((n) => n + 1)
+              }
+              return
+            }
+            if (!hit) setState({ status: 'error', error })
           },
         )
     } else {

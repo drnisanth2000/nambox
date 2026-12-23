@@ -2,7 +2,7 @@
 // Searches screens, workspaces, Gmail tabs/labels, and cached synthetic/ordinary records.
 // Held possible patient mail is never surfaced beyond its generic held title.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { GMAIL_TABS, tabOfMailRecord, type WorkspaceOption } from '../api/mailV2'
+import { GMAIL_TABS, loadAllKindRecords, tabOfMailRecord, type WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
 import { navigate, workspacePath } from './router'
 import { useApiData } from './useApiData'
@@ -60,19 +60,20 @@ function OpenCommandPalette({
 }: Omit<CommandPaletteProps, 'open'>) {
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const handedOffRef = useRef(false)
 
   const mailRows = useApiData(
-    (api) => api.queryRecords({ kinds: ['mail'], limit: 30 }),
+    (api) => loadAllKindRecords(api, 'mail'),
     [],
-    { cacheKey: 'palette:mail' },
+    { cacheKey: 'shell:mail:all' },
   )
   const matterRows = useApiData(
-    (api) => api.queryRecords({ kinds: ['matter'], limit: 30 }),
+    (api) => loadAllKindRecords(api, 'matter'),
     [],
-    { cacheKey: 'palette:matter' },
+    { cacheKey: 'shell:matter:all' },
   )
 
   useEffect(() => {
@@ -164,7 +165,7 @@ function OpenCommandPalette({
         },
       })
     }
-    for (const row of mailRows.data?.rows ?? []) {
+    for (const row of mailRows.data ?? []) {
       if (row.current.trashed) continue
       const held = typeof row.current.fields.held === 'string'
       const title = held
@@ -184,7 +185,7 @@ function OpenCommandPalette({
         },
       })
     }
-    for (const row of matterRows.data?.rows ?? []) {
+    for (const row of matterRows.data ?? []) {
       if (row.current.trashed) continue
       const title = typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'
       all.push({
@@ -217,6 +218,25 @@ function OpenCommandPalette({
       onClose()
       return
     }
+    if (e.key === 'Tab' && dialogRef.current) {
+      const focusable = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      )
+      if (focusable.length === 0) return
+      const first = focusable[0]!
+      const last = focusable[focusable.length - 1]!
+      const active = document.activeElement
+      if (e.shiftKey && (active === first || !dialogRef.current.contains(active))) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && (active === last || !dialogRef.current.contains(active))) {
+        e.preventDefault()
+        first.focus()
+      }
+      return
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       if (items.length > 0) setActiveIndex((i) => (i + 1) % items.length)
@@ -227,7 +247,7 @@ function OpenCommandPalette({
       if (items.length > 0) setActiveIndex((i) => (i - 1 + items.length) % items.length)
       return
     }
-    if (e.key === 'Enter' && boundedIndex >= 0) {
+    if (e.key === 'Enter' && e.target === inputRef.current && boundedIndex >= 0) {
       e.preventDefault()
       items[boundedIndex]?.run()
     }
@@ -241,7 +261,7 @@ function OpenCommandPalette({
       }}
       onKeyDown={onKeyDown}
     >
-      <div role="dialog" aria-modal="true" aria-label="Search NamBox" className={css.dialog}>
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Search NamBox" className={css.dialog}>
         <div className={css.inputRow}>
           <Icon name="search" size={16} />
           <input

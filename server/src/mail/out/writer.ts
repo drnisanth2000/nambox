@@ -207,9 +207,14 @@ async function applyWith(
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [labelName], labels));
         break;
       }
-      case 'label_remove':
-        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
+      case 'label_remove': {
+        const labelName = change.label.trim();
+        if (!labelName) {
+          throw new GmailRefused('refused');
+        }
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [labelName], labels));
         break;
+      }
       case 'mark_read':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
         break;

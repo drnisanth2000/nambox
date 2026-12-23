@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
-import { ApiProvider } from './ApiContext'
+import { ApiProvider, useSwrCache } from './ApiContext'
 import { useApiData } from './useApiData'
 
 afterEach(cleanup)
@@ -384,5 +384,48 @@ describe('useApiData', () => {
 
     expect(screen.getByTestId('oa').textContent).toBe('ready:post-write-fresh')
     expect(screen.getByTestId('ob').textContent).toBe('ready:post-write-fresh')
+  })
+
+  it('recovers an in-flight ignoreWrites read after ordinary cache.invalidate() without retrying on logout', async () => {
+    const api = await setup()
+    const first = deferred<string>()
+    const second = deferred<string>()
+    let call = 0
+    const loader = vi.fn(() => {
+      call += 1
+      return call === 1 ? first.promise : second.promise
+    })
+    let cacheRef!: ReturnType<typeof useSwrCache>
+    function Probe() {
+      cacheRef = useSwrCache()
+      const r = useApiData(() => loader(), [], { cacheKey: 'mail:labels-test', ignoreWrites: true })
+      return <p data-testid="iw">{r.status}:{r.data ?? ''}</p>
+    }
+    render(
+      <ApiProvider api={api}>
+        <Probe />
+      </ApiProvider>,
+    )
+    expect(call).toBe(1)
+    expect(screen.getByTestId('iw').textContent).toBe('loading:')
+
+    // Ordinary invalidation bumps epoch while first load is still in-flight.
+    await act(async () => {
+      cacheRef.invalidate()
+    })
+    await act(async () => first.resolve('stale-before-invalidate'))
+    await act(async () => Promise.resolve())
+    expect(call).toBe(2)
+
+    await act(async () => second.resolve('fresh-after-invalidate'))
+    expect(screen.getByTestId('iw').textContent).toBe('ready:fresh-after-invalidate')
+
+    // Logout wipe must NOT trigger another retry.
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:logout'))
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('iw').textContent).toBe('loading:')
+    expect(call).toBe(2)
   })
 })

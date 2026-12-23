@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { NamBoxApi, RecordView } from '../api/contract'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import {
   createHttpMailV2Api,
   createStandInMailV2Api,
   deriveWorkspaceOptions,
   formatLastPulled,
   isGmailTabKey,
+  loadAllKindRecords,
   type GmailTabKey,
   type MailV2Api,
   type WorkspaceOption,
@@ -51,26 +51,9 @@ function useCompact(): boolean {
   return compact
 }
 
-/** Cursor-paginated loader with cycle protection so shell views never silently truncate at 50 rows. */
-async function loadAllKindRecords(api: NamBoxApi, kind: string): Promise<RecordView[]> {
-  const rows: RecordView[] = []
-  const seen = new Set<string>()
-  let cursor: string | null = null
-  do {
-    const page = await api.queryRecords({ kinds: [kind], limit: 100, cursor })
-    for (const row of page.rows) {
-      if (!row.current.trashed) rows.push(row)
-    }
-    cursor = page.next_cursor
-    if (cursor !== null && seen.has(cursor)) throw new Error('The record list repeated a page')
-    if (cursor !== null) seen.add(cursor)
-  } while (cursor)
-  return rows
-}
-
-function MyBoxShellView() {
-  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [], { cacheKey: 'mybox:mail' })
-  const matters = useApiData((api) => loadAllKindRecords(api, 'matter'), [], { cacheKey: 'mybox:matters' })
+function MyBoxShellView({ refreshTick = 0 }: { refreshTick?: number }) {
+  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [refreshTick], { cacheKey: 'shell:mail:all' })
+  const matters = useApiData((api) => loadAllKindRecords(api, 'matter'), [refreshTick], { cacheKey: 'shell:matter:all' })
   const mailRows = mail.data ?? []
   const matterRows = matters.data ?? []
   return (
@@ -81,43 +64,57 @@ function MyBoxShellView() {
       </p>
       <div className={css.shellCard}>
         <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Matters ({matterRows.length})</h2>
-        <ul className={css.recordList}>
-          {matterRows.map((row) => (
-            <li key={row.id} className={css.recordRow}>
-              <span>{typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'}</span>
-              <span className={css.recordMeta}>
-                {typeof row.current.fields.stage === 'string' ? row.current.fields.stage : 'open'}
-              </span>
-            </li>
-          ))}
-        </ul>
+        {matters.status === 'error' ? (
+          <div role="alert">
+            <p style={{ margin: '0 0 8px', color: 'var(--danger)' }}>Could not load matters.</p>
+            <button type="button" className={css.refreshBtn} onClick={matters.reload}>Retry</button>
+          </div>
+        ) : (
+          <ul className={css.recordList}>
+            {matterRows.map((row) => (
+              <li key={row.id} className={css.recordRow}>
+                <span>{typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'}</span>
+                <span className={css.recordMeta}>
+                  {typeof row.current.fields.stage === 'string' ? row.current.fields.stage : 'open'}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
       </div>
       <div className={css.shellCard}>
         <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Mail ({mailRows.length})</h2>
-        <ul className={css.recordList}>
-          {mailRows.map((row) => {
-            const held = typeof row.current.fields.held === 'string'
-            const title = held
-              ? 'Held: possible patient mail'
-              : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
-            return (
-              <li key={row.id} className={css.recordRow}>
-                <span>{title}</span>
-                <span className={css.recordMeta}>{held ? 'held' : 'ordinary'}</span>
-              </li>
-            )
-          })}
-        </ul>
+        {mail.status === 'error' ? (
+          <div role="alert">
+            <p style={{ margin: '0 0 8px', color: 'var(--danger)' }}>Could not load mail.</p>
+            <button type="button" className={css.refreshBtn} onClick={mail.reload}>Retry</button>
+          </div>
+        ) : (
+          <ul className={css.recordList}>
+            {mailRows.map((row) => {
+              const held = typeof row.current.fields.held === 'string'
+              const title = held
+                ? 'Held: possible patient mail'
+                : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
+              return (
+                <li key={row.id} className={css.recordRow}>
+                  <span>{title}</span>
+                  <span className={css.recordMeta}>{held ? 'held' : 'ordinary'}</span>
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </div>
     </div>
   )
 }
 
-function WorkspaceView({ tag, displayLabel }: { tag: string; displayLabel: string }) {
+function WorkspaceView({ tag, displayLabel, refreshTick = 0 }: { tag: string; displayLabel: string; refreshTick?: number }) {
   const mail = useApiData(
     (api) => loadAllKindRecords(api, 'mail'),
-    [tag],
-    { cacheKey: `workspace:${tag}` },
+    [refreshTick],
+    { cacheKey: 'shell:mail:all' },
   )
   const matching = (mail.data ?? []).filter((row) => {
     const tags = row.current.fields.workspace_tags
@@ -129,7 +126,12 @@ function WorkspaceView({ tag, displayLabel }: { tag: string; displayLabel: strin
       <p className={css.recordMeta}>
         Showing mail tagged with <strong>{displayLabel}</strong>. Changes still go through your approval queue.
       </p>
-      {matching.length === 0 ? (
+      {mail.status === 'error' ? (
+        <div role="alert" className={css.shellCard}>
+          <p style={{ margin: '0 0 8px', color: 'var(--danger)' }}>Could not load workspace mail.</p>
+          <button type="button" className={css.refreshBtn} onClick={mail.reload}>Retry</button>
+        </div>
+      ) : matching.length === 0 ? (
         <div className={css.shellCard}>
           <p style={{ margin: 0, color: 'var(--text-2)' }}>No mail is tagged in {displayLabel} yet.</p>
           <p style={{ margin: '8px 0 0' }}>
@@ -156,15 +158,22 @@ function WorkspaceView({ tag, displayLabel }: { tag: string; displayLabel: strin
   )
 }
 
-function StudyShellView() {
-  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [], { cacheKey: 'shell:study-mail' })
+function StudyShellView({ refreshTick = 0 }: { refreshTick?: number }) {
+  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [refreshTick], { cacheKey: 'shell:mail:all' })
   return (
     <div>
       <ScreenHeader eyebrow="SETTINGS" title="Study" />
       <div className={css.shellCard}>
-        <p style={{ margin: '0 0 8px', color: 'var(--text-2)' }}>
-          Review side-by-side Rules vs AI suggestions directly inside the Inbox ({mail.data?.length ?? 0} mail records loaded).
-        </p>
+        {mail.status === 'error' ? (
+          <div role="alert">
+            <p style={{ margin: '0 0 8px', color: 'var(--danger)' }}>Could not load study mail.</p>
+            <button type="button" className={css.refreshBtn} onClick={mail.reload}>Retry</button>
+          </div>
+        ) : (
+          <p style={{ margin: '0 0 8px', color: 'var(--text-2)' }}>
+            Review side-by-side Rules vs AI suggestions directly inside the Inbox ({mail.data?.length ?? 0} mail records loaded).
+          </p>
+        )}
         <Link to="/inbox">Open Inbox study queue</Link>
       </div>
     </div>
@@ -203,6 +212,7 @@ function Screen({
   workspaces,
   preferences,
   onPreferences,
+  refreshTick,
 }: {
   route: string
   search: string
@@ -210,11 +220,12 @@ function Screen({
   workspaces: readonly WorkspaceOption[]
   preferences: UiPreferences
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
+  refreshTick: number
 }) {
   const workspaceTag = matchWorkspaceRoute(route)
   if (workspaceTag) {
     const matched = workspaces.find((w) => w.key.toLowerCase() === workspaceTag.toLowerCase())
-    return <WorkspaceView tag={matched?.key ?? workspaceTag} displayLabel={matched?.label ?? workspaceTag} />
+    return <WorkspaceView tag={matched?.key ?? workspaceTag} displayLabel={matched?.label ?? workspaceTag} refreshTick={refreshTick} />
   }
 
   switch (route) {
@@ -223,12 +234,12 @@ function Screen({
     case '/outbox':
       return <Outbox />
     case '/mybox':
-      return <MyBoxShellView />
+      return <MyBoxShellView refreshTick={refreshTick} />
     case '/settings':
     case '/devices':
       return <Settings preferences={preferences} onPreferences={onPreferences} />
     case '/study':
-      return <StudyShellView />
+      return <StudyShellView refreshTick={refreshTick} />
     case '/audit':
       return <AuditShellView />
     case '/inbox': {
@@ -354,8 +365,12 @@ function AuthenticatedShell({
   const [newDialogOpen, setNewDialogOpen] = useState(false)
   const [syncingManual, setSyncingManual] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
+  const [syncErrorAt, setSyncErrorAt] = useState<string | null>(null)
+  const [syncRefreshTick, setSyncRefreshTick] = useState(0)
   const [manualPulledAt, setManualPulledAt] = useState<string | null>(null)
   const [clockTick, setClockTick] = useState(() => Date.now())
+  const newDialogRef = useRef<HTMLDivElement | null>(null)
+  const newDialogCloseBtnRef = useRef<HTMLButtonElement | null>(null)
   const newDialogOpenerRef = useRef<HTMLElement | null>(null)
   const closePalette = useCallback(() => setPaletteOpen(false), [])
 
@@ -372,6 +387,12 @@ function AuthenticatedShell({
     newDialogOpenerRef.current?.focus()
     newDialogOpenerRef.current = null
   }, [])
+
+  useEffect(() => {
+    if (!newDialogOpen) return
+    const timer = setTimeout(() => newDialogCloseBtnRef.current?.focus(), 0)
+    return () => clearTimeout(timer)
+  }, [newDialogOpen])
 
   const mailV2 = useMemo<MailV2Api>(
     () =>
@@ -403,6 +424,21 @@ function AuthenticatedShell({
     { cacheKey: 'mail:sync-status' },
   )
 
+  // Clear local syncError once a newer healthy background sync arrives.
+  useEffect(() => {
+    const remoteAt = syncStatusState.data?.lastPulledAt
+    if (
+      syncError
+      && syncErrorAt
+      && remoteAt
+      && remoteAt > syncErrorAt
+      && !syncStatusState.data?.lastError
+    ) {
+      setSyncError(null)
+      setSyncErrorAt(null)
+    }
+  }, [syncError, syncErrorAt, syncStatusState.data?.lastError, syncStatusState.data?.lastPulledAt])
+
   useLiveEventsSync(requireAuth)
 
   // Clear local shell state immediately on logout or 401 even in non-auth stand-in mode.
@@ -410,6 +446,7 @@ function AuthenticatedShell({
     const clearShellState = () => {
       setManualPulledAt(null)
       setSyncError(null)
+      setSyncErrorAt(null)
       setPaletteOpen(false)
       setNewDialogOpen(false)
       setExpandedWhileCompact(false)
@@ -490,6 +527,7 @@ function AuthenticatedShell({
     if (syncingManual) return
     setSyncingManual(true)
     setSyncError(null)
+    setSyncErrorAt(null)
     try {
       await api.syncMail()
       const nowIso = new Date().toISOString()
@@ -497,14 +535,40 @@ function AuthenticatedShell({
       setClockTick(Date.now())
       cache.invalidate('mail:sync-status')
       cache.invalidate('mail:labels')
+      cache.invalidate('shell:mail:all')
       syncStatusState.reload()
       labelsState.reload()
     } catch {
       setSyncError('Sync failed; will retry.')
+      setSyncErrorAt(new Date().toISOString())
+      // Still invalidate and refresh readers so any mail imported before failure shows up.
+      cache.invalidate()
+      syncStatusState.reload()
+      labelsState.reload()
+      setSyncRefreshTick((n) => n + 1)
     } finally {
       setSyncingManual(false)
     }
   }, [api, cache, labelsState.reload, syncStatusState.reload, syncingManual])
+
+  const onNewDialogKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab' || !newDialogRef.current) return
+    const focusables = Array.from(
+      newDialogRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    )
+    if (focusables.length === 0) return
+    const first = focusables[0]!
+    const last = focusables[focusables.length - 1]!
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault()
+      first.focus()
+    }
+  }, [])
 
   const effectiveLastPulled = manualPulledAt && (!syncStatusState.data?.lastPulledAt || manualPulledAt > syncStatusState.data.lastPulledAt)
     ? manualPulledAt
@@ -584,6 +648,7 @@ function AuthenticatedShell({
               workspaces={workspaces}
               preferences={preferences}
               onPreferences={change}
+              refreshTick={syncRefreshTick}
             />
           )}
         </main>
@@ -606,10 +671,18 @@ function AuthenticatedShell({
             if (e.target === e.currentTarget) closeNewDialog()
           }}
         >
-          <div role="dialog" aria-modal="true" aria-label="New item" className={css.modal}>
+          <div
+            ref={newDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="New item"
+            className={css.modal}
+            onKeyDown={onNewDialogKeyDown}
+          >
             <div className={css.modalHeader}>
               <h2 className={css.modalTitle}>New item</h2>
               <button
+                ref={newDialogCloseBtnRef}
                 type="button"
                 aria-label="Close new item dialog"
                 className={css.modalClose}

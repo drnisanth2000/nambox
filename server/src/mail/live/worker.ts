@@ -525,6 +525,8 @@ export class MailSyncWorker {
               folder: this.folder,
               idle: this.idle,
               pollMs: this.pollMs,
+              onRoundStart: () => { this.beginSyncOp(); },
+              onRoundEnd: () => { this.endSyncOp(); },
               onRound: async (round) => {
                 this.notifyRound(round);
                 if (round.failed) {

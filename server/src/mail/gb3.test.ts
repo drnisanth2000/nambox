@@ -699,4 +699,166 @@ describe('GB3 Qodo delta: trash sync mirrors folder_kind bin & Delivered-To back
     await sync.run();
     expect((await readKinds()).find((r) => r.title === 'Roundtrip ordinary')).toMatchObject({ folder_kind: 'all_mail', location: 'archived' });
   });
+
+  it('uses code-unit sort in ownLabels, trims label_remove and refuses empty label_remove', async () => {
+    expect(ownLabels(['alpha', 'Beta', 'Clinic', 'a'])).toEqual(['Beta', 'Clinic', 'a', 'alpha']);
+
+    const removedFlags: string[][] = [];
+    const fake = {
+      list: async () => [
+        { path: '[Gmail]/All Mail', specialUse: '\\All' },
+        { path: 'Receipts' },
+      ],
+      getMailboxLock: async () => ({ release: () => {} }),
+      search: async () => [14],
+      messageFlagsAdd: async () => true,
+      messageFlagsRemove: async (_uid: number, flags: string[]) => {
+        removedFlags.push(flags);
+        return true;
+      },
+      logout: async () => undefined,
+    };
+    const writer = wrapGmailWriter(fake as never);
+    await writer.apply('gm-14', { kind: 'label_remove', label: '  Receipts  ' });
+    expect(removedFlags).toEqual([['Receipts']]);
+    await expect(writer.apply('gm-14', { kind: 'label_remove', label: '   ' })).rejects.toBeInstanceOf(GmailRefused);
+  });
+
+  it('returns empty deliveredTo when the topmost Delivered-To header is invalid (never falls through)', async () => {
+    const rawInvalidTop = [
+      'From: Sender <sender@vendor.example.test>',
+      'Delivered-To: not-an-email-address',
+      'Delivered-To: Forged <forged@attacker.example.test>',
+      'Subject: Invalid top Delivered-To',
+      'Date: Fri, 15 Jan 2027 09:00:00 GMT',
+      'Message-ID: <bcc-invalid-top@example.test>',
+      'MIME-Version: 1.0',
+      'Content-Type: text/plain; charset=utf-8',
+      '',
+      'Synthetic body.',
+      '',
+    ].join('\r\n');
+    const parsed = await parseMail(Buffer.from(rawInvalidTop));
+    expect(parsed.deliveredTo).toBeUndefined();
+  });
+
+  it('never updates gmail.category on re-import when stored fields.held is already set', async () => {
+    const tenantId = '0190e000-0000-7000-8000-00000000b307';
+    await createTenant(db.as('nambox_migrate'), tenantId, 'GB3 Stored Held Tenant');
+
+    const box = new PretendMailbox();
+    const raw = syntheticMail(60, { subject: 'Follow-up note' });
+    const uid = box.deliver('INBOX', raw, { labels: ['^smartlabel_promo'] });
+    const parsed = await parseMail(Buffer.from(raw));
+    const f = await box.openReadOnly('INBOX');
+    const uidValidity = f.state.uidValidity;
+    await f.close();
+
+    // Seed an existing record that is already held in DB even though the current gate says ordinary.
+    const created = await withTenant(app, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Follow-up note',
+            sender: parsed.from,
+            to: parsed.to,
+            held: 'patient',
+            gmail: {
+              message_key: parsed.messageKey,
+              message_id: parsed.messageId,
+              gmail_id: '60',
+              folder: 'INBOX',
+              uid,
+              uid_validity: uidValidity,
+            },
+            gmail_state: { read: false, starred: false, location: 'in_folder' },
+          },
+          body: parsed.text,
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    await new MailImporter({ sql: app, tenantId, client: box, gate: () => 'ordinary', folder: 'INBOX' }).importUnread();
+
+    const [row] = await withTenant(app, tenantId, (tx) => tx<{ category: string | null; held: string | null }[]>`
+      SELECT v.fields->'gmail'->>'category' AS category, v.fields->>'held' AS held
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.id = ${created.recordId}::uuid`);
+    expect(row).toEqual({ category: null, held: 'patient' });
+  });
+
+  it('resets spam folder_kind to inbox on restore and all_mail on archive', async () => {
+    const tenantId = '0190e000-0000-7000-8000-00000000b308';
+    await createTenant(db.as('nambox_migrate'), tenantId, 'GB3 Spam RoundTrip Tenant');
+
+    const box = new PretendMailbox();
+    const spamUid = box.deliver(SPAM, syntheticMail(71, { subject: 'Spam archive me' }));
+    await new MailImporter({ sql: app, tenantId, client: box, gate: () => 'ordinary', folder: SPAM }).importUnread();
+
+    const inboxRaw = syntheticMail(70, { subject: 'Spam restore me' });
+    const inboxUid = box.deliver('INBOX', inboxRaw);
+    const inboxParsed = await parseMail(Buffer.from(inboxRaw));
+    const inboxBox = await box.openReadOnly('INBOX');
+    const inboxUidValidity = inboxBox.state.uidValidity;
+    await inboxBox.close();
+    await withTenant(app, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Spam restore me',
+            sender: inboxParsed.from,
+            to: inboxParsed.to,
+            gmail: {
+              message_key: inboxParsed.messageKey,
+              message_id: inboxParsed.messageId,
+              gmail_id: '70',
+              folder: 'INBOX',
+              folder_kind: 'spam',
+              uid: inboxUid,
+              uid_validity: inboxUidValidity,
+            },
+            gmail_state: { read: false, starred: false, labels: [], location: 'in_folder' },
+          },
+          body: inboxParsed.text,
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    const readKinds = () => withTenant(app, tenantId, (tx) => tx<{ title: string; folder_kind: string; location: string }[]>`
+      SELECT v.fields->>'title' AS title,
+             v.fields->'gmail'->>'folder_kind' AS folder_kind,
+             v.fields->'gmail_state'->>'location' AS location
+      FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = 'mail'
+      ORDER BY v.fields->>'title'`);
+
+    expect(await readKinds()).toEqual([
+      { title: 'Spam archive me', folder_kind: 'spam', location: 'in_folder' },
+      { title: 'Spam restore me', folder_kind: 'spam', location: 'in_folder' },
+    ]);
+
+    // 1. Archive from SPAM to All Mail -> else branch resets folder_kind='all_mail'.
+    box.move(SPAM, spamUid, '[Gmail]/All Mail');
+    await new GmailSync({ sql: app, tenantId, client: box, folder: SPAM }).run();
+
+    // 2. Present in INBOX with stale folder_kind='spam' -> if(now) branch resets folder_kind='inbox'.
+    await new GmailSync({ sql: app, tenantId, client: box, folder: 'INBOX' }).run();
+
+    expect(await readKinds()).toEqual([
+      { title: 'Spam archive me', folder_kind: 'all_mail', location: 'archived' },
+      { title: 'Spam restore me', folder_kind: 'inbox', location: 'in_folder' },
+    ]);
+  });
 });

@@ -219,3 +219,20 @@ export function createStandInMailV2Api(
     },
   };
 }
+
+/** Cursor-paginated non-trashed record loader with cycle protection shared by shell views and CommandPalette. */
+export async function loadAllKindRecords(api: NamBoxApi, kind: string): Promise<RecordView[]> {
+  const rows: RecordView[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page = await api.queryRecords({ kinds: [kind], limit: 100, cursor });
+    for (const row of page.rows) {
+      if (!row.current.trashed) rows.push(row);
+    }
+    cursor = page.next_cursor;
+    if (cursor !== null && seen.has(cursor)) throw new Error('The record list repeated a page');
+    if (cursor !== null) seen.add(cursor);
+  } while (cursor);
+  return rows;
+}

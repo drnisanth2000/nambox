@@ -1,5 +1,6 @@
 // GB3 (V2-32): Gmail parity tab bar (Primary | Promotions | Bin | Spam) and mirrored label filter pills.
 // Bin and Spam stay strictly read-only until owner-approved "Restore to Inbox" or "Not Spam".
+import { useRef, type KeyboardEvent } from 'react'
 import { GMAIL_TABS, isReadOnlyMailTab, type GmailTabKey } from '../api/mailV2'
 import { Icon } from './icons'
 import css from './MailTabsBar.module.css'
@@ -19,22 +20,42 @@ export function MailTabsBar({
   onSelectTab,
   onSelectLabel,
 }: MailTabsBarProps) {
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
   const readOnly = isReadOnlyMailTab(activeTab)
   const restoreLabel = activeTab === 'bin' ? 'Restore to Inbox' : 'Not Spam'
+
+  function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>, idx: number) {
+    let nextIdx: number | null = null
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % GMAIL_TABS.length
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + GMAIL_TABS.length) % GMAIL_TABS.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = GMAIL_TABS.length - 1
+    if (nextIdx === null) return
+    e.preventDefault()
+    const target = GMAIL_TABS[nextIdx]
+    if (!target) return
+    onSelectTab(target.key)
+    tabRefs.current[nextIdx]?.focus()
+  }
 
   return (
     <div className={css.wrapper}>
       <div className={css.row}>
         <div role="tablist" aria-label="Mail tabs" className={css.tablist}>
-          {GMAIL_TABS.map((tab) => {
+          {GMAIL_TABS.map((tab, idx) => {
             const active = tab.key === activeTab
             return (
               <button
                 key={tab.key}
+                ref={(el) => { tabRefs.current[idx] = el }}
                 type="button"
                 role="tab"
+                id={`nambox-mail-tab-${tab.key}`}
                 aria-selected={active}
+                aria-controls="nambox-inbox-tabpanel"
+                tabIndex={active ? 0 : -1}
                 className={`${css.tab} ${active ? css.tabActive : ''}`}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 onClick={() => onSelectTab(tab.key)}
               >
                 <span>{tab.label}</span>

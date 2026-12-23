@@ -795,7 +795,9 @@ export class ServerApi implements NamBoxApi {
                 ? 'approved; Google Drive and the Mac helper carry it out'
                 : isHelperAction(a.action_type)
                   ? 'approved; the Mac helper carries it out'
-                  : 'approved; the mail runner carries it out' });
+                  : a.action_type === 'zoho.file_deal'
+                    ? 'approved; ready for Zoho filing'
+                    : 'approved; the mail runner carries it out' });
       }
       return after;
     });

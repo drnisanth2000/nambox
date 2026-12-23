@@ -82,6 +82,7 @@ export function Study({
   useEffect(() => {
     setBusy(false)
     setDecideError(null)
+    setLoadErrors((prev) => ({ ...prev, card: undefined }))
     if (pendingKey.current && pendingKey.current.mailId !== mailId) {
       pendingKey.current = null
     }
@@ -230,7 +231,9 @@ export function Study({
         if (nextScorecard && mountedRef.current && genRef.current.scorecard === sg) {
           setScorecard(nextScorecard)
         }
-        setBusy(false)
+        if (mountedRef.current && activeMailIdRef.current === reqMailId) {
+          setBusy(false)
+        }
         return
       }
     }

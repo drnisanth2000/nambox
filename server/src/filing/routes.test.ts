@@ -299,6 +299,21 @@ describe('Filing HTTP routes (GB5)', () => {
     });
     expect(nestedUnderFlagRes.status).toBe(422);
 
+    const nestedStringFlagRes = await app.request('/api/v1/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'nested-string-flag' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'locked.pdf',
+        attachment_hash: fakeHash,
+        target: 'mac',
+        workspace: 'Personal',
+        document_date: '2026-04-01',
+        meta: { password_protected: 'secret' },
+      }),
+    });
+    expect(nestedStringFlagRes.status).toBe(422);
+
     expect(createdProposals).toHaveLength(2);
     expect(createdProposals[0]!.state).toBe('pending');
     expect(gdrive.uploadCalls).toBe(0); // never files directly!

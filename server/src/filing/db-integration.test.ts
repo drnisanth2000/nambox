@@ -397,6 +397,13 @@ describe('GB5 Postgres constraints, helper_jobs gating & non-identifying audit r
     });
     expect(badRes.state).toBe('failed');
     expect((await store.getActionProposal(proposed.id))?.outcome).toBeNull();
+    const [badAudit] = await withTenant(appSql, tenantId, (tx) => tx<{ action: string; receipt: Record<string, unknown> | null }[]>`
+      SELECT action, receipt FROM audit_events
+       WHERE detail ->> 'action_proposal_id' = ${proposed.id}
+         AND action = 'pdf.mac_failed'
+       ORDER BY seq DESC LIMIT 1`);
+    expect(badAudit?.receipt?.has_mac_path).toBe(false);
+    expect(badAudit?.receipt?.sha256).toBeUndefined();
 
     // enqueueApprovedJob MUST re-queue the failed target=both row so it is genuinely retryable!
     const requeued = await devices.enqueueApprovedJob(proposed.id);
@@ -406,10 +413,38 @@ describe('GB5 Postgres constraints, helper_jobs gating & non-identifying audit r
     const job2 = await devices.claimNextJob(paired.device.id, ['pdf.file'], { supportsPasswordPdf: true });
     expect(job2?.id).toBe(job1!.id);
 
-    // Nested subdirectory path must be rejected for target=both!
-    const nestedRes = await devices.reportJobResult(paired.device.id, job2!.id, {
+    // Non-hex sha256 must settle cleanly as failed (no Postgres 23514), omit sha256/has_mac_path, and allow re-queue.
+    const badHexRes = await devices.reportJobResult(paired.device.id, job2!.id, {
       ok: true,
       claim_id: job2!.claim_id!,
+      receipt: {
+        saved: true,
+        unlocked: true,
+        path: 'Personal/FY2026-27/Bank Statements/2026-04-05 Statement.pdf',
+        sha256: 'not-a-hex',
+      },
+    });
+    expect(badHexRes.state).toBe('failed');
+    expect((await store.getActionProposal(proposed.id))?.outcome).toBeNull();
+    const [badHexAudit] = await withTenant(appSql, tenantId, (tx) => tx<{ action: string; content_hash: string | null; receipt: Record<string, unknown> | null }[]>`
+      SELECT action, content_hash, receipt FROM audit_events
+       WHERE detail ->> 'action_proposal_id' = ${proposed.id}
+         AND action = 'pdf.mac_failed'
+       ORDER BY seq DESC LIMIT 1`);
+    expect(badHexAudit?.content_hash).toBeNull();
+    expect(badHexAudit?.receipt?.has_mac_path).toBe(false);
+    expect(badHexAudit?.receipt?.sha256).toBeUndefined();
+
+    const requeuedAfterHex = await devices.enqueueApprovedJob(proposed.id);
+    expect(requeuedAfterHex.id).toBe(job1!.id);
+    expect(requeuedAfterHex.state).toBe('queued');
+    const job2b = await devices.claimNextJob(paired.device.id, ['pdf.file'], { supportsPasswordPdf: true });
+    expect(job2b?.id).toBe(job1!.id);
+
+    // Nested subdirectory path must be rejected for target=both!
+    const nestedRes = await devices.reportJobResult(paired.device.id, job2b!.id, {
+      ok: true,
+      claim_id: job2b!.claim_id!,
       receipt: {
         saved: true,
         unlocked: true,

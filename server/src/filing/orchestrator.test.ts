@@ -361,6 +361,42 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     ).rejects.toThrow(/hash mismatch/i);
     expect(gdrive.uploadCalls).toBe(0);
 
+    // Missing recorded Mac unlocked PDF sha256 fails closed before Drive upload.
+    const lockedNoHash = await proposeUnifiedFiling(store, {
+      mailId: 'mail-locked-no-hash',
+      attachmentName: 'locked-no-hash.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-04-01',
+      passwordProtected: true,
+      idempotencyKey: 'gb5-locked-no-hash',
+    });
+    proposals.set(lockedNoHash.id, { ...lockedNoHash, state: 'approved' });
+    await store.recordProgressEvent({
+      proposalId: lockedNoHash.id,
+      aboutRecordId: lockedNoHash.about_record_id,
+      receipt: {
+        target: 'both',
+        destinations: { gdrive: 'pending', mac: 'done' },
+        has_mac_path: true,
+      },
+      auditAction: 'pdf.mac_done',
+      auditOutcome: 'committed',
+    });
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchUnlockedPdfBytes: async () => Buffer.from(samplePdf),
+        },
+        lockedNoHash.id,
+      ),
+    ).rejects.toThrow(/Missing recorded Mac unlocked PDF SHA-256/i);
+    expect(gdrive.uploadCalls).toBe(0);
+
     // Matching unlocked bytes succeed cleanly.
     const lockedMatch = await proposeUnifiedFiling(store, {
       mailId: 'mail-locked-match',

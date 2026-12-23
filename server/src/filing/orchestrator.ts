@@ -762,7 +762,10 @@ async function runExecuteApprovedFiling(
           throw new Error('Kill switch is ON: PDF filing execution is paused.');
         }
         const actualSha256 = hashPdfBytes(bytes);
-        if (isPasswordProtected && target === 'both' && receipt.sha256) {
+        if (isPasswordProtected && target === 'both') {
+          if (!receipt.sha256 || !SHA256_HEX_RE.test(receipt.sha256)) {
+            throw new Error('Missing recorded Mac unlocked PDF SHA-256 hash before Google Drive upload.');
+          }
           if (actualSha256 !== receipt.sha256.toLowerCase()) {
             throw new Error('Unlocked PDF SHA-256 hash mismatch against recorded Mac filing receipt.');
           }

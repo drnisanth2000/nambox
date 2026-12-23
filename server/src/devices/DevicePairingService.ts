@@ -892,6 +892,7 @@ export class DevicePairingService {
       // For pdf.file, a claimed success MUST carry a verified save receipt (saved === true,
       // safe path under the approved folder, and matching 64-hex SHA-256) so an unverified
       // report can never commit the filing action or release a dependent mail.delete_forever.
+      const SHA256_HEX = /^[0-9a-f]{64}$/i;
       let effectiveOk = result.ok;
       let effectiveError = result.ok
         ? null
@@ -900,7 +901,6 @@ export class DevicePairingService {
           : 'The Mac helper could not finish this job');
 
       if (effectiveOk && claimed.action_type === 'pdf.file') {
-        const SHA256_HEX = /^[0-9a-f]{64}$/i;
         const approvedFolder = typeof claimed.params.folder === 'string' ? claimed.params.folder : '';
         const approvedHash = typeof claimed.params.attachment_hash === 'string'
           ? claimed.params.attachment_hash.trim()
@@ -969,14 +969,19 @@ export class DevicePairingService {
         const gdriveState = prevDest.gdrive === 'done' || prevDest.gdrive === 'failed'
           ? prevDest.gdrive
           : 'pending';
-        const sha256 = typeof receipt?.sha256 === 'string'
+        const prevSha256 = typeof prevReceipt.sha256 === 'string' && SHA256_HEX.test(prevReceipt.sha256)
+          ? prevReceipt.sha256.toLowerCase()
+          : undefined;
+        const sha256 = effectiveOk && typeof receipt?.sha256 === 'string' && SHA256_HEX.test(receipt.sha256)
           ? receipt.sha256.toLowerCase()
-          : (typeof prevReceipt.sha256 === 'string' ? prevReceipt.sha256 : undefined);
-        const sizeBytes = typeof receipt?.size_bytes === 'number'
+          : prevSha256;
+        const sizeBytes = effectiveOk && typeof receipt?.size_bytes === 'number'
           ? receipt.size_bytes
           : (typeof prevReceipt.size_bytes === 'number' ? prevReceipt.size_bytes : undefined);
         const hasGDriveId = prevReceipt.has_gdrive_file_id === true || typeof prevReceipt.gdrive_file_id === 'string';
-        const hasMacPath = typeof receipt?.path === 'string' && receipt.path.length > 0;
+        const hasMacPath = effectiveOk
+          ? (typeof receipt?.path === 'string' && receipt.path.length > 0)
+          : prevReceipt.has_mac_path === true;
         const progressReceipt: Record<string, unknown> = {
           target: 'both',
           destinations: {

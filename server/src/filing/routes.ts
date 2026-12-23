@@ -52,9 +52,12 @@ function containsSensitivePasswordKey(value: unknown, depth = 0): boolean {
     return value.some((item) => containsSensitivePasswordKey(item, depth + 1));
   }
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    // Allow the exact boolean metadata field `password_protected` (validated separately as boolean),
-    // while still recursing into its value so nested password keys cannot be smuggled.
-    if (k !== 'password_protected' && SENSITIVE_PASSWORD_KEY_RE.test(k)) return true;
+    // Allow the exact boolean metadata field `password_protected` (reject non-booleans at any depth).
+    if (k.toLowerCase() === 'password_protected') {
+      if (typeof v !== 'boolean') return true;
+      continue;
+    }
+    if (SENSITIVE_PASSWORD_KEY_RE.test(k)) return true;
     if (containsSensitivePasswordKey(v, depth + 1)) return true;
   }
   return false;

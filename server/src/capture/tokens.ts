@@ -2,7 +2,9 @@
 // Zero DB migrations: hashed token metadata is persisted via SecretStore (AES-256-GCM, tenant-RLS)
 // or an injectable store for tests. Plaintext tokens are NEVER stored and are returned ONCE on mint.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { Sql } from 'postgres';
 import { uuidv7 } from '../db/canonical.js';
+import { withTenant } from '../db/tenant.js';
 import type { SecretStore } from '../secrets/index.js';
 
 export const CAPTURE_TOKEN_PREFIX = 'nbcap_';
@@ -75,6 +77,8 @@ export class CaptureAuthError extends Error {
 export interface CaptureTokenStore {
   load(): Promise<StoredCaptureToken[]>;
   save(tokens: StoredCaptureToken[]): Promise<void>;
+  /** Optional atomic read-modify-write hook (used for Postgres advisory-locked transactions). */
+  mutate?<T>(fn: (tokens: StoredCaptureToken[]) => Promise<{ next: StoredCaptureToken[] | null; result: T }>): Promise<T>;
 }
 
 export class MemoryCaptureTokenStore implements CaptureTokenStore {
@@ -93,10 +97,10 @@ export class SecretStoreCaptureTokenStore implements CaptureTokenStore {
   constructor(
     private readonly secretStore: SecretStore,
     private readonly tenantId: string,
+    private readonly sql?: Sql,
   ) {}
 
-  async load(): Promise<StoredCaptureToken[]> {
-    const raw = await this.secretStore.get(this.tenantId, CAPTURE_SECRET_NAME);
+  private parse(raw: string | null): StoredCaptureToken[] {
     if (!raw) return [];
     try {
       const parsed = JSON.parse(raw) as unknown;
@@ -107,6 +111,10 @@ export class SecretStoreCaptureTokenStore implements CaptureTokenStore {
     }
   }
 
+  async load(): Promise<StoredCaptureToken[]> {
+    return this.parse(await this.secretStore.get(this.tenantId, CAPTURE_SECRET_NAME));
+  }
+
   async save(tokens: StoredCaptureToken[]): Promise<void> {
     await this.secretStore.put(
       this.tenantId,
@@ -114,6 +122,32 @@ export class SecretStoreCaptureTokenStore implements CaptureTokenStore {
       JSON.stringify(tokens),
       { id: null, kind: 'owner' },
     );
+  }
+
+  async mutate<T>(
+    fn: (tokens: StoredCaptureToken[]) => Promise<{ next: StoredCaptureToken[] | null; result: T }>,
+  ): Promise<T> {
+    if (!this.sql) {
+      const current = await this.load();
+      const { next, result } = await fn(current);
+      if (next !== null) await this.save(next);
+      return result;
+    }
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.tenantId}:${CAPTURE_SECRET_NAME}`}, 0))`;
+      const current = this.parse(await this.secretStore.get(this.tenantId, CAPTURE_SECRET_NAME, tx));
+      const { next, result } = await fn(current);
+      if (next !== null) {
+        await this.secretStore.put(
+          this.tenantId,
+          CAPTURE_SECRET_NAME,
+          JSON.stringify(next),
+          { id: null, kind: 'owner' },
+          tx,
+        );
+      }
+      return result;
+    });
   }
 }
 
@@ -177,6 +211,7 @@ export class CaptureTokenService {
   private readonly store: CaptureTokenStore;
   private readonly now: () => Date;
   private readonly baseUrl: string;
+  private mutationTail: Promise<void> = Promise.resolve();
 
   constructor(opts: CaptureTokenServiceOptions) {
     this.store = opts.store;
@@ -184,9 +219,36 @@ export class CaptureTokenService {
     this.baseUrl = opts.baseUrl ?? 'https://your-nambox-host';
   }
 
-  private toPublic(row: StoredCaptureToken, nowMs: number): PublicCaptureToken {
+  /** Serializes all read-modify-write operations (mint, revoke, verify) in-process. */
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationTail.then(fn, fn);
+    this.mutationTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async atomicMutate<T>(
+    fn: (tokens: StoredCaptureToken[]) => Promise<{ next: StoredCaptureToken[] | null; result: T }>,
+  ): Promise<T> {
+    return this.runSerialized(async () => {
+      if (this.store.mutate) {
+        return this.store.mutate(fn);
+      }
+      const current = await this.store.load();
+      const { next, result } = await fn(current);
+      if (next !== null) await this.store.save(next);
+      return result;
+    });
+  }
+
+  private isActive(row: StoredCaptureToken, nowMs: number): boolean {
     const expMs = Date.parse(row.expires_at);
-    const active = row.revoked_at === null && Number.isFinite(expMs) && expMs > nowMs;
+    return row.revoked_at === null && Number.isFinite(expMs) && expMs > nowMs;
+  }
+
+  private toPublic(row: StoredCaptureToken, nowMs: number): PublicCaptureToken {
     return {
       id: row.id,
       label: row.label,
@@ -195,7 +257,7 @@ export class CaptureTokenService {
       expires_at: row.expires_at,
       revoked_at: row.revoked_at,
       last_used_at: row.last_used_at,
-      active,
+      active: this.isActive(row, nowMs),
     };
   }
 
@@ -223,40 +285,48 @@ export class CaptureTokenService {
       );
     }
 
-    const nowDate = this.now();
-    const nowMs = nowDate.getTime();
-    const existing = await this.store.load();
-    const activeCount = existing.filter(
-      (t) => t.revoked_at === null && Date.parse(t.expires_at) > nowMs,
-    ).length;
-    if (activeCount >= MAX_CAPTURE_TOKENS_PER_TENANT) {
-      throw new CaptureAuthError(
-        409,
-        'token_limit_reached',
-        `At most ${MAX_CAPTURE_TOKENS_PER_TENANT} active capture tokens are allowed; revoke an unused token first`,
-      );
-    }
+    return this.atomicMutate(async (existing) => {
+      const nowDate = this.now();
+      const nowMs = nowDate.getTime();
+      const activeTokens = existing.filter((t) => this.isActive(t, nowMs));
+      const inactiveTokens = existing.filter((t) => !this.isActive(t, nowMs));
 
-    const plaintextToken = `${CAPTURE_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
-    const stored: StoredCaptureToken = {
-      id: uuidv7(),
-      label,
-      scope: CAPTURE_TOKEN_SCOPE,
-      token_hash: hashCaptureToken(plaintextToken),
-      created_at: nowDate.toISOString(),
-      expires_at: new Date(nowMs + ttlDays * 24 * 60 * 60 * 1000).toISOString(),
-      revoked_at: null,
-      last_used_at: null,
-    };
+      if (activeTokens.length >= MAX_CAPTURE_TOKENS_PER_TENANT) {
+        throw new CaptureAuthError(
+          409,
+          'token_limit_reached',
+          `At most ${MAX_CAPTURE_TOKENS_PER_TENANT} active capture tokens are allowed; revoke an unused token first`,
+        );
+      }
 
-    const next = [...existing, stored].slice(-MAX_CAPTURE_TOKENS_PER_TENANT * 2);
-    await this.store.save(next);
+      const plaintextToken = `${CAPTURE_TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`;
+      const stored: StoredCaptureToken = {
+        id: uuidv7(),
+        label,
+        scope: CAPTURE_TOKEN_SCOPE,
+        token_hash: hashCaptureToken(plaintextToken),
+        created_at: nowDate.toISOString(),
+        expires_at: new Date(nowMs + ttlDays * 24 * 60 * 60 * 1000).toISOString(),
+        revoked_at: null,
+        last_used_at: null,
+      };
 
-    return {
-      ...this.toPublic(stored, nowMs),
-      token: plaintextToken,
-      shortcut_setup: buildAppleShortcutSetup(this.baseUrl),
-    };
+      // Prune inactive (expired/revoked) history first so active tokens are NEVER evicted.
+      const maxHistory = MAX_CAPTURE_TOKENS_PER_TENANT * 2;
+      const nextActive = [...activeTokens, stored];
+      const remainingHistorySlots = Math.max(0, maxHistory - nextActive.length);
+      const retainedInactive = remainingHistorySlots > 0 ? inactiveTokens.slice(-remainingHistorySlots) : [];
+      const next = [...retainedInactive, ...nextActive];
+
+      return {
+        next,
+        result: {
+          ...this.toPublic(stored, nowMs),
+          token: plaintextToken,
+          shortcut_setup: buildAppleShortcutSetup(this.baseUrl),
+        },
+      };
+    });
   }
 
   async revoke(tokenId: string): Promise<{ id: string; revoked: true; revoked_at: string }> {
@@ -264,15 +334,18 @@ export class CaptureTokenService {
     if (!UUID_RE.test(cleanId)) {
       throw new CaptureAuthError(422, 'invalid_params', 'Token ID must be a valid UUID');
     }
-    const existing = await this.store.load();
-    const idx = existing.findIndex((t) => t.id.toLowerCase() === cleanId.toLowerCase());
-    if (idx === -1) {
-      throw new CaptureAuthError(404, 'not_found', 'Capture token not found');
-    }
-    const revokedAt = existing[idx]!.revoked_at ?? this.now().toISOString();
-    existing[idx] = { ...existing[idx]!, revoked_at: revokedAt };
-    await this.store.save(existing);
-    return { id: existing[idx]!.id, revoked: true, revoked_at: revokedAt };
+    return this.atomicMutate(async (existing) => {
+      const idx = existing.findIndex((t) => t.id.toLowerCase() === cleanId.toLowerCase());
+      if (idx === -1) {
+        throw new CaptureAuthError(404, 'not_found', 'Capture token not found');
+      }
+      const revokedAt = existing[idx]!.revoked_at ?? this.now().toISOString();
+      const next = existing.map((t, i) => (i === idx ? { ...t, revoked_at: revokedAt } : t));
+      return {
+        next,
+        result: { id: existing[idx]!.id, revoked: true, revoked_at: revokedAt },
+      };
+    });
   }
 
   async verify(rawToken: string | null): Promise<PublicCaptureToken | null> {
@@ -280,27 +353,24 @@ export class CaptureTokenService {
       return null;
     }
     const incomingHash = hashCaptureToken(rawToken);
-    const nowDate = this.now();
-    const nowMs = nowDate.getTime();
-    const existing = await this.store.load();
-
-    let matchedIdx = -1;
-    for (let i = 0; i < existing.length; i += 1) {
-      if (constantTimeHashEquals(incomingHash, existing[i]!.token_hash)) {
-        matchedIdx = i;
+    return this.atomicMutate(async (existing) => {
+      const nowDate = this.now();
+      const nowMs = nowDate.getTime();
+      let matchedIdx = -1;
+      for (let i = 0; i < existing.length; i += 1) {
+        if (constantTimeHashEquals(incomingHash, existing[i]!.token_hash)) {
+          matchedIdx = i;
+        }
       }
-    }
-    if (matchedIdx === -1) return null;
+      if (matchedIdx === -1) return { next: null, result: null };
 
-    const matched = existing[matchedIdx]!;
-    if (matched.scope !== CAPTURE_TOKEN_SCOPE) return null;
-    if (matched.revoked_at !== null) return null;
-    const expMs = Date.parse(matched.expires_at);
-    if (!Number.isFinite(expMs) || expMs <= nowMs) return null;
+      const matched = existing[matchedIdx]!;
+      if (matched.scope !== CAPTURE_TOKEN_SCOPE) return { next: null, result: null };
+      if (!this.isActive(matched, nowMs)) return { next: null, result: null };
 
-    const updated: StoredCaptureToken = { ...matched, last_used_at: nowDate.toISOString() };
-    existing[matchedIdx] = updated;
-    await this.store.save(existing);
-    return this.toPublic(updated, nowMs);
+      const updated: StoredCaptureToken = { ...matched, last_used_at: nowDate.toISOString() };
+      const next = existing.map((t, i) => (i === matchedIdx ? updated : t));
+      return { next, result: this.toPublic(updated, nowMs) };
+    });
   }
 }

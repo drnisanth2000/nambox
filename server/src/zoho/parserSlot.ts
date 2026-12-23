@@ -200,6 +200,7 @@ export async function runZohoParserSlot(
     );
 
     if (child.stdin) {
+      child.stdin.on('error', () => {});
       child.stdin.end(payload, 'utf8');
     }
   });

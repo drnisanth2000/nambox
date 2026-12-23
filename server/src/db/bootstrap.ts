@@ -15,10 +15,11 @@ import type { FacetDef, FacetType, Registry } from '../../../web/src/api/contrac
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-function coreMailFacet(
+function coreFacet(
   key: string,
   label: string,
   type: FacetType,
+  appliesTo: string[],
   cardinality: 'one' | 'many' = 'one',
 ): FacetDef {
   return {
@@ -28,31 +29,68 @@ function coreMailFacet(
     cardinality,
     required: false,
     sensitivity: 'normal',
-    applies_to: ['mail'],
+    applies_to: appliesTo,
     origin: 'core',
     retired_at: null,
     ...(type === 'multi_select' || type === 'select' ? { options: [] } : {}),
   };
 }
 
+function coreMailFacet(
+  key: string,
+  label: string,
+  type: FacetType,
+  cardinality: 'one' | 'many' = 'one',
+): FacetDef {
+  return coreFacet(key, label, type, ['mail'], cardinality);
+}
+
 /**
- * Initial canonical registry seeded during bootstrap, including core + GB8 V2-18..V2-22 mail facets.
+ * Initial canonical registry seeded during bootstrap, including core + GB8 mail facets
+ * and GB10 Quick Capture (`note`) & Zoho 4-Stage Deal (`deal`) kinds/facets.
  */
 export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
-  kinds: [{ key: 'mail', label: 'Mail' }],
+  kinds: [
+    { key: 'mail', label: 'Mail' },
+    { key: 'note', label: 'Note' },
+    { key: 'deal', label: 'Deal' },
+  ],
   facets: [
-    coreMailFacet('workspace_tags', 'Workspaces', 'multi_select', 'many'),
-    coreMailFacet('workspaces', 'Canonical Workspaces', 'text', 'many'),
-    coreMailFacet('tags', 'Tags', 'text', 'many'),
-    coreMailFacet('record_kind', 'Record Kind', 'text'),
-    coreMailFacet('source_channel', 'Source Channel', 'text'),
-    coreMailFacet('source_date', 'Source Date', 'date'),
-    coreMailFacet('retention_mode', 'Retention Mode', 'text'),
+    coreFacet('workspace_tags', 'Workspaces', 'multi_select', ['mail', 'note', 'deal'], 'many'),
+    coreFacet('workspaces', 'Canonical Workspaces', 'text', ['mail', 'note', 'deal'], 'many'),
+    coreFacet('tags', 'Tags', 'text', ['mail', 'note', 'deal'], 'many'),
+    coreFacet('title', 'Title', 'text', ['mail', 'note', 'deal']),
+    coreFacet('record_kind', 'Record Kind', 'text', ['mail', 'note', 'deal']),
+    coreFacet('source_channel', 'Source Channel', 'text', ['mail', 'note', 'deal']),
+    coreFacet('occurred_at', 'Occurred At', 'datetime', ['mail', 'note', 'deal']),
+    coreFacet('source_date', 'Source Date', 'date', ['mail', 'note', 'deal']),
+    coreFacet('retention_mode', 'Retention Mode', 'text', ['mail', 'note', 'deal']),
     coreMailFacet('retention_choice', 'Retention Choice', 'text'),
     coreMailFacet('kept_summary', 'Kept Summary', 'text'),
-    coreMailFacet('waiting_on', 'Waiting On', 'text'),
-    coreMailFacet('due_at', 'Due At', 'datetime'),
-    coreMailFacet('completed_at', 'Completed At', 'datetime'),
+    coreFacet('waiting_on', 'Waiting On', 'text', ['mail', 'note', 'deal']),
+    coreFacet('due_at', 'Due At', 'datetime', ['mail', 'note', 'deal']),
+    coreFacet('completed_at', 'Completed At', 'datetime', ['mail', 'note', 'deal']),
+    // Quick Capture (`note`, V2-37)
+    coreFacet('inbox_state', 'Inbox State', 'text', ['note']),
+    coreFacet('url', 'Link', 'url', ['note']),
+    coreFacet('media_types', 'Media Types', 'text', ['mail', 'note', 'deal'], 'many'),
+    coreFacet('capture_token_id', 'Capture Token ID', 'text', ['note']),
+    // Zoho 4-Stage Reseller Deals (`deal`, V2-27)
+    coreFacet('customer_name', 'Customer Name', 'text', ['deal']),
+    coreFacet('deal_stage', 'Deal Stage', 'text', ['deal']),
+    coreFacet('currency', 'Currency', 'text', ['deal']),
+    coreFacet('sale_amount_paise', 'Sale Amount (Paise)', 'number', ['deal']),
+    coreFacet('vendor_cost_paise', 'Vendor Cost (Paise)', 'number', ['deal']),
+    coreFacet('gst_fees_paise', 'GST & Fees (Paise)', 'number', ['deal']),
+    coreFacet('net_margin_paise', 'Net Margin (Paise)', 'number', ['deal']),
+    coreFacet('margin_percent_bps', 'Margin (bps)', 'number', ['deal']),
+    coreFacet('invoice_number', 'Invoice Number', 'text', ['deal']),
+    coreFacet('po_number', 'PO Number', 'text', ['deal']),
+    coreFacet('phone_context_note', 'Phone Context Note', 'text', ['deal']),
+    coreFacet('needs_phone_context', 'Needs Phone Context', 'bool', ['deal']),
+    coreFacet('phone_context_prompt', 'Phone Context Prompt', 'text', ['deal']),
+    coreFacet('zoho_filing_proposal_id', 'Zoho Filing Proposal ID', 'text', ['deal']),
+    coreFacet('zoho_filing_state', 'Zoho Filing State', 'text', ['deal']),
     // Personal UPI (V2-21)
     coreMailFacet('upi_merchant', 'UPI Merchant', 'text'),
     coreMailFacet('upi_amount_inr', 'UPI Amount (INR)', 'number'),
@@ -105,13 +143,14 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
 };
 
 /**
- * Idempotently merges any missing default kinds/facets from DEFAULT_BOOTSTRAP_REGISTRY into an
- * existing tenant registry. Strictly additive: never overwrites existing facets or owner-customized options.
+ * Idempotently merges any missing default kinds/facets (and new applies_to kinds on existing facets)
+ * from DEFAULT_BOOTSTRAP_REGISTRY into an existing tenant registry. Strictly additive: never
+ * overwrites existing facet types or owner-customized options.
  */
 export function mergeDefaultRegistryFacets(existing: Registry): { registry: Registry; changed: boolean } {
   const next: Registry = {
     kinds: [...(existing.kinds ?? [])],
-    facets: [...(existing.facets ?? [])],
+    facets: (existing.facets ?? []).map((f) => ({ ...f, applies_to: [...(f.applies_to ?? [])] })),
     packs: [...(existing.packs ?? [])],
   };
   let changed = false;
@@ -125,12 +164,21 @@ export function mergeDefaultRegistryFacets(existing: Registry): { registry: Regi
     }
   }
 
-  const existingFacets = new Set(next.facets.map((f) => f.key));
+  const facetByKey = new Map(next.facets.map((f) => [f.key, f]));
   for (const facet of DEFAULT_BOOTSTRAP_REGISTRY.facets) {
-    if (!existingFacets.has(facet.key)) {
-      next.facets.push(facet);
-      existingFacets.add(facet.key);
+    const current = facetByKey.get(facet.key);
+    if (!current) {
+      const added = { ...facet, applies_to: [...facet.applies_to] };
+      next.facets.push(added);
+      facetByKey.set(facet.key, added);
       changed = true;
+    } else {
+      for (const k of facet.applies_to) {
+        if (!current.applies_to.includes(k)) {
+          current.applies_to.push(k);
+          changed = true;
+        }
+      }
     }
   }
 

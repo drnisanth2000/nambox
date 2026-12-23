@@ -143,7 +143,15 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
       parsed as Record<string, unknown>,
       authKind === 'bearer' ? 'iphone_shortcut' : 'web_modal',
     );
-    const idempotencyKey = c.req.header('idempotency-key')?.trim() || null;
+    const rawIdemKey = c.req.header('idempotency-key');
+    let idempotencyKey: string | null = null;
+    if (rawIdemKey !== undefined && rawIdemKey !== '') {
+      const trimmedKey = rawIdemKey.trim();
+      if (!/^[\x21-\x7e]{1,255}$/.test(trimmedKey)) {
+        throw new ApiError(422, 'invalid_params', 'Idempotency-Key must be 1–255 printable ASCII characters');
+      }
+      idempotencyKey = trimmedKey;
+    }
 
     const receipt = await persistence.createCaptureRecord({
       input,

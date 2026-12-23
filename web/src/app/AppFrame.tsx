@@ -657,6 +657,10 @@ function AuthenticatedShell({
         emailProps={{
           ...(matchWorkspaceRoute(route) ? { initialWorkspace: matchWorkspaceRoute(route)! } : {}),
         }}
+        captureProps={{
+          ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => w.label) } : {}),
+          ...(matchWorkspaceRoute(route) ? { initialWorkspace: matchWorkspaceRoute(route)! } : {}),
+        }}
       />
     </div>
   )

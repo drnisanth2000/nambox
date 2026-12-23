@@ -293,7 +293,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       clearCaptureLimiterOnShutdown = () => captureLimiter.clear();
       appOpts.capture = {
         tokens: new CaptureTokenService({
-          store: new SecretStoreCaptureTokenStore(secrets, tenantId),
+          store: new SecretStoreCaptureTokenStore(secrets, tenantId, sql),
           baseUrl: expectedOrigin,
         }),
         persistence: createDbCapturePersistence(sql, tenantId),

@@ -587,6 +587,25 @@ export function ActionParams({
       rows.push({ label: 'Destination', value: 'Opens in your Agent project for Zoho import' })
       break
     }
+    case 'zoho.file_deal': {
+      const formatInr = (paise: unknown): string => {
+        if (typeof paise !== 'number' || !Number.isFinite(paise)) return '—'
+        const sign = paise < 0 ? '-' : ''
+        const abs = Math.abs(Math.round(paise))
+        const rupees = Math.floor(abs / 100)
+        const rem = abs % 100
+        return `${sign}₹${rupees.toLocaleString('en-IN')}.${String(rem).padStart(2, '0')}`
+      }
+      rows.push({ label: 'Customer', value: str(p.customer_name) })
+      rows.push({ label: 'Sale amount', value: formatInr(p.sale_amount_paise) })
+      rows.push({ label: 'Vendor cost', value: formatInr(p.vendor_cost_paise) })
+      rows.push({ label: 'GST & fees', value: formatInr(p.gst_fees_paise) })
+      rows.push({ label: 'Net margin', value: formatInr(p.net_margin_paise) })
+      if (str(p.invoice_number)) rows.push({ label: 'Invoice', value: str(p.invoice_number) })
+      if (str(p.po_number)) rows.push({ label: 'PO', value: str(p.po_number) })
+      if (str(p.phone_context_note)) rows.push({ label: 'Phone context', value: str(p.phone_context_note) })
+      break
+    }
     case 'browser.open': {
       rows.push({ label: 'Link', value: str(p.url) })
       break

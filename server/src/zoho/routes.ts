@@ -7,6 +7,7 @@ import { ApiError } from '../../../web/src/api/errors.js';
 import {
   assertApprovedZohoProposal,
   assertValidStageTransition,
+  cleanOptionalText,
   computeDealMargin,
   createMemoryZohoDealStore,
   DEAL_STAGES,
@@ -20,6 +21,9 @@ import {
   runZohoParserSlot,
   type ZohoParserSlotConfig,
 } from './parserSlot.js';
+
+export const MAX_ZOHO_PARSER_SUBJECT_CHARS = 1_000;
+export const MAX_ZOHO_PARSER_BODY_BYTES = 65_536; // 64 KiB
 
 export interface ZohoRouteDeps {
   store?: ZohoDealStore;
@@ -65,6 +69,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
                   action_type: found.action_type,
                   state: found.state,
                   about_record_id: found.about_record_id,
+                  params: found.params,
                 }
               : null;
           },
@@ -73,8 +78,21 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
   );
 
   api.get('/zoho/deals', async (c) => {
-    const deals = await store.listDeals();
-    return c.json({ deals, stages: DEAL_STAGES });
+    const rawLimit = c.req.query('limit');
+    const rawOffset = c.req.query('offset');
+    const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
+    const offset = rawOffset !== undefined ? Number(rawOffset) : undefined;
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
+      throw new ApiError(422, 'invalid_params', 'limit must be an integer between 1 and 100');
+    }
+    if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
+      throw new ApiError(422, 'invalid_params', 'offset must be a non-negative integer');
+    }
+    const page = await store.listDeals({
+      ...(limit !== undefined ? { limit } : {}),
+      ...(offset !== undefined ? { offset } : {}),
+    });
+    return c.json({ deals: page.deals, has_more: page.has_more, stages: DEAL_STAGES });
   });
 
   api.post('/zoho/deals', async (c) => {
@@ -120,23 +138,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
       const targetStage = body.target_stage as DealStage;
       assertValidStageTransition(existing.stage, targetStage);
 
-      let approvedProposalId = existing.zoho_filing_proposal_id;
-      let filingState = existing.zoho_filing_state;
-      let completedAt = existing.completed_at;
-
-      if (targetStage === 'approved_zoho_filing') {
-        approvedProposalId = await assertApprovedZohoProposal({
-          dealRecordId: existing.record_id,
-          proposalId: typeof body.approved_action_proposal_id === 'string'
-            ? body.approved_action_proposal_id
-            : existing.zoho_filing_proposal_id ?? undefined,
-          verifier,
-        });
-        filingState = 'approved_filed';
-        completedAt = now().toISOString();
-      }
-
-      const margin = computeDealMargin({
+      const nextMargin = computeDealMargin({
         sale_amount_paise: body.sale_amount_paise !== undefined
           ? (body.sale_amount_paise as number)
           : existing.margin.sale_amount_paise,
@@ -149,19 +151,55 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
       });
 
       const nextInvoice = body.invoice_number !== undefined
-        ? (typeof body.invoice_number === 'string' && body.invoice_number.trim() ? body.invoice_number.trim() : null)
+        ? cleanOptionalText(body.invoice_number, 80)
         : existing.invoice_number;
       const nextPo = body.po_number !== undefined
-        ? (typeof body.po_number === 'string' && body.po_number.trim() ? body.po_number.trim() : null)
+        ? cleanOptionalText(body.po_number, 80)
         : existing.po_number;
       const nextPhoneNote = body.phone_context_note !== undefined
-        ? (typeof body.phone_context_note === 'string' && body.phone_context_note.trim() ? body.phone_context_note.trim() : null)
+        ? cleanOptionalText(body.phone_context_note, 500)
         : existing.phone_context_note;
-      const nextNotes = typeof body.notes === 'string' ? body.notes : existing.notes;
+      const nextNotes = body.notes !== undefined
+        ? (cleanOptionalText(body.notes, 4_000) ?? '')
+        : existing.notes;
+
+      let approvedProposalId = existing.zoho_filing_proposal_id;
+      let filingState = existing.zoho_filing_state;
+      let completedAt = existing.completed_at;
+
+      if (targetStage === 'approved_zoho_filing') {
+        if (
+          nextMargin.sale_amount_paise !== existing.margin.sale_amount_paise
+          || nextMargin.vendor_cost_paise !== existing.margin.vendor_cost_paise
+          || nextMargin.gst_fees_paise !== existing.margin.gst_fees_paise
+          || nextInvoice !== existing.invoice_number
+          || nextPo !== existing.po_number
+        ) {
+          throw new ZohoDealError(
+            409,
+            'approval_mismatch',
+            'Cannot alter financial amounts or invoice/PO fields while finalizing approved Zoho filing; create a new proposal',
+          );
+        }
+        approvedProposalId = await assertApprovedZohoProposal({
+          dealRecordId: existing.record_id,
+          expectedDeal: {
+            margin: nextMargin,
+            invoice_number: nextInvoice,
+            po_number: nextPo,
+          },
+          proposalId: typeof body.approved_action_proposal_id === 'string'
+            ? body.approved_action_proposal_id
+            : existing.zoho_filing_proposal_id ?? undefined,
+          verifier,
+        });
+        filingState = 'approved_filed';
+        completedAt = now().toISOString();
+      }
 
       const updated = await store.updateDeal(existing.record_id, existing.version_id, {
         stage: targetStage,
-        margin,
+        margin: nextMargin,
         invoice_number: nextInvoice,
         po_number: nextPo,
         phone_context_note: nextPhoneNote,
@@ -231,6 +269,12 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
     const textBody = typeof body.body === 'string' ? body.body : '';
     if (!subject.trim() && !textBody.trim()) {
       throw new ApiError(422, 'invalid_params', 'At least one of subject or body is required');
+    }
+    if (subject.length > MAX_ZOHO_PARSER_SUBJECT_CHARS) {
+      throw new ApiError(422, 'invalid_params', `subject must be ${MAX_ZOHO_PARSER_SUBJECT_CHARS} characters or fewer`);
+    }
+    if (Buffer.byteLength(textBody, 'utf8') > MAX_ZOHO_PARSER_BODY_BYTES) {
+      throw new ApiError(422, 'invalid_params', 'body must be 64 KiB or smaller');
     }
     const result = await runZohoParserSlot(
       {

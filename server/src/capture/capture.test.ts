@@ -299,5 +299,138 @@ describe('GB10 Quick Capture + Scoped Bearer Tokens', () => {
     expect(ok.status).toBe(201);
     const body = (await ok.json()) as { source_channel: string };
     expect(body.source_channel).toBe('web_modal');
+
+    // Invalid Idempotency-Key (>255 chars or contains spaces/control chars) -> 422
+    const badIdem = await app.request('/api/v1/capture', {
+      method: 'POST',
+      headers: {
+        Cookie: 'nambox_session=owner-cookie-token',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'bad key with spaces',
+      },
+      body: JSON.stringify({ text: 'Bad idem key' }),
+    });
+    expect(badIdem.status).toBe(422);
+
+    const longIdem = await app.request('/api/v1/capture', {
+      method: 'POST',
+      headers: {
+        Cookie: 'nambox_session=owner-cookie-token',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'k'.repeat(256),
+      },
+      body: JSON.stringify({ text: 'Overlong idem key' }),
+    });
+    expect(longIdem.status).toBe(422);
+  });
+
+  it('serializes concurrent verify() + revoke() without losing revocation and retains active tokens past 100+ revocations', async () => {
+    const fixedNow = new Date('2026-12-23T17:00:00.000Z');
+    const baseStore = new MemoryCaptureTokenStore();
+    // Add a tiny async delay on load/save to expose any unsynchronized read-modify-write race
+    const slowStore = {
+      async load() {
+        await new Promise((r) => setTimeout(r, 2));
+        return baseStore.load();
+      },
+      async save(tokens: Awaited<ReturnType<MemoryCaptureTokenStore['load']>>) {
+        await new Promise((r) => setTimeout(r, 2));
+        return baseStore.save(tokens);
+      },
+    };
+    const svc = new CaptureTokenService({ store: slowStore, now: () => fixedNow });
+    const activeKeeper = await svc.mint({ label: 'Long-Lived iPhone' });
+    const raceTarget = await svc.mint({ label: 'Race Target' });
+
+    // Fire verify() and revoke() concurrently; serialization guarantees revocation persists
+    await Promise.all([svc.verify(raceTarget.token), svc.revoke(raceTarget.id)]);
+    expect(await svc.verify(raceTarget.token)).toBeNull();
+
+    // Mint and revoke 105 throwaway tokens: activeKeeper must NEVER be evicted!
+    const fastSvc = new CaptureTokenService({ store: baseStore, now: () => fixedNow });
+    for (let i = 0; i < 105; i += 1) {
+      const tmp = await fastSvc.mint({ label: `Disposable #${i}` });
+      await fastSvc.revoke(tmp.id);
+    }
+    const stillValid = await fastSvc.verify(activeKeeper.token);
+    expect(stillValid?.id).toBe(activeKeeper.id);
+  });
+
+  it('deduplicates concurrent POST /api/v1/capture requests sharing the same Idempotency-Key', async () => {
+    const fixedNow = new Date('2026-12-23T17:30:00.000Z');
+    const persistence = createMemoryCapturePersistence();
+    const { auth } = makeAuthHarness();
+    const app = createApp({ auth, capture: { persistence, now: () => fixedNow } });
+
+    const reqInit: RequestInit = {
+      method: 'POST',
+      headers: {
+        Cookie: 'nambox_session=owner-cookie-token',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'concurrent-key-4471',
+      },
+      body: JSON.stringify({ text: 'Concurrent capture test' }),
+    };
+
+    const [r1, r2, r3] = await Promise.all([
+      app.request('/api/v1/capture', reqInit),
+      app.request('/api/v1/capture', reqInit),
+      app.request('/api/v1/capture', reqInit),
+    ]);
+    const bodies = (await Promise.all([r1.json(), r2.json(), r3.json()])) as Array<{ record_id: string }>;
+    expect(new Set(bodies.map((b) => b.record_id)).size).toBe(1);
+    expect(persistence.records).toHaveLength(1);
+  });
+
+  it('registers note and deal kinds in DEFAULT_BOOTSTRAP_REGISTRY and serves .webmanifest with application/manifest+json', async () => {
+    const { DEFAULT_BOOTSTRAP_REGISTRY, mergeDefaultRegistryFacets } = await import('../db/bootstrap.js');
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+
+    // Existing mail-only registry upgrades cleanly & idempotently
+    const legacy = {
+      kinds: [{ key: 'mail', label: 'Mail' }],
+      facets: [
+        {
+          key: 'tags',
+          label: 'Tags',
+          type: 'text' as const,
+          cardinality: 'many' as const,
+          required: false,
+          sensitivity: 'normal' as const,
+          applies_to: ['mail'],
+          origin: 'core' as const,
+          retired_at: null,
+        },
+      ],
+      packs: [],
+    };
+    const merged = mergeDefaultRegistryFacets(legacy);
+    expect(merged.changed).toBe(true);
+    expect(merged.registry.kinds.map((k) => k.key)).toEqual(expect.arrayContaining(['mail', 'note', 'deal']));
+    expect(merged.registry.facets.find((f) => f.key === 'tags')?.applies_to).toEqual(
+      expect.arrayContaining(['mail', 'note', 'deal']),
+    );
+    expect(mergeDefaultRegistryFacets(merged.registry).changed).toBe(false);
+    expect(DEFAULT_BOOTSTRAP_REGISTRY.kinds.map((k) => k.key)).toEqual(
+      expect.arrayContaining(['mail', 'note', 'deal']),
+    );
+
+    // Static client serves .webmanifest with application/manifest+json; charset=utf-8
+    const tmpDir = mkdtempSync(join(tmpdir(), 'nambox-manifest-test-'));
+    try {
+      writeFileSync(join(tmpDir, 'index.html'), '<!doctype html><title>NamBox</title>');
+      writeFileSync(join(tmpDir, 'manifest.webmanifest'), JSON.stringify({ name: 'NamBox', display: 'standalone' }));
+      const app = createApp({ staticDir: tmpDir });
+      const res = await app.request('/manifest.webmanifest');
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/manifest+json; charset=utf-8');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

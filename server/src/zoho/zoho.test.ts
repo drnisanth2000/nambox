@@ -101,7 +101,15 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
     const verifier: ZohoApprovalVerifier = {
       async getActionProposal(proposalId) {
         const p = proposals.get(proposalId);
-        return p ? { id: p.id, action_type: p.action_type, state: p.state, about_record_id: p.about_record_id } : null;
+        return p
+          ? {
+              id: p.id,
+              action_type: p.action_type,
+              state: p.state,
+              about_record_id: p.about_record_id,
+              params: p.params,
+            }
+          : null;
       },
     };
 
@@ -307,5 +315,237 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
       body: JSON.stringify({ subject: 'Order 4471', body: 'Customer: Apex Diagnostics' }),
     });
     expect(res.status).toBe(503);
+
+    // Oversized subject (>1000 chars) or body (>64 KiB) returns 422
+    const bigSubj = await app.request('/api/v1/zoho/parser/run', {
+      method: 'POST',
+      headers: { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subject: 'x'.repeat(1_001), body: 'ok' }),
+    });
+    expect(bigSubj.status).toBe(422);
+
+    const bigBody = await app.request('/api/v1/zoho/parser/run', {
+      method: 'POST',
+      headers: { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subject: 'ok', body: 'b'.repeat(65_537) }),
+    });
+    expect(bigBody.status).toBe(422);
+  });
+
+  it('handles immediate-exit parser worker with 256 KiB stdin without EPIPE crash', async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'nambox-epipe-test-'));
+    const immediateExitScript = join(tmpDir, 'exit_now.py');
+    writeFileSync(immediateExitScript, 'import sys\nsys.exit(1)\n');
+    try {
+      const result = await runZohoParserSlot(
+        { subject: 'Large payload', body: 'x'.repeat(256 * 1024) },
+        { parserCmd: immediateExitScript },
+      );
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe('parser_exec_failed');
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks Zoho filing bypass, post-approval tampering, invalid checkActionParams, preserves workspace, validates /advance text, and paginates listDeals', async () => {
+    const { checkActionParams } = await import('../../../web/src/api/core/actions.js');
+
+    // checkActionParams rejects non-UUID deal_record_id and mismatched net_margin_paise
+    expect(() =>
+      checkActionParams('zoho.file_deal', {
+        deal_record_id: 'not-a-uuid',
+        customer_name: 'Apex Diagnostics',
+        sale_amount_paise: 1_000_000,
+        vendor_cost_paise: 700_000,
+        gst_fees_paise: 50_000,
+        net_margin_paise: 250_000,
+        currency: 'INR',
+      }),
+    ).toThrow();
+
+    expect(() =>
+      checkActionParams('zoho.file_deal', {
+        deal_record_id: '01950000-0000-7000-8000-000000000447',
+        customer_name: 'Apex Diagnostics',
+        sale_amount_paise: 1_000_000,
+        vendor_cost_paise: 700_000,
+        gst_fees_paise: 50_000,
+        net_margin_paise: 999_999,
+        currency: 'INR',
+      }),
+    ).toThrow(/net_margin_paise/);
+
+    const fixedNow = new Date('2026-12-23T18:00:00.000Z');
+    const store = createMemoryZohoDealStore();
+    const proposals = new Map<string, ActionProposal>();
+    const fakeRecords = {
+      async createActionProposal(
+        actionType: ActionType,
+        params: Record<string, unknown>,
+        rationale: string,
+        aboutRecordId: string | null,
+      ): Promise<ActionProposal> {
+        const id = `01950000-0000-7000-8000-00000000020${proposals.size + 1}`;
+        const prop: ActionProposal = {
+          id,
+          action_type: actionType,
+          params,
+          action_hash: 'b'.repeat(64),
+          state: 'pending',
+          origin: 'owner',
+          on_behalf_of: null,
+          rationale,
+          expires_at: '2026-12-30T18:00:00.000Z',
+          about_record_id: aboutRecordId,
+          created_at: fixedNow.toISOString(),
+          decided_at: null,
+          outcome: null,
+          receipt: null,
+          owner_note: null,
+        };
+        proposals.set(id, prop);
+        return prop;
+      },
+      async listActionProposals() {
+        return [...proposals.values()];
+      },
+    };
+    const verifier: ZohoApprovalVerifier = {
+      async getActionProposal(proposalId) {
+        const p = proposals.get(proposalId);
+        return p
+          ? { id: p.id, action_type: p.action_type, state: p.state, about_record_id: p.about_record_id, params: p.params }
+          : null;
+      },
+    };
+
+    const app = createApp({
+      zoho: { store, records: fakeRecords as never, approvalVerifier: verifier, now: () => fixedNow },
+    });
+    const headers = { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' };
+
+    // Create deal in custom workspace 'Clinic'
+    const c1 = await app.request('/api/v1/zoho/deals', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        customer_name: 'Clinic Partner',
+        workspace: 'Clinic',
+        sale_amount_paise: 1_000_000,
+        invoice_number: 'INV-7001',
+      }),
+    });
+    const deal = (await c1.json()) as { record_id: string; workspace: string };
+    expect(deal.workspace).toBe('Clinic');
+
+    // Invalid / oversized text fields on /advance return 422
+    const badText = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'vendor_purchase', invoice_number: 'I'.repeat(81) }),
+    });
+    expect(badText.status).toBe(422);
+
+    const nonStringNotes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'vendor_purchase', notes: 12345 }),
+    });
+    expect(nonStringNotes.status).toBe(422);
+
+    // Advance to vendor_purchase & cost_receipt -> workspace stays 'Clinic'
+    const s2 = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'vendor_purchase', vendor_cost_paise: 700_000 }),
+    });
+    expect(((await s2.json()) as { workspace: string }).workspace).toBe('Clinic');
+
+    const s3 = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'cost_receipt', gst_fees_paise: 50_000 }),
+    });
+    expect(((await s3.json()) as { workspace: string }).workspace).toBe('Clinic');
+
+    // Propose & approve
+    const propRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    const { action_proposal } = (await propRes.json()) as { action_proposal: ActionProposal };
+
+    // 1. Approved proposal with about_record_id: null MUST fail closed (409)
+    proposals.set(action_proposal.id, { ...action_proposal, state: 'approved', about_record_id: null });
+    const nullAbout = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'approved_zoho_filing', approved_action_proposal_id: action_proposal.id }),
+    });
+    expect(nullAbout.status).toBe(409);
+
+    // 2. Approved proposal with mismatched params.sale_amount_paise MUST fail closed (409)
+    proposals.set(action_proposal.id, {
+      ...action_proposal,
+      state: 'approved',
+      about_record_id: deal.record_id,
+      params: { ...action_proposal.params, sale_amount_paise: 999_999 },
+    });
+    const diverged = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'approved_zoho_filing', approved_action_proposal_id: action_proposal.id }),
+    });
+    expect(diverged.status).toBe(409);
+
+    // 3. Valid approved proposal, but attacker tries to tamper with sale_amount_paise in /advance body -> 409!
+    proposals.set(action_proposal.id, { ...action_proposal, state: 'approved', about_record_id: deal.record_id });
+    const tamper = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        target_stage: 'approved_zoho_filing',
+        approved_action_proposal_id: action_proposal.id,
+        sale_amount_paise: 2_500_000,
+      }),
+    });
+    expect(tamper.status).toBe(409);
+
+    // 4. Clean advance without tampering succeeds & preserves workspace 'Clinic'
+    const cleanFinal = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ target_stage: 'approved_zoho_filing', approved_action_proposal_id: action_proposal.id }),
+    });
+    expect(cleanFinal.status).toBe(200);
+    expect(((await cleanFinal.json()) as { workspace: string }).workspace).toBe('Clinic');
+
+    // Pagination check on GET /api/v1/zoho/deals
+    await app.request('/api/v1/zoho/deals', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ customer_name: 'Second Customer', sale_amount_paise: 500_000 }),
+    });
+    const page1 = (await (await app.request('/api/v1/zoho/deals?limit=1&offset=0')).json()) as {
+      deals: unknown[];
+      has_more: boolean;
+    };
+    expect(page1.deals).toHaveLength(1);
+    expect(page1.has_more).toBe(true);
+
+    const page2 = (await (await app.request('/api/v1/zoho/deals?limit=1&offset=1')).json()) as {
+      deals: unknown[];
+      has_more: boolean;
+    };
+    expect(page2.deals).toHaveLength(1);
+    expect(page2.has_more).toBe(false);
   });
 });

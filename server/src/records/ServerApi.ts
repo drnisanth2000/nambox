@@ -941,6 +941,10 @@ export class ServerApi implements NamBoxApi {
           return;
         }
       }
+    } else if (a.action_type === 'zoho.file_deal') {
+      // V2-27: Zoho filing is carried out explicitly after approval via /api/v1/zoho/deals/:id/advance;
+      // leave outcome = null here instead of fabricating a synthetic 'committed' receipt.
+      return;
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';
@@ -1357,7 +1361,9 @@ export class ServerApi implements NamBoxApi {
     return this.tx(async (tx) => {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
-          (SELECT count(*)::int FROM v_current_records WHERE kind = 'mail' AND deleted_at IS NULL AND NOT trashed) AS inbox,
+          (SELECT count(*)::int FROM v_current_records
+            WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture'))
+              AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
           (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;
       return row ?? { inbox: 0, pending_proposals: 0, pending_actions: 0 };

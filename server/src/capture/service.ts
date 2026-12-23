@@ -178,6 +178,7 @@ export function createDbCapturePersistence(sql: Sql, tenantId: string): CaptureP
       const nowIso = now.toISOString();
       return withTenant(sql, tenantId, async (tx) => {
         if (idempotencyKey) {
+          await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${tenantId}:capture:${idempotencyKey}`}, 0))`;
           const [existing] = await tx<{ response: CaptureRecordReceipt }[]>`
             SELECT response FROM idempotency_keys WHERE key = ${`capture:${idempotencyKey}`}`;
           if (existing?.response) {
@@ -229,7 +230,7 @@ export function createDbCapturePersistence(sql: Sql, tenantId: string): CaptureP
 
 /**
  * In-memory canonical capture store for unit/HTTP tests without Postgres.
- * Bounded idempotency map satisfies V2-25.
+ * Bounded idempotency map satisfies V2-25; in-flight map serializes concurrent same-key requests.
  */
 export function createMemoryCapturePersistence(): CapturePersistence & {
   records: Array<{ receipt: CaptureRecordReceipt; fields: Record<string, Json>; body: string }>;
@@ -237,6 +238,7 @@ export function createMemoryCapturePersistence(): CapturePersistence & {
 } {
   const stored: Array<{ receipt: CaptureRecordReceipt; fields: Record<string, Json>; body: string }> = [];
   const idem = new Map<string, CaptureRecordReceipt>();
+  const inflight = new Map<string, Promise<CaptureRecordReceipt>>();
   const MAX_IDEM = 512;
 
   return {
@@ -244,38 +246,58 @@ export function createMemoryCapturePersistence(): CapturePersistence & {
     clear() {
       stored.length = 0;
       idem.clear();
+      inflight.clear();
     },
     async createCaptureRecord({ input, tokenId, idempotencyKey, now }) {
-      if (idempotencyKey && idem.has(idempotencyKey)) {
-        return { ...idem.get(idempotencyKey)!, replayed: true };
-      }
-      const nowIso = now.toISOString();
-      const recordId = uuidv7();
-      const versionId = uuidv7();
-      const eventId = uuidv7();
-      const fields = buildCaptureCanonicalFields(input, tokenId, nowIso);
-      const hash = contentHash(recordId, 'note', { fields, body: input.text, attachments: [], trashed: false });
-      const receipt: CaptureRecordReceipt = {
-        record_id: recordId,
-        version_id: versionId,
-        event_id: eventId,
-        content_hash: hash,
-        title: input.title,
-        kind: 'note',
-        record_kind: 'capture',
-        source_channel: input.source,
-        inbox_state: 'triage',
-        created_at: nowIso,
-      };
-      stored.push({ receipt, fields, body: input.text });
       if (idempotencyKey) {
-        if (idem.size >= MAX_IDEM) {
-          const first = idem.keys().next().value;
-          if (first !== undefined) idem.delete(first);
+        const cached = idem.get(idempotencyKey);
+        if (cached) return { ...cached, replayed: true };
+        const running = inflight.get(idempotencyKey);
+        if (running) {
+          const settled = await running;
+          return { ...settled, replayed: true };
         }
-        idem.set(idempotencyKey, receipt);
       }
-      return receipt;
+
+      const work = (async (): Promise<CaptureRecordReceipt> => {
+        const nowIso = now.toISOString();
+        const recordId = uuidv7();
+        const versionId = uuidv7();
+        const eventId = uuidv7();
+        const fields = buildCaptureCanonicalFields(input, tokenId, nowIso);
+        const hash = contentHash(recordId, 'note', { fields, body: input.text, attachments: [], trashed: false });
+        const receipt: CaptureRecordReceipt = {
+          record_id: recordId,
+          version_id: versionId,
+          event_id: eventId,
+          content_hash: hash,
+          title: input.title,
+          kind: 'note',
+          record_kind: 'capture',
+          source_channel: input.source,
+          inbox_state: 'triage',
+          created_at: nowIso,
+        };
+        stored.push({ receipt, fields, body: input.text });
+        if (idempotencyKey) {
+          if (idem.size >= MAX_IDEM) {
+            const first = idem.keys().next().value;
+            if (first !== undefined) idem.delete(first);
+          }
+          idem.set(idempotencyKey, receipt);
+        }
+        return receipt;
+      })();
+
+      if (idempotencyKey) {
+        inflight.set(idempotencyKey, work);
+        try {
+          return await work;
+        } finally {
+          inflight.delete(idempotencyKey);
+        }
+      }
+      return work;
     },
   };
 }

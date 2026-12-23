@@ -70,6 +70,7 @@ export interface DealRecordView {
   record_kind: 'deal';
   title: string;
   customer_name: string;
+  workspace: string;
   stage: DealStage;
   margin: DealMarginSummary;
   invoice_number: string | null;
@@ -233,7 +234,7 @@ export function buildDealCanonicalFields(deal: {
   };
 }
 
-function cleanOptionalText(val: unknown, maxLen: number): string | null {
+export function cleanOptionalText(val: unknown, maxLen: number): string | null {
   if (val === undefined || val === null) return null;
   if (typeof val !== 'string') {
     throw new ZohoDealError(422, 'invalid_params', 'Expected a string value');
@@ -246,8 +247,18 @@ function cleanOptionalText(val: unknown, maxLen: number): string | null {
   return trimmed;
 }
 
+export interface ListDealsOptions {
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListDealsResult {
+  deals: DealRecordView[];
+  has_more: boolean;
+}
+
 export interface ZohoDealStore {
-  listDeals(): Promise<DealRecordView[]>;
+  listDeals(opts?: ListDealsOptions): Promise<ListDealsResult>;
   getDeal(recordId: string): Promise<DealRecordView | null>;
   createDeal(input: CreateDealInput, now: Date): Promise<DealRecordView>;
   updateDeal(
@@ -296,6 +307,10 @@ function rowToDealView(row: {
   const filingState = f.zoho_filing_state === 'pending_approval' || f.zoho_filing_state === 'approved_filed'
     ? f.zoho_filing_state
     : 'not_proposed';
+  const rawWorkspaces = Array.isArray(f.workspaces) ? f.workspaces : [];
+  const workspace = typeof rawWorkspaces[0] === 'string' && rawWorkspaces[0].trim()
+    ? rawWorkspaces[0].trim()
+    : 'Company';
 
   return {
     record_id: row.id,
@@ -305,6 +320,7 @@ function rowToDealView(row: {
     record_kind: 'deal',
     title: typeof f.title === 'string' ? f.title : 'Reseller Deal',
     customer_name: typeof f.customer_name === 'string' ? f.customer_name : 'Unknown Customer',
+    workspace,
     stage,
     margin,
     invoice_number: invoiceNumber,
@@ -327,7 +343,9 @@ function rowToDealView(row: {
  */
 export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore {
   return {
-    async listDeals() {
+    async listDeals(opts: ListDealsOptions = {}) {
+      const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 50)));
+      const offset = Math.max(0, Math.floor(opts.offset ?? 0));
       return withTenant(sql, tenantId, async (tx) => {
         const rows = await tx<Array<{
           id: string;
@@ -340,8 +358,13 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
             FROM v_lifemap_deals v
             JOIN record_versions rv ON rv.id = v.current_version_id AND rv.tenant_id = v.tenant_id
            ORDER BY v.occurred_at DESC NULLS LAST, v.id DESC
-           LIMIT 100`;
-        return rows.map(rowToDealView);
+           LIMIT ${limit + 1}
+           OFFSET ${offset}`;
+        const hasMore = rows.length > limit;
+        return {
+          deals: rows.slice(0, limit).map(rowToDealView),
+          has_more: hasMore,
+        };
       });
     },
 
@@ -443,7 +466,7 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
         zoho_filing_state: next.zoho_filing_state,
         occurred_at: existing.occurred_at,
         completed_at: next.completed_at,
-        workspace: 'Company',
+        workspace: existing.workspace,
       });
       const content = { fields, body: next.notes, attachments: [], trashed: false };
       const changed = await withTenant(sql, tenantId, (tx) =>
@@ -477,8 +500,12 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
     clear() {
       deals.clear();
     },
-    async listDeals() {
-      return [...deals.values()];
+    async listDeals(opts: ListDealsOptions = {}) {
+      const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 50)));
+      const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+      const all = [...deals.values()];
+      const slice = all.slice(offset, offset + limit);
+      return { deals: slice, has_more: offset + limit < all.length };
     },
     async getDeal(recordId: string) {
       if (!UUID_RE.test(recordId)) {
@@ -560,7 +587,7 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
         zoho_filing_state: next.zoho_filing_state,
         occurred_at: existing.occurred_at,
         completed_at: next.completed_at,
-        workspace: 'Company',
+        workspace: existing.workspace,
       });
       const versionId = uuidv7();
       const hash = contentHash(recordId, 'deal', { fields, body: next.notes, attachments: [], trashed: false });
@@ -578,8 +605,10 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
 }
 
 export interface ZohoApprovalVerifier {
-  /** Returns the action proposal by ID (to verify `state === 'approved'` and `action_type === 'zoho.file_deal'`). */
-  getActionProposal(proposalId: string): Promise<Pick<ActionProposal, 'id' | 'action_type' | 'state' | 'about_record_id'> | null>;
+  /** Returns the action proposal by ID (to verify `state === 'approved'`, `action_type === 'zoho.file_deal'`, binding, and params). */
+  getActionProposal(
+    proposalId: string,
+  ): Promise<Pick<ActionProposal, 'id' | 'action_type' | 'state' | 'about_record_id' | 'params'> | null>;
 }
 
 /**
@@ -630,11 +659,17 @@ export async function proposeZohoFiling(params: {
 }
 
 /**
- * Verifies a §11 `zoho.file_deal` proposal is strictly `approved` and bound to this deal
- * before allowing transition to `approved_zoho_filing`. Fails closed on any other state.
+ * Verifies a §11 `zoho.file_deal` proposal is strictly `approved`, bound to this exact deal
+ * (`about_record_id` AND `params.deal_record_id`), and matches the deal's financial amounts and
+ * invoice/PO references before allowing transition to `approved_zoho_filing`. Fails closed on any mismatch.
  */
 export async function assertApprovedZohoProposal(params: {
   dealRecordId: string;
+  expectedDeal: {
+    margin: DealMarginSummary;
+    invoice_number: string | null;
+    po_number: string | null;
+  };
   proposalId: string | undefined;
   verifier: ZohoApprovalVerifier | undefined;
 }): Promise<string> {
@@ -661,18 +696,44 @@ export async function assertApprovedZohoProposal(params: {
       'No matching zoho.file_deal action proposal found',
     );
   }
-  if (proposal.about_record_id && proposal.about_record_id !== params.dealRecordId) {
-    throw new ZohoDealError(
-      409,
-      'not_approved',
-      'The approved Zoho filing proposal is bound to a different deal record',
-    );
-  }
   if (proposal.state !== 'approved') {
     throw new ZohoDealError(
       409,
       'not_approved',
       `Zoho filing proposal is "${proposal.state}", not "approved" — nothing leaves without owner approval`,
+    );
+  }
+  const targetId = params.dealRecordId.toLowerCase();
+  if (!proposal.about_record_id || proposal.about_record_id.toLowerCase() !== targetId) {
+    throw new ZohoDealError(
+      409,
+      'not_approved',
+      'The approved Zoho filing proposal is missing or bound to a different deal record',
+    );
+  }
+  const p = proposal.params ?? {};
+  const paramDealId = typeof p.deal_record_id === 'string' ? p.deal_record_id.toLowerCase() : '';
+  if (!paramDealId || paramDealId !== targetId) {
+    throw new ZohoDealError(
+      409,
+      'not_approved',
+      'Approved Zoho filing proposal params.deal_record_id does not match this deal record',
+    );
+  }
+  const normOpt = (v: unknown): string | null =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
+  if (
+    p.sale_amount_paise !== params.expectedDeal.margin.sale_amount_paise
+    || p.vendor_cost_paise !== params.expectedDeal.margin.vendor_cost_paise
+    || p.gst_fees_paise !== params.expectedDeal.margin.gst_fees_paise
+    || p.net_margin_paise !== params.expectedDeal.margin.net_margin_paise
+    || normOpt(p.invoice_number) !== params.expectedDeal.invoice_number
+    || normOpt(p.po_number) !== params.expectedDeal.po_number
+  ) {
+    throw new ZohoDealError(
+      409,
+      'approval_mismatch',
+      'Deal financials or invoice/PO reference diverge from the approved Zoho filing proposal',
     );
   }
   return proposal.id;

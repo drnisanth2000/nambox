@@ -146,23 +146,29 @@ resolve it yourself.
    Tablet / Phone E2E checks (no local preview, `V2-23`; skip E2E and staging
    verification only for docs-only PRs where every changed path is `*.md` with
    no code, config, workflow, or deploy-behavior change). Cloud agents do **not**
-   deploy to the Oracle VM directly: stop and get owner authorization (or hand
-   the owner the 1-command staging step) so the owner verifies on the isolated
-   Oracle VM `staging` container before marking Ready. Follow the review routine
-   in `docs/cloud-development.md` (234).
+   deploy to the Oracle VM directly: in interactive sessions, hand the owner
+   the 1-command staging step; during an **owner-authorized autonomous wave**
+   (Decision 250), batch Oracle VM `staging` verification into **one combined
+   wave-end check** on `main` (delivered in the morning briefing before any
+   production deploy). Follow the review routine in `docs/cloud-development.md`
+   (234).
 5. **Always** run the v2 3-Pass + Reflexion adversarial review
    (`.agents/agents/nambox-adversarial-reviewer/agent.md`, plus `AGENTS.md`'s
    `Rules` 1–7 and `Review guidelines` 1–7 below) alongside free reviewers
    (Codex, Gemini, Qodo) on **every** pull request — including tiny docs-only
-   PRs — in **draft** first. Promote **at most 1 Ready pull request per ~60
-   minutes** (oldest Ready PR first) so CodeRabbit reviews it once; batch all
-   fixes in **one push**. After fixing any **Major or Critical** finding:
-   - Re-run adversarial review (whether the PR is still **draft** or already
-     **Ready**).
-   - For **draft** PRs, wait for promotion to Ready for the first CodeRabbit
-     pass; ask `@coderabbitai review` again **only** if the PR is already
-     **Ready** (post-CodeRabbit review), once its hourly slot opens, and with no
-     older Ready PR waiting.
+   PRs — in **draft** first. Apply risk-tiered CodeRabbit gating (Decision 250):
+   - **Docs-only / small / low-risk PRs** (no auth, DB, secrets, PHI/PII egress,
+     or send/delete/pay paths): skip CodeRabbit's 1/hour queue once adversarial
+     review is `CLEAN` (`0 Critical, 0 Major`), Qodo is handled, and all CI checks
+     pass.
+   - **Core / security-sensitive PRs**: promote **at most 1 Ready pull request
+     per ~60 minutes** (oldest Ready PR first) so CodeRabbit reviews it once;
+     batch all fixes in **one push**. After fixing any **Major or Critical**
+     finding, re-run adversarial review until `CLEAN`; if the PR is already
+     **Ready** and CodeRabbit reported a **Major or Critical** finding,
+     automatically request `@coderabbitai review` once the next hourly slot
+     opens (for Minor-only findings, fix, verify CI green, and do not spend a
+     second CodeRabbit pass).
    Answer **every** comment: fix it, or reply why not. All conversations must
    be resolved before merge.
 6. When 2+ pull requests are open against `main`, dry-run their combined merge
@@ -170,12 +176,23 @@ resolve it yourself.
    non-zero exit = conflict; chain checks for 3+ PRs; avoid legacy 3-arg mode,
    which always exits `0`). Build unrelated Goal Blocks **in parallel** using
    isolated `git worktree` folders on disjoint paths.
-7. Only the owner merges (never self-merge). Once the PR is **Ready** (not
-   draft), all CI checks pass, all required reviews/re-reviews are clean (not
-   merely rate-limited), staging verification is complete where required, and
-   zero threads remain unresolved, offer a **one-click merge option** (direct
-   GitHub PR merge link, or an explicit owner-approved merge prompt — execute
-   `gh pr merge` only after the owner explicitly approves merging).
+7. **Merge gating (Decisions 249 & 250):**
+   - **Default (interactive mode):** Never self-merge. Once the PR is **Ready**,
+     all CI checks pass, all required reviews/re-reviews are clean, staging is
+     verified where required, and zero threads remain unresolved, offer a
+     **one-click merge option** and run `gh pr merge` only after explicit owner
+     approval.
+   - **Pre-authorized autonomous wave mode (Decision 250):** When the owner
+     upfront authorizes an autonomous wave/goal (e.g. `/goal Run Wave C
+     autonomously`), agents may automatically mark PRs Ready and squash-merge
+     (`gh pr merge --squash --delete-branch`) without per-PR prompts once **all**
+     gates pass: 7/7 CI green, Playwright 3-viewport E2E pass (code PRs),
+     independent adversarial review `CLEAN` (`0 Critical, 0 Major`), risk-tiered
+     CodeRabbit pass/re-review complete, and `0` unresolved review threads.
+     Always **stop and ask the owner** only on the 4 hard triggers: (a) a new
+     external dependency/framework/paid service, (b) an unlocked DB schema or
+     security/PHI boundary change, (c) an Open/contradictory product question in
+     the brief, or (d) a destructive action or a gate failing twice in a row.
 8. **Owner updates & project sync:** In owner updates and PR status messages
    (not code, APIs, DB, logs, or brief dates, which keep ISO-8601/UTC), report
    timestamps in **12-hour AM/PM IST first** with UTC in parentheses (e.g.

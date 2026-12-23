@@ -967,6 +967,7 @@ export class ServerApi implements NamBoxApi {
    */
   async settleZohoFilingAction(proposalId: string, receipt: Record<string, unknown>): Promise<void> {
     await this.tx(async (tx) => {
+      await this._lockAuditHead(tx);
       const a = await this._actionOf(tx, proposalId);
       if (a.action_type !== 'zoho.file_deal' || a.state !== 'approved') return;
       if (a.outcome !== null) return;

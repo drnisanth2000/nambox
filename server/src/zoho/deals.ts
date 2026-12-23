@@ -695,10 +695,10 @@ export function createMemoryZohoDealStore(): ZohoDealStore & {
 }
 
 export interface ZohoApprovalVerifier {
-  /** Returns the action proposal by ID (to verify `state === 'approved'`, `action_type === 'zoho.file_deal'`, binding, and params). */
+  /** Returns the action proposal by ID (to verify `state === 'approved'`, `action_type === 'zoho.file_deal'`, binding, expiry, and params). */
   getActionProposal(
     proposalId: string,
-  ): Promise<Pick<ActionProposal, 'id' | 'action_type' | 'state' | 'about_record_id' | 'params'> | null>;
+  ): Promise<Pick<ActionProposal, 'id' | 'action_type' | 'state' | 'about_record_id' | 'params' | 'expires_at'> | null>;
 }
 
 /**

@@ -108,6 +108,7 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
               state: p.state,
               about_record_id: p.about_record_id,
               params: p.params,
+              expires_at: p.expires_at,
             }
           : null;
       },
@@ -435,7 +436,14 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
       async getActionProposal(proposalId) {
         const p = proposals.get(proposalId);
         return p
-          ? { id: p.id, action_type: p.action_type, state: p.state, about_record_id: p.about_record_id, params: p.params }
+          ? {
+              id: p.id,
+              action_type: p.action_type,
+              state: p.state,
+              about_record_id: p.about_record_id,
+              params: p.params,
+              expires_at: p.expires_at,
+            }
           : null;
       },
     };
@@ -538,21 +546,44 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
     });
     expect(((await s3.json()) as { workspace: string }).workspace).toBe('Clinic');
 
-    // Propose & guard against duplicate pending proposal (Qodo #03)
+    // Propose & guard against duplicate LIVE pending proposal (Qodo #03), while allowing re-proposal after refusal or expiry
     const propRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
       method: 'POST',
       headers,
       body: '{}',
     });
     expect(propRes.status).toBe(201);
-    const { action_proposal } = (await propRes.json()) as { action_proposal: ActionProposal };
+    const { action_proposal: firstProposal } = (await propRes.json()) as { action_proposal: ActionProposal };
 
+    // Immediate duplicate while pending & unexpired -> 409 already_proposed
     const dupPropRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
       method: 'POST',
       headers,
       body: '{}',
     });
     expect(dupPropRes.status).toBe(409);
+
+    // Refused prior proposal -> 201 with a fresh proposal ID
+    proposals.set(firstProposal.id, { ...firstProposal, state: 'refused' });
+    const afterRefusalRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    expect(afterRefusalRes.status).toBe(201);
+    const { action_proposal: secondProposal } = (await afterRefusalRes.json()) as { action_proposal: ActionProposal };
+    expect(secondProposal.id).not.toBe(firstProposal.id);
+
+    // Expired prior pending proposal -> 201 with a fresh proposal ID
+    proposals.set(secondProposal.id, { ...secondProposal, expires_at: '2026-12-23T17:00:00.000Z' });
+    const afterExpiryRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    expect(afterExpiryRes.status).toBe(201);
+    const { action_proposal } = (await afterExpiryRes.json()) as { action_proposal: ActionProposal };
+    expect(action_proposal.id).not.toBe(secondProposal.id);
 
     // 1. Approved proposal with about_record_id: null MUST fail closed (409)
     proposals.set(action_proposal.id, { ...action_proposal, state: 'approved', about_record_id: null });

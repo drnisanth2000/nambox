@@ -74,6 +74,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
                   state: found.state,
                   about_record_id: found.about_record_id,
                   params: found.params,
+                  expires_at: found.expires_at,
                 }
               : null;
           },
@@ -273,16 +274,22 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
       if (!existing) {
         return c.json({ code: 'not_found', message: 'Deal record not found' }, 404);
       }
-      // Qodo #03: Guard against duplicate pending filing proposals on retries/races.
+      // Qodo #03: Guard against duplicate LIVE pending filing proposals, while allowing re-proposal
+      // after a prior proposal was refused or expired (never wedge a deal permanently).
       if (existing.zoho_filing_state === 'pending_approval' && existing.zoho_filing_proposal_id) {
-        return c.json(
-          {
-            code: 'already_proposed',
-            message: 'A pending Zoho filing proposal already exists for this deal',
-            action_proposal_id: existing.zoho_filing_proposal_id,
-          },
-          409,
-        );
+        const prior = verifier ? await verifier.getActionProposal(existing.zoho_filing_proposal_id) : null;
+        const stillLivePending = !verifier
+          || (prior?.state === 'pending' && Date.parse(prior.expires_at) > now().getTime());
+        if (stillLivePending) {
+          return c.json(
+            {
+              code: 'already_proposed',
+              message: 'A pending Zoho filing proposal already exists for this deal',
+              action_proposal_id: existing.zoho_filing_proposal_id,
+            },
+            409,
+          );
+        }
       }
       const proposal = await proposeZohoFiling({
         deal: existing,

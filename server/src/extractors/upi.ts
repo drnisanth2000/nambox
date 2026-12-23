@@ -113,7 +113,7 @@ export function parsePersonalUpi(msg: ExtractableMessage): PersonalUpiExtraction
     record_kind: 'upi_transaction',
     source_channel: 'email',
     workspaces: ['Personal'],
-    tags: ['Money & UPI', 'Personal'],
+    tags: ['money', 'Money & UPI', 'Personal'],
     upi_merchant: merchant,
     upi_amount_inr: amount,
     upi_direction: direction,

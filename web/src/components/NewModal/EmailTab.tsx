@@ -1,7 +1,7 @@
 // GB8 (V2-20): + New -> Email / Reply composer wired to verified Gmail send-as per workspace,
 // 4 explicit retention choices, and optional Waiting for Reply (N days).
 // Never sends email directly: submits an approval-gated §11 proposal.
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   fetchVerifiedSendAs,
   proposeComposeEmail,
@@ -21,7 +21,7 @@ export interface EmailTabProps {
   initialSubject?: string
   /** Verified send-as identities. When omitted, EmailTab loads them from `/api/v1/workflows/send-as` (failing closed to `[]`). */
   sendAsIdentities?: readonly VerifiedSendAsIdentity[]
-  onPropose?: (payload: ComposeEmailPayload) => Promise<ComposeEmailResponse>
+  onPropose?: (payload: ComposeEmailPayload, idempotencyKey?: string) => Promise<ComposeEmailResponse>
 }
 
 function parseAddressList(raw: string): string[] {
@@ -29,6 +29,13 @@ function parseAddressList(raw: string): string[] {
     .split(/[,;\s]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+}
+
+function makeIntentIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `compose-intent-${crypto.randomUUID()}`
+  }
+  return `compose-intent-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 export function EmailTab({
@@ -42,20 +49,35 @@ export function EmailTab({
 }: EmailTabProps) {
   const [loadedIdentities, setLoadedIdentities] = useState<readonly VerifiedSendAsIdentity[]>([])
   const [loadingSendAs, setLoadingSendAs] = useState<boolean>(sendAsIdentities === undefined)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState<number>(0)
+
+  const retryLoadSendAs = useCallback(() => {
+    setLoadError(null)
+    setLoadAttempt((n) => n + 1)
+  }, [])
 
   useEffect(() => {
     if (sendAsIdentities !== undefined) {
       setLoadingSendAs(false)
+      setLoadError(null)
       return
     }
     let cancelled = false
     setLoadingSendAs(true)
+    setLoadError(null)
     fetchVerifiedSendAs()
       .then((ids) => {
-        if (!cancelled) setLoadedIdentities(ids)
+        if (!cancelled) {
+          setLoadedIdentities(ids)
+          setLoadError(null)
+        }
       })
-      .catch(() => {
-        if (!cancelled) setLoadedIdentities([])
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadedIdentities([])
+          setLoadError(err instanceof Error ? err.message : 'Could not load verified send-as addresses.')
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingSendAs(false)
@@ -63,7 +85,7 @@ export function EmailTab({
     return () => {
       cancelled = true
     }
-  }, [sendAsIdentities])
+  }, [sendAsIdentities, loadAttempt])
 
   const effectiveIdentities = useMemo(
     () => (sendAsIdentities ?? loadedIdentities).filter((id) => id.verified),
@@ -82,17 +104,19 @@ export function EmailTab({
   const [fromAddress, setFromAddress] = useState<string>('')
 
   // Synchronize workspace & fromAddress whenever verified identities arrive or change asynchronously.
+  // Matches initialWorkspace case-insensitively and retains the matched identity's canonical workspace casing.
   useEffect(() => {
     if (effectiveIdentities.length === 0) {
       setWorkspace('')
       setFromAddress('')
       return
     }
+    const matchedInitial = initialWorkspace
+      ? workspaces.find((ws) => ws.toLowerCase() === initialWorkspace.trim().toLowerCase())
+      : undefined
     const nextWs = workspaces.includes(workspace)
       ? workspace
-      : initialWorkspace && workspaces.includes(initialWorkspace)
-        ? initialWorkspace
-        : (workspaces[0] ?? '')
+      : (matchedInitial ?? workspaces[0] ?? '')
     if (nextWs !== workspace) {
       setWorkspace(nextWs)
     }
@@ -119,6 +143,12 @@ export function EmailTab({
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<ComposeEmailResponse | null>(null)
 
+  // One idempotency key per submission intent; resets whenever form inputs change or after success.
+  const intentKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    intentKeyRef.current = null
+  }, [mode, replyToMailId, workspace, fromAddress, toInput, ccInput, subject, body, retention, waitEnabled, waitDays])
+
   const handleWorkspaceChange = (nextWs: string) => {
     setWorkspace(nextWs)
     const nextMatch = effectiveIdentities.find((id) => id.workspace === nextWs)
@@ -131,6 +161,10 @@ export function EmailTab({
     setError(null)
     setResult(null)
 
+    if (loadError) {
+      setError('Verified Gmail send-as addresses could not be loaded. Retry before proposing.')
+      return
+    }
     if (!workspace || !fromAddress) {
       setError('No verified Gmail send-as address is configured for this workspace.')
       return
@@ -164,11 +198,15 @@ export function EmailTab({
       ...(waitEnabled ? { waiting_for_reply_days: waitDays } : {}),
     }
 
+    const idempotencyKey = intentKeyRef.current ?? makeIntentIdempotencyKey()
+    intentKeyRef.current = idempotencyKey
+
     setSubmitting(true)
     try {
       const response = onPropose
-        ? await onPropose(payload)
-        : await proposeComposeEmail(payload)
+        ? await onPropose(payload, idempotencyKey)
+        : await proposeComposeEmail(payload, idempotencyKey)
+      intentKeyRef.current = null
       setResult(response)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create email proposal.')
@@ -177,10 +215,19 @@ export function EmailTab({
     }
   }
 
-  const noVerifiedSendAs = !loadingSendAs && effectiveIdentities.length === 0
+  const noVerifiedSendAs = !loadingSendAs && !loadError && effectiveIdentities.length === 0
 
   return (
     <form className="nb-email-form" onSubmit={handleSubmit} data-testid="compose-email-form">
+      {loadError && (
+        <div role="alert" className="nb-alert-error" data-testid="send-as-load-error">
+          <span>{loadError} </span>
+          <button type="button" className="nb-btn-secondary" onClick={retryLoadSendAs}>
+            Retry
+          </button>
+        </div>
+      )}
+
       {noVerifiedSendAs && (
         <div role="alert" className="nb-alert-error" data-testid="send-as-unconfigured">
           No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses in Settings before proposing outgoing mail.
@@ -353,7 +400,7 @@ export function EmailTab({
         <span className="nb-approval-note">
           Nothing is sent or changed in Gmail without your approval. Submits a pending proposal.
         </span>
-        <button type="submit" className="nb-btn-primary" disabled={submitting || noVerifiedSendAs || loadingSendAs}>
+        <button type="submit" className="nb-btn-primary" disabled={submitting || noVerifiedSendAs || loadingSendAs || Boolean(loadError)}>
           {submitting
             ? 'Proposing…'
             : retention === 'save_gmail_draft'

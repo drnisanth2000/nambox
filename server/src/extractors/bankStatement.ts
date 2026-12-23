@@ -70,7 +70,7 @@ export function parseBankStatement(msg: ExtractableMessage): BankStatementExtrac
     record_kind: 'bank_statement',
     source_channel: 'email',
     workspaces: [workspace],
-    tags: ['Bank Statements', workspace],
+    tags: ['money', 'Bank Statements', workspace],
     bank_name: bankName,
     account_last4: accountLast4,
     statement_period: statementPeriod,

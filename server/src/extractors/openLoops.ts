@@ -117,6 +117,7 @@ function inferMerchant(msg: ExtractableMessage, domain: string): string {
 }
 
 const ACTION_URL_PATH_RE = /\/(?:pay|payment|bill|bills|invoice|invoices|checkout|confirm|booking|form|kyc|receipt|download|order|renew|settle)(?:[/?#_-]|$)/i;
+const ACTION_URL_QUERY_RE = /[?&](?:invoice|bill|pay|payment|order|receipt|ref|token|checkout|confirm)=/i;
 
 function selectVerifiedActionLink(
   body: string,
@@ -133,17 +134,19 @@ function selectVerifiedActionLink(
     for (const candidate of urls) {
       const checked = verifyActionLinkUrl(candidate, senderDomain, trustedDomains);
       if (!checked) continue;
-      let parsedPath = '/';
+      let parsedUrl: URL;
       try {
-        parsedPath = new URL(checked.url).pathname;
+        parsedUrl = new URL(checked.url);
       } catch {
         continue;
       }
+      const parsedPath = parsedUrl.pathname;
       const hasActionPath = ACTION_URL_PATH_RE.test(parsedPath);
-      if (lineHasActionSignal && (hasActionPath || parsedPath !== '/')) {
+      const hasActionQuery = ACTION_URL_QUERY_RE.test(parsedUrl.search);
+      if (lineHasActionSignal && (hasActionPath || hasActionQuery || parsedPath !== '/')) {
         return checked;
       }
-      if (hasActionPath && !actionPathCandidate) {
+      if ((hasActionPath || hasActionQuery) && !actionPathCandidate) {
         actionPathCandidate = checked;
       }
     }
@@ -222,7 +225,11 @@ export function matchReceiptAndBuildClosureProposal(
   const receiptDomain = extractEmailDomain(receipt.sender);
   const receiptAmountRaw = AMOUNT_RE.exec(combined)?.[1];
   const receiptAmount = receiptAmountRaw ? parseInrAmount(receiptAmountRaw) : null;
-  const receiptRef = REF_RE.exec(combined)?.[1]?.toLowerCase() ?? null;
+  const receiptRefs = new Set<string>();
+  const refGlobal = new RegExp(REF_RE.source, 'gi');
+  for (const m of combined.matchAll(refGlobal)) {
+    if (m[1]) receiptRefs.add(m[1].toLowerCase());
+  }
   // Always enforce workspace equality; omitted receipt workspace defaults to 'Personal' like parseActionLinkOpenLoop.
   const receiptWorkspace = (receipt.workspace?.trim() || 'Personal').toLowerCase();
 
@@ -239,11 +246,11 @@ export function matchReceiptAndBuildClosureProposal(
         || isSameOrSubdomain(receiptDomain, loop.action_link_domain)),
     );
     const loopRef = loop.reference_id?.trim().toLowerCase() || null;
-    // Reject candidates whose known reference conflicts with the receipt's reference.
-    if (receiptRef && loopRef && receiptRef !== loopRef) {
+    // Reject candidates whose known reference conflicts with every matched reference in the receipt.
+    if (receiptRefs.size > 0 && loopRef && !receiptRefs.has(loopRef)) {
       continue;
     }
-    const refMatch = Boolean(receiptRef && loopRef && receiptRef === loopRef);
+    const refMatch = Boolean(loopRef && receiptRefs.has(loopRef));
     const amountMatch = Boolean(
       receiptAmount !== null
       && loop.expected_amount_inr !== null

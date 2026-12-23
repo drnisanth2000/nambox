@@ -1079,5 +1079,62 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     );
     expect(draftBlankReplyId.action_params.mail_id).toBeNull();
     expect(() => checkActionParams('mail.save_draft', draftBlankReplyId.action_params)).not.toThrow();
+
+    // CR re-review #1: Bank Statement, Personal UPI, and Company NetBanking all carry 'money' tag for v_lifemap_money
+    expect((personalCurrent!.canonical_fields.tags as string[])).toContain('money');
+    expect((upiImps.personal_upi!.canonical_fields.tags as string[])).toContain('money');
+    expect((withFooter!.canonical_fields.tags as string[])).toContain('money');
+
+    // CR re-review #2: NEFT alert with 'For NEFT, RTGS and UPI support' footer is NOT rejected
+    const neftWithUpiFooter = parseCompanyNetBanking({
+      sender: 'CompanyBank <alerts@companybank.example.test>',
+      subject: 'CompanyBank NEFT Alert - ₹18,000',
+      body: 'INR 18,000 debited from Current A/c XX9901 via NEFT. Beneficiary: VendorOne. For NEFT, RTGS and UPI support, contact your branch.',
+      workspace: 'Company',
+    });
+    expect(neftWithUpiFooter).not.toBeNull();
+    expect(neftWithUpiFooter!.amount_inr).toBe(18000);
+
+    // CR re-review #3: Query-based action URL on action-labelled line is accepted while bare homepage is rejected
+    const queryOpenLoop = parseActionLinkOpenLoop({
+      sender: 'Utility <billing@utility.example.test>',
+      subject: 'Bill Ready',
+      body: 'Website: https://utility.example.test/\nPay now: https://utility.example.test/?invoice=4471\nAmount: ₹900',
+    });
+    expect(queryOpenLoop).not.toBeNull();
+    expect(queryOpenLoop!.action_link.url).toBe('https://utility.example.test/?invoice=4471');
+
+    // CR re-review #4: Receipt with multiple refs (Txn 9988 + Invoice 4471) matches loop 4471
+    const multiRefMatch = matchReceiptAndBuildClosureProposal(
+      {
+        record_id: 'rcpt-multi',
+        sender: 'receipts@utility.example.test',
+        subject: 'Payment Receipt for Txn 9988',
+        body: 'Invoice 4471. Payment successful. INR 1840.',
+      },
+      [
+        {
+          record_id: 'loop-4471',
+          base_version_id: 'v-1',
+          workspace: 'Personal',
+          expected_merchant: 'Utility',
+          action_link_domain: 'utility.example.test',
+          expected_amount_inr: 1840,
+          reference_id: '4471',
+        },
+      ],
+    );
+    expect(multiRefMatch).not.toBeNull();
+    expect(multiRefMatch!.open_loop_record_id).toBe('loop-4471');
+    expect(multiRefMatch!.confidence).toBe('exact_ref');
+
+    // CR re-review #5: Contextual 'Your subscription cancelled' is recognized as Cancelled
+    const shortCancelled = parseSubscription({
+      sender: 'CloudNotes <billing@cloudnotes.example.test>',
+      subject: 'Your subscription cancelled',
+      body: 'Your CloudNotes monthly plan is no longer active.',
+    });
+    expect(shortCancelled).not.toBeNull();
+    expect(shortCancelled!.status).toBe('Cancelled');
   });
 });

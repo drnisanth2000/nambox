@@ -62,16 +62,19 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
     fireEvent.click(screen.getByRole('button', { name: 'Propose Email' }))
 
     await waitFor(() => expect(onPropose).toHaveBeenCalledTimes(1))
-    expect(onPropose).toHaveBeenCalledWith({
-      mode: 'new',
-      workspace: 'Company',
-      from_address: 'company@example.test',
-      to: ['vendor@example.test'],
-      subject: 'GST invoice query',
-      body: 'Please resend invoice Ref 4471.',
-      retention: 'dont_retain',
-      waiting_for_reply_days: 5,
-    })
+    expect(onPropose).toHaveBeenCalledWith(
+      {
+        mode: 'new',
+        workspace: 'Company',
+        from_address: 'company@example.test',
+        to: ['vendor@example.test'],
+        subject: 'GST invoice query',
+        body: 'Please resend invoice Ref 4471.',
+        retention: 'dont_retain',
+        waiting_for_reply_days: 5,
+      },
+      expect.stringMatching(/^compose-intent-/),
+    )
     expect(screen.getByTestId('compose-email-status').textContent).toContain('Zero body or summary will be retained')
     expect(screen.getByTestId('compose-email-status').textContent).toContain('Waiting for Reply (5d)')
 
@@ -184,6 +187,19 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
 
     fireEvent.keyDown(screen.getByTestId('new-modal'), { key: 'Escape' })
     expect(onClose).toHaveBeenCalledTimes(1)
+
+    cleanup()
+    render(
+      <NewModal
+        open
+        emailProps={{
+          initialWorkspace: 'company',
+          sendAsIdentities: DEFAULT_SYNTHETIC_SEND_AS,
+        }}
+      />,
+    )
+    expect((screen.getByLabelText('Workspace') as HTMLSelectElement).value).toBe('Company')
+    expect((screen.getByTestId('send-as-select') as HTMLSelectElement).value).toBe('company@example.test')
   })
 
   it('renders domain-verified Open Link ↗ pill with Waiting for Receipt status and blocks non-HTTPS', () => {

@@ -35,7 +35,7 @@ export interface CompanyNetBankingExtraction {
 const SPECIFIC_RAIL_RE = /\b(NEFT|RTGS|IMPS)\b/i;
 const GENERIC_RAIL_RE = /\b(NetBanking)\b/i;
 const CORPORATE_SIGNAL_RE = /\b(?:companybank|corporate\s+netbanking|current\s+account|corporate\s+banking|company\s+account|vendor\s+payout|neft|rtgs|imps)\b/i;
-const PERSONAL_UPI_RE = /\b(?:personal\s+upi|upi|vpa)\b|[a-z0-9._-]{2,64}@[a-z]{2,15}(?![.\w])/i;
+const PERSONAL_UPI_RE = /\b(?:personal\s+upi|upi[\s/]+(?:imps|debit|credit|payment|transfer|txn|ref|id)|(?:debited|credited|paid|sent|received)\s+(?:via|by|through)\s+upi|vpa)\b|[a-z0-9._-]{2,64}@[a-z]{2,15}(?![.\w])/i;
 const AMOUNT_RE = /(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i;
 const ACCOUNT_LAST4_RE = /(?:current\s+a\/c|a\/c|acct|account)\s*(?:no\.?|number)?\s*(?:ending(?:\s+with|\s+in)?|xx+|x+|\*+)?\s*[x*]*(\d{4})\b/i;
 const REF_RE = /\b(?:utr|ref(?:erence)?(?:\s*no\.?|\s*id)?|txn\s*id)\s*[:#\-]?\s*([A-Z0-9]{6,24})\b/i;
@@ -90,7 +90,7 @@ export function parseCompanyNetBanking(msg: ExtractableMessage): CompanyNetBanki
     record_kind: 'company_netbanking',
     source_channel: 'email',
     workspaces: ['Company'],
-    tags: ['Bank-and-GST', 'Company'],
+    tags: ['money', 'Bank-and-GST', 'Company'],
     bank_name: bankName,
     netbanking_rail: railUpper,
     netbanking_direction: direction,

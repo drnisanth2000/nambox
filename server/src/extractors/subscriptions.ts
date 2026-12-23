@@ -24,7 +24,7 @@ export interface SubscriptionExtraction {
 }
 
 const SUBSCRIPTION_SIGNAL_RE = /\b(?:subscription|auto-?renew(?:al)?|renewal\s+(?:date|reminder|notice)|free\s+trial|trial\s+(?:ends|expir|started)|membership\s+(?:renew|cancel)|plan\s+(?:renew|cancel|active)|billing\s+cycle)\b/i;
-const CANCELLED_RE = /\b(?:(?:subscription|membership|plan)\s+(?:has\s+been|was|is)\s+cancel(?:led|ed)|we(?:'ve|\s+have)\s+cancel(?:led|ed)|you(?:'ve|\s+have)\s+cancel(?:led|ed)|cancellation\s+confirmed|will\s+not\s+renew|auto-?renew(?:al)?\s+(?:is\s+|has\s+been\s+)?(?:off|disabled|turned\s+off)|ended\s+your\s+subscription)\b/i;
+const CANCELLED_RE = /\b(?:(?:subscription|membership|plan)\s+(?:(?:has\s+been|was|is)\s+)?cancel(?:led|ed)|we(?:'ve|\s+have)\s+cancel(?:led|ed)|you(?:'ve|\s+have)\s+cancel(?:led|ed)|cancellation\s+confirmed|will\s+not\s+renew|auto-?renew(?:al)?\s+(?:is\s+|has\s+been\s+)?(?:off|disabled|turned\s+off)|ended\s+your\s+subscription)\b/i;
 const TRIAL_RE = /\b(?:free\s+trial|trial\s+(?:period|ends|expiring|started|active)|in\s+trial)\b/i;
 const RENEWAL_DATE_RE = /(?:next\s+(?:renewal|billing|charge)(?:\s+date)?|renews?\s+on|trial\s+ends\s+on|valid\s+until|expires?\s+on)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{4})/i;
 const AMOUNT_CURRENCY_RE = /(₹|rs\.?|inr|\$|usd|€|eur|£|gbp)\s*([\d,]+(?:\.\d{1,2})?)/i;

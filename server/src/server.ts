@@ -1,5 +1,5 @@
 // Production HTTP entrypoint for the NamBox container (ticket F2 #71 + pre-F4 wiring).
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
@@ -18,7 +18,11 @@ import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
-import { proposeExtractedFields, runZeroAiExtractors } from './extractors/index.js';
+import {
+  mergeExtractedCanonicalFields,
+  proposeExtractedFields,
+  runZeroAiExtractors,
+} from './extractors/index.js';
 import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
 import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
@@ -402,6 +406,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                 },
               });
               // GB8 (V2-21/V2-22): Run <2ms zero-AI extractors on imported non-held mail and create approval-gated §11 proposals.
+              const failedIds = new Set(report.failedIds);
               for (const mailId of mailIds) {
                 try {
                   const rec = await recordsApi.getRecord(mailId);
@@ -413,27 +418,55 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   const wsTags = Array.isArray(rec.current.fields.workspace_tags)
                     ? rec.current.fields.workspace_tags.filter((t): t is string => typeof t === 'string')
                     : [];
+                  const rawAttachments = Array.isArray(rec.current.fields.attachments)
+                    ? rec.current.fields.attachments
+                    : [];
+                  const attachments = rawAttachments
+                    .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+                    .map((a) => ({
+                      name: typeof a.name === 'string' ? a.name : (typeof a.filename === 'string' ? a.filename : ''),
+                      ...(typeof a.mime_type === 'string'
+                        ? { mime_type: a.mime_type }
+                        : typeof a.content_type === 'string'
+                          ? { mime_type: a.content_type }
+                          : {}),
+                      ...(typeof a.size_bytes === 'number'
+                        ? { size_bytes: a.size_bytes }
+                        : typeof a.size === 'number'
+                          ? { size_bytes: a.size }
+                          : {}),
+                    }))
+                    .filter((a) => a.name.length > 0);
                   const bundle = runZeroAiExtractors({
                     record_id: mailId,
                     sender,
                     subject,
                     body,
                     ...(wsTags.length === 1 ? { workspace: wsTags[0]! } : {}),
+                    ...(attachments.length > 0 ? { attachments } : {}),
                   });
-                  await proposeExtractedFields(recordsApi, {
-                    recordId: mailId,
-                    baseVersionId: rec.current.id,
-                    bundle,
-                  });
+                  const { matched_kinds, fields } = mergeExtractedCanonicalFields(bundle);
+                  if (matched_kinds.length > 0) {
+                    const patchHash = createHash('sha256')
+                      .update(JSON.stringify(fields))
+                      .digest('hex')
+                      .slice(0, 16);
+                    await proposeExtractedFields(recordsApi, {
+                      recordId: mailId,
+                      baseVersionId: rec.current.id,
+                      bundle,
+                      idempotencyKey: `extract-${mailId}-${rec.current.id}-${patchHash}`,
+                    });
+                  }
                 } catch {
-                  // Best-effort zero-AI extraction; never fail inbound mail sync.
+                  failedIds.add(mailId);
                 }
               }
               if (mailIds.length > 0) {
                 eventBus.publish('proposals.changed', undefined, tenantId);
                 eventBus.publish('actions.changed', undefined, tenantId);
               }
-              return { failed: report.failed, failedIds: report.failedIds };
+              return { failed: failedIds.size, failedIds: [...failedIds] };
             },
             onRound: (round) => {
               if (!round.failed && (round.imported?.failed ?? 0) === 0) {

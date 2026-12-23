@@ -48,6 +48,8 @@ export interface AppleShortcutSetup {
     Authorization: string;
     'Content-Type': 'application/json';
     'Idempotency-Key': string;
+    'CF-Access-Client-Id'?: string;
+    'CF-Access-Client-Secret'?: string;
   };
   body_template: {
     text: string;
@@ -186,7 +188,9 @@ export function buildAppleShortcutSetup(baseUrl = 'https://your-nambox-host'): A
     headers: {
       Authorization: 'Bearer <paste token shown once above>',
       'Content-Type': 'application/json',
-      'Idempotency-Key': '<Shortcut UUID>',
+      'Idempotency-Key': '<fresh UUID generated per run>',
+      'CF-Access-Client-Id': '<optional: Cloudflare Access Service Token Client ID if behind Zero Trust>',
+      'CF-Access-Client-Secret': '<optional: Cloudflare Access Service Token Client Secret if behind Zero Trust>',
     },
     body_template: {
       text: '<Shortcut Input or Dictated Text>',
@@ -195,8 +199,9 @@ export function buildAppleShortcutSetup(baseUrl = 'https://your-nambox-host'): A
     steps: [
       '1. Open the Apple Shortcuts app on iPhone and create a new Shortcut named "NamBox Quick Capture".',
       '2. Add "Ask for Input" (Text) or enable "Show in Share Sheet" for Text and URLs.',
-      '3. Add "Get Contents of URL" with Method POST, Content-Type application/json, Authorization header set to Bearer <your token>, and JSON body {"text": Shortcut Input, "source": "iphone_shortcut"}.',
-      '4. Add "Show Notification" confirming "Captured to NamBox Inbox".',
+      '3. Generate a fresh UUID per run (or omit Idempotency-Key) and add "Get Contents of URL" with Method POST, Content-Type application/json, Authorization header set to Bearer <your token>, and JSON body {"text": Shortcut Input, "source": "iphone_shortcut"}.',
+      '4. If your NamBox host sits behind Cloudflare Access Zero Trust, also add CF-Access-Client-Id and CF-Access-Client-Secret headers for your Service Token.',
+      '5. Add "Show Notification" confirming "Captured to NamBox Inbox".',
     ],
   };
 }
@@ -212,6 +217,8 @@ export class CaptureTokenService {
   private readonly now: () => Date;
   private readonly baseUrl: string;
   private mutationTail: Promise<void> = Promise.resolve();
+  /** Bounded in-memory last_used_at map (V2-25) so verify() avoids rewriting secrets & audit_events on every capture (Qodo #15). */
+  private readonly lastUsedByTokenId = new Map<string, string>();
 
   constructor(opts: CaptureTokenServiceOptions) {
     this.store = opts.store;
@@ -219,7 +226,7 @@ export class CaptureTokenService {
     this.baseUrl = opts.baseUrl ?? 'https://your-nambox-host';
   }
 
-  /** Serializes all read-modify-write operations (mint, revoke, verify) in-process. */
+  /** Serializes all read-modify-write operations (mint, revoke) in-process. */
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.mutationTail.then(fn, fn);
     this.mutationTail = run.then(
@@ -256,7 +263,7 @@ export class CaptureTokenService {
       created_at: row.created_at,
       expires_at: row.expires_at,
       revoked_at: row.revoked_at,
-      last_used_at: row.last_used_at,
+      last_used_at: this.lastUsedByTokenId.get(row.id) ?? row.last_used_at,
       active: this.isActive(row, nowMs),
     };
   }
@@ -341,6 +348,7 @@ export class CaptureTokenService {
       }
       const revokedAt = existing[idx]!.revoked_at ?? this.now().toISOString();
       const next = existing.map((t, i) => (i === idx ? { ...t, revoked_at: revokedAt } : t));
+      this.lastUsedByTokenId.delete(existing[idx]!.id);
       return {
         next,
         result: { id: existing[idx]!.id, revoked: true, revoked_at: revokedAt },
@@ -348,29 +356,38 @@ export class CaptureTokenService {
     });
   }
 
+  /**
+   * Read-only verification against stored hashed tokens (Qodo #15): never rewrites secrets or
+   * appends audit_events on every capture; updates bounded in-memory last_used_at instead.
+   */
   async verify(rawToken: string | null): Promise<PublicCaptureToken | null> {
     if (!rawToken || !rawToken.startsWith(CAPTURE_TOKEN_PREFIX) || rawToken.length < 24) {
       return null;
     }
     const incomingHash = hashCaptureToken(rawToken);
-    return this.atomicMutate(async (existing) => {
-      const nowDate = this.now();
-      const nowMs = nowDate.getTime();
-      let matchedIdx = -1;
-      for (let i = 0; i < existing.length; i += 1) {
-        if (constantTimeHashEquals(incomingHash, existing[i]!.token_hash)) {
-          matchedIdx = i;
-        }
+    // Wait for any in-flight mint/revoke mutation to settle so verification sees the latest revocation state.
+    await this.mutationTail;
+    const existing = await this.store.load();
+    const nowDate = this.now();
+    const nowMs = nowDate.getTime();
+    let matchedIdx = -1;
+    for (let i = 0; i < existing.length; i += 1) {
+      if (constantTimeHashEquals(incomingHash, existing[i]!.token_hash)) {
+        matchedIdx = i;
       }
-      if (matchedIdx === -1) return { next: null, result: null };
+    }
+    if (matchedIdx === -1) return null;
 
-      const matched = existing[matchedIdx]!;
-      if (matched.scope !== CAPTURE_TOKEN_SCOPE) return { next: null, result: null };
-      if (!this.isActive(matched, nowMs)) return { next: null, result: null };
+    const matched = existing[matchedIdx]!;
+    if (matched.scope !== CAPTURE_TOKEN_SCOPE) return null;
+    if (!this.isActive(matched, nowMs)) return null;
 
-      const updated: StoredCaptureToken = { ...matched, last_used_at: nowDate.toISOString() };
-      const next = existing.map((t, i) => (i === matchedIdx ? updated : t));
-      return { next, result: this.toPublic(updated, nowMs) };
-    });
+    const nowIso = nowDate.toISOString();
+    if (!this.lastUsedByTokenId.has(matched.id) && this.lastUsedByTokenId.size >= MAX_CAPTURE_TOKENS_PER_TENANT * 2) {
+      const oldestKey = this.lastUsedByTokenId.keys().next().value;
+      if (oldestKey !== undefined) this.lastUsedByTokenId.delete(oldestKey);
+    }
+    this.lastUsedByTokenId.set(matched.id, nowIso);
+    return this.toPublic(matched, nowMs);
   }
 }

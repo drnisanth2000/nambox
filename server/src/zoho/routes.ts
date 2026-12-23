@@ -24,11 +24,15 @@ import {
 
 export const MAX_ZOHO_PARSER_SUBJECT_CHARS = 1_000;
 export const MAX_ZOHO_PARSER_BODY_BYTES = 65_536; // 64 KiB
+export const MAX_ZOHO_PARSER_ATTACHMENT_NAME_CHARS = 255;
+export const MAX_ZOHO_PARSER_TOTAL_BYTES = 73_728; // 72 KiB
 
 export interface ZohoRouteDeps {
   store?: ZohoDealStore;
   records?: Pick<NamBoxApi, 'createActionProposal' | 'listActionProposals'>;
   approvalVerifier?: ZohoApprovalVerifier;
+  /** Settles an approved `zoho.file_deal` action proposal with its confirmed Zoho receipt (Qodo #13, CR #20). */
+  settleApprovedAction?: (proposalId: string, receipt: Record<string, unknown>) => Promise<void>;
   parserConfig?: ZohoParserSlotConfig;
   now?: () => Date;
   onRecordChanged?: (recordId: string) => void;
@@ -165,6 +169,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
 
       let approvedProposalId = existing.zoho_filing_proposal_id;
       let filingState = existing.zoho_filing_state;
+      let filingReceipt = existing.zoho_filing_receipt;
       let completedAt = existing.completed_at;
 
       if (targetStage === 'approved_zoho_filing') {
@@ -174,25 +179,41 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
           || nextMargin.gst_fees_paise !== existing.margin.gst_fees_paise
           || nextInvoice !== existing.invoice_number
           || nextPo !== existing.po_number
+          || nextPhoneNote !== existing.phone_context_note
         ) {
           throw new ZohoDealError(
             409,
             'approval_mismatch',
-            'Cannot alter financial amounts or invoice/PO fields while finalizing approved Zoho filing; create a new proposal',
+            'Cannot alter financial amounts, invoice/PO, or phone context while finalizing approved Zoho filing; create a new proposal',
           );
         }
         approvedProposalId = await assertApprovedZohoProposal({
           dealRecordId: existing.record_id,
           expectedDeal: {
+            title: existing.title,
+            customer_name: existing.customer_name,
             margin: nextMargin,
             invoice_number: nextInvoice,
             po_number: nextPo,
+            phone_context_note: nextPhoneNote,
           },
           proposalId: typeof body.approved_action_proposal_id === 'string'
             ? body.approved_action_proposal_id
             : existing.zoho_filing_proposal_id ?? undefined,
           verifier,
         });
+
+        // Qodo #01 / CR #28: Never claim 'approved_filed' without an actual external Zoho filing receipt/ref.
+        const confirmedFilingRef = cleanOptionalText(body.zoho_filing_ref, 120);
+        if (!confirmedFilingRef) {
+          throw new ZohoDealError(
+            422,
+            'filing_receipt_required',
+            'Provide zoho_filing_ref (confirmed external Zoho filing receipt/ID) to mark the deal filed; approval alone does not write to Zoho',
+          );
+        }
+
+        filingReceipt = confirmedFilingRef;
         filingState = 'approved_filed';
         completedAt = now().toISOString();
       }
@@ -205,11 +226,31 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
         phone_context_note: nextPhoneNote,
         zoho_filing_proposal_id: approvedProposalId,
         zoho_filing_state: filingState,
+        zoho_filing_receipt: filingReceipt,
         completed_at: completedAt,
         notes: nextNotes,
         action: `zoho.deal_stage.${targetStage}`,
-        ...(approvedProposalId ? { auditDetail: { approved_action_proposal_id: approvedProposalId } } : {}),
+        ...(approvedProposalId
+          ? {
+              auditDetail: {
+                approved_action_proposal_id: approvedProposalId,
+                ...(filingReceipt ? { zoho_filing_ref: filingReceipt } : {}),
+              },
+            }
+          : {}),
       });
+
+      // Qodo #13 / CR #20: Settle the approved action proposal with the real Zoho receipt and trigger waiting actions.
+      if (targetStage === 'approved_zoho_filing' && approvedProposalId && filingReceipt) {
+        await deps.settleApprovedAction?.(approvedProposalId, {
+          provider: 'zoho',
+          filing_ref: filingReceipt,
+          deal_record_id: existing.record_id,
+          at: completedAt,
+        });
+        deps.onActionProposalCreated?.();
+      }
+
       deps.onRecordChanged?.(updated.record_id);
       return c.json(updated);
     } catch (err) {
@@ -232,6 +273,17 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
       if (!existing) {
         return c.json({ code: 'not_found', message: 'Deal record not found' }, 404);
       }
+      // Qodo #03: Guard against duplicate pending filing proposals on retries/races.
+      if (existing.zoho_filing_state === 'pending_approval' && existing.zoho_filing_proposal_id) {
+        return c.json(
+          {
+            code: 'already_proposed',
+            message: 'A pending Zoho filing proposal already exists for this deal',
+            action_proposal_id: existing.zoho_filing_proposal_id,
+          },
+          409,
+        );
+      }
       const proposal = await proposeZohoFiling({
         deal: existing,
         records: deps.records,
@@ -245,6 +297,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
         phone_context_note: existing.phone_context_note,
         zoho_filing_proposal_id: proposal.id,
         zoho_filing_state: 'pending_approval',
+        zoho_filing_receipt: existing.zoho_filing_receipt,
         completed_at: existing.completed_at,
         notes: existing.notes,
         action: 'zoho.deal_propose_filing',
@@ -262,9 +315,25 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
   });
 
   api.post('/zoho/parser/run', async (c) => {
-    const parsed = await readJsonObject(c);
-    if (!parsed.ok) return parsed.response;
-    const body = parsed.value;
+    // Qodo #08: Cap total raw JSON payload size before parsing.
+    const declaredLen = Number(c.req.header('content-length') ?? '0');
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_ZOHO_PARSER_TOTAL_BYTES) {
+      return c.json({ code: 'payload_too_large', message: 'Parser payload exceeds the 72 KiB limit' }, 413);
+    }
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_ZOHO_PARSER_TOTAL_BYTES) {
+      return c.json({ code: 'payload_too_large', message: 'Parser payload exceeds the 72 KiB limit' }, 413);
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(rawText);
+    } catch {
+      return c.json({ code: 'invalid_json', message: 'The request body must be valid JSON' }, 400);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ApiError(422, 'invalid_params', 'The request body must be a JSON object');
+    }
+    const body = raw as Record<string, unknown>;
     const subject = typeof body.subject === 'string' ? body.subject : '';
     const textBody = typeof body.body === 'string' ? body.body : '';
     if (!subject.trim() && !textBody.trim()) {
@@ -276,11 +345,22 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
     if (Buffer.byteLength(textBody, 'utf8') > MAX_ZOHO_PARSER_BODY_BYTES) {
       throw new ApiError(422, 'invalid_params', 'body must be 64 KiB or smaller');
     }
+    let attachmentName: string | undefined;
+    if (body.attachment_name !== undefined && body.attachment_name !== null && body.attachment_name !== '') {
+      if (typeof body.attachment_name !== 'string' || body.attachment_name.length > MAX_ZOHO_PARSER_ATTACHMENT_NAME_CHARS) {
+        throw new ApiError(
+          422,
+          'invalid_params',
+          `attachment_name must be a string of ${MAX_ZOHO_PARSER_ATTACHMENT_NAME_CHARS} characters or fewer`,
+        );
+      }
+      attachmentName = body.attachment_name;
+    }
     const result = await runZohoParserSlot(
       {
         subject,
         body: textBody,
-        ...(typeof body.attachment_name === 'string' ? { attachment_name: body.attachment_name } : {}),
+        ...(attachmentName ? { attachment_name: attachmentName } : {}),
       },
       deps.parserConfig,
     );

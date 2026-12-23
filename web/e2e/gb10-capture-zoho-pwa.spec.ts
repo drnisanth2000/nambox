@@ -102,6 +102,12 @@ test.describe('GB10 Quick Capture, PWA Manifest & Adaptive 3-Viewport Polish', (
     expect(modalBounds!.x).toBeGreaterThanOrEqual(-1)
     expect(modalBounds!.x + modalBounds!.width).toBeLessThanOrEqual(viewport.width + 1)
 
+    const modalInnerOverflow = await modal.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }))
+    expect(modalInnerOverflow.scrollWidth).toBeLessThanOrEqual(modalInnerOverflow.clientWidth + 1)
+
     const modalOverflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,

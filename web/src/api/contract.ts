@@ -93,6 +93,7 @@ export interface ActionParamsByType {
   /** V2-27 Zoho 4-stage reseller deal filing (approval-gated §11 write). */
   'zoho.file_deal': {
     deal_record_id: string;
+    deal_title?: string;
     customer_name: string;
     sale_amount_paise: number;
     vendor_cost_paise: number;

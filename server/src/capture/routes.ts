@@ -1,5 +1,6 @@
 // GB10 (V2-37): HTTP routes for Quick Capture (`POST /api/v1/capture`) and
 // owner-only scoped token management (`GET/POST /api/v1/capture/tokens`, `DELETE /api/v1/capture/tokens/:id`).
+import { createHash } from 'node:crypto';
 import type { Hono } from 'hono';
 import { ApiError } from '../../../web/src/api/errors.js';
 import { readBearerToken } from '../devices/index.js';
@@ -15,6 +16,8 @@ import {
   CaptureTokenService,
   MemoryCaptureTokenStore,
 } from './tokens.js';
+
+export const MAX_CAPTURE_IDEMPOTENCY_KEY_CHARS = 192; // 'capture:' (8) + 192 === 200 DB column limit
 
 export interface CaptureRouteDeps {
   tokens?: CaptureTokenService;
@@ -45,6 +48,12 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
   const rateLimiter = deps.rateLimiter ?? new SlidingWindowRateLimiter({
     now: () => now().getTime(),
   });
+  // Separate pre-auth limiter so a flood of fake Bearer tokens hits 429 before touching SecretStore.
+  const preAuthLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 60,
+    windowMs: 60_000,
+    now: () => now().getTime(),
+  });
 
   const requireOwnerOnly = (authHeader: string | undefined, req: Request) => {
     if (authHeader && authHeader.trim().length > 0) {
@@ -54,7 +63,8 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
         'Capture bearer tokens cannot manage tokens; sign in as the owner',
       );
     }
-    if (deps.hasSessionAuth && deps.isOwnerSession && !deps.isOwnerSession(req)) {
+    // Fail closed (Qodo #07): owner session must be explicitly verified.
+    if (!deps.isOwnerSession || !deps.isOwnerSession(req)) {
       throw new CaptureAuthError(401, 'unauthenticated', 'Sign in with your passkey to manage capture tokens');
     }
   };
@@ -69,6 +79,21 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
     let rateKey: string;
 
     if (authHeader !== undefined) {
+      // Qodo #10: rate-limit pre-auth bearer attempts BEFORE decrypting/loading SecretStore.
+      const preKey = `preauth:${createHash('sha256').update(authHeader, 'utf8').digest('hex').slice(0, 16)}`;
+      const preVerdict = preAuthLimiter.check(preKey);
+      if (!preVerdict.allowed) {
+        c.header('Retry-After', String(preVerdict.retry_after_seconds));
+        return c.json(
+          {
+            code: 'rate_limited',
+            message: 'Too many authentication attempts; try again shortly',
+            retry_after_seconds: preVerdict.retry_after_seconds,
+            reset_at: preVerdict.reset_at,
+          },
+          429,
+        );
+      }
       const bearer = readBearerToken(authHeader);
       const verified = await tokens.verify(bearer);
       if (!verified) {
@@ -82,7 +107,7 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
       tokenId = verified.id;
       rateKey = `token:${verified.id}`;
     } else {
-      if (deps.hasSessionAuth && deps.isOwnerSession && !deps.isOwnerSession(c.req.raw)) {
+      if (deps.hasSessionAuth && (!deps.isOwnerSession || !deps.isOwnerSession(c.req.raw))) {
         return c.json(
           { code: 'unauthenticated', message: 'Sign in or provide a scoped capture bearer token' },
           401,
@@ -147,8 +172,12 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
     let idempotencyKey: string | null = null;
     if (rawIdemKey !== undefined && rawIdemKey !== '') {
       const trimmedKey = rawIdemKey.trim();
-      if (!/^[\x21-\x7e]{1,255}$/.test(trimmedKey)) {
-        throw new ApiError(422, 'invalid_params', 'Idempotency-Key must be 1–255 printable ASCII characters');
+      if (!/^[\x21-\x7e]{1,192}$/.test(trimmedKey)) {
+        throw new ApiError(
+          422,
+          'invalid_params',
+          `Idempotency-Key must be 1–${MAX_CAPTURE_IDEMPOTENCY_KEY_CHARS} printable ASCII characters`,
+        );
       }
       idempotencyKey = trimmedKey;
     }

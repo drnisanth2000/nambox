@@ -142,7 +142,7 @@ describe('GB10 Quick Capture + Scoped Bearer Tokens', () => {
       expect.objectContaining({ type: 'records.changed', record_id: receipt.record_id }),
     );
 
-    // Idempotent retry returns 200 with same record_id and does NOT duplicate
+    // Idempotent retry with identical payload returns 200 with same record_id and does NOT duplicate
     const retryRes = await app.request('/api/v1/capture', {
       method: 'POST',
       headers: {
@@ -152,6 +152,8 @@ describe('GB10 Quick Capture + Scoped Bearer Tokens', () => {
       },
       body: JSON.stringify({
         text: 'Order 2 boxes of calibration strips from Apex Diagnostics\nRef 4471',
+        url: 'https://vendor.example.test/order/4471',
+        workspace: 'Clinic',
       }),
     });
     expect(retryRes.status).toBe(200);
@@ -319,11 +321,41 @@ describe('GB10 Quick Capture + Scoped Bearer Tokens', () => {
         Cookie: 'nambox_session=owner-cookie-token',
         'Sec-Fetch-Site': 'same-origin',
         'Content-Type': 'application/json',
-        'Idempotency-Key': 'k'.repeat(256),
+        'Idempotency-Key': 'k'.repeat(193),
       },
       body: JSON.stringify({ text: 'Overlong idem key' }),
     });
     expect(longIdem.status).toBe(422);
+
+    // Qodo #11: Reusing an Idempotency-Key with a different payload must return 409 idempotency_conflict
+    const firstKeyRes = await app.request('/api/v1/capture', {
+      method: 'POST',
+      headers: {
+        Cookie: 'nambox_session=owner-cookie-token',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'reuse-conflict-key',
+      },
+      body: JSON.stringify({ text: 'First note body' }),
+    });
+    expect(firstKeyRes.status).toBe(201);
+
+    const conflictKeyRes = await app.request('/api/v1/capture', {
+      method: 'POST',
+      headers: {
+        Cookie: 'nambox_session=owner-cookie-token',
+        'Sec-Fetch-Site': 'same-origin',
+        'Content-Type': 'application/json',
+        'Idempotency-Key': 'reuse-conflict-key',
+      },
+      body: JSON.stringify({ text: 'Completely different note body' }),
+    });
+    expect(conflictKeyRes.status).toBe(409);
+
+    // Qodo #07: Token management routes fail closed when no auth middleware / owner session is wired
+    const unauthApp = createApp({ capture: { persistence } });
+    const unauthTokens = await unauthApp.request('/api/v1/capture/tokens', { method: 'GET' });
+    expect(unauthTokens.status).toBe(401);
   });
 
   it('serializes concurrent verify() + revoke() without losing revocation and retains active tokens past 100+ revocations', async () => {

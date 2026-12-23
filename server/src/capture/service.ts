@@ -3,7 +3,7 @@
 // + `audit_events` so captures land straight in the Inbox 5-step Proposal pipeline with zero duplicate tables.
 import type { Sql } from 'postgres';
 import { ApiError } from '../../../web/src/api/errors.js';
-import { type Json, uuidv7 } from '../db/canonical.js';
+import { type Json, sha256Canonical, uuidv7 } from '../db/canonical.js';
 import { contentHash, createRecord } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 
@@ -168,6 +168,35 @@ export function buildCaptureCanonicalFields(
   };
 }
 
+interface StoredIdemCapture {
+  receipt: CaptureRecordReceipt;
+  request_hash: string;
+}
+
+function captureRequestHash(input: ValidatedCaptureInput, tokenId: string | null): string {
+  return sha256Canonical({
+    text: input.text,
+    title: input.title,
+    url: input.url,
+    workspace: input.workspace,
+    tags: input.tags,
+    source: input.source,
+    token_id: tokenId,
+  });
+}
+
+function unwrapStoredIdem(raw: unknown): StoredIdemCapture | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.request_hash === 'string' && o.receipt && typeof o.receipt === 'object') {
+    return { receipt: o.receipt as CaptureRecordReceipt, request_hash: o.request_hash };
+  }
+  if (typeof o.record_id === 'string') {
+    return { receipt: o as unknown as CaptureRecordReceipt, request_hash: '' };
+  }
+  return null;
+}
+
 /**
  * Production persistence: writes a canonical `note` record (record_kind: 'capture') into
  * `records` / `record_versions` + `audit_events` under tenant RLS, with idempotency deduplication.
@@ -176,13 +205,22 @@ export function createDbCapturePersistence(sql: Sql, tenantId: string): CaptureP
   return {
     async createCaptureRecord({ input, actorKind, tokenId, idempotencyKey, now }) {
       const nowIso = now.toISOString();
+      const requestHash = captureRequestHash(input, tokenId);
       return withTenant(sql, tenantId, async (tx) => {
         if (idempotencyKey) {
           await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${tenantId}:capture:${idempotencyKey}`}, 0))`;
-          const [existing] = await tx<{ response: CaptureRecordReceipt }[]>`
+          const [existing] = await tx<{ response: unknown }[]>`
             SELECT response FROM idempotency_keys WHERE key = ${`capture:${idempotencyKey}`}`;
-          if (existing?.response) {
-            return { ...existing.response, replayed: true };
+          const stored = unwrapStoredIdem(existing?.response);
+          if (stored) {
+            if (stored.request_hash && stored.request_hash !== requestHash) {
+              throw new ApiError(
+                409,
+                'key_reused',
+                'This Idempotency-Key was already used with a different capture payload; generate a fresh key per capture',
+              );
+            }
+            return { ...stored.receipt, replayed: true };
           }
         }
 
@@ -216,9 +254,10 @@ export function createDbCapturePersistence(sql: Sql, tenantId: string): CaptureP
         };
 
         if (idempotencyKey) {
+          const envelope: StoredIdemCapture = { receipt, request_hash: requestHash };
           await tx`
             INSERT INTO idempotency_keys (tenant_id, key, ok, response)
-            VALUES (${tenantId}, ${`capture:${idempotencyKey}`}, true, ${JSON.stringify(receipt)}::text::jsonb)
+            VALUES (${tenantId}, ${`capture:${idempotencyKey}`}, true, ${JSON.stringify(envelope)}::text::jsonb)
             ON CONFLICT (tenant_id, key) DO NOTHING`;
         }
 
@@ -237,8 +276,8 @@ export function createMemoryCapturePersistence(): CapturePersistence & {
   clear(): void;
 } {
   const stored: Array<{ receipt: CaptureRecordReceipt; fields: Record<string, Json>; body: string }> = [];
-  const idem = new Map<string, CaptureRecordReceipt>();
-  const inflight = new Map<string, Promise<CaptureRecordReceipt>>();
+  const idem = new Map<string, StoredIdemCapture>();
+  const inflight = new Map<string, { requestHash: string; promise: Promise<CaptureRecordReceipt> }>();
   const MAX_IDEM = 512;
 
   return {
@@ -249,12 +288,29 @@ export function createMemoryCapturePersistence(): CapturePersistence & {
       inflight.clear();
     },
     async createCaptureRecord({ input, tokenId, idempotencyKey, now }) {
+      const requestHash = captureRequestHash(input, tokenId);
       if (idempotencyKey) {
         const cached = idem.get(idempotencyKey);
-        if (cached) return { ...cached, replayed: true };
+        if (cached) {
+          if (cached.request_hash !== requestHash) {
+            throw new ApiError(
+              409,
+              'key_reused',
+              'This Idempotency-Key was already used with a different capture payload; generate a fresh key per capture',
+            );
+          }
+          return { ...cached.receipt, replayed: true };
+        }
         const running = inflight.get(idempotencyKey);
         if (running) {
-          const settled = await running;
+          if (running.requestHash !== requestHash) {
+            throw new ApiError(
+              409,
+              'key_reused',
+              'This Idempotency-Key was already used with a different capture payload; generate a fresh key per capture',
+            );
+          }
+          const settled = await running.promise;
           return { ...settled, replayed: true };
         }
       }
@@ -284,13 +340,13 @@ export function createMemoryCapturePersistence(): CapturePersistence & {
             const first = idem.keys().next().value;
             if (first !== undefined) idem.delete(first);
           }
-          idem.set(idempotencyKey, receipt);
+          idem.set(idempotencyKey, { receipt, request_hash: requestHash });
         }
         return receipt;
       })();
 
       if (idempotencyKey) {
-        inflight.set(idempotencyKey, work);
+        inflight.set(idempotencyKey, { requestHash, promise: work });
         try {
           return await work;
         } finally {

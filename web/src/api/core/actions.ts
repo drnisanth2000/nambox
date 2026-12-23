@@ -131,6 +131,7 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
       currency: oneOf('INR'),
     },
     optional: {
+      deal_title: text,
       invoice_number: text,
       po_number: text,
       phone_context_note: text,

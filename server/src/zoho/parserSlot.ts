@@ -153,6 +153,7 @@ export async function runZohoParserSlot(
       args,
       {
         timeout,
+        killSignal: 'SIGKILL',
         maxBuffer: MAX_ZOHO_PARSER_STDOUT_BYTES,
         env: { PATH: process.env.PATH ?? '/usr/bin:/bin', PYTHONDONTWRITEBYTECODE: '1' },
       },

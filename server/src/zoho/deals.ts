@@ -6,7 +6,7 @@
 import type { Sql } from 'postgres';
 import type { ActionParamsByType, ActionProposal, NamBoxApi } from '../../../web/src/api/contract.js';
 import { type Json, uuidv7 } from '../db/canonical.js';
-import { changeRecord, contentHash, createRecord } from '../db/records.js';
+import { changeRecord, contentHash, createRecord, RecordConflict } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 
 export const DEAL_STAGES = [
@@ -62,6 +62,12 @@ export interface PhoneContextEvaluation {
   phone_context_prompt: string | null;
 }
 
+export type ZohoFilingState =
+  | 'not_proposed'
+  | 'pending_approval'
+  | 'approved_ready_to_file'
+  | 'approved_filed';
+
 export interface DealRecordView {
   record_id: string;
   version_id: string;
@@ -79,7 +85,8 @@ export interface DealRecordView {
   needs_phone_context: boolean;
   phone_context_prompt: string | null;
   zoho_filing_proposal_id: string | null;
-  zoho_filing_state: 'not_proposed' | 'pending_approval' | 'approved_filed';
+  zoho_filing_state: ZohoFilingState;
+  zoho_filing_receipt: string | null;
   waiting_on: string | null;
   occurred_at: string;
   completed_at: string | null;
@@ -202,12 +209,30 @@ export function buildDealCanonicalFields(deal: {
   phone_context_note: string | null;
   phone_context: PhoneContextEvaluation;
   zoho_filing_proposal_id: string | null;
-  zoho_filing_state: 'not_proposed' | 'pending_approval' | 'approved_filed';
+  zoho_filing_state: ZohoFilingState;
+  zoho_filing_receipt: string | null;
   occurred_at: string;
   completed_at: string | null;
   workspace: string;
+  /** Existing raw fields to preserve unrelated canonical metadata (CR #23). */
+  existingFields?: Record<string, Json>;
 }): { [key: string]: Json } {
+  const base = deal.existingFields ? { ...deal.existingFields } : {};
+  const existingWorkspaces = Array.isArray(base.workspaces)
+    ? base.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+    : [];
+  const workspaces = [
+    deal.workspace,
+    ...existingWorkspaces.filter((w) => w !== deal.workspace),
+  ];
+
+  const existingTags = Array.isArray(base.tags)
+    ? base.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0 && !t.startsWith('stage:'))
+    : [];
+  const tags = [...new Set(['deal', 'zoho', `stage:${deal.stage}`, ...existingTags])];
+
   return {
+    ...base,
     title: deal.title,
     record_kind: 'deal',
     source_channel: 'zoho',
@@ -226,8 +251,9 @@ export function buildDealCanonicalFields(deal: {
     phone_context_prompt: deal.phone_context.phone_context_prompt,
     zoho_filing_proposal_id: deal.zoho_filing_proposal_id,
     zoho_filing_state: deal.zoho_filing_state,
-    workspaces: [deal.workspace],
-    tags: ['deal', 'zoho', `stage:${deal.stage}`],
+    zoho_filing_receipt: deal.zoho_filing_receipt,
+    workspaces,
+    tags,
     occurred_at: deal.occurred_at,
     waiting_on: STAGE_WAITING_ON[deal.stage],
     completed_at: deal.completed_at,
@@ -271,13 +297,19 @@ export interface ZohoDealStore {
       po_number: string | null;
       phone_context_note: string | null;
       zoho_filing_proposal_id: string | null;
-      zoho_filing_state: 'not_proposed' | 'pending_approval' | 'approved_filed';
+      zoho_filing_state: ZohoFilingState;
+      zoho_filing_receipt: string | null;
       completed_at: string | null;
       notes: string;
       action: string;
       auditDetail?: Record<string, Json>;
     },
   ): Promise<DealRecordView>;
+}
+
+function safeNonNegPaiseFromStored(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return 0;
+  return Math.round(raw);
 }
 
 function rowToDealView(row: {
@@ -292,9 +324,9 @@ function rowToDealView(row: {
     ? f.deal_stage
     : 'payment_received') as DealStage;
   const margin = computeDealMargin({
-    sale_amount_paise: typeof f.sale_amount_paise === 'number' ? f.sale_amount_paise : 0,
-    vendor_cost_paise: typeof f.vendor_cost_paise === 'number' ? f.vendor_cost_paise : 0,
-    gst_fees_paise: typeof f.gst_fees_paise === 'number' ? f.gst_fees_paise : 0,
+    sale_amount_paise: safeNonNegPaiseFromStored(f.sale_amount_paise),
+    vendor_cost_paise: safeNonNegPaiseFromStored(f.vendor_cost_paise),
+    gst_fees_paise: safeNonNegPaiseFromStored(f.gst_fees_paise),
   });
   const invoiceNumber = typeof f.invoice_number === 'string' ? f.invoice_number : null;
   const poNumber = typeof f.po_number === 'string' ? f.po_number : null;
@@ -304,9 +336,12 @@ function rowToDealView(row: {
     po_number: poNumber,
     phone_context_note: phoneNote,
   });
-  const filingState = f.zoho_filing_state === 'pending_approval' || f.zoho_filing_state === 'approved_filed'
-    ? f.zoho_filing_state
-    : 'not_proposed';
+  const filingState: ZohoFilingState =
+    f.zoho_filing_state === 'pending_approval'
+    || f.zoho_filing_state === 'approved_ready_to_file'
+    || f.zoho_filing_state === 'approved_filed'
+      ? f.zoho_filing_state
+      : 'not_proposed';
   const rawWorkspaces = Array.isArray(f.workspaces) ? f.workspaces : [];
   const workspace = typeof rawWorkspaces[0] === 'string' && rawWorkspaces[0].trim()
     ? rawWorkspaces[0].trim()
@@ -330,6 +365,7 @@ function rowToDealView(row: {
     phone_context_prompt: phoneCtx.phone_context_prompt,
     zoho_filing_proposal_id: typeof f.zoho_filing_proposal_id === 'string' ? f.zoho_filing_proposal_id : null,
     zoho_filing_state: filingState,
+    zoho_filing_receipt: typeof f.zoho_filing_receipt === 'string' ? f.zoho_filing_receipt : null,
     waiting_on: STAGE_WAITING_ON[stage],
     occurred_at: typeof f.occurred_at === 'string' ? f.occurred_at : new Date(0).toISOString(),
     completed_at: typeof f.completed_at === 'string' ? f.completed_at : null,
@@ -339,7 +375,8 @@ function rowToDealView(row: {
 
 /**
  * Production Postgres store: reads exclusively from `v_lifemap_deals` (`security_invoker = true`)
- * and writes exclusively to canonical `records` / `record_versions` + `audit_events`.
+ * restricted to `kind = 'deal'` (Qodo #09 / CR #25) and writes exclusively to canonical
+ * `records` / `record_versions` + `audit_events`.
  */
 export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore {
   return {
@@ -357,6 +394,7 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
           SELECT v.id, v.current_version_id, v.content_hash, v.fields, rv.body
             FROM v_lifemap_deals v
             JOIN record_versions rv ON rv.id = v.current_version_id AND rv.tenant_id = v.tenant_id
+           WHERE v.kind = 'deal'
            ORDER BY v.occurred_at DESC NULLS LAST, v.id DESC
            LIMIT ${limit + 1}
            OFFSET ${offset}`;
@@ -383,7 +421,8 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
           SELECT v.id, v.current_version_id, v.content_hash, v.fields, rv.body
             FROM v_lifemap_deals v
             JOIN record_versions rv ON rv.id = v.current_version_id AND rv.tenant_id = v.tenant_id
-           WHERE v.id = ${recordId}`;
+           WHERE v.id = ${recordId}
+             AND v.kind = 'deal'`;
         return row ? rowToDealView(row) : null;
       });
     },
@@ -421,6 +460,7 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
         phone_context: phoneCtx,
         zoho_filing_proposal_id: null,
         zoho_filing_state: 'not_proposed',
+        zoho_filing_receipt: null,
         occurred_at: occurredAt,
         completed_at: null,
         workspace,
@@ -446,64 +486,110 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
     },
 
     async updateDeal(recordId, expectedVersionId, next) {
-      const existing = await this.getDeal(recordId);
-      if (!existing) throw new ZohoDealError(404, 'not_found', 'Deal record not found');
-      const phoneCtx = evaluatePhoneContextPrompt({
-        invoice_number: next.invoice_number,
-        po_number: next.po_number,
-        phone_context_note: next.phone_context_note,
-      });
-      const fields = buildDealCanonicalFields({
-        title: existing.title,
-        customer_name: existing.customer_name,
-        stage: next.stage,
-        margin: next.margin,
-        invoice_number: next.invoice_number,
-        po_number: next.po_number,
-        phone_context_note: next.phone_context_note,
-        phone_context: phoneCtx,
-        zoho_filing_proposal_id: next.zoho_filing_proposal_id,
-        zoho_filing_state: next.zoho_filing_state,
-        occurred_at: existing.occurred_at,
-        completed_at: next.completed_at,
-        workspace: existing.workspace,
-      });
-      const content = { fields, body: next.notes, attachments: [], trashed: false };
-      const changed = await withTenant(sql, tenantId, (tx) =>
-        changeRecord(tx, tenantId, {
-          recordId,
-          baseVersionId: expectedVersionId,
-          content,
-          actor: { id: null, kind: 'owner' },
-          source: 'owner_edit',
-          action: next.action,
-          ...(next.auditDetail ? { audit: { detail: next.auditDetail } } : {}),
-        }),
-      );
-      const hash = contentHash(recordId, 'deal', content);
-      return rowToDealView({
-        id: recordId,
-        current_version_id: changed.versionId,
-        content_hash: hash,
-        fields,
-        body: next.notes,
-      });
+      if (!UUID_RE.test(recordId)) {
+        throw new ZohoDealError(422, 'invalid_params', 'Deal record ID must be a valid UUID');
+      }
+      try {
+        return await withTenant(sql, tenantId, async (tx) => {
+          const [rawRow] = await tx<Array<{
+            id: string;
+            current_version_id: string;
+            content_hash: string;
+            fields: Record<string, Json>;
+            body: string;
+          }>>`
+            SELECT v.id, v.current_version_id, v.content_hash, v.fields, rv.body
+              FROM v_lifemap_deals v
+              JOIN record_versions rv ON rv.id = v.current_version_id AND rv.tenant_id = v.tenant_id
+             WHERE v.id = ${recordId}
+               AND v.kind = 'deal'`;
+          if (!rawRow) throw new ZohoDealError(404, 'not_found', 'Deal record not found');
+          const existing = rowToDealView(rawRow);
+          const phoneCtx = evaluatePhoneContextPrompt({
+            invoice_number: next.invoice_number,
+            po_number: next.po_number,
+            phone_context_note: next.phone_context_note,
+          });
+          const fields = buildDealCanonicalFields({
+            title: existing.title,
+            customer_name: existing.customer_name,
+            stage: next.stage,
+            margin: next.margin,
+            invoice_number: next.invoice_number,
+            po_number: next.po_number,
+            phone_context_note: next.phone_context_note,
+            phone_context: phoneCtx,
+            zoho_filing_proposal_id: next.zoho_filing_proposal_id,
+            zoho_filing_state: next.zoho_filing_state,
+            zoho_filing_receipt: next.zoho_filing_receipt,
+            occurred_at: existing.occurred_at,
+            completed_at: next.completed_at,
+            workspace: existing.workspace,
+            existingFields: rawRow.fields,
+          });
+          const content = { fields, body: next.notes, attachments: [], trashed: false };
+          const changed = await changeRecord(tx, tenantId, {
+            recordId,
+            baseVersionId: expectedVersionId,
+            content,
+            actor: { id: null, kind: 'owner' },
+            source: 'owner_edit',
+            action: next.action,
+            ...(next.auditDetail ? { audit: { detail: next.auditDetail } } : {}),
+          });
+          const hash = contentHash(recordId, 'deal', content);
+          return rowToDealView({
+            id: recordId,
+            current_version_id: changed.versionId,
+            content_hash: hash,
+            fields,
+            body: next.notes,
+          });
+        });
+      } catch (err) {
+        if (err instanceof RecordConflict) {
+          throw new ZohoDealError(409, 'deal_conflict', 'Deal record changed since it was read');
+        }
+        throw err;
+      }
     },
   };
 }
 
 /** In-memory canonical deal store for unit/HTTP tests without Postgres. */
-export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
-  const deals = new Map<string, DealRecordView>();
+export function createMemoryZohoDealStore(): ZohoDealStore & {
+  clear(): void;
+  /** Test helper to inspect raw stored canonical fields. */
+  getRawFields(recordId: string): Record<string, Json> | null;
+  /** Test helper to simulate a canonical edit to custom fields/tags/workspaces. */
+  patchRawFields(recordId: string, patch: Record<string, Json>): void;
+} {
+  const deals = new Map<string, { view: DealRecordView; rawFields: Record<string, Json> }>();
 
   return {
     clear() {
       deals.clear();
     },
+    getRawFields(recordId: string) {
+      return deals.get(recordId)?.rawFields ?? null;
+    },
+    patchRawFields(recordId: string, patch: Record<string, Json>) {
+      const entry = deals.get(recordId);
+      if (!entry) return;
+      const merged = { ...entry.rawFields, ...patch };
+      const view = rowToDealView({
+        id: entry.view.record_id,
+        current_version_id: entry.view.version_id,
+        content_hash: entry.view.content_hash,
+        fields: merged,
+        body: entry.view.notes,
+      });
+      deals.set(recordId, { view, rawFields: merged });
+    },
     async listDeals(opts: ListDealsOptions = {}) {
       const limit = Math.min(100, Math.max(1, Math.floor(opts.limit ?? 50)));
       const offset = Math.max(0, Math.floor(opts.offset ?? 0));
-      const all = [...deals.values()];
+      const all = [...deals.values()].map((e) => e.view);
       const slice = all.slice(offset, offset + limit);
       return { deals: slice, has_more: offset + limit < all.length };
     },
@@ -511,7 +597,7 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
       if (!UUID_RE.test(recordId)) {
         throw new ZohoDealError(422, 'invalid_params', 'Deal record ID must be a valid UUID');
       }
-      return deals.get(recordId) ?? null;
+      return deals.get(recordId)?.view ?? null;
     },
     async createDeal(input: CreateDealInput, now: Date) {
       const customerName = cleanOptionalText(input.customer_name, 160);
@@ -548,6 +634,7 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
         phone_context: phoneCtx,
         zoho_filing_proposal_id: null,
         zoho_filing_state: 'not_proposed',
+        zoho_filing_receipt: null,
         occurred_at: occurredAt,
         completed_at: null,
         workspace,
@@ -560,14 +647,15 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
         fields,
         body: notes,
       });
-      deals.set(recordId, view);
+      deals.set(recordId, { view, rawFields: fields });
       return view;
     },
     async updateDeal(recordId, expectedVersionId, next) {
-      const existing = deals.get(recordId);
-      if (!existing) throw new ZohoDealError(404, 'not_found', 'Deal record not found');
+      const entry = deals.get(recordId);
+      if (!entry) throw new ZohoDealError(404, 'not_found', 'Deal record not found');
+      const existing = entry.view;
       if (existing.version_id !== expectedVersionId) {
-        throw new ZohoDealError(409, 'conflict', 'Deal record changed since it was read');
+        throw new ZohoDealError(409, 'deal_conflict', 'Deal record changed since it was read');
       }
       const phoneCtx = evaluatePhoneContextPrompt({
         invoice_number: next.invoice_number,
@@ -585,9 +673,11 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
         phone_context: phoneCtx,
         zoho_filing_proposal_id: next.zoho_filing_proposal_id,
         zoho_filing_state: next.zoho_filing_state,
+        zoho_filing_receipt: next.zoho_filing_receipt,
         occurred_at: existing.occurred_at,
         completed_at: next.completed_at,
         workspace: existing.workspace,
+        existingFields: entry.rawFields,
       });
       const versionId = uuidv7();
       const hash = contentHash(recordId, 'deal', { fields, body: next.notes, attachments: [], trashed: false });
@@ -598,7 +688,7 @@ export function createMemoryZohoDealStore(): ZohoDealStore & { clear(): void } {
         fields,
         body: next.notes,
       });
-      deals.set(recordId, view);
+      deals.set(recordId, { view, rawFields: fields });
       return view;
     },
   };
@@ -638,6 +728,7 @@ export async function proposeZohoFiling(params: {
 
   const actionParams: ActionParamsByType['zoho.file_deal'] = {
     deal_record_id: deal.record_id,
+    deal_title: deal.title,
     customer_name: deal.customer_name,
     sale_amount_paise: deal.margin.sale_amount_paise,
     vendor_cost_paise: deal.margin.vendor_cost_paise,
@@ -652,7 +743,7 @@ export async function proposeZohoFiling(params: {
   return records.createActionProposal(
     'zoho.file_deal',
     actionParams,
-    `File Zoho reseller deal for ${deal.customer_name} (net margin ${deal.margin.formatted_margin_inr})`,
+    `File Zoho reseller deal "${deal.title}" for ${deal.customer_name} (net margin ${deal.margin.formatted_margin_inr})`,
     deal.record_id,
     params.idempotencyKey ?? `zoho-file-${deal.record_id}-${deal.version_id}`,
   );
@@ -660,15 +751,19 @@ export async function proposeZohoFiling(params: {
 
 /**
  * Verifies a §11 `zoho.file_deal` proposal is strictly `approved`, bound to this exact deal
- * (`about_record_id` AND `params.deal_record_id`), and matches the deal's financial amounts and
- * invoice/PO references before allowing transition to `approved_zoho_filing`. Fails closed on any mismatch.
+ * (`about_record_id` AND `params.deal_record_id`), and matches the COMPLETE approved deal payload
+ * (customer, title, financial amounts, invoice/PO, and phone_context_note) before allowing
+ * finalization. Fails closed on any mismatch (CR #26, Qodo #02).
  */
 export async function assertApprovedZohoProposal(params: {
   dealRecordId: string;
   expectedDeal: {
+    title: string;
+    customer_name: string;
     margin: DealMarginSummary;
     invoice_number: string | null;
     po_number: string | null;
+    phone_context_note: string | null;
   };
   proposalId: string | undefined;
   verifier: ZohoApprovalVerifier | undefined;
@@ -723,17 +818,20 @@ export async function assertApprovedZohoProposal(params: {
   const normOpt = (v: unknown): string | null =>
     typeof v === 'string' && v.trim() ? v.trim() : null;
   if (
-    p.sale_amount_paise !== params.expectedDeal.margin.sale_amount_paise
+    normOpt(p.customer_name) !== params.expectedDeal.customer_name
+    || (p.deal_title !== undefined && normOpt(p.deal_title) !== params.expectedDeal.title)
+    || p.sale_amount_paise !== params.expectedDeal.margin.sale_amount_paise
     || p.vendor_cost_paise !== params.expectedDeal.margin.vendor_cost_paise
     || p.gst_fees_paise !== params.expectedDeal.margin.gst_fees_paise
     || p.net_margin_paise !== params.expectedDeal.margin.net_margin_paise
     || normOpt(p.invoice_number) !== params.expectedDeal.invoice_number
     || normOpt(p.po_number) !== params.expectedDeal.po_number
+    || normOpt(p.phone_context_note) !== params.expectedDeal.phone_context_note
   ) {
     throw new ZohoDealError(
       409,
       'approval_mismatch',
-      'Deal financials or invoice/PO reference diverge from the approved Zoho filing proposal',
+      'Deal customer, financials, invoice/PO, or phone context diverge from the approved Zoho filing proposal',
     );
   }
   return proposal.id;

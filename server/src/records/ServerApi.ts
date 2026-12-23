@@ -960,6 +960,31 @@ export class ServerApi implements NamBoxApi {
     await this._runWaiting(tx, a.id);
   }
 
+  /**
+   * V2-27 (Qodo #13 / CR #20): Settles an approved `zoho.file_deal` action proposal once the
+   * external Zoho filing receipt/reference is confirmed, recording its outcome, receipt, audit
+   * event, and running any dependent waiting actions.
+   */
+  async settleZohoFilingAction(proposalId: string, receipt: Record<string, unknown>): Promise<void> {
+    await this.tx(async (tx) => {
+      const a = await this._actionOf(tx, proposalId);
+      if (a.action_type !== 'zoho.file_deal' || a.state !== 'approved') return;
+      if (a.outcome !== null) return;
+      const jsonReceipt = receipt as { [key: string]: Json };
+      await tx`UPDATE action_proposals
+                  SET outcome = 'committed', receipt = ${JSON.stringify(jsonReceipt)}::text::jsonb
+                WHERE id = ${a.id}`;
+      await this._audit(tx, {
+        ...this._about(a),
+        outcome: 'committed',
+        contentHash: a.action_hash,
+        receipt: jsonReceipt,
+        reason: null,
+      });
+      await this._runWaiting(tx, a.id);
+    });
+  }
+
   /** An action that expired while still pending ends there: any approved action waiting on it fails now. */
   private async _settleExpired(tx: TransactionSql): Promise<void> {
     const now = this.clock.now();
@@ -1364,7 +1389,7 @@ export class ServerApi implements NamBoxApi {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
           (SELECT count(*)::int FROM v_current_records
-            WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture'))
+            WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture' AND coalesce(fields->>'inbox_state', 'triage') <> 'triaged'))
               AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
           (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;

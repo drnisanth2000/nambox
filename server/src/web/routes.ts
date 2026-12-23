@@ -1162,8 +1162,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...deps.capture,
   });
 
+  const recWithZohoSettle = deps.records as (ServerApi | undefined);
   mountZohoRoutes(api, {
     ...(deps.records ? { records: deps.records } : {}),
+    ...(recWithZohoSettle && typeof recWithZohoSettle.settleZohoFilingAction === 'function'
+      ? {
+          settleApprovedAction: (proposalId, receipt) =>
+            recWithZohoSettle.settleZohoFilingAction(proposalId, receipt),
+        }
+      : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.zoho,
@@ -1182,7 +1189,7 @@ const KNOWN_ACTION_TYPES = new Set<ActionType>([
   'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
   'mail.save_draft', 'mail.trash', 'mail.delete_forever',
   'mail.trash_batch', 'mail.untrash_batch',
-  'pdf.file', 'file.cleanup', 'agent.handoff', 'zoho.file_deal',
+  'pdf.file', 'file.cleanup', 'agent.handoff',
 ]);
 
 const PROPOSAL_ORIGINS = new Set(['rule', 'agent', 'owner_edit', 'revert', 'import']);

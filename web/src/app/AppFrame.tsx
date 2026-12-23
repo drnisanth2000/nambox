@@ -655,11 +655,11 @@ function AuthenticatedShell({
         open={newDialogOpen}
         onClose={closeNewDialog}
         emailProps={{
-          ...(matchWorkspaceRoute(route) ? { initialWorkspace: matchWorkspaceRoute(route)! } : {}),
+          ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),
         }}
         captureProps={{
-          ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => w.label) } : {}),
-          ...(matchWorkspaceRoute(route) ? { initialWorkspace: matchWorkspaceRoute(route)! } : {}),
+          ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => ({ key: w.key, label: w.label })) } : {}),
+          ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),
         }}
       />
     </div>

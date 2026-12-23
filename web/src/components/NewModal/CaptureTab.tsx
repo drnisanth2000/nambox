@@ -10,9 +10,11 @@ import {
 import './NewModal.css'
 import './CaptureTab.css'
 
+export type CaptureWorkspaceOption = string | { key: string; label: string }
+
 export interface CaptureTabProps {
   initialWorkspace?: string
-  workspaces?: readonly string[]
+  workspaces?: readonly CaptureWorkspaceOption[]
   onCapture?: (payload: CapturePayload, idempotencyKey?: string) => Promise<CaptureReceipt>
   onCaptured?: (receipt: CaptureReceipt) => void
 }
@@ -30,6 +32,9 @@ export function CaptureTab({
   onCapture,
   onCaptured,
 }: CaptureTabProps) {
+  const normalizedWorkspaces = workspaces.map((ws) =>
+    typeof ws === 'string' ? { key: ws, label: ws } : { key: ws.key, label: ws.label },
+  )
   const [text, setText] = useState('')
   const [showOptions, setShowOptions] = useState(false)
   const [title, setTitle] = useState('')
@@ -39,12 +44,16 @@ export function CaptureTab({
   const [error, setError] = useState<string | null>(null)
   const [receipt, setReceipt] = useState<CaptureReceipt | null>(null)
 
+  // Track draft revision so an async response never wipes newer edits (Qodo #06, CR #32).
+  const draftRevisionRef = useRef(0)
   const intentKeyRef = useRef<string | null>(null)
   useEffect(() => {
+    draftRevisionRef.current += 1
     intentKeyRef.current = null
   }, [text, title, url, workspace])
 
   const submit = async () => {
+    if (submitting) return
     const trimmed = text.trim()
     if (!trimmed) {
       setError('Type or paste a quick note before capturing.')
@@ -63,6 +72,7 @@ export function CaptureTab({
       }
     }
 
+    const submittedRevision = draftRevisionRef.current
     setSubmitting(true)
     setError(null)
     try {
@@ -78,9 +88,11 @@ export function CaptureTab({
       const res = await submitter(payload, key)
       intentKeyRef.current = null
       setReceipt(res)
-      setText('')
-      setTitle('')
-      setUrl('')
+      if (draftRevisionRef.current === submittedRevision) {
+        setText('')
+        setTitle('')
+        setUrl('')
+      }
       onCaptured?.(res)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not capture note to Inbox.')
@@ -116,6 +128,7 @@ export function CaptureTab({
           id="nb-capture-text"
           className="nb-textarea nb-capture-textarea"
           value={text}
+          disabled={submitting}
           onChange={(e) => {
             setText(e.target.value)
             if (error) setError(null)
@@ -152,6 +165,7 @@ export function CaptureTab({
                 className="nb-input"
                 type="text"
                 value={title}
+                disabled={submitting}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Auto-filled from first line"
                 data-testid="capture-title-input"
@@ -166,13 +180,14 @@ export function CaptureTab({
                 id="nb-capture-workspace"
                 className="nb-select"
                 value={workspace}
+                disabled={submitting}
                 onChange={(e) => setWorkspace(e.target.value)}
                 data-testid="capture-workspace-select"
               >
                 <option value="">Triage in Inbox</option>
-                {workspaces.map((ws) => (
-                  <option key={ws} value={ws}>
-                    {ws}
+                {normalizedWorkspaces.map((ws) => (
+                  <option key={ws.key} value={ws.key}>
+                    {ws.label}
                   </option>
                 ))}
               </select>
@@ -188,6 +203,7 @@ export function CaptureTab({
               className="nb-input"
               type="url"
               value={url}
+              disabled={submitting}
               onChange={(e) => setUrl(e.target.value)}
               placeholder="https://…"
               data-testid="capture-url-input"

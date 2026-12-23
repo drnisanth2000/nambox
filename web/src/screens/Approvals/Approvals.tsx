@@ -596,6 +596,9 @@ export function ActionParams({
         const rem = abs % 100
         return `${sign}₹${rupees.toLocaleString('en-IN')}.${String(rem).padStart(2, '0')}`
       }
+      if (str(p.deal_title) || str(p.deal_record_id)) {
+        rows.push({ label: 'Deal', value: str(p.deal_title) || str(p.deal_record_id) })
+      }
       rows.push({ label: 'Customer', value: str(p.customer_name) })
       rows.push({ label: 'Sale amount', value: formatInr(p.sale_amount_paise) })
       rows.push({ label: 'Vendor cost', value: formatInr(p.vendor_cost_paise) })

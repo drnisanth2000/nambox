@@ -244,9 +244,9 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
     });
     expect(whilePending.status).toBe(409);
 
-    // Owner approves the §11 proposal -> advancing to approved_zoho_filing succeeds!
+    // Owner approves the §11 proposal -> advancing WITHOUT zoho_filing_ref fails closed (422 filing_receipt_required)
     proposals.set(action_proposal.id, { ...action_proposal, state: 'approved' as ProposalState });
-    const s4 = await app.request(`/api/v1/zoho/deals/${d2.record_id}/advance`, {
+    const missingReceipt = await app.request(`/api/v1/zoho/deals/${d2.record_id}/advance`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -254,15 +254,29 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
         approved_action_proposal_id: action_proposal.id,
       }),
     });
+    expect(missingReceipt.status).toBe(422);
+
+    // Advancing WITH confirmed external Zoho filing receipt succeeds!
+    const s4 = await app.request(`/api/v1/zoho/deals/${d2.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        target_stage: 'approved_zoho_filing',
+        approved_action_proposal_id: action_proposal.id,
+        zoho_filing_ref: 'ZOHO-INV-2026-4471',
+      }),
+    });
     expect(s4.status).toBe(200);
     const finalDeal = (await s4.json()) as {
       stage: string;
       zoho_filing_state: string;
+      zoho_filing_receipt: string | null;
       completed_at: string | null;
       margin: { net_margin_paise: number };
     };
     expect(finalDeal.stage).toBe('approved_zoho_filing');
     expect(finalDeal.zoho_filing_state).toBe('approved_filed');
+    expect(finalDeal.zoho_filing_receipt).toBe('ZOHO-INV-2026-4471');
     expect(finalDeal.completed_at).toBe(fixedNow.toISOString());
     expect(finalDeal.margin.net_margin_paise).toBe(460_000);
   });
@@ -426,10 +440,48 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
       },
     };
 
+    const settledReceipts: Array<{ id: string; receipt: Record<string, unknown> }> = [];
     const app = createApp({
-      zoho: { store, records: fakeRecords as never, approvalVerifier: verifier, now: () => fixedNow },
+      zoho: {
+        store,
+        records: fakeRecords as never,
+        approvalVerifier: verifier,
+        settleApprovedAction: async (id, receipt) => {
+          settledReceipts.push({ id, receipt });
+        },
+        now: () => fixedNow,
+      },
     });
     const headers = { 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' };
+
+    // CR #21: generic POST /api/v1/actions rejects zoho.file_deal with 422
+    const genericZoho = await app.request('/api/v1/actions', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        action_type: 'zoho.file_deal',
+        params: {
+          deal_record_id: '01950000-0000-7000-8000-000000000447',
+          customer_name: 'Apex Diagnostics',
+          sale_amount_paise: 1_000_000,
+          vendor_cost_paise: 700_000,
+          gst_fees_paise: 50_000,
+          net_margin_paise: 250_000,
+          currency: 'INR',
+        },
+        rationale: 'bypass attempt',
+        about_record_id: null,
+      }),
+    });
+    expect(genericZoho.status).toBe(422);
+
+    // Qodo #08: oversized attachment_name (>255 chars) rejected with 422
+    const bigAttach = await app.request('/api/v1/zoho/parser/run', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ subject: 'ok', body: 'ok', attachment_name: 'a'.repeat(256) }),
+    });
+    expect(bigAttach.status).toBe(422);
 
     // Create deal in custom workspace 'Clinic'
     const c1 = await app.request('/api/v1/zoho/deals', {
@@ -444,6 +496,13 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
     });
     const deal = (await c1.json()) as { record_id: string; workspace: string };
     expect(deal.workspace).toBe('Clinic');
+
+    // CR #23: Simulate canonical edit adding a custom tag & second workspace
+    store.patchRawFields(deal.record_id, {
+      workspaces: ['Clinic', 'Company'],
+      tags: ['deal', 'zoho', 'stage:payment_received', 'priority-vip'],
+      custom_note: 'keep-me',
+    });
 
     // Invalid / oversized text fields on /advance return 422
     const badText = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
@@ -460,13 +519,17 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
     });
     expect(nonStringNotes.status).toBe(422);
 
-    // Advance to vendor_purchase & cost_receipt -> workspace stays 'Clinic'
+    // Advance to vendor_purchase & cost_receipt -> workspace, extra workspace, custom tags & custom_note preserved!
     const s2 = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ target_stage: 'vendor_purchase', vendor_cost_paise: 700_000 }),
     });
     expect(((await s2.json()) as { workspace: string }).workspace).toBe('Clinic');
+    const rawAfterS2 = store.getRawFields(deal.record_id);
+    expect(rawAfterS2?.custom_note).toBe('keep-me');
+    expect(rawAfterS2?.workspaces).toEqual(['Clinic', 'Company']);
+    expect(rawAfterS2?.tags).toContain('priority-vip');
 
     const s3 = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
       method: 'POST',
@@ -475,58 +538,94 @@ describe('GB10 Zoho 4-Stage Deal Tracker & Parser Worker Slot', () => {
     });
     expect(((await s3.json()) as { workspace: string }).workspace).toBe('Clinic');
 
-    // Propose & approve
+    // Propose & guard against duplicate pending proposal (Qodo #03)
     const propRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
       method: 'POST',
       headers,
       body: '{}',
     });
+    expect(propRes.status).toBe(201);
     const { action_proposal } = (await propRes.json()) as { action_proposal: ActionProposal };
+
+    const dupPropRes = await app.request(`/api/v1/zoho/deals/${deal.record_id}/propose-filing`, {
+      method: 'POST',
+      headers,
+      body: '{}',
+    });
+    expect(dupPropRes.status).toBe(409);
 
     // 1. Approved proposal with about_record_id: null MUST fail closed (409)
     proposals.set(action_proposal.id, { ...action_proposal, state: 'approved', about_record_id: null });
     const nullAbout = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ target_stage: 'approved_zoho_filing', approved_action_proposal_id: action_proposal.id }),
+      body: JSON.stringify({
+        target_stage: 'approved_zoho_filing',
+        approved_action_proposal_id: action_proposal.id,
+        zoho_filing_ref: 'ZOHO-REF-1',
+      }),
     });
     expect(nullAbout.status).toBe(409);
 
-    // 2. Approved proposal with mismatched params.sale_amount_paise MUST fail closed (409)
+    // 2. Approved proposal with mismatched customer_name or sale_amount_paise MUST fail closed (409, CR #26)
     proposals.set(action_proposal.id, {
       ...action_proposal,
       state: 'approved',
       about_record_id: deal.record_id,
-      params: { ...action_proposal.params, sale_amount_paise: 999_999 },
+      params: { ...action_proposal.params, customer_name: 'Different Customer' },
     });
-    const diverged = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+    const divergedCust = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ target_stage: 'approved_zoho_filing', approved_action_proposal_id: action_proposal.id }),
+      body: JSON.stringify({
+        target_stage: 'approved_zoho_filing',
+        approved_action_proposal_id: action_proposal.id,
+        zoho_filing_ref: 'ZOHO-REF-1',
+      }),
     });
-    expect(diverged.status).toBe(409);
+    expect(divergedCust.status).toBe(409);
 
-    // 3. Valid approved proposal, but attacker tries to tamper with sale_amount_paise in /advance body -> 409!
+    // 3. Valid approved proposal, but attacker tries to tamper with sale_amount_paise or phone_context_note -> 409! (Qodo #02)
     proposals.set(action_proposal.id, { ...action_proposal, state: 'approved', about_record_id: deal.record_id });
-    const tamper = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+    const tamperAmount = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         target_stage: 'approved_zoho_filing',
         approved_action_proposal_id: action_proposal.id,
         sale_amount_paise: 2_500_000,
+        zoho_filing_ref: 'ZOHO-REF-1',
       }),
     });
-    expect(tamper.status).toBe(409);
+    expect(tamperAmount.status).toBe(409);
 
-    // 4. Clean advance without tampering succeeds & preserves workspace 'Clinic'
+    const tamperPhoneNote = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        target_stage: 'approved_zoho_filing',
+        approved_action_proposal_id: action_proposal.id,
+        phone_context_note: 'Injected unapproved phone context',
+        zoho_filing_ref: 'ZOHO-REF-1',
+      }),
+    });
+    expect(tamperPhoneNote.status).toBe(409);
+
+    // 4. Clean advance with zoho_filing_ref succeeds, preserves workspace 'Clinic', and settles approved action (Qodo #13, CR #20)!
     const cleanFinal = await app.request(`/api/v1/zoho/deals/${deal.record_id}/advance`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ target_stage: 'approved_zoho_filing', approved_action_proposal_id: action_proposal.id }),
+      body: JSON.stringify({
+        target_stage: 'approved_zoho_filing',
+        approved_action_proposal_id: action_proposal.id,
+        zoho_filing_ref: 'ZOHO-INV-7001',
+      }),
     });
     expect(cleanFinal.status).toBe(200);
     expect(((await cleanFinal.json()) as { workspace: string }).workspace).toBe('Clinic');
+    expect(settledReceipts).toHaveLength(1);
+    expect(settledReceipts[0]!.id).toBe(action_proposal.id);
+    expect(settledReceipts[0]!.receipt.filing_ref).toBe('ZOHO-INV-7001');
 
     // Pagination check on GET /api/v1/zoho/deals
     await app.request('/api/v1/zoho/deals', {

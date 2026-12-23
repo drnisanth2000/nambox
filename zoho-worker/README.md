@@ -4,7 +4,12 @@ This directory is the isolated Python worker slot for the owner's tested Zoho re
 
 ## Configuration
 
-Set `NAMBOX_ZOHO_PARSER_CMD` in the untracked server `.env` (forwarded in `deploy/compose.yml`) to the absolute path of your parser script or executable (for example, `/opt/nambox/zoho-worker/parser.py`).
+Set `NAMBOX_ZOHO_PARSER_CMD` in the untracked server `.env` (forwarded in `deploy/compose.yml`) to the absolute path of your parser script or executable **inside the `nambox` runtime environment** (for example, `/opt/nambox/zoho-worker/parser.py`).
+
+### Container Deployment Note
+The default `deploy/Dockerfile` ships a minimal Node.js runtime image without Python or `zoho-worker/` baked in. When deploying via Docker Compose with a custom parser:
+1. Mount your host parser directory read-only into the `nambox` container (e.g. `./zoho-worker:/opt/nambox/zoho-worker:ro` in a local compose override).
+2. Either supply a standalone Linux Arm64 executable for `NAMBOX_ZOHO_PARSER_CMD`, or build a thin local overlay image `FROM nambox-server:local` that installs `python3` if your drop-in parser is a `.py` script.
 
 When `NAMBOX_ZOHO_PARSER_CMD` is unset, NamBox fails closed (`503 parser_not_configured`) and never spawns a subprocess.
 

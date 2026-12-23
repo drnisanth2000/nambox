@@ -6,9 +6,12 @@
 // Offers 3 explicit owner choices: Delete only / Update existing / Not a duplicate.
 // Never auto-deletes without an approved §11 proposal.
 import type { Sql } from 'postgres';
+import { ApiError } from '../../../web/src/api/errors.js';
 import { appendAuditEvent, type ActorKind } from '../db/audit.js';
 import { type Json, sha256Canonical, uuidv7 } from '../db/canonical.js';
 import { withTenant } from '../db/tenant.js';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const DEDUP_LOOKBACK_DAYS = 90;
 export const TFIDF_HIGH_THRESHOLD = 0.82;
@@ -171,42 +174,64 @@ export function extractSenderDomain(raw: string): string {
 
 /**
  * Extracts a canonical billing/statement period key from text or an explicit period_key.
- * Examples:
- *  - "2026-11" -> "2026-11"
- *  - "November 2026" / "Nov 2026" / "Nov-2026" -> "2026-11"
- *  - "Q3 2026" -> "2026-Q3"
- *  - "FY2026-27" / "FY 2026-27" -> "FY2026-27"
+ * Priority order prevents generation dates like "generated 2026-12-01" from masking the
+ * actual billing month ("Statement for November 2026"):
+ *  1. Explicit `period_key`
+ *  2. Month name + 4-digit year ("November 2026", "Nov 2026", "Nov-2026") or 4-digit year + month name
+ *  3. Month name + 2-digit year ("Nov'26", "Nov-26", "Nov 26")
+ *  4. MM/YYYY or MM-YYYY ("11/2026", "12-2026") not preceded by a day component
+ *  5. Standalone ISO YYYY-MM (strictly NOT followed by -DD or /DD)
+ *  6. Quarter ("Q3 2026") and India FY ("FY2026-27")
  */
 export function extractPeriodKey(text: string, explicit?: string | null): string | null {
   if (explicit && explicit.trim()) {
     return normalizePeriodString(explicit.trim());
   }
-  const isoYearMonth = text.match(/\b(20\d{2})[-/](0[1-9]|1[0-2])\b/);
+
+  const monthNameYear4 = text.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,.\s-]+(20\d{2})\b/i,
+  );
+  if (monthNameYear4) {
+    const mm = MONTH_MAP[monthNameYear4[1]!.toLowerCase()];
+    if (mm) return `${monthNameYear4[2]}-${mm}`;
+  }
+
+  const year4MonthName = text.match(
+    /\b(20\d{2})[,.\s-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i,
+  );
+  if (year4MonthName) {
+    const mm = MONTH_MAP[year4MonthName[2]!.toLowerCase()];
+    if (mm) return `${year4MonthName[1]}-${mm}`;
+  }
+
+  const monthNameYear2 = text.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:['’]|[-/\s]+)(\d{2})\b/i,
+  );
+  if (monthNameYear2) {
+    const mm = MONTH_MAP[monthNameYear2[1]!.toLowerCase()];
+    if (mm) return `20${monthNameYear2[2]}-${mm}`;
+  }
+
+  const monthSlashYear = text.match(/(?<![\d/-])\b(0[1-9]|1[0-2])[-/](20\d{2})\b/);
+  if (monthSlashYear) {
+    return `${monthSlashYear[2]}-${monthSlashYear[1]}`;
+  }
+
+  const isoYearMonth = text.match(/\b(20\d{2})[-/](0[1-9]|1[0-2])\b(?![-/]\d{1,2}\b)/);
   if (isoYearMonth) {
     return `${isoYearMonth[1]}-${isoYearMonth[2]}`;
   }
-  const monthNameYear = text.match(
-    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[,.\s-]+(20\d{2})\b/i,
-  );
-  if (monthNameYear) {
-    const mm = MONTH_MAP[monthNameYear[1]!.toLowerCase()];
-    if (mm) return `${monthNameYear[2]}-${mm}`;
-  }
-  const yearMonthName = text.match(
-    /\b(20\d{2})[,.\s-]+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i,
-  );
-  if (yearMonthName) {
-    const mm = MONTH_MAP[yearMonthName[2]!.toLowerCase()];
-    if (mm) return `${yearMonthName[1]}-${mm}`;
-  }
+
   const quarter = text.match(/\bQ([1-4])[\s-]*(20\d{2})\b/i);
   if (quarter) {
     return `${quarter[2]}-Q${quarter[1]}`;
   }
+
   const fy = text.match(/\bFY[\s-]*(20\d{2})[-/](\d{2})\b/i);
   if (fy) {
     return `FY${fy[1]}-${fy[2]}`;
   }
+
   return null;
 }
 
@@ -719,23 +744,27 @@ export async function loadRecentMailCandidatesFromDb(
 
     return rows.map((row) => {
       const f = row.fields ?? {};
-      const subject = typeof f.subject === 'string' ? f.subject : '';
-      const sender = typeof f.from === 'string'
-        ? f.from
-        : (typeof f.sender === 'string' ? f.sender : '');
+      const subject = typeof f.title === 'string' && f.title.trim()
+        ? f.title
+        : (typeof f.subject === 'string' ? f.subject : '');
+      const sender = typeof f.sender === 'string' && f.sender.trim()
+        ? f.sender
+        : (typeof f.from === 'string' ? f.from : '');
       const threadId = typeof f.thread_id === 'string' ? f.thread_id : null;
       const periodKey = typeof f.period_key === 'string' ? f.period_key : null;
-      const occurredAt = typeof f.occurred_at === 'string'
-        ? f.occurred_at
-        : (typeof f.received_at === 'string'
-          ? f.received_at
-          : (row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)));
+      const occurredAt = typeof f.sent_at === 'string' && f.sent_at.trim()
+        ? f.sent_at
+        : (typeof f.occurred_at === 'string' && f.occurred_at.trim()
+          ? f.occurred_at
+          : (typeof f.received_at === 'string' && f.received_at.trim()
+            ? f.received_at
+            : (row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at))));
       const attachmentHashes = Array.isArray(row.attachments)
         ? row.attachments
           .map((a) => (typeof a?.blob_sha256 === 'string' ? a.blob_sha256 : ''))
           .filter((h) => SHA256_RE.test(h))
         : [];
-      const phi = f.phi === true || f.sensitivity === 'phi';
+      const phi = f.phi === true || f.sensitivity === 'phi' || Boolean(f.held);
 
       return {
         record_id: row.record_id,
@@ -770,13 +799,17 @@ export interface RecordDedupDecisionResult {
 /**
  * Records the owner's 3-option dedup decision onto canonical `action_proposals` + `audit_events`.
  * Never auto-deletes: `delete_only` and `update_and_delete` create a PENDING §11 `mail.trash`
- * proposal requiring explicit approval with its `action_hash`.
+ * proposal whose `params` strictly match `checkActionParams('mail.trash', ...)` (`{ mail_id }`),
+ * storing dedup choice & original record reference in `rationale` and `audit_events.detail`.
  */
 export async function recordDedupDecisionInDb(
   sql: Sql,
   tenantId: string,
   input: RecordDedupDecisionInput,
 ): Promise<RecordDedupDecisionResult> {
+  if (!UUID_RE.test(input.incoming_record_id) || !UUID_RE.test(input.matched_record_id)) {
+    throw new ApiError(422, 'invalid_params', 'incoming_record_id and matched_record_id must be valid UUIDs');
+  }
   const actor = input.actor ?? { id: tenantId, kind: 'owner' as ActorKind };
 
   return withTenant(sql, tenantId, async (tx) => {
@@ -786,16 +819,14 @@ export async function recordDedupDecisionInDb(
     if (input.choice === 'delete_only' || input.choice === 'update_and_delete') {
       const params: { [key: string]: Json } = {
         mail_id: input.incoming_record_id,
-        dedup_choice: input.choice,
-        original_record_id: input.matched_record_id,
       };
       actionProposalId = uuidv7();
       actionHashHex = sha256Canonical({ action_type: 'mail.trash', params });
       const now = new Date();
       const expiresAt = new Date(now.getTime() + DEDUP_PROPOSAL_TTL_MS);
       const rationale = input.choice === 'delete_only'
-        ? 'History Dedup Guard: delete duplicate mail (already recorded)'
-        : 'History Dedup Guard: update original record and move duplicate mail to Bin';
+        ? `History Dedup Guard (${input.choice}): move duplicate mail to Bin (original record ${input.matched_record_id})`
+        : `History Dedup Guard (${input.choice}): update original record ${input.matched_record_id} and move duplicate mail to Bin`;
 
       await tx`
         INSERT INTO action_proposals (

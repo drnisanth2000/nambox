@@ -1106,7 +1106,7 @@ const KNOWN_ACTION_TYPES = new Set<ActionType>([
   'browser.open', 'email.send', 'archive.copy', 'trash.move',
   'mail.reply', 'mail.new', 'mail.forward', 'mail.archive',
   'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
-  'mail.save_draft', 'mail.trash', 'mail.delete_forever',
+  'mail.save_draft', 'mail.trash', 'mail.delete_forever', 'mail.unspam',
   'mail.trash_batch', 'mail.untrash_batch',
   'pdf.file', 'file.cleanup', 'agent.handoff',
 ]);

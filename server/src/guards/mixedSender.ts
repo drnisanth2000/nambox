@@ -2,10 +2,13 @@
 // Trusted senders (banks, utilities, clinics, fund houses, government portals) send BOTH
 // high-value transactional mail (statements, OTPs, debit alerts) and low-value promotional
 // offers. This guard:
-//   1. Classifies compound (sender, sub-intent).
-//   2. Requires confidence >= 0.95 (TAU_DELETE_FROM_TRUSTED) AND zero transactional anchors
+//   1. Parses the RFC-5322 sender addr-spec safely (strips quoted display names, rejects
+//      multiple addr-specs) so spoofed display names cannot impersonate trusted senders.
+//   2. Trusts ONLY exact configured emails/domains (or explicit exact-match allowlist),
+//      never generic substring keywords like "bank" or "gov".
+//   3. Requires confidence >= 0.95 (TAU_DELETE_FROM_TRUSTED) AND zero transactional anchors
 //      (account last-4, folio, statement PDF, ₹/INR amount, invoice/order ID) before allowing Bin.
-//   3. NEVER routes promos from trusted senders to Gmail Mark Spam (always Bin, never Spam).
+//   4. NEVER routes promos from trusted senders to Gmail Mark Spam (always Bin, never Spam).
 
 export const TAU_DELETE_FROM_TRUSTED = 0.95;
 
@@ -33,7 +36,7 @@ export interface MixedSenderInput {
   confidence: number;
   /** Optional explicit sub-intent override; auto-classified when omitted. */
   sub_intent?: MixedSenderSubIntent;
-  /** Optional trusted sender emails or domains (e.g. "alerts@coastalbank.example.test" or "coastalbank.example.test"). */
+  /** Optional trusted sender emails or exact domains (e.g. "alerts@coastalbank.example.test" or "coastalbank.example.test"). */
   trusted_senders?: readonly string[];
 }
 
@@ -55,24 +58,118 @@ export interface MixedSenderGuardResult {
   warning_detail: string | null;
 }
 
-/** Built-in synthetic trusted institutional domain hints for V2 Core fixtures & defaults. */
-export const DEFAULT_TRUSTED_DOMAIN_KEYWORDS: readonly string[] = [
-  'bank',
-  'coastalbank',
-  'companybank',
-  'fundhouse',
-  'utility',
-  'coastalutility',
-  'diagnostics',
-  'apexdiagnostics',
-  'pension',
-  'apexpension',
-  'medicalboard',
-  'gov',
-  'incometax',
-  'gst',
-  'clinic',
+/**
+ * Built-in exact synthetic trusted institutional domains for V2 Core fixtures.
+ * NEVER uses generic substring matching (e.g. "bank" or "gov"), so `phishbank.example.test`
+ * is never mistakenly trusted.
+ */
+export const DEFAULT_TRUSTED_DOMAINS: readonly string[] = [
+  'coastalbank.example.test',
+  'companybank.example.test',
+  'fundhouse.example.test',
+  'coastalutility.example.test',
+  'apexdiagnostics.example.test',
+  'apexpension.example.test',
+  'medicalboard.example.test',
 ];
+
+export interface ParsedSenderHeader {
+  email: string;
+  domain: string;
+  displayName: string;
+  malformed: boolean;
+}
+
+const ADDR_SPEC_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+/**
+ * Strips RFC-5322 quoted strings ("...") from a header value, returning both the extracted
+ * quoted text (for display-name inspection) and the unquoted remainder.
+ */
+function stripQuotedStrings(raw: string): { unquoted: string; quotedParts: string[]; unclosedQuote: boolean } {
+  let out = '';
+  const quotedParts: string[] = [];
+  let inQuote = false;
+  let currentQuoted = '';
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inQuote) {
+      if (escaped) {
+        currentQuoted += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuote = false;
+        quotedParts.push(currentQuoted);
+        currentQuoted = '';
+        out += ' ';
+      } else {
+        currentQuoted += ch;
+      }
+    } else if (ch === '"') {
+      inQuote = true;
+    } else {
+      out += ch;
+    }
+  }
+  return { unquoted: out, quotedParts, unclosedQuote: inQuote };
+}
+
+/**
+ * Safely parses an RFC-5322 `From:` header value:
+ * - Strips quoted display-name strings first so `"CoastalBank <alerts@coastalbank.example.test>" <phish@evil.example.test>`
+ *   extracts `phish@evil.example.test` and preserves `"CoastalBank <alerts@coastalbank.example.test>"` as displayName.
+ * - Rejects multiple angle-bracketed addresses or comma-separated multiple addr-specs (`malformed: true`).
+ */
+export function parseSenderHeader(raw: string): ParsedSenderHeader {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\r\n\u0000-\u001f\u007f]/.test(trimmed)) {
+    return { email: '', domain: '', displayName: '', malformed: true };
+  }
+
+  const { unquoted, quotedParts, unclosedQuote } = stripQuotedStrings(trimmed);
+  if (unclosedQuote) {
+    return { email: '', domain: '', displayName: trimmed, malformed: true };
+  }
+
+  // Reject comma-separated multiple addresses in unquoted text.
+  if (unquoted.includes(',')) {
+    return { email: '', domain: '', displayName: [...quotedParts, unquoted].join(' ').trim(), malformed: true };
+  }
+
+  const angleMatches = [...unquoted.matchAll(/<([^<>]*)>/g)];
+  if (angleMatches.length > 1) {
+    return { email: '', domain: '', displayName: [...quotedParts, unquoted].join(' ').trim(), malformed: true };
+  }
+
+  let email = '';
+  let displayName = '';
+
+  if (angleMatches.length === 1) {
+    email = angleMatches[0]![1]!.trim().toLowerCase();
+    const withoutAngle = unquoted.replace(/<[^<>]*>/g, ' ').trim();
+    displayName = [...quotedParts, withoutAngle].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+  } else {
+    // Bare addr-spec (no angle brackets)
+    const tokens = unquoted.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length !== 1) {
+      return { email: '', domain: '', displayName: [...quotedParts, unquoted].join(' ').trim(), malformed: true };
+    }
+    email = tokens[0]!.toLowerCase();
+    displayName = quotedParts.join(' ').trim();
+  }
+
+  if (!ADDR_SPEC_RE.test(email)) {
+    return { email: '', domain: '', displayName, malformed: true };
+  }
+
+  const at = email.lastIndexOf('@');
+  const domain = email.slice(at + 1).toLowerCase();
+  return { email, domain, displayName, malformed: false };
+}
 
 const ACCOUNT_LAST4_RE =
   /\b(?:a\/c|acct|account|card)\s*(?:no\.?|number|ending(?:\s+in)?|xx+|\*{2,4})?\s*(?:x{2,4}|\*{2,4})?\s*(\d{4})\b/i;
@@ -99,43 +196,33 @@ const PROMO_SIGNAL_RE =
 const TRANSACTIONAL_SIGNAL_RE =
   /\b(?:debited|credited|statement\s+for|e-?statement|payment\s+received|payment\s+due|bill\s+generated|otp|one[- ]time\s+password|security\s+alert|transaction\s+alert|invoice|order\s+confirmed|receipt|folio|netbanking|upi)\b/i;
 
-function normalizeSender(raw: string): { email: string; domain: string } {
-  const angle = raw.match(/<([^<>]+)>/);
-  const email = (angle ? angle[1]! : raw).trim().toLowerCase();
-  const at = email.lastIndexOf('@');
-  const domain = at >= 0 ? email.slice(at + 1).trim() : email;
-  return { email, domain };
-}
-
 /**
- * Checks whether the sender belongs to a trusted institutional sender list or trusted domain.
+ * Checks whether the sender matches an exact configured trusted email/domain or exact
+ * default trusted domain. Never uses generic substring matching.
  */
 export function isTrustedSender(
   rawSender: string,
   trustedSenders: readonly string[] = [],
 ): boolean {
-  const { email, domain } = normalizeSender(rawSender);
-  if (!email && !domain) return false;
+  const parsed = parseSenderHeader(rawSender);
+  if (parsed.malformed || !parsed.email || !parsed.domain) return false;
 
-  for (const rawEntry of trustedSenders) {
+  const { email, domain } = parsed;
+  const allowlist = trustedSenders.length > 0
+    ? [...trustedSenders, ...DEFAULT_TRUSTED_DOMAINS]
+    : DEFAULT_TRUSTED_DOMAINS;
+
+  for (const rawEntry of allowlist) {
     const entry = rawEntry.trim().toLowerCase();
     if (!entry) continue;
     if (entry.includes('@')) {
       if (email === entry) return true;
-    } else if (domain === entry || domain.endsWith(`.${entry}`)) {
-      return true;
+    } else if (entry.includes('.')) {
+      // Exact domain match or subdomain of an explicit multi-label trusted domain
+      if (domain === entry || domain.endsWith(`.${entry}`)) return true;
     }
   }
 
-  // Fallback keyword match on domain labels (e.g. coastalbank.example.test)
-  const labels = domain.split('.').filter(Boolean);
-  for (const label of labels) {
-    for (const kw of DEFAULT_TRUSTED_DOMAIN_KEYWORDS) {
-      if (label === kw || label.includes(kw)) {
-        return true;
-      }
-    }
-  }
   return false;
 }
 
@@ -213,7 +300,9 @@ export function classifySubIntent(input: {
  * Evaluates the V2-30 Mixed-Sender Guard for a compound `(sender, sub-intent)` pair.
  */
 export function evaluateMixedSenderGuard(input: MixedSenderInput): MixedSenderGuardResult {
-  const { email, domain } = normalizeSender(input.sender);
+  const parsed = parseSenderHeader(input.sender);
+  const email = parsed.email;
+  const domain = parsed.domain;
   const trusted = isTrustedSender(input.sender, input.trusted_senders);
   const anchors = detectTransactionalAnchors({
     subject: input.subject,

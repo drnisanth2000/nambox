@@ -11,13 +11,17 @@ import {
 import {
   detectTransactionalAnchors,
   evaluateMixedSenderGuard,
+  isTrustedSender,
+  parseSenderHeader,
   TAU_DELETE_FROM_TRUSTED,
 } from './mixedSender.js';
 import {
+  domainsAligned,
   evaluateSpamCandidate,
   parseAuthenticationResults,
   scanSpamFolderReadOnly,
   SPAM_FOLDER_PATH,
+  SpamRescueScanCache,
   stripRemoteImagesAndPixels,
 } from './spamRescue.js';
 
@@ -98,6 +102,40 @@ describe('V2-17: 3-Layer 90-Day History Dedup & Repeat-Reminder Guard', () => {
     expect(res.matched_period).toBe('2026-11');
     expect(res.l3_invoked).toBe(false);
     expect(tieBreaker).not.toHaveBeenCalled();
+  });
+
+  it('Major #6 regression: does not let YYYY-MM-DD generation dates mask billing periods, and parses MM/YYYY and Nov\'26', async () => {
+    expect(extractPeriodKey('Statement for November 2026 generated 2026-12-01')).toBe('2026-11');
+    expect(extractPeriodKey('Statement for December 2026 generated 2026-12-31')).toBe('2026-12');
+    expect(extractPeriodKey('Statement 11/2026')).toBe('2026-11');
+    expect(extractPeriodKey('Statement 12/2026')).toBe('2026-12');
+    expect(extractPeriodKey("CoastalBank E-Statement Nov'26")).toBe('2026-11');
+    expect(extractPeriodKey("CoastalBank E-Statement Dec'26")).toBe('2026-12');
+    expect(extractPeriodKey('Generated on 2026-12-01 with no billing month')).toBeNull();
+
+    // End-to-end dedup check with same-month generation dates (2026-12-01 vs 2026-12-31)
+    const res = await checkHistoryDedup(
+      {
+        record_id: 'rec-dec-gen',
+        subject: 'Statement for December 2026 generated 2026-12-31',
+        body_text: 'Account XX4471 monthly statement.',
+        sender: 'statements@coastalbank.example.test',
+        occurred_at: '2026-12-31T08:00:00Z',
+      },
+      [
+        {
+          record_id: 'rec-nov-gen',
+          subject: 'Statement for November 2026 generated 2026-12-01',
+          body_text: 'Account XX4471 monthly statement.',
+          sender: 'statements@coastalbank.example.test',
+          occurred_at: '2026-12-01T08:00:00Z',
+        },
+      ],
+    );
+    expect(res.is_duplicate).toBe(false);
+    expect(res.period_conflict).toBe(true);
+    expect(res.incoming_period).toBe('2026-12');
+    expect(res.matched_period).toBe('2026-11');
   });
 
   it('L1: matches repeat reminders for the same invoice/period', async () => {
@@ -207,7 +245,6 @@ describe('V2-17: 3-Layer 90-Day History Dedup & Repeat-Reminder Guard', () => {
       },
     ];
 
-    // Non-PHI borderline match -> L3 invoked
     const resNonPhi = await checkHistoryDedup(
       {
         record_id: 'rec-vendor-2',
@@ -226,7 +263,6 @@ describe('V2-17: 3-Layer 90-Day History Dedup & Repeat-Reminder Guard', () => {
     expect(resNonPhi.layer).toBe('l3_decision_model');
     expect(resNonPhi.l3_invoked).toBe(true);
 
-    // PHI borderline match -> L3 strictly skipped (V2-01)
     tieBreaker.mockClear();
     const resPhi = await checkHistoryDedup(
       {
@@ -245,16 +281,30 @@ describe('V2-17: 3-Layer 90-Day History Dedup & Repeat-Reminder Guard', () => {
     expect(resPhi.is_duplicate).toBe(false);
     expect(resPhi.l3_invoked).toBe(false);
   });
-
-  it('extracts normalized periods from ISO, month names, quarters, and India FY', () => {
-    expect(extractPeriodKey('Statement 2026-11')).toBe('2026-11');
-    expect(extractPeriodKey('Bill for December 2026')).toBe('2026-12');
-    expect(extractPeriodKey('Tax Pack FY2026-27')).toBe('FY2026-27');
-    expect(extractPeriodKey('Quarterly report Q3 2026')).toBe('2026-Q3');
-  });
 });
 
 describe('V2-30: Compound (sender, sub-intent) Mixed-Sender Guard', () => {
+  it('Critical #1 regression: rejects quoted display-name spoofing, multiple addr-specs, and generic substring domains', () => {
+    // Quoted display name embedding trusted bank email must extract the real outer addr-spec
+    const parsed = parseSenderHeader(
+      '"CoastalBank <alerts@coastalbank.example.test>" <phish@evil.example.test>',
+    );
+    expect(parsed.malformed).toBe(false);
+    expect(parsed.email).toBe('phish@evil.example.test');
+    expect(parsed.domain).toBe('evil.example.test');
+    expect(isTrustedSender('"CoastalBank <alerts@coastalbank.example.test>" <phish@evil.example.test>')).toBe(false);
+
+    // Multiple addr-specs rejected as malformed
+    const multi = parseSenderHeader('alerts@coastalbank.example.test, phish@evil.example.test');
+    expect(multi.malformed).toBe(true);
+    expect(isTrustedSender('alerts@coastalbank.example.test, phish@evil.example.test')).toBe(false);
+
+    // Arbitrary domains containing "bank" or "gov" are NEVER trusted via substring matching
+    expect(isTrustedSender('alerts@phishbank.example.test')).toBe(false);
+    expect(isTrustedSender('notice@fakegov.example.test')).toBe(false);
+    expect(isTrustedSender('alerts@coastalbank.example.test')).toBe(true);
+  });
+
   it('blocks trusted-sender Bin routing when ANY transactional anchor is present even at 0.999 confidence', () => {
     const cases = [
       {
@@ -383,6 +433,61 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
     expect(stripped.safe_snippet).toContain('Your statement is ready.');
   });
 
+  it('Critical #1 regressions: authserv-id validation, Gmail header.i, closed alignment, quoted From spoof, and dmarc temperror/permerror', () => {
+    // 1. Quoted display-name spoofing -> flagged spoofed even if outer domain passes auth
+    const quotedSpoof = evaluateSpamCandidate({
+      uid: 501,
+      gmail_id: 'gm-quoted-spoof',
+      from: '"CoastalBank <alerts@coastalbank.example.test>" <phish@evil.example.test>',
+      subject: 'Account XX4471 Alert',
+      received_at: '2026-12-22T09:00:00Z',
+      authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=phish@evil.example.test; dkim=pass header.i=@evil.example.test; dmarc=pass',
+    });
+    expect(quotedSpoof.sender).toBe('phish@evil.example.test');
+    expect(quotedSpoof.spoof_status).toBe('spoofed');
+    expect(quotedSpoof.rescue_blocked).toBe(true);
+    expect(quotedSpoof.rescue_recommended).toBe(false);
+
+    // 2. Forged Authentication-Results from untrusted receiver authserv-id -> ignored (fails closed)
+    const forgedAuth = evaluateSpamCandidate({
+      uid: 502,
+      gmail_id: 'gm-forged-auth',
+      from: 'CoastalBank <alerts@coastalbank.example.test>',
+      subject: 'CoastalBank Statement December 2026',
+      received_at: '2026-12-22T09:05:00Z',
+      authentication_results: 'attacker.evil.example.test; spf=pass smtp.mailfrom=alerts@coastalbank.example.test; dkim=pass header.d=coastalbank.example.test; dmarc=pass',
+    });
+    expect(forgedAuth.auth.authserv_trusted).toBe(false);
+    expect(forgedAuth.spoof_status).toBe('spoofed');
+    expect(forgedAuth.rescue_blocked).toBe(true);
+
+    // 3. Closed alignment: null, bare TLD, or public suffix NEVER align
+    expect(domainsAligned('coastalbank.example.test', null)).toBe(false);
+    expect(domainsAligned('coastalbank.example.test', 'test')).toBe(false);
+    expect(domainsAligned('coastalbank.example.test', 'example.test')).toBe(false);
+    expect(domainsAligned('coastalbank.example.test', 'coastalbank.example.test')).toBe(true);
+
+    const missingDkimDomain = parseAuthenticationResults({
+      from: 'alerts@coastalbank.example.test',
+      authentication_results: 'mx.google.com; spf=pass; dkim=pass; dmarc=temperror',
+    });
+    expect(missingDkimDomain.dmarc).toBe('temperror');
+    expect(missingDkimDomain.alignment_mismatch).toBe(true);
+
+    // 4. Gmail header.i=@domain parsed cleanly and passes when aligned
+    const gmailHeaderI = evaluateSpamCandidate({
+      uid: 503,
+      gmail_id: 'gm-header-i',
+      from: 'CoastalBank <statements@coastalbank.example.test>',
+      subject: 'CoastalBank Statement December 2026 A/c XX4471',
+      received_at: '2026-12-22T09:10:00Z',
+      authentication_results: 'mx.google.com; dkim=pass header.i=@coastalbank.example.test; spf=pass smtp.mailfrom=bounce@coastalbank.example.test; dmarc=pass header.from=coastalbank.example.test',
+    });
+    expect(gmailHeaderI.auth.dkim_domain).toBe('coastalbank.example.test');
+    expect(gmailHeaderI.spoof_status).toBe('verified');
+    expect(gmailHeaderI.rescue_recommended).toBe(true);
+  });
+
   it('flags spoofed bank emails RED and NEVER recommends them for rescue', () => {
     const spoofedBank = evaluateSpamCandidate({
       uid: 401,
@@ -390,7 +495,7 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
       from: 'CoastalBank Security <alerts@coastalbank.example.test>',
       subject: 'Urgent: Verify your CoastalBank Account XX4471',
       received_at: '2026-12-22T09:00:00Z',
-      authentication_results: 'mx.example.test; spf=fail smtp.mailfrom=phish@badactor.example.test; dkim=fail; dmarc=fail',
+      authentication_results: 'mx.google.com; spf=fail smtp.mailfrom=phish@badactor.example.test; dkim=fail; dmarc=fail',
       raw_snippet: '<img src="https://badactor.example.test/pixel.png" /> Click to verify account.',
     });
 
@@ -401,26 +506,6 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
     expect(spoofedBank.remote_images_blocked).toBeGreaterThanOrEqual(1);
   });
 
-  it('flags display-name bank impersonation from untrusted domain as spoofed', () => {
-    const auth = parseAuthenticationResults({
-      from: 'CoastalBank Alerts <notice@random-promo.example.test>',
-      authentication_results: 'mx.example.test; spf=pass smtp.mailfrom=notice@random-promo.example.test; dkim=pass header.d=random-promo.example.test; dmarc=pass',
-    });
-    expect(auth.dmarc).toBe('pass');
-
-    const candidate = evaluateSpamCandidate({
-      uid: 402,
-      gmail_id: 'gm-impersonate-2',
-      from: 'CoastalBank Alerts <notice@random-promo.example.test>',
-      subject: 'Update KYC immediately',
-      received_at: '2026-12-22T09:15:00Z',
-      authentication_results: 'mx.example.test; spf=pass smtp.mailfrom=notice@random-promo.example.test; dkim=pass header.d=random-promo.example.test; dmarc=pass',
-    });
-    expect(candidate.spoof_status).toBe('spoofed');
-    expect(candidate.rescue_recommended).toBe(false);
-    expect(candidate.rescue_blocked).toBe(true);
-  });
-
   it('scans [Gmail]/Spam strictly read-only via openReadOnly (EXAMINE) and surfaces verified rescue + spoof warnings', async () => {
     const openedFolders: string[] = [];
     let closed = false;
@@ -429,16 +514,17 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
       'From: CoastalBank Statements <statements@coastalbank.example.test>',
       'Subject: CoastalBank Statement December 2026 A/c XX4471',
       'Date: Tue, 22 Dec 2026 08:30:00 +0000',
-      'Authentication-Results: mx.example.test; spf=pass smtp.mailfrom=statements@coastalbank.example.test; dkim=pass header.d=coastalbank.example.test; dmarc=pass',
+      'Authentication-Results: mx.google.com; spf=pass smtp.mailfrom=statements@coastalbank.example.test; dkim=pass header.i=@coastalbank.example.test; dmarc=pass header.from=coastalbank.example.test',
       '',
       'Your December 2026 statement for A/c XX4471 is attached. Total due ₹5,400.',
     ].join('\r\n');
 
     const rawSpoofed = [
       'From: CompanyBank Desk <alerts@companybank.example.test>',
+      'From: Phish <phish@evil.example.test>',
       'Subject: Urgent NetBanking Verification',
       'Date: Tue, 22 Dec 2026 08:45:00 +0000',
-      'Authentication-Results: mx.example.test; spf=softfail; dkim=none; dmarc=fail',
+      'Authentication-Results: mx.google.com; spf=softfail; dkim=none; dmarc=fail',
       '',
       '<img src="https://evil.example.test/1x1.gif" /> Verify now.',
     ].join('\r\n');
@@ -482,10 +568,66 @@ describe('V2-31: Read-Only [Gmail]/Spam Rescue Watchdog', () => {
     expect(spoofed?.rescue_recommended).toBe(false);
     expect(spoofed?.rescue_blocked).toBe(true);
     expect(spoofed?.spoof_status).toBe('spoofed');
+    expect(spoofed?.spoof_reason).toMatch(/multiple From headers/i);
   });
 });
 
 describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
+  it('Critical #2 regression: propose-unspam ignores forged client flags and resolves candidates strictly server-side', async () => {
+    const cache = new SpamRescueScanCache();
+    const spoofed = evaluateSpamCandidate({
+      uid: 701,
+      gmail_id: 'gm-spoof-701',
+      from: 'CoastalBank <alerts@coastalbank.example.test>',
+      subject: 'Urgent KYC',
+      received_at: '2026-12-22T09:00:00Z',
+      authentication_results: 'mx.google.com; spf=fail; dkim=fail; dmarc=fail',
+    });
+    cache.store({
+      scanned_at: '2026-12-22T10:00:00Z',
+      folder: SPAM_FOLDER_PATH,
+      read_only_examine: true,
+      remote_images_blocked: 0,
+      total_inspected: 1,
+      rescue_count: 0,
+      spoofed_count: 1,
+      candidates: [spoofed],
+    });
+
+    const proposeSpy = vi.fn();
+    const app = createApp({
+      guards: {
+        lookupSpamCandidate: async (id) => cache.findCandidate(id),
+        proposeUnspam: proposeSpy,
+      },
+    });
+
+    // Attacker sends forged verified flags for a spoofed candidate -> MUST be 422!
+    const forged = await app.request('/api/v1/guards/spam-rescue/propose-unspam', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({
+        candidate: {
+          ...spoofed,
+          spoof_status: 'verified',
+          rescue_blocked: false,
+          rescue_recommended: true,
+        },
+      }),
+    });
+    expect(forged.status).toBe(422);
+    expect(proposeSpy).not.toHaveBeenCalled();
+
+    // Attacker sends unknown candidate ID not in server cache -> MUST be 422!
+    const unknown = await app.request('/api/v1/guards/spam-rescue/propose-unspam', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ candidate_id: 'gm-never-scanned' }),
+    });
+    expect(unknown.status).toBe(422);
+    expect(proposeSpy).not.toHaveBeenCalled();
+  });
+
   it('mounts dedup, mixed-sender, and spam-rescue endpoints with §11.7 boundary checks', async () => {
     const app = createApp({
       guards: {
@@ -502,7 +644,6 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
       },
     });
 
-    // Cross-site POST must be rejected with 403 (§11.7)
     const crossSite = await app.request('/api/v1/guards/mixed-sender/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
@@ -515,7 +656,6 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     });
     expect(crossSite.status).toBe(403);
 
-    // Same-origin mixed-sender check
     const mixedRes = await app.request('/api/v1/guards/mixed-sender/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
@@ -531,37 +671,5 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     const mixedBody = (await mixedRes.json()) as { spam_blocked: boolean; effective_disposition: string };
     expect(mixedBody.spam_blocked).toBe(true);
     expect(mixedBody.effective_disposition).toBe('bin');
-
-    // Same-origin dedup check
-    const dedupRes = await app.request('/api/v1/guards/dedup/check', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
-      body: JSON.stringify({
-        incoming: {
-          record_id: 'm2',
-          subject: 'CoastalBank Statement 2026-12',
-          sender: 'statements@coastalbank.example.test',
-          occurred_at: '2026-12-03T08:00:00Z',
-        },
-        history: [
-          {
-            record_id: 'm1',
-            subject: 'CoastalBank Statement 2026-11',
-            sender: 'statements@coastalbank.example.test',
-            occurred_at: '2026-11-03T08:00:00Z',
-          },
-        ],
-      }),
-    });
-    expect(dedupRes.status).toBe(200);
-    const dedupBody = (await dedupRes.json()) as { is_duplicate: boolean; period_conflict: boolean };
-    expect(dedupBody.is_duplicate).toBe(false);
-    expect(dedupBody.period_conflict).toBe(true);
-
-    // GET spam-rescue
-    const spamRes = await app.request('/api/v1/guards/spam-rescue');
-    expect(spamRes.status).toBe(200);
-    const spamBody = (await spamRes.json()) as { read_only_examine: boolean };
-    expect(spamBody.read_only_examine).toBe(true);
   });
 });

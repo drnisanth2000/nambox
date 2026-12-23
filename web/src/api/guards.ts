@@ -81,6 +81,8 @@ export interface EmailAuthSummary {
   spf: AuthVerdict
   dkim: AuthVerdict
   dmarc: AuthVerdict
+  authserv_id?: string | null
+  authserv_trusted?: boolean
   header_from_domain: string
   dkim_domain: string | null
   spf_domain: string | null
@@ -233,10 +235,12 @@ export function triggerSpamRescueScan(opts: GuardsApiClientOptions = {}): Promis
 }
 
 export function proposeSpamRescue(
-  candidate: SpamRescueCandidate,
+  candidate: Pick<SpamRescueCandidate, 'id'>,
   opts: GuardsApiClientOptions = {},
 ): Promise<UnspamProposalResult> {
-  return requestJson<UnspamProposalResult>(opts, 'POST', '/spam-rescue/propose-unspam', { candidate })
+  return requestJson<UnspamProposalResult>(opts, 'POST', '/spam-rescue/propose-unspam', {
+    candidate_id: candidate.id,
+  })
 }
 
 export function approveSpamRescue(

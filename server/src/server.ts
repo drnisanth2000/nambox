@@ -23,6 +23,15 @@ import {
   proposeExtractedFields,
   runZeroAiExtractors,
 } from './extractors/index.js';
+import {
+  approveUnspamProposalInDb,
+  createUnspamProposalInDb,
+  loadRecentMailCandidatesFromDb,
+  recordDedupDecisionInDb,
+  scanSpamFolderReadOnly,
+  SPAM_FOLDER_PATH,
+  SpamRescueScanCache,
+} from './guards/index.js';
 import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
 import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
@@ -219,6 +228,39 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           return identities;
         },
       };
+      const spamRescueCache = new SpamRescueScanCache();
+      const trustedSendersEnv = (env.NAMBOX_TRUSTED_SENDERS ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      appOpts.guards = {
+        loadDedupCandidates: () => loadRecentMailCandidatesFromDb(sql!, tenantId),
+        recordDedupDecision: (input) => recordDedupDecisionInDb(sql!, tenantId, input),
+        ...(trustedSendersEnv.length > 0 ? { trustedSenders: trustedSendersEnv } : {}),
+        getSpamRescueState: async () =>
+          spamRescueCache.getLatest() ?? {
+            scanned_at: new Date(0).toISOString(),
+            folder: SPAM_FOLDER_PATH,
+            read_only_examine: true,
+            remote_images_blocked: 0,
+            total_inspected: 0,
+            rescue_count: 0,
+            spoofed_count: 0,
+            candidates: [],
+          },
+        lookupSpamCandidate: async (candidateId) => spamRescueCache.findCandidate(candidateId),
+        proposeUnspam: async (candidate) => {
+          const proposal = await createUnspamProposalInDb(sql!, tenantId, candidate);
+          spamRescueCache.markProposed(candidate.id, proposal.id, proposal.action_hash);
+          return proposal;
+        },
+        approveUnspam: (proposalId, shownActionHash) =>
+          approveUnspamProposalInDb(sql!, tenantId, proposalId, shownActionHash),
+        dismissSpamCandidate: async (candidateId) => {
+          spamRescueCache.dismiss(candidateId);
+          return { dismissed: true, candidate_id: candidateId };
+        },
+      };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
       const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();
@@ -235,6 +277,20 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       if (gmailAddress) {
         const login = gmailLogin(secrets, tenantId, gmailAddress);
         const sender = createGmailSender({ login, verifiedSendAs });
+        appOpts.guards = {
+          ...appOpts.guards,
+          scanSpamRescue: async () => {
+            const client = await connectGmail(login);
+            try {
+              const scan = await scanSpamFolderReadOnly(client, {
+                ...(trustedSendersEnv.length > 0 ? { trustedSenders: trustedSendersEnv } : {}),
+              });
+              return spamRescueCache.store(scan);
+            } finally {
+              await client.logout();
+            }
+          },
+        };
         appOpts.fetchJobAttachment = async ({ mailId, attachmentHash }) => {
           const gmailId = await withTenant(sql!, tenantId, async (tx) => {
             const [row] = await tx<{ gmail_id: string | null }[]>`

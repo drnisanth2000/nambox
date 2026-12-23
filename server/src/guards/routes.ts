@@ -43,7 +43,13 @@ export interface GuardsRouteDeps {
   getSpamRescueState?: () => Promise<SpamRescueScanResult>;
   /** Runs an on-demand read-only EXAMINE scan of [Gmail]/Spam. */
   scanSpamRescue?: () => Promise<SpamRescueScanResult>;
-  /** Creates a pending §11 `mail.unspam` proposal (refuses spoofed senders). */
+  /**
+   * Server-side lookup for a spam rescue candidate from the latest read-only scan cache.
+   * Ensures `/guards/spam-rescue/propose-unspam` NEVER trusts client-supplied `spoof_status`
+   * or `rescue_recommended` flags.
+   */
+  lookupSpamCandidate?: (candidateId: string) => Promise<SpamRescueCandidate | null>;
+  /** Creates a pending §11 `mail.unspam` proposal from a server-verified candidate. */
   proposeUnspam?: (candidate: SpamRescueCandidate) => Promise<UnspamProposalResult>;
   /** Approves a pending §11 `mail.unspam` proposal with exact `shown_action_hash`. */
   approveUnspam?: (proposalId: string, shownActionHash: string) => Promise<UnspamProposalResult>;
@@ -215,15 +221,61 @@ export function mountGuardRoutes(api: Hono, deps: GuardsRouteDeps = {}): void {
     return c.json(await deps.scanSpamRescue());
   });
 
+  // Critical #2: NEVER trust client-supplied spoof_status / rescue_blocked / rescue_recommended.
+  // Always resolve the candidate server-side from the latest read-only scan cache.
   api.post('/guards/spam-rescue/propose-unspam', async (c) => {
-    if (!deps.proposeUnspam) return notBuilt(c);
-    const body = await parseJsonBody(c);
-    const candidate = body.candidate as SpamRescueCandidate | undefined;
-    if (!candidate || typeof candidate !== 'object' || typeof candidate.id !== 'string' || typeof candidate.sender_domain !== 'string') {
-      throw new ApiError(422, 'invalid_params', 'A valid spam rescue candidate object is required');
+    if (!deps.proposeUnspam || (!deps.lookupSpamCandidate && !deps.getSpamRescueState)) {
+      return notBuilt(c);
     }
+    const body = await parseJsonBody(c);
+    const rawCandidateObj = body.candidate && typeof body.candidate === 'object' && !Array.isArray(body.candidate)
+      ? (body.candidate as Record<string, unknown>)
+      : null;
+    const candidateId = typeof body.candidate_id === 'string' && body.candidate_id.trim()
+      ? body.candidate_id.trim()
+      : (typeof rawCandidateObj?.id === 'string' && rawCandidateObj.id.trim()
+        ? rawCandidateObj.id.trim()
+        : '');
+
+    if (!candidateId) {
+      throw new ApiError(422, 'invalid_params', 'candidate_id is required');
+    }
+
+    let serverCandidate: SpamRescueCandidate | null = null;
+    if (deps.lookupSpamCandidate) {
+      serverCandidate = await deps.lookupSpamCandidate(candidateId);
+    } else if (deps.getSpamRescueState) {
+      const scan = await deps.getSpamRescueState();
+      serverCandidate = scan.candidates.find((x) => x.id === candidateId || x.gmail_id === candidateId) ?? null;
+    }
+
+    if (!serverCandidate) {
+      return c.json(
+        {
+          code: 'spoofed_sender_blocked',
+          message: 'Candidate not found in server Spam Watchdog scan cache; run a read-only scan first',
+        },
+        422,
+      );
+    }
+
+    if (
+      serverCandidate.spoof_status !== 'verified'
+      || serverCandidate.rescue_blocked
+      || !serverCandidate.rescue_recommended
+    ) {
+      return c.json(
+        {
+          code: 'spoofed_sender_blocked',
+          message: serverCandidate.spoof_reason
+            ?? 'Only server-verified, rescue-recommended candidates may be proposed for rescue',
+        },
+        422,
+      );
+    }
+
     try {
-      const proposal = await deps.proposeUnspam(candidate);
+      const proposal = await deps.proposeUnspam(serverCandidate);
       deps.onActionChanged?.();
       return c.json(proposal);
     } catch (err) {

@@ -45,6 +45,7 @@ export function firstReleaseSuite(make: MakeHarness): void {
     'mail.save_draft': { mail_id: null, ...out },
     'mail.trash': { mail_id: id('mail-1') },
     'mail.delete_forever': { mail_id: id('mail-1') },
+    'mail.unspam': { gmail_id: 'gm-spam-1' },
     'mail.trash_batch': { mail_ids: [id('mail-3'), id('mail-2')] },
     'mail.untrash_batch': { mail_ids: [id('mail-3')], undoes_action_id: id('action-9') },
     'pdf.file': { mail_id: id('mail-1'), attachment_name: 'statement.pdf', attachment_hash: 'abc123',

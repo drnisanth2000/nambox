@@ -26,7 +26,7 @@ import {
 /** The action types this runner carries out, shared with approval. Batch Trash is B5. */
 export { GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES } from '../../../../web/src/api/core/actions.js';
 type ChangeType = 'mail.archive' | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
-  | 'mail.trash' | 'mail.delete_forever';
+  | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam';
 
 export interface RunReport {
   committed: number;
@@ -161,6 +161,16 @@ export class MailActionRunner {
         return { a, refusal: 'the filing action it waited for was for a different mail' };
       }
       if (isGmailChange(a.action_type)) {
+        if (a.action_type === 'mail.unspam') {
+          const mail = typeof a.params.mail_id === 'string' ? await this.mail(tx, a) : undefined;
+          const ref = mail?.fields.gmail as { gmail_id?: string | null } | undefined;
+          const directGmailId = typeof a.params.gmail_id === 'string' ? a.params.gmail_id.trim() : '';
+          const gmailId = ref?.gmail_id ?? (directGmailId || null);
+          if (!gmailId) {
+            return { a, refusal: 'this Spam Rescue action is missing a Gmail message id' };
+          }
+          return { a, kind: 'change' as const, gmailId };
+        }
         const mail = await this.mail(tx, a);
         const ref = mail?.fields.gmail as { gmail_id?: string | null } | undefined;
         if (!mail || mail.fields.deleted_for_good === true || !ref?.gmail_id) {
@@ -563,6 +573,12 @@ function changeOf(a: ActionRow): GmailChange {
     case 'mail.mark_unread': return { kind: 'mark_unread' };
     case 'mail.trash': return { kind: 'trash' };
     case 'mail.delete_forever': return { kind: 'delete_forever' };
+    case 'mail.unspam': {
+      const to = typeof a.params.target_folder === 'string' && a.params.target_folder.trim()
+        ? a.params.target_folder.trim()
+        : 'INBOX';
+      return { kind: 'unspam', to };
+    }
   }
 }
 
@@ -596,6 +612,7 @@ function after(a: ActionRow, mail: MailRow): VersionContent {
       }
       break;
     }
+    case 'mail.unspam': state.location = 'in_folder'; break;
     case 'mail.mark_read': state.read = true; break;
     case 'mail.mark_unread': state.read = false; break;
     case 'mail.label_add': labels.add(String(a.params.label).trim()); break;

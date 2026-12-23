@@ -10,7 +10,7 @@ type Params = Record<string, unknown>;
  */
 export const GMAIL_CHANGE_TYPES: readonly ActionType[] = [
   'mail.archive', 'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
-  'mail.trash', 'mail.delete_forever',
+  'mail.trash', 'mail.delete_forever', 'mail.unspam',
 ];
 
 /** Batch Clean-up Trash and its undo (B5): wait approved for MailCleanupRunner. */
@@ -91,6 +91,18 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(singleAddress) } },
   'mail.trash': { required: { mail_id: text }, optional: { after_action_id: text, erase_content: bool } },
   'mail.delete_forever': { required: { mail_id: text }, optional: { after_action_id: text } },
+  'mail.unspam': {
+    required: { gmail_id: text },
+    optional: {
+      mail_id: text,
+      sender_domain: text,
+      target_folder: oneOf('INBOX', '[Gmail]/All Mail'),
+      uid: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0,
+      auth_spf: text,
+      auth_dkim: text,
+      auth_dmarc: text,
+    },
+  },
   'mail.trash_batch': { required: { mail_ids: uniqueTexts } },
   'mail.untrash_batch': { required: { mail_ids: uniqueTexts, undoes_action_id: text } },
   'pdf.file': {

@@ -890,7 +890,8 @@ export class SpamRescueScanCache {
     };
   }
 
-  dismiss(candidateId: string): void {
+  dismiss(candidateId: string, nowMs = Date.now()): void {
+    if (!this.getLatest(nowMs)) return;
     this.dismissedIds.add(candidateId);
     if (!this.latest) return;
     this.latest = {

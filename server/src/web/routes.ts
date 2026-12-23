@@ -294,6 +294,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       const token = readSessionCookie(c.req.header('cookie'));
       if (!token) {
+        deps.guards?.clearSpamCache?.();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       let session = sessionCache.get(token);
@@ -304,6 +305,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           const put = sessionCache.setIfGeneration(token, session, gen);
           if (put === 'expired') {
             workflowsDigestCache.flushAll();
+            deps.guards?.clearSpamCache?.();
             return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
           }
           if (put === 'stale_generation') {
@@ -314,11 +316,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
             if (!session) {
               sessionCache.deleteByToken(token, { onlyIfPresent: true });
               workflowsDigestCache.flushAll();
+              deps.guards?.clearSpamCache?.();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
             if (put2 !== 'stored') {
               workflowsDigestCache.flushAll();
+              deps.guards?.clearSpamCache?.();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
           }
@@ -327,6 +331,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!session) {
         sessionCache.deleteByToken(token, { onlyIfPresent: true });
         workflowsDigestCache.flushAll();
+        deps.guards?.clearSpamCache?.();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -424,6 +429,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const liveStatus = await deps.auth.getStatus(token);
       if (!liveStatus.authenticated) {
         sessionCache.deleteByToken(token);
+        deps.guards?.clearSpamCache?.();
         eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
@@ -811,6 +817,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     } finally {
       sessionCache.deleteByToken(token);
       workflowsDigestCache.flushAll();
+      deps.guards?.clearSpamCache?.();
       if (cachedSession) eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
@@ -858,11 +865,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (deps.devices && await deps.devices.hasDevice(id)) {
       const revokedDevice = await deps.devices.revokeDevice(id, key);
       workflowsDigestCache.flushAll();
+      deps.guards?.clearSpamCache?.();
       return c.json(revokedDevice);
     }
     const revoked = await deps.auth.revokeDevice(id, key);
     sessionCache.invalidateByPasskey(revoked.id);
     workflowsDigestCache.flushAll();
+    deps.guards?.clearSpamCache?.();
     eventBus.disconnectByPasskey(revoked.id, deps.tenantId);
     return c.json(revoked);
   });

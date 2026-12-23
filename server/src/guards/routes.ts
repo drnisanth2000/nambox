@@ -55,6 +55,8 @@ export interface GuardsRouteDeps {
   approveUnspam?: (proposalId: string, shownActionHash: string) => Promise<UnspamProposalResult>;
   /** Dismisses a spam rescue candidate from the quiet review pill. */
   dismissSpamCandidate?: (candidateId: string) => Promise<{ dismissed: boolean; candidate_id: string }>;
+  /** Deterministically flushes the disposable SpamRescueScanCache on logout, 401, or device revocation (V2-25). */
+  clearSpamCache?: () => void;
   /** Optional notification hook when a pending action proposal is created/updated. */
   onActionChanged?: () => void;
 }

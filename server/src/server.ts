@@ -100,6 +100,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let shuttingDown = false;
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let invalidateLabelsOnShutdown: () => void = () => {};
+  let clearSpamCacheOnShutdown: () => void = () => {};
   let running;
   const eventBus = new EventBus();
   const appOpts: AppOptions = {
@@ -229,6 +230,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         },
       };
       const spamRescueCache = new SpamRescueScanCache();
+      clearSpamCacheOnShutdown = () => spamRescueCache.clear();
       const trustedSendersEnv = (env.NAMBOX_TRUSTED_SENDERS ?? '')
         .split(',')
         .map((s) => s.trim())
@@ -260,6 +262,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           spamRescueCache.dismiss(candidateId);
           return { dismissed: true, candidate_id: candidateId };
         },
+        clearSpamCache: () => spamRescueCache.clear(),
       };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
@@ -585,6 +588,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   } catch (err) {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
+    clearSpamCacheOnShutdown();
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     await drainAiOnShutdown().catch(() => {});
@@ -596,6 +600,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const closeAll = async () => {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
+    clearSpamCacheOnShutdown();
     try {
       await Promise.allSettled([
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),

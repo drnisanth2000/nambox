@@ -672,4 +672,106 @@ describe('GB7 HTTP routes (/api/v1/guards/*)', () => {
     expect(mixedBody.spam_blocked).toBe(true);
     expect(mixedBody.effective_disposition).toBe('bin');
   });
+
+  it('V2-25 regression: flushes SpamRescueScanCache on logout, device revocation, and 401 responses, and ignores dismiss() when empty', async () => {
+    const cache = new SpamRescueScanCache();
+    const seedScan = () =>
+      cache.store({
+        scanned_at: '2026-12-22T10:00:00Z',
+        folder: SPAM_FOLDER_PATH,
+        read_only_examine: true,
+        remote_images_blocked: 0,
+        total_inspected: 1,
+        rescue_count: 1,
+        spoofed_count: 0,
+        candidates: [
+          evaluateSpamCandidate({
+            uid: 801,
+            gmail_id: 'gm-flush-801',
+            from: 'CoastalBank <statements@coastalbank.example.test>',
+            subject: 'CoastalBank Statement December 2026 A/c XX4471',
+            received_at: '2026-12-22T09:00:00Z',
+            authentication_results: 'mx.google.com; spf=pass smtp.mailfrom=statements@coastalbank.example.test; dkim=pass header.i=@coastalbank.example.test; dmarc=pass header.from=coastalbank.example.test',
+          }),
+        ],
+      });
+
+    // Dismissing on an empty cache must be a no-op so future scans are not polluted
+    cache.dismiss('gm-flush-801');
+    seedScan();
+    expect(cache.findCandidate('gm-flush-801')?.dismissed).toBe(false);
+
+    const validSession = {
+      id: 'sess-1',
+      passkeyId: 'pk-1',
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    };
+    const fakeAuth = {
+      sessionMaxAgeSeconds: 3600,
+      verifySession: vi.fn(async (token: string) => (token === 'valid-tok' ? validSession : null)),
+      logout: vi.fn(async () => {}),
+      revokeDevice: vi.fn(async (id: string) => ({
+        id,
+        name: 'MacBook',
+        paired_at: '2026-12-22T00:00:00Z',
+        last_seen_at: null,
+        revoked_at: '2026-12-22T12:00:00Z',
+      })),
+    };
+
+    const app = createApp({
+      auth: fakeAuth as unknown as NonNullable<NonNullable<Parameters<typeof createApp>[0]>['auth']>,
+      secureCookies: false,
+      guards: {
+        getSpamRescueState: async () =>
+          cache.getLatest() ?? {
+            scanned_at: new Date(0).toISOString(),
+            folder: SPAM_FOLDER_PATH,
+            read_only_examine: true,
+            remote_images_blocked: 0,
+            total_inspected: 0,
+            rescue_count: 0,
+            spoofed_count: 0,
+            candidates: [],
+          },
+        clearSpamCache: () => cache.clear(),
+      },
+    });
+
+    // 1. 401 response flushes SpamRescueScanCache
+    expect(cache.getLatest()).not.toBeNull();
+    const unauth = await app.request('/api/v1/guards/spam-rescue');
+    expect(unauth.status).toBe(401);
+    expect(cache.getLatest()).toBeNull();
+
+    // 2. POST /api/v1/auth/logout flushes SpamRescueScanCache
+    seedScan();
+    expect(cache.getLatest()).not.toBeNull();
+    const logoutRes = await app.request('/api/v1/auth/logout', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: 'nambox_session=valid-tok',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(cache.getLatest()).toBeNull();
+
+    // 3. POST /api/v1/devices/:id/revoke flushes SpamRescueScanCache
+    seedScan();
+    expect(cache.getLatest()).not.toBeNull();
+    const revokeRes = await app.request('/api/v1/devices/pk-1/revoke', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: 'nambox_session=valid-tok',
+      },
+      body: JSON.stringify({}),
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(cache.getLatest()).toBeNull();
+  });
 });

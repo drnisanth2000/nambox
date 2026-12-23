@@ -15,6 +15,7 @@ export type GmailChange =
   | { kind: 'mark_unread' }
   | { kind: 'trash' }
   | { kind: 'untrash'; to?: string }
+  | { kind: 'unspam'; to?: string }
   | { kind: 'delete_forever' }
   | { kind: 'compound'; addLabel?: string; markRead?: boolean; archive?: boolean };
 
@@ -286,6 +287,15 @@ async function applyWith(
         done = await inFolder(client, trash, gmailId, async (uid) => !!(await client.messageMove(uid, dest, opts)));
         if (done === undefined) {
           // Idempotent retry: if a previous attempt already restored the mail before receipt save, succeed.
+          done = await inFolder(client, dest, gmailId, async () => true);
+        }
+        break;
+      }
+      case 'unspam': {
+        const dest = change.to === '[Gmail]/All Mail' ? allMail : (change.to ?? 'INBOX');
+        done = await inFolder(client, spam, gmailId, async (uid) => !!(await client.messageMove(uid, dest, opts)));
+        if (done === undefined) {
+          // Idempotent retry: if a previous attempt already rescued the mail to dest, succeed.
           done = await inFolder(client, dest, gmailId, async () => true);
         }
         break;

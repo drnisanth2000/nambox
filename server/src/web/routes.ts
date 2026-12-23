@@ -21,6 +21,7 @@ import {
   DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
 import { mountFilingRoutes, type FilingRouteDeps } from '../filing/routes.js';
+import { mountGuardRoutes, type GuardsRouteDeps } from '../guards/routes.js';
 import { AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from '../mail/in/index.js';
 import { mountMailV2Routes, type MailV2RouteDeps } from '../mail/routes.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
@@ -193,6 +194,8 @@ export interface ApiRouterDeps {
   routerV2?: RouterV2RouteDeps;
   /** Optional GB8 daily workflows (extractors, ephemeral digest, open loops, compose) dependencies. */
   workflows?: WorkflowRouteDeps;
+  /** Optional GB7 History Dedup, Mixed-Sender, and Spam Rescue Watchdog dependencies. */
+  guards?: GuardsRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -301,6 +304,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           const put = sessionCache.setIfGeneration(token, session, gen);
           if (put === 'expired') {
             workflowsDigestCache.flushAll();
+            deps.guards?.clearSpamCache?.();
             return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
           }
           if (put === 'stale_generation') {
@@ -311,11 +315,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
             if (!session) {
               sessionCache.deleteByToken(token, { onlyIfPresent: true });
               workflowsDigestCache.flushAll();
+              deps.guards?.clearSpamCache?.();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
             if (put2 !== 'stored') {
               workflowsDigestCache.flushAll();
+              deps.guards?.clearSpamCache?.();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
           }
@@ -421,6 +427,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const liveStatus = await deps.auth.getStatus(token);
       if (!liveStatus.authenticated) {
         sessionCache.deleteByToken(token);
+        deps.guards?.clearSpamCache?.();
         eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
@@ -808,6 +815,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     } finally {
       sessionCache.deleteByToken(token);
       workflowsDigestCache.flushAll();
+      deps.guards?.clearSpamCache?.();
       if (cachedSession) eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
@@ -855,11 +863,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (deps.devices && await deps.devices.hasDevice(id)) {
       const revokedDevice = await deps.devices.revokeDevice(id, key);
       workflowsDigestCache.flushAll();
+      deps.guards?.clearSpamCache?.();
       return c.json(revokedDevice);
     }
     const revoked = await deps.auth.revokeDevice(id, key);
     sessionCache.invalidateByPasskey(revoked.id);
     workflowsDigestCache.flushAll();
+    deps.guards?.clearSpamCache?.();
     eventBus.disconnectByPasskey(revoked.id, deps.tenantId);
     return c.json(revoked);
   });
@@ -1086,6 +1096,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     },
     ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),
   );
+
+  mountGuardRoutes(api, {
+    onActionChanged: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    ...deps.guards,
+  });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

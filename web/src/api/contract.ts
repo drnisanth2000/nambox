@@ -36,7 +36,7 @@ export type LegacyActionType = 'browser.open' | 'email.send' | 'archive.copy' | 
 /** The nine Gmail actions of the first release (design §6), plus the batch, PDF and hand-off actions. */
 export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.archive'
   | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
-  | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever';
+  | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
   | 'pdf.file' | 'file.cleanup' | 'agent.handoff';
 export type ActionType = LegacyActionType | FirstReleaseActionType;
@@ -66,6 +66,19 @@ export interface ActionParamsByType {
   'mail.trash': MailRef & AfterAction & { erase_content?: boolean };
   /** One mail, always: delete forever is never batched (design §6). */
   'mail.delete_forever': MailRef & AfterAction;
+  /** V2-31 Spam Rescue: moves a verified mail out of [Gmail]/Spam into INBOX after owner approval. */
+  'mail.unspam': {
+    gmail_id: string;
+    mail_id?: string;
+    sender?: string;
+    sender_domain?: string;
+    subject_preview?: string;
+    target_folder?: 'INBOX' | '[Gmail]/All Mail';
+    uid?: number;
+    auth_spf?: string;
+    auth_dkim?: string;
+    auth_dmarc?: string;
+  };
   /** The hash covers exactly these mails, sorted; mail that arrives later is never swept in (226). */
   'mail.trash_batch': { mail_ids: string[] };
   /** Undo is its own outside action with its own approval (round 97). */

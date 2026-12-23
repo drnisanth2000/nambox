@@ -33,7 +33,7 @@ export function firstReleaseSuite(make: MakeHarness): void {
 
   const out = { from_address: 'me@example.test', to: ['vendor@example.test'], subject: 'Re: Invoice', body: '[MESSAGE TEXT]' };
 
-  const VALID: Record<Exclude<ActionType, 'browser.open' | 'email.send' | 'archive.copy' | 'trash.move'>, Record<string, unknown>> = {
+  const VALID: Record<Exclude<ActionType, 'browser.open' | 'email.send' | 'archive.copy' | 'trash.move' | 'mail.unspam'>, Record<string, unknown>> = {
     'mail.reply': { mail_id: id('mail-1'), ...out },
     'mail.new': out,
     'mail.forward': { mail_id: id('mail-1'), from_address: out.from_address, to: out.to, body: out.body },

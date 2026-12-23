@@ -23,6 +23,17 @@ import {
   proposeExtractedFields,
   runZeroAiExtractors,
 } from './extractors/index.js';
+import {
+  approveUnspamProposalInDb,
+  createUnspamProposalInDb,
+  loadRecentMailCandidatesFromDb,
+  recordDedupDecisionInDb,
+  scanSpamFolderReadOnly,
+  SPAM_FOLDER_PATH,
+  SPAM_SCAN_MAX_INTERVAL_MS,
+  SPAM_SCAN_MIN_INTERVAL_MS,
+  SpamRescueScanCache,
+} from './guards/index.js';
 import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
 import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
@@ -91,6 +102,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let shuttingDown = false;
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let invalidateLabelsOnShutdown: () => void = () => {};
+  let clearSpamCacheOnShutdown: () => void = () => {};
+  let stopSpamWatchdogOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const eventBus = new EventBus();
   const appOpts: AppOptions = {
@@ -219,6 +232,41 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           return identities;
         },
       };
+      const spamRescueCache = new SpamRescueScanCache();
+      clearSpamCacheOnShutdown = () => spamRescueCache.clear();
+      const trustedSendersEnv = (env.NAMBOX_TRUSTED_SENDERS ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      appOpts.guards = {
+        loadDedupCandidates: () => loadRecentMailCandidatesFromDb(sql!, tenantId),
+        recordDedupDecision: (input) => recordDedupDecisionInDb(sql!, tenantId, input),
+        ...(trustedSendersEnv.length > 0 ? { trustedSenders: trustedSendersEnv } : {}),
+        getSpamRescueState: async () =>
+          spamRescueCache.getLatest() ?? {
+            scanned_at: new Date(0).toISOString(),
+            folder: SPAM_FOLDER_PATH,
+            read_only_examine: true,
+            remote_images_blocked: 0,
+            total_inspected: 0,
+            rescue_count: 0,
+            spoofed_count: 0,
+            candidates: [],
+          },
+        lookupSpamCandidate: async (candidateId) => spamRescueCache.findCandidate(candidateId),
+        proposeUnspam: async (candidate) => {
+          const proposal = await createUnspamProposalInDb(sql!, tenantId, candidate);
+          spamRescueCache.markProposed(candidate.id, proposal.id, proposal.action_hash);
+          return proposal;
+        },
+        approveUnspam: (proposalId, shownActionHash) =>
+          approveUnspamProposalInDb(sql!, tenantId, proposalId, shownActionHash),
+        dismissSpamCandidate: async (candidateId) => {
+          spamRescueCache.dismiss(candidateId);
+          return { dismissed: true, candidate_id: candidateId };
+        },
+        clearSpamCache: () => spamRescueCache.clear(),
+      };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
       const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();
@@ -235,6 +283,42 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       if (gmailAddress) {
         const login = gmailLogin(secrets, tenantId, gmailAddress);
         const sender = createGmailSender({ login, verifiedSendAs });
+        let activeSpamScan: Promise<import('./guards/index.js').SpamRescueScanResult> | null = null;
+        const runSpamRescueScan = async (): Promise<import('./guards/index.js').SpamRescueScanResult> => {
+          if (activeSpamScan) return activeSpamScan;
+          const gen = spamRescueCache.captureGeneration();
+          const task = (async () => {
+            const client = await connectGmail(login);
+            try {
+              const scan = await scanSpamFolderReadOnly(client, {
+                ...(trustedSendersEnv.length > 0 ? { trustedSenders: trustedSendersEnv } : {}),
+              });
+              if (!shuttingDown) {
+                spamRescueCache.storeIfGeneration(scan, gen);
+              }
+              return scan;
+            } finally {
+              await client.logout().catch(() => {});
+            }
+          })();
+          activeSpamScan = task;
+          try {
+            return await task;
+          } finally {
+            if (activeSpamScan === task) activeSpamScan = null;
+          }
+        };
+
+        stopSpamWatchdogOnShutdown = async () => {
+          if (activeSpamScan) {
+            await activeSpamScan.catch(() => {});
+          }
+        };
+
+        appOpts.guards = {
+          ...appOpts.guards,
+          scanSpamRescue: runSpamRescueScan,
+        };
         appOpts.fetchJobAttachment = async ({ mailId, attachmentHash }) => {
           const gmailId = await withTenant(sql!, tenantId, async (tx) => {
             const [row] = await tx<{ gmail_id: string | null }[]>`
@@ -266,6 +350,24 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           },
         });
         if (env.NAMBOX_INBOUND_MAIL_SYNC === 'true') {
+          const rawIntervalMin = Number(env.NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES ?? '20');
+          const spamIntervalMs = Number.isFinite(rawIntervalMin)
+            ? Math.max(SPAM_SCAN_MIN_INTERVAL_MS, Math.min(SPAM_SCAN_MAX_INTERVAL_MS, Math.round(rawIntervalMin * 60_000)))
+            : 20 * 60_000;
+          const spamTimer = setInterval(() => {
+            if (shuttingDown) return;
+            void runSpamRescueScan().catch((err) => {
+              const kind = err instanceof Error ? err.name : 'Error';
+              console.error(`NamBox Spam Rescue background scan error (${kind})`);
+            });
+          }, spamIntervalMs);
+          spamTimer.unref();
+          stopSpamWatchdogOnShutdown = async () => {
+            clearInterval(spamTimer);
+            if (activeSpamScan) {
+              await activeSpamScan.catch(() => {});
+            }
+          };
           const presidioUrl = env.PRESIDIO_URL?.trim();
           const openrouterModel = env.NAMBOX_OPENROUTER_MODEL?.trim();
           const budgets = appOpts.budgets as BudgetService;
@@ -529,6 +631,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   } catch (err) {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
+    clearSpamCacheOnShutdown();
+    await stopSpamWatchdogOnShutdown().catch(() => {});
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
     await drainAiOnShutdown().catch(() => {});
@@ -540,8 +644,10 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const closeAll = async () => {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
+    clearSpamCacheOnShutdown();
     try {
       await Promise.allSettled([
+        stopSpamWatchdogOnShutdown(),
         mailSyncWorker ? mailSyncWorker.stop() : Promise.resolve(),
         mailWorker ? mailWorker.stop() : Promise.resolve(),
         auditFeed ? auditFeed.stop() : Promise.resolve(),

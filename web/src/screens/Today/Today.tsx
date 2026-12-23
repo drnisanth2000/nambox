@@ -40,6 +40,7 @@ const ACTION_LABEL: Record<ActionType, string> = {
   'mail.save_draft': 'Save draft to Gmail',
   'mail.trash': 'Move mail to Trash',
   'mail.delete_forever': 'Delete mail forever',
+  'mail.unspam': 'Rescue mail from Spam',
   'mail.trash_batch': 'Move selected mail to Trash',
   'mail.untrash_batch': 'Restore mail from Trash',
   'pdf.file': 'File PDF',

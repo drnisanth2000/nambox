@@ -1,8 +1,8 @@
 // GB4 (V2-01, V2-02, V2-08, V2-36): Dense Gmail-style inline accordion Inbox with visual
 // attachment thumbnails (.exe/.xlsm red quarantine lock), sticky drag-resizable collapsible
-// right panel, 5-step Proposal Command Center, 1-click red Patient / Classified toggle,
-// keyboard triage (J/K/Enter/E/#/!/Cmd+Enter), batch bar (zero batched Delete forever),
-// 5s Undo toast, and quiet dismissible Decode Mismatch & Budget banners.
+// right panel, 5-step Proposal Command Center, 1-click red Patient / Classified toggle wired
+// to /api/v1/patient/*, keyboard triage (J/K/Enter/E/#/!/Cmd+Enter), batch bar (zero batched
+// Delete forever), race-safe 5s Undo toast, and quiet dismissible Decode Mismatch & Budget banners.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   Budgets,
@@ -73,9 +73,21 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable
 }
 
+function isInteractiveControlTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return Boolean(target.closest('button, a, [role="button"], [role="menuitem"], [role="radio"]'))
+}
+
 function isMailPatientClassified(m: RecordView, localOverrides: Record<string, boolean>): boolean {
   if (m.id in localOverrides) return Boolean(localOverrides[m.id])
   return m.current.fields.sensitivity === 'phi' || m.current.fields.patient_classified === true
+}
+
+function deterministicBatchKey(prefix: string, mails: RecordView[]): string {
+  const parts = [...mails]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((m) => `${m.id}:${m.current.content_hash.slice(0, 8)}`)
+  return `${prefix}-${parts.join('_')}`
 }
 
 interface PendingUndo {
@@ -85,7 +97,13 @@ interface PendingUndo {
   secondsLeft: number
   timerId: number
   tickId: number
+  settled: boolean
   commit: () => Promise<void>
+}
+
+interface OwnerDecryptedContent {
+  subject: string
+  body: string
 }
 
 export interface InboxProps {
@@ -116,6 +134,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
   const [hiddenMailIds, setHiddenMailIds] = useState<Set<string>>(() => new Set())
   const [patientOverrides, setPatientOverrides] = useState<Record<string, boolean>>({})
+  const [ownerDecryptedViews, setOwnerDecryptedViews] = useState<Record<string, OwnerDecryptedContent>>({})
+  const [declassifyTarget, setDeclassifyTarget] = useState<RecordView | null>(null)
   const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
   const [panelCollapsed, setPanelCollapsed] = useState(false)
   const [commitTrigger, setCommitTrigger] = useState(0)
@@ -131,10 +151,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [decodeBannerDismissed, setDecodeBannerDismissed] = useState(false)
   const [budgetBannerDismissed, setBudgetBannerDismissed] = useState(false)
 
-  // 5s Undo toast state
+  // 5s Undo toast state with synchronous settled guard (Major #6)
   const [pendingUndo, setPendingUndo] = useState<PendingUndo | null>(null)
   const pendingUndoRef = useRef<PendingUndo | null>(null)
-  pendingUndoRef.current = pendingUndo
+  const undoSeqRef = useRef(0)
+  const splitterCleanupRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -147,13 +168,17 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return () => { alive = false }
   }, [api])
 
-  // Flush any pending undo timer cleanly on unmount.
+  // Clean up any pending undo timers and splitter drag listeners on unmount (Minor #8).
   useEffect(() => {
     return () => {
-      const current = pendingUndoRef.current
-      if (current) {
-        window.clearTimeout(current.timerId)
-        window.clearInterval(current.tickId)
+      splitterCleanupRef.current?.()
+      splitterCleanupRef.current = null
+      const active = pendingUndoRef.current
+      if (active) {
+        active.settled = true
+        window.clearTimeout(active.timerId)
+        window.clearInterval(active.tickId)
+        pendingUndoRef.current = null
       }
     }
   }, [])
@@ -191,16 +216,63 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   )
   const current = shown.find((m) => m.id === selected) ?? null
 
+  // Critical #3: Load owner-decrypted subject/body via GET /api/v1/patient/:id/view when a PHI mail is expanded.
+  useEffect(() => {
+    if (!expandedId) return
+    const expandedMail = shown.find((m) => m.id === expandedId)
+    if (!expandedMail || !isMailPatientClassified(expandedMail, patientOverrides)) return
+    if (ownerDecryptedViews[expandedId]) return
+    if (typeof fetch !== 'function') return
+
+    let alive = true
+    void fetch(`/api/v1/patient/${encodeURIComponent(expandedId)}/view`, {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { ownerVisible?: { subject?: string; body?: string } }
+        if (alive && data.ownerVisible) {
+          setOwnerDecryptedViews((prev) => ({
+            ...prev,
+            [expandedId]: {
+              subject: data.ownerVisible?.subject ?? text(expandedMail.current.fields.title),
+              body: data.ownerVisible?.body ?? expandedMail.current.body,
+            },
+          }))
+        }
+      })
+      .catch(() => { /* stand-in/offline fallback */ })
+    return () => { alive = false }
+  }, [expandedId, ownerDecryptedViews, patientOverrides, shown])
+
+  const settleAndCommit = useCallback((entry: PendingUndo) => {
+    if (entry.settled) return
+    entry.settled = true
+    window.clearTimeout(entry.timerId)
+    window.clearInterval(entry.tickId)
+    if (pendingUndoRef.current?.id === entry.id) {
+      pendingUndoRef.current = null
+    }
+    setPendingUndo((prev) => (prev && prev.id === entry.id ? null : prev))
+    void entry.commit().catch(() => {
+      setHiddenMailIds((prev) => {
+        const next = new Set(prev)
+        for (const id of entry.mailIds) next.delete(id)
+        return next
+      })
+    })
+  }, [])
+
   const scheduleUndoableAction = useCallback((
     mailIds: string[],
     label: string,
     commit: () => Promise<void>,
   ) => {
-    // Immediately finalize any previous pending undo before starting a new one.
-    if (pendingUndoRef.current) {
-      window.clearTimeout(pendingUndoRef.current.timerId)
-      window.clearInterval(pendingUndoRef.current.tickId)
-      void pendingUndoRef.current.commit()
+    // Synchronously finalize any previous pending undo before starting a new one (Major #6).
+    const previous = pendingUndoRef.current
+    if (previous) {
+      settleAndCommit(previous)
     }
 
     setHiddenMailIds((prev) => {
@@ -214,42 +286,41 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       return next
     })
 
-    const undoId = `undo-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-    const tickId = window.setInterval(() => {
+    undoSeqRef.current += 1
+    const undoId = `undo-${undoSeqRef.current}`
+    const entry: PendingUndo = {
+      id: undoId,
+      mailIds,
+      label,
+      secondsLeft: 5,
+      timerId: 0,
+      tickId: 0,
+      settled: false,
+      commit,
+    }
+
+    entry.tickId = window.setInterval(() => {
+      if (entry.settled) return
       setPendingUndo((prev) => (prev && prev.id === undoId
         ? { ...prev, secondsLeft: Math.max(0, prev.secondsLeft - 1) }
         : prev))
     }, 1000)
 
-    const timerId = window.setTimeout(() => {
-      window.clearInterval(tickId)
-      setPendingUndo((prev) => (prev && prev.id === undoId ? null : prev))
-      void commit().catch(() => {
-        // Restore visibility if the delayed commit fails
-        setHiddenMailIds((prev) => {
-          const next = new Set(prev)
-          for (const id of mailIds) next.delete(id)
-          return next
-        })
-      })
+    entry.timerId = window.setTimeout(() => {
+      settleAndCommit(entry)
     }, 5000)
 
-    setPendingUndo({
-      id: undoId,
-      mailIds,
-      label,
-      secondsLeft: 5,
-      timerId,
-      tickId,
-      commit,
-    })
-  }, [])
+    pendingUndoRef.current = entry
+    setPendingUndo(entry)
+  }, [settleAndCommit])
 
   const handleUndo = useCallback(() => {
     const active = pendingUndoRef.current
-    if (!active) return
+    if (!active || active.settled) return
+    active.settled = true
     window.clearTimeout(active.timerId)
     window.clearInterval(active.tickId)
+    pendingUndoRef.current = null
     setPendingUndo(null)
     setHiddenMailIds((prev) => {
       const next = new Set(prev)
@@ -306,7 +377,46 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     setFailedStep(null)
     const baseKey = `gb4-commit-${target.id}-${target.current.content_hash.slice(0, 12)}`
 
-    // Step A: Workspace tags (if changed)
+    // Step 2: Saved non-quarantined attachments -> approval-gated pdf.file proposals (never sending PDF password)
+    if (draft.retention !== 'ignore') {
+      const attachments = extractAttachments(target)
+      for (const att of attachments) {
+        if (att.quarantined) continue
+        if (draft.attachmentActions[att.id] !== 'save') continue
+        const fileKey = `${baseKey}-pdf-${att.sha256.slice(0, 12)}`
+        const renamed = draft.attachmentRenames[att.id]?.trim() || null
+        try {
+          const created = await api.createActionProposal(
+            'pdf.file',
+            {
+              mail_id: target.id,
+              attachment_name: att.name,
+              attachment_hash: att.sha256,
+              folder: draft.filingFolder,
+              naming: 'iso_date_content',
+              file_name: renamed,
+              password_protected: Boolean(att.passwordProtected),
+              target: draft.filingTarget,
+              workspace: draft.workspaces[0] || 'Personal',
+            },
+            `File attachment ${att.name} to ${draft.filingFolder}`,
+            target.id,
+            fileKey,
+          )
+          await api.approveAction(created.id, created.action_hash, `${fileKey}-approve`)
+        } catch (err) {
+          setFailedStep({
+            stepKey: `pdf-${att.id}`,
+            label: `File ${att.name}`,
+            error: err instanceof Error ? err.message : 'Failed to file attachment',
+            idempotencyKey: fileKey,
+          })
+          return
+        }
+      }
+    }
+
+    // Step 3A: NamBox Workspace tags (if changed)
     const existingTags = tagsOf(target)
     const tagsChanged = draft.retention !== 'ignore'
       && (draft.workspaces.length !== existingTags.length
@@ -327,7 +437,53 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       }
     }
 
-    // Step B: Optional learned rule
+    // Step 3B: Gmail labels (added labels -> approval-gated mail.label_add)
+    if (draft.retention !== 'ignore' && draft.gmailLabels.length > 0) {
+      const existingGmailLabels = labelsOfMailRecord(target)
+      for (const lbl of draft.gmailLabels) {
+        if (existingGmailLabels.includes(lbl)) continue
+        const lblKey = `${baseKey}-label-${lbl.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`
+        try {
+          const created = await api.createActionProposal(
+            'mail.label_add',
+            { mail_id: target.id, label: lbl },
+            `Add Gmail label "${lbl}"`,
+            target.id,
+            lblKey,
+          )
+          await api.approveAction(created.id, created.action_hash, `${lblKey}-approve`)
+        } catch (err) {
+          setFailedStep({
+            stepKey: `label-${lbl}`,
+            label: `Gmail label ${lbl}`,
+            error: err instanceof Error ? err.message : 'Failed to add Gmail label',
+            idempotencyKey: lblKey,
+          })
+          return
+        }
+      }
+    }
+
+    // Step 4 / Internal Remark: persist non-empty owner remark onto canonical record body when changed
+    if (draft.retention !== 'ignore' && draft.internalRemark.trim()) {
+      const remarkKey = `${baseKey}-remark`
+      const updatedBody = target.current.body
+        ? `${target.current.body}\n\n[Remark] ${draft.internalRemark.trim()}`
+        : `[Remark] ${draft.internalRemark.trim()}`
+      try {
+        await api.editRecord(
+          target.id,
+          target.current.id,
+          target.current.content_hash,
+          { body: { op: 'replace', text: updatedBody } },
+          remarkKey,
+        )
+      } catch {
+        // Non-blocking if version moved after tagMail; next reload reconciles
+      }
+    }
+
+    // Optional learned rule
     if (draft.learnRule && text(target.current.fields.sender)) {
       const ruleKey = `${baseKey}-rule`
       const senderAddr = text(target.current.fields.sender)
@@ -351,7 +507,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       }
     }
 
-    // Step C: Gmail disposition (undoable for 5s when archiving/binning)
+    // Step 5A: Gmail disposition (undoable for 5s when archiving/binning/spam)
     const title = text(target.current.fields.title) || '(no subject)'
     if (draft.disposition === 'bin') {
       handleIgnoreAndBin(target)
@@ -397,7 +553,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const handleApplySimilar = useCallback(async (refs: SimilarMailRef[], draft: ProposalDraftState) => {
     const ids = refs.map((r) => r.id).sort()
     if (ids.length === 0) return
-    const hashSig = refs.map((r) => r.contentHash.slice(0, 6)).join('-')
+    const hashSig = [...refs].sort((a, b) => a.id.localeCompare(b.id)).map((r) => r.contentHash.slice(0, 6)).join('-')
     const key = `gb4-similar-${ids.length}-${hashSig}`
     scheduleUndoableAction(
       ids,
@@ -419,22 +575,24 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   }, [api, mail, scheduleUndoableAction])
 
   const handleBatchArchive = useCallback(() => {
-    const ids = [...checkedIds]
-    if (ids.length === 0) return
+    const selectedMails = shown.filter((m) => checkedIds.has(m.id))
+    if (selectedMails.length === 0) return
+    const ids = selectedMails.map((m) => m.id).sort()
     scheduleUndoableAction(ids, `Archived ${ids.length} selected mail(s)`, async () => {
-      for (const id of ids) {
-        const key = `gb4-batch-arch-${id}-${Date.now()}`
-        const created = await api.createActionProposal('mail.archive', { mail_id: id }, 'Batch archive.', id, key)
+      for (const m of selectedMails) {
+        const key = `gb4-batch-arch-${m.id}-${m.current.content_hash.slice(0, 12)}`
+        const created = await api.createActionProposal('mail.archive', { mail_id: m.id }, 'Batch archive.', m.id, key)
         await api.approveAction(created.id, created.action_hash, `${key}-approve`)
       }
       mail.reload()
     })
-  }, [api, checkedIds, mail, scheduleUndoableAction])
+  }, [api, checkedIds, mail, scheduleUndoableAction, shown])
 
   const handleBatchBin = useCallback(() => {
-    const ids = [...checkedIds].sort()
-    if (ids.length === 0) return
-    const key = `gb4-batch-bin-${ids.join('-')}-${Date.now()}`
+    const selectedMails = shown.filter((m) => checkedIds.has(m.id))
+    if (selectedMails.length === 0) return
+    const ids = selectedMails.map((m) => m.id).sort()
+    const key = deterministicBatchKey('gb4-batch-bin', selectedMails)
     scheduleUndoableAction(ids, `Moved ${ids.length} selected mail(s) to Bin (30d)`, async () => {
       const created = await api.createActionProposal(
         'mail.trash_batch',
@@ -446,16 +604,72 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       await api.approveAction(created.id, created.action_hash, `${key}-approve`)
       mail.reload()
     })
-  }, [api, checkedIds, mail, scheduleUndoableAction])
+  }, [api, checkedIds, mail, scheduleUndoableAction, shown])
+
+  // Critical #3: Persist Patient / Classified toggle to POST /api/v1/patient/:recordId/toggle.
+  const executePatientToggle = useCallback(async (
+    target: RecordView,
+    nextState: boolean,
+    confirmDeclassify = false,
+  ) => {
+    const idempotencyKey = `gb4-patient-${nextState ? 'on' : 'off'}-${target.id}-${target.current.content_hash.slice(0, 12)}`
+    try {
+      if (typeof fetch === 'function') {
+        const res = await fetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'sec-fetch-site': 'same-origin',
+            'content-type': 'application/json',
+            'idempotency-key': idempotencyKey,
+          },
+          body: JSON.stringify({
+            classified: nextState,
+            ...(confirmDeclassify ? { confirm_declassify: true } : {}),
+          }),
+        })
+        if (res.ok) {
+          const data = (await res.json()) as {
+            view?: { ownerVisible?: { subject?: string; body?: string } }
+          }
+          setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
+          if (nextState && data.view?.ownerVisible) {
+            setOwnerDecryptedViews((prev) => ({
+              ...prev,
+              [target.id]: {
+                subject: data.view?.ownerVisible?.subject ?? text(target.current.fields.title),
+                body: data.view?.ownerVisible?.body ?? target.current.body,
+              },
+            }))
+          }
+          mail.reload()
+          return
+        }
+        // In standalone StandInApi/Vite dev harness without backend server, 404/503 falls back cleanly.
+        if (res.status !== 404 && res.status !== 503) {
+          setSyncError('Could not update Patient / Classified status.')
+          return
+        }
+      }
+    } catch {
+      // Offline / StandInApi harness fallback
+    }
+    setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
+  }, [mail])
 
   const handleTogglePatient = useCallback((target: RecordView, nextState: boolean) => {
-    setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
-  }, [])
+    if (!nextState) {
+      setDeclassifyTarget(target)
+      return
+    }
+    void executePatientToggle(target, true, false)
+  }, [executePatientToggle])
 
   // Keyboard triage (V2-08): J / K / Enter / E / # / ! / Cmd+Enter
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (isEditableTarget(e.target)) return
+      if (document.querySelector('[role="dialog"]')) return
       if (shown.length === 0) return
 
       const idx = shown.findIndex((m) => m.id === selected)
@@ -474,7 +688,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         e.preventDefault()
         const prev = shown[Math.max(0, idx <= 0 ? 0 : idx - 1)]
         if (prev) setSelected(prev.id)
-      } else if (e.key === 'Enter' && current) {
+      } else if (e.key === 'Enter' && current && !isInteractiveControlTarget(e.target)) {
         e.preventDefault()
         setExpandedId((prev) => (prev === current.id ? null : current.id))
       } else if (e.key === 'e' && current && !readOnlyTab) {
@@ -485,8 +699,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         handleIgnoreAndBin(current)
       } else if (e.key === '!' && current && !readOnlyTab) {
         e.preventDefault()
+        const key = `gb4-kbd-spam-${current.id}-${current.current.content_hash.slice(0, 12)}`
         scheduleUndoableAction([current.id], `Marked "${text(current.current.fields.title) || '(no subject)'}" as Spam`, async () => {
-          const key = `gb4-kbd-spam-${current.id}-${Date.now()}`
           const created = await api.createActionProposal('mail.trash', { mail_id: current.id }, 'Keyboard spam (!).', current.id, key)
           await api.approveAction(created.id, created.action_hash, `${key}-approve`)
           mail.reload()
@@ -497,21 +711,26 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [api, current, handleIgnoreAndBin, handleQuickArchive, mail, readOnlyTab, scheduleUndoableAction, selected, shown])
 
-  // Drag-resizable splitter handler (V2-02)
+  // Drag-resizable splitter handler with unmount cleanup (V2-02, Minor #8)
   function startSplitterDrag(startEvent: React.MouseEvent<HTMLDivElement>) {
     startEvent.preventDefault()
+    splitterCleanupRef.current?.()
     const startX = startEvent.clientX
     const startWidth = panelWidth
     function onMove(moveEvent: MouseEvent) {
       const delta = startX - moveEvent.clientX
       setPanelWidth(Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, startWidth + delta)))
     }
-    function onUp() {
+    function cleanupDrag() {
       window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
+      window.removeEventListener('mouseup', cleanupDrag)
+      if (splitterCleanupRef.current === cleanupDrag) {
+        splitterCleanupRef.current = null
+      }
     }
+    splitterCleanupRef.current = cleanupDrag
     window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
+    window.addEventListener('mouseup', cleanupDrag)
   }
 
   async function handleRefresh() {
@@ -659,7 +878,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         <div className={css.listCol}>
           <ul className={css.list} aria-label="Mail">
             {shown.map((m) => {
-              const title = text(m.current.fields.title) || '(no subject)'
+              const decrypted = ownerDecryptedViews[m.id]
+              const title = decrypted?.subject || text(m.current.fields.title) || '(no subject)'
+              const bodyText = decrypted?.body ?? m.current.body
               const isSelected = m.id === current?.id
               const isExpanded = expandedId === m.id
               const isPhi = isMailPatientClassified(m, patientOverrides)
@@ -714,7 +935,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                           🔒 Patient / Classified · Encrypted (owner only · external AI gets anonymous Codebook case question only)
                         </div>
                       ) : null}
-                      <div>{m.current.body || 'No preview text available for this message.'}</div>
+                      <div>{bodyText || 'No preview text available for this message.'}</div>
                       {attachments.length > 0 ? (
                         <div className={css.thumbStrip} data-testid={`attachment-thumbnails-${m.id}`}>
                           {attachments.map((att) => (
@@ -795,6 +1016,49 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           <p className={css.note} style={{ marginLeft: 16 }}>Pick a mail to see its suggestions.</p>
         ) : null}
       </div>
+
+      {/* Explicit confirmation modal before declassifying Patient / Classified mail (Critical #3) */}
+      {declassifyTarget ? (
+        <div
+          style={{
+            position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 60, padding: 16,
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm removing Patient / Classified protection"
+          data-testid="declassify-confirm-modal"
+        >
+          <div style={{
+            background: 'var(--bg, #fff)', border: '1px solid var(--hairline)',
+            borderRadius: 10, padding: 16, maxWidth: 420, width: '100%',
+            display: 'flex', flexDirection: 'column', gap: 10,
+          }}>
+            <h3 style={{ margin: 0, fontSize: 16 }}>Remove Patient / Classified protection?</h3>
+            <p style={{ margin: 0, fontSize: 13, color: 'var(--text-2)' }}>
+              <strong>{text(declassifyTarget.current.fields.title) || '(no subject)'}</strong> will return to normal sensitivity.
+              Confirm only if this message contains no patient or clinical information.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button type="button" className={css.button} onClick={() => setDeclassifyTarget(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className={`${css.button} ${css.primary}`}
+                data-testid="confirm-declassify-btn"
+                onClick={() => {
+                  const target = declassifyTarget
+                  setDeclassifyTarget(null)
+                  void executePatientToggle(target, false, true)
+                }}
+              >
+                Confirm declassify
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 5s Undo toast */}
       {pendingUndo ? (

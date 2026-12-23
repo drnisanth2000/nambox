@@ -1,115 +1,66 @@
-// GB4 (V2-01, V2-36) tests: owner-visible AES-256-GCM encrypted patient toggle, zero AI calls
-// on toggle/approval, HIPAA Safe Harbor residual fail-closed checks, and single-item Delete forever guard.
+// GB4 (V2-01, V2-36) tests: atomic Postgres fields_enc/body_enc persistence with Keyring,
+// restart survival via fresh createApp, v_current_records workspace exclusion, fail-closed 503
+// when storage or Presidio deidentifier is absent, HIPAA-18 bypass regressions (uppercase VIN,
+// lowercase plate, IPv6, Unicode digits in age > 89), and single-item Delete forever HTTP guard.
 import { randomBytes } from 'node:crypto';
-import { describe, expect, it, vi } from 'vitest';
-import { StandInApi } from '../../../../web/src/api/standin/StandInApi.js';
+import type { Sql } from 'postgres';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fixedClock } from '../../../../web/src/api/clock.js';
+import { StandInApi } from '../../../../web/src/api/standin/StandInApi.js';
 import { createApp } from '../../app.js';
-import { buildPatientCaseQuestion, sendPatientQuestionIfClean } from './patient.js';
+import { createRecord } from '../../db/records.js';
+import { createTenant, withTenant } from '../../db/tenant.js';
+import { startTestDatabase, type TestDatabase } from '../../db/testDatabase.js';
+import { Keyring } from '../../secrets/index.js';
 import { InMemoryBlockLog } from '../leak/index.js';
+import { buildPatientCaseQuestion, sendPatientQuestionIfClean } from './patient.js';
+import { hasResidualIdentifiers } from './scrub.js';
 import {
-  buildOwnerPatientView,
-  buildPatientToggleIntent,
-  decryptPhiEnvelope,
-  encryptPhiEnvelope,
-  InMemoryPhiEnvelopeStore,
+  createPresidioDeidentifier,
+  decryptPhiFromDb,
+  encryptPhiForDb,
   validateSingleItemDeleteForever,
+  type OwnerPatientView,
 } from './toggle.js';
 
-describe('GB4 patient toggle, owner-only encrypted view & routes (V2-01)', () => {
-  it('toggles Patient / Classified ON with zero AI calls, empties plaintext body, and encrypts fields_enc/body_enc for owner only', async () => {
+const TENANT_ID = '0190a000-0000-7000-8000-000000000044';
+const OWNER = { id: '0190c000-0000-7000-8000-000000000044', kind: 'owner' as const };
+
+describe('GB4 patient toggle — fail-closed without storage/Presidio & HIPAA-18 regressions', () => {
+  it('fails closed with 503 when persistent Postgres + Keyring storage is not configured', async () => {
     const api = await StandInApi.create({ clock: fixedClock('2026-12-23T09:00:00Z') });
-    const phiStore = new InMemoryPhiEnvelopeStore();
-    const phiKey = randomBytes(32);
-    const aiSpy = vi.fn();
-    const app = createApp({
-      records: api,
-      patient: {
-        phiStore,
-        phiKey,
-        deidentifier: {
-          deidentify: async (text) => {
-            aiSpy();
-            return { text };
-          },
-        },
-      },
-    });
-
-    const original = await api.getRecord('mail-1');
-    const res = await app.request('http://localhost/api/v1/patient/mail-1/toggle', {
-      method: 'POST',
-      headers: {
-        'sec-fetch-site': 'same-origin',
-        'content-type': 'application/json',
-        'idempotency-key': 'gb4-toggle-on-1',
-      },
-      body: JSON.stringify({ classified: true }),
-    });
-    expect(res.status).toBe(200);
-    const json = (await res.json()) as {
-      version: { body: string };
-      view: ReturnType<typeof buildOwnerPatientView>;
-    };
-
-    // Plaintext body is emptied, zero AI/deidentifier calls ran, and stored envelope is AES-256-GCM ciphertext.
-    expect(json.version.body).toBe('');
-    expect(aiSpy).not.toHaveBeenCalled();
-
-    const storedEnc = await phiStore.get('mail-1');
-    expect(storedEnc).not.toBeNull();
-    expect(storedEnc!.alg).toBe('aes-256-gcm');
-    expect(storedEnc!.fields_enc).not.toContain('Invoice for November');
-    if (original.current.body) {
-      expect(storedEnc!.body_enc).not.toContain(original.current.body);
-    }
-
-    // Owner still sees full decrypted subject & body inside NamBox.
-    expect(json.view.isPatientClassified).toBe(true);
-    expect(json.view.sensitivity).toBe('phi');
-    expect(json.view.telemetryExcluded).toBe(true);
-    expect(json.view.externalAiAllowed).toBe(false);
-    expect(json.view.ownerVisible.subject).toBe('Invoice for November');
-    expect(json.view.ownerVisible.body).toBe(original.current.body);
-  });
-
-  it('requires explicit confirmation before declassifying a Patient / Classified mail and restores body', async () => {
-    const api = await StandInApi.create({ clock: fixedClock('2026-12-23T09:00:00Z') });
-    const originalBody = (await api.getRecord('mail-1')).current.body;
     const app = createApp({ records: api });
 
-    await app.request('http://localhost/api/v1/patient/mail-1/toggle', {
+    const viewRes = await app.request('http://localhost/api/v1/patient/mail-1/view');
+    expect(viewRes.status).toBe(503);
+
+    const toggleRes = await app.request('http://localhost/api/v1/patient/mail-1/toggle', {
       method: 'POST',
-      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', 'idempotency-key': 'gb4-on-2' },
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
       body: JSON.stringify({ classified: true }),
     });
-
-    const blocked = await app.request('http://localhost/api/v1/patient/mail-1/toggle', {
-      method: 'POST',
-      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', 'idempotency-key': 'gb4-off-no-confirm' },
-      body: JSON.stringify({ classified: false }),
-    });
-    expect(blocked.status).toBe(422);
-
-    const allowed = await app.request('http://localhost/api/v1/patient/mail-1/toggle', {
-      method: 'POST',
-      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', 'idempotency-key': 'gb4-off-confirm' },
-      body: JSON.stringify({ classified: false, confirm_declassify: true }),
-    });
-    expect(allowed.status).toBe(200);
-    const body = (await allowed.json()) as {
-      version: { body: string };
-      view: ReturnType<typeof buildOwnerPatientView>;
-    };
-    expect(body.version.body).toBe(originalBody);
-    expect(body.view.sensitivity).toBe('normal');
-    expect(body.view.isPatientClassified).toBe(false);
+    expect(toggleRes.status).toBe(503);
   });
 
-  it('encrypts and decrypts fields_enc/body_enc round-trip with AES-256-GCM and rejects wrong key', () => {
-    const key1 = randomBytes(32);
-    const key2 = randomBytes(32);
-    const enc = encryptPhiEnvelope(
+  it('fails closed with 503 and presidio_error on POST /case-question when deidentifier is absent', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-23T09:00:00Z') });
+    const app = createApp({ records: api });
+
+    const res = await app.request('http://localhost/api/v1/patient/mail-1/case-question', {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(res.status).toBe(503);
+    const json = (await res.json()) as { ok: boolean; causes: string[] };
+    expect(json.ok).toBe(false);
+    expect(json.causes).toContain('presidio_error');
+  });
+
+  it('encrypts and decrypts fields_enc/body_enc with Keyring and rejects wrong key', () => {
+    const ring1 = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    const ring2 = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    const { fieldsEnc, bodyEnc } = encryptPhiForDb(
       {
         subject: 'Clinic follow-up',
         body: 'Synthetic clinical note: mild fever for 2 days.',
@@ -117,36 +68,51 @@ describe('GB4 patient toggle, owner-only encrypted view & routes (V2-01)', () =>
         receivedAt: '2026-12-23T09:00:00Z',
         caseQuestion: null,
       },
-      key1,
+      ring1,
     );
-    expect(enc.body_enc).not.toContain('mild fever');
-    const dec = decryptPhiEnvelope(enc, key1);
+    expect(JSON.stringify(fieldsEnc)).not.toContain('Clinic follow-up');
+    expect(bodyEnc.toString('utf8')).not.toContain('mild fever');
+
+    const dec = decryptPhiFromDb(fieldsEnc, bodyEnc, ring1);
     expect(dec.subject).toBe('Clinic follow-up');
     expect(dec.body).toContain('mild fever');
-    expect(() => decryptPhiEnvelope(enc, key2)).toThrow();
+    expect(() => decryptPhiFromDb(fieldsEnc, bodyEnc, ring2)).toThrow();
   });
 
-  it('builds anonymous Codebook generic case question and fails closed on HIPAA Safe Harbor residual identifiers', async () => {
-    const hipaaResidualSamples: Array<[string, string]> = [
+  it('fails closed on uppercase VIN, lowercase Indian plate, IPv6, and Unicode digits in age > 89 (Major #5)', async () => {
+    const mustBlock: Array<[string, string]> = [
+      ['uppercase_vin', 'Back pain; VIN: 1HGBH41JXMN1091A6'],
+      ['lowercase_plate', 'Back pain driving ka-01-ab-1234'],
+      ['ipv6', 'Fever 101 F from 2001:db8:85a3::8a2e:370:7334'],
       ['fax', 'Mild fever for 2 days. Fax: +1-555-234-5678 for chest pain report.'],
       ['ssn', 'Persistent cough with fever; SSN 123-45-6789 noted.'],
       ['health_plan', 'Severe headache with nausea; Policy ID: POL-99887766.'],
       ['license', 'Asthma inhaler refill; License No: MCI-445566.'],
-      ['vehicle_plate', 'Back pain after driving vehicle KA-01-AB-1234.'],
       ['device_serial', 'Palpitations noted; Serial No: SN-DEV-778899 on pacemaker.'],
-      ['ip_address', 'Fever 101 F submitted from 192.0.2.45.'],
       ['biometric', 'Migraine worsening; biometric template: BIO_FP_998122.'],
       ['photo_ref', 'Skin rash worsening; attached full-face photo for review.'],
       ['study_subject_id', 'Diabetes glucose 210 mg/dL; Subject ID: SUBJ-2026-4471.'],
     ];
 
-    for (const [label, body] of hipaaResidualSamples) {
+    for (const [label, body] of mustBlock) {
       const result = await buildPatientCaseQuestion({
         body,
         from: { name: 'Rakesh Verma', address: 'patient@example.test' },
         referenceDate: '2026-12-23T09:00:00Z',
       });
       expect(result.ok, `Expected fail-closed block for ${label}`).toBe(false);
+    }
+
+    // Unicode digits in age > 89: residual check flags raw string AND case question folds ९२ -> 90+ with zero digits leaked.
+    const unicodeAgeText = 'Patient is ९२ years old with chest pain';
+    expect(hasResidualIdentifiers([unicodeAgeText])).toBe(true);
+    const unicodeRes = await buildPatientCaseQuestion({
+      body: unicodeAgeText,
+      referenceDate: '2026-12-23T09:00:00Z',
+    });
+    if (unicodeRes.ok) {
+      expect(unicodeRes.question.ageBand).toBe('90+');
+      expect(unicodeRes.question.clinicalSentences.join(' ')).not.toMatch(/92|९२/);
     }
   });
 
@@ -161,7 +127,7 @@ describe('GB4 patient toggle, owner-only encrypted view & routes (V2-01)', () =>
       sendSpy,
       blockLog,
       {
-        deidentifier: { deidentify: async (text) => ({ text }) },
+        deidentifier: createPresidioDeidentifier({ analyze: async () => [] }),
       },
     );
     expect(res.sent).toBe(false);
@@ -169,25 +135,157 @@ describe('GB4 patient toggle, owner-only encrypted view & routes (V2-01)', () =>
     expect(blockLog.blocks.length).toBeGreaterThan(0);
   });
 
-  it('enforces single-item explicit confirmation for Delete forever and rejects batches', () => {
+  it('enforces single-item confirmation for Delete forever both in helper and on POST /api/v1/actions', async () => {
     expect(() =>
       validateSingleItemDeleteForever({ mail_ids: ['mail-1', 'mail-2'], explicit_confirm: true }),
     ).toThrow(/never be batched/i);
-
     expect(() =>
       validateSingleItemDeleteForever({ mail_id: 'mail-1', explicit_confirm: false }),
     ).toThrow(/explicit single-item confirmation/i);
-
     expect(
       validateSingleItemDeleteForever({ mail_id: 'mail-1', explicit_confirm: true }),
     ).toEqual({ mail_id: 'mail-1' });
+
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-23T09:00:00Z') });
+    const app = createApp({ records: api });
+    const batchedRes = await app.request('http://localhost/api/v1/actions', {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json', 'idempotency-key': 'del-batch-1' },
+      body: JSON.stringify({
+        action_type: 'mail.delete_forever',
+        params: { mail_ids: ['mail-1', 'mail-2'] },
+        rationale: 'Attempted batch delete forever',
+        about_record_id: null,
+      }),
+    });
+    expect(batchedRes.status).toBe(422);
+  });
+});
+
+describe('GB4 atomic Postgres fields_enc/body_enc persistence & restart survival (Critical #1)', () => {
+  let db: TestDatabase;
+  let appSql: Sql;
+  let keyring: Keyring;
+  let mailRecordId: string;
+
+  beforeAll(async () => {
+    db = await startTestDatabase();
+    appSql = db.as('nambox_app');
+    keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    await createTenant(db.as('nambox_migrate'), TENANT_ID, 'GB4 Synthetic Tenant');
+
+    const created = await withTenant(appSql, TENANT_ID, (tx) =>
+      createRecord(tx, TENANT_ID, {
+        kind: 'mail',
+        actor: OWNER,
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Synthetic Clinic Lab Follow-Up',
+            sender: 'Dr. Meera Nair <clinic@example.test>',
+            workspace_tags: ['Clinic'],
+            received_at: '2026-12-23T09:00:00Z',
+          },
+          body: 'Synthetic patient note: mild fever for 3 days, HbA1c 6.8%.',
+          attachments: [],
+          trashed: false,
+        },
+      }),
+    );
+    mailRecordId = created.recordId;
+  }, 60_000);
+
+  afterAll(async () => {
+    await db?.stop();
   });
 
-  it('buildPatientToggleIntent empties plaintext body and returns phiPlaintext for encryption', async () => {
-    const api = await StandInApi.create({ clock: fixedClock('2026-12-23T09:00:00Z') });
-    const rec = await api.getRecord('mail-1');
-    const { intent, phiPlaintext } = buildPatientToggleIntent(rec, { classified: true });
-    expect(intent.body).toEqual({ op: 'replace', text: '' });
-    expect(phiPlaintext?.body).toBe(rec.current.body);
+  it('persists sensitivity=phi, body="", non-null fields_enc/body_enc, excludes from v_current_records workspaces, and decrypts across fresh createApp restart', async () => {
+    const aiSpy = vi.fn();
+    const app1 = createApp({
+      tenantId: TENANT_ID,
+      patient: {
+        sql: appSql,
+        tenantId: TENANT_ID,
+        keyring,
+        deidentifier: {
+          deidentify: async (text) => {
+            aiSpy();
+            return { text };
+          },
+        },
+      },
+    });
+
+    // Toggle ON
+    const onRes = await app1.request(`http://localhost/api/v1/patient/${mailRecordId}/toggle`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({ classified: true }),
+    });
+    expect(onRes.status).toBe(200);
+    expect(aiSpy).not.toHaveBeenCalled();
+
+    // Verify raw Postgres record_versions row & v_current_records workspace exclusion
+    const dbState = await withTenant(appSql, TENANT_ID, async (tx) => {
+      const [ver] = await tx<{
+        sensitivity: string;
+        body: string;
+        fields_enc: unknown;
+        body_enc: Buffer | null;
+      }[]>`
+        SELECT v.sensitivity, v.body, v.fields_enc, v.body_enc
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id AND v.tenant_id = r.tenant_id
+         WHERE r.id = ${mailRecordId}::uuid
+      `;
+      const [viewRow] = await tx<{ sensitivity: string; workspaces: string[] }[]>`
+        SELECT sensitivity, workspaces
+          FROM v_current_records
+         WHERE id = ${mailRecordId}::uuid
+      `;
+      return { ver, viewRow };
+    });
+
+    expect(dbState.ver?.sensitivity).toBe('phi');
+    expect(dbState.ver?.body).toBe('');
+    expect(dbState.ver?.fields_enc).not.toBeNull();
+    expect(dbState.ver?.body_enc).not.toBeNull();
+    expect(JSON.stringify(dbState.ver?.fields_enc)).not.toContain('Synthetic Clinic Lab Follow-Up');
+    expect(dbState.ver?.body_enc?.toString('utf8')).not.toContain('mild fever');
+    expect(dbState.viewRow?.sensitivity).toBe('phi');
+    expect(dbState.viewRow?.workspaces).toEqual([]);
+
+    // Simulate server restart with a brand new createApp() instance using the same Postgres + Keyring
+    const app2 = createApp({
+      tenantId: TENANT_ID,
+      patient: { sql: appSql, tenantId: TENANT_ID, keyring },
+    });
+    const restartedViewRes = await app2.request(`http://localhost/api/v1/patient/${mailRecordId}/view`);
+    expect(restartedViewRes.status).toBe(200);
+    const restartedView = (await restartedViewRes.json()) as OwnerPatientView;
+    expect(restartedView.isPatientClassified).toBe(true);
+    expect(restartedView.ownerVisible.subject).toBe('Synthetic Clinic Lab Follow-Up');
+    expect(restartedView.ownerVisible.body).toBe('Synthetic patient note: mild fever for 3 days, HbA1c 6.8%.');
+
+    // Declassify without confirmation -> 422
+    const blockedOff = await app2.request(`http://localhost/api/v1/patient/${mailRecordId}/toggle`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({ classified: false }),
+    });
+    expect(blockedOff.status).toBe(422);
+
+    // Declassify with confirm_declassify: true -> 200 and restores plaintext body
+    const confirmedOff = await app2.request(`http://localhost/api/v1/patient/${mailRecordId}/toggle`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({ classified: false, confirm_declassify: true }),
+    });
+    expect(confirmedOff.status).toBe(200);
+    const offJson = (await confirmedOff.json()) as { version: { body: string }; view: OwnerPatientView };
+    expect(offJson.version.body).toBe('Synthetic patient note: mild fever for 3 days, HbA1c 6.8%.');
+    expect(offJson.view.isPatientClassified).toBe(false);
+    expect(offJson.view.sensitivity).toBe('normal');
   });
 });

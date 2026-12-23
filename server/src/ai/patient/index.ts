@@ -22,18 +22,16 @@ export {
   type PatientRecordFields,
 } from './types.js';
 export {
-  buildOwnerPatientView,
-  buildPatientToggleIntent,
-  decryptPhiEnvelope,
-  encryptPhiEnvelope,
-  InMemoryPhiEnvelopeStore,
-  recordToPatientMailInput,
+  createPresidioDeidentifier,
+  decryptPhiFromDb,
+  encryptPhiForDb,
+  ownerViewToPatientMailInput,
+  readOwnerPatientViewInDb,
+  togglePatientInDb,
   validateSingleItemDeleteForever,
-  type EncryptedPhiPayload,
+  type EncryptedFieldsEnvelope,
   type OwnerPatientView,
   type OwnerPhiPlaintext,
   type PatientToggleRequest,
-  type PhiEnvelopeStore,
 } from './toggle.js';
 export { mountPatientRoutes, type PatientRouteDeps } from './routes.js';
-

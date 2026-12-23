@@ -84,7 +84,8 @@ const QUARANTINE_EXT_RE = /\.(?:exe|xlsm|bat|cmd|scr|vbs|js|msi|ps1|com|pif)$/i
 const SIGNATURE_IMG_RE = /(?:^|[_-])(?:sig|signature|logo|icon|badge|spacer)[_.-].*\.(?:png|gif|jpg|jpeg)$/i
 
 export function isQuarantinedFilename(name: string): boolean {
-  return QUARANTINE_EXT_RE.test(name.trim())
+  const normalized = name.normalize('NFKC').replace(/[\p{Cf}\s]+/gu, '').replace(/\.+$/g, '')
+  return QUARANTINE_EXT_RE.test(normalized)
 }
 
 export function isInlineSignatureAttachment(name: string, sizeBytes: number, inline?: boolean): boolean {

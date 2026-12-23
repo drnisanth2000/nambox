@@ -405,8 +405,8 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
     const toggle = await screen.findByTestId('patient-classified-toggle')
     expect(toggle.getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(toggle)
+    expect(await screen.findByTestId('phi-owner-banner-mail-1')).toBeTruthy()
     expect(toggle.getAttribute('aria-pressed')).toBe('true')
-    expect(screen.getByTestId('phi-owner-banner-mail-1')).toBeTruthy()
 
     // Collapse & expand right panel
     fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
@@ -452,6 +452,94 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
     fireEvent.click(screen.getByLabelText('Dismiss budget prompt banner'))
     expect(screen.queryByTestId('banner-decode-mismatch')).toBeNull()
     expect(screen.queryByTestId('banner-budget-prompt')).toBeNull()
+  })
+
+  it('invokes POST /api/v1/patient/:id/toggle and requires explicit confirmation to declassify (Critical #3)', async () => {
+    const fetchCalls: Array<{ url: string; method?: string; body?: string }> = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      fetchCalls.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === 'string' ? init.body : undefined,
+      })
+      if (url.includes('/toggle')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { classified: boolean }
+        return new Response(
+          JSON.stringify({
+            version: {},
+            view: {
+              isPatientClassified: parsed.classified,
+              ownerVisible: { subject: 'Invoice for November', body: 'Decrypted owner body' },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ ownerVisible: { subject: 'Invoice for November', body: 'Decrypted owner body' } }), { status: 200 })
+    }) as typeof fetch
+
+    try {
+      await renderInbox()
+      open('Invoice for November')
+      const toggle = await screen.findByTestId('patient-classified-toggle')
+      fireEvent.click(toggle)
+      await screen.findByTestId('phi-owner-banner-mail-1')
+
+      expect(fetchCalls.some((c) => c.url.endsWith('/api/v1/patient/mail-1/toggle') && c.body?.includes('"classified":true'))).toBe(true)
+
+      // Clicking toggle OFF opens explicit confirmation modal instead of firing immediately
+      fireEvent.click(toggle)
+      expect(await screen.findByTestId('declassify-confirm-modal')).toBeTruthy()
+      expect(fetchCalls.some((c) => c.body?.includes('"classified":false'))).toBe(false)
+
+      // Confirming declassification sends confirm_declassify: true
+      fireEvent.click(screen.getByTestId('confirm-declassify-btn'))
+      await screen.findByText('Mark Patient / Classified')
+      expect(
+        fetchCalls.some((c) => c.url.endsWith('/api/v1/patient/mail-1/toggle')
+          && c.body?.includes('"classified":false')
+          && c.body?.includes('"confirm_declassify":true')),
+      ).toBe(true)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('commits 5s Undo at most once even if timer and Undo/second action race in the same tick (Major #6)', async () => {
+    const { vi } = await import('vitest')
+    let trashProposals = 0
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'mail.trash') trashProposals += 1
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    open('Invoice for November')
+    const ignoreBinBtn = await screen.findByTestId('ignore-and-bin-btn')
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(ignoreBinBtn)
+      // Trigger timer expiry and immediate Undo click in the same tick
+      vi.advanceTimersByTime(5000)
+      const undoBtn = screen.queryByTestId('undo-toast-btn')
+      if (undoBtn) fireEvent.click(undoBtn)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(trashProposals).toBeLessThanOrEqual(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

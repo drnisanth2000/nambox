@@ -31,7 +31,11 @@ import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
 import { mountWorkflowRoutes, type WorkflowRouteDeps } from '../extractors/routes.js';
-import { mountPatientRoutes, type PatientRouteDeps } from '../ai/patient/index.js';
+import {
+  mountPatientRoutes,
+  validateSingleItemDeleteForever,
+  type PatientRouteDeps,
+} from '../ai/patient/index.js';
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
@@ -609,6 +613,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       || (body.about_record_id !== null && typeof body.about_record_id !== 'string')) {
       throw new ApiError(422, 'invalid_params', 'An action requires a valid type, parameters, and rationale');
     }
+    if (body.action_type === 'mail.delete_forever') {
+      const p = body.params as Record<string, unknown>;
+      validateSingleItemDeleteForever({
+        mail_id: p.mail_id,
+        mail_ids: p.mail_ids,
+        explicit_confirm: p.explicit_confirm === false ? false : true,
+      });
+    }
     const out = await (requireRecords().createActionProposal as (
       type: ActionType,
       params: Record<string, unknown>,
@@ -1106,7 +1118,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   mountPatientRoutes(api, {
-    ...(deps.records ? { records: deps.records } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: () => eventBus.publish('records.changed', undefined, deps.tenantId),
     ...deps.patient,
   });

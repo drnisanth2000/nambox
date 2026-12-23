@@ -143,4 +143,54 @@ describe('ProposalCommandCenter (V2-36)', () => {
     fireEvent.click(screen.getByTestId('confirm-delete-forever-btn'))
     expect(onDeleteForever).toHaveBeenCalledTimes(1)
   })
+
+  it('does not auto-commit on mount when commitTrigger > 0, and commits once when incremented (Critical #4)', () => {
+    const onCommit = vi.fn()
+    const mail = makeSyntheticMail()
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        commitTrigger={1}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(onCommit).not.toHaveBeenCalled()
+
+    rerender(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        commitTrigger={2}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(onCommit).toHaveBeenCalledTimes(1)
+  })
+
+  it('disables Rename on quarantined files and normalizes Unicode/trailing-dot quarantine filenames (Minor #8)', () => {
+    const mail = makeSyntheticMail({
+      attachments: [
+        { name: 'tricky\u200b.EXE...', mime: 'application/octet-stream', size_bytes: 1024 },
+      ],
+    })
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    const group = screen.getByRole('group', { name: /Action for tricky/i })
+    expect((within(group).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(group).getByRole('button', { name: 'Digest' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(group).getByRole('button', { name: 'Rename' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(group).getByRole('button', { name: "Don't save" }) as HTMLButtonElement).disabled).toBe(false)
+  })
 })

@@ -199,15 +199,24 @@ def hipaa_recognizers() -> list[PatternRecognizer]:
             )],
             context=["license", "licence", "certificate", "registration", "mci", "nmc", "dea"],
         ),
-        # #12 Vehicle identifiers, VINs, and license plates (incl. Indian plates)
+        # #12 Vehicle identifiers, VINs, and license plates (incl. Indian plates, case-insensitive)
         PatternRecognizer(
             supported_entity="HIPAA_VEHICLE_ID",
             patterns=[
-                Pattern("vin", r"\b(?:VIN|Vin|vin)\s*[:#\-]?\s*[A-HJ-NPR-Z0-9]{17}\b", 0.85),
-                Pattern("in_plate", r"\b[A-Z]{2}[- ]?\d{2}[- ]?[A-Z]{1,2}[- ]?\d{4}\b", 0.7),
+                Pattern("vin", r"\bvin\s*[:#\-]?\s*[a-hj-npr-z0-9]{17}\b", 0.85),
+                Pattern("in_plate", r"\b[a-z]{2}[- ]?\d{2}[- ]?[a-z]{1,2}[- ]?\d{4}\b", 0.7),
             ],
             context=["vin", "vehicle", "plate", "car", "registration"],
-            global_regex_flags=CASE_SENSITIVE,
+        ),
+        # #15 IPv6 addresses (supplements built-in IPv4 recognizer)
+        PatternRecognizer(
+            supported_entity="IP_ADDRESS",
+            patterns=[Pattern(
+                "ipv6",
+                r"\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{0,4}(?::[0-9a-f]{1,4}){0,5}\b",
+                0.8,
+            )],
+            context=["ip", "ipv6", "address", "host"],
         ),
         # #13 Device identifiers and serial numbers (UDI, IMEI, implant serial)
         PatternRecognizer(

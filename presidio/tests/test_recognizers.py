@@ -187,6 +187,11 @@ class HipaaSafeHarbor18(unittest.TestCase):
                 for expected in expected_types:
                     self.assertIn(expected, found, f"{label}: expected {expected} in {found}")
 
+    def test_vehicle_case_insensitive_and_ipv6(self) -> None:
+        self.assertIn("HIPAA_VEHICLE_ID", types_in("Back pain; VIN: 1HGBH41JXMN1091A6"))
+        self.assertIn("HIPAA_VEHICLE_ID", types_in("Back pain driving ka-01-ab-1234"))
+        self.assertIn("IP_ADDRESS", types_in("Fever 101 F from 2001:db8:85a3::8a2e:370:7334"))
+
 
 if __name__ == "__main__":
     unittest.main()

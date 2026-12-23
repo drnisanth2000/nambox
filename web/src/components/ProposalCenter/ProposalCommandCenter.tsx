@@ -2,7 +2,7 @@
 // Strictly zero AI calls in the approval/commit path.
 // Zero Gmail "delete attachment" actions (per-attachment "Don't save" pill only).
 // Single-item explicit confirmation modal for "Delete forever…"; never batched or default.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
 import {
   buildHazelRulePreview,
@@ -75,16 +75,16 @@ const DISPOSITIONS: Array<{ key: GmailDisposition; label: string }> = [
   { key: 'spam', label: 'Spam' },
 ]
 
-const FOLLOW_UPS: Array<{ key: FollowUpAction; label: string; danger?: boolean }> = [
+const FOLLOW_UPS: Array<{ key: FollowUpAction; label: string; danger?: boolean; comingSoon?: boolean }> = [
   { key: 'reply_all', label: 'Reply/All' },
-  { key: 'forward', label: 'Forward' },
+  { key: 'forward', label: 'Forward', comingSoon: true },
   { key: 'draft', label: 'Draft' },
   { key: 'task', label: 'Task' },
-  { key: 'event', label: 'Event' },
-  { key: 'open_link', label: 'Open Link' },
-  { key: 'zoho_ledger', label: 'Zoho/Ledger' },
-  { key: 'snooze', label: 'Snooze' },
-  { key: 'download', label: 'Download' },
+  { key: 'event', label: 'Event', comingSoon: true },
+  { key: 'open_link', label: 'Open Link', comingSoon: true },
+  { key: 'zoho_ledger', label: 'Zoho/Ledger', comingSoon: true },
+  { key: 'snooze', label: 'Snooze', comingSoon: true },
+  { key: 'download', label: 'Download', comingSoon: true },
   { key: 'patient_classified', label: 'Patient / Classified', danger: true },
   { key: 'pin', label: 'Pin' },
   { key: 'mark_duplicate', label: 'Mark Duplicate' },
@@ -162,6 +162,12 @@ export function ProposalCommandCenter({
   // Transient PDF password stays strictly in component RAM — never persisted or sent to server.
   const [localPdfPassword, setLocalPdfPassword] = useState('')
 
+  // Critical #4: track last handled trigger so remounting with commitTrigger > 0 never auto-approves.
+  const lastHandledTrigger = useRef(commitTrigger)
+  // Major #7: track active mail ID so stale async AI revisions never overwrite another mail's draft.
+  const activeMailIdRef = useRef(mail.id)
+  activeMailIdRef.current = mail.id
+
   useEffect(() => {
     setDraft(initialDraftFor(mail, isPatientClassified))
     setMenuOpen(false)
@@ -184,7 +190,8 @@ export function ProposalCommandCenter({
   }, [isPatientClassified])
 
   useEffect(() => {
-    if (commitTrigger > 0) {
+    if (commitTrigger > lastHandledTrigger.current) {
+      lastHandledTrigger.current = commitTrigger
       void onCommit(mail, draft)
     }
   }, [commitTrigger])
@@ -263,15 +270,18 @@ export function ProposalCommandCenter({
   async function handleAiInstruction() {
     const instruction = draft.aiInstruction.trim()
     if (!instruction || revisingAi) return
+    const targetMailId = mail.id
     setRevisingAi(true)
     setAiDraftStatus(null)
     try {
       if (onReviseDraftWithAi) {
         const patch = await onReviseDraftWithAi(mail, draft, instruction)
+        if (activeMailIdRef.current !== targetMailId) return
         setDraft((prev) => ({ ...prev, ...patch }))
       } else {
         // Local deterministic draft revision preview (never executes external actions)
         const lower = instruction.toLowerCase()
+        if (activeMailIdRef.current !== targetMailId) return
         setDraft((prev) => ({
           ...prev,
           ...(lower.includes('urgent') ? { priority: 'urgent' as PriorityLevel } : {}),
@@ -279,9 +289,13 @@ export function ProposalCommandCenter({
           ...(lower.includes('keep') ? { disposition: 'keep' as GmailDisposition } : {}),
         }))
       }
-      setAiDraftStatus('Draft updated — review and click Do it! to approve (nothing executed).')
+      if (activeMailIdRef.current === targetMailId) {
+        setAiDraftStatus('Draft updated — review and click Do it! to approve (nothing executed).')
+      }
     } finally {
-      setRevisingAi(false)
+      if (activeMailIdRef.current === targetMailId) {
+        setRevisingAi(false)
+      }
     }
   }
 
@@ -383,7 +397,7 @@ export function ProposalCommandCenter({
                         </div>
                         <div className={css.segmented} role="group" aria-label={`Action for ${att.name}`}>
                           {ATTACHMENT_ACTIONS.map((act) => {
-                            const disabled = att.quarantined && (act.key === 'save' || act.key === 'digest')
+                            const disabled = att.quarantined && act.key !== 'dont_save'
                             return (
                               <button
                                 key={act.key}
@@ -661,6 +675,8 @@ export function ProposalCommandCenter({
                   type="button"
                   className={`${css.pill} ${f.danger ? css.pillDanger : ''}`}
                   aria-pressed={active}
+                  disabled={Boolean(f.comingSoon)}
+                  title={f.comingSoon ? `${f.label} (Coming soon)` : f.label}
                   data-testid={`followup-${f.key}`}
                   onClick={() => toggleFollowUp(f.key)}
                 >

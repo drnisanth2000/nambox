@@ -1,30 +1,25 @@
 // GB4 (V2-01): HTTP routes for 1-click Patient / Classified toggle and anonymous Codebook
 // generic case question builder. Mounted under `/api/v1` via `mountPatientRoutes(api, deps)`.
 // Strictly ZERO external AI calls occur on toggle or approval.
+// Fails closed (503) whenever persistent Postgres+Keyring storage or Presidio deidentifier is absent.
 
-import { randomBytes } from 'node:crypto';
 import type { Context, Hono } from 'hono';
-import type { NamBoxApi } from '../../../../web/src/api/contract.js';
+import type { Sql } from 'postgres';
 import { ApiError } from '../../../../web/src/api/errors.js';
+import type { Keyring } from '../../secrets/index.js';
 import { buildPatientCaseQuestion } from './patient.js';
 import {
-  buildOwnerPatientView,
-  buildPatientToggleIntent,
-  decryptPhiEnvelope,
-  encryptPhiEnvelope,
-  InMemoryPhiEnvelopeStore,
-  recordToPatientMailInput,
-  type PhiEnvelopeStore,
+  ownerViewToPatientMailInput,
+  readOwnerPatientViewInDb,
+  togglePatientInDb,
 } from './toggle.js';
-import type { Deidentifier } from './types.js';
+import { NO_AI_HELP_REASON, type Deidentifier } from './types.js';
 
 export interface PatientRouteDeps {
-  records?: Pick<NamBoxApi, 'getRecord' | 'editRecord'>;
+  sql?: Sql;
+  tenantId?: string;
+  keyring?: Keyring;
   deidentifier?: Deidentifier;
-  /** Optional persistent store for AES-256-GCM `fields_enc`/`body_enc` envelopes. */
-  phiStore?: PhiEnvelopeStore;
-  /** Optional 32-byte AES-256-GCM key for PHI envelope encryption (defaults to ephemeral per-router key in tests). */
-  phiKey?: Buffer;
   onRecordChanged?: (recordId: string) => void;
 }
 
@@ -53,23 +48,24 @@ async function readJsonObject(
  * - POST `/patient/:recordId/case-question` — builds anonymous Codebook generic case question (fail-closed)
  */
 export function mountPatientRoutes(api: Hono, deps: PatientRouteDeps = {}): void {
-  const phiStore = deps.phiStore ?? new InMemoryPhiEnvelopeStore();
-  const phiKey = deps.phiKey ?? randomBytes(32);
-
   api.get('/patient/:recordId/view', async (c) => {
-    if (!deps.records) {
-      return c.json({ code: 'not_built', message: 'Record store is not configured' }, 501);
+    if (!deps.sql || !deps.tenantId || !deps.keyring) {
+      return c.json(
+        { code: 'service_unavailable', message: 'Encrypted patient storage is not configured' },
+        503,
+      );
     }
     const recordId = c.req.param('recordId');
-    const record = await deps.records.getRecord(recordId);
-    const enc = await phiStore.get(recordId);
-    const decrypted = enc ? decryptPhiEnvelope(enc, phiKey) : null;
-    return c.json(buildOwnerPatientView(record, decrypted));
+    const view = await readOwnerPatientViewInDb(deps.sql, deps.tenantId, deps.keyring, recordId);
+    return c.json(view);
   });
 
   api.post('/patient/:recordId/toggle', async (c) => {
-    if (!deps.records) {
-      return c.json({ code: 'not_built', message: 'Record store is not configured' }, 501);
+    if (!deps.sql || !deps.tenantId || !deps.keyring) {
+      return c.json(
+        { code: 'service_unavailable', message: 'Encrypted patient storage is not configured' },
+        503,
+      );
     }
     const recordId = c.req.param('recordId');
     const parsed = await readJsonObject(c);
@@ -79,53 +75,41 @@ export function mountPatientRoutes(api: Hono, deps: PatientRouteDeps = {}): void
       throw new ApiError(422, 'invalid_params', 'classified must be a boolean');
     }
     const confirmDeclassify = body.confirm_declassify === true;
-    const idempotencyKey = c.req.header('idempotency-key') ?? '';
-    const record = await deps.records.getRecord(recordId);
-    const existingEnc = await phiStore.get(recordId);
-    const existingDecrypted = existingEnc ? decryptPhiEnvelope(existingEnc, phiKey) : null;
-
-    const { intent, phiPlaintext } = buildPatientToggleIntent(
-      record,
-      { classified: body.classified, confirmDeclassify },
-      existingDecrypted,
-    );
-
-    const needsRecordEdit = intent.body !== undefined && intent.body.text !== record.current.body;
-    const version = needsRecordEdit
-      ? await deps.records.editRecord(
-          record.id,
-          record.current.id,
-          record.current.content_hash,
-          intent,
-          idempotencyKey,
-        )
-      : record.current;
-
-    if (phiPlaintext) {
-      await phiStore.set(record.id, encryptPhiEnvelope(phiPlaintext, phiKey));
-    } else {
-      await phiStore.delete(record.id);
-    }
-
-    deps.onRecordChanged?.(record.id);
-    const updatedView = buildOwnerPatientView(
-      { id: record.id, kind: record.kind, current: version },
-      phiPlaintext,
-    );
-    return c.json({ version, view: updatedView });
+    const result = await togglePatientInDb(deps.sql, deps.tenantId, deps.keyring, recordId, {
+      classified: body.classified,
+      confirmDeclassify,
+    });
+    deps.onRecordChanged?.(recordId);
+    return c.json(result);
   });
 
   api.post('/patient/:recordId/case-question', async (c) => {
-    if (!deps.records) {
-      return c.json({ code: 'not_built', message: 'Record store is not configured' }, 501);
+    // Critical #2: Fail closed when Presidio deidentifier is absent — never bypass Presidio.
+    if (!deps.deidentifier) {
+      return c.json(
+        {
+          ok: false,
+          reason: NO_AI_HELP_REASON,
+          causes: ['presidio_error'],
+        },
+        503,
+      );
+    }
+    if (!deps.sql || !deps.tenantId || !deps.keyring) {
+      return c.json(
+        {
+          ok: false,
+          reason: NO_AI_HELP_REASON,
+          causes: ['presidio_error'],
+        },
+        503,
+      );
     }
     const recordId = c.req.param('recordId');
-    const record = await deps.records.getRecord(recordId);
-    const enc = await phiStore.get(recordId);
-    const decrypted = enc ? decryptPhiEnvelope(enc, phiKey) : null;
-    const mailInput = recordToPatientMailInput(record, decrypted);
+    const view = await readOwnerPatientViewInDb(deps.sql, deps.tenantId, deps.keyring, recordId);
+    const mailInput = ownerViewToPatientMailInput(view);
     const result = await buildPatientCaseQuestion(mailInput, {
-      ...(deps.deidentifier ? { deidentifier: deps.deidentifier } : {}),
+      deidentifier: deps.deidentifier,
     });
     if (!result.ok) {
       return c.json({

@@ -21,6 +21,7 @@ import {
   type GmailTabKey,
 } from '../../api/mailV2'
 import { fetchVerifiedSendAs } from '../../api/workflows'
+import { ApiError } from '../../api/errors'
 import { useApi } from '../../app/ApiContext'
 import { Link, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
@@ -177,6 +178,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const submitNonceRef = useRef(0)
   const splitterCleanupRef = useRef<(() => void) | null>(null)
   const mountedRef = useRef(true)
+  const loadingPhiIdsRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
     mountedRef.current = true
@@ -266,10 +268,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
 
   useEffect(() => {
     if (phiIdsToLoad.length === 0 || typeof fetch !== 'function') return
-    let alive = true
     for (const id of phiIdsToLoad) {
+      if (loadingPhiIdsRef.current.has(id)) continue
       const target = shown.find((m) => m.id === id)
       if (!target) continue
+      loadingPhiIdsRef.current.add(id)
       void fetch(`/api/v1/patient/${encodeURIComponent(id)}/view`, {
         method: 'GET',
         credentials: 'same-origin',
@@ -278,11 +281,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           if (res.status === 401 && typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
           }
-          if (!res.ok || !alive) return
+          if (!res.ok || !mountedRef.current) return
           const data = (await res.json()) as {
             ownerVisible?: { subject?: string; body?: string; sender?: string }
           }
-          if (alive && data.ownerVisible) {
+          if (mountedRef.current && data.ownerVisible) {
             setOwnerDecryptedViews((prev) => ({
               ...prev,
               [id]: {
@@ -294,8 +297,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           }
         })
         .catch(() => { /* optional in stand-in/offline mode */ })
+        .finally(() => {
+          loadingPhiIdsRef.current.delete(id)
+        })
     }
-    return () => { alive = false }
   }, [phiIdsToLoad, shown])
 
   const settleAndCommit = useCallback((entry: PendingUndo) => {
@@ -309,17 +314,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     if (mountedRef.current) {
       setPendingUndo((prev) => (prev && prev.id === entry.id ? null : prev))
     }
+    // Keep committed binned/archived IDs in hiddenMailIds on actionable tabs so mail never flashes
+    // back into Inbox while the background runner moves it (readOnlyTab still displays them in Bin).
     void entry.commit()
-      .then(() => {
-        // CR #31: Stop hiding mails once the committed action has reloaded canonical state.
-        if (mountedRef.current) {
-          setHiddenMailIds((prev) => {
-            const next = new Set(prev)
-            for (const id of entry.mailIds) next.delete(id)
-            return next
-          })
-        }
-      })
       .catch((err) => {
         // CR #47: Surface error and restore only mails that did NOT succeed.
         if (!mountedRef.current) return
@@ -410,7 +407,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     const trimmed = senderAddr.trim()
     if (!trimmed) return
     const existing = await api.listRules()
-    const match = existing.find((r) => r.when.sender?.trim().toLowerCase() === trimmed.toLowerCase())
+    const match = existing.find((r) =>
+      r.when.sender?.trim().toLowerCase() === trimmed.toLowerCase()
+      && !r.when.subject_has?.trim()
+      && !r.when.recipient?.trim()
+    )
     const key = boundedKey('gb4-rule', [trimmed.toLowerCase(), workspaces.join(','), action], nonce)
     if (match) {
       await api.editRule(match.id, { then: { add_tags: workspaces, action } }, key)
@@ -483,18 +484,19 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     )
   }, [api, mail, ownerDecryptedViews, scheduleUndoableAction])
 
-  // Full 1->5 commit pipeline with startFromStep support for targeted retry (CR #53, Qodo #19).
+  // Full 1->5 commit pipeline with retryStep support for targeted retry (CR #53, Qodo #19, CR re-review #5–#8).
   const runCommitPipeline = useCallback(async (
     target: RecordView,
     draft: ProposalDraftState,
-    opts?: { advanceNext?: boolean; startFromStep?: string },
+    opts?: { advanceNext?: boolean; retryStep?: PartialFailureStep },
   ) => {
     setFailedStep(null)
     setSyncError(null)
     submitNonceRef.current += 1
     const nonce = submitNonceRef.current
     const isPhi = isMailPatientClassified(target, patientOverrides)
-    const startFrom = opts?.startFromStep ?? null
+    const retryStep = opts?.retryStep ?? null
+    const startFrom = retryStep?.stepKey ?? null
     let skipping = startFrom !== null
 
     const shouldRun = (stepKey: string): boolean => {
@@ -504,6 +506,13 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         return true
       }
       return false
+    }
+
+    const keyForStep = (stepKey: string, prefix: string, parts: string[]): string => {
+      if (retryStep && retryStep.stepKey === stepKey && retryStep.retryableWithSameKey) {
+        return retryStep.idempotencyKey
+      }
+      return boundedKey(prefix, parts, nonce)
     }
 
     // Step 2: Saved or Renamed non-quarantined PDF attachments -> approval-gated pdf.file proposals
@@ -522,8 +531,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             stepKey,
             label: `File ${att.name}`,
             error: 'Attachment SHA-256 hash is not available yet — sync this mail before filing.',
-            idempotencyKey: boundedKey('gb4-pdf', [target.id, att.id, draft.filingFolder], nonce),
+            idempotencyKey: keyForStep(stepKey, 'gb4-pdf', [target.id, att.id, draft.filingFolder]),
             draft,
+            retryableWithSameKey: false,
           })
           return
         }
@@ -531,7 +541,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         const resolvedName = att.passwordProtected
           ? null
           : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '') || att.name
-        const fileKey = boundedKey('gb4-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'], nonce)
+        const fileKey = keyForStep(stepKey, 'gb4-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'])
         try {
           const created = await api.createActionProposal(
             'pdf.file',
@@ -559,6 +569,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             error: err instanceof Error ? err.message : 'Failed to file attachment',
             idempotencyKey: fileKey,
             draft,
+            retryableWithSameKey: !(err instanceof ApiError),
           })
           return
         }
@@ -574,9 +585,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     const tagsChanged = draft.retention !== 'ignore'
       && (draft.workspaces.length !== existingTags.length
         || draft.workspaces.some((w) => !existingTags.includes(w)))
+    const runTags = shouldRun('tags')
 
-    if (tagsChanged && shouldRun('tags')) {
-      const tagKey = boundedKey('gb4-tags', [target.id, activeContentHash, draft.workspaces.join(',')], nonce)
+    if (runTags && tagsChanged) {
+      const tagKey = keyForStep('tags', 'gb4-tags', [target.id, activeContentHash, draft.workspaces.join(',')])
       if (isPhi) {
         setFailedStep({
           mailId: target.id,
@@ -585,6 +597,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           error: 'Patient / Classified mail is encrypted; declassify before editing plaintext workspace tags.',
           idempotencyKey: tagKey,
           draft,
+          retryableWithSameKey: false,
         })
         return
       }
@@ -600,6 +613,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           error: err instanceof Error ? err.message : 'Failed to update workspaces',
           idempotencyKey: tagKey,
           draft,
+          retryableWithSameKey: !(err instanceof ApiError),
         })
         return
       }
@@ -609,10 +623,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     if (draft.retention !== 'ignore') {
       const existingGmailLabels = labelsOfMailRecord(target)
       for (const lbl of draft.gmailLabels) {
-        if (existingGmailLabels.includes(lbl)) continue
         const stepKey = `label-add-${shortKeyHash(lbl)}`
-        if (!shouldRun(stepKey)) continue
-        const lblKey = boundedKey('gb4-ladd', [target.id, lbl], nonce)
+        const runAdd = shouldRun(stepKey)
+        if (!runAdd || existingGmailLabels.includes(lbl)) continue
+        const lblKey = keyForStep(stepKey, 'gb4-ladd', [target.id, lbl])
         try {
           const created = await api.createActionProposal(
             'mail.label_add',
@@ -630,15 +644,16 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             error: err instanceof Error ? err.message : 'Failed to add Gmail label',
             idempotencyKey: lblKey,
             draft,
+            retryableWithSameKey: !(err instanceof ApiError),
           })
           return
         }
       }
       for (const lbl of existingGmailLabels) {
-        if (draft.gmailLabels.includes(lbl)) continue
         const stepKey = `label-rem-${shortKeyHash(lbl)}`
-        if (!shouldRun(stepKey)) continue
-        const lblKey = boundedKey('gb4-lrem', [target.id, lbl], nonce)
+        const runRem = shouldRun(stepKey)
+        if (!runRem || draft.gmailLabels.includes(lbl)) continue
+        const lblKey = keyForStep(stepKey, 'gb4-lrem', [target.id, lbl])
         try {
           const created = await api.createActionProposal(
             'mail.label_remove',
@@ -656,6 +671,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             error: err instanceof Error ? err.message : 'Failed to remove Gmail label',
             idempotencyKey: lblKey,
             draft,
+            retryableWithSameKey: !(err instanceof ApiError),
           })
           return
         }
@@ -663,8 +679,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
 
     // Step 4 / Internal Remark: save against current version & report failure; refuse plaintext writes on PHI (CR #34, CR #52)
-    if (draft.retention !== 'ignore' && draft.internalRemark.trim() && shouldRun('remark')) {
-      const remarkKey = boundedKey('gb4-remark', [target.id, activeContentHash, draft.internalRemark.trim()], nonce)
+    const runRemark = shouldRun('remark')
+    if (runRemark && draft.retention !== 'ignore' && draft.internalRemark.trim()) {
+      const remarkKey = keyForStep('remark', 'gb4-remark', [target.id, activeContentHash, draft.internalRemark.trim()])
       if (isPhi) {
         setFailedStep({
           mailId: target.id,
@@ -673,6 +690,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           error: 'Patient / Classified mail is encrypted; declassify before writing a plaintext remark.',
           idempotencyKey: remarkKey,
           draft,
+          retryableWithSameKey: false,
         })
         return
       }
@@ -697,22 +715,36 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           error: err instanceof Error ? err.message : 'Failed to save internal remark',
           idempotencyKey: remarkKey,
           draft,
+          retryableWithSameKey: !(err instanceof ApiError),
         })
         return
       }
     }
 
-    // Step 5B: Reply / Draft follow-up -> approval-gated mail.save_draft proposal (CR #49, Critical #1)
+    // Step 5B: Reply / Draft follow-up -> approval-gated mail.save_draft proposal (CR #49, Critical #1, CWE-312 PHI guard)
+    const runReplyDraft = shouldRun('reply-draft')
     if (
-      (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
+      runReplyDraft
+      && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
       && draft.replyText.trim()
-      && shouldRun('reply-draft')
     ) {
+      const draftKey = keyForStep('reply-draft', 'gb4-draft', [target.id, draft.replyText.trim()])
+      if (isPhi) {
+        setFailedStep({
+          mailId: target.id,
+          stepKey: 'reply-draft',
+          label: 'Save Reply Draft',
+          error: 'Patient / Classified mail cannot create plaintext reply drafts.',
+          idempotencyKey: draftKey,
+          draft,
+          retryableWithSameKey: false,
+        })
+        return
+      }
       const decrypted = ownerDecryptedViews[target.id]
       const rawSender = decrypted?.sender || text(target.current.fields.sender)
       const recipientEmail = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
       const subjectTitle = decrypted?.subject || text(target.current.fields.title) || '(no subject)'
-      const draftKey = boundedKey('gb4-draft', [target.id, draft.replyText.trim()], nonce)
       try {
         const identities = await fetchVerifiedSendAs()
         const primaryWs = (draft.workspaces[0] ?? '').toLowerCase()
@@ -727,6 +759,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             error: 'No verified send-as address is configured for this workspace.',
             idempotencyKey: draftKey,
             draft,
+            retryableWithSameKey: false,
           })
           return
         }
@@ -738,6 +771,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             error: 'Cannot save reply draft: a valid recipient address is required.',
             idempotencyKey: draftKey,
             draft,
+            retryableWithSameKey: false,
           })
           return
         }
@@ -762,14 +796,18 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           error: err instanceof Error ? err.message : 'Failed to create reply draft proposal',
           idempotencyKey: draftKey,
           draft,
+          retryableWithSameKey: !(err instanceof ApiError),
         })
         return
       }
     }
 
     // Step 5A: Gmail disposition + CR #36 learned rule inside delayed commit callback
+    // CWE-212: Ignore mode promises zero body retained, so enforce Bin disposition when retention === 'ignore'.
     const senderAddr = ownerDecryptedViews[target.id]?.sender || text(target.current.fields.sender)
-    const effectiveDisposition = draft.disposition === 'keep' && draft.removeInbox ? 'archive' : draft.disposition
+    const effectiveDisposition = draft.retention === 'ignore'
+      ? 'bin'
+      : (draft.disposition === 'keep' && draft.removeInbox ? 'archive' : draft.disposition)
     const ruleActionMap: Record<'keep' | 'archive' | 'bin', 'keep' | 'archive' | 'trash'> = {
       keep: 'keep',
       archive: 'archive',
@@ -821,7 +859,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       setFailedStep(null)
       return
     }
-    await runCommitPipeline(target, step.draft, { startFromStep: step.stepKey })
+    await runCommitPipeline(target, step.draft, { retryStep: step })
   }, [mail.data, runCommitPipeline])
 
   // CR #38: Catch and report failed Delete forever instead of failing silently.

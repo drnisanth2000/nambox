@@ -74,6 +74,8 @@ export interface PartialFailureStep {
   error: string
   idempotencyKey: string
   draft: ProposalDraftState
+  /** True when the failure was a network/5xx error (safe to reuse the same idempotency key on retry). */
+  retryableWithSameKey?: boolean
 }
 
 export interface SimilarMailRef {

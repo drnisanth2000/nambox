@@ -268,4 +268,44 @@ describe('ProposalCommandCenter (V2-36)', () => {
       expect(screen.getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('false')
     }
   })
+
+  it('locks Step 5A disposition to Bin (disabling Keep and Archive) when retention is Ignore (CWE-212)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
+    const keepBtn = screen.getByRole('radio', { name: 'Keep' }) as HTMLButtonElement
+    const archiveBtn = screen.getByRole('radio', { name: 'Archive' }) as HTMLButtonElement
+    const binBtn = screen.getByRole('radio', { name: 'Bin' }) as HTMLButtonElement
+    expect(keepBtn.disabled).toBe(true)
+    expect(archiveBtn.disabled).toBe(true)
+    expect(binBtn.disabled).toBe(false)
+    expect(binBtn.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('disables Reply/All and Draft follow-ups and hides reply micro-form on Patient / Classified mail (CWE-312)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified={true}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const replyBtn = screen.getByTestId('followup-reply_all') as HTMLButtonElement
+    const draftBtn = screen.getByTestId('followup-draft') as HTMLButtonElement
+    expect(replyBtn.disabled).toBe(true)
+    expect(draftBtn.disabled).toBe(true)
+    expect(screen.queryByTestId('microform-reply')).toBeNull()
+  })
 })

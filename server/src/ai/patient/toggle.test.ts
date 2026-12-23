@@ -11,6 +11,8 @@ import { createApp } from '../../app.js';
 import { createRecord } from '../../db/records.js';
 import { createTenant, withTenant } from '../../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../../db/testDatabase.js';
+import { PretendMailbox, syntheticMail } from '../../mail/in/fixtures/pretendMailbox.js';
+import { MailImporter } from '../../mail/in/import.js';
 import { Keyring } from '../../secrets/index.js';
 import { InMemoryBlockLog } from '../leak/index.js';
 import { buildPatientCaseQuestion, sendPatientQuestionIfClean } from './patient.js';
@@ -305,5 +307,77 @@ describe('GB4 atomic Postgres fields_enc/body_enc persistence & restart survival
     expect(offJson.version.body).toBe('Synthetic patient note: mild fever for 3 days, HbA1c 6.8%.');
     expect(offJson.view.isPatientClassified).toBe(false);
     expect(offJson.view.sensitivity).toBe('normal');
+  });
+
+  it('preserves encrypted PHI fields_enc/body_enc when MailImporter sees the same mail relocated to another folder', async () => {
+    const box = new PretendMailbox();
+    const uid = box.deliver('INBOX', syntheticMail(901));
+    const inboxImporter = new MailImporter({
+      sql: appSql,
+      tenantId: TENANT_ID,
+      client: box,
+      gate: () => 'ordinary',
+      folder: 'INBOX',
+    });
+    const imported = await inboxImporter.importUnread();
+    expect(imported.imported).toBe(1);
+
+    const [row] = await withTenant(appSql, TENANT_ID, (tx) => tx<{ id: string }[]>`
+      SELECT r.id FROM records r JOIN record_versions v ON v.id = r.current_version_id
+      WHERE r.kind = 'mail' AND v.fields->>'title' = 'Synthetic mail 901'
+      LIMIT 1
+    `);
+    expect(row?.id).toBeTruthy();
+
+    const app = createApp({
+      tenantId: TENANT_ID,
+      patient: { sql: appSql, tenantId: TENANT_ID, keyring },
+    });
+    const toggleRes = await app.request(`http://localhost/api/v1/patient/${row!.id}/toggle`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({ classified: true }),
+    });
+    expect(toggleRes.status).toBe(200);
+
+    // Move mail in Gmail to [Gmail]/All Mail and run importer on that folder
+    box.move('INBOX', uid, '[Gmail]/All Mail');
+    const allMailImporter = new MailImporter({
+      sql: appSql,
+      tenantId: TENANT_ID,
+      client: box,
+      gate: () => 'ordinary',
+      folder: '[Gmail]/All Mail',
+    });
+    const relocateRun = await allMailImporter.importUnread();
+    expect(relocateRun.alreadyHad).toBe(1);
+
+    // Verify encrypted PHI version was NOT overwritten by mail.relocate
+    const ver = await withTenant(appSql, TENANT_ID, async (tx) => {
+      const [v] = await tx<{
+        sensitivity: string;
+        body: string;
+        fields_enc: unknown;
+        body_enc: Buffer | null;
+      }[]>`
+        SELECT v.sensitivity, v.body, v.fields_enc, v.body_enc
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id AND v.tenant_id = r.tenant_id
+         WHERE r.id = ${row!.id}::uuid
+      `;
+      return v;
+    });
+    expect(ver?.sensitivity).toBe('phi');
+    expect(ver?.body).toBe('');
+    expect(ver?.fields_enc).not.toBeNull();
+    expect(ver?.body_enc).not.toBeNull();
+
+    // Owner view still decrypts the original subject and body cleanly
+    const viewRes = await app.request(`http://localhost/api/v1/patient/${row!.id}/view`);
+    expect(viewRes.status).toBe(200);
+    const view = (await viewRes.json()) as OwnerPatientView;
+    expect(view.isPatientClassified).toBe(true);
+    expect(view.ownerVisible.subject).toBe('Synthetic mail 901');
+    expect(view.ownerVisible.body).toBe('Body of synthetic mail 901.');
   });
 });

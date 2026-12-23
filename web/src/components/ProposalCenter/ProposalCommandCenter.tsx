@@ -203,8 +203,11 @@ export function ProposalCommandCenter({
   useEffect(() => {
     setDraft((prev) => {
       const has = prev.followUps.includes('patient_classified')
-      if (isPatientClassified && !has) {
-        return { ...prev, followUps: [...prev.followUps, 'patient_classified'] }
+      if (isPatientClassified) {
+        const cleaned = prev.followUps.filter((f) => f !== 'reply_all' && f !== 'draft')
+        const nextFollowUps = has ? cleaned : [...cleaned, 'patient_classified' as FollowUpAction]
+        if (nextFollowUps.length === prev.followUps.length && has) return prev
+        return { ...prev, followUps: nextFollowUps, replyText: '' }
       }
       if (!isPatientClassified && has) {
         return { ...prev, followUps: prev.followUps.filter((f) => f !== 'patient_classified') }
@@ -684,23 +687,32 @@ export function ProposalCommandCenter({
 
           <div className={css.zoneLabel} style={{ marginBottom: 4 }}>5A · Gmail Disposition</div>
           <div className={css.segmented} role="radiogroup" aria-label="Gmail disposition" data-testid="step-5a-disposition">
-            {DISPOSITIONS.map((d) => (
-              <button
-                key={d.key}
-                type="button"
-                role="radio"
-                disabled={Boolean(d.comingSoon)}
-                title={d.comingSoon ? `${d.label} (Coming soon)` : d.label}
-                aria-checked={draft.disposition === d.key}
-                className={css.pill}
-                onClick={() => {
-                  preIgnoreDispositionRef.current = d.key
-                  setDraft((prev) => ({ ...prev, disposition: d.key }))
-                }}
-              >
-                {d.label}
-              </button>
-            ))}
+            {DISPOSITIONS.map((d) => {
+              const lockedByIgnore = isIgnoreMode && d.key !== 'bin'
+              return (
+                <button
+                  key={d.key}
+                  type="button"
+                  role="radio"
+                  disabled={Boolean(d.comingSoon) || lockedByIgnore}
+                  title={
+                    d.comingSoon
+                      ? `${d.label} (Coming soon)`
+                      : lockedByIgnore
+                        ? 'Ignore mode locks Gmail disposition to Bin (zero body retained)'
+                        : d.label
+                  }
+                  aria-checked={draft.disposition === d.key}
+                  className={css.pill}
+                  onClick={() => {
+                    preIgnoreDispositionRef.current = d.key
+                    setDraft((prev) => ({ ...prev, disposition: d.key }))
+                  }}
+                >
+                  {d.label}
+                </button>
+              )
+            })}
           </div>
 
           {showTrustedWarning ? (
@@ -715,14 +727,21 @@ export function ProposalCommandCenter({
               const active = f.key === 'patient_classified'
                 ? isPatientClassified
                 : draft.followUps.includes(f.key)
+              const blockedByPhi = isPatientClassified && (f.key === 'reply_all' || f.key === 'draft')
               return (
                 <button
                   key={f.key}
                   type="button"
                   className={`${css.pill} ${f.danger ? css.pillDanger : ''}`}
                   aria-pressed={active}
-                  disabled={Boolean(f.comingSoon)}
-                  title={f.comingSoon ? `${f.label} (Coming soon)` : f.label}
+                  disabled={Boolean(f.comingSoon) || blockedByPhi}
+                  title={
+                    f.comingSoon
+                      ? `${f.label} (Coming soon)`
+                      : blockedByPhi
+                        ? 'Disabled on Patient / Classified mail to prevent plaintext draft storage'
+                        : f.label
+                  }
                   data-testid={`followup-${f.key}`}
                   onClick={() => toggleFollowUp(f.key)}
                 >
@@ -732,8 +751,8 @@ export function ProposalCommandCenter({
             })}
           </div>
 
-          {/* Inline micro-forms expanded ONLY when active */}
-          {draft.followUps.includes('reply_all') || draft.followUps.includes('draft') ? (
+          {/* Inline micro-forms expanded ONLY when active (and never on Patient / Classified mail) */}
+          {!isPatientClassified && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft')) ? (
             <div className={css.subBox} data-testid="microform-reply">
               <textarea
                 className={css.textarea}

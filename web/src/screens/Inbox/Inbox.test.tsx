@@ -688,5 +688,54 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
       vi.useRealTimers()
     }
   })
+
+  it('creates a new sender-only rule instead of overwriting an existing sender+subject_has rule', async () => {
+    const editedRules: unknown[] = []
+    const createdRules: unknown[] = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'listRules') {
+            return async () => [{
+              id: 'rule-scoped-1',
+              name: 'Only invoices from billing',
+              source: 'owner' as const,
+              enabled: true,
+              when: { sender: 'billing@vendor.example.test', subject_has: 'Quarterly' },
+              then: { add_tags: ['accounts'], action: 'archive' as const },
+              created_at: '2026-12-20T00:00:00Z',
+            }]
+          }
+          if (prop === 'editRule') {
+            return async (...args: unknown[]) => {
+              editedRules.push(args)
+              return (target.editRule as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          if (prop === 'createRule') {
+            return async (...args: unknown[]) => {
+              createdRules.push(args[0])
+              return (target.createRule as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    // Keep disposition + learnRule checkbox (already checked by default)
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+
+    await screen.findByTestId('proposal-command-center')
+    // Wait a microtask for async upsertLearnedRule
+    await new Promise((r) => setTimeout(r, 20))
+    expect(editedRules).toHaveLength(0)
+    expect(createdRules).toHaveLength(1)
+    expect((createdRules[0] as { when?: { sender?: string } })?.when?.sender).toBe('billing@vendor.example.test')
+  })
 })
 

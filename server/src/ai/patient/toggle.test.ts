@@ -203,6 +203,7 @@ describe('GB4 atomic Postgres fields_enc/body_enc persistence & restart survival
             sender: 'Dr. Meera Nair <clinic@example.test>',
             workspace_tags: ['Clinic'],
             received_at: '2026-12-23T09:00:00Z',
+            gmail: { message_key: 'msg-synth-1', gmail_id: 'gid-synth-1', folder_kind: 'inbox' },
           },
           body: 'Synthetic patient note: mild fever for 3 days, HbA1c 6.8%.',
           attachments: [],

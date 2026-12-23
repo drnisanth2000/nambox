@@ -615,11 +615,18 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
     if (body.action_type === 'mail.delete_forever') {
       const p = body.params as Record<string, unknown>;
-      validateSingleItemDeleteForever({
-        mail_id: p.mail_id,
-        mail_ids: p.mail_ids,
-        explicit_confirm: p.explicit_confirm === false ? false : true,
-      });
+      if (Array.isArray(p.mail_ids)) {
+        throw new ApiError(422, 'invalid_params', 'Delete forever is strictly single-item and can never be batched');
+      }
+      if ('explicit_confirm' in p) {
+        validateSingleItemDeleteForever({
+          mail_id: p.mail_id,
+          mail_ids: p.mail_ids,
+          explicit_confirm: p.explicit_confirm,
+        });
+        const { explicit_confirm: _consumed, ...cleanParams } = p;
+        body.params = cleanParams;
+      }
     }
     const out = await (requireRecords().createActionProposal as (
       type: ActionType,

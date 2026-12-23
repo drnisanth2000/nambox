@@ -418,11 +418,13 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
       expect(await screen.findByTestId('phi-owner-banner-mail-1')).toBeTruthy()
       expect(toggle.getAttribute('aria-pressed')).toBe('true')
 
-      // Collapse & expand right panel
+      // Collapse & expand right panel preserves draft state (CR #43)
+      fireEvent.change(screen.getByLabelText('Internal Remark'), { target: { value: 'Keep this note' } })
       fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
-      expect(screen.queryByTestId('proposal-command-center')).toBeNull()
-      fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
-      expect(await screen.findByTestId('proposal-command-center')).toBeTruthy()
+      expect(screen.getByTestId('inbox-right-panel').hasAttribute('hidden')).toBe(true)
+      fireEvent.click(screen.getAllByTestId('inbox-panel-toggle')[0]!)
+      expect(screen.getByTestId('inbox-right-panel').hasAttribute('hidden')).toBe(false)
+      expect((screen.getByLabelText('Internal Remark') as HTMLTextAreaElement).value).toBe('Keep this note')
     } finally {
       globalThis.fetch = origFetch
     }
@@ -484,13 +486,13 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
             version: {},
             view: {
               isPatientClassified: parsed.classified,
-              ownerVisible: { subject: 'Invoice for November', body: 'Decrypted owner body' },
+              ownerVisible: { subject: 'Invoice for November', body: 'Decrypted owner body', sender: 'billing@vendor.example.test' },
             },
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         )
       }
-      return new Response(JSON.stringify({ ownerVisible: { subject: 'Invoice for November', body: 'Decrypted owner body' } }), { status: 200 })
+      return new Response(JSON.stringify({ ownerVisible: { subject: 'Invoice for November', body: 'Decrypted owner body', sender: 'billing@vendor.example.test' } }), { status: 200 })
     }) as typeof fetch
 
     try {
@@ -520,15 +522,19 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
     }
   })
 
-  it('commits 5s Undo at most once even if timer and Undo/second action race in the same tick (Major #6)', async () => {
+  it('commits 5s Undo exactly once with erase_content:true even if timer and Undo race in the same tick (Major #6, CR #30, CR #48)', async () => {
     const { vi } = await import('vitest')
     let trashProposals = 0
+    let sawEraseContent = false
     await renderInbox(undefined, {
       wrap: (api) => new Proxy(api, {
         get(target, prop, receiver) {
           if (prop === 'createActionProposal') {
             return async (...args: unknown[]) => {
-              if (args[0] === 'mail.trash') trashProposals += 1
+              if (args[0] === 'mail.trash') {
+                trashProposals += 1
+                if ((args[1] as Record<string, unknown>)?.erase_content === true) sawEraseContent = true
+              }
               return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
             }
           }
@@ -549,7 +555,8 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
       if (undoBtn) fireEvent.click(undoBtn)
       await Promise.resolve()
       await Promise.resolve()
-      expect(trashProposals).toBeLessThanOrEqual(1)
+      expect(trashProposals).toBe(1)
+      expect(sawEraseContent).toBe(true)
     } finally {
       vi.useRealTimers()
     }

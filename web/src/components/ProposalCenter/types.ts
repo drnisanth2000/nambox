@@ -33,7 +33,9 @@ export interface MailAttachmentItem {
   name: string
   mime: string
   sizeBytes: number
-  sha256: string
+  /** Verified 64-char hex SHA-256 hash when available; null when absent (never fabricated). */
+  sha256: string | null
+  isPdf: boolean
   inline?: boolean
   passwordProtected?: boolean
   quarantined: boolean
@@ -66,10 +68,12 @@ export interface ProposalDraftState {
 }
 
 export interface PartialFailureStep {
+  mailId: string
   stepKey: string
   label: string
   error: string
   idempotencyKey: string
+  draft: ProposalDraftState
 }
 
 export interface SimilarMailRef {
@@ -82,6 +86,7 @@ export interface SimilarMailRef {
 
 const QUARANTINE_EXT_RE = /\.(?:exe|xlsm|bat|cmd|scr|vbs|js|msi|ps1|com|pif)$/i
 const SIGNATURE_IMG_RE = /(?:^|[_-])(?:sig|signature|logo|icon|badge|spacer)[_.-].*\.(?:png|gif|jpg|jpeg)$/i
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
 
 export function isQuarantinedFilename(name: string): boolean {
   const normalized = name.normalize('NFKC').replace(/[\p{Cf}\s]+/gu, '').replace(/\.+$/g, '')
@@ -95,7 +100,26 @@ export function isInlineSignatureAttachment(name: string, sizeBytes: number, inl
   return Boolean(inline && sizeBytes > 0 && sizeBytes < 15_000) || (sizeBytes > 0 && sizeBytes < 10_000 && SIGNATURE_IMG_RE.test(name))
 }
 
-/** Extracts normalized attachment metadata from a canonical mail RecordView. */
+/**
+ * Computes the India April–March Financial Year folder label (e.g. `FY2026-27`) from a mail's
+ * document/sent date (`sent_at`, `received_at`, or `created_at`).
+ */
+export function deriveIndiaFy(mail: RecordView): string {
+  const rawDate = typeof mail.current.fields.sent_at === 'string'
+    ? mail.current.fields.sent_at
+    : typeof mail.current.fields.received_at === 'string'
+      ? mail.current.fields.received_at
+      : mail.current.created_at
+  const parsed = new Date(rawDate)
+  const d = Number.isNaN(parsed.getTime()) ? new Date() : parsed
+  const year = d.getUTCFullYear()
+  const month = d.getUTCMonth() // 0-indexed: Jan=0, Mar=2, Apr=3
+  const startYear = month >= 3 ? year : year - 1
+  const endShort = String((startYear + 1) % 100).padStart(2, '0')
+  return `FY${startYear}-${endShort}`
+}
+
+/** Extracts normalized attachment metadata from a canonical mail RecordView (supporting both importer `{ name, size, type }` and `{ name, size_bytes, mime, sha256 }`). */
 export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
   const raw = mail.current.fields.attachments
   if (!Array.isArray(raw)) return []
@@ -105,9 +129,23 @@ export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
     if (!entry || typeof entry !== 'object') continue
     const obj = entry as Record<string, unknown>
     const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `attachment-${i + 1}`
-    const mime = typeof obj.mime === 'string' ? obj.mime : 'application/octet-stream'
-    const sizeBytes = typeof obj.size_bytes === 'number' && Number.isFinite(obj.size_bytes) ? obj.size_bytes : 0
-    const sha256 = typeof obj.sha256 === 'string' && obj.sha256 ? obj.sha256 : `sha-${mail.id}-${i}`
+    const mime = typeof obj.mime === 'string' && obj.mime.trim()
+      ? obj.mime.trim()
+      : typeof obj.type === 'string' && obj.type.trim()
+        ? obj.type.trim()
+        : 'application/octet-stream'
+    const sizeBytes = typeof obj.size_bytes === 'number' && Number.isFinite(obj.size_bytes)
+      ? obj.size_bytes
+      : typeof obj.size === 'number' && Number.isFinite(obj.size)
+        ? obj.size
+        : 0
+    const rawSha = typeof obj.sha256 === 'string'
+      ? obj.sha256.trim()
+      : typeof obj.blob_sha256 === 'string'
+        ? obj.blob_sha256.trim()
+        : ''
+    const sha256 = SHA256_HEX_RE.test(rawSha) ? rawSha.toLowerCase() : null
+    const isPdf = mime.toLowerCase() === 'application/pdf' || /\.pdf$/i.test(name)
     const inline = obj.inline === true
     const passwordProtected = obj.password_protected === true
     const quarantined = isQuarantinedFilename(name)
@@ -118,6 +156,7 @@ export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
       mime,
       sizeBytes,
       sha256,
+      isPdf,
       inline,
       passwordProtected,
       quarantined,
@@ -134,23 +173,21 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-/** Builds a human-readable Hazel-style "Next time…" preview for the Learn checkbox. */
+/**
+ * Builds a human-readable Hazel-style "Next time…" preview showing ONLY the fields
+ * that `createRule` actually stores (`when.sender`, `then.add_tags`, `then.action`).
+ */
 export function buildHazelRulePreview(sender: string, draft: ProposalDraftState): string {
   const who = sender.trim() || 'this sender'
   const actions: string[] = []
-  if (draft.retention === 'ignore') {
-    actions.push('Ignore (no body retained)')
-  } else if (draft.workspaces.length > 0) {
+  if (draft.workspaces.length > 0) {
     actions.push(`Workspace: ${draft.workspaces.join(', ')}`)
-  }
-  if (draft.gmailLabels.length > 0) {
-    actions.push(`Gmail label: ${draft.gmailLabels.join(', ')}`)
   }
   const dispLabel: Record<GmailDisposition, string> = {
     keep: 'Keep in Inbox',
     archive: 'Archive',
     bin: 'Move to Bin (30d)',
-    spam: 'Report Spam',
+    spam: 'Move to Bin (30d)',
   }
   actions.push(dispLabel[draft.disposition])
   return `Next time mail from ${who} arrives → ${actions.join(' · ')}`

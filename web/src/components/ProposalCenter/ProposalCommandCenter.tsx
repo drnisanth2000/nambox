@@ -4,8 +4,10 @@
 // Single-item explicit confirmation modal for "Delete forever…"; never batched or default.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
+import { labelsOfMailRecord } from '../../api/mailV2'
 import {
   buildHazelRulePreview,
+  deriveIndiaFy,
   extractAttachments,
   formatBytes,
   type AttachmentAction,
@@ -48,9 +50,9 @@ const RETENTION_OPTIONS: Array<{ key: RetentionMode; label: string }> = [
   { key: 'full_mail', label: 'Full mail' },
 ]
 
-const ATTACHMENT_ACTIONS: Array<{ key: AttachmentAction; label: string }> = [
+const ATTACHMENT_ACTIONS: Array<{ key: AttachmentAction; label: string; comingSoon?: boolean }> = [
   { key: 'save', label: 'Save' },
-  { key: 'digest', label: 'Digest' },
+  { key: 'digest', label: 'Digest', comingSoon: true },
   { key: 'dont_save', label: "Don't save" },
   { key: 'rename', label: 'Rename' },
 ]
@@ -68,51 +70,50 @@ const PRIORITIES: Array<{ key: PriorityLevel; label: string }> = [
   { key: 'urgent', label: 'Urgent' },
 ]
 
-const DISPOSITIONS: Array<{ key: GmailDisposition; label: string }> = [
+const DISPOSITIONS: Array<{ key: GmailDisposition; label: string; comingSoon?: boolean }> = [
   { key: 'keep', label: 'Keep' },
   { key: 'archive', label: 'Archive' },
   { key: 'bin', label: 'Bin' },
-  { key: 'spam', label: 'Spam' },
+  { key: 'spam', label: 'Spam', comingSoon: true },
 ]
 
 const FOLLOW_UPS: Array<{ key: FollowUpAction; label: string; danger?: boolean; comingSoon?: boolean }> = [
   { key: 'reply_all', label: 'Reply/All' },
   { key: 'forward', label: 'Forward', comingSoon: true },
   { key: 'draft', label: 'Draft' },
-  { key: 'task', label: 'Task' },
+  { key: 'task', label: 'Task', comingSoon: true },
   { key: 'event', label: 'Event', comingSoon: true },
   { key: 'open_link', label: 'Open Link', comingSoon: true },
   { key: 'zoho_ledger', label: 'Zoho/Ledger', comingSoon: true },
   { key: 'snooze', label: 'Snooze', comingSoon: true },
   { key: 'download', label: 'Download', comingSoon: true },
   { key: 'patient_classified', label: 'Patient / Classified', danger: true },
-  { key: 'pin', label: 'Pin' },
-  { key: 'mark_duplicate', label: 'Mark Duplicate' },
+  { key: 'pin', label: 'Pin', comingSoon: true },
+  { key: 'mark_duplicate', label: 'Mark Duplicate', comingSoon: true },
 ]
 
 const DEFAULT_DEPARTMENTS = ['General', 'Finance & Tax', 'Clinic Care', 'Operations', 'Family']
-const DEFAULT_TAG_SUGGESTIONS = ['Invoices', 'Follow-Up', 'Tax FY2026-27', 'Receipts', 'Waiting']
+const DEFAULT_TAG_SUGGESTIONS = ['Invoices', 'Follow-Up', 'Receipts', 'Waiting']
 
 function initialDraftFor(mail: RecordView, isPatientClassified: boolean): ProposalDraftState {
   const attachments = extractAttachments(mail)
   const attachmentActions: Record<string, AttachmentAction> = {}
   for (const att of attachments) {
-    attachmentActions[att.id] = att.quarantined || att.autoSkippedSignature ? 'dont_save' : 'save'
+    attachmentActions[att.id] = att.quarantined || att.autoSkippedSignature || !att.isPdf ? 'dont_save' : 'save'
   }
   const existingWorkspaces = Array.isArray(mail.current.fields.workspace_tags)
     ? (mail.current.fields.workspace_tags as string[])
     : []
-  const gmailState = mail.current.fields.gmail_state as { labels?: unknown } | undefined
-  const existingLabels = Array.isArray(gmailState?.labels)
-    ? gmailState.labels.filter((l): l is string => typeof l === 'string')
-    : []
+  // CR #35: Use labelsOfMailRecord so Gmail system labels (\Important, \Inbox) are not treated as user labels.
+  const existingLabels = labelsOfMailRecord(mail)
+  const fy = deriveIndiaFy(mail)
 
   return {
     retention: 'summary_points',
     attachmentActions,
     attachmentRenames: {},
     filingTarget: 'both',
-    filingFolder: `${existingWorkspaces[0] || 'Personal'}/FY2026-27/Receipts-and-Bills`,
+    filingFolder: `${existingWorkspaces[0] || 'Personal'}/${fy}/Receipts-and-Bills`,
     workspaces: existingWorkspaces,
     department: typeof mail.current.fields.department === 'string' ? mail.current.fields.department : 'General',
     gmailLabels: existingLabels,
@@ -131,6 +132,22 @@ function initialDraftFor(mail: RecordView, isPatientClassified: boolean): Propos
     aiInstruction: '',
     learnRule: true,
   }
+}
+
+/** Local deterministic instruction parser: whole commands only, rejects negations (CR #24). */
+function parseLocalDraftInstruction(instruction: string): Partial<ProposalDraftState> {
+  const patch: Partial<ProposalDraftState> = {}
+  if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\b(?:mark|set)?\s*urgent\b/i.test(instruction)) {
+    patch.priority = 'urgent'
+  }
+  if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\bkeep(?:\s+in\s+inbox)?\b/i.test(instruction)) {
+    patch.disposition = 'keep'
+  } else if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\b(?:move\s+to\s+bin|bin\s+(?:this|it|mail))\b/i.test(instruction)) {
+    patch.disposition = 'bin'
+  } else if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\barchive(?:\s+(?:this|it|mail))?\b/i.test(instruction)) {
+    patch.disposition = 'archive'
+  }
+  return patch
 }
 
 export function ProposalCommandCenter({
@@ -159,9 +176,9 @@ export function ProposalCommandCenter({
   const [newTag, setNewTag] = useState('')
   const [aiDraftStatus, setAiDraftStatus] = useState<string | null>(null)
   const [revisingAi, setRevisingAi] = useState(false)
-  // Transient PDF password stays strictly in component RAM — never persisted or sent to server.
-  const [localPdfPassword, setLocalPdfPassword] = useState('')
 
+  // CR #26: remember pre-Ignore disposition so leaving Ignore restores it cleanly.
+  const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
   // Critical #4: track last handled trigger so remounting with commitTrigger > 0 never auto-approves.
   const lastHandledTrigger = useRef(commitTrigger)
   // Major #7: track active mail ID so stale async AI revisions never overwrite another mail's draft.
@@ -169,12 +186,13 @@ export function ProposalCommandCenter({
   activeMailIdRef.current = mail.id
 
   useEffect(() => {
-    setDraft(initialDraftFor(mail, isPatientClassified))
+    const nextDraft = initialDraftFor(mail, isPatientClassified)
+    setDraft(nextDraft)
+    preIgnoreDispositionRef.current = nextDraft.disposition
     setMenuOpen(false)
     setDeleteModalOpen(false)
     setAiDraftStatus(null)
     setRevisingAi(false)
-    setLocalPdfPassword('')
   }, [mail.id])
 
   useEffect(() => {
@@ -200,17 +218,38 @@ export function ProposalCommandCenter({
   const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : ''
   const title = typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)'
   const hasQuarantined = attachments.some((a) => a.quarantined)
-  const hasSavedAttachment = attachments.some((a) => !a.quarantined && draft.attachmentActions[a.id] === 'save')
+  // CR #33: show filing target box whenever either Save or Rename is active on a non-quarantined attachment.
+  const hasSavedAttachment = attachments.some(
+    (a) => !a.quarantined && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
+  )
   const hasPasswordPdf = attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
   const showTrustedWarning = trustedSender && (draft.disposition === 'bin' || draft.disposition === 'spam')
   const hazelPreview = buildHazelRulePreview(sender, draft)
+  const fy = deriveIndiaFy(mail)
 
-  // Single-workspace constraint for "Apply to N similar" (V2-36 / Decision 226)
+  // Qodo #20 + CR #40: strict single-workspace constraint for "Apply to N similar" (V2-36 / Decision 226).
+  // Never spans multiple workspaces; if 0 workspaces selected, matches only mails that also have 0 workspaces.
+  const singleWorkspaceAllowed = draft.workspaces.length <= 1
   const activePrimaryWorkspace = draft.workspaces[0] ?? ''
-  const eligibleSimilar = similarMails.filter(
-    (s) => s.id !== mail.id && (!activePrimaryWorkspace || s.workspace === activePrimaryWorkspace),
-  )
+  const eligibleSimilar = singleWorkspaceAllowed
+    ? similarMails.filter((s) => s.id !== mail.id && s.workspace === activePrimaryWorkspace)
+    : []
+
+  const visibleFailedStep = failedStep && failedStep.mailId === mail.id ? failedStep : null
+
+  function handleSelectRetention(nextRetention: RetentionMode) {
+    setDraft((prev) => {
+      if (nextRetention === 'ignore' && prev.retention !== 'ignore') {
+        preIgnoreDispositionRef.current = prev.disposition
+        return { ...prev, retention: 'ignore', disposition: 'bin' }
+      }
+      if (nextRetention !== 'ignore' && prev.retention === 'ignore') {
+        return { ...prev, retention: nextRetention, disposition: preIgnoreDispositionRef.current }
+      }
+      return { ...prev, retention: nextRetention }
+    })
+  }
 
   function toggleWorkspace(key: string) {
     setDraft((prev) => ({
@@ -275,24 +314,20 @@ export function ProposalCommandCenter({
     setRevisingAi(true)
     setAiDraftStatus(null)
     try {
+      let patch: Partial<ProposalDraftState>
       if (onReviseDraftWithAi) {
-        const patch = await onReviseDraftWithAi(mail, draft, instruction)
+        patch = await onReviseDraftWithAi(mail, draft, instruction)
         if (activeMailIdRef.current !== targetMailId) return
-        setDraft((prev) => ({ ...prev, ...patch }))
       } else {
-        // Local deterministic draft revision preview (never executes external actions)
-        const lower = instruction.toLowerCase()
+        patch = parseLocalDraftInstruction(instruction)
         if (activeMailIdRef.current !== targetMailId) return
-        setDraft((prev) => ({
-          ...prev,
-          ...(lower.includes('urgent') ? { priority: 'urgent' as PriorityLevel } : {}),
-          ...(lower.includes('bin') ? { disposition: 'bin' as GmailDisposition } : {}),
-          ...(lower.includes('keep') ? { disposition: 'keep' as GmailDisposition } : {}),
-        }))
       }
-      if (activeMailIdRef.current === targetMailId) {
-        setAiDraftStatus('Draft updated — review and click Do it! to approve (nothing executed).')
+      if (Object.keys(patch).length === 0) {
+        setAiDraftStatus('No draft changes matched that instruction (nothing executed).')
+        return
       }
+      setDraft((prev) => ({ ...prev, ...patch }))
+      setAiDraftStatus('Draft updated — review and click Do it! to approve (nothing executed).')
     } finally {
       if (activeMailIdRef.current === targetMailId) {
         setRevisingAi(false)
@@ -351,11 +386,7 @@ export function ProposalCommandCenter({
                 role="radio"
                 aria-checked={draft.retention === opt.key}
                 className={css.pill}
-                onClick={() => setDraft((prev) => ({
-                  ...prev,
-                  retention: opt.key,
-                  ...(opt.key === 'ignore' ? { disposition: 'bin' } : {}),
-                }))}
+                onClick={() => handleSelectRetention(opt.key)}
               >
                 {opt.label}
               </button>
@@ -394,17 +425,22 @@ export function ProposalCommandCenter({
                             </span>
                           ) : att.autoSkippedSignature ? (
                             <span className={css.attMeta}>Auto-skipped signature</span>
+                          ) : !att.isPdf ? (
+                            <span className={css.attMeta}>Non-PDF</span>
                           ) : null}
                         </div>
                         <div className={css.segmented} role="group" aria-label={`Action for ${att.name}`}>
                           {ATTACHMENT_ACTIONS.map((act) => {
-                            const disabled = att.quarantined && act.key !== 'dont_save'
+                            const disabled = Boolean(act.comingSoon)
+                              || (att.quarantined && act.key !== 'dont_save')
+                              || (!att.isPdf && (act.key === 'save' || act.key === 'rename'))
                             return (
                               <button
                                 key={act.key}
                                 type="button"
                                 className={css.pill}
                                 disabled={disabled}
+                                title={act.comingSoon ? `${act.label} (Coming soon)` : act.label}
                                 aria-pressed={currentAction === act.key}
                                 onClick={() => setDraft((prev) => ({
                                   ...prev,
@@ -465,7 +501,7 @@ export function ProposalCommandCenter({
                       className={css.secondaryBtn}
                       onClick={() => setDraft((prev) => ({
                         ...prev,
-                        filingFolder: `${prev.workspaces[0] || 'Personal'}/FY2026-27/Receipts-and-Bills`,
+                        filingFolder: `${prev.workspaces[0] || 'Personal'}/${fy}/Receipts-and-Bills`,
                       }))}
                     >
                       Select…
@@ -476,17 +512,16 @@ export function ProposalCommandCenter({
 
               {hasPasswordPdf ? (
                 <div className={css.subBox} data-testid="pdf-password-box">
-                  <div className={css.attMeta}>Encrypted PDF — unlocked locally on Mac only (password never leaves device).</div>
+                  <div className={css.attMeta}>Encrypted PDF — unlocked locally on Mac helper only (password never sent to server).</div>
                   <div className={css.inlineRow}>
-                    <input
-                      type="password"
-                      className={css.input}
-                      aria-label="Local PDF password"
-                      placeholder="PDF password (local only)"
-                      value={localPdfPassword}
-                      onChange={(e) => setLocalPdfPassword(e.target.value)}
-                    />
-                    <button type="button" className={css.secondaryBtn}>Open PDF</button>
+                    <button
+                      type="button"
+                      className={css.secondaryBtn}
+                      disabled
+                      title="Local Mac PDF unlock coming soon"
+                    >
+                      Open PDF (Mac unlock coming soon)
+                    </button>
                   </div>
                 </div>
               ) : null}
@@ -649,9 +684,14 @@ export function ProposalCommandCenter({
                 key={d.key}
                 type="button"
                 role="radio"
+                disabled={Boolean(d.comingSoon)}
+                title={d.comingSoon ? `${d.label} (Coming soon)` : d.label}
                 aria-checked={draft.disposition === d.key}
                 className={css.pill}
-                onClick={() => setDraft((prev) => ({ ...prev, disposition: d.key }))}
+                onClick={() => {
+                  preIgnoreDispositionRef.current = d.key
+                  setDraft((prev) => ({ ...prev, disposition: d.key }))
+                }}
               >
                 {d.label}
               </button>
@@ -688,7 +728,7 @@ export function ProposalCommandCenter({
           </div>
 
           {/* Inline micro-forms expanded ONLY when active */}
-          {draft.followUps.includes('reply_all') ? (
+          {draft.followUps.includes('reply_all') || draft.followUps.includes('draft') ? (
             <div className={css.subBox} data-testid="microform-reply">
               <textarea
                 className={css.textarea}
@@ -696,41 +736,6 @@ export function ProposalCommandCenter({
                 placeholder="Draft reply (saved as approval-gated proposal)…"
                 value={draft.replyText}
                 onChange={(e) => setDraft((prev) => ({ ...prev, replyText: e.target.value }))}
-              />
-            </div>
-          ) : null}
-          {draft.followUps.includes('forward') ? (
-            <div className={css.subBox} data-testid="microform-forward">
-              <input
-                type="email"
-                className={css.input}
-                aria-label="Forward recipient"
-                placeholder="Forward to (e.g. billing@example.test)"
-                value={draft.forwardTo}
-                onChange={(e) => setDraft((prev) => ({ ...prev, forwardTo: e.target.value }))}
-              />
-            </div>
-          ) : null}
-          {draft.followUps.includes('task') ? (
-            <div className={css.subBox} data-testid="microform-task">
-              <input
-                type="text"
-                className={css.input}
-                aria-label="Task title"
-                placeholder={`Follow up: ${title}`}
-                value={draft.taskTitle}
-                onChange={(e) => setDraft((prev) => ({ ...prev, taskTitle: e.target.value }))}
-              />
-            </div>
-          ) : null}
-          {draft.followUps.includes('snooze') ? (
-            <div className={css.subBox} data-testid="microform-snooze">
-              <input
-                type="date"
-                className={css.input}
-                aria-label="Snooze until"
-                value={draft.snoozeUntil}
-                onChange={(e) => setDraft((prev) => ({ ...prev, snoozeUntil: e.target.value }))}
               />
             </div>
           ) : null}
@@ -774,17 +779,17 @@ export function ProposalCommandCenter({
         </div>
       </div>
 
-      {/* Partial-failure idempotent retry banner */}
-      {failedStep ? (
+      {/* Partial-failure idempotent retry banner — bound strictly to this mailId (CR #53) */}
+      {visibleFailedStep ? (
         <div className={css.retryBanner} role="alert" data-testid="partial-failure-retry">
           <span>
-            Step failed ({failedStep.label}): {failedStep.error}
+            Step failed ({visibleFailedStep.label}): {visibleFailedStep.error}
           </span>
           {onRetryFailedStep ? (
             <button
               type="button"
               className={css.secondaryBtn}
-              onClick={() => void onRetryFailedStep(failedStep)}
+              onClick={() => void onRetryFailedStep(visibleFailedStep)}
             >
               Retry failed step
             </button>
@@ -856,7 +861,7 @@ export function ProposalCommandCenter({
                       void onApplySimilar(eligibleSimilar, draft)
                     }}
                   >
-                    Apply to {eligibleSimilar.length} similar ({activePrimaryWorkspace || 'same workspace'})
+                    Apply to {eligibleSimilar.length} similar ({activePrimaryWorkspace || 'no workspace'})
                   </button>
                 ) : null}
                 {onSaveDraft ? (

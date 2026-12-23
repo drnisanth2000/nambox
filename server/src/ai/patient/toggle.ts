@@ -38,6 +38,8 @@ export interface OwnerPhiPlaintext {
   sender: string;
   receivedAt: string | null;
   caseQuestion: GenericCaseQuestion | null;
+  /** Full original non-encrypted fields preserved inside fields_enc for lossless declassification. */
+  originalFields?: Record<string, Json> | undefined;
 }
 
 export interface OwnerPatientView {
@@ -99,6 +101,7 @@ export function encryptPhiForDb(
     sender: plain.sender,
     receivedAt: plain.receivedAt,
     caseQuestion: plain.caseQuestion,
+    ...(plain.originalFields ? { originalFields: plain.originalFields } : {}),
   });
   const fieldsCiphertext = Buffer.concat([fieldsCipher.update(fieldsJson, 'utf8'), fieldsCipher.final()]);
   const fieldsTag = fieldsCipher.getAuthTag();
@@ -165,6 +168,7 @@ export function decryptPhiFromDb(
     sender?: unknown;
     receivedAt?: unknown;
     caseQuestion?: unknown;
+    originalFields?: unknown;
   };
 
   let body = '';
@@ -190,6 +194,11 @@ export function decryptPhiFromDb(
   const caseQuestion = rawQ && typeof rawQ === 'object' && (rawQ as Record<string, unknown>).kind === 'generic_case_question'
     ? (rawQ as GenericCaseQuestion)
     : null;
+  const originalFields = parsedFields.originalFields
+    && typeof parsedFields.originalFields === 'object'
+    && !Array.isArray(parsedFields.originalFields)
+    ? (parsedFields.originalFields as Record<string, Json>)
+    : undefined;
 
   return {
     subject: asString(parsedFields.subject),
@@ -197,6 +206,7 @@ export function decryptPhiFromDb(
     receivedAt: typeof parsedFields.receivedAt === 'string' ? parsedFields.receivedAt : null,
     body,
     caseQuestion,
+    ...(originalFields ? { originalFields } : {}),
   };
 }
 
@@ -337,7 +347,7 @@ export async function togglePatientInDb(
           ON v.id = r.current_version_id
          AND v.tenant_id = r.tenant_id
        WHERE r.id = ${recordId}::uuid
-         FOR UPDATE OF r
+         FOR NO KEY UPDATE OF r
     `;
     if (!row) {
       throw new ApiError(404, 'not_found', 'No such record');
@@ -358,28 +368,45 @@ export async function togglePatientInDb(
     let nextBody: string;
     let nextBodyEnc: Buffer | null = null;
     let nextSensitivity: 'phi' | 'normal';
+    let nextWorkspaces: string[] = [];
     let hashPhi: Record<string, Json> | undefined;
     let ownerViewPlain: OwnerPhiPlaintext | null = null;
 
     if (req.classified) {
+      const sourceFields = existingDecrypted?.originalFields ?? existingFields;
       ownerViewPlain = {
-        subject: existingDecrypted?.subject || asString(existingFields.title),
+        subject: existingDecrypted?.subject || asString(sourceFields.title),
         body: existingDecrypted !== null ? existingDecrypted.body : row.body,
-        sender: existingDecrypted?.sender || asString(existingFields.sender),
-        receivedAt: existingDecrypted?.receivedAt ?? (asString(existingFields.received_at) || null),
+        sender: existingDecrypted?.sender || asString(sourceFields.sender),
+        receivedAt: existingDecrypted?.receivedAt ?? (asString(sourceFields.received_at) || null),
         caseQuestion: existingDecrypted?.caseQuestion ?? null,
+        originalFields: sourceFields,
       };
       const sealed = encryptPhiForDb(ownerViewPlain, keyring);
       nextFieldsEnc = sealed.fieldsEnc;
       nextBodyEnc = sealed.bodyEnc;
+
+      // Preserve ONLY opaque non-PHI Gmail machine IDs (message_key, gmail_id) so inbound sync
+      // never re-imports this mail as plaintext and approved archive/bin actions still run.
+      const rawGmail = sourceFields.gmail;
+      const safeGmailRef: Record<string, Json> = {};
+      if (rawGmail && typeof rawGmail === 'object' && !Array.isArray(rawGmail)) {
+        const g = rawGmail as Record<string, unknown>;
+        if (typeof g.message_key === 'string' && g.message_key) safeGmailRef.message_key = g.message_key;
+        if (typeof g.gmail_id === 'string' && g.gmail_id) safeGmailRef.gmail_id = g.gmail_id;
+        if (typeof g.folder_kind === 'string' && g.folder_kind) safeGmailRef.folder_kind = g.folder_kind;
+      }
+
       nextFields = {
         sensitivity: 'phi',
         patient_classified: true,
         telemetry_excluded: true,
         ai_help_status: ownerViewPlain.caseQuestion ? 'case_question_ready' : 'no_ai_help',
+        ...(Object.keys(safeGmailRef).length > 0 ? { gmail: safeGmailRef } : {}),
       };
       nextBody = '';
       nextSensitivity = 'phi';
+      nextWorkspaces = [];
       hashPhi = {
         sensitivity: 'phi',
         subject: ownerViewPlain.subject,
@@ -388,20 +415,27 @@ export async function togglePatientInDb(
         received_at: ownerViewPlain.receivedAt,
       };
     } else {
+      const restoredBase = existingDecrypted?.originalFields
+        ? { ...existingDecrypted.originalFields }
+        : { ...existingFields };
       const restoredFields: Record<string, Json> = {
-        ...existingFields,
+        ...restoredBase,
         sensitivity: 'normal',
         patient_classified: false,
         telemetry_excluded: false,
       };
       delete restoredFields.ai_help_status;
       delete restoredFields.ai_help_notice;
-      if (existingDecrypted?.subject) restoredFields.title = existingDecrypted.subject;
-      if (existingDecrypted?.sender) restoredFields.sender = existingDecrypted.sender;
-      if (existingDecrypted?.receivedAt) restoredFields.received_at = existingDecrypted.receivedAt;
+      if (existingDecrypted?.subject && !restoredFields.title) restoredFields.title = existingDecrypted.subject;
+      if (existingDecrypted?.sender && !restoredFields.sender) restoredFields.sender = existingDecrypted.sender;
+      if (existingDecrypted?.receivedAt && !restoredFields.received_at) restoredFields.received_at = existingDecrypted.receivedAt;
       nextFields = restoredFields;
       nextBody = existingDecrypted !== null ? existingDecrypted.body : row.body;
       nextSensitivity = 'normal';
+      const rawTags = restoredFields.workspace_tags;
+      nextWorkspaces = Array.isArray(rawTags)
+        ? rawTags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        : [];
     }
 
     const hash = contentHash(row.record_id, row.kind, {
@@ -429,7 +463,7 @@ export async function togglePatientInDb(
          ${tenantId},
          ${'owner_edit'},
          ${eventId},
-         ${'{}'}::text[],
+         ${nextWorkspaces}::text[],
          ${nextSensitivity})
       RETURNING created_at
     `;

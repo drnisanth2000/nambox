@@ -155,6 +155,15 @@ describe('GB7 canonical Postgres integration (RLS, action_proposals, audit_event
     });
     expect(repeatDecision.action_proposal_id).toBe(decision.action_proposal_id);
 
+    // Reject self-merge (incoming_record_id === matched_record_id) with 422 invalid_params
+    await expect(
+      recordDedupDecisionInDb(appSql, tenantA, {
+        incoming_record_id: incoming.recordId,
+        matched_record_id: incoming.recordId,
+        choice: 'update_and_delete',
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'invalid_params' });
+
     // Qodo #14 / CR #21: update_and_delete creates a canonical pending update proposal on matched_record_id
     const updateDecision = await recordDedupDecisionInDb(appSql, tenantA, {
       incoming_record_id: incoming.recordId,
@@ -163,6 +172,16 @@ describe('GB7 canonical Postgres integration (RLS, action_proposals, audit_event
     });
     expect(updateDecision.update_proposal_id).toBeTruthy();
     expect(updateDecision.action_proposal_id).toBe(decision.action_proposal_id);
+
+    // Deterministic idempotency across ticks: calling update_and_delete again returns the exact same update_proposal_id
+    await new Promise((r) => setTimeout(r, 15));
+    const updateDecisionRepeat = await recordDedupDecisionInDb(appSql, tenantA, {
+      incoming_record_id: incoming.recordId,
+      matched_record_id: orig.recordId,
+      choice: 'update_and_delete',
+    });
+    expect(updateDecisionRepeat.update_proposal_id).toBe(updateDecision.update_proposal_id);
+    expect(updateDecisionRepeat.action_proposal_id).toBe(decision.action_proposal_id);
 
     const [updateProposal] = await withTenant(appSql, tenantA, (tx) => tx<{ state: string }[]>`
       SELECT state FROM proposals WHERE id = ${updateDecision.update_proposal_id!}`);

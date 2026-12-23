@@ -309,20 +309,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           }
         };
 
-        const rawIntervalMin = Number(env.NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES ?? '20');
-        const spamIntervalMs = Number.isFinite(rawIntervalMin)
-          ? Math.max(SPAM_SCAN_MIN_INTERVAL_MS, Math.min(SPAM_SCAN_MAX_INTERVAL_MS, Math.round(rawIntervalMin * 60_000)))
-          : 20 * 60_000;
-        const spamTimer = setInterval(() => {
-          if (shuttingDown) return;
-          void runSpamRescueScan().catch((err) => {
-            const kind = err instanceof Error ? err.name : 'Error';
-            console.error(`NamBox Spam Rescue background scan error (${kind})`);
-          });
-        }, spamIntervalMs);
-        spamTimer.unref();
         stopSpamWatchdogOnShutdown = async () => {
-          clearInterval(spamTimer);
           if (activeSpamScan) {
             await activeSpamScan.catch(() => {});
           }
@@ -363,6 +350,24 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           },
         });
         if (env.NAMBOX_INBOUND_MAIL_SYNC === 'true') {
+          const rawIntervalMin = Number(env.NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES ?? '20');
+          const spamIntervalMs = Number.isFinite(rawIntervalMin)
+            ? Math.max(SPAM_SCAN_MIN_INTERVAL_MS, Math.min(SPAM_SCAN_MAX_INTERVAL_MS, Math.round(rawIntervalMin * 60_000)))
+            : 20 * 60_000;
+          const spamTimer = setInterval(() => {
+            if (shuttingDown) return;
+            void runSpamRescueScan().catch((err) => {
+              const kind = err instanceof Error ? err.name : 'Error';
+              console.error(`NamBox Spam Rescue background scan error (${kind})`);
+            });
+          }, spamIntervalMs);
+          spamTimer.unref();
+          stopSpamWatchdogOnShutdown = async () => {
+            clearInterval(spamTimer);
+            if (activeSpamScan) {
+              await activeSpamScan.catch(() => {});
+            }
+          };
           const presidioUrl = env.PRESIDIO_URL?.trim();
           const openrouterModel = env.NAMBOX_OPENROUTER_MODEL?.trim();
           const budgets = appOpts.budgets as BudgetService;

@@ -945,7 +945,6 @@ export async function recordDedupDecisionInDb(
       const nextFields: { [key: string]: Json } = {
         ...matchedRow.fields,
         dedup_merged_from: mergedIds,
-        dedup_last_merged_at: now.toISOString(),
       };
       const nextContent: VersionContent = {
         fields: nextFields,
@@ -973,7 +972,6 @@ export async function recordDedupDecisionInDb(
         const updateRationale = `History Dedup Guard (update_and_delete): record duplicate linkage from ${input.incoming_record_id} onto original record`;
         const changes = [
           { facet: 'dedup_merged_from', old: matchedRow.fields.dedup_merged_from ?? null, new: mergedIds },
-          { facet: 'dedup_last_merged_at', old: matchedRow.fields.dedup_last_merged_at ?? null, new: now.toISOString() },
         ];
         await tx`
           INSERT INTO proposals (

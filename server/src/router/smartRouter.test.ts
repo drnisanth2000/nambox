@@ -398,10 +398,12 @@ describe('router: 4-Tier Smart Router (V2-03, V2-12, V2-15, V2-16)', () => {
         newSuggestions: [],
         action: 'keep' as const,
         summary: 'Needs follow up',
-        promptTokens: 320,
-        completionTokens: 48,
-        costMicros: 1100,
-      } as unknown as import('../ai/ask/ask.js').DecodedSuggestion,
+        usage: {
+          promptTokens: 320,
+          completionTokens: 48,
+          costMicros: 1100,
+        },
+      },
     }));
 
     const router = new SmartRouter({
@@ -448,5 +450,65 @@ describe('router: 4-Tier Smart Router (V2-03, V2-12, V2-15, V2-16)', () => {
     const sorted = [...fastSamples].sort((a, b) => a - b);
     expect(sorted[Math.floor(sorted.length / 2)]!).toBeLessThan(1);
     expect(sorted[sorted.length - 1]!).toBeLessThan(10);
+  });
+
+  it('isolates rejected hosted runners and retains post-dispatch malformed_answer cost in trace', async () => {
+    const clf = new StructuralClassifier();
+    const feats = { sender: 'ops@vendor.example.test', subject: 'Invoice', hasPdf: true, dept: 'company', phi: false };
+    for (let i = 0; i < 5; i += 1) {
+      clf.train(
+        extractStructuralFeatures(feats),
+        { tags: ['company'], action: 'archive' },
+      );
+    }
+
+    const throwingRouter = new SmartRouter({
+      rules: { evaluateMail: () => emptyRuleEval() },
+      classifier: clf,
+      decisionModel: {
+        pinnedModel: 'openai/gpt-4o-mini-2024-07-18',
+        classify: async () => { throw new Error('PresidioUnavailable'); },
+      },
+      generativeModel: {
+        ask: async () => { throw new Error('OpenRouterTimeout'); },
+      },
+      shadowMode: true,
+    });
+
+    const isolated = await throwingRouter.route({
+      mailId: 'mail-isolated',
+      budget: 'study',
+      ...feats,
+      workspaceTags: ['company'],
+      encodeInput: { parties: [], fields: { subject: 'Invoice', body: 'Routine invoice.' } },
+    });
+    expect(isolated.chosenTier).toBe('ml');
+    expect(isolated.trace.find((t) => t.tier === 'decision_model')?.skipped_reason).toBe('error');
+    expect(isolated.trace.find((t) => t.tier === 'generative_llm')?.skipped_reason).toBe('error');
+
+    const malformedCostRouter = new SmartRouter({
+      rules: { evaluateMail: () => emptyRuleEval() },
+      classifier: new StructuralClassifier(),
+      decisionModel: {
+        pinnedModel: 'openai/gpt-4o-mini-2024-07-18',
+        classify: async () => ({
+          ok: false as const,
+          reason: 'malformed_answer' as const,
+          latencyMs: 42,
+          promptTokens: 90,
+          completionTokens: 15,
+          costMicros: 750,
+        }),
+      },
+      shadowMode: true,
+    });
+    const malformedRes = await malformedCostRouter.route({
+      mailId: 'mail-malformed-cost',
+      budget: 'ordinary',
+      ...feats,
+      workspaceTags: ['company'],
+      encodeInput: { parties: [], fields: { subject: 'Invoice', body: 'Routine invoice.' } },
+    });
+    expect(malformedRes.trace.find((t) => t.tier === 'decision_model')?.cost_micros).toBe(750);
   });
 });

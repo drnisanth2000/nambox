@@ -50,6 +50,13 @@ export interface DecodedSuggestion {
   action: AllowedAction | null;
   summary: string;
   cachedTokens?: number;
+  /** Provider-reported token usage when present on the OpenRouter response. */
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    cachedTokens?: number;
+    costMicros?: number;
+  };
 }
 
 export type AskResult =
@@ -212,6 +219,16 @@ export class AiAsker {
     }
 
     // 10. Return decoded suggestion; `codebook` is now out of scope and never persisted.
+    const usageOut: NonNullable<DecodedSuggestion['usage']> = {};
+    if (typeof response.usage?.promptTokens === 'number' && Number.isFinite(response.usage.promptTokens) && response.usage.promptTokens >= 0) {
+      usageOut.promptTokens = Math.floor(response.usage.promptTokens);
+    }
+    if (typeof response.usage?.completionTokens === 'number' && Number.isFinite(response.usage.completionTokens) && response.usage.completionTokens >= 0) {
+      usageOut.completionTokens = Math.floor(response.usage.completionTokens);
+    }
+    if (typeof response.usage?.cachedTokens === 'number' && Number.isFinite(response.usage.cachedTokens) && response.usage.cachedTokens >= 0) {
+      usageOut.cachedTokens = Math.floor(response.usage.cachedTokens);
+    }
     return {
       ok: true,
       suggestion: {
@@ -221,6 +238,7 @@ export class AiAsker {
         action: validated.answer.action,
         summary: decodedSummary.text,
         ...(typeof response.usage?.cachedTokens === 'number' ? { cachedTokens: response.usage.cachedTokens } : {}),
+        ...(Object.keys(usageOut).length > 0 ? { usage: usageOut } : {}),
       },
     };
   }

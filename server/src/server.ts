@@ -146,7 +146,14 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
       const contextCards = new ContextCardsService({ sql, tenantId });
       const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();
-      const validatedDecisionModel = decisionModelEnv ? assertPinnedModelVersion(decisionModelEnv) : undefined;
+      let validatedDecisionModel: string | undefined;
+      if (decisionModelEnv) {
+        try {
+          validatedDecisionModel = assertPinnedModelVersion(decisionModelEnv);
+        } catch {
+          console.warn('NamBox Decision Model disabled: NAMBOX_DECISION_MODEL must be an explicitly pinned safe model version');
+        }
+      }
       const smartRouter = new SmartRouter({
         rules: appOpts.rules as RulesService,
         classifier: new StructuralClassifier(),
@@ -310,7 +317,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                 if (res.askResult && !res.askResult.ok && res.askResult.reason === 'budget_refused') {
                   throw new Error(`Deferred AI suggestion refused (${res.askResult.reason})`);
                 }
-              });
+              }, { supportedEngines: new Set(['generative']) });
             })()
               .catch((err) => {
                 const kind = err instanceof Error ? err.name : 'Error';

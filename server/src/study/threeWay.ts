@@ -55,6 +55,9 @@ export const OPTION_LABELS: readonly OptionLabel[] = [
   'Option C',
 ] as const;
 
+export const MAX_HOSTED_STUDY_CALLS_PER_MAIL = 2;
+export const DEFAULT_MONTHLY_STUDY_CAP_USD = 50;
+
 const STUDY_WINDOW_MONTHS = 6;
 const SYSTEM = { id: null, kind: 'system' } as const;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -101,6 +104,8 @@ export interface EnrollThreeWayInput {
   arrivedAt: Date;
   shapeId?: string;
   novelShape?: boolean;
+  /** Explicit count of hosted calls attempted for this mail (capped at 2). */
+  hostedCallCount?: number;
   engines: Record<ThreeWayEngineKey, ThreeWayEngineInput>;
 }
 
@@ -200,6 +205,7 @@ interface ThreeWayEntryFields {
   blind_all: boolean;
   option_map: Record<OptionLabel, ThreeWayEngineKey>;
   engines: Record<ThreeWayEngineKey, StoredEngineData>;
+  hosted_calls_count?: number;
   arrived_at: string;
   decided_at: string | null;
   chosen_option: OptionLabel | 'edited' | 'custom' | null;
@@ -234,6 +240,8 @@ export interface ThreeWayStudyServiceOptions {
   tenantId: string;
   studyStart: Date;
   maxMails?: number;
+  /** Separate monthly study budget cap in USD (defaults to $50/month, V2-04). */
+  monthlyStudyCapUsd?: number;
   randomInt?: RandomIntFn;
   seedVersion?: number;
   now?: () => Date;
@@ -351,6 +359,7 @@ function excludedCard(mailId: string): ThreeWayStudyCard {
 
 export class ThreeWayStudyService {
   private readonly maxMails: number;
+  private readonly monthlyStudyCapMicros: number;
   private readonly studyStart: Date;
   private readonly studyEnd: Date;
   private readonly randomInt: RandomIntFn;
@@ -365,7 +374,12 @@ export class ThreeWayStudyService {
     if (!Number.isInteger(maxMails) || maxMails < 1) {
       throw new RangeError('maxMails must be a positive integer');
     }
+    const monthlyStudyCapUsd = o.monthlyStudyCapUsd ?? DEFAULT_MONTHLY_STUDY_CAP_USD;
+    if (typeof monthlyStudyCapUsd !== 'number' || !Number.isFinite(monthlyStudyCapUsd) || monthlyStudyCapUsd <= 0) {
+      throw new RangeError('monthlyStudyCapUsd must be a positive finite number');
+    }
     this.maxMails = maxMails;
+    this.monthlyStudyCapMicros = Math.round(monthlyStudyCapUsd * 1_000_000);
     this.studyStart = new Date(o.studyStart.getTime());
     this.studyEnd = addMonthsUtc(this.studyStart, STUDY_WINDOW_MONTHS);
     this.randomInt = o.randomInt ?? defaultRandomInt;
@@ -388,6 +402,15 @@ export class ThreeWayStudyService {
     if (!(input.arrivedAt instanceof Date) || Number.isNaN(input.arrivedAt.getTime())) {
       throw new ApiError(422, 'invalid_params', 'arrivedAt must be a valid Date');
     }
+    if (input.hostedCallCount !== undefined) {
+      if (!Number.isInteger(input.hostedCallCount) || input.hostedCallCount < 0 || input.hostedCallCount > MAX_HOSTED_STUDY_CALLS_PER_MAIL) {
+        throw new ApiError(
+          422,
+          'invalid_params',
+          `Study hosted calls per mail cannot exceed ${MAX_HOSTED_STUDY_CALLS_PER_MAIL}`,
+        );
+      }
+    }
     if (input.phi) {
       // STATUS.md & Decision 220: patient/PHI mails are strictly excluded from study & telemetry.
       return excludedCard(input.mailId);
@@ -396,49 +419,104 @@ export class ThreeWayStudyService {
       return excludedCard(input.mailId);
     }
 
-    const normalizedEngines: Record<ThreeWayEngineKey, StoredEngineData> = {} as Record<ThreeWayEngineKey, StoredEngineData>;
-    const deviations: ThreeWayDeviationRecord[] = [];
+    const arrivedMonth = `${input.arrivedAt.getUTCFullYear()}-${String(input.arrivedAt.getUTCMonth() + 1).padStart(2, '0')}`;
     const nowIso = this.now().toISOString();
 
-    for (const key of THREE_WAY_ENGINES) {
-      const eng = input.engines[key];
-      const completedWithChoice = eng.status === 'completed' && eng.choice !== null;
-      const choice = completedWithChoice ? validateAndNormalizeChoice(eng.choice) : null;
-      if (eng.status !== 'completed') {
-        deviations.push({
-          engine: key,
-          status: eng.status,
-          reason: eng.deviationReason ?? defaultDeviationReason(eng.status),
-          recorded_at: nowIso,
-        });
-      }
-      normalizedEngines[key] = {
-        status: eng.status,
-        choice,
-        latency_ms: Math.max(0, Math.round(eng.latencyMs * 100) / 100),
-        cost_micros: Math.max(0, Math.floor(eng.costMicros)),
-        model: key === 'local_ml_rules'
-          ? null
-          : (eng.model ?? (key === 'decision_model' ? 'decision/pinned-v1' : 'generative/pinned-v1')),
-        prompt_tokens: key === 'local_ml_rules' ? 0 : Math.max(0, Math.floor(eng.promptTokens ?? 0)),
-        completion_tokens: key === 'local_ml_rules' ? 0 : Math.max(0, Math.floor(eng.completionTokens ?? 0)),
-        confidence: key === 'local_ml_rules' && typeof eng.confidence === 'number' && Number.isFinite(eng.confidence)
-          ? Math.min(1, Math.max(0, eng.confidence))
-          : null,
-        event_id: completedWithChoice ? uuidv7() : null,
-      };
-    }
-
-    const card = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    const result = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
       await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:study`}, 0))`;
       const existing = await this.loadByMailId(tx, input.mailId, false);
-      if (existing) return toThreeWayCard(existing.fields);
+      if (existing) {
+        return { card: toThreeWayCard(existing.fields), created: false as const, deviations: [] as ThreeWayDeviationRecord[] };
+      }
 
       const [countRow] = await tx<{ n: number }[]>`
         SELECT count(*)::int AS n FROM records WHERE kind = ${STUDY_ENTRY_KIND}`;
       if (!this.isWindowOpen(input.arrivedAt, countRow?.n ?? 0)) {
-        return excludedCard(input.mailId);
+        return { card: excludedCard(input.mailId), created: false as const, deviations: [] as ThreeWayDeviationRecord[] };
       }
+
+      // Compute separate monthly study spend ledger (capped at $50/mo by default, V2-04) inside the advisory lock.
+      const monthRows = await tx<{ fields: ThreeWayEntryFields }[]>`
+        SELECT v.fields
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.kind = ${STUDY_ENTRY_KIND}
+          AND v.fields->>'study_mode' = 'three_way'
+          AND left(v.fields->>'arrived_at', 7) = ${arrivedMonth}`;
+      let monthSpentMicros = 0;
+      for (const mr of monthRows) {
+        for (const k of ['decision_model', 'generative_llm'] as const) {
+          const c = mr.fields.engines?.[k]?.cost_micros;
+          if (typeof c === 'number' && Number.isFinite(c) && c > 0) monthSpentMicros += Math.floor(c);
+        }
+      }
+
+      // Read optional ai_budget_state declined flag (read-only, zero lock-order cycle).
+      const [budgetRow] = await tx<{ declined: string | null }[]>`
+        SELECT v.fields->'study'->>'declined_until_month' AS declined
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.kind = 'ai_budget_state'
+        LIMIT 1`;
+      const studyDeclinedThisMonth = budgetRow?.declined === arrivedMonth;
+
+      const normalizedEngines: Record<ThreeWayEngineKey, StoredEngineData> = {} as Record<ThreeWayEngineKey, StoredEngineData>;
+      const deviations: ThreeWayDeviationRecord[] = [];
+      let hostedCallsCount = 0;
+
+      for (const key of THREE_WAY_ENGINES) {
+        const eng = input.engines[key];
+        const isHosted = key === 'decision_model' || key === 'generative_llm';
+        const rawCostMicros = Math.max(0, Math.floor(eng.costMicros));
+        let effStatus: ThreeWayEngineStatus = eng.status;
+        let effDeviationReason: ThreeWayDeviationReason | null | undefined = eng.deviationReason;
+
+        if (isHosted && effStatus === 'completed') {
+          if (hostedCallsCount >= MAX_HOSTED_STUDY_CALLS_PER_MAIL) {
+            effStatus = 'paused';
+            effDeviationReason = 'budget_paused';
+          } else if (studyDeclinedThisMonth) {
+            effStatus = 'declined';
+            effDeviationReason = 'budget_declined';
+          } else if (monthSpentMicros + rawCostMicros > this.monthlyStudyCapMicros) {
+            effStatus = 'paused';
+            effDeviationReason = 'budget_paused';
+          } else {
+            hostedCallsCount += 1;
+            monthSpentMicros += rawCostMicros;
+          }
+        }
+
+        const completedWithChoice = effStatus === 'completed' && eng.choice !== null;
+        const choice = completedWithChoice ? validateAndNormalizeChoice(eng.choice) : null;
+        if (effStatus !== 'completed') {
+          deviations.push({
+            engine: key,
+            status: effStatus,
+            reason: effDeviationReason ?? defaultDeviationReason(effStatus),
+            recorded_at: nowIso,
+          });
+        }
+        normalizedEngines[key] = {
+          status: effStatus,
+          choice,
+          latency_ms: Math.max(0, Math.round(eng.latencyMs * 100) / 100),
+          cost_micros: effStatus === 'completed' ? rawCostMicros : 0,
+          model: key === 'local_ml_rules'
+            ? null
+            : (eng.model ?? (key === 'decision_model' ? 'decision/pinned-v1' : 'generative/pinned-v1')),
+          prompt_tokens: key === 'local_ml_rules' ? 0 : Math.max(0, Math.floor(eng.promptTokens ?? 0)),
+          completion_tokens: key === 'local_ml_rules' ? 0 : Math.max(0, Math.floor(eng.completionTokens ?? 0)),
+          confidence: key === 'local_ml_rules' && typeof eng.confidence === 'number' && Number.isFinite(eng.confidence)
+            ? Math.min(1, Math.max(0, eng.confidence))
+            : null,
+          event_id: completedWithChoice ? uuidv7() : null,
+        };
+      }
+
+      const finalHostedCallsCount = input.hostedCallCount !== undefined
+        ? Math.max(hostedCallsCount, input.hostedCallCount)
+        : hostedCallsCount;
 
       const blindAll = this.randomInt(10) === 0;
       const optionMap = permuteOptionLabels(this.randomInt);
@@ -453,9 +531,6 @@ export class ThreeWayStudyService {
       }
 
       // Insert DB-CHECK-compliant telemetry.engine_events ONLY for completed non-PHI engines.
-      //   local_ml_rules -> attempt_seq=1, engine='learned' (if confidence!=null) else 'rule', model/tokens NULL
-      //   decision_model -> attempt_seq=2, engine='llm', confidence NULL, model='decision/<pinned>'
-      //   generative_llm -> attempt_seq=3, engine='llm', confidence NULL, model='<gen_model>'
       const local = normalizedEngines.local_ml_rules;
       if (local.event_id) {
         const localEngine = local.confidence !== null ? 'learned' : 'rule';
@@ -505,6 +580,7 @@ export class ThreeWayStudyService {
         blind_all: blindAll,
         option_map: optionMap,
         engines: normalizedEngines,
+        hosted_calls_count: finalHostedCallsCount,
         arrived_at: input.arrivedAt.toISOString(),
         decided_at: null,
         chosen_option: null,
@@ -529,18 +605,24 @@ export class ThreeWayStudyService {
           detail: {
             blind_all: blindAll,
             deviations_count: deviations.length,
+            hosted_calls_count: finalHostedCallsCount,
           },
         },
       });
-      return toThreeWayCard(fields);
+      return { card: toThreeWayCard(fields), created: true as const, deviations };
     });
 
-    if (this.o.onProtocolDeviation && deviations.length > 0 && card.in_study) {
-      for (const d of deviations) {
-        await this.o.onProtocolDeviation({ ...d, mail_id: input.mailId });
+    if (result.created && this.o.onProtocolDeviation && result.deviations.length > 0 && result.card.in_study) {
+      for (const d of result.deviations) {
+        try {
+          await this.o.onProtocolDeviation({ ...d, mail_id: input.mailId });
+        } catch (err) {
+          const kind = err instanceof Error ? err.name : 'Error';
+          console.error(`NamBox study protocol deviation callback failed (${kind})`);
+        }
       }
     }
-    return card;
+    return result.card;
   }
 
   /** Returns the 3-way blinded StudyCard for a mail. */
@@ -808,7 +890,6 @@ export class ThreeWayStudyService {
           AND EXISTS (
             SELECT 1 FROM record_versions v
             WHERE v.record_id = r.id
-              AND v.id = r.current_version_id
               AND v.fields->>'study_mode' = 'three_way'
               AND v.fields->>'mail_id' = ${mailId}
           )

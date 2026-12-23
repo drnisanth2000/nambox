@@ -394,7 +394,6 @@ export class StudyService {
           AND EXISTS (
             SELECT 1 FROM record_versions v
             WHERE v.record_id = r.id
-              AND v.id = r.current_version_id
               AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'
               AND v.fields->>'mail_id' = ${mailId}
           )

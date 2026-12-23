@@ -33,6 +33,8 @@ interface IdempotencyEnvelope {
   error?: StoredError;
 }
 
+export type QueuedAiEngine = 'generative' | 'decision_model';
+
 export interface QueuedAiCall {
   id: string;
   budget: BudgetName;
@@ -41,6 +43,8 @@ export interface QueuedAiCall {
   attempt: number;
   cost_usd: number;
   queued_at: string;
+  /** Engine owner for safe worker draining (defaults to 'generative' for legacy rows). */
+  engine?: QueuedAiEngine;
 }
 
 export interface ProtocolDeviation {
@@ -243,8 +247,10 @@ export class BudgetService {
     mailId: string;
     model: string;
     attempt?: number;
+    engine?: QueuedAiEngine;
   }): Promise<SpendResult> {
     assertBudgetName(input.budget);
+    const engine: QueuedAiEngine = input.engine ?? 'generative';
     const roundedCost = typeof input.costUsd === 'number' ? roundUsd(input.costUsd) : Number.NaN;
     if (typeof input.costUsd !== 'number' || !Number.isFinite(input.costUsd) || !Number.isFinite(roundedCost) || roundedCost < 0) {
       throw new ApiError(422, 'invalid_params', 'Cost must be a non-negative finite number');
@@ -291,6 +297,7 @@ export class BudgetService {
             attempt: input.attempt ?? 1,
             cost_usd: roundUsd(input.costUsd),
             queued_at: nowIso,
+            engine,
           });
           await this.save(tx, row, fields, 'budget.pause', SYSTEM);
           return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId };
@@ -308,6 +315,7 @@ export class BudgetService {
           attempt: input.attempt ?? 1,
           cost_usd: roundUsd(input.costUsd),
           queued_at: nowIso,
+          engine,
         });
         await this.save(tx, row, fields, 'budget.pause', SYSTEM);
         return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId };
@@ -333,10 +341,14 @@ export class BudgetService {
    * if `runCall` throws. Any study call still unsent at or after `studyEnd` is recorded as a protocol
    * deviation instead of running.
    */
-  async drainPausedCalls(runCall: (call: QueuedAiCall) => Promise<void>): Promise<{
+  async drainPausedCalls(
+    runCall: (call: QueuedAiCall) => Promise<void>,
+    opts?: { supportedEngines?: ReadonlySet<QueuedAiEngine> },
+  ): Promise<{
     ran: QueuedAiCall[];
     deviations: ProtocolDeviation[];
   }> {
+    const supportedEngines = opts?.supportedEngines;
     const allDeviations: ProtocolDeviation[] = [];
     const ran: QueuedAiCall[] = [];
 
@@ -374,6 +386,8 @@ export class BudgetService {
         let mutated = false;
         for (let i = 0; i < fields.queued_calls.length; i += 1) {
           const call = fields.queued_calls[i]!;
+          const callEngine: QueuedAiEngine = call.engine ?? 'generative';
+          if (supportedEngines && !supportedEngines.has(callEngine)) continue;
           const b = fields[call.budget];
           const cost = typeof call.cost_usd === 'number' && Number.isFinite(call.cost_usd) ? call.cost_usd : 0;
           if (b.paused || b.spent_usd >= b.limit_usd) continue;

@@ -393,4 +393,107 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reason).toBe('malformed_answer');
   });
+
+  it('blocks context-card person names via Presidio, omits context cards on PHI, enforces empty tag allowlist, and retains malformed_answer cost', async () => {
+    const personPresidio: PresidioClient = {
+      async analyze(text: string) {
+        const idx = text.indexOf('Rohan Sharma');
+        if (idx >= 0) {
+          return [{ type: 'PERSON', start: idx, end: idx + 'Rohan Sharma'.length, score: 0.95 }];
+        }
+        return [];
+      },
+    };
+    const transport = new FakeOpenRouterTransport(() => ({
+      content: JSON.stringify({ workspace_tags: ['Hallucinated'], action: 'archive', confidence: 0.9, rationale: 'OK' }),
+      usage: { promptTokens: 120, completionTokens: 25 },
+    }));
+    const client = new DecisionModelClient({
+      pinnedModel: PINNED_MODEL,
+      presidio: personPresidio,
+      transport,
+      blockLog: new InMemoryBlockLog(),
+    });
+
+    // 1. Name present ONLY in context card -> blocked before transport.
+    const blocked = await client.classify({
+      mailId: 'mail-ctx-person',
+      budget: 'ordinary',
+      phi: false,
+      workspaceTags: ['Company'],
+      encodeInput: { parties: [], fields: { subject: 'Routine', body: 'Routine note.' } },
+      contextCards: [{
+        workspace_key: 'company',
+        title: 'Company',
+        summary: 'Coordinate approvals with Rohan Sharma weekly.',
+        pinned_facts: [],
+      }],
+    });
+    expect(blocked.ok).toBe(false);
+    if (!blocked.ok) {
+      expect(blocked.reason).toBe('leak_blocked');
+      if (blocked.reason === 'leak_blocked') expect(blocked.hits).toContain('name');
+    }
+    expect(transport.sent).toHaveLength(0);
+
+    // 2. PHI request excludes context-card free text completely.
+    const phiRes = await client.classify({
+      mailId: 'mail-phi-no-ctx',
+      budget: 'ordinary',
+      phi: true,
+      workspaceTags: ['Clinic'],
+      genericCaseQuestion: {
+        kind: 'generic_case_question',
+        ageBand: '40s',
+        sex: 'female',
+        clinicalSentences: ['Routine follow-up for stable hypertension.'],
+        question: CASE_QUESTION_PROMPT,
+        label: CLINICAL_DISCLAIMER,
+      },
+      phiLeakContext: { names: [], addresses: [] },
+      contextCards: [{
+        workspace_key: 'clinic',
+        title: 'Clinic',
+        summary: 'Should never enter PHI prompt with Rohan Sharma.',
+        pinned_facts: ['Never included'],
+      }],
+    });
+    expect(phiRes.ok).toBe(true);
+    expect(JSON.stringify(transport.sent[0])).not.toContain('Rohan Sharma');
+    expect(JSON.stringify(transport.sent[0])).not.toContain('untrusted_workspace_context');
+
+    // 3. Empty workspaceTags allowlist filters all tags to [] while preserving valid action.
+    const emptyTagsRes = await client.classify({
+      mailId: 'mail-empty-allowlist',
+      budget: 'ordinary',
+      phi: false,
+      workspaceTags: [],
+      encodeInput: { parties: [], fields: { subject: 'Note', body: 'Short operational note.' } },
+    });
+    expect(emptyTagsRes.ok).toBe(true);
+    if (emptyTagsRes.ok) {
+      expect(emptyTagsRes.answer.workspace_tags).toEqual([]);
+      expect(emptyTagsRes.answer.action).toBe('archive');
+    }
+
+    // 4. Post-dispatch malformed_answer retains token usage and reserved costMicros.
+    transport.setHandler(() => ({
+      content: 'not-valid-json',
+      usage: { promptTokens: 150, completionTokens: 18 },
+    }));
+    const badRes = await client.classify({
+      mailId: 'mail-bad-cost',
+      budget: 'ordinary',
+      phi: false,
+      workspaceTags: ['Company'],
+      encodeInput: { parties: [], fields: { subject: 'Note', body: 'Short operational note.' } },
+      estimatedCostUsd: 0.0012,
+    });
+    expect(badRes.ok).toBe(false);
+    if (!badRes.ok && badRes.reason === 'malformed_answer') {
+      expect(badRes.promptTokens).toBe(150);
+      expect(badRes.completionTokens).toBe(18);
+      expect(badRes.costMicros).toBe(1200);
+    }
+  });
 });

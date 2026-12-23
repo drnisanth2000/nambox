@@ -1,6 +1,6 @@
 // V2-16, V2-38: Workspace Context Cards editor with owner-locked Pinned Facts
 // and inline error alerts when strict C3 PII check blocks a save (422 context_card_pii_blocked).
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   ContextCardPiiBlockedError,
   type SaveContextCardRequest,
@@ -30,6 +30,7 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
   const [saving, setSaving] = useState(false)
   const [errorAlert, setErrorAlert] = useState<string | null>(null)
   const [savedMsg, setSavedMsg] = useState<string | null>(null)
+  const draftRevRef = useRef(0)
 
   const words = countWords(summary)
 
@@ -45,7 +46,13 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
     setPinnedFacts(target.pinned_facts)
   }, [cards, selectedKey, dirty])
 
+  function markDirty() {
+    draftRevRef.current += 1
+    setDirty(true)
+  }
+
   function loadCard(key: string) {
+    draftRevRef.current += 1
     setSelectedKey(key)
     setDirty(false)
     setErrorAlert(null)
@@ -69,18 +76,19 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
     if (!trimmed) return
     if (!pinnedFacts.some((f) => f.toLowerCase() === trimmed.toLowerCase())) {
       setPinnedFacts((prev) => [...prev, trimmed])
-      setDirty(true)
+      markDirty()
     }
     setNewFact('')
   }
 
   function removePinnedFact(idx: number) {
     setPinnedFacts((prev) => prev.filter((_, i) => i !== idx))
-    setDirty(true)
+    markDirty()
   }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault()
+    const submitRev = draftRevRef.current
     setSaving(true)
     setErrorAlert(null)
     setSavedMsg(null)
@@ -91,8 +99,10 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
         summary: summary.trim(),
         pinned_facts: pinnedFacts,
       })
-      setSelectedKey(saved.workspace_key)
-      setDirty(false)
+      if (draftRevRef.current === submitRev) {
+        setSelectedKey(saved.workspace_key)
+        setDirty(false)
+      }
       setSavedMsg(`Saved context card for "${saved.workspace_key}".`)
     } catch (err) {
       if (err instanceof ContextCardPiiBlockedError) {
@@ -121,6 +131,7 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
             style={{ width: 'auto', minWidth: 150 }}
             aria-label="Select workspace context card"
             value={selectedKey}
+            disabled={saving}
             onChange={(e) => loadCard(e.target.value)}
           >
             {cards.map((c) => (
@@ -140,7 +151,7 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
               id="nb6-ctx-key"
               className="nb6-input"
               value={workspaceKey}
-              onChange={(e) => { setWorkspaceKey(e.target.value); setDirty(true) }}
+              onChange={(e) => { setWorkspaceKey(e.target.value); markDirty() }}
               placeholder="company"
             />
           </div>
@@ -150,7 +161,7 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
               id="nb6-ctx-title"
               className="nb6-input"
               value={title}
-              onChange={(e) => { setTitle(e.target.value); setDirty(true) }}
+              onChange={(e) => { setTitle(e.target.value); markDirty() }}
               placeholder="Company operations"
             />
           </div>
@@ -165,7 +176,7 @@ export function ContextCardsPanel({ cards, onSave }: ContextCardsPanelProps) {
             id="nb6-ctx-summary"
             className="nb6-textarea"
             value={summary}
-            onChange={(e) => { setSummary(e.target.value); setDirty(true) }}
+            onChange={(e) => { setSummary(e.target.value); markDirty() }}
             placeholder="Describe recurring mail categories and routing norms without names, IDs, or addresses..."
           />
         </div>

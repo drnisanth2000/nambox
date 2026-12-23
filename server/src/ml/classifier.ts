@@ -56,6 +56,8 @@ export interface StructuralClassifierOptions {
   allowedTags?: readonly string[] | ReadonlySet<string>;
 }
 
+export const MAX_CLASS_KEY_LENGTH = 512;
+
 /** Canonicalizes a MailChoice into a collision-free JSON class key, dropping unsafe or disallowed tags. */
 export function choiceToLabelKey(choice: MailChoice, allowedTags?: ReadonlySet<string>): string {
   const action = choice.action ?? null;
@@ -67,11 +69,15 @@ export function choiceToLabelKey(choice: MailChoice, allowedTags?: ReadonlySet<s
       safeTags.add(normalized);
     }
   }
-  return JSON.stringify([action, [...safeTags].sort()]);
+  const key = JSON.stringify([action, [...safeTags].sort()]);
+  if (key.length > MAX_CLASS_KEY_LENGTH) {
+    throw new RangeError(`Class key exceeds maximum length of ${MAX_CLASS_KEY_LENGTH} characters`);
+  }
+  return key;
 }
 
 function isValidClassKey(key: string, allowedTags?: ReadonlySet<string>): boolean {
-  if (!key || key.length > 512 || !key.startsWith('[')) return false;
+  if (!key || key.length > MAX_CLASS_KEY_LENGTH || !key.startsWith('[')) return false;
   try {
     const parsed: unknown = JSON.parse(key);
     if (!Array.isArray(parsed) || parsed.length !== 2 || !Array.isArray(parsed[1])) return false;

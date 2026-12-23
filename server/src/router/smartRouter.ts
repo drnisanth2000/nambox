@@ -487,17 +487,28 @@ export class SmartRouter {
 
     // --- Tier 3: ZDR Hosted Decision Model (attempt_seq: 2) ---
     if (!shortCircuited && this.o.decisionModel) {
-      const dmRes = await this.o.decisionModel.classify({
-        mailId: input.mailId,
-        budget: input.budget,
-        phi: isPhi,
-        workspaceTags: input.workspaceTags,
-        ...(input.encodeInput ? { encodeInput: input.encodeInput } : {}),
-        ...(input.genericCaseQuestion ? { genericCaseQuestion: input.genericCaseQuestion } : {}),
-        ...(input.phiLeakContext ? { phiLeakContext: input.phiLeakContext } : {}),
-        ...(input.contextCards ? { contextCards: input.contextCards } : {}),
-        zeroDataRetention: true,
-      });
+      const t3Start = performance.now();
+      let dmRes: DecisionClassifyResult;
+      try {
+        dmRes = await this.o.decisionModel.classify({
+          mailId: input.mailId,
+          budget: input.budget,
+          phi: isPhi,
+          workspaceTags: input.workspaceTags,
+          ...(input.encodeInput ? { encodeInput: input.encodeInput } : {}),
+          ...(input.genericCaseQuestion ? { genericCaseQuestion: input.genericCaseQuestion } : {}),
+          ...(input.phiLeakContext ? { phiLeakContext: input.phiLeakContext } : {}),
+          ...(input.contextCards ? { contextCards: input.contextCards } : {}),
+          zeroDataRetention: true,
+        });
+      } catch (err) {
+        dmRes = {
+          ok: false,
+          reason: 'transport_error',
+          detail: err instanceof Error ? err.name : 'DecisionRunnerError',
+          latencyMs: elapsedMs(t3Start),
+        };
+      }
       decisionResult = dmRes;
 
       if (dmRes.ok) {
@@ -545,6 +556,10 @@ export class SmartRouter {
             : dmRes.reason === 'budget_refused' ? 'budget_refused'
               : dmRes.reason === 'leak_blocked' ? 'leak_blocked'
                 : 'error';
+        const dmFailCostMicros =
+          dmRes.reason === 'malformed_answer' && typeof dmRes.costMicros === 'number' && Number.isFinite(dmRes.costMicros) && dmRes.costMicros >= 0
+            ? Math.floor(dmRes.costMicros)
+            : 0;
         trace.push({
           tier: 'decision_model',
           ran: true,
@@ -554,7 +569,7 @@ export class SmartRouter {
           confidence: null,
           latency_ms: dmRes.latencyMs,
           choice: null,
-          cost_micros: 0,
+          cost_micros: dmFailCostMicros,
         });
       }
     } else {
@@ -574,40 +589,50 @@ export class SmartRouter {
     // --- Tier 4: Generative LLM via AiAsker (attempt_seq: 3) ---
     if (!shortCircuited && this.o.generativeModel && !isPhi && input.encodeInput) {
       const t4Start = performance.now();
-      const askRes = await this.o.generativeModel.ask({
-        mailId: input.mailId,
-        model: this.generativeModelId,
-        budget: input.budget,
-        phi: false,
-        zeroDataRetention: true,
-        encodeInput: input.encodeInput,
-        promptConfig: {
-          workspaceTags: input.workspaceTags,
-          generalRules: [],
-        },
-      });
+      let askRes: AskResult | null = null;
+      let askThrown = false;
+      try {
+        askRes = await this.o.generativeModel.ask({
+          mailId: input.mailId,
+          model: this.generativeModelId,
+          budget: input.budget,
+          phi: false,
+          zeroDataRetention: true,
+          encodeInput: input.encodeInput,
+          promptConfig: {
+            workspaceTags: input.workspaceTags,
+            generalRules: [],
+          },
+        });
+      } catch {
+        askThrown = true;
+      }
       const t4Latency = elapsedMs(t4Start);
       generativeResult = askRes;
 
-      if (askRes.ok) {
+      if (askThrown || !askRes) {
+        trace.push({
+          tier: 'generative_llm',
+          ran: true,
+          skipped_reason: 'error',
+          matched: false,
+          would_short_circuit: false,
+          confidence: null,
+          latency_ms: t4Latency,
+          choice: null,
+          cost_micros: 0,
+        });
+      } else if (askRes.ok) {
         const genChoice = suggestionToChoice(askRes.suggestion);
-        const sugMeta = askRes.suggestion as unknown as {
-          promptTokens?: unknown;
-          completionTokens?: unknown;
-          costMicros?: unknown;
-          usage?: { promptTokens?: unknown; completionTokens?: unknown; costMicros?: unknown };
-        };
-        const rawPromptTokens = sugMeta.usage?.promptTokens ?? sugMeta.promptTokens;
-        const rawCompletionTokens = sugMeta.usage?.completionTokens ?? sugMeta.completionTokens;
-        const rawCostMicros = sugMeta.usage?.costMicros ?? sugMeta.costMicros;
-        const promptTokens = typeof rawPromptTokens === 'number' && Number.isFinite(rawPromptTokens) && rawPromptTokens >= 0
-          ? Math.floor(rawPromptTokens)
+        const usage = askRes.suggestion.usage;
+        const promptTokens = typeof usage?.promptTokens === 'number' && Number.isFinite(usage.promptTokens) && usage.promptTokens >= 0
+          ? Math.floor(usage.promptTokens)
           : 0;
-        const completionTokens = typeof rawCompletionTokens === 'number' && Number.isFinite(rawCompletionTokens) && rawCompletionTokens >= 0
-          ? Math.floor(rawCompletionTokens)
+        const completionTokens = typeof usage?.completionTokens === 'number' && Number.isFinite(usage.completionTokens) && usage.completionTokens >= 0
+          ? Math.floor(usage.completionTokens)
           : 0;
-        const costMicros = typeof rawCostMicros === 'number' && Number.isFinite(rawCostMicros) && rawCostMicros >= 0
-          ? Math.floor(rawCostMicros)
+        const costMicros = typeof usage?.costMicros === 'number' && Number.isFinite(usage.costMicros) && usage.costMicros >= 0
+          ? Math.floor(usage.costMicros)
           : 0;
 
         trace.push({

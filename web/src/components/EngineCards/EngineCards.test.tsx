@@ -209,7 +209,7 @@ describe('EngineCards & ContextCardsPanel', () => {
         : url.endsWith('/scorecard')
           ? SCORECARD
           : url.endsWith('/three-way')
-            ? UNDECIDED_CARD
+            ? { ...UNDECIDED_CARD, mail_id: 'partial-1' }
             : STATUS
       return new Response(JSON.stringify(payload), {
         status: 200,
@@ -228,13 +228,31 @@ describe('EngineCards & ContextCardsPanel', () => {
     expect(requestedPaths.some((p) => p.endsWith('/context-cards'))).toBe(true)
   })
 
-  it('Study resets busy and keeps buttons enabled when mailId switches while a decide request is pending', async () => {
+  it('Study binds displayed card to mailId, submits distinct new card choice, and shows load errors with Retry', async () => {
     let resolveFirst!: (card: ThreeWayStudyCard) => void
     const firstPromise = new Promise<ThreeWayStudyCard>((resolve) => {
       resolveFirst = resolve
     })
-    const onDecide = vi.fn(() => firstPromise)
-    const secondCard: ThreeWayStudyCard = { ...UNDECIDED_CARD, mail_id: 'mail-ui-2' }
+    const onDecide = vi.fn()
+      .mockImplementationOnce(() => firstPromise)
+      .mockImplementationOnce(async (choice: { tags: string[]; action: string | null }) => ({
+        ...DECIDED_CARD,
+        mail_id: 'mail-ui-2',
+        options: [
+          { ...DECIDED_CARD.options![0]!, choice: choice as ThreeWayStudyCard['options'] extends Array<infer T> ? T extends { choice: infer C } ? C : never : never },
+          DECIDED_CARD.options![1]!,
+          DECIDED_CARD.options![2]!,
+        ],
+      }))
+    const secondCard: ThreeWayStudyCard = {
+      ...UNDECIDED_CARD,
+      mail_id: 'mail-ui-2',
+      options: [
+        { label: 'Option A', engine: null, status: 'completed', choice: { tags: ['Clinic'], action: 'reply' }, matched: null, latency_ms: null, cost_micros: null },
+        UNDECIDED_CARD.options![1]!,
+        UNDECIDED_CARD.options![2]!,
+      ],
+    }
 
     const { rerender } = render(
       <Study
@@ -248,6 +266,7 @@ describe('EngineCards & ContextCardsPanel', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'Choose Option A' }))
+    expect(onDecide).toHaveBeenNthCalledWith(1, { tags: ['Company'], action: 'archive' }, 'Option A')
     expect((screen.getByRole('button', { name: 'Choose Option A' }) as HTMLButtonElement).disabled).toBe(true)
 
     rerender(
@@ -264,10 +283,56 @@ describe('EngineCards & ContextCardsPanel', () => {
     await waitFor(() => {
       expect((screen.getByRole('button', { name: 'Choose Option A' }) as HTMLButtonElement).disabled).toBe(false)
     })
+    fireEvent.click(screen.getByRole('button', { name: 'Choose Option A' }))
+    expect(onDecide).toHaveBeenNthCalledWith(2, { tags: ['Clinic'], action: 'reply' }, 'Option A')
 
     resolveFirst(DECIDED_CARD)
     await waitFor(() => {
-      expect((screen.getByRole('button', { name: 'Choose Option A' }) as HTMLButtonElement).disabled).toBe(false)
+      expect(screen.getByTestId('engine-card-option-a').getAttribute('data-collapsed')).toBe('true')
     })
+
+    // Initial-load failure surfaces alert with Retry button.
+    const failingFetch: typeof fetch = async () => new Response('Server error', { status: 500 })
+    cleanup()
+    render(<Study mailId="fail-1" apiOptions={{ fetch: failingFetch }} />)
+    await waitFor(() => {
+      expect(screen.getByTestId('study-load-error')).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+    })
+  })
+
+  it('ContextCardsPanel preserves edits made while a save is in flight', async () => {
+    let resolveSave!: (c: WorkspaceContextCard) => void
+    const savePromise = new Promise<WorkspaceContextCard>((resolve) => {
+      resolveSave = resolve
+    })
+    const onSave = vi.fn(() => savePromise)
+    const initialCards: WorkspaceContextCard[] = [{
+      id: 'c1',
+      version_id: 'v1',
+      workspace_key: 'company',
+      title: 'Initial',
+      summary: 'Old summary.',
+      pinned_facts: [],
+      word_count: 2,
+      updated_by_owner: true,
+      updated_at: '2026-12-22T10:00:00Z',
+    }]
+
+    const { rerender } = render(<ContextCardsPanel cards={initialCards} onSave={onSave} />)
+    fireEvent.change(screen.getByLabelText(/Summary/i), { target: { value: 'First draft' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save context card' }))
+
+    // User keeps editing while save is in flight.
+    fireEvent.change(screen.getByLabelText(/Summary/i), { target: { value: 'Second draft in progress' } })
+
+    const savedFirst: WorkspaceContextCard = { ...initialCards[0]!, summary: 'First draft' }
+    resolveSave(savedFirst)
+    rerender(<ContextCardsPanel cards={[savedFirst]} onSave={onSave} />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('context-card-saved')).toBeTruthy()
+    })
+    expect((screen.getByLabelText(/Summary/i) as HTMLTextAreaElement).value).toBe('Second draft in progress')
   })
 })

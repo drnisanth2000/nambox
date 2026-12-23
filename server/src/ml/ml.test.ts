@@ -260,5 +260,17 @@ describe('ml: ModelWeightsStore canonical records persistence', () => {
       { tags: ['company'], action: 'keep' },
     );
     expect(Object.keys(denyAll.toSnapshot().class_counts)).toEqual(['["keep",[]]']);
+
+    // Oversized class key (>512 chars) is rejected before mutating counts so model stays savable.
+    const bigClf = new StructuralClassifier();
+    const longTags = Array.from({ length: 16 }, (_, i) => `workspace_tag_${String(i).padStart(2, '0')}_${'a'.repeat(15)}`);
+    expect(() =>
+      bigClf.train(
+        extractStructuralFeatures({ sender: 'c@vendor.example.test', subject: 'Hi', hasPdf: false, dept: 'company', phi: false }),
+        { tags: longTags, action: 'keep' },
+      ),
+    ).toThrow(RangeError);
+    expect(bigClf.exampleCount).toBe(0);
+    expect(() => bigClf.toSnapshot()).not.toThrow();
   });
 });

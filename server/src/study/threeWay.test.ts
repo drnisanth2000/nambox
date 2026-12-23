@@ -277,4 +277,79 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
       local_ml_rules_matched: true,
     });
   });
+
+  it('enforces 2-hosted-call cap, monthly study spend cap, and suppresses duplicate retry deviations', async () => {
+    const tenant = await newTenant();
+    let callbackCalls = 0;
+    const svc = new ThreeWayStudyService({
+      sql: app,
+      tenantId: tenant,
+      studyStart: STUDY_START,
+      monthlyStudyCapUsd: 0.001, // $0.001 = 1000 micros for fast test
+      randomInt: (max) => Math.min(1, max - 1),
+      onProtocolDeviation: async () => {
+        callbackCalls += 1;
+        throw new Error('CallbackTransientError');
+      },
+    });
+
+    // Rejects hostedCallCount > 2.
+    await expect(
+      svc.enrollThreeWayMail({
+        mailId: 'tw-too-many-calls',
+        phi: false,
+        arrivedAt: new Date('2027-01-08T09:00:00Z'),
+        hostedCallCount: 3,
+        engines: {
+          generative_llm: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 100, costMicros: 100 },
+          decision_model: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 50, costMicros: 100 },
+          local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 0.2, costMicros: 0 },
+        },
+      }),
+    ).rejects.toThrow(/cannot exceed 2/);
+
+    // First mail spends 800 micros (600 + 200 <= 1000).
+    await svc.enrollThreeWayMail({
+      mailId: 'tw-cap-1',
+      phi: false,
+      arrivedAt: new Date('2027-01-08T09:00:00Z'),
+      engines: {
+        generative_llm: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 100, costMicros: 600 },
+        decision_model: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 50, costMicros: 200 },
+        local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 0.2, costMicros: 0 },
+      },
+    });
+
+    // Retry of tw-cap-1 with different paused status must NOT emit protocol deviation callback.
+    await svc.enrollThreeWayMail({
+      mailId: 'tw-cap-1',
+      phi: false,
+      arrivedAt: new Date('2027-01-08T09:00:00Z'),
+      engines: {
+        generative_llm: { status: 'paused', choice: null, latencyMs: 0, costMicros: 0 },
+        decision_model: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 50, costMicros: 200 },
+        local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 0.2, costMicros: 0 },
+      },
+    });
+    expect(callbackCalls).toBe(0);
+
+    // Second mail exceeds monthly cap (800 + 500 > 1000): generative_llm paused -> callback fires once, throwing callback does NOT fail enroll.
+    const cap2 = await svc.enrollThreeWayMail({
+      mailId: 'tw-cap-2',
+      phi: false,
+      arrivedAt: new Date('2027-01-08T10:00:00Z'),
+      engines: {
+        generative_llm: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 100, costMicros: 500 },
+        decision_model: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 50, costMicros: 150 },
+        local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 0.2, costMicros: 0 },
+      },
+    });
+    expect(cap2.in_study).toBe(true);
+    expect(callbackCalls).toBe(1);
+
+    const decided2 = await svc.decideThreeWayMail('tw-cap-2', { tags: ['Company'], action: 'keep' }, 'tw-cap-2-key');
+    expect(decided2.outcomes?.generative_llm_matched).toBeNull();
+    expect(decided2.outcomes?.decision_model_matched).toBe(true);
+    expect(decided2.protocol_deviations.some((d) => d.engine === 'generative_llm' && d.reason === 'budget_paused')).toBe(true);
+  });
 });

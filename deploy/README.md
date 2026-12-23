@@ -171,12 +171,14 @@ NAMBOX_CF_ACCESS_CLIENT_SECRET=<cf-service-token-client-secret-from-step-4c>
 NAMBOX_GMAIL_ADDRESS=<owner-gmail-address>
 NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
 NAMBOX_STUDY_START=<study-start-iso-utc>
-# Optional AI & filing integrations (omit to keep disabled):
+# Optional AI, filing & mail-guard integrations (omit to keep defaults/disabled):
 # NAMBOX_INBOUND_MAIL_SYNC=true
 # NAMBOX_OPENROUTER_MODEL=<pinned-openrouter-generative-model>
 # NAMBOX_DECISION_MODEL=<pinned-zdr-decision-model, e.g. openai/gpt-4o-mini-2024-07-18>
 # NAMBOX_GDRIVE_CLIENT_ID=<google-oauth-client-id-for-drive.file-scope>
 # NAMBOX_GDRIVE_REDIRECT_URI=<google-oauth-redirect-uri>
+# NAMBOX_TRUSTED_SENDERS=<comma-separated-trusted-senders-or-domains>
+# NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES=20
 ```
 
 > - `NAMBOX_BOOTSTRAP_TOKEN` gates first-time passkey enrollment; remove it from `.env` once your passkey is registered.
@@ -185,6 +187,8 @@ NAMBOX_STUDY_START=<study-start-iso-utc>
 > - `NAMBOX_GMAIL_ADDRESS` enables the background Gmail worker (`MailWorker`) and on-demand attachment streaming for approved `pdf.file` helper jobs. Leaving it unset disables outbound Gmail execution while keeping the web app usable.
 > - `NAMBOX_DECISION_MODEL` (optional) configures the explicitly pinned ZDR Decision Model version (`V2-15`); an invalid/unpinned value logs a warning and disables only the Decision Model tier without aborting server startup.
 > - `NAMBOX_GDRIVE_CLIENT_ID` and `NAMBOX_GDRIVE_REDIRECT_URI` (optional) are forwarded to `FilingRouteDeps` for Google Drive `drive.file`-only filing (`V2-26`); server-side PKCE verifier storage (`onPkceCreated`) and the OAuth callback/token-exchange route are not yet wired, so `POST /api/v1/filing/drive/auth-url` intentionally fails closed with `503` until that handler lands.
+> - `NAMBOX_TRUSTED_SENDERS` (optional) accepts a comma-separated list of trusted sender email addresses or domains added to the Mixed-Sender Protection and Spam Rescue Watchdog allowlist (`server/src/guards/`).
+> - `NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES` (optional) sets the Spam Rescue Watchdog background scan interval in minutes (defaults to `20`, clamped to `15`–`30` minutes in `server/src/server.ts`); background scans only run when `NAMBOX_INBOUND_MAIL_SYNC=true` (and `NAMBOX_GMAIL_ADDRESS` is set).
 > - Before approved Gmail actions can run on a fresh install, once `nambox` is running (`docker compose -f deploy/compose.yml up -d`), save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
 >
 > ```bash

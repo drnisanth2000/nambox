@@ -293,6 +293,7 @@ export function Outbox({
 
   const loadOutbox = useCallback(async () => {
     const reqId = ++outboxReqRef.current
+    setLoadingMore(false)
     setLedgerStatus('loading')
     setLedgerError(null)
     setLoadMoreError(null)

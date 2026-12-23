@@ -116,6 +116,7 @@ export function MyBox({
 
   const loadLifeMap = useCallback(async () => {
     const reqId = ++lifeMapReqRef.current
+    setLoadingMoreSection(null)
     setLifeMapStatus('loading')
     setLifeMapError(null)
     try {
@@ -134,6 +135,7 @@ export function MyBox({
 
   const loadHistory = useCallback(async () => {
     const reqId = ++historyReqRef.current
+    setLoadingMoreSection(null)
     setHistoryStatus('loading')
     setHistoryError(null)
     try {

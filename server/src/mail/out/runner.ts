@@ -183,7 +183,10 @@ export class MailActionRunner {
 
       if (a.action_type === 'mail.save_draft') {
         if (!this.o.writer.saveDraft) return { a, refusal: 'Gmail draft writer is not configured' };
-        return { a, kind: 'draft' as const, draft: draftOf(a) };
+        const orig = typeof a.params.mail_id === 'string' && a.params.mail_id.trim()
+          ? await this.mail(tx, a)
+          : undefined;
+        return { a, kind: 'draft' as const, draft: draftOf(a, orig) };
       }
 
       return { skip: true as const };
@@ -303,6 +306,11 @@ export class MailActionRunner {
               await eraseRecordHistory(tx, this.o.tenantId, {
                 recordId: mail.record_id, actor: SYSTEM, keepCurrent: true, reason: 'deleted_for_good',
               });
+            } else if (a.action_type === 'mail.trash' && a.params.erase_content === true) {
+              // V2-18 / V2-25: Ignore & Bin zero-retention erases historical body/fields while preserving the tombstone.
+              await eraseRecordHistory(tx, this.o.tenantId, {
+                recordId: mail.record_id, actor: SYSTEM, keepCurrent: true, reason: 'ignored_and_binned',
+              });
             }
             return 'committed';
           }
@@ -312,10 +320,23 @@ export class MailActionRunner {
               ? await this.mail(tx, a)
               : undefined;
             const heldReason = prep.heldReason ?? (typeof orig?.fields.held === 'string' ? orig.fields.held : null);
-            // Design §2 & B4: a reply inherits the answered mail's workspace tags.
-            const tags = a.action_type === 'mail.reply' && Array.isArray(orig?.fields.workspace_tags)
+            const explicitWorkspace = typeof a.params.workspace === 'string' && a.params.workspace.trim()
+              ? a.params.workspace.trim()
+              : null;
+            // Design §2 & B4: a reply inherits the answered mail's workspace tags; V2-20 compose carries selected workspace.
+            const inheritedTags = a.action_type === 'mail.reply' && Array.isArray(orig?.fields.workspace_tags)
               ? orig.fields.workspace_tags.filter((t): t is string => typeof t === 'string')
               : [];
+            const tags = explicitWorkspace
+              ? [...new Set([...inheritedTags, explicitWorkspace])]
+              : inheritedTags;
+            const retention = typeof a.params.retention === 'string' ? a.params.retention : 'keep_full_body';
+            const waitingDays = typeof a.params.waiting_for_reply_days === 'number' && Number.isInteger(a.params.waiting_for_reply_days)
+              ? a.params.waiting_for_reply_days
+              : null;
+            const dueAt = typeof a.params.due_at === 'string' && a.params.due_at.trim()
+              ? a.params.due_at.trim()
+              : null;
             const sentRecordId = uuidv7();
             const message = prep.message;
             const sentCopyReceipt: Json = sent.copy
@@ -352,7 +373,13 @@ export class MailActionRunner {
             const gmailState: Json = heldReason
               ? { read: true, starred: false, location: 'in_folder' }
               : { read: true, starred: false, labels: tags, location: 'in_folder' };
+            const waitingFields: Record<string, Json> = waitingDays !== null
+              ? { waiting_on: 'Waiting for Reply', ...(dueAt ? { due_at: dueAt } : {}) }
+              : {};
+            const firstBodyLine = message.text.replace(/\r\n/g, '\n').split('\n').map((l) => l.trim()).find(Boolean) ?? '';
+            const shortSummary = (firstBodyLine ? `${message.subject} — ${firstBodyLine}` : message.subject).slice(0, 180);
             // Never write plaintext patient reply/forward content into plaintext record_versions columns.
+            // V2-20: Honor dont_retain (zero body/summary) and keep_short_summary (summary only, no full body).
             const content: VersionContent = heldReason
               ? {
                   fields: {
@@ -370,23 +397,46 @@ export class MailActionRunner {
                   attachments: [],
                   trashed: false,
                 }
-              : {
-                  fields: {
-                    title: message.subject,
-                    sender: message.from,
-                    to: message.to,
-                    ...(message.cc && message.cc.length > 0 ? { cc: message.cc } : {}),
-                    sent_at: at,
+              : retention === 'dont_retain'
+                ? {
+                    fields: {
+                      title: 'Sent mail (not retained)',
+                      sender: message.from,
+                      sent_at: at,
+                      attachments: [],
+                      workspace_tags: tags,
+                      retention_mode: 'ephemeral',
+                      retention_choice: 'dont_retain',
+                      ...waitingFields,
+                      ...(orig ? { in_reply_to_record_id: orig.record_id } : {}),
+                      gmail: gmailField,
+                      gmail_state: gmailState,
+                    },
+                    body: '',
                     attachments: [],
-                    workspace_tags: tags,
-                    ...(orig ? { in_reply_to_record_id: orig.record_id } : {}),
-                    gmail: gmailField,
-                    gmail_state: gmailState,
-                  },
-                  body: message.text,
-                  attachments: [],
-                  trashed: false,
-                };
+                    trashed: false,
+                  }
+                : {
+                    fields: {
+                      title: message.subject,
+                      sender: message.from,
+                      to: message.to,
+                      ...(message.cc && message.cc.length > 0 ? { cc: message.cc } : {}),
+                      sent_at: at,
+                      attachments: [],
+                      workspace_tags: tags,
+                      retention_mode: 'normal',
+                      retention_choice: retention,
+                      ...(retention === 'keep_short_summary' ? { kept_summary: shortSummary } : {}),
+                      ...waitingFields,
+                      ...(orig ? { in_reply_to_record_id: orig.record_id } : {}),
+                      gmail: gmailField,
+                      gmail_state: gmailState,
+                    },
+                    body: retention === 'keep_short_summary' ? '' : message.text,
+                    attachments: [],
+                    trashed: false,
+                  };
             await createRecord(tx, this.o.tenantId, {
               recordId: sentRecordId,
               kind: 'mail',
@@ -398,6 +448,10 @@ export class MailActionRunner {
             });
             await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
                      WHERE id = ${a.id}`;
+            // Note: `dont_retain` writes a zero-body canonical sent record (`body: ''`, `retention_mode: 'ephemeral'`).
+            // Scrubbing `action_proposals.params` for `mail.new`/`mail.reply` (which do not reference `sentRecordId`
+            // via `about_record_id` or `params->>'mail_id'`) requires a dedicated `0006_record_erasure.sql` trigger
+            // migration and is intentionally deferred to keep GB8 schema-free.
             return 'committed';
           }
 
@@ -485,8 +539,10 @@ function outgoingOf(a: ActionRow, orig?: MailRow): OutgoingMessage {
   };
 }
 
-function draftOf(a: ActionRow): DraftMessage {
+function draftOf(a: ActionRow, orig?: MailRow): DraftMessage {
   const cc = stringList(a.params.cc);
+  const gmailRef = orig?.fields.gmail as { message_id?: string | null } | undefined;
+  const inReplyTo = sanitizeMessageId(gmailRef?.message_id);
   return {
     messageId: `<draft-${a.id}@nambox.local>`,
     from: String(a.params.from_address),
@@ -494,6 +550,7 @@ function draftOf(a: ActionRow): DraftMessage {
     ...(cc.length > 0 ? { cc } : {}),
     subject: String(a.params.subject),
     text: String(a.params.body),
+    ...(inReplyTo ? { inReplyTo } : {}),
   };
 }
 
@@ -518,7 +575,27 @@ function after(a: ActionRow, mail: MailRow): VersionContent {
   const labels = new Set(state.labels ?? []);
   switch (a.action_type as ChangeType) {
     case 'mail.archive': state.location = 'archived'; break;
-    case 'mail.trash': state.location = 'trash'; break;
+    case 'mail.trash': {
+      state.location = 'trash';
+      if (a.params.erase_content === true) {
+        // V2-18: Content-free tombstone on Ignore & Bin (zero retained body/summary/digest).
+        const ref = fields.gmail as { message_key?: string } | undefined;
+        return {
+          fields: {
+            title: 'Ignored & Binned',
+            tombstone: true,
+            disposition: 'ignored_and_binned',
+            retention_mode: 'ephemeral',
+            gmail: { message_key: ref?.message_key ?? null },
+            gmail_state: state as unknown as Json,
+          },
+          body: '',
+          attachments: [],
+          trashed: true,
+        };
+      }
+      break;
+    }
     case 'mail.mark_read': state.read = true; break;
     case 'mail.mark_unread': state.read = false; break;
     case 'mail.label_add': labels.add(String(a.params.label).trim()); break;

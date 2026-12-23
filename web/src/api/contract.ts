@@ -45,11 +45,17 @@ export type FilingTarget = 'gdrive' | 'mac' | 'both';
 // PROVISIONAL: parameter shapes of the first-release actions (A7); the server tickets may refine them.
 interface MailRef { mail_id: string }
 interface Outgoing { from_address: string; to: string[]; cc?: string[]; subject: string; body: string }
+interface OutgoingMeta {
+  retention?: 'keep_short_summary' | 'keep_full_body' | 'dont_retain' | 'save_gmail_draft';
+  workspace?: string;
+  waiting_for_reply_days?: number;
+  due_at?: string;
+}
 /** Runs only after the named action's receipt confirms it (design §7: delete waits for the filing). */
 interface AfterAction { after_action_id?: string }
 export interface ActionParamsByType {
-  'mail.reply': MailRef & Outgoing;
-  'mail.new': Outgoing;
+  'mail.reply': MailRef & Outgoing & OutgoingMeta;
+  'mail.new': Outgoing & OutgoingMeta;
   'mail.forward': MailRef & Omit<Outgoing, 'subject'>;
   'mail.archive': MailRef;
   'mail.label_add': MailRef & { label: string };
@@ -57,7 +63,7 @@ export interface ActionParamsByType {
   'mail.mark_read': MailRef;
   'mail.mark_unread': MailRef;
   'mail.save_draft': { mail_id: string | null } & Outgoing;
-  'mail.trash': MailRef & AfterAction;
+  'mail.trash': MailRef & AfterAction & { erase_content?: boolean };
   /** One mail, always: delete forever is never batched (design §6). */
   'mail.delete_forever': MailRef & AfterAction;
   /** The hash covers exactly these mails, sorted; mail that arrives later is never swept in (226). */

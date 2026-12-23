@@ -10,8 +10,132 @@ import { runMigrations } from './migrate.js';
 import { ROLES, type RolePasswords } from './roles.js';
 import { createTenant, withTenant } from './tenant.js';
 
+import type { FacetDef, FacetType, Registry } from '../../../web/src/api/contract.js';
+
 const IDENT = /^[a-z_][a-z0-9_]*$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function coreMailFacet(
+  key: string,
+  label: string,
+  type: FacetType,
+  cardinality: 'one' | 'many' = 'one',
+): FacetDef {
+  return {
+    key,
+    label,
+    type,
+    cardinality,
+    required: false,
+    sensitivity: 'normal',
+    applies_to: ['mail'],
+    origin: 'core',
+    retired_at: null,
+    ...(type === 'multi_select' || type === 'select' ? { options: [] } : {}),
+  };
+}
+
+/**
+ * Initial canonical registry seeded during bootstrap, including core + GB8 V2-18..V2-22 mail facets.
+ */
+export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
+  kinds: [{ key: 'mail', label: 'Mail' }],
+  facets: [
+    coreMailFacet('workspace_tags', 'Workspaces', 'multi_select', 'many'),
+    coreMailFacet('workspaces', 'Canonical Workspaces', 'text', 'many'),
+    coreMailFacet('tags', 'Tags', 'text', 'many'),
+    coreMailFacet('record_kind', 'Record Kind', 'text'),
+    coreMailFacet('source_channel', 'Source Channel', 'text'),
+    coreMailFacet('source_date', 'Source Date', 'date'),
+    coreMailFacet('retention_mode', 'Retention Mode', 'text'),
+    coreMailFacet('retention_choice', 'Retention Choice', 'text'),
+    coreMailFacet('kept_summary', 'Kept Summary', 'text'),
+    coreMailFacet('waiting_on', 'Waiting On', 'text'),
+    coreMailFacet('due_at', 'Due At', 'datetime'),
+    coreMailFacet('completed_at', 'Completed At', 'datetime'),
+    // Personal UPI (V2-21)
+    coreMailFacet('upi_merchant', 'UPI Merchant', 'text'),
+    coreMailFacet('upi_amount_inr', 'UPI Amount (INR)', 'number'),
+    coreMailFacet('upi_direction', 'UPI Direction', 'text'),
+    coreMailFacet('upi_vpa', 'UPI VPA', 'text'),
+    coreMailFacet('upi_utr', 'UPI UTR', 'text'),
+    coreMailFacet('upi_category', 'UPI Category', 'text'),
+    coreMailFacet('upi_note', 'UPI Note', 'text'),
+    coreMailFacet('upi_display_label', 'UPI Display Label', 'text'),
+    // Bank Statement & Company NetBanking (V2-21)
+    coreMailFacet('bank_name', 'Bank Name', 'text'),
+    coreMailFacet('account_last4', 'Account Last 4', 'text'),
+    coreMailFacet('statement_period', 'Statement Period', 'text'),
+    coreMailFacet('opening_balance_inr', 'Opening Balance (INR)', 'number'),
+    coreMailFacet('closing_balance_inr', 'Closing Balance (INR)', 'number'),
+    coreMailFacet('has_pdf_attachment', 'Has PDF Attachment', 'bool'),
+    coreMailFacet('netbanking_rail', 'NetBanking Rail', 'text'),
+    coreMailFacet('netbanking_direction', 'NetBanking Direction', 'text'),
+    coreMailFacet('netbanking_amount_inr', 'NetBanking Amount (INR)', 'number'),
+    coreMailFacet('counterparty', 'Counterparty', 'text'),
+    coreMailFacet('reference_no', 'Reference Number', 'text'),
+    // Subscriptions (V2-21)
+    coreMailFacet('subscription_service', 'Subscription Service', 'text'),
+    coreMailFacet('subscription_status', 'Subscription Status', 'text'),
+    coreMailFacet('subscription_amount', 'Subscription Amount', 'number'),
+    coreMailFacet('subscription_currency', 'Subscription Currency', 'text'),
+    coreMailFacet('subscription_cadence', 'Subscription Cadence', 'text'),
+    coreMailFacet('next_renewal_date', 'Next Renewal Date', 'date'),
+    coreMailFacet('manage_link', 'Manage Link', 'url'),
+    // OTP & Security Alerts (V2-22)
+    coreMailFacet('security_alert_category', 'Security Alert Category', 'text'),
+    coreMailFacet('security_alert_label', 'Security Alert Label', 'text'),
+    coreMailFacet('security_severity', 'Security Severity', 'text'),
+    coreMailFacet('security_badge', 'Security Badge', 'text'),
+    coreMailFacet('batchable_with_otp', 'Batchable With OTP', 'bool'),
+    coreMailFacet('otp_digits_length', 'OTP Digits Length', 'number'),
+    coreMailFacet('otp_expires_minutes', 'OTP Expires Minutes', 'number'),
+    coreMailFacet('issuer', 'Issuer', 'text'),
+    // Action-Link Open Loops (V2-19)
+    coreMailFacet('loop_status', 'Open Loop Status', 'text'),
+    coreMailFacet('action_link_url', 'Action Link URL', 'url'),
+    coreMailFacet('action_link_domain', 'Action Link Domain', 'text'),
+    coreMailFacet('action_link_verified', 'Action Link Verified', 'bool'),
+    coreMailFacet('expected_merchant', 'Expected Merchant', 'text'),
+    coreMailFacet('expected_amount_inr', 'Expected Amount (INR)', 'number'),
+    coreMailFacet('reference_id', 'Reference ID', 'text'),
+    coreMailFacet('closed_by_receipt_id', 'Closed By Receipt ID', 'text'),
+  ],
+  packs: [],
+};
+
+/**
+ * Idempotently merges any missing default kinds/facets from DEFAULT_BOOTSTRAP_REGISTRY into an
+ * existing tenant registry. Strictly additive: never overwrites existing facets or owner-customized options.
+ */
+export function mergeDefaultRegistryFacets(existing: Registry): { registry: Registry; changed: boolean } {
+  const next: Registry = {
+    kinds: [...(existing.kinds ?? [])],
+    facets: [...(existing.facets ?? [])],
+    packs: [...(existing.packs ?? [])],
+  };
+  let changed = false;
+
+  const existingKinds = new Set(next.kinds.map((k) => k.key));
+  for (const kind of DEFAULT_BOOTSTRAP_REGISTRY.kinds) {
+    if (!existingKinds.has(kind.key)) {
+      next.kinds.push(kind);
+      existingKinds.add(kind.key);
+      changed = true;
+    }
+  }
+
+  const existingFacets = new Set(next.facets.map((f) => f.key));
+  for (const facet of DEFAULT_BOOTSTRAP_REGISTRY.facets) {
+    if (!existingFacets.has(facet.key)) {
+      next.facets.push(facet);
+      existingFacets.add(facet.key);
+      changed = true;
+    }
+  }
+
+  return { registry: next, changed };
+}
 
 function quoteLiteral(text: string): string {
   return `'${text.replaceAll("'", "''")}'`;
@@ -97,30 +221,28 @@ export async function bootstrapDatabase(env: NodeJS.ProcessEnv = process.env): P
       if (!exists) {
         await createTenant(migrator, tenantId, env.NAMBOX_TENANT_NAME?.trim() || 'Owner');
       }
-      // Ensure the tenant has an initial registry with the workspace_tags facet (preserving any existing registry).
-      const defaultRegistry = {
-        kinds: [],
-        facets: [
-          {
-            key: 'workspace_tags',
-            label: 'Workspaces',
-            type: 'multi_select',
-            cardinality: 'many',
-            required: false,
-            sensitivity: 'normal',
-            applies_to: ['mail'],
-            origin: 'core',
-            retired_at: null,
-            options: [],
-          },
-        ],
-        packs: [],
-      };
-      await withTenant(migrator, tenantId, (tx) => tx`
-        INSERT INTO registries (tenant_id, registry)
-        VALUES (${tenantId}, ${JSON.stringify(defaultRegistry)}::text::jsonb)
-        ON CONFLICT (tenant_id) DO NOTHING
-      `);
+      // Ensure the tenant has an initial registry with core + GB8 canonical mail facets,
+      // and idempotently merge any newly added default facets onto existing tenants without overwriting customizations.
+      await withTenant(migrator, tenantId, async (tx) => {
+        await tx`
+          INSERT INTO registries (tenant_id, registry)
+          VALUES (${tenantId}, ${JSON.stringify(DEFAULT_BOOTSTRAP_REGISTRY)}::text::jsonb)
+          ON CONFLICT (tenant_id) DO NOTHING
+        `;
+        const [existingRow] = await tx<{ registry: Registry }[]>`
+          SELECT registry FROM registries WHERE tenant_id = ${tenantId} FOR UPDATE
+        `;
+        if (existingRow) {
+          const merged = mergeDefaultRegistryFacets(existingRow.registry);
+          if (merged.changed) {
+            await tx`
+              UPDATE registries
+                 SET registry = ${JSON.stringify(merged.registry)}::text::jsonb
+               WHERE tenant_id = ${tenantId}
+            `;
+          }
+        }
+      });
     }
   } finally {
     await migrator.end({ timeout: 5 });

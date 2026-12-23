@@ -29,6 +29,7 @@ import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
+import { mountWorkflowRoutes, type WorkflowRouteDeps } from '../extractors/routes.js';
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
@@ -190,6 +191,8 @@ export interface ApiRouterDeps {
   filing?: FilingRouteDeps;
   /** Optional GB6 V2 router, 3-way study, and Workspace Context Cards dependencies. */
   routerV2?: RouterV2RouteDeps;
+  /** Optional GB8 daily workflows (extractors, ephemeral digest, open loops, compose) dependencies. */
+  workflows?: WorkflowRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -297,6 +300,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         if (session) {
           const put = sessionCache.setIfGeneration(token, session, gen);
           if (put === 'expired') {
+            workflowsDigestCache.flushAll();
             return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
           }
           if (put === 'stale_generation') {
@@ -306,10 +310,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
             session = await auth.verifySession(token);
             if (!session) {
               sessionCache.deleteByToken(token, { onlyIfPresent: true });
+              workflowsDigestCache.flushAll();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
             if (put2 !== 'stored') {
+              workflowsDigestCache.flushAll();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
           }
@@ -317,6 +323,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       if (!session) {
         sessionCache.deleteByToken(token, { onlyIfPresent: true });
+        workflowsDigestCache.flushAll();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -800,6 +807,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       await deps.auth.logout(token);
     } finally {
       sessionCache.deleteByToken(token);
+      workflowsDigestCache.flushAll();
       if (cachedSession) eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
@@ -845,10 +853,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const id = c.req.param('id');
     const key = idempotencyKey(c);
     if (deps.devices && await deps.devices.hasDevice(id)) {
-      return c.json(await deps.devices.revokeDevice(id, key));
+      const revokedDevice = await deps.devices.revokeDevice(id, key);
+      workflowsDigestCache.flushAll();
+      return c.json(revokedDevice);
     }
     const revoked = await deps.auth.revokeDevice(id, key);
     sessionCache.invalidateByPasskey(revoked.id);
+    workflowsDigestCache.flushAll();
     eventBus.disconnectByPasskey(revoked.id, deps.tenantId);
     return c.json(revoked);
   });
@@ -1058,6 +1069,23 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.filing,
   });
+
+  const workflowsDigestCache = mountWorkflowRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    onRecordProposalCreated: () => eventBus.publish('proposals.changed', undefined, deps.tenantId),
+    onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    ...deps.workflows,
+  });
+
+  eventBus.onInternal(
+    (ev) => {
+      if (ev.type === 'record.erased' && ev.record_id) {
+        workflowsDigestCache.flushRecord(deps.tenantId ?? 'default-tenant', ev.record_id);
+      }
+    },
+    ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),
+  );
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

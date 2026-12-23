@@ -9,6 +9,7 @@ import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
 import { assertPinnedModelVersion } from './ai/decision/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { HttpPresidio } from './ai/encode/index.js';
+import { createPresidioDeidentifier } from './ai/patient/index.js';
 import {
   AuditBlockLog,
   SerializedPresidioClient,
@@ -266,6 +267,15 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           return { dismissed: true, candidate_id: candidateId };
         },
         clearSpamCache: () => spamRescueCache.clear(),
+      };
+      const patientPresidioUrl = env.PRESIDIO_URL?.trim();
+      appOpts.patient = {
+        sql,
+        tenantId,
+        keyring,
+        ...(patientPresidioUrl
+          ? { deidentifier: createPresidioDeidentifier(new SerializedPresidioClient(new HttpPresidio(patientPresidioUrl))) }
+          : {}),
       };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 

@@ -22,8 +22,20 @@ const MONTHS: Readonly<Record<string, number>> = {
   dec: 11, december: 11,
 };
 
+function foldUnicodeDigits(text: string): string {
+  return text.replace(/\p{Nd}/gu, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0x30 && cp <= 0x39) return ch;
+    let start = cp;
+    while (start > 0 && /^\p{Nd}$/u.test(String.fromCodePoint(start - 1))) {
+      start -= 1;
+    }
+    return String((cp - start) % 10);
+  });
+}
+
 export function normalizeText(text: string): string {
-  return text.normalize('NFKC').replace(INVISIBLE_CHARS, '').replace(/\r\n?/g, '\n');
+  return foldUnicodeDigits(text.normalize('NFKC')).replace(INVISIBLE_CHARS, '').replace(/\r\n?/g, '\n');
 }
 
 export function addDetectedName(target: Set<string>, raw: string | undefined): void {
@@ -664,7 +676,16 @@ const RESIDUAL_STREET_RE = /\b\d{1,5}\s+[A-Za-z.\s]{2,25}\s+(?:Road|Rd|Street|St
 const RESIDUAL_PINCODE_RE = /\bpin\s*(?:code)?\s*[:\-]?\s*\d{6}\b/i;
 const RESIDUAL_EXACT_AGE_RE = /\b(?:dob|date\s+of\s+birth|born\s+(?:on|in\s+(?:19|20)\d{2}))\b|\b\d{1,3}\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|years?\s+of\s+age|yrs?\s+of\s+age|y\/o|yo|years?-old|yrs?-old)\b|\bi(?:\s+am|'m)\s+\d{1,3}\b/i;
 const RESIDUAL_LOCATION_RE = /\b(?:live|lives|living|reside|resides|residing|stay|staying|located|born|from)\s+(?:in|at|near)\s+[A-Z][A-Za-z.'-]{2,}\b/;
-const RESIDUAL_CASE_CODE_RE = /\b(?:case|patient|file|record|ref(?:erence)?|token|reg(?:istration)?|op|ip|uhid|mrn)\s*(?:code|id|no\.?|number|#)\s*(?:is|:|#|-)?\s*[A-Za-z0-9-]{3,}\b/i;
+const RESIDUAL_CASE_CODE_RE = /\b(?:case|patient|file|record|ref(?:erence)?|token|reg(?:istration)?|op|ip|uhid|mrn|study|subject|specimen|barcode)\s*(?:code|id|no\.?|number|#)\s*(?:is|:|#|-)?\s*[A-Za-z0-9/_-]{3,}\b/i;
+const RESIDUAL_HIPAA_FAX_RE = /\bfax\s*(?:no\.?|number|#|:|-)?\s*(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?){2,4}\d{2,4}\b/i;
+const RESIDUAL_HIPAA_SSN_RE = /\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b/;
+const RESIDUAL_HIPAA_HEALTH_PLAN_RE = /\b(?:policy|member|beneficiary|subscriber|insurance|tpa|health\s+plan)\s*(?:id|no\.?|number|#)\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9/-]{3,24}\b/i;
+const RESIDUAL_HIPAA_LICENSE_RE = /\b(?:licen[cs]e|certificate|mci|nmc|dea|driver'?s?\s+licen[cs]e)\s*(?:no\.?|number|id|#)\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9/-]{3,20}\b/i;
+const RESIDUAL_HIPAA_VEHICLE_RE = /\b(?:vin\s*[:#\-]?\s*[a-hj-npr-z0-9]{17}|[a-z]{2}[- ]?\d{2}[- ]?[a-z]{1,2}[- ]?\d{4})\b/i;
+const RESIDUAL_HIPAA_DEVICE_RE = /\b(?:udi|imei|device[\s_-]*id|serial[\s_-]*(?:no\.?|number)|implant[\s_-]*(?:id|serial))\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9()/-]{4,28}\b/i;
+const RESIDUAL_HIPAA_IP_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b|\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{1,4}\b|\b(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{0,4}(?::[0-9a-f]{1,4}){0,5}\b/i;
+const RESIDUAL_HIPAA_BIOMETRIC_RE = /\b(?:fingerprint|voiceprint|voice[\s_-]*print|iris[\s_-]*scan|retina[\s_-]*scan|biometric)\s*(?:id|hash|template|ref(?:erence)?|no\.?|#)?\s*[:#\-]?\s*[A-Za-z0-9_-]{4,32}\b/i;
+const RESIDUAL_HIPAA_PHOTO_RE = /\b(?:full[\s_-]*face[\s_-]*photo(?:graph)?|facial[\s_-]*photo|patient[\s_-]*photo|headshot|portrait)\b/i;
 const RESIDUAL_PROPER_NAME_PAIR_RE = /\b([A-Z][a-z]{1,20})\s+([A-Z][a-z]{1,20})\b/g;
 const SAFE_CAPITALIZED_WORDS = new Set([
   'a', 'an', 'the', 'my', 'our', 'his', 'her', 'their', 'this', 'that', 'these', 'those',
@@ -731,7 +752,8 @@ export function hasResidualIdentifiers(
     ? new RegExp(`(?<![A-Za-z0-9])(?:${[...detectedIds].map(escapeRegex).join('|')})(?![A-Za-z0-9])`, 'i')
     : null;
 
-  for (const s of sentences) {
+  for (const raw of sentences) {
+    const s = foldUnicodeDigits(raw.normalize('NFKC'));
     if (/^\s*>/.test(s)) return true;
     if (RESIDUAL_URL_RE.test(s)) return true;
     if (RESIDUAL_PLACEHOLDER_RE.test(s)) return true;
@@ -741,6 +763,15 @@ export function hasResidualIdentifiers(
     if (RESIDUAL_EXACT_AGE_RE.test(s)) return true;
     if (RESIDUAL_LOCATION_RE.test(s)) return true;
     if (RESIDUAL_CASE_CODE_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_FAX_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_SSN_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_HEALTH_PLAN_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_LICENSE_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_VEHICLE_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_DEVICE_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_IP_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_BIOMETRIC_RE.test(s)) return true;
+    if (RESIDUAL_HIPAA_PHOTO_RE.test(s)) return true;
     if (hasResidualProperName(s)) return true;
     if (combinedIdPattern && combinedIdPattern.test(s)) return true;
   }

@@ -1,0 +1,311 @@
+// @vitest-environment jsdom
+// GB4 (V2-36): Unit tests for the 5-Step Proposal Command Center pipeline.
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import type { FacetOption, RecordView } from '../../api/contract'
+import { ProposalCommandCenter } from './ProposalCommandCenter'
+
+afterEach(cleanup)
+
+const TAG_OPTIONS: FacetOption[] = [
+  { key: 'Personal', label: 'Personal', position: 0 },
+  { key: 'Company', label: 'Company', position: 1 },
+  { key: 'Clinic', label: 'Clinic', position: 2 },
+]
+
+function makeSyntheticMail(overrides: Partial<RecordView['current']['fields']> = {}): RecordView {
+  return {
+    id: 'mail-gb4-1',
+    kind: 'mail',
+    current: {
+      id: 'ver-gb4-1',
+      record_id: 'mail-gb4-1',
+      seq: 1,
+      parent_version_id: null,
+      fields: {
+        title: 'CoastalBank Statement & Attachment',
+        sender: 'billing@example.test',
+        workspace_tags: ['Company'],
+        attachments: [
+          { name: '2026-11-01 CoastalBank Statement.pdf', mime: 'application/pdf', size_bytes: 48200, password_protected: true },
+          { name: 'payroll_macro.xlsm', mime: 'application/vnd.ms-excel.sheet.macroEnabled.12', size_bytes: 18400 },
+          { name: 'installer.exe', mime: 'application/x-msdownload', size_bytes: 92000 },
+          { name: 'sig-logo.png', mime: 'image/png', size_bytes: 4200, inline: true },
+        ],
+        ...overrides,
+      },
+      body: 'Synthetic monthly bank statement attached.',
+      trashed: false,
+      content_hash: 'hash-gb4-1',
+      created_at: '2026-12-23T09:00:00Z',
+      created_by: 'owner',
+      source: 'create',
+    },
+  }
+}
+
+describe('ProposalCommandCenter (V2-36)', () => {
+  it('renders 1->5 dashed pipeline, quarantines .exe/.xlsm, uses "Don\'t save" (never "delete attachment"), and collapses Steps 2-4 on Ignore', () => {
+    const onIgnoreAndBin = vi.fn()
+    const onCommit = vi.fn()
+    const onDeleteForever = vi.fn()
+
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        trustedSender
+        onIgnoreAndBin={onIgnoreAndBin}
+        onCommit={onCommit}
+        onDeleteForever={onDeleteForever}
+      />,
+    )
+
+    // All 5 steps visible by default
+    expect(screen.getByTestId('pipeline-step-1')).toBeTruthy()
+    expect(screen.getByTestId('pipeline-step-2')).toBeTruthy()
+    expect(screen.getByTestId('pipeline-step-3')).toBeTruthy()
+    expect(screen.getByTestId('pipeline-step-4')).toBeTruthy()
+    expect(screen.getByTestId('pipeline-step-5')).toBeTruthy()
+
+    // Quarantine lock badges on .xlsm and .exe; Save/Digest disabled on quarantined files
+    expect(screen.getByTestId('att-quarantine-payroll_macro.xlsm')).toBeTruthy()
+    expect(screen.getByTestId('att-quarantine-installer.exe')).toBeTruthy()
+    const exeGroup = screen.getByRole('group', { name: 'Action for installer.exe' })
+    expect((within(exeGroup).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(exeGroup).getByRole('button', { name: 'Digest' }) as HTMLButtonElement).disabled).toBe(true)
+
+    // Zero "delete attachment" text anywhere; "Don't save" is present
+    expect(screen.queryByText(/delete attachment/i)).toBeNull()
+    expect(within(exeGroup).getByRole('button', { name: "Don't save" })).toBeTruthy()
+
+    // Conditional filing target & password PDF box visible when PDF is saved + password_protected
+    expect(screen.getByTestId('filing-target-box')).toBeTruthy()
+    expect(screen.getByTestId('pdf-password-box')).toBeTruthy()
+
+    // Separated NamBox vs Gmail zones in Step 3
+    expect(screen.getByTestId('step-3-nambox')).toBeTruthy()
+    expect(screen.getByTestId('step-3-gmail')).toBeTruthy()
+
+    // Step 1 Ignore auto-collapses Steps 2-4
+    fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
+    expect(screen.getByTestId('steps-2-4-collapsed')).toBeTruthy()
+    expect(screen.queryByTestId('pipeline-step-2')).toBeNull()
+    expect(screen.queryByTestId('pipeline-step-3')).toBeNull()
+    expect(screen.queryByTestId('pipeline-step-4')).toBeNull()
+    // Trusted-sender warning appears when Ignore switches disposition to Bin
+    expect(screen.getByTestId('trusted-sender-warning')).toBeTruthy()
+  })
+
+  it('AI Instruction returns revised draft only (never auto-executes) and Hazel preview updates live', async () => {
+    const onCommit = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('hazel-rule-preview').textContent).toContain('Next time mail from billing@example.test arrives')
+
+    fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Mark urgent and keep in inbox' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
+
+    expect(await screen.findByTestId('ai-draft-notice')).toBeTruthy()
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(screen.getByRole('radio', { name: 'Urgent' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('requires explicit single-item confirmation modal for Delete forever… under split button menu', () => {
+    const onDeleteForever = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={onDeleteForever}
+      />,
+    )
+
+    // Delete forever is never a top-level 1-click button
+    expect(screen.queryByTestId('delete-forever-modal')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('do-it-menu-btn'))
+    fireEvent.click(screen.getByTestId('delete-forever-menu-item'))
+    expect(screen.getByTestId('delete-forever-modal')).toBeTruthy()
+    expect(onDeleteForever).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByTestId('confirm-delete-forever-btn'))
+    expect(onDeleteForever).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not auto-commit on mount when commitTrigger > 0, and commits once when incremented (Critical #4)', () => {
+    const onCommit = vi.fn()
+    const mail = makeSyntheticMail()
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        commitTrigger={1}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(onCommit).not.toHaveBeenCalled()
+
+    rerender(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        commitTrigger={2}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(onCommit).toHaveBeenCalledTimes(1)
+  })
+
+  it('disables Rename on quarantined files and normalizes Unicode/trailing-dot quarantine filenames (Minor #8)', () => {
+    const mail = makeSyntheticMail({
+      attachments: [
+        { name: 'tricky\u200b.EXE...', mime: 'application/octet-stream', size_bytes: 1024 },
+      ],
+    })
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    const group = screen.getByRole('group', { name: /Action for tricky/i })
+    expect((within(group).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(group).getByRole('button', { name: 'Digest' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(group).getByRole('button', { name: 'Rename' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(group).getByRole('button', { name: "Don't save" }) as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('resets revisingAi on mail switch and ignores stale AI revision from previous mail (Major #3)', async () => {
+    const deferred: { resolve?: (patch: { priority: 'urgent' }) => void } = {}
+    const onRevise = vi.fn(
+      () => new Promise<{ priority: 'urgent' }>((resolve) => {
+        deferred.resolve = resolve
+      }),
+    )
+
+    const mailA = makeSyntheticMail()
+    const mailB: RecordView = {
+      ...makeSyntheticMail({ title: 'Second Synthetic Mail' }),
+      id: 'mail-gb4-2',
+    }
+
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mailA}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+        onReviseDraftWithAi={onRevise}
+      />,
+    )
+
+    fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Make urgent' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
+    expect(screen.getByRole('button', { name: 'Revising…' })).toBeTruthy()
+
+    // Switch to Mail B while Mail A's AI request is still pending
+    rerender(
+      <ProposalCommandCenter
+        mail={mailB}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+        onReviseDraftWithAi={onRevise}
+      />,
+    )
+
+    // Button is no longer stuck on "Revising…" and enables once Mail B has instruction text
+    expect(screen.queryByRole('button', { name: 'Revising…' })).toBeNull()
+    fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Keep normal' } })
+    const reviseBtnB = screen.getByRole('button', { name: 'Revise draft' }) as HTMLButtonElement
+    expect(reviseBtnB.disabled).toBe(false)
+
+    // Late resolution from Mail A must NOT overwrite Mail B's priority
+    deferred.resolve?.({ priority: 'urgent' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(screen.getByRole('radio', { name: 'Normal' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('radio', { name: 'Urgent' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('rejects negated local instructions such as "don\'t mark urgent", "do not set urgent", and "not urgent" (Minor #4)', async () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    for (const phrase of ["don't mark urgent", 'do not set urgent', 'not urgent', 'combine these']) {
+      fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: phrase } })
+      fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
+      expect((await screen.findByTestId('ai-draft-notice')).textContent).toContain('No draft changes matched')
+      expect(screen.getByRole('radio', { name: 'Urgent' }).getAttribute('aria-checked')).toBe('false')
+      expect(screen.getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('false')
+    }
+  })
+
+  it('locks Step 5A disposition to Bin (disabling Keep and Archive) when retention is Ignore (CWE-212)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
+    const keepBtn = screen.getByRole('radio', { name: 'Keep' }) as HTMLButtonElement
+    const archiveBtn = screen.getByRole('radio', { name: 'Archive' }) as HTMLButtonElement
+    const binBtn = screen.getByRole('radio', { name: 'Bin' }) as HTMLButtonElement
+    expect(keepBtn.disabled).toBe(true)
+    expect(archiveBtn.disabled).toBe(true)
+    expect(binBtn.disabled).toBe(false)
+    expect(binBtn.getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('disables Reply/All and Draft follow-ups and hides reply micro-form on Patient / Classified mail (CWE-312)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified={true}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const replyBtn = screen.getByTestId('followup-reply_all') as HTMLButtonElement
+    const draftBtn = screen.getByTestId('followup-draft') as HTMLButtonElement
+    expect(replyBtn.disabled).toBe(true)
+    expect(draftBtn.disabled).toBe(true)
+    expect(screen.queryByTestId('microform-reply')).toBeNull()
+  })
+})

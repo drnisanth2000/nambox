@@ -75,6 +75,7 @@ interface ExistingMail {
   body: string;
   attachments: Attachment[];
   trashed: boolean;
+  isEncryptedPhi: boolean;
 }
 
 export class MailImporter {
@@ -203,6 +204,7 @@ export class MailImporter {
         if (
           !held
           && !storedHeld
+          && !existing.isEncryptedPhi
           && sameGmailMessage
           && (
             prev!.folder !== at.folder
@@ -263,8 +265,20 @@ export class MailImporter {
       body: string;
       attachments: Attachment[];
       trashed: boolean;
+      sensitivity: string;
+      has_fields_enc: boolean;
+      has_body_enc: boolean;
     }[]>`
-      SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments, v.trashed
+      SELECT
+        r.id AS record_id,
+        v.id AS version_id,
+        v.fields,
+        v.body,
+        v.attachments,
+        v.trashed,
+        v.sensitivity,
+        (v.fields_enc IS NOT NULL) AS has_fields_enc,
+        (v.body_enc IS NOT NULL) AS has_body_enc
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.kind = 'mail' AND v.fields->'gmail'->>'message_key' = ${messageKey}
       LIMIT 1`;
@@ -276,6 +290,11 @@ export class MailImporter {
       body: row.body,
       attachments: row.attachments,
       trashed: row.trashed,
+      isEncryptedPhi: row.sensitivity === 'phi'
+        || row.sensitivity === 'vault'
+        || row.has_fields_enc
+        || row.has_body_enc
+        || row.fields.sensitivity === 'phi',
     };
   }
 

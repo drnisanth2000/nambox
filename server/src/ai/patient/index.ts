@@ -21,3 +21,17 @@ export {
   type PatientQuestionResult,
   type PatientRecordFields,
 } from './types.js';
+export {
+  createPresidioDeidentifier,
+  decryptPhiFromDb,
+  encryptPhiForDb,
+  ownerViewToPatientMailInput,
+  readOwnerPatientViewInDb,
+  togglePatientInDb,
+  validateSingleItemDeleteForever,
+  type EncryptedFieldsEnvelope,
+  type OwnerPatientView,
+  type OwnerPhiPlaintext,
+  type PatientToggleRequest,
+} from './toggle.js';
+export { mountPatientRoutes, type PatientRouteDeps } from './routes.js';

@@ -1,12 +1,14 @@
-// GB9 (V2-09, V2-33): Editable Outbox Action History Ledger.
+// GB9 (V2-09, V2-33): Editable Outbox Action History Ledger & §11 Approval Queue.
 // 3 tabs: Scheduled | Running / Queue | Done / History.
-// Expanding a row lets the owner:
-//  1) Edit kept summary/notes (writes a new immutable §11 record_versions version)
-//  2) Tweak/pause learned future rules (wired to editRule)
-//  3) Trigger reversible undo/restore (creates an approval-gated §11 action proposal;
-//     NEVER executes an unapproved external mutation and NEVER claims "Restored" when only proposed).
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import type { ActionParamsByType, ActionType, FirstReleaseActionType, Rule } from '../../api/contract'
+// - Scheduled tab holds §11 hash-bound Approve / Refuse controls for BOTH pending action
+//   proposals (respecting kill switch) AND pending record proposals (e.g. UPI notes, extracted fields).
+// - Expanding a row lets the owner:
+//   1) Edit kept summary/notes (writes a new immutable §11 record_versions version)
+//   2) Tweak/pause learned future rules (wired to editRule)
+//   3) Trigger reversible undo/restore (creates an approval-gated §11 action proposal;
+//      NEVER executes an unapproved external mutation and NEVER claims "Restored" when only proposed).
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import type { ActionParamsByType, ActionType, FirstReleaseActionType, Proposal, Rule } from '../../api/contract'
 import {
   createHttpViewsApi,
   createIntentIdempotencyKey,
@@ -190,7 +192,7 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
         actionType: 'mail.untrash_batch',
         params: { mail_ids: [mailId], undoes_action_id: action.id },
         label: 'Propose Restore from Trash',
-        rationale: `Undo move to Trash (${action.id})`,
+        rationale: 'Undo move to Trash',
       }
     case 'mail.trash_batch': {
       const mailIds = strList(p.mail_ids)
@@ -199,7 +201,7 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
         actionType: 'mail.untrash_batch',
         params: { mail_ids: mailIds, undoes_action_id: action.id },
         label: 'Propose Restore Batch',
-        rationale: `Undo batch move to Trash (${action.id})`,
+        rationale: 'Undo batch move to Trash',
       }
     }
     case 'mail.label_add': {
@@ -273,7 +275,14 @@ export function Outbox({
   const [ledger, setLedger] = useState<OutboxViewResponse | null>(null)
   const [ledgerStatus, setLedgerStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [ledgerError, setLedgerError] = useState<string | null>(null)
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
+
+  const [pendingProposals, setPendingProposals] = useState<Proposal[]>([])
+  const [proposalsError, setProposalsError] = useState<string | null>(null)
+
+  const outboxReqRef = useRef(0)
+  const proposalsReqRef = useRef(0)
 
   const killSwitch = useApiData((a) => a.getKillSwitch(), [refreshTick, writes])
   const rulesState = useApiData((a) => a.listRules(), [refreshTick, writes])
@@ -283,27 +292,51 @@ export function Outbox({
   }, [initialTab])
 
   const loadOutbox = useCallback(async () => {
+    const reqId = ++outboxReqRef.current
     setLedgerStatus('loading')
     setLedgerError(null)
+    setLoadMoreError(null)
     try {
       const data = await viewsApi.getOutbox({ tab: activeTab })
+      if (reqId !== outboxReqRef.current) return
       setLedger(data)
       setLedgerStatus('ready')
     } catch (err) {
+      if (reqId !== outboxReqRef.current) return
       setLedgerError(err instanceof Error ? err.message : 'Could not load the outbox and receipts.')
       setLedgerStatus('error')
     }
   }, [activeTab, viewsApi])
 
+  const loadPendingProposals = useCallback(async () => {
+    const reqId = ++proposalsReqRef.current
+    setProposalsError(null)
+    try {
+      const items = await api.listProposals({ include: 'waiting' })
+      if (reqId !== proposalsReqRef.current) return
+      setPendingProposals(items.filter((p) => p.state === 'pending'))
+    } catch (err) {
+      if (reqId !== proposalsReqRef.current) return
+      setProposalsError(err instanceof Error ? err.message : 'Could not load pending record proposals.')
+    }
+  }, [api])
+
   useEffect(() => {
     void loadOutbox()
   }, [loadOutbox, refreshTick, writes])
 
+  useEffect(() => {
+    void loadPendingProposals()
+  }, [loadPendingProposals, refreshTick, writes])
+
   const handleLoadMore = useCallback(async () => {
     if (!ledger?.next_cursor) return
+    const reqId = ++outboxReqRef.current
     setLoadingMore(true)
+    setLoadMoreError(null)
     try {
       const next = await viewsApi.getOutbox({ tab: activeTab, cursor: ledger.next_cursor })
+      if (reqId !== outboxReqRef.current) return
       setLedger((prev) => {
         if (!prev) return next
         const seen = new Set(prev.items.map((i) => i.id))
@@ -313,9 +346,12 @@ export function Outbox({
         }
       })
     } catch (err) {
-      setLedgerError(err instanceof Error ? err.message : 'Could not load more outbox items.')
+      if (reqId !== outboxReqRef.current) return
+      setLoadMoreError(err instanceof Error ? err.message : 'Could not load more outbox items.')
     } finally {
-      setLoadingMore(false)
+      if (reqId === outboxReqRef.current) {
+        setLoadingMore(false)
+      }
     }
   }, [activeTab, ledger, viewsApi])
 
@@ -325,12 +361,13 @@ export function Outbox({
 
   const refreshAll = useCallback(async () => {
     cache.invalidate('mybox:everything')
-    await loadOutbox()
+    await Promise.all([loadOutbox(), loadPendingProposals()])
     rulesState.reload()
-  }, [cache, loadOutbox, rulesState])
+  }, [cache, loadOutbox, loadPendingProposals, rulesState])
 
   const killSwitchOn = killSwitch.data?.on === true
   const counts = ledger?.counts ?? { scheduled: 0, queue: 0, done: 0, total: 0 }
+  const scheduledTotal = counts.scheduled + pendingProposals.length
   const rawItems = ledger?.items ?? []
   const shown =
     activeTab === 'done'
@@ -348,7 +385,7 @@ export function Outbox({
       <ScreenHeader
         eyebrow="OUTBOX"
         title="Outbox"
-        right={<span className={css.pill}>Action History &amp; Learning Ledger · Nothing leaves without you</span>}
+        right={<span className={css.pill}>Action History &amp; Approvals · Nothing leaves without you</span>}
       />
 
       <div className={css.tabBar}>
@@ -360,7 +397,7 @@ export function Outbox({
             className={css.tab}
             onClick={() => setActiveTab('scheduled')}
           >
-            Scheduled · {counts.scheduled}
+            Scheduled · {scheduledTotal}
           </button>
           <button
             type="button"
@@ -421,7 +458,37 @@ export function Outbox({
         </div>
       ) : null}
 
-      {ledgerStatus === 'ready' && shown.length === 0 ? (
+      {loadMoreError ? (
+        <div role="alert" className={css.errorBox} data-testid="outbox-load-more-error">
+          <span>{loadMoreError}</span>
+          <button type="button" className={css.btn} onClick={() => void handleLoadMore()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {activeTab === 'scheduled' && proposalsError ? (
+        <div role="alert" className={css.errorBox} data-testid="outbox-proposals-error">
+          <span>{proposalsError}</span>
+          <button type="button" className={css.btn} onClick={() => void loadPendingProposals()}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {activeTab === 'scheduled' && pendingProposals.length > 0 ? (
+        <section aria-label="Pending record proposals" className={css.list} data-testid="outbox-pending-proposals">
+          {pendingProposals.map((proposal) => (
+            <PendingRecordProposalCard
+              key={proposal.id}
+              proposal={proposal}
+              onDecided={refreshAll}
+            />
+          ))}
+        </section>
+      ) : null}
+
+      {ledgerStatus === 'ready' && shown.length === 0 && (activeTab !== 'scheduled' || pendingProposals.length === 0) ? (
         <p className={css.note}>Nothing in this view yet.</p>
       ) : null}
 
@@ -452,6 +519,114 @@ export function Outbox({
         </div>
       ) : null}
     </div>
+  )
+}
+
+function PendingRecordProposalCard({
+  proposal,
+  onDecided,
+}: {
+  proposal: Proposal
+  onDecided: () => Promise<void>
+}) {
+  const api = useApi()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const hashes = proposal.items.map((i) => i.content_hash)
+
+  const handleApprove = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await api.approveProposal(
+        proposal.id,
+        hashes,
+        createIntentIdempotencyKey(`outbox-approve-proposal-${proposal.id}`),
+      )
+      await onDecided()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not approve record proposal.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleRefuse = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await api.refuseProposal(
+        proposal.id,
+        'not_wanted',
+        '',
+        createIntentIdempotencyKey(`outbox-refuse-proposal-${proposal.id}`),
+      )
+      await onDecided()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not refuse record proposal.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <article className={css.card} data-testid={`outbox-proposal-${proposal.id}`}>
+      <div className={css.cardHead}>
+        <div className={css.cardTitleGroup}>
+          <div className={css.eyebrow}>
+            RECORD PROPOSAL · {proposal.origin === 'rule' ? 'From a rule' : proposal.origin === 'agent' ? 'From the AI' : proposal.origin}
+          </div>
+          <h2 className={css.cardTitle}>
+            {proposal.rationale || `Update ${proposal.items.length} ${proposal.items.length === 1 ? 'record' : 'records'}`}
+          </h2>
+        </div>
+        <span className={`${css.badge} ${css.badgeWarn}`}>Awaiting approval</span>
+      </div>
+
+      <div className={css.cardBody}>
+        <dl className={css.rows}>
+          <dt>Created</dt>
+          <dd>{formatWhen(proposal.created_at)}</dd>
+          <dt>Items</dt>
+          <dd>
+            {proposal.items.map((item) => {
+              const fields = item.changes.map((c) => c.facet).join(', ')
+              return `${item.kind}${fields ? ` (${fields})` : ''}`
+            }).join(' · ')}
+          </dd>
+          <dt>Bound to</dt>
+          <dd className={css.mono}>{hashes[0] ?? ''}</dd>
+        </dl>
+
+        {error ? (
+          <div role="alert" className={css.failureBox}>
+            {error}
+          </div>
+        ) : null}
+
+        <div className={css.headActions}>
+          <button
+            type="button"
+            className={`${css.btn} ${css.btnPrimary}`}
+            disabled={busy}
+            data-testid={`outbox-approve-proposal-${proposal.id}`}
+            onClick={() => void handleApprove()}
+          >
+            {busy ? 'Working…' : 'Approve'}
+          </button>
+          <button
+            type="button"
+            className={css.btn}
+            disabled={busy}
+            data-testid={`outbox-refuse-proposal-${proposal.id}`}
+            onClick={() => void handleRefuse()}
+          >
+            Refuse
+          </button>
+        </div>
+      </div>
+    </article>
   )
 }
 
@@ -525,6 +700,44 @@ function OutboxRowCard({
           : 'HISTORY RECEIPT'
 
   const when = action.decided_at ?? action.created_at
+
+  const handleApproveAction = async () => {
+    if (killSwitchOn) return
+    setBusy(true)
+    setRowError(null)
+    setRowNotice(null)
+    try {
+      await api.approveAction(
+        action.id,
+        action.action_hash,
+        createIntentIdempotencyKey(`outbox-approve-action-${action.id}`),
+      )
+      await onMutated()
+    } catch (err) {
+      setRowError(err instanceof Error ? err.message : 'Could not approve action.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleRefuseAction = async () => {
+    setBusy(true)
+    setRowError(null)
+    setRowNotice(null)
+    try {
+      await api.refuseAction(
+        action.id,
+        'not_wanted',
+        '',
+        createIntentIdempotencyKey(`outbox-refuse-action-${action.id}`),
+      )
+      await onMutated()
+    } catch (err) {
+      setRowError(err instanceof Error ? err.message : 'Could not refuse action.')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const handleSaveSummary = async (e: FormEvent) => {
     e.preventDefault()
@@ -700,6 +913,30 @@ function OutboxRowCard({
         {rowNotice ? (
           <div role="status" className={css.statusBox} data-testid={`outbox-notice-${action.id}`}>
             {rowNotice}
+          </div>
+        ) : null}
+
+        {action.state === 'pending' ? (
+          <div className={css.headActions} data-testid={`outbox-decision-bar-${action.id}`}>
+            <button
+              type="button"
+              className={`${css.btn} ${css.btnPrimary}`}
+              disabled={busy || killSwitchOn}
+              title={killSwitchOn ? 'Kill switch is on — outside actions are paused' : undefined}
+              data-testid={`outbox-approve-action-${action.id}`}
+              onClick={() => void handleApproveAction()}
+            >
+              {killSwitchOn ? 'Approve (kill switch on)' : busy ? 'Approving…' : 'Approve'}
+            </button>
+            <button
+              type="button"
+              className={css.btn}
+              disabled={busy}
+              data-testid={`outbox-refuse-action-${action.id}`}
+              onClick={() => void handleRefuseAction()}
+            >
+              Refuse
+            </button>
           </div>
         ) : null}
 

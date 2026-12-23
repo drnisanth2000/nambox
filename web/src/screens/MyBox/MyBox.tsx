@@ -2,7 +2,7 @@
 // Powered strictly by the 4 canonical read-only SQL VIEWs via /api/v1/views/lifemap and
 // /api/v1/views/lifemap/history (zero duplicate tables), with GB8 UPI Needs-a-Note queue
 // and vanish-to-History lifecycle.
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { RecordView } from '../../api/contract'
 import { loadAllKindRecords, type WorkspaceOption } from '../../api/mailV2'
 import {
@@ -44,9 +44,16 @@ function formatShortDate(iso: string | null): string {
   return d.toISOString().slice(0, 10)
 }
 
-function recordDisplayTitle(row: RecordView): string {
+function isHeldRecord(row: RecordView): boolean {
   const f = row.current.fields
-  if (typeof f.held === 'string' && f.held.trim()) return 'Held: possible patient mail'
+  if (typeof f.held === 'string' && f.held.trim()) return true
+  const sens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''
+  return sens === 'phi' || sens === 'vault'
+}
+
+function recordDisplayTitle(row: RecordView): string {
+  if (isHeldRecord(row)) return 'Held: possible patient mail'
+  const f = row.current.fields
   for (const key of ['title', 'subject', 'upi_display_label', 'subscription_service', 'expected_merchant']) {
     const val = f[key]
     if (typeof val === 'string' && val.trim()) return val.trim()
@@ -55,21 +62,14 @@ function recordDisplayTitle(row: RecordView): string {
 }
 
 function recordDisplaySummary(row: RecordView): string | null {
+  if (isHeldRecord(row)) return null
   const f = row.current.fields
-  if (typeof f.held === 'string' && f.held.trim()) return null
   for (const key of ['kept_summary', 'upi_note', 'summary', 'next_step']) {
     const val = f[key]
     if (typeof val === 'string' && val.trim()) return val.trim()
   }
   if (row.current.body.trim()) return row.current.body.trim().slice(0, 180)
   return null
-}
-
-function isHeldRecord(row: RecordView): boolean {
-  const f = row.current.fields
-  if (typeof f.held === 'string' && f.held.trim()) return true
-  const sens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''
-  return sens === 'phi' || sens === 'vault'
 }
 
 const DEFAULT_NOW = () => new Date()
@@ -111,22 +111,29 @@ export function MyBox({
   const [editDraft, setEditDraft] = useState<string>('')
   const [loadingMoreSection, setLoadingMoreSection] = useState<string | null>(null)
 
+  const lifeMapReqRef = useRef(0)
+  const historyReqRef = useRef(0)
+
   const loadLifeMap = useCallback(async () => {
+    const reqId = ++lifeMapReqRef.current
     setLifeMapStatus('loading')
     setLifeMapError(null)
     try {
       const data = await viewsApi.getLifeMap({
         ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
       })
+      if (reqId !== lifeMapReqRef.current) return
       setLifeMap(data)
       setLifeMapStatus('ready')
     } catch (err) {
+      if (reqId !== lifeMapReqRef.current) return
       setLifeMapError(err instanceof Error ? err.message : 'Could not load LifeMap views.')
       setLifeMapStatus('error')
     }
   }, [selectedWorkspace, viewsApi])
 
   const loadHistory = useCallback(async () => {
+    const reqId = ++historyReqRef.current
     setHistoryStatus('loading')
     setHistoryError(null)
     try {
@@ -134,9 +141,11 @@ export function MyBox({
         ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
         ...(historyQuery.trim() ? { q: historyQuery.trim() } : {}),
       })
+      if (reqId !== historyReqRef.current) return
       setHistory(data)
       setHistoryStatus('ready')
     } catch (err) {
+      if (reqId !== historyReqRef.current) return
       setHistoryError(err instanceof Error ? err.message : 'Could not load completed history.')
       setHistoryStatus('error')
     }
@@ -167,6 +176,7 @@ export function MyBox({
       if (!lifeMap) return
       const cursor = lifeMap[section].next_cursor
       if (!cursor) return
+      const reqId = ++lifeMapReqRef.current
       setLoadingMoreSection(section)
       setActionError(null)
       try {
@@ -175,6 +185,7 @@ export function MyBox({
           ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
           [cursorKey]: cursor,
         })
+        if (reqId !== lifeMapReqRef.current) return
         setLifeMap((prev) => {
           if (!prev) return next
           const seen = new Set(prev[section].items.map((i) => i.id))
@@ -189,9 +200,12 @@ export function MyBox({
           }
         })
       } catch (err) {
+        if (reqId !== lifeMapReqRef.current) return
         setActionError(err instanceof Error ? err.message : 'Could not load more items.')
       } finally {
-        setLoadingMoreSection(null)
+        if (reqId === lifeMapReqRef.current) {
+          setLoadingMoreSection(null)
+        }
       }
     },
     [lifeMap, selectedWorkspace, viewsApi],
@@ -199,6 +213,7 @@ export function MyBox({
 
   const handleLoadMoreHistory = useCallback(async () => {
     if (!history?.next_cursor) return
+    const reqId = ++historyReqRef.current
     setLoadingMoreSection('history')
     setActionError(null)
     try {
@@ -207,6 +222,7 @@ export function MyBox({
         ...(historyQuery.trim() ? { q: historyQuery.trim() } : {}),
         cursor: history.next_cursor,
       })
+      if (reqId !== historyReqRef.current) return
       setHistory((prev) => {
         if (!prev) return next
         const seen = new Set(prev.items.map((i) => i.id))
@@ -217,9 +233,12 @@ export function MyBox({
         }
       })
     } catch (err) {
+      if (reqId !== historyReqRef.current) return
       setActionError(err instanceof Error ? err.message : 'Could not load more history.')
     } finally {
-      setLoadingMoreSection(null)
+      if (reqId === historyReqRef.current) {
+        setLoadingMoreSection(null)
+      }
     }
   }, [history, historyQuery, selectedWorkspace, viewsApi])
 
@@ -501,7 +520,9 @@ export function MyBox({
               <span className={css.kpiLabel}>Money &amp; UPI</span>
               <span className={css.kpiValue}>{lifeMap ? formatInr(lifeMap.money.kpi.total_amount_inr) : '—'}</span>
               <span className={css.kpiSub}>
-                {lifeMap ? `${lifeMap.money.kpi.total_count} items` : 'Loading…'}
+                {lifeMap
+                  ? `${lifeMap.money.kpi.total_count} items`
+                  : lifeMapStatus === 'error' ? 'Unavailable' : 'Loading…'}
                 {lifeMap && lifeMap.money.kpi.needs_note_count > 0
                   ? ` · ${lifeMap.money.kpi.needs_note_count} need a note`
                   : ''}
@@ -514,7 +535,7 @@ export function MyBox({
               <span className={css.kpiSub}>
                 {lifeMap
                   ? `${lifeMap.subscriptions.kpi.upcoming_renewals_count} renewing soon · ${formatInr(lifeMap.subscriptions.kpi.monthly_total_inr)}`
-                  : 'Loading…'}
+                  : lifeMapStatus === 'error' ? 'Unavailable' : 'Loading…'}
               </span>
             </div>
 
@@ -522,7 +543,9 @@ export function MyBox({
               <span className={css.kpiLabel}>Open Loops &amp; Waiting-On</span>
               <span className={css.kpiValue}>{lifeMap ? lifeMap.open_loops.kpi.open_count : '—'}</span>
               <span className={`${css.kpiSub} ${lifeMap && lifeMap.open_loops.kpi.overdue_count > 0 ? css.kpiWarn : ''}`}>
-                {lifeMap ? `${lifeMap.open_loops.kpi.overdue_count} overdue` : 'Loading…'}
+                {lifeMap
+                  ? `${lifeMap.open_loops.kpi.overdue_count} overdue`
+                  : lifeMapStatus === 'error' ? 'Unavailable' : 'Loading…'}
               </span>
             </div>
 
@@ -530,7 +553,9 @@ export function MyBox({
               <span className={css.kpiLabel}>Orders, Deals &amp; Travel</span>
               <span className={css.kpiValue}>{lifeMap ? lifeMap.deals.kpi.active_count : '—'}</span>
               <span className={css.kpiSub}>
-                {lifeMap ? `${formatInr(lifeMap.deals.kpi.total_value_inr)} active value` : 'Loading…'}
+                {lifeMap
+                  ? `${formatInr(lifeMap.deals.kpi.total_value_inr)} active value`
+                  : lifeMapStatus === 'error' ? 'Unavailable' : 'Loading…'}
               </span>
             </div>
           </div>

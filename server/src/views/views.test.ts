@@ -391,4 +391,96 @@ describe('GB9 ViewsService & /api/v1/views/* over canonical SQL VIEWs', () => {
       expect(badCookie.status).toBe(401);
     }
   });
+
+  it('rejects non-ISO-8601 cursor timestamps with 422 and preserves microsecond precision across keyset pages', async () => {
+    const viewsService = new ViewsService({ sql: appSql, tenantId: TENANT_A, clock: { now: () => FIXED_NOW } });
+    const app = createApp({ views: { service: viewsService }, secureCookies: false });
+
+    // #5: Non-ISO-8601 cursor timestamps that JS Date.parse() accepts must return 422 (never 500).
+    for (const badTs of ['foo 2026-01-01', '2026', 'Dec 23, 2026']) {
+      const badDesc = Buffer.from(
+        JSON.stringify({ t: badTs, id: '0190f000-0000-7000-8000-00000000aaaa' }),
+        'utf8',
+      ).toString('base64url');
+      const res1 = await app.request(`http://localhost/api/v1/views/outbox?cursor=${encodeURIComponent(badDesc)}`);
+      expect(res1.status).toBe(422);
+      const res2 = await app.request(`http://localhost/api/v1/views/lifemap/history?cursor=${encodeURIComponent(badDesc)}`);
+      expect(res2.status).toBe(422);
+
+      const badDue = Buffer.from(
+        JSON.stringify({ d: badTs, v: '2026-12-23T12:00:00.000000Z', id: '0190f000-0000-7000-8000-00000000aaaa' }),
+        'utf8',
+      ).toString('base64url');
+      const res3 = await app.request(`http://localhost/api/v1/views/lifemap?open_loops_cursor=${encodeURIComponent(badDue)}`);
+      expect(res3.status).toBe(422);
+    }
+
+    // #6: Two money records without occurred_at fall back to Postgres version_created_at (microsecond precision).
+    // Verify the keyset cursor preserves exact 6-digit Postgres microseconds and paginates without skipping/duplicating.
+    const us1 = await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Microsecond Receipt A',
+            record_kind: 'receipt',
+            workspaces: ['MicroTest'],
+            tags: ['money'],
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    const us2 = await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Microsecond Receipt B',
+            record_kind: 'receipt',
+            workspaces: ['MicroTest'],
+            tags: ['money'],
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    const [us2Row] = await withTenant(appSql, TENANT_A, (tx) =>
+      tx<{ ts: string }[]>`
+        SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS ts
+          FROM record_versions
+         WHERE id = ${us2.versionId}
+      `,
+    );
+
+    const p1 = (await (
+      await app.request('http://localhost/api/v1/views/lifemap?workspace=MicroTest&limit=1')
+    ).json()) as LifeMapResponse;
+    expect(p1.money.items.map((i) => i.id)).toEqual([us2.recordId]);
+    expect(p1.money.next_cursor).toBeTruthy();
+
+    // Decoded cursor preserves exact 6-digit Postgres microsecond precision (not truncated to JS milliseconds).
+    const decoded = JSON.parse(Buffer.from(p1.money.next_cursor!, 'base64url').toString('utf8')) as { t: string };
+    expect(decoded.t).toBe(us2Row!.ts);
+    expect(decoded.t).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+
+    const p2 = (await (
+      await app.request(
+        `http://localhost/api/v1/views/lifemap?workspace=MicroTest&limit=1&money_cursor=${encodeURIComponent(p1.money.next_cursor!)}`,
+      )
+    ).json()) as LifeMapResponse;
+    expect(p2.money.items.map((i) => i.id)).toEqual([us1.recordId]);
+    expect(p2.money.next_cursor).toBeNull();
+  });
 });

@@ -18,8 +18,13 @@ import type {
 } from './types.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
+
+function isValidIsoTimestamp(v: unknown): v is string {
+  return typeof v === 'string' && ISO_TS_RE.test(v) && !Number.isNaN(Date.parse(v));
+}
 
 interface DescCursor {
   t: string;
@@ -49,8 +54,7 @@ function decodeDescCursor(raw: string | undefined): DescCursor | null {
   try {
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
     if (
-      typeof parsed.t !== 'string'
-      || Number.isNaN(Date.parse(parsed.t))
+      !isValidIsoTimestamp(parsed.t)
       || typeof parsed.id !== 'string'
       || !UUID_RE.test(parsed.id)
     ) {
@@ -66,11 +70,10 @@ function decodeDueCursor(raw: string | undefined): DueCursor | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
-    const validDue = parsed.d === null || (typeof parsed.d === 'string' && !Number.isNaN(Date.parse(parsed.d)));
+    const validDue = parsed.d === null || isValidIsoTimestamp(parsed.d);
     if (
       !validDue
-      || typeof parsed.v !== 'string'
-      || Number.isNaN(Date.parse(parsed.v))
+      || !isValidIsoTimestamp(parsed.v)
       || typeof parsed.id !== 'string'
       || !UUID_RE.test(parsed.id)
     ) {
@@ -130,6 +133,9 @@ interface ViewRecordRow {
   completed_at: Date | null;
   occurred_at: Date | null;
   version_created_at: Date;
+  cursor_ts?: string | null;
+  cursor_due_ts?: string | null;
+  cursor_ver_ts?: string | null;
 }
 
 function toLifeMapItem(row: ViewRecordRow): LifeMapItem {
@@ -171,6 +177,7 @@ interface OutboxJoinedRow {
   receipt: Record<string, unknown> | null;
   owner_note: string | null;
   sort_ts: Date;
+  sort_ts_cursor: string;
   audit_reason: string | null;
   audit_receipt: Record<string, unknown> | null;
   rec_id: string | null;
@@ -271,7 +278,8 @@ export class ViewsService {
       const moneyRows = await tx<ViewRecordRow[]>`
         SELECT id, kind, record_kind, current_version_id, content_hash, seq,
                fields, workspaces, tags, waiting_on, due_at, completed_at,
-               occurred_at, version_created_at
+               occurred_at, version_created_at,
+               to_char(coalesce(occurred_at, version_created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
           FROM v_lifemap_money
          WHERE completed_at IS NULL
            AND (${workspace}::text IS NULL OR EXISTS (
@@ -330,7 +338,9 @@ export class ViewsService {
       const subsRows = await tx<ViewRecordRow[]>`
         SELECT id, kind, record_kind, current_version_id, content_hash, seq,
                fields, workspaces, tags, waiting_on, due_at, completed_at,
-               occurred_at, version_created_at
+               occurred_at, version_created_at,
+               CASE WHEN due_at IS NOT NULL THEN to_char(due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') ELSE NULL END AS cursor_due_ts,
+               to_char(version_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ver_ts
           FROM v_lifemap_subscriptions
          WHERE completed_at IS NULL
            AND (${workspace}::text IS NULL OR EXISTS (
@@ -381,7 +391,9 @@ export class ViewsService {
       const loopsRows = await tx<ViewRecordRow[]>`
         SELECT id, kind, record_kind, current_version_id, content_hash, seq,
                fields, workspaces, tags, waiting_on, due_at, completed_at,
-               occurred_at, version_created_at
+               occurred_at, version_created_at,
+               CASE WHEN due_at IS NOT NULL THEN to_char(due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') ELSE NULL END AS cursor_due_ts,
+               to_char(version_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ver_ts
           FROM v_lifemap_open_loops
          WHERE (${workspace}::text IS NULL OR EXISTS (
                  SELECT 1 FROM unnest(workspaces) AS w WHERE lower(w) = lower(${workspace}::text)
@@ -439,7 +451,8 @@ export class ViewsService {
       const dealsRows = await tx<ViewRecordRow[]>`
         SELECT id, kind, record_kind, current_version_id, content_hash, seq,
                fields, workspaces, tags, waiting_on, due_at, completed_at,
-               occurred_at, version_created_at
+               occurred_at, version_created_at,
+               to_char(coalesce(occurred_at, version_created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
           FROM v_lifemap_deals
          WHERE completed_at IS NULL
            AND (${workspace}::text IS NULL OR EXISTS (
@@ -459,7 +472,7 @@ export class ViewsService {
         const last = page[page.length - 1];
         const next_cursor = hasMore && last
           ? encodeCursor({
-              t: iso(last.occurred_at ?? last.version_created_at) ?? new Date(0).toISOString(),
+              t: last.cursor_ts ?? iso(last.occurred_at ?? last.version_created_at) ?? new Date(0).toISOString(),
               id: last.id,
             })
           : null;
@@ -472,8 +485,8 @@ export class ViewsService {
         const last = page[page.length - 1];
         const next_cursor = hasMore && last
           ? encodeCursor({
-              d: iso(last.due_at),
-              v: iso(last.version_created_at) ?? new Date(0).toISOString(),
+              d: last.cursor_due_ts ?? iso(last.due_at),
+              v: last.cursor_ver_ts ?? iso(last.version_created_at) ?? new Date(0).toISOString(),
               id: last.id,
             })
           : null;
@@ -560,7 +573,8 @@ export class ViewsService {
       const rows = await tx<ViewRecordRow[]>`
         SELECT id, kind, record_kind, current_version_id, content_hash, seq,
                fields, workspaces, tags, waiting_on, due_at, completed_at,
-               occurred_at, version_created_at
+               occurred_at, version_created_at,
+               to_char(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
           FROM v_current_records
          WHERE deleted_at IS NULL
            AND NOT trashed
@@ -590,7 +604,7 @@ export class ViewsService {
       const page = hasMore ? rows.slice(0, limit) : rows;
       const last = page[page.length - 1];
       const next_cursor = hasMore && last && last.completed_at
-        ? encodeCursor({ t: iso(last.completed_at)!, id: last.id })
+        ? encodeCursor({ t: last.cursor_ts ?? iso(last.completed_at)!, id: last.id })
         : null;
 
       return {
@@ -652,6 +666,7 @@ export class ViewsService {
                ap.receipt,
                ap.owner_note,
                coalesce(ol.decided_at, ol.created_at) AS sort_ts,
+               to_char(coalesce(ol.decided_at, ol.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS sort_ts_cursor,
                ae.reason AS audit_reason,
                ae.receipt AS audit_receipt,
                r.id AS rec_id,
@@ -697,7 +712,7 @@ export class ViewsService {
       const page = hasMore ? rows.slice(0, limit) : rows;
       const last = page[page.length - 1];
       const next_cursor = hasMore && last
-        ? encodeCursor({ t: iso(last.sort_ts) ?? new Date(0).toISOString(), id: last.id })
+        ? encodeCursor({ t: last.sort_ts_cursor ?? iso(last.sort_ts) ?? new Date(0).toISOString(), id: last.id })
         : null;
 
       const items: OutboxLedgerItem[] = page.map((row) => {

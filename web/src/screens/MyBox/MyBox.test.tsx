@@ -160,6 +160,9 @@ describe('MyBox (GB9)', () => {
 
     const alert = await screen.findByTestId('lifemap-error')
     expect(alert.textContent).toContain('Views offline')
+    // #8: KPI cards must show 'Unavailable' (not 'Loading…') when load fails.
+    expect(screen.getByTestId('lifemap-kpi-money').textContent).toContain('Unavailable')
+    expect(screen.getByTestId('lifemap-kpi-money').textContent).not.toContain('Loading')
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(failingViews.getLifeMap).toHaveBeenCalledTimes(2))
 
@@ -180,5 +183,114 @@ describe('MyBox (GB9)', () => {
     } finally {
       window.removeEventListener('nambox:unauthorized', unauthSpy)
     }
+  })
+
+  it('masks sensitivity=phi records without fields.held in Everything and prevents search matching (#3)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const origQuery = api.queryRecords.bind(api)
+    api.queryRecords = async (q) => {
+      const page = await origQuery(q)
+      if (q.kinds?.includes('mail') && !q.cursor) {
+        return {
+          ...page,
+          rows: [
+            {
+              id: 'phi-no-held-1',
+              kind: 'mail',
+              current: {
+                id: 'phi-no-held-1-v1',
+                record_id: 'phi-no-held-1',
+                seq: 1,
+                parent_version_id: null,
+                fields: {
+                  title: 'SECRET-PHI-TITLE-DO-NOT-SHOW',
+                  kept_summary: 'SECRET-PHI-SUMMARY-DO-NOT-SHOW',
+                  sensitivity: 'phi',
+                },
+                body: 'SECRET-PHI-BODY-DO-NOT-SHOW',
+                trashed: false,
+                content_hash: 'h-phi-1',
+                created_at: FIXED_NOW.toISOString(),
+                created_by: 'system',
+                source: 'create',
+              },
+            },
+            ...page.rows,
+          ],
+        }
+      }
+      return page
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox now={() => FIXED_NOW} />
+      </ApiProvider>,
+    )
+
+    const tablist = await screen.findByRole('tablist', { name: 'MyBox tabs' })
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Everything/ }))
+
+    const phiRow = await screen.findByTestId('mybox-record-phi-no-held-1')
+    expect(phiRow.textContent).toContain('Held: possible patient mail')
+    expect(phiRow.textContent).not.toContain('SECRET-PHI-TITLE')
+    expect(phiRow.textContent).not.toContain('SECRET-PHI-SUMMARY')
+    expect(phiRow.textContent).not.toContain('SECRET-PHI-BODY')
+
+    // Searching by the raw PHI title must NOT match the masked record.
+    const filterInput = screen.getByRole('searchbox', { name: 'Filter all records' })
+    fireEvent.change(filterInput, { target: { value: 'SECRET-PHI-TITLE' } })
+    expect(screen.queryByTestId('mybox-record-phi-no-held-1')).toBeNull()
+  })
+
+  it('ignores stale out-of-order workspace responses in LifeMap (#4)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+
+    let resolveFirst!: (val: Awaited<ReturnType<ViewsApi['getLifeMap']>>) => void
+    let callCount = 0
+    const makeResponse = (workspace: string | null, dealCount: number): Awaited<ReturnType<ViewsApi['getLifeMap']>> => ({
+      generated_at: FIXED_NOW.toISOString(),
+      workspace,
+      money: { kpi: { total_count: 0, total_amount_inr: 0, needs_note_count: 0 }, items: [], needs_note_items: [], next_cursor: null },
+      subscriptions: { kpi: { active_count: 0, upcoming_renewals_count: 0, monthly_total_inr: 0 }, items: [], next_cursor: null },
+      open_loops: { kpi: { open_count: 0, overdue_count: 0 }, items: [], next_cursor: null },
+      deals: { kpi: { active_count: dealCount, total_value_inr: dealCount * 1000 }, items: [], next_cursor: null },
+    })
+
+    const racingViews: ViewsApi = {
+      getLifeMap: vi.fn<ViewsApi['getLifeMap']>((params) => {
+        callCount += 1
+        if (callCount === 1) {
+          return new Promise((res) => {
+            resolveFirst = res
+          })
+        }
+        return Promise.resolve(makeResponse(params?.workspace ?? null, 7))
+      }),
+      getLifeMapHistory: vi.fn().mockResolvedValue({ workspace: null, q: null, total_count: 0, items: [], next_cursor: null }),
+      getOutbox: vi.fn(),
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox
+          viewsApi={racingViews}
+          now={() => FIXED_NOW}
+          workspaces={[{ key: 'Clinic', label: 'Clinic' }]}
+        />
+      </ApiProvider>,
+    )
+
+    // Switch workspace while the initial request is still pending.
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter by workspace' }), { target: { value: 'Clinic' } })
+    await waitFor(() => {
+      expect(screen.getByTestId('lifemap-kpi-deals').textContent).toContain('7')
+    })
+
+    // Now resolve the older request with stale data (99) — must be ignored.
+    resolveFirst(makeResponse(null, 99))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.getByTestId('lifemap-kpi-deals').textContent).toContain('7')
+    expect(screen.getByTestId('lifemap-kpi-deals').textContent).not.toContain('99')
   })
 })

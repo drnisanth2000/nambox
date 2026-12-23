@@ -400,19 +400,32 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
   })
 
   it('supports 1-click red Patient / Classified toggle and panel collapse/expand', async () => {
-    await renderInbox()
-    open('Invoice for November')
-    const toggle = await screen.findByTestId('patient-classified-toggle')
-    expect(toggle.getAttribute('aria-pressed')).toBe('false')
-    fireEvent.click(toggle)
-    expect(await screen.findByTestId('phi-owner-banner-mail-1')).toBeTruthy()
-    expect(toggle.getAttribute('aria-pressed')).toBe('true')
+    const origFetch = globalThis.fetch
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          version: {},
+          view: { isPatientClassified: true, ownerVisible: { subject: 'Invoice for November', body: 'Owner body' } },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )) as typeof fetch
+    try {
+      await renderInbox()
+      open('Invoice for November')
+      const toggle = await screen.findByTestId('patient-classified-toggle')
+      expect(toggle.getAttribute('aria-pressed')).toBe('false')
+      fireEvent.click(toggle)
+      expect(await screen.findByTestId('phi-owner-banner-mail-1')).toBeTruthy()
+      expect(toggle.getAttribute('aria-pressed')).toBe('true')
 
-    // Collapse & expand right panel
-    fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
-    expect(screen.queryByTestId('proposal-command-center')).toBeNull()
-    fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
-    expect(await screen.findByTestId('proposal-command-center')).toBeTruthy()
+      // Collapse & expand right panel
+      fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
+      expect(screen.queryByTestId('proposal-command-center')).toBeNull()
+      fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
+      expect(await screen.findByTestId('proposal-command-center')).toBeTruthy()
+    } finally {
+      globalThis.fetch = origFetch
+    }
   })
 
   it('renders quiet dismissible Decode Mismatch and Budget Prompt banners when active', async () => {
@@ -539,6 +552,36 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
       expect(trashProposals).toBeLessThanOrEqual(1)
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('fails closed on 503 or network error during Patient / Classified toggle and never shows active PHI banner (Critical #1)', async () => {
+    const origFetch = globalThis.fetch
+    // Case 1: 503 service unavailable
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ code: 'service_unavailable' }), { status: 503 })) as typeof fetch
+
+    try {
+      await renderInbox()
+      open('Invoice for November')
+      const toggle = await screen.findByTestId('patient-classified-toggle')
+      fireEvent.click(toggle)
+
+      const alert = await screen.findByRole('alert')
+      expect(alert.textContent).toContain('Could not update Patient / Classified status.')
+      expect(toggle.getAttribute('aria-pressed')).toBe('false')
+      expect(screen.queryByTestId('phi-owner-banner-mail-1')).toBeNull()
+
+      // Case 2: network rejection
+      globalThis.fetch = (async () => {
+        throw new Error('network down')
+      }) as typeof fetch
+      fireEvent.click(toggle)
+      expect(await screen.findByRole('alert')).toBeTruthy()
+      expect(toggle.getAttribute('aria-pressed')).toBe('false')
+      expect(screen.queryByTestId('phi-owner-banner-mail-1')).toBeNull()
+    } finally {
+      globalThis.fetch = origFetch
     }
   })
 })

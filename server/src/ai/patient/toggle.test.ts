@@ -160,6 +160,23 @@ describe('GB4 patient toggle — fail-closed without storage/Presidio & HIPAA-18
     });
     expect(batchedRes.status).toBe(422);
   });
+
+  it('merges overlapping and nested Presidio spans and preserves full PERSON detectedNames (Major #2)', async () => {
+    const sample = 'From Aarav Sharma regarding mild fever.';
+    // "Aarav Sharma" is at [5, 17]; "Sharma" is [11, 17]; nested "v " is [9, 11].
+    const deid = createPresidioDeidentifier({
+      analyze: async () => [
+        { type: 'PERSON', start: 5, end: 17, score: 0.9 },
+        { type: 'LOCATION', start: 11, end: 17, score: 0.7 },
+        { type: 'ORGANIZATION', start: 9, end: 11, score: 0.6 },
+      ],
+    });
+    const out = await deid.deidentify(sample);
+    expect(out.text).toBe('From <PERSON> regarding mild fever.');
+    expect(out.text).not.toContain('Aarav');
+    expect(out.text).not.toContain('Sharma');
+    expect(out.detectedNames).toContain('Aarav Sharma');
+  });
 });
 
 describe('GB4 atomic Postgres fields_enc/body_enc persistence & restart survival (Critical #1)', () => {

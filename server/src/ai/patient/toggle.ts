@@ -518,23 +518,42 @@ export function createPresidioDeidentifier(presidio: {
   return {
     async deidentify(text: string) {
       const findings = await presidio.analyze(text);
-      if (findings.length === 0) return { text, detectedNames: [] };
-      // Sort descending by start offset (tie-break longest span first) and skip overlapping spans.
-      const sorted = [...findings].sort((a, b) => b.start - a.start || b.end - a.end);
-      const detectedNames: string[] = [];
-      let out = text;
-      let lastStart = Infinity;
-      for (const f of sorted) {
-        if (f.start < 0 || f.end <= f.start || f.end > text.length) continue;
-        if (f.end > lastStart) continue;
-        const snippet = text.slice(f.start, f.end);
-        if (f.type === 'PERSON' && snippet.trim()) {
-          detectedNames.push(snippet.trim());
+      const valid = findings.filter(
+        (f) => Number.isInteger(f.start) && Number.isInteger(f.end) && f.start >= 0 && f.end > f.start && f.end <= text.length,
+      );
+      if (valid.length === 0) return { text, detectedNames: [] };
+
+      // Collect all PERSON snippets before merging so overlapping/nested spans never drop a name.
+      const detectedNamesSet = new Set<string>();
+      for (const f of valid) {
+        if (f.type === 'PERSON') {
+          const snippet = text.slice(f.start, f.end).trim();
+          if (snippet) detectedNamesSet.add(snippet);
         }
-        out = `${out.slice(0, f.start)}<${f.type}>${out.slice(f.end)}`;
-        lastStart = f.start;
       }
-      return { text: out, detectedNames };
+
+      // Sort ascending by start (longest span first on ties) and merge overlapping/nested intervals.
+      const sorted = [...valid].sort((a, b) => a.start - b.start || b.end - a.end);
+      const merged: Array<{ start: number; end: number; type: string }> = [];
+      for (const f of sorted) {
+        const prev = merged[merged.length - 1];
+        if (!prev || f.start >= prev.end) {
+          merged.push({ start: f.start, end: f.end, type: f.type });
+        } else {
+          prev.end = Math.max(prev.end, f.end);
+          if (f.type === 'PERSON' && prev.type !== 'PERSON') {
+            prev.type = 'PERSON';
+          }
+        }
+      }
+
+      // Apply merged intervals right-to-left so earlier offsets stay intact.
+      let out = text;
+      for (let i = merged.length - 1; i >= 0; i -= 1) {
+        const span = merged[i]!;
+        out = `${out.slice(0, span.start)}<${span.type}>${out.slice(span.end)}`;
+      }
+      return { text: out, detectedNames: [...detectedNamesSet] };
     },
   };
 }

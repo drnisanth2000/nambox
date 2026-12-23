@@ -20,6 +20,7 @@ import {
   tabOfMailRecord,
   type GmailTabKey,
 } from '../../api/mailV2'
+import { StandInApi } from '../../api/standin/StandInApi'
 import { useApi } from '../../app/ApiContext'
 import { Link, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
@@ -606,56 +607,62 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     })
   }, [api, checkedIds, mail, scheduleUndoableAction, shown])
 
-  // Critical #3: Persist Patient / Classified toggle to POST /api/v1/patient/:recordId/toggle.
+  // Critical #3 + Re-review Critical #1: Persist Patient / Classified toggle to POST /api/v1/patient/:recordId/toggle.
+  // Fails closed on any non-2xx or network error on real server APIs (and on 503/rejected fetch in all modes),
+  // surfacing setSyncError without setting patientOverrides so UI never claims encryption when Postgres stays plaintext.
   const executePatientToggle = useCallback(async (
     target: RecordView,
     nextState: boolean,
     confirmDeclassify = false,
   ) => {
+    const isStandIn = api instanceof StandInApi
     const idempotencyKey = `gb4-patient-${nextState ? 'on' : 'off'}-${target.id}-${target.current.content_hash.slice(0, 12)}`
+    setSyncError(null)
     try {
-      if (typeof fetch === 'function') {
-        const res = await fetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: {
-            'sec-fetch-site': 'same-origin',
-            'content-type': 'application/json',
-            'idempotency-key': idempotencyKey,
-          },
-          body: JSON.stringify({
-            classified: nextState,
-            ...(confirmDeclassify ? { confirm_declassify: true } : {}),
-          }),
-        })
-        if (res.ok) {
-          const data = (await res.json()) as {
-            view?: { ownerVisible?: { subject?: string; body?: string } }
-          }
+      if (typeof fetch !== 'function') {
+        if (isStandIn) {
           setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
-          if (nextState && data.view?.ownerVisible) {
-            setOwnerDecryptedViews((prev) => ({
-              ...prev,
-              [target.id]: {
-                subject: data.view?.ownerVisible?.subject ?? text(target.current.fields.title),
-                body: data.view?.ownerVisible?.body ?? target.current.body,
-              },
-            }))
-          }
-          mail.reload()
           return
         }
-        // In standalone StandInApi/Vite dev harness without backend server, 404/503 falls back cleanly.
-        if (res.status !== 404 && res.status !== 503) {
-          setSyncError('Could not update Patient / Classified status.')
-          return
-        }
+        setSyncError('Could not update Patient / Classified status.')
+        return
       }
+
+      const res = await fetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+          'idempotency-key': idempotencyKey,
+        },
+        body: JSON.stringify({
+          classified: nextState,
+          ...(confirmDeclassify ? { confirm_declassify: true } : {}),
+        }),
+      })
+      if (res.ok) {
+        const data = (await res.json()) as {
+          view?: { ownerVisible?: { subject?: string; body?: string } }
+        }
+        setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
+        if (nextState && data.view?.ownerVisible) {
+          setOwnerDecryptedViews((prev) => ({
+            ...prev,
+            [target.id]: {
+              subject: data.view?.ownerVisible?.subject ?? text(target.current.fields.title),
+              body: data.view?.ownerVisible?.body ?? target.current.body,
+            },
+          }))
+        }
+        mail.reload()
+        return
+      }
+      setSyncError('Could not update Patient / Classified status.')
     } catch {
-      // Offline / StandInApi harness fallback
+      setSyncError('Could not update Patient / Classified status.')
     }
-    setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
-  }, [mail])
+  }, [api, mail])
 
   const handleTogglePatient = useCallback((target: RecordView, nextState: boolean) => {
     if (!nextState) {

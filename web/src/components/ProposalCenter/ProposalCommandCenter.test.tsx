@@ -193,4 +193,59 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect((within(group).getByRole('button', { name: 'Rename' }) as HTMLButtonElement).disabled).toBe(true)
     expect((within(group).getByRole('button', { name: "Don't save" }) as HTMLButtonElement).disabled).toBe(false)
   })
+
+  it('resets revisingAi on mail switch and ignores stale AI revision from previous mail (Major #3)', async () => {
+    const deferred: { resolve?: (patch: { priority: 'urgent' }) => void } = {}
+    const onRevise = vi.fn(
+      () => new Promise<{ priority: 'urgent' }>((resolve) => {
+        deferred.resolve = resolve
+      }),
+    )
+
+    const mailA = makeSyntheticMail()
+    const mailB: RecordView = {
+      ...makeSyntheticMail({ title: 'Second Synthetic Mail' }),
+      id: 'mail-gb4-2',
+    }
+
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mailA}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+        onReviseDraftWithAi={onRevise}
+      />,
+    )
+
+    fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Make urgent' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
+    expect(screen.getByRole('button', { name: 'Revising…' })).toBeTruthy()
+
+    // Switch to Mail B while Mail A's AI request is still pending
+    rerender(
+      <ProposalCommandCenter
+        mail={mailB}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+        onReviseDraftWithAi={onRevise}
+      />,
+    )
+
+    // Button is no longer stuck on "Revising…" and enables once Mail B has instruction text
+    expect(screen.queryByRole('button', { name: 'Revising…' })).toBeNull()
+    fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Keep normal' } })
+    const reviseBtnB = screen.getByRole('button', { name: 'Revise draft' }) as HTMLButtonElement
+    expect(reviseBtnB.disabled).toBe(false)
+
+    // Late resolution from Mail A must NOT overwrite Mail B's priority
+    deferred.resolve?.({ priority: 'urgent' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(screen.getByRole('radio', { name: 'Normal' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('radio', { name: 'Urgent' }).getAttribute('aria-checked')).toBe('false')
+  })
 })

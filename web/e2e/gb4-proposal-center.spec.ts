@@ -88,6 +88,26 @@ test('GB4 Inbox accordion, quarantine badges, 5-step pipeline, splitter & 5s Und
     })
   })
 
+  await page.route('**/api/v1/patient/**', async (route) => {
+    const req = route.request()
+    const body = req.method() === 'POST' ? (req.postDataJSON() as { classified?: boolean } | null) : null
+    const classified = body?.classified ?? true
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        version: {},
+        view: {
+          isPatientClassified: classified,
+          ownerVisible: {
+            subject: 'Invoice for November',
+            body: 'Synthetic invoice for November from VendorOne. Please review attachments.',
+          },
+        },
+      }),
+    })
+  })
+
   await page.goto('/__gb4_harness__', { waitUntil: 'networkidle' })
   const mailList = page.getByRole('list', { name: 'Mail' })
   await expect(mailList.getByText('Invoice for November')).toBeVisible()

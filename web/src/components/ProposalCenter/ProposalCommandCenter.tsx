@@ -173,6 +173,7 @@ export function ProposalCommandCenter({
     setMenuOpen(false)
     setDeleteModalOpen(false)
     setAiDraftStatus(null)
+    setRevisingAi(false)
     setLocalPdfPassword('')
   }, [mail.id])
 

@@ -40,8 +40,8 @@ frozen. Decisions, brainstorming, specs and plans are written here.
 
 | Path | What it is |
 |---|---|
-| `server/` | Node 22 + TypeScript + Hono + Postgres 17 backend, Drizzle SQL migrations `0000`–`0009` (`server/drizzle/`), canonical `security_invoker` views & `record_relations` graph, passkey + password/TOTP auth, `SessionCache`, content-free SSE, Gmail IMAP/SMTP workers, AI encode/leak/ask, PDF filing, helper device channel, backups CLI, `server/scripts/seed-staging.ts` |
-| `web/` | React + TypeScript + Vite web client (served same-origin by `server/`), `SwrCache`, SSE client, dev-only Playwright E2E (`web/e2e/`) |
+| `server/` | Node 22 + TypeScript + Hono + Postgres 17 backend, Drizzle SQL migrations `0000`–`0009` (`server/drizzle/`), canonical `security_invoker` views & `record_relations` graph, passkey + password/TOTP auth, `SessionCache`, content-free SSE, Gmail IMAP/SMTP workers & `/mail/sync-status` + `/mail/labels`, unified `GDrive \| Mac \| Both` India FY filing (`server/src/filing/`), 4-tier Smart Router (`server/src/router/`), structural-only Local ML (`server/src/ml/`), ZDR Decision Model (`server/src/ai/decision/`), 3-way blinded study (`server/src/study/threeWay.ts`), Workspace Context Cards (`server/src/context/`), AI encode/leak/ask, helper device channel, backups CLI, `server/scripts/seed-staging.ts` |
+| `web/` | React + TypeScript + Vite web client (served same-origin by `server/`), V2-07 nav shell + `⌘K` `CommandPalette` + `MailTabsBar`, `FilingPicker`, `EngineCards` + `ContextCardsPanel` + `Study` screen, `SwrCache`, SSE client, dev-only Playwright 3-viewport E2E (`web/e2e/`) |
 | `mac/` | Unsigned Apple-silicon Electron shell (`cfHeaders.js`, `folderPicker.js`, `main-preload.cjs`), first-run pairing modal, and local helper runtime (`mac/src/helper/`) |
 | `presidio/` | Python 3.12 Presidio analyzer + Indian ID recognizers (no anonymizer; replacement lives in `server/src/ai/encode/`) |
 | `deploy/` | Production Arm64 Dockerfile, `compose.yml`, isolated staging stack (`compose.staging.yml`), Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |

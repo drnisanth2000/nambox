@@ -149,6 +149,16 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         ...(bootstrapToken ? { bootstrapToken } : {}),
       });
       appOpts.devices = new DevicePairingService({ sql, tenantId });
+      const devicesForFiling = appOpts.devices;
+      const gdriveClientId = env.NAMBOX_GDRIVE_CLIENT_ID?.trim() || undefined;
+      const gdriveRedirectUri = env.NAMBOX_GDRIVE_REDIRECT_URI?.trim() || undefined;
+      appOpts.filing = {
+        secretStore: secrets,
+        tenantId,
+        macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
+        ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
+        ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
+      };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
       const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();

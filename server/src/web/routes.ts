@@ -20,6 +20,7 @@ import type { RelationType } from '../db/records.js';
 import {
   DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
+import { mountFilingRoutes, type FilingRouteDeps } from '../filing/routes.js';
 import { AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from '../mail/in/index.js';
 import { mountMailV2Routes, type MailV2RouteDeps } from '../mail/routes.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
@@ -184,6 +185,8 @@ export interface ApiRouterDeps {
   eventBus?: EventBus;
   /** Optional tenant UUID for fail-closed EventBus scoping. */
   tenantId?: string;
+  /** Optional GB5 unified Google Drive + Mac filing route dependencies. */
+  filing?: FilingRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1034,6 +1037,16 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   mountMailV2Routes(api, {
     ...(deps.mailV2 ?? {}),
     onError: deps.mailV2?.onError ?? deps.onError ?? (() => {}),
+  });
+
+  mountFilingRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    ...(deps.devices
+      ? { macAvailable: async () => (await deps.devices!.listDevices()).some((d) => d.revoked_at === null) }
+      : {}),
+    onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    ...deps.filing,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

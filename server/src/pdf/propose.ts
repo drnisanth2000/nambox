@@ -58,21 +58,36 @@ export function createGmailAttachmentFetcher(
           throw new Error('folder UIDVALIDITY changed before PDF fetch');
         }
         for await (const fetched of folder.fetch([location.uid])) {
-          if (fetched.source.length > maxMailBytes) {
-            throw new Error(`Mail source exceeds maximum allowed size (${maxMailBytes} bytes)`);
+          let parsed: Awaited<ReturnType<typeof simpleParser>> | null = null;
+          try {
+            if (fetched.source.length > maxMailBytes) {
+              throw new Error(`Mail source exceeds maximum allowed size (${maxMailBytes} bytes)`);
+            }
+            parsed = await simpleParser(fetched.source);
+            const wanted = sanitizeAttachmentName(attachmentName).toLowerCase();
+            const pdfs = parsed.attachments.filter((att) => isPdfAttachment(att.contentType, att.filename));
+            const matches = pdfs.filter(
+              (att) => sanitizeAttachmentName(att.filename).toLowerCase() === wanted
+                || (att.filename ?? '').trim().toLowerCase() === wanted,
+            );
+            const match = matches[occurrenceIndex];
+            if (!match) {
+              throw new Error(`PDF attachment not found: ${attachmentName}`);
+            }
+            return Buffer.from(match.content);
+          } finally {
+            // Wipe raw mail source and parsed attachment buffers immediately (V2-25).
+            if (parsed) {
+              for (const att of parsed.attachments) {
+                if (att.content instanceof Uint8Array) {
+                  att.content.fill(0);
+                }
+              }
+            }
+            if (fetched.source instanceof Uint8Array) {
+              fetched.source.fill(0);
+            }
           }
-          const parsed = await simpleParser(fetched.source);
-          const wanted = sanitizeAttachmentName(attachmentName).toLowerCase();
-          const pdfs = parsed.attachments.filter((att) => isPdfAttachment(att.contentType, att.filename));
-          const matches = pdfs.filter(
-            (att) => sanitizeAttachmentName(att.filename).toLowerCase() === wanted
-              || (att.filename ?? '').trim().toLowerCase() === wanted,
-          );
-          const match = matches[occurrenceIndex];
-          if (!match) {
-            throw new Error(`PDF attachment not found: ${attachmentName}`);
-          }
-          return Buffer.from(match.content);
         }
         throw new Error(`Mail UID ${location.uid} not found in ${location.folder}`);
       } finally {

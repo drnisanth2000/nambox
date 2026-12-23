@@ -51,6 +51,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.devices !== undefined
     || opts.syncMail !== undefined
     || opts.mailV2 !== undefined
+    || opts.filing !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -74,6 +75,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.sessionCache !== undefined ? { sessionCache: opts.sessionCache } : {}),
       ...(opts.eventBus !== undefined ? { eventBus: opts.eventBus } : {}),
       ...(opts.tenantId !== undefined ? { tenantId: opts.tenantId } : {}),
+      ...(opts.filing !== undefined ? { filing: opts.filing } : {}),
     }));
   }
 

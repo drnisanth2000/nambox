@@ -18,15 +18,13 @@ const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
 const THEME_ICON: Record<UiPreferences['theme'], IconName> = { light: 'sun', dark: 'moon', system: 'half' }
 
 export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
-  { to: '/today', icon: 'sun', label: 'Today' },
   { to: '/inbox', icon: 'inbox', label: 'Inbox' },
-  { to: '/mybox', icon: 'box', label: 'MyBox' },
   { to: '/outbox', icon: 'out', label: 'Outbox' },
+  { to: '/mybox', icon: 'box', label: 'MyBox' },
 ]
 
 export const SETTINGS_SUBLINKS: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
   { to: '/devices', icon: 'device', label: 'Devices' },
-  { to: '/rules', icon: 'knowledge', label: 'Rules' },
   { to: '/study', icon: 'shield', label: 'Study' },
   { to: '/audit', icon: 'audit', label: 'Audit' },
 ]
@@ -270,12 +268,17 @@ export function Sidebar({
   )
 }
 
-/** Compact bottom tab bar rendered on Phone viewports (<768px). */
+/** Compact 4-item bottom tab bar rendered on Phone viewports (<768px) per V2-33. */
+const MOBILE_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
+  ...PRIMARY_NAV,
+  { to: '/settings', icon: 'gear', label: 'Settings' },
+]
+
 export function MobileBottomNav() {
   const route = useRoute()
   return (
     <nav aria-label="Mobile navigation" className={css.bottomBar}>
-      {PRIMARY_NAV.map((item) => {
+      {MOBILE_NAV.map((item) => {
         const active = route === item.to
         return (
           <Link

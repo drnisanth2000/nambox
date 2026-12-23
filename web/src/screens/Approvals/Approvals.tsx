@@ -96,7 +96,7 @@ function formatOrigin(origin: string, onBehalfOf: string | null): string {
   return 'Your request'
 }
 
-function formatValue(value: unknown): string {
+export function formatValue(value: unknown): string {
   if (value === null || value === undefined || value === '') return 'empty'
   if (typeof value === 'boolean') return value ? 'Yes' : 'No'
   if (Array.isArray(value)) return value.length === 0 ? 'none' : value.map(formatValue).join(', ')
@@ -104,7 +104,7 @@ function formatValue(value: unknown): string {
   return String(value)
 }
 
-function facetLabel(key: string, facets: FacetDef[]): string {
+export function facetLabel(key: string, facets: FacetDef[]): string {
   if (key === 'body') return 'Body'
   if (key === 'trashed') return 'Trashed'
   const def = facets.find((f) => f.key === key)
@@ -112,13 +112,13 @@ function facetLabel(key: string, facets: FacetDef[]): string {
   return key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
 }
 
-function kindLabel(key: string, registry: Registry | undefined): string {
+export function kindLabel(key: string, registry: Registry | undefined): string {
   const def = registry?.kinds.find((k) => k.key === key)
   if (def) return def.label
   return key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
 }
 
-function itemTitle(item: ProposalItem, registry: Registry | undefined): string {
+export function itemTitle(item: ProposalItem, registry: Registry | undefined): string {
   const title = str(item.fields.title).trim()
   if (title) return title
   return `Untitled ${kindLabel(item.kind, registry).toLowerCase()}`
@@ -443,7 +443,7 @@ function ProposalCard({ proposal, registry }: { proposal: Proposal; registry: Re
   )
 }
 
-function ActionParams({
+export function ActionParams({
   action,
   mailById,
 }: {

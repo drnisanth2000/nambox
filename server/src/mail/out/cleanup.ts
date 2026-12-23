@@ -33,11 +33,12 @@ export interface CleanupRunReport {
 
 interface ActionRow {
   id: string;
-  action_type: CleanupActionType;
+  action_type: string;
   params: Record<string, unknown>;
   state: string;
   outcome: string | null;
   receipt: Record<string, unknown> | null;
+  about_record_id: string | null;
 }
 
 interface MailRow {
@@ -128,23 +129,37 @@ export class MailCleanupRunner {
           return { a, invalidReason: 'undo references an invalid batch Trash action' as const };
         }
         const orig = await this.action(tx, undoesId);
-        if (!orig || orig.action_type !== 'mail.trash_batch' || orig.outcome === null) {
-          return { a, invalidReason: 'undo references an invalid or unsettled batch Trash action' as const };
+        const isValidOrig =
+          orig
+          && (
+            (orig.action_type === 'mail.trash_batch' && orig.outcome !== null)
+            || (orig.action_type === 'mail.trash' && orig.outcome === 'committed')
+          );
+        if (!isValidOrig) {
+          return { a, invalidReason: 'undo references an invalid or unsettled Trash action' as const };
         }
-        const origReceipts = Array.isArray(orig.receipt?.receipts)
-          ? (orig.receipt!.receipts as Array<{ mail_id?: unknown; status?: unknown }>)
-          : null;
-        const origMovedIds = new Set(
-          origReceipts
-            ? origReceipts
-                .filter((r) => r.status === 'committed' && typeof r.mail_id === 'string')
-                .map((r) => r.mail_id as string)
-            : Array.isArray(orig.params.mail_ids)
-              ? orig.params.mail_ids.filter((x): x is string => typeof x === 'string')
-              : [],
-        );
+        let origMovedIds: Set<string>;
+        if (orig.action_type === 'mail.trash') {
+          const singleId = typeof orig.params.mail_id === 'string' && orig.params.mail_id.trim()
+            ? orig.params.mail_id.trim()
+            : (typeof orig.about_record_id === 'string' && orig.about_record_id.trim() ? orig.about_record_id.trim() : null);
+          origMovedIds = new Set(singleId ? [singleId] : []);
+        } else {
+          const origReceipts = Array.isArray(orig.receipt?.receipts)
+            ? (orig.receipt!.receipts as Array<{ mail_id?: unknown; status?: unknown }>)
+            : null;
+          origMovedIds = new Set(
+            origReceipts
+              ? origReceipts
+                  .filter((r) => r.status === 'committed' && typeof r.mail_id === 'string')
+                  .map((r) => r.mail_id as string)
+              : Array.isArray(orig.params.mail_ids)
+                ? orig.params.mail_ids.filter((x): x is string => typeof x === 'string')
+                : [],
+          );
+        }
         if (mailIds.length === 0 || mailIds.some((mid) => !origMovedIds.has(mid))) {
-          return { a, invalidReason: 'undo includes mail not moved by the referenced batch' as const };
+          return { a, invalidReason: 'undo includes mail not moved by the referenced Trash action' as const };
         }
       }
       const targets: PreparedMail[] = [];
@@ -329,7 +344,7 @@ export class MailCleanupRunner {
 
   private async action(tx: TransactionSql, id: string): Promise<ActionRow | undefined> {
     const [row] = await tx<ActionRow[]>`
-      SELECT id, action_type, params, state, outcome, receipt
+      SELECT id, action_type, params, state, outcome, receipt, about_record_id
       FROM action_proposals
       WHERE id = ${id} FOR UPDATE`;
     return row;
@@ -346,7 +361,7 @@ export class MailCleanupRunner {
 }
 
 function afterBatch(
-  type: CleanupActionType,
+  type: string,
   mail: MailRow,
   restoreTo?: 'INBOX' | '[Gmail]/All Mail',
 ): VersionContent {

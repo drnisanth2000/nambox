@@ -289,4 +289,45 @@ describe('Clean-up list: batch Trash and undo (B5)', () => {
     expect(perMail.map((r) => r.status)).toEqual(['committed', 'failed', 'failed']);
     expect(perMail[1]!.response).toBe('stopped by kill switch');
   });
+
+  it('allows mail.untrash_batch to undo a committed single-mail mail.trash action (GB9)', async () => {
+    const w = await world(1);
+    const mail = w.mails[0]!;
+
+    // Simulate a single-mail mail.trash action that has committed (moved to Gmail Trash).
+    const trash = await w.api.createActionProposal(
+      'mail.trash',
+      { mail_id: mail.recordId },
+      'Move single mail to Trash',
+      mail.recordId,
+      'gb9-single-trash-create',
+    );
+    await w.api.approveAction(trash.id, trash.action_hash, 'gb9-single-trash-approve');
+    await w.box.apply(mail.gmailId, { kind: 'trash' });
+    await withTenant(app, w.tenant, async (tx) => {
+      await tx`
+        UPDATE action_proposals
+           SET outcome = 'committed',
+               receipt = ${JSON.stringify({ provider: 'gmail', response: 'OK' })}::text::jsonb
+         WHERE id = ${trash.id}
+      `;
+    });
+
+    // Propose & approve a mail.untrash_batch referencing the single-mail trash action.
+    const undo = await w.api.createActionProposal(
+      'mail.untrash_batch',
+      { mail_ids: [mail.recordId], undoes_action_id: trash.id },
+      'Undo move to Trash',
+      mail.recordId,
+      'gb9-single-undo-create',
+    );
+    await w.api.approveAction(undo.id, undo.action_hash, 'gb9-single-undo-approve');
+
+    const report = await w.runner.runApproved();
+    expect(report).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    expect(w.box.peek(mail.gmailId)?.folder).toBe('INBOX');
+
+    const settled = (await w.api.listActionProposals({ include: 'all' })).find((a) => a.id === undo.id);
+    expect(settled?.outcome).toBe('committed');
+  });
 });

@@ -1,19 +1,25 @@
 // @vitest-environment jsdom
-// E4 acceptance: Outbox and receipts screen shows what was done, when, Gmail/provider answer,
-// and clearly highlights a failed receipt as failed.
-import { afterEach, describe, expect, it } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+// GB9 Outbox Action History Ledger tests:
+// - 3 tabs: Scheduled | Running / Queue | Done / History
+// - Failed receipts clearly highlighted with real provider reason (ignoring conflicted audit events)
+// - Expanding a row lets the owner edit kept summaries (writing a new immutable §11 version),
+//   pause/tweak learned rules (via editRule), and propose reversible undo/restore
+//   (approval-gated proposal; NEVER claims "Restored" when only proposed).
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { fixedClock } from '../../api/clock'
 import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
-import { Outbox } from './Outbox'
+import { Outbox, type OutboxProps } from './Outbox'
 
-async function renderOutbox(prepare?: (api: StandInApi) => Promise<void>) {
-  const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+const FIXED_NOW = '2026-12-14T09:00:00Z'
+
+async function renderOutbox(prepare?: (api: StandInApi) => Promise<void>, props?: OutboxProps) {
+  const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
   if (prepare) await prepare(api)
   render(
     <ApiProvider api={api}>
-      <Outbox />
+      <Outbox {...props} />
     </ApiProvider>,
   )
   await screen.findByRole('heading', { name: 'Outbox' })
@@ -22,99 +28,318 @@ async function renderOutbox(prepare?: (api: StandInApi) => Promise<void>) {
 
 afterEach(cleanup)
 
-describe('Outbox', () => {
-  it('shows committed receipts with what was done, when, and provider answer', async () => {
+describe('Outbox (GB9 Action History Ledger)', () => {
+  it('shows committed and failed receipts in Done / History and switches to Scheduled and Running / Queue tabs', async () => {
     await renderOutbox()
+
     const committed = await screen.findByTestId('outbox-item-action-4')
     expect(committed.getAttribute('data-outcome')).toBe('committed')
     expect(committed.textContent).toContain('Copy to archive ([ARCHIVE FOLDER])')
     expect(committed.textContent).toContain('Done')
     expect(committed.textContent).toContain('2026-12-13 23:05 UTC')
-    expect(committed.textContent).toContain('Files copied')
-    expect(committed.textContent).toContain('[ARCHIVE FOLDER]')
-  })
 
-  it('clearly shows a failed receipt as failed with the reason and provider response', async () => {
-    await renderOutbox()
-    const failed = await screen.findByTestId('outbox-item-action-5')
+    const failed = screen.getByTestId('outbox-item-action-5')
     expect(failed.getAttribute('data-outcome')).toBe('failed')
-    expect(failed.textContent).toContain('Send email to [LAB ADDRESS] — "Earlier request"')
     expect(within(failed).getByTestId('failed-receipt-notice').textContent).toContain(
       'the mail provider refused the connection',
     )
-    expect(failed.textContent).toContain('Failed')
-    expect(failed.textContent).toContain('connection refused')
-    expect(failed.textContent).toContain('2026-12-13 18:05 UTC')
-  })
 
-  it('filters between all items, receipts, failed receipts, and waiting approvals', async () => {
-    await renderOutbox()
-    await screen.findByTestId('outbox-item-action-4')
-
-    const filters = screen.getByRole('group', { name: 'Outbox filters' })
-    fireEvent.click(within(filters).getByRole('button', { name: /Failed/ }))
+    // Filter Done / History to Failed only
+    const filters = screen.getByRole('group', { name: 'History filters' })
+    fireEvent.click(within(filters).getByRole('button', { name: 'Failed' }))
     expect(screen.getByTestId('outbox-item-action-5')).toBeTruthy()
     expect(screen.queryByTestId('outbox-item-action-4')).toBeNull()
-    expect(screen.queryByTestId('outbox-item-action-1')).toBeNull()
 
-    fireEvent.click(within(filters).getByRole('button', { name: /Receipts/ }))
-    expect(screen.getByTestId('outbox-item-action-4')).toBeTruthy()
-    expect(screen.getByTestId('outbox-item-action-5')).toBeTruthy()
-    expect(screen.queryByTestId('outbox-item-action-1')).toBeNull()
-
-    fireEvent.click(within(filters).getByRole('button', { name: /Waiting/ }))
-    expect(screen.getByTestId('outbox-item-action-1')).toBeTruthy()
+    // Switch to Scheduled tab
+    const tabs = screen.getByRole('tablist', { name: 'Outbox tabs' })
+    fireEvent.click(within(tabs).getByRole('tab', { name: /Scheduled/ }))
+    expect(await screen.findByTestId('outbox-item-action-1')).toBeTruthy()
     expect(screen.queryByTestId('outbox-item-action-4')).toBeNull()
   })
 
-  it('marks waiting items with kill switch status and links to Approvals without approving here', async () => {
-    await renderOutbox(async (api) => {
-      await api.setKillSwitch(true, 'outbox-kill-1')
-    })
+  it('respects kill switch on Scheduled Approve button and allows approving/refusing pending action and record proposals with exact §11 hashes (#1)', async () => {
+    const api = await renderOutbox(
+      async (a) => {
+        await a.setKillSwitch(true, 'outbox-kill-1')
+      },
+      { initialTab: 'scheduled' },
+    )
     const waiting = await screen.findByTestId('outbox-item-action-1')
-    expect(waiting.textContent).toContain('Waiting: kill switch')
-    expect(within(waiting).getByRole('link', { name: 'Review in Approvals' }).getAttribute('href')).toBe('/approvals')
-    expect(within(waiting).queryByRole('button', { name: /Approve/ })).toBeNull()
-  })
+    expect(waiting.textContent).toContain('Scheduled: kill switch on')
+    const disabledApprove = within(waiting).getByTestId('outbox-approve-action-action-1') as HTMLButtonElement
+    expect(disabledApprove.disabled).toBe(true)
 
-  it('shows an error alert if loading outbox items fails', async () => {
-    await renderOutbox(async (api) => {
-      api.listActionProposals = () => Promise.reject(new Error('network down'))
+    // Turn kill switch off -> Approve button is enabled and passes exact action_hash.
+    await api.setKillSwitch(false, 'outbox-kill-off-1')
+    const approveActionSpy = vi.spyOn(api, 'approveAction')
+    const approveProposalSpy = vi.spyOn(api, 'approveProposal')
+    const refuseProposalSpy = vi.spyOn(api, 'refuseProposal')
+
+    // Pending record proposals from stand-in fixtures are visible on Scheduled tab.
+    const pendingProposals = await api.listProposals({ include: 'waiting' })
+    expect(pendingProposals.length).toBeGreaterThanOrEqual(2)
+    const firstProp = pendingProposals[0]!
+    const secondProp = pendingProposals[1]!
+
+    const propCard1 = await screen.findByTestId(`outbox-proposal-${firstProp.id}`)
+    fireEvent.click(within(propCard1).getByTestId(`outbox-approve-proposal-${firstProp.id}`))
+    await waitFor(() => {
+      expect(approveProposalSpy).toHaveBeenCalledWith(
+        firstProp.id,
+        firstProp.items.map((i) => i.content_hash),
+        expect.stringContaining(`outbox-approve-proposal-${firstProp.id}`),
+      )
     })
-    expect(await screen.findByRole('alert')).toBeTruthy()
-    expect(screen.getByRole('alert').textContent).toContain('Could not load the outbox and receipts.')
+
+    const propCard2 = await screen.findByTestId(`outbox-proposal-${secondProp.id}`)
+    fireEvent.click(within(propCard2).getByTestId(`outbox-refuse-proposal-${secondProp.id}`))
+    await waitFor(() => {
+      expect(refuseProposalSpy).toHaveBeenCalledWith(
+        secondProp.id,
+        'not_wanted',
+        '',
+        expect.stringContaining(`outbox-refuse-proposal-${secondProp.id}`),
+      )
+    })
+
+    // Approve pending action proposal with exact action_hash.
+    const actionsBefore = await api.listActionProposals({ include: 'waiting' })
+    const targetAction = actionsBefore.find((a) => a.id === 'action-1')!
+    const waitingCard = await screen.findByTestId('outbox-item-action-1')
+    const approveBtn = within(waitingCard).getByTestId('outbox-approve-action-action-1') as HTMLButtonElement
+    await waitFor(() => expect(approveBtn.disabled).toBe(false))
+    fireEvent.click(approveBtn)
+    await waitFor(() => {
+      expect(approveActionSpy).toHaveBeenCalledWith(
+        'action-1',
+        targetAction.action_hash,
+        expect.stringContaining('outbox-approve-action-action-1'),
+      )
+    })
   })
 
-  it('shows approved-but-waiting and superseded actions without a broken Approvals link', async () => {
-    await renderOutbox(async (api) => {
-      const baseList = await api.listActionProposals({ include: 'all' })
-      api.listActionProposals = async () => [
+  it('expanding a row edits kept summary (immutable new version), pauses a learned rule, and proposes approval-gated undo without claiming Restored or leaking raw UUID in rationale (#7)', async () => {
+    let createdMailId = ''
+    let committedTrashActionId = ''
+    let ruleId = ''
+
+    const api = await renderOutbox(async (a) => {
+      const prop = await a.createProposal(
         {
-          ...baseList[0]!,
-          id: 'action-queued',
+          origin: 'rule',
+          rationale: 'Seed mail for Outbox edit & undo',
+          items: [
+            {
+              record_id: null,
+              kind: 'mail',
+              base_version_id: null,
+              set: {
+                title: 'Vendor Invoice #882',
+                kept_summary: 'Initial summary before edit',
+              },
+            },
+          ],
+        },
+        'outbox-seed-mail-1',
+      )
+      const [ver] = await a.approveProposal(prop.id, [prop.items[0]!.content_hash], 'outbox-seed-mail-approve-1')
+      createdMailId = ver!.record_id
+
+      const rule = await a.createRule(
+        {
+          name: 'Auto-file vendor receipts',
+          when: { subject_has: 'Vendor Invoice' },
+          then: { add_tags: ['Clinic'], action: 'archive' },
+        },
+        'outbox-seed-rule-1',
+      )
+      ruleId = rule.id
+
+      const trashAct = await a.createActionProposal(
+        'mail.trash',
+        { mail_id: createdMailId },
+        'Move processed invoice to Trash',
+        createdMailId,
+        'outbox-seed-trash-1',
+      )
+      const approved = await a.approveAction(trashAct.id, trashAct.action_hash, 'outbox-seed-trash-approve-1')
+      committedTrashActionId = approved.id
+
+      const origList = a.listActionProposals.bind(a)
+      a.listActionProposals = async (opts) => {
+        const items = await origList(opts)
+        return items.map((it) =>
+          it.id === committedTrashActionId
+            ? { ...it, outcome: 'committed', origin: 'rule', on_behalf_of: rule.name }
+            : it,
+        )
+      }
+    })
+
+    const card = await screen.findByTestId(`outbox-item-${committedTrashActionId}`)
+    fireEvent.click(within(card).getByTestId(`outbox-expand-${committedTrashActionId}`))
+
+    const drawer = await within(card).findByTestId(`outbox-drawer-${committedTrashActionId}`)
+
+    // 1. Edit kept summary -> writes new immutable record_versions row (seq 2)
+    const summaryInput = within(drawer).getByRole('textbox', { name: 'Edit kept summary' })
+    fireEvent.change(summaryInput, { target: { value: 'Updated Q4 vendor invoice summary' } })
+    fireEvent.click(within(drawer).getByRole('button', { name: 'Save Summary' }))
+
+    await waitFor(async () => {
+      const rec = await api.getRecord(createdMailId)
+      expect(rec.current.seq).toBe(2)
+      expect(rec.current.fields.kept_summary).toBe('Updated Q4 vendor invoice summary')
+    })
+
+    // 2. Pause learned rule -> calls editRule
+    const ruleRow = within(drawer).getByTestId(`outbox-rule-${ruleId}`)
+    fireEvent.click(within(ruleRow).getByRole('button', { name: 'Pause Rule' }))
+    await waitFor(async () => {
+      const rules = await api.listRules()
+      expect(rules.find((r) => r.id === ruleId)?.enabled).toBe(false)
+    })
+
+    // 3. Propose reversible undo -> creates pending approval-gated proposal, NEVER claims "Restored", NO raw ID in rationale
+    const undoBtn = within(drawer).getByTestId(`outbox-undo-btn-${committedTrashActionId}`)
+    fireEvent.click(undoBtn)
+    const notice = await within(card).findByTestId(`outbox-notice-${committedTrashActionId}`)
+    expect(notice.textContent).toContain('Undo proposed — awaiting your approval')
+    expect(notice.textContent).not.toMatch(/\bRestored\b/i)
+
+    const allActions = await api.listActionProposals({ include: 'all' })
+    const undoProposal = allActions.find((a) => a.action_type === 'mail.untrash_batch')
+    expect(undoProposal).toBeTruthy()
+    expect(undoProposal!.state).toBe('pending')
+    expect(undoProposal!.rationale).toBe('Undo move to Trash')
+    expect(undoProposal!.rationale).not.toContain(committedTrashActionId)
+    expect(undoProposal!.params.undoes_action_id).toBe(committedTrashActionId)
+  })
+
+  it('shows an error alert with Retry if loading outbox items fails, and surfaces load-more errors (#8)', async () => {
+    const listSpy = vi.fn().mockRejectedValue(new Error('network down'))
+    await renderOutbox(async (api) => {
+      api.listActionProposals = listSpy
+    })
+    const alert = await screen.findByTestId('outbox-error')
+    expect(alert.textContent).toContain('network down')
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    await waitFor(() =>
+      expect(
+        listSpy.mock.calls.filter((args) => (args[0] as { include?: string } | undefined)?.include === 'all'),
+      ).toHaveLength(2),
+    )
+
+    cleanup()
+    const api2 = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const viewsApi = {
+      getLifeMap: vi.fn(),
+      getLifeMapHistory: vi.fn(),
+      getOutbox: vi
+        .fn()
+        .mockResolvedValueOnce({
+          tab: 'done',
+          counts: { scheduled: 0, queue: 0, done: 2, total: 2 },
+          items: [],
+          next_cursor: 'cursor-page-2',
+        })
+        .mockRejectedValueOnce(new Error('page 2 timeout')),
+    }
+    render(
+      <ApiProvider api={api2}>
+        <Outbox viewsApi={viewsApi} />
+      </ApiProvider>,
+    )
+    const loadMoreBtn = await screen.findByRole('button', { name: 'Load more' })
+    fireEvent.click(loadMoreBtn)
+    const loadMoreAlert = await screen.findByTestId('outbox-load-more-error')
+    expect(loadMoreAlert.textContent).toContain('page 2 timeout')
+  })
+
+  it('ignores stale out-of-order tab responses in Outbox (#4)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    let resolveDone!: (val: Awaited<ReturnType<NonNullable<OutboxProps['viewsApi']>['getOutbox']>>) => void
+    const viewsApi: NonNullable<OutboxProps['viewsApi']> = {
+      getLifeMap: vi.fn(),
+      getLifeMapHistory: vi.fn(),
+      getOutbox: vi.fn<NonNullable<OutboxProps['viewsApi']>['getOutbox']>((params) => {
+        if (params?.tab === 'done') {
+          return new Promise((res) => {
+            resolveDone = res
+          })
+        }
+        return Promise.resolve({
+          tab: 'scheduled',
+          counts: { scheduled: 1, queue: 0, done: 0, total: 1 },
+          items: [
+            {
+              id: 'fresh-scheduled-1',
+              action_type: 'mail.archive',
+              params: { mail_id: 'm1' },
+              action_hash: 'h-fresh',
+              state: 'pending',
+              origin: 'owner',
+              on_behalf_of: null,
+              rationale: 'Fresh scheduled item',
+              expires_at: FIXED_NOW,
+              about_record_id: null,
+              created_at: FIXED_NOW,
+              decided_at: null,
+              outcome: null,
+              receipt: null,
+              owner_note: null,
+              tab: 'scheduled',
+              failure_reason: null,
+              linked_record: null,
+            },
+          ],
+          next_cursor: null,
+        })
+      }),
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <Outbox viewsApi={viewsApi} initialTab="done" />
+      </ApiProvider>,
+    )
+
+    // Switch to Scheduled before Done resolves.
+    const tabs = screen.getByRole('tablist', { name: 'Outbox tabs' })
+    fireEvent.click(within(tabs).getByRole('tab', { name: /Scheduled/ }))
+    expect(await screen.findByTestId('outbox-item-fresh-scheduled-1')).toBeTruthy()
+
+    // Now resolve the older Done request with stale data — must NOT overwrite Scheduled!
+    resolveDone({
+      tab: 'done',
+      counts: { scheduled: 0, queue: 0, done: 1, total: 1 },
+      items: [
+        {
+          id: 'stale-done-1',
+          action_type: 'mail.archive',
+          params: { mail_id: 'm2' },
+          action_hash: 'h-stale',
           state: 'approved',
-          outcome: null,
-          decided_at: '2026-12-14T08:50:00Z',
+          origin: 'owner',
+          on_behalf_of: null,
+          rationale: 'Stale done item',
+          expires_at: FIXED_NOW,
+          about_record_id: null,
+          created_at: FIXED_NOW,
+          decided_at: FIXED_NOW,
+          outcome: 'committed',
+          receipt: null,
+          owner_note: null,
+          tab: 'done',
+          failure_reason: null,
+          linked_record: null,
         },
-        {
-          ...baseList[0]!,
-          id: 'action-superseded',
-          state: 'superseded',
-          outcome: null,
-          decided_at: '2026-12-14T08:40:00Z',
-        },
-      ]
+      ],
+      next_cursor: null,
     })
-
-    const queued = await screen.findByTestId('outbox-item-action-queued')
-    expect(queued.getAttribute('data-outcome')).toBe('queued')
-    expect(queued.textContent).toContain('Approved — waiting to run')
-    expect(within(queued).queryByRole('link', { name: 'Review in Approvals' })).toBeNull()
-
-    const superseded = screen.getByTestId('outbox-item-action-superseded')
-    expect(superseded.getAttribute('data-outcome')).toBe('superseded')
-    expect(superseded.textContent).toContain('Superseded')
-    expect(within(superseded).queryByRole('link', { name: 'Review in Approvals' })).toBeNull()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.getByTestId('outbox-item-fresh-scheduled-1')).toBeTruthy()
+    expect(screen.queryByTestId('outbox-item-stale-done-1')).toBeNull()
   })
 
   it('ignores later conflicted audit events so failed receipts keep their real provider reason', async () => {
@@ -142,5 +367,135 @@ describe('Outbox', () => {
     const notice = within(failed).getByTestId('failed-receipt-notice')
     expect(notice.textContent).toContain('the mail provider refused the connection')
     expect(notice.textContent).not.toContain('proposal_not_pending')
+  })
+
+  it('renders full §11 record diffs (#23) and complete action parameters (#25) before Approve on Scheduled tab', async () => {
+    const api = await renderOutbox(undefined, { initialTab: 'scheduled' })
+
+    // Record proposal shows item title and old -> new facet values before Approve.
+    const pendingProposals = await api.listProposals({ include: 'waiting' })
+    const firstProp = pendingProposals[0]!
+    const propCard = await screen.findByTestId(`outbox-proposal-${firstProp.id}`)
+    const firstItem = firstProp.items[0]!
+    const firstChange = firstItem.changes[0]!
+    expect(propCard.textContent).toContain(String(firstChange.new))
+    expect(propCard.textContent).toContain('→')
+
+    // Pending action proposal shows complete ActionParams preview before Approve.
+    const actionPreview = await screen.findByTestId('outbox-action-preview-action-1')
+    expect(actionPreview.textContent).toBeTruthy()
+  })
+
+  it('keeps all rules manageable with empty action history (#18), clears subject_has when emptied (#02/#24), and builds batch undo from committed per-mail receipts only (#05/#21) while omitting mail.archive undo (#03/#22)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const rule = await api.createRule(
+      {
+        name: 'Newsletter rule',
+        when: { sender: 'news@example.test', subject_has: 'Digest' },
+        then: { add_tags: ['Clinic'], action: 'archive' },
+      },
+      'gb9-rule-clear-1',
+    )
+    const editRuleSpy = vi.spyOn(api, 'editRule')
+
+    const emptyViews: NonNullable<OutboxProps['viewsApi']> = {
+      getLifeMap: vi.fn(),
+      getLifeMapHistory: vi.fn(),
+      getOutbox: vi.fn().mockResolvedValue({
+        tab: 'done',
+        counts: { scheduled: 0, queue: 0, done: 2, total: 2 },
+        items: [
+          {
+            id: 'partial-batch-1',
+            action_type: 'mail.trash_batch',
+            params: { mail_ids: ['m-ok-1', 'm-failed-2', 'm-gone-3'] },
+            action_hash: 'h-batch-1',
+            state: 'approved',
+            origin: 'owner',
+            on_behalf_of: null,
+            rationale: 'Clean up 3 items',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: FIXED_NOW,
+            outcome: 'failed',
+            receipt: {
+              receipts: [
+                { mail_id: 'm-ok-1', status: 'committed' },
+                { mail_id: 'm-failed-2', status: 'failed' },
+                { mail_id: 'm-gone-3', status: 'already_gone' },
+              ],
+            },
+            owner_note: null,
+            tab: 'done',
+            failure_reason: '1 mail failed',
+            linked_record: null,
+          },
+          {
+            id: 'archived-1',
+            action_type: 'mail.archive',
+            params: { mail_id: 'm-arch-1' },
+            action_hash: 'h-arch-1',
+            state: 'approved',
+            origin: 'owner',
+            on_behalf_of: null,
+            rationale: 'Archive newsletter',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: FIXED_NOW,
+            outcome: 'committed',
+            receipt: { provider: 'gmail' },
+            owner_note: null,
+            tab: 'done',
+            failure_reason: null,
+            linked_record: null,
+          },
+        ],
+        next_cursor: null,
+      }),
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <Outbox viewsApi={emptyViews} initialTab="done" />
+      </ApiProvider>,
+    )
+
+    // #18 & #02/#24: Dedicated Rules & Automation section renders rule; clearing subject_has omits it from `when`.
+    const rulesSection = await screen.findByTestId('outbox-rules-management')
+    const ruleRow = await within(rulesSection).findByTestId(`outbox-rule-${rule.id}`)
+    fireEvent.click(within(ruleRow).getByRole('button', { name: 'Tweak Rule' }))
+    const subjInput = within(ruleRow).getByRole('textbox', { name: /Subject match for Newsletter rule/ })
+    fireEvent.change(subjInput, { target: { value: '' } })
+    fireEvent.click(within(ruleRow).getByRole('button', { name: 'Save Rule' }))
+    await waitFor(() => {
+      expect(editRuleSpy).toHaveBeenCalledWith(
+        rule.id,
+        { when: { sender: 'news@example.test' } },
+        expect.any(String),
+      )
+    })
+
+    // #05 & #21: Partially failed mail.trash_batch proposes undo ONLY for status==='committed' mail ('m-ok-1').
+    const batchCard = await screen.findByTestId('outbox-item-partial-batch-1')
+    fireEvent.click(within(batchCard).getByTestId('outbox-expand-partial-batch-1'))
+    const createActionSpy = vi.spyOn(api, 'createActionProposal')
+    fireEvent.click(await within(batchCard).findByTestId('outbox-undo-btn-partial-batch-1'))
+    await waitFor(() => {
+      expect(createActionSpy).toHaveBeenCalledWith(
+        'mail.untrash_batch',
+        { mail_ids: ['m-ok-1'], undoes_action_id: 'partial-batch-1' },
+        'Undo batch move to Trash',
+        null,
+        expect.any(String),
+      )
+    })
+
+    // #03 & #22: Committed mail.archive does NOT offer broken mail.label_add('INBOX') undo.
+    const archCard = await screen.findByTestId('outbox-item-archived-1')
+    fireEvent.click(within(archCard).getByTestId('outbox-expand-archived-1'))
+    await within(archCard).findByTestId('outbox-drawer-archived-1')
+    expect(within(archCard).queryByTestId('outbox-undo-btn-archived-1')).toBeNull()
   })
 })

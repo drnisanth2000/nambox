@@ -49,6 +49,7 @@ import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
+import { ViewsService } from './views/index.js';
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 
@@ -276,6 +277,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         ...(patientPresidioUrl
           ? { deidentifier: createPresidioDeidentifier(new SerializedPresidioClient(new HttpPresidio(patientPresidioUrl))) }
           : {}),
+      };
+      appOpts.views = {
+        service: new ViewsService({ sql, tenantId, clock: systemClock }),
       };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 

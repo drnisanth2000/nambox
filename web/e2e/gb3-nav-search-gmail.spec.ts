@@ -15,8 +15,8 @@ test.describe('GB3 Navigation Shell, ⌘K Search, Gmail Tabs & Last pulled', () 
     })
 
     await page.goto('/')
-    await expect(page).toHaveURL(/\/today/)
-    await expect(page.getByRole('heading', { level: 1, name: 'Today' })).toBeVisible()
+    await expect(page).toHaveURL(/\/inbox/)
+    await expect(page.getByRole('heading', { level: 1, name: 'Inbox' })).toBeVisible()
 
     // Zero horizontal overflow at Desktop (1440x900), Tablet (834x1120), Phone (390x844).
     const overflow = await page.evaluate(() => ({
@@ -38,15 +38,14 @@ test.describe('GB3 Navigation Shell, ⌘K Search, Gmail Tabs & Last pulled', () 
     if (testInfo.project.name === 'phone') {
       const mobileNav = page.getByRole('navigation', { name: 'Mobile navigation' })
       await expect(mobileNav).toBeVisible()
-      for (const label of ['Today', 'Inbox', 'MyBox', 'Outbox']) {
+      for (const label of ['Inbox', 'Outbox', 'MyBox', 'Settings']) {
         await expect(mobileNav.getByRole('link', { name: label })).toBeVisible()
       }
     } else if (testInfo.project.name === 'desktop') {
       const places = page.getByRole('navigation', { name: 'Places' })
-      await expect(places.getByRole('link', { name: 'Today' })).toBeVisible()
       await expect(places.getByRole('link', { name: 'Inbox' })).toBeVisible()
-      await expect(places.getByRole('link', { name: 'MyBox' })).toBeVisible()
       await expect(places.getByRole('link', { name: 'Outbox' })).toBeVisible()
+      await expect(places.getByRole('link', { name: 'MyBox' })).toBeVisible()
 
       // Collapsible rail on desktop.
       await page.getByRole('button', { name: 'Collapse the sidebar' }).click()

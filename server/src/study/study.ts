@@ -16,7 +16,8 @@ import { assignStudySlot, type Rng } from './random.js';
 
 export const STUDY_MAX_MAILS = 1000;
 const STUDY_WINDOW_MONTHS = 6;
-const ENTRY_KIND = 'study_entry';
+export const STUDY_ENTRY_KIND = 'study_entry';
+const ENTRY_KIND = STUDY_ENTRY_KIND;
 const SYSTEM = { id: null, kind: 'system' } as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ALLOWED_ACTIONS = new Set(['keep', 'archive', 'reply', 'trash']);
@@ -363,7 +364,8 @@ export class StudyService {
       const rows = await tx<{ outcome: StudyOutcome | null }[]>`
         SELECT v.fields->>'outcome' AS outcome
         FROM records r JOIN record_versions v ON v.id = r.current_version_id
-        WHERE r.kind = ${ENTRY_KIND}`;
+        WHERE r.kind = ${ENTRY_KIND}
+          AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'`;
       const outcomes: Record<StudyOutcome, number> = {
         both_agreed: 0,
         only_rules: 0,
@@ -391,7 +393,9 @@ export class StudyService {
         WHERE r.kind = ${ENTRY_KIND}
           AND EXISTS (
             SELECT 1 FROM record_versions v
-            WHERE v.record_id = r.id AND v.fields->>'mail_id' = ${mailId}
+            WHERE v.record_id = r.id
+              AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'
+              AND v.fields->>'mail_id' = ${mailId}
           )
         LIMIT 1
         FOR NO KEY UPDATE OF r`;
@@ -399,19 +403,22 @@ export class StudyService {
       const [row] = await tx<EntryRow[]>`
         SELECT ${locked.id}::uuid AS record_id, v.id AS version_id, v.fields
         FROM record_versions v
-        WHERE v.id = ${locked.current_version_id}`;
+        WHERE v.id = ${locked.current_version_id}
+          AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'`;
       return row;
     }
     const [row] = await tx<EntryRow[]>`
       SELECT r.id AS record_id, v.id AS version_id, v.fields
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
-      WHERE r.kind = ${ENTRY_KIND} AND v.fields->>'mail_id' = ${mailId}
+      WHERE r.kind = ${ENTRY_KIND}
+        AND v.fields->>'study_mode' IS DISTINCT FROM 'three_way'
+        AND v.fields->>'mail_id' = ${mailId}
       LIMIT 1`;
     return row;
   }
 }
 
-function validateAndNormalizeChoice(c: unknown): MailChoice {
+export function validateAndNormalizeChoice(c: unknown): MailChoice {
   if (c === null || typeof c !== 'object' || Array.isArray(c)) {
     throw new ApiError(422, 'invalid_params', 'Choice must be an object with tags and action');
   }
@@ -433,7 +440,7 @@ function validateAndNormalizeChoice(c: unknown): MailChoice {
   };
 }
 
-function sameChoice(a: MailChoice, b: MailChoice): boolean {
+export function sameChoice(a: MailChoice, b: MailChoice): boolean {
   if (a.action !== b.action) return false;
   const aTags = [...a.tags].sort();
   const bTags = [...b.tags].sort();

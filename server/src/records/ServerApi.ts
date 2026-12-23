@@ -28,6 +28,8 @@ import {
 import { withTenant } from '../db/tenant.js';
 
 const DAY = 24 * 3600 * 1000;
+const INTERNAL_RECORD_KINDS = new Set(['study_entry', 'workspace_context_card', 'ml_model_weights']);
+const isInternalKind = (kind: string): boolean => INTERNAL_RECORD_KINDS.has(kind);
 
 interface VersionRow {
   id: string; record_id: string; seq: number; parent_version_id: string | null; fields: Fields;
@@ -129,7 +131,7 @@ export class ServerApi implements NamBoxApi {
   async getVersions(id: string): Promise<Version[]> {
     return this.tx(async (tx) => {
       const rec = await this._record(tx, id);
-      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
+      if (!rec || isInternalKind(rec.kind)) throw new ApiError(404, 'not_found', 'No such record');
       return (await this._versionRows(tx, { recordId: id })).map(toVersion);
     });
   }
@@ -137,7 +139,7 @@ export class ServerApi implements NamBoxApi {
   async getVersion(id: string, vid: string): Promise<Version> {
     return this.tx(async (tx) => {
       const rec = await this._record(tx, id);
-      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such version of this record');
+      if (!rec || isInternalKind(rec.kind)) throw new ApiError(404, 'not_found', 'No such version of this record');
       const [row] = isUuid(vid) ? await this._versionRows(tx, { versionId: vid }) : [];
       if (!row || row.record_id !== id) throw new ApiError(404, 'not_found', 'No such version of this record');
       return toVersion(row);
@@ -238,7 +240,7 @@ export class ServerApi implements NamBoxApi {
              v.content_hash, v.created_at, v.created_by, v.source
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
-       WHERE r.kind <> 'study_entry' AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
+       WHERE r.kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights') AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
     return rows.map((r) => ({ id: r.record_id, kind: r.kind, current: toVersion(r) }));
   }
 
@@ -353,6 +355,11 @@ export class ServerApi implements NamBoxApi {
     try {
       const { ctx, attachmentsOf } = await this._buildContext(tx, intent);
       const proposal = await buildProposal(ctx, intent, this.clock.now());
+      for (const item of proposal.items) {
+        if (isInternalKind(item.kind)) {
+          throw new ApiError(422, 'invalid_params', 'This record kind is managed through its dedicated endpoint', { kind: item.kind });
+        }
+      }
       // PROVISIONAL until encrypted facets have storage: any write whose intent or merged snapshot
       // includes a PHI facet is refused before anything is stored (§11.1, §11.10 step 4), so an
       // unrelated edit can never copy plaintext PHI into proposals, proposal_items, record_versions,
@@ -540,7 +547,13 @@ export class ServerApi implements NamBoxApi {
     if (lockIds.length > 0) await tx`SELECT id FROM records WHERE id = ANY(${lockIds}::uuid[]) ORDER BY id FOR NO KEY UPDATE`;
     const checked = new Set<string>();
     for (const item of p.items) {
+      if (isInternalKind(item.kind)) {
+        throw new ApiError(422, 'invalid_params', 'This record kind is managed through its dedicated endpoint', { kind: item.kind });
+      }
       const rec = await this._record(tx, item.record_id);
+      if (rec && isInternalKind(rec.kind)) {
+        throw new ApiError(422, 'invalid_params', 'This record kind is managed through its dedicated endpoint', { kind: rec.kind });
+      }
       if (checked.has(item.record_id)) {
         throw await this._stale(tx, p, 'record_moved', 'A record appears twice in this proposal', item.record_id, auditHash);
       }
@@ -1156,7 +1169,7 @@ export class ServerApi implements NamBoxApi {
                media_types, workspaces, department, people, tags,
                waiting_on, due_at, completed_at, sensitivity
           FROM v_current_records
-         WHERE kind <> 'study_entry'
+         WHERE kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights')
            AND ${includeTrashed ? tx`true` : tx`NOT trashed AND deleted_at IS NULL`}
            AND ${kinds ? tx`kind = ANY(${kinds}::text[])` : tx`true`}
            AND ${workspace ? tx`sensitivity NOT IN ('phi', 'vault') AND ${workspace} = ANY(workspaces)` : tx`true`}
@@ -1215,7 +1228,7 @@ export class ServerApi implements NamBoxApi {
         SELECT r.id AS record_id, v.id AS version_id, v.body, v.content_hash, v.erased_at
           FROM records r
           JOIN record_versions v ON v.id = r.current_version_id AND v.tenant_id = r.tenant_id
-         WHERE r.id = ${id} AND r.kind <> 'study_entry'`;
+         WHERE r.id = ${id} AND r.kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights')`;
       if (!row) throw new ApiError(404, 'not_found', 'No such record');
       return {
         record_id: row.record_id,
@@ -1235,7 +1248,7 @@ export class ServerApi implements NamBoxApi {
     }
     return this.tx(async (tx) => {
       const rec = await this._record(tx, id);
-      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
+      if (!rec || isInternalKind(rec.kind)) throw new ApiError(404, 'not_found', 'No such record');
       const row = await dbGetRecordVersionAsOf(tx, id, new Date(ms));
       if (!row) throw new ApiError(404, 'not_found', 'No version existed at that time');
       const source = row.source as Version['source'];
@@ -1267,7 +1280,7 @@ export class ServerApi implements NamBoxApi {
     if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such record');
     return this.tx(async (tx) => {
       const rec = await this._record(tx, id);
-      if (!rec || rec.kind === 'study_entry') throw new ApiError(404, 'not_found', 'No such record');
+      if (!rec || isInternalKind(rec.kind)) throw new ApiError(404, 'not_found', 'No such record');
       const rows = await dbListRecordRelations(tx, id);
       return rows.map((r) => ({
         id: r.id,
@@ -1308,7 +1321,7 @@ export class ServerApi implements NamBoxApi {
     return this.tx(async (tx) => {
       const fromRec = await this._record(tx, input.from_record_id);
       const toRec = await this._record(tx, input.to_record_id);
-      if (!fromRec || !toRec || fromRec.kind === 'study_entry' || toRec.kind === 'study_entry') {
+      if (!fromRec || !toRec || isInternalKind(fromRec.kind) || isInternalKind(toRec.kind)) {
         throw new ApiError(404, 'not_found', 'Source or target record not found');
       }
       try {

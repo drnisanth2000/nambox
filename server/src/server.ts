@@ -6,6 +6,7 @@ import postgres, { type Sql } from 'postgres';
 import { systemClock } from '../../web/src/api/clock.js';
 import { ApiError } from '../../web/src/api/errors.js';
 import { AiAsker, HttpOpenRouterTransport } from './ai/ask/index.js';
+import { assertPinnedModelVersion } from './ai/decision/index.js';
 import { DecodeMismatchService } from './ai/decode/mismatches.js';
 import { HttpPresidio } from './ai/encode/index.js';
 import {
@@ -23,11 +24,14 @@ import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
 import { createCachedLabelLoader } from './mail/routes.js';
 import { createGmailAttachmentFetcher } from './pdf/index.js';
+import { ContextCardsService } from './context/index.js';
+import { StructuralClassifier } from './ml/index.js';
 import { ServerApi } from './records/ServerApi.js';
+import { SmartRouter } from './router/index.js';
 import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
-import { BudgetService, StudyService } from './study/index.js';
+import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 
@@ -139,6 +143,30 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const studyService = new StudyService({ sql, tenantId, studyStart });
       appOpts.study = studyService;
       appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
+      const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
+      const contextCards = new ContextCardsService({ sql, tenantId });
+      const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();
+      let validatedDecisionModel: string | undefined;
+      if (decisionModelEnv) {
+        try {
+          validatedDecisionModel = assertPinnedModelVersion(decisionModelEnv);
+        } catch {
+          console.warn('NamBox Decision Model disabled: NAMBOX_DECISION_MODEL must be an explicitly pinned safe model version');
+        }
+      }
+      const smartRouter = new SmartRouter({
+        rules: appOpts.rules as RulesService,
+        classifier: new StructuralClassifier(),
+        ...(env.NAMBOX_OPENROUTER_MODEL?.trim() ? { generativeModelId: env.NAMBOX_OPENROUTER_MODEL.trim() } : {}),
+        ...(validatedDecisionModel ? { pinnedDecisionModelId: validatedDecisionModel } : {}),
+        shadowMode: true,
+      });
+      appOpts.routerV2 = {
+        router: smartRouter,
+        threeWayStudy,
+        contextCards,
+        tenantId,
+      };
       const secrets = new SecretStore(sql, keyring);
       appOpts.auth = new AuthService({
         sql,
@@ -289,7 +317,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                 if (res.askResult && !res.askResult.ok && res.askResult.reason === 'budget_refused') {
                   throw new Error(`Deferred AI suggestion refused (${res.askResult.reason})`);
                 }
-              });
+              }, { supportedEngines: new Set(['generative']) });
             })()
               .catch((err) => {
                 const kind = err instanceof Error ? err.name : 'Error';

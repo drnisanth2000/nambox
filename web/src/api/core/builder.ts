@@ -69,6 +69,9 @@ function valueFits(def: FacetDef, value: unknown): boolean {
     case 'url':
     case 'email':
     case 'phone':
+      if (def.cardinality === 'many') {
+        return Array.isArray(value) && value.every((v) => typeof v === 'string');
+      }
       return typeof value === 'string';
     default:
       return true;

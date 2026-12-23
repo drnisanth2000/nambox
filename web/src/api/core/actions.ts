@@ -69,10 +69,18 @@ const filedFile: Check = (v) => {
 
 interface Shape { required: Record<string, Check>; optional?: Record<string, Check> }
 
+const positiveIntUpTo90: Check = (v) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 90;
 const outgoing = { from_address: singleAddress, to: list(singleAddress, 1), subject: headerText, body: text };
+const outgoingOptional = {
+  cc: list(singleAddress),
+  retention: oneOf('keep_short_summary', 'keep_full_body', 'dont_retain', 'save_gmail_draft'),
+  workspace: text,
+  waiting_for_reply_days: positiveIntUpTo90,
+  due_at: text,
+};
 const SHAPES: Record<FirstReleaseActionType, Shape> = {
-  'mail.reply': { required: { mail_id: text, ...outgoing }, optional: { cc: list(singleAddress) } },
-  'mail.new': { required: outgoing, optional: { cc: list(singleAddress) } },
+  'mail.reply': { required: { mail_id: text, ...outgoing }, optional: outgoingOptional },
+  'mail.new': { required: outgoing, optional: outgoingOptional },
   'mail.forward': { required: { mail_id: text, from_address: singleAddress, to: list(singleAddress, 1), body: text },
     optional: { subject: headerText, cc: list(singleAddress) } },
   'mail.archive': { required: { mail_id: text } },
@@ -81,7 +89,7 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   'mail.mark_read': { required: { mail_id: text } },
   'mail.mark_unread': { required: { mail_id: text } },
   'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(singleAddress) } },
-  'mail.trash': { required: { mail_id: text }, optional: { after_action_id: text } },
+  'mail.trash': { required: { mail_id: text }, optional: { after_action_id: text, erase_content: bool } },
   'mail.delete_forever': { required: { mail_id: text }, optional: { after_action_id: text } },
   'mail.trash_batch': { required: { mail_ids: uniqueTexts } },
   'mail.untrash_batch': { required: { mail_ids: uniqueTexts, undoes_action_id: text } },

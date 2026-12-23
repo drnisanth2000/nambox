@@ -47,7 +47,7 @@ const SECURITY_ALERT_PATTERNS: Array<{ re: RegExp; category: SecurityAlertCatego
     label: 'Unrecognized Login',
   },
   {
-    re: /\b(?:password\s+(?:was\s+|has\s+been\s+)?(?:changed|reset|updated)|your\s+password\s+has\s+been\s+(?:changed|reset|updated)|pin\s+(?:was\s+|has\s+been\s+)?changed)\b/i,
+    re: /\b(?:password\s+(?:was\s+|has\s+(?:been\s+)?)?(?:changed|reset|updated)|your\s+password\s+has\s+(?:been\s+)?(?:changed|reset|updated)|pin\s+(?:was\s+|has\s+(?:been\s+)?)?changed)\b/i,
     category: 'password_changed',
     label: 'Password Changed',
   },

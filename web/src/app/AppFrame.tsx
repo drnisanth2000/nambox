@@ -19,6 +19,7 @@ import { Rules } from '../screens/Rules/Rules'
 import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { Today } from '../screens/Today/Today'
+import { NewModal } from '../components/NewModal'
 import { ScreenHeader } from '../ui/ScreenHeader'
 import { useApi, useLiveEventsSync, useSwrCache, useWriteCount } from './ApiContext'
 import { CommandPalette } from './CommandPalette'
@@ -688,66 +689,13 @@ function AuthenticatedShell({
         onOpenNew={openNewDialog}
       />
 
-      {newDialogOpen ? (
-        <div
-          className={css.modalBackdrop}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeNewDialog()
-          }}
-        >
-          <div
-            ref={newDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="New item"
-            className={css.modal}
-            onKeyDown={onNewDialogKeyDown}
-          >
-            <div className={css.modalHeader}>
-              <h2 className={css.modalTitle}>New item</h2>
-              <button
-                ref={newDialogCloseBtnRef}
-                type="button"
-                aria-label="Close new item dialog"
-                className={css.modalClose}
-                onClick={closeNewDialog}
-              >
-                <Icon name="close" size={16} />
-              </button>
-            </div>
-            <p style={{ margin: 0, fontSize: 13.5, color: 'var(--text-2)' }}>
-              Start a new draft or record. Nothing is sent or changed in Gmail without your approval.
-            </p>
-            <div className={css.modalActions}>
-              <Link
-                to="/outbox"
-                className={css.modalAction}
-                onClick={closeNewDialog}
-              >
-                <Icon name="out" size={16} />
-                <span>Open Outbox to review or send drafts</span>
-              </Link>
-              <Link
-                to="/inbox"
-                className={css.modalAction}
-                onClick={closeNewDialog}
-              >
-                <Icon name="inbox" size={16} />
-                <span>Open Inbox to triage or propose actions</span>
-              </Link>
-              <Link
-                to="/approvals"
-                className={css.modalAction}
-                onClick={closeNewDialog}
-              >
-                <Icon name="action" size={16} />
-                <span>Review pending approvals</span>
-              </Link>
-            </div>
-            <p className={css.modalNote}>One inbox, one outbox, nothing leaves without you.</p>
-          </div>
-        </div>
-      ) : null}
+      <NewModal
+        open={newDialogOpen}
+        onClose={closeNewDialog}
+        emailProps={{
+          ...(matchWorkspaceRoute(route) ? { initialWorkspace: matchWorkspaceRoute(route)! } : {}),
+        }}
+      />
     </div>
   )
 }

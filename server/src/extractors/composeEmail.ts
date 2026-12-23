@@ -2,6 +2,7 @@
 // per workspace, 4 explicit retention choices, and optional Waiting for Reply (N days).
 // HARD INVARIANT: Never sends email directly — always creates an approval-gated §11 ActionProposal.
 // When retention is `dont_retain`, zero body or summary is stored in NamBox canonical fields.
+import { randomUUID } from 'node:crypto';
 import type { ActionParamsByType, ActionProposal, NamBoxApi } from '../../../web/src/api/contract.js';
 import type { CanonicalFieldsPatch } from './types.js';
 
@@ -196,8 +197,9 @@ export function buildComposeEmailPlan(
       ? 'mail.reply'
       : 'mail.new';
 
-  // Strictly match checkActionParams (web/src/api/core/actions.ts): only from_address, to, cc, subject, body, and mail_id.
-  // Retention, workspace, waiting_for_reply_days, and due_at stay on ComposeEmailPlan / canonical_retention_fields.
+  // Strictly match checkActionParams (web/src/api/core/actions.ts):
+  // mail.new / mail.reply accept typed retention, workspace, waiting_for_reply_days, and due_at so
+  // MailOutRunner enforces retention, workspace tags, and Waiting for Reply on the canonical sent record.
   const outgoingBase: Record<string, unknown> = {
     from_address: matchedIdentity.address,
     to: toList,
@@ -205,12 +207,17 @@ export function buildComposeEmailPlan(
     subject,
     body,
   };
+  const sendMeta: Record<string, unknown> = {
+    retention: req.retention,
+    workspace: matchedIdentity.workspace,
+    ...(waitingDays !== null ? { waiting_for_reply_days: waitingDays, due_at: dueAt } : {}),
+  };
 
   const actionParams: Record<string, unknown> = actionType === 'mail.reply'
-    ? { mail_id: req.reply_to_mail_id!.trim(), ...outgoingBase }
+    ? { mail_id: req.reply_to_mail_id!.trim(), ...outgoingBase, ...sendMeta }
     : actionType === 'mail.save_draft'
       ? { mail_id: req.reply_to_mail_id?.trim() ?? null, ...outgoingBase }
-      : outgoingBase;
+      : { ...outgoingBase, ...sendMeta };
 
   const isDontRetain = req.retention === 'dont_retain';
   const retainedBody = req.retention === 'keep_full_body';
@@ -222,12 +229,14 @@ export function buildComposeEmailPlan(
         retention_mode: 'ephemeral',
         retention_choice: 'dont_retain',
         workspaces: [matchedIdentity.workspace],
+        workspace_tags: [matchedIdentity.workspace],
         ...(waitingDays !== null ? { waiting_on: 'Waiting for Reply', due_at: dueAt } : {}),
       }
     : {
         retention_mode: 'normal',
         retention_choice: req.retention,
         workspaces: [matchedIdentity.workspace],
+        workspace_tags: [matchedIdentity.workspace],
         ...(retainedSummary ? { kept_summary: buildShortSummary(subject, body) } : {}),
         ...(retainedBody ? { kept_full_body: true } : {}),
         ...(waitingDays !== null ? { waiting_on: 'Waiting for Reply', due_at: dueAt } : {}),
@@ -269,7 +278,7 @@ export async function proposeComposeEmail(input: {
       ? `Save draft via verified send-as (${plan.audit_metadata.workspace})`
       : `Send ${plan.audit_metadata.mode} email via verified send-as (${plan.audit_metadata.workspace}, retention: ${plan.retention})`;
     const aboutRecordId = input.request.reply_to_mail_id?.trim() || null;
-    const key = input.idempotencyKey ?? `compose-${plan.action_type}-${Date.now()}`;
+    const key = input.idempotencyKey ?? `compose-${plan.action_type}-${randomUUID()}`;
     const proposal = plan.action_type === 'mail.reply'
       ? await input.records.createActionProposal(
           'mail.reply',

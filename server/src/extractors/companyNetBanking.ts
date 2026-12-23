@@ -35,11 +35,12 @@ export interface CompanyNetBankingExtraction {
 const SPECIFIC_RAIL_RE = /\b(NEFT|RTGS|IMPS)\b/i;
 const GENERIC_RAIL_RE = /\b(NetBanking)\b/i;
 const CORPORATE_SIGNAL_RE = /\b(?:companybank|corporate\s+netbanking|current\s+account|corporate\s+banking|company\s+account|vendor\s+payout|neft|rtgs|imps)\b/i;
-const PERSONAL_UPI_RE = /\bpersonal\s+upi\b|[a-z0-9._-]{2,64}@[a-z]{2,15}(?![.\w])/i;
+const PERSONAL_UPI_RE = /\b(?:personal\s+upi|upi|vpa)\b|[a-z0-9._-]{2,64}@[a-z]{2,15}(?![.\w])/i;
 const AMOUNT_RE = /(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i;
 const ACCOUNT_LAST4_RE = /(?:current\s+a\/c|a\/c|acct|account)\s*(?:no\.?|number)?\s*(?:ending(?:\s+with|\s+in)?|xx+|x+|\*+)?\s*[x*]*(\d{4})\b/i;
 const REF_RE = /\b(?:utr|ref(?:erence)?(?:\s*no\.?|\s*id)?|txn\s*id)\s*[:#\-]?\s*([A-Z0-9]{6,24})\b/i;
-const COUNTERPARTY_RE = /(?:beneficiary|counterparty|paid\s+to|transferred\s+to|received\s+from|from)\s*[:\-]?\s*([A-Z][A-Za-z0-9 &.,'-]{1,48}?)(?:\s*(?:\(|on\s+\d|ref|utr|via|\.)|$)/i;
+const EXPLICIT_COUNTERPARTY_RE = /(?:beneficiary|counterparty|paid\s+to|transferred\s+to|received\s+from)\s*[:\-]?\s*([A-Z][A-Za-z0-9 &.,'-]{1,48}?)(?=\s*(?:\(|on\s+\d|ref|utr|via|\n|\.(?:\s|$))|$)/i;
+const INWARD_FROM_RE = /\bfrom\s*[:\-]?\s*(?!account\b|a\/c\b|current\s+a\/c\b)([A-Z][A-Za-z0-9 &.,'-]{1,48}?)(?=\s*(?:\(|on\s+\d|ref|utr|via|\n|\.(?:\s|$))|$)/i;
 const BANK_NAME_RE = /\b(CompanyBank|[A-Z][A-Za-z0-9]+\s+Bank)\b/;
 const DATE_RE = /\bon\s+(\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})/i;
 const CREDIT_RE = /\b(?:credited|received\s+from|inward\s+(?:neft|rtgs|imps))\b/i;
@@ -76,7 +77,10 @@ export function parseCompanyNetBanking(msg: ExtractableMessage): CompanyNetBanki
   const bankName = BANK_NAME_RE.exec(combined)?.[1]?.trim() ?? 'CompanyBank';
   const accountLast4 = ACCOUNT_LAST4_RE.exec(combined)?.[1] ?? null;
   const referenceNo = REF_RE.exec(combined)?.[1] ?? null;
-  const counterparty = COUNTERPARTY_RE.exec(combined)?.[1]?.trim() ?? null;
+  const counterparty = (
+    EXPLICIT_COUNTERPARTY_RE.exec(combined)?.[1]
+    ?? (direction === 'credit' ? INWARD_FROM_RE.exec(combined)?.[1] : undefined)
+  )?.trim() ?? null;
   const dateRaw = DATE_RE.exec(combined)?.[1];
   const transactionDate = dateRaw
     ? parseIndianDateToIso(dateRaw)

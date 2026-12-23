@@ -18,6 +18,7 @@ import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
+import { proposeExtractedFields, runZeroAiExtractors } from './extractors/index.js';
 import { connectGmail, fetchGmailAttachment } from './mail/in/index.js';
 import { MailSyncWorker, triageImportedMail } from './mail/live/index.js';
 import { gmailLogin } from './mail/login/index.js';
@@ -192,21 +193,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         sendAsIdentities: async () => {
           if (verifiedSendAs.size === 0) return [];
           const setupState = await setupForWorkflows.getSetup();
-          const byAddress = new Map<string, string>();
+          const identities: Array<{ workspace: string; address: string; display_name: string; verified: true }> = [];
+          const seenPairs = new Set<string>();
           for (const ws of setupState.workspaces) {
-            for (const addr of ws.addresses) {
-              byAddress.set(addr.trim().toLowerCase(), ws.name);
+            const wsName = ws.name.trim();
+            if (!wsName) continue;
+            for (const rawAddr of ws.addresses) {
+              const address = rawAddr.trim().toLowerCase();
+              if (!address || !verifiedSendAs.has(address)) continue;
+              const pairKey = `${wsName.toLowerCase()}::${address}`;
+              if (seenPairs.has(pairKey)) continue;
+              seenPairs.add(pairKey);
+              identities.push({
+                workspace: wsName,
+                address,
+                display_name: `${wsName} Mailbox`,
+                verified: true,
+              });
             }
           }
-          return [...verifiedSendAs].map((address) => {
-            const workspace = byAddress.get(address) ?? 'Personal';
-            return {
-              workspace,
-              address,
-              display_name: `${workspace} Mailbox`,
-              verified: true as const,
-            };
-          });
+          return identities;
         },
       };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
@@ -395,6 +401,34 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   console.error(`NamBox post-import triage error (${kind})`);
                 },
               });
+              // GB8 (V2-21/V2-22): Run <2ms zero-AI extractors on imported non-held mail and create approval-gated §11 proposals.
+              for (const mailId of mailIds) {
+                try {
+                  const rec = await recordsApi.getRecord(mailId);
+                  if (typeof rec.current.fields.held === 'string') continue;
+                  const sender = typeof rec.current.fields.sender === 'string' ? rec.current.fields.sender : '';
+                  const subject = typeof rec.current.fields.title === 'string' ? rec.current.fields.title : '';
+                  const body = rec.current.body ?? '';
+                  if (!sender || (!subject && !body)) continue;
+                  const wsTags = Array.isArray(rec.current.fields.workspace_tags)
+                    ? rec.current.fields.workspace_tags.filter((t): t is string => typeof t === 'string')
+                    : [];
+                  const bundle = runZeroAiExtractors({
+                    record_id: mailId,
+                    sender,
+                    subject,
+                    body,
+                    ...(wsTags.length === 1 ? { workspace: wsTags[0]! } : {}),
+                  });
+                  await proposeExtractedFields(recordsApi, {
+                    recordId: mailId,
+                    baseVersionId: rec.current.id,
+                    bundle,
+                  });
+                } catch {
+                  // Best-effort zero-AI extraction; never fail inbound mail sync.
+                }
+              }
               if (mailIds.length > 0) {
                 eventBus.publish('proposals.changed', undefined, tenantId);
                 eventBus.publish('actions.changed', undefined, tenantId);

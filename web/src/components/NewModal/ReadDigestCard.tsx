@@ -1,6 +1,6 @@
 // GB8 (V2-18, V2-25): Ephemeral Read & Digest card with 3-5 readable bullet pointers
 // and 1-click Ignore & Bin (zero retained body/summary/digest; deterministically flushes cache).
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ignoreAndBinDigest,
   type EphemeralReadDigest,
@@ -11,12 +11,39 @@ import './NewModal.css'
 export interface ReadDigestCardProps {
   digest: EphemeralReadDigest
   onIgnoreAndBin?: (recordId: string) => Promise<IgnoreAndBinResponse>
+  onExpired?: (recordId: string) => void
 }
 
-export function ReadDigestCard({ digest, onIgnoreAndBin }: ReadDigestCardProps) {
+function isDigestExpired(expiresAt: string): boolean {
+  const ms = Date.parse(expiresAt)
+  return Number.isFinite(ms) && ms <= Date.now()
+}
+
+export function ReadDigestCard({ digest, onIgnoreAndBin, onExpired }: ReadDigestCardProps) {
   const [binning, setBinning] = useState(false)
   const [binned, setBinned] = useState(false)
+  const [expired, setExpired] = useState(() => isDigestExpired(digest.expires_at))
   const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    const expiresMs = Date.parse(digest.expires_at)
+    if (!Number.isFinite(expiresMs)) {
+      setExpired(false)
+      return
+    }
+    const remaining = expiresMs - Date.now()
+    if (remaining <= 0) {
+      setExpired(true)
+      onExpired?.(digest.record_id)
+      return
+    }
+    setExpired(false)
+    const timer = setTimeout(() => {
+      setExpired(true)
+      onExpired?.(digest.record_id)
+    }, remaining)
+    return () => clearTimeout(timer)
+  }, [digest.record_id, digest.expires_at, onExpired])
 
   const handleIgnoreAndBin = async () => {
     setError(null)
@@ -48,7 +75,15 @@ export function ReadDigestCard({ digest, onIgnoreAndBin }: ReadDigestCardProps) 
         </span>
       </div>
 
-      {!binned ? (
+      {binned ? (
+        <div role="status" className="nb-alert-ok" data-testid="ignore-and-bin-status">
+          Digest flushed from memory. Proposed Ignore &amp; Bin (zero body or summary retained).
+        </div>
+      ) : expired ? (
+        <div role="status" className="nb-alert-ok" data-testid="digest-expired-status">
+          Ephemeral digest expired and cleared from memory.
+        </div>
+      ) : (
         <>
           <ul className="nb-digest-card__list" data-testid="read-digest-bullets">
             {digest.bullets.slice(0, 5).map((bullet, idx) => (
@@ -68,10 +103,6 @@ export function ReadDigestCard({ digest, onIgnoreAndBin }: ReadDigestCardProps) 
             </button>
           </div>
         </>
-      ) : (
-        <div role="status" className="nb-alert-ok" data-testid="ignore-and-bin-status">
-          Digest flushed from memory. Proposed Ignore &amp; Bin (zero body or summary retained).
-        </div>
       )}
 
       {error && (

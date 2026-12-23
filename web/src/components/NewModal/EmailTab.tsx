@@ -1,9 +1,9 @@
 // GB8 (V2-20): + New -> Email / Reply composer wired to verified Gmail send-as per workspace,
 // 4 explicit retention choices, and optional Waiting for Reply (N days).
 // Never sends email directly: submits an approval-gated §11 proposal.
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
-  DEFAULT_SYNTHETIC_SEND_AS,
+  fetchVerifiedSendAs,
   proposeComposeEmail,
   RETENTION_OPTIONS,
   type ComposeEmailPayload,
@@ -19,6 +19,7 @@ export interface EmailTabProps {
   initialWorkspace?: string
   initialTo?: string
   initialSubject?: string
+  /** Verified send-as identities. When omitted, EmailTab loads them from `/api/v1/workflows/send-as` (failing closed to `[]`). */
   sendAsIdentities?: readonly VerifiedSendAsIdentity[]
   onPropose?: (payload: ComposeEmailPayload) => Promise<ComposeEmailResponse>
 }
@@ -36,31 +37,77 @@ export function EmailTab({
   initialWorkspace,
   initialTo = '',
   initialSubject = '',
-  sendAsIdentities = DEFAULT_SYNTHETIC_SEND_AS,
+  sendAsIdentities,
   onPropose,
 }: EmailTabProps) {
-  const workspaces = useMemo(() => {
-    const unique = new Set<string>()
-    for (const id of sendAsIdentities) {
-      if (id.verified) unique.add(id.workspace)
+  const [loadedIdentities, setLoadedIdentities] = useState<readonly VerifiedSendAsIdentity[]>([])
+  const [loadingSendAs, setLoadingSendAs] = useState<boolean>(sendAsIdentities === undefined)
+
+  useEffect(() => {
+    if (sendAsIdentities !== undefined) {
+      setLoadingSendAs(false)
+      return
     }
-    return [...unique]
+    let cancelled = false
+    setLoadingSendAs(true)
+    fetchVerifiedSendAs()
+      .then((ids) => {
+        if (!cancelled) setLoadedIdentities(ids)
+      })
+      .catch(() => {
+        if (!cancelled) setLoadedIdentities([])
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingSendAs(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [sendAsIdentities])
 
-  const defaultWs = initialWorkspace && workspaces.includes(initialWorkspace)
-    ? initialWorkspace
-    : (workspaces[0] ?? 'Personal')
+  const effectiveIdentities = useMemo(
+    () => (sendAsIdentities ?? loadedIdentities).filter((id) => id.verified),
+    [sendAsIdentities, loadedIdentities],
+  )
 
-  const [workspace, setWorkspace] = useState<string>(defaultWs)
+  const workspaces = useMemo(() => {
+    const unique = new Set<string>()
+    for (const id of effectiveIdentities) {
+      unique.add(id.workspace)
+    }
+    return [...unique]
+  }, [effectiveIdentities])
+
+  const [workspace, setWorkspace] = useState<string>(initialWorkspace ?? '')
+  const [fromAddress, setFromAddress] = useState<string>('')
+
+  // Synchronize workspace & fromAddress whenever verified identities arrive or change asynchronously.
+  useEffect(() => {
+    if (effectiveIdentities.length === 0) {
+      setWorkspace('')
+      setFromAddress('')
+      return
+    }
+    const nextWs = workspaces.includes(workspace)
+      ? workspace
+      : initialWorkspace && workspaces.includes(initialWorkspace)
+        ? initialWorkspace
+        : (workspaces[0] ?? '')
+    if (nextWs !== workspace) {
+      setWorkspace(nextWs)
+    }
+    const matchingForWs = effectiveIdentities.filter((id) => id.workspace === nextWs)
+    const stillValid = matchingForWs.some((id) => id.address === fromAddress)
+    if (!stillValid) {
+      setFromAddress(matchingForWs[0]?.address ?? '')
+    }
+  }, [effectiveIdentities, workspaces, workspace, fromAddress, initialWorkspace])
 
   const workspaceIdentities = useMemo(
-    () => sendAsIdentities.filter((id) => id.verified && id.workspace === workspace),
-    [sendAsIdentities, workspace],
+    () => effectiveIdentities.filter((id) => id.workspace === workspace),
+    [effectiveIdentities, workspace],
   )
 
-  const [fromAddress, setFromAddress] = useState<string>(
-    workspaceIdentities[0]?.address ?? sendAsIdentities[0]?.address ?? '',
-  )
   const [toInput, setToInput] = useState<string>(initialTo)
   const [ccInput, setCcInput] = useState<string>('')
   const [subject, setSubject] = useState<string>(initialSubject)
@@ -74,7 +121,7 @@ export function EmailTab({
 
   const handleWorkspaceChange = (nextWs: string) => {
     setWorkspace(nextWs)
-    const nextMatch = sendAsIdentities.find((id) => id.verified && id.workspace === nextWs)
+    const nextMatch = effectiveIdentities.find((id) => id.workspace === nextWs)
     setFromAddress(nextMatch?.address ?? '')
     setError(null)
   }
@@ -83,6 +130,11 @@ export function EmailTab({
     e.preventDefault()
     setError(null)
     setResult(null)
+
+    if (!workspace || !fromAddress) {
+      setError('No verified Gmail send-as address is configured for this workspace.')
+      return
+    }
 
     const to = parseAddressList(toInput)
     const cc = parseAddressList(ccInput)
@@ -125,21 +177,34 @@ export function EmailTab({
     }
   }
 
+  const noVerifiedSendAs = !loadingSendAs && effectiveIdentities.length === 0
+
   return (
     <form className="nb-email-form" onSubmit={handleSubmit} data-testid="compose-email-form">
+      {noVerifiedSendAs && (
+        <div role="alert" className="nb-alert-error" data-testid="send-as-unconfigured">
+          No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses in Settings before proposing outgoing mail.
+        </div>
+      )}
+
       <div className="nb-email-grid">
         <div className="nb-field">
           <label htmlFor="nb-email-workspace">Workspace</label>
           <select
             id="nb-email-workspace"
             value={workspace}
+            disabled={workspaces.length === 0}
             onChange={(e) => handleWorkspaceChange(e.target.value)}
           >
-            {workspaces.map((ws) => (
-              <option key={ws} value={ws}>
-                {ws}
-              </option>
-            ))}
+            {workspaces.length === 0 ? (
+              <option value="">No configured workspaces</option>
+            ) : (
+              workspaces.map((ws) => (
+                <option key={ws} value={ws}>
+                  {ws}
+                </option>
+              ))
+            )}
           </select>
         </div>
 
@@ -148,18 +213,25 @@ export function EmailTab({
           <select
             id="nb-email-from"
             value={fromAddress}
+            disabled={workspaceIdentities.length === 0}
             onChange={(e) => setFromAddress(e.target.value)}
             data-testid="send-as-select"
           >
-            {workspaceIdentities.map((id) => (
-              <option key={id.address} value={id.address}>
-                {id.display_name} ({id.address})
-              </option>
-            ))}
+            {workspaceIdentities.length === 0 ? (
+              <option value="">{loadingSendAs ? 'Loading verified addresses…' : 'None configured'}</option>
+            ) : (
+              workspaceIdentities.map((id) => (
+                <option key={id.address} value={id.address}>
+                  {id.display_name} ({id.address})
+                </option>
+              ))
+            )}
           </select>
-          <span className="nb-send-as-badge" data-testid="send-as-verified-badge">
-            ✓ Verified send-as for {workspace}
-          </span>
+          {workspace && fromAddress && (
+            <span className="nb-send-as-badge" data-testid="send-as-verified-badge">
+              ✓ Verified send-as for {workspace}
+            </span>
+          )}
         </div>
       </div>
 
@@ -279,9 +351,9 @@ export function EmailTab({
 
       <div className="nb-email-footer">
         <span className="nb-approval-note">
-          Nothing leaves without you — submits a pending approval proposal.
+          Nothing is sent or changed in Gmail without your approval. Submits a pending proposal.
         </span>
-        <button type="submit" className="nb-btn-primary" disabled={submitting}>
+        <button type="submit" className="nb-btn-primary" disabled={submitting || noVerifiedSendAs || loadingSendAs}>
           {submitting
             ? 'Proposing…'
             : retention === 'save_gmail_draft'

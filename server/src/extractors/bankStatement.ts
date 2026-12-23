@@ -57,8 +57,14 @@ export function parseBankStatement(msg: ExtractableMessage): BankStatementExtrac
     ),
   );
 
-  const isCompany = msg.workspace?.toLowerCase() === 'company' || CORPORATE_HINT_RE.test(combined);
-  const workspace: 'Personal' | 'Company' = isCompany ? 'Company' : 'Personal';
+  const explicitWs = msg.workspace?.trim().toLowerCase();
+  const workspace: 'Personal' | 'Company' = explicitWs === 'personal'
+    ? 'Personal'
+    : explicitWs === 'company'
+      ? 'Company'
+      : CORPORATE_HINT_RE.test(combined)
+        ? 'Company'
+        : 'Personal';
 
   const canonicalFields: CanonicalFieldsPatch = {
     record_kind: 'bank_statement',

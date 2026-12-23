@@ -46,14 +46,15 @@ export function UpiNotePrompt({
       category,
     }
     try {
-      if (onSave) {
-        await onSave(payload)
-      } else {
-        await savePersonalUpiNote(payload)
-      }
-      setSavedLabel(`Saved "${category}"${note.trim() ? ` · ${note.trim()}` : ''}`)
+      const response = onSave
+        ? await onSave(payload)
+        : await savePersonalUpiNote(payload)
+      const proposalHint = response.proposal ? ' (proposal queued)' : ''
+      setSavedLabel(
+        `Note proposed — awaiting approval: "${category}"${note.trim() ? ` · ${note.trim()}` : ''}${proposalHint}`,
+      )
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save Personal UPI note.')
+      setError(err instanceof Error ? err.message : 'Could not propose Personal UPI note.')
     } finally {
       setSaving(false)
     }

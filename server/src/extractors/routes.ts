@@ -1,17 +1,17 @@
 // GB8 (V2-18..V2-22, V2-25): HTTP routes mounted under `/api/v1/workflows/*`.
 // All state-changing actions remain approval-gated via §11 proposals; ephemeral digests
 // live in a bounded-TTL cache deterministically flushed on Ignore & Bin, TTL expiry, or logout.
+import { randomUUID } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import type { NamBoxApi } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import {
   ComposeValidationError,
-  DEFAULT_SYNTHETIC_SEND_AS,
   type EmailRetentionChoice,
   proposeComposeEmail,
   type VerifiedSendAsIdentity,
 } from './composeEmail.js';
-import { runZeroAiExtractors } from './index.js';
+import { proposeExtractedFields, runZeroAiExtractors } from './index.js';
 import {
   matchReceiptAndBuildClosureProposal,
   type OpenLoopRecordSnapshot,
@@ -33,7 +33,7 @@ export interface WorkflowRouteDeps {
   digestCache?: EphemeralDigestCache;
   sendAsIdentities?: readonly VerifiedSendAsIdentity[] | (() => Promise<readonly VerifiedSendAsIdentity[]> | readonly VerifiedSendAsIdentity[]);
   trustedActionDomains?: readonly string[];
-  /** Fired after a record proposal (UPI note / Open Loop closure) is created. */
+  /** Fired after a record proposal (UPI note / Open Loop closure / Extraction) is created. */
   onRecordProposalCreated?: () => void;
   /** Fired after an action proposal (Ignore & Bin / Compose Email) is created. */
   onActionProposalCreated?: () => void;
@@ -99,10 +99,9 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
   const digestCache = deps.digestCache ?? new EphemeralDigestCache();
   const tenantId = deps.tenantId ?? 'default-tenant';
 
-  // Fail closed when sendAsIdentities is explicitly configured (even if empty `[]`).
-  // Only fall back to DEFAULT_SYNTHETIC_SEND_AS when sendAsIdentities is omitted.
+  // Fail closed to `[]` whenever sendAsIdentities is omitted or empty (never expose synthetic addresses in production).
   const resolveSendAs = async (): Promise<readonly VerifiedSendAsIdentity[]> => {
-    if (deps.sendAsIdentities === undefined) return DEFAULT_SYNTHETIC_SEND_AS;
+    if (deps.sendAsIdentities === undefined) return [];
     return typeof deps.sendAsIdentities === 'function'
       ? await deps.sendAsIdentities()
       : deps.sendAsIdentities;
@@ -115,7 +114,25 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
     const result = runZeroAiExtractors(msg, {
       ...(deps.trustedActionDomains ? { trustedActionDomains: deps.trustedActionDomains } : {}),
     });
-    return c.json(result);
+    let proposal = undefined;
+    if (
+      parsed.value.propose === true
+      && deps.records
+      && typeof parsed.value.record_id === 'string' && parsed.value.record_id.trim()
+      && typeof parsed.value.base_version_id === 'string' && parsed.value.base_version_id.trim()
+    ) {
+      const created = await proposeExtractedFields(deps.records, {
+        recordId: parsed.value.record_id.trim(),
+        baseVersionId: parsed.value.base_version_id.trim(),
+        bundle: result,
+        ...(c.req.header('idempotency-key') ? { idempotencyKey: c.req.header('idempotency-key')! } : {}),
+      });
+      if (created) {
+        proposal = created;
+        deps.onRecordProposalCreated?.();
+      }
+    }
+    return c.json({ ...result, ...(proposal ? { proposal } : {}) });
   });
 
   api.post('/workflows/digest', async (c) => {
@@ -180,7 +197,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
               },
             ],
           },
-          c.req.header('idempotency-key') ?? `upi-note-${recordId}-${Date.now()}`,
+          c.req.header('idempotency-key') ?? `upi-note-${recordId}-${randomUUID()}`,
         );
         deps.onRecordProposalCreated?.();
       }
@@ -230,7 +247,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
     if (deps.records) {
       proposal = await deps.records.createProposal(
         match.closure_proposal,
-        c.req.header('idempotency-key') ?? `close-loop-${match.open_loop_record_id}`,
+        c.req.header('idempotency-key') ?? `close-loop-${match.open_loop_record_id}-${randomUUID()}`,
       );
       deps.onRecordProposalCreated?.();
     }

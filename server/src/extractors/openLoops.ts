@@ -116,9 +116,45 @@ function inferMerchant(msg: ExtractableMessage, domain: string): string {
   return firstLabel.charAt(0).toUpperCase() + firstLabel.slice(1);
 }
 
+const ACTION_URL_PATH_RE = /\/(?:pay|payment|bill|bills|invoice|invoices|checkout|confirm|booking|form|kyc|receipt|download|order|renew|settle)(?:[/?#_-]|$)/i;
+
+function selectVerifiedActionLink(
+  body: string,
+  senderDomain: string | null,
+  trustedDomains: readonly string[] | undefined,
+): VerifiedActionLink | null {
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
+  let actionPathCandidate: VerifiedActionLink | null = null;
+
+  for (const line of lines) {
+    const urls = line.match(HTTPS_URL_RE) ?? [];
+    if (urls.length === 0) continue;
+    const lineHasActionSignal = ACTION_SIGNAL_RE.test(line);
+    for (const candidate of urls) {
+      const checked = verifyActionLinkUrl(candidate, senderDomain, trustedDomains);
+      if (!checked) continue;
+      let parsedPath = '/';
+      try {
+        parsedPath = new URL(checked.url).pathname;
+      } catch {
+        continue;
+      }
+      const hasActionPath = ACTION_URL_PATH_RE.test(parsedPath);
+      if (lineHasActionSignal && (hasActionPath || parsedPath !== '/')) {
+        return checked;
+      }
+      if (hasActionPath && !actionPathCandidate) {
+        actionPathCandidate = checked;
+      }
+    }
+  }
+
+  return actionPathCandidate;
+}
+
 /**
  * Extracts a domain-verified Action-Link Open Loop (`Waiting for Receipt`) in <2ms.
- * Returns null if no action-link signal is present or no link passes domain verification.
+ * Returns null if no action-link signal is present or no action-associated URL passes domain verification.
  */
 export function parseActionLinkOpenLoop(
   msg: ExtractableMessage,
@@ -128,15 +164,7 @@ export function parseActionLinkOpenLoop(
   if (!ACTION_SIGNAL_RE.test(combined)) return null;
 
   const senderDomain = extractEmailDomain(msg.sender);
-  const urls = msg.body.match(HTTPS_URL_RE) ?? [];
-  let verified: VerifiedActionLink | null = null;
-  for (const candidate of urls) {
-    const checked = verifyActionLinkUrl(candidate, senderDomain, opts.trustedDomains);
-    if (checked) {
-      verified = checked;
-      break;
-    }
-  }
+  const verified = selectVerifiedActionLink(msg.body, senderDomain, opts.trustedDomains);
   if (!verified) return null;
 
   const amountRaw = AMOUNT_RE.exec(combined)?.[1];
@@ -173,6 +201,12 @@ export function parseActionLinkOpenLoop(
   };
 }
 
+const CONFIDENCE_RANK: Record<ReceiptClosureMatch['confidence'], number> = {
+  exact_ref: 3,
+  domain_and_amount: 2,
+  domain_and_merchant: 1,
+};
+
 /**
  * Matches an incoming receipt email against active Open Loops and builds an approval-gated
  * §11 closure proposal (never auto-closes or archives without owner approval).
@@ -189,10 +223,13 @@ export function matchReceiptAndBuildClosureProposal(
   const receiptAmountRaw = AMOUNT_RE.exec(combined)?.[1];
   const receiptAmount = receiptAmountRaw ? parseInrAmount(receiptAmountRaw) : null;
   const receiptRef = REF_RE.exec(combined)?.[1]?.toLowerCase() ?? null;
-  const receiptWorkspace = receipt.workspace?.trim().toLowerCase() ?? null;
+  // Always enforce workspace equality; omitted receipt workspace defaults to 'Personal' like parseActionLinkOpenLoop.
+  const receiptWorkspace = (receipt.workspace?.trim() || 'Personal').toLowerCase();
+
+  let best: { loop: OpenLoopRecordSnapshot; confidence: ReceiptClosureMatch['confidence'] } | null = null;
 
   for (const loop of openLoops) {
-    if (receiptWorkspace && loop.workspace.trim().toLowerCase() !== receiptWorkspace) {
+    if ((loop.workspace.trim() || 'Personal').toLowerCase() !== receiptWorkspace) {
       continue;
     }
 
@@ -201,17 +238,21 @@ export function matchReceiptAndBuildClosureProposal(
       && (isSameOrSubdomain(loop.action_link_domain, receiptDomain)
         || isSameOrSubdomain(receiptDomain, loop.action_link_domain)),
     );
-    const refMatch = Boolean(
-      receiptRef
-      && loop.reference_id
-      && receiptRef === loop.reference_id.toLowerCase(),
-    );
+    const loopRef = loop.reference_id?.trim().toLowerCase() || null;
+    // Reject candidates whose known reference conflicts with the receipt's reference.
+    if (receiptRef && loopRef && receiptRef !== loopRef) {
+      continue;
+    }
+    const refMatch = Boolean(receiptRef && loopRef && receiptRef === loopRef);
     const amountMatch = Boolean(
       receiptAmount !== null
       && loop.expected_amount_inr !== null
       && Math.abs(receiptAmount - loop.expected_amount_inr) < 0.01,
     );
-    const merchantMatch = combined.toLowerCase().includes(loop.expected_merchant.toLowerCase());
+    const trimmedMerchant = loop.expected_merchant.trim().toLowerCase();
+    const merchantMatch = Boolean(
+      trimmedMerchant.length > 0 && combined.toLowerCase().includes(trimmedMerchant),
+    );
 
     let confidence: ReceiptClosureMatch['confidence'] | null = null;
     if (refMatch && (domainMatch || merchantMatch)) {
@@ -223,38 +264,42 @@ export function matchReceiptAndBuildClosureProposal(
     }
 
     if (!confidence) continue;
-
-    const closureProposal: ProposalIntent = {
-      origin: 'rule',
-      rationale: `Receipt arrived for "${loop.expected_merchant}" (${confidence}); propose closing Open Loop.`,
-      items: [
-        {
-          record_id: loop.record_id,
-          base_version_id: loop.base_version_id,
-          set: {
-            loop_status: 'closed',
-            waiting_on: null,
-            completed_at: nowIso,
-            closed_by_receipt_id: receipt.record_id ?? null,
-          },
-        },
-      ],
-    };
-
-    return {
-      open_loop_record_id: loop.record_id,
-      receipt_record_id: receipt.record_id ?? null,
-      confidence,
-      closure_proposal: closureProposal,
-      archive_action_proposal: {
-        action_type: 'mail.archive',
-        params: { mail_id: loop.record_id },
-        origin: 'rule',
-        rationale: `Archive closed Open Loop "${loop.expected_merchant}" after receipt arrival (requires owner approval).`,
-        about_record_id: loop.record_id,
-      },
-    };
+    if (!best || CONFIDENCE_RANK[confidence] > CONFIDENCE_RANK[best.confidence]) {
+      best = { loop, confidence };
+    }
   }
 
-  return null;
+  if (!best) return null;
+  const { loop, confidence } = best;
+
+  const closureProposal: ProposalIntent = {
+    origin: 'rule',
+    rationale: `Receipt arrived for "${loop.expected_merchant}" (${confidence}); propose closing Open Loop.`,
+    items: [
+      {
+        record_id: loop.record_id,
+        base_version_id: loop.base_version_id,
+        set: {
+          loop_status: 'closed',
+          completed_at: nowIso,
+          ...(receipt.record_id ? { closed_by_receipt_id: receipt.record_id } : {}),
+        },
+        unset: ['waiting_on'],
+      },
+    ],
+  };
+
+  return {
+    open_loop_record_id: loop.record_id,
+    receipt_record_id: receipt.record_id ?? null,
+    confidence,
+    closure_proposal: closureProposal,
+    archive_action_proposal: {
+      action_type: 'mail.archive',
+      params: { mail_id: loop.record_id },
+      origin: 'rule',
+      rationale: `Archive closed Open Loop "${loop.expected_merchant}" after receipt arrival (requires owner approval).`,
+      about_record_id: loop.record_id,
+    },
+  };
 }

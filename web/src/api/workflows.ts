@@ -145,6 +145,12 @@ export const DEFAULT_SYNTHETIC_SEND_AS: readonly VerifiedSendAsIdentity[] = [
   },
 ]
 
+function notifyUnauthorizedIf401(status: number): void {
+  if (status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+  }
+}
+
 async function postWorkflowJson<T>(path: string, body: Record<string, unknown>, idempotencyKey?: string): Promise<T> {
   const res = await fetch(path, {
     method: 'POST',
@@ -155,6 +161,7 @@ async function postWorkflowJson<T>(path: string, body: Record<string, unknown>, 
     },
     body: JSON.stringify(body),
   })
+  notifyUnauthorizedIf401(res.status)
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const message = typeof (data as { message?: unknown }).message === 'string'
@@ -167,6 +174,7 @@ async function postWorkflowJson<T>(path: string, body: Record<string, unknown>, 
 
 export async function fetchVerifiedSendAs(): Promise<VerifiedSendAsIdentity[]> {
   const res = await fetch('/api/v1/workflows/send-as', { credentials: 'same-origin' })
+  notifyUnauthorizedIf401(res.status)
   if (!res.ok) throw new Error(`Could not load verified send-as addresses (${res.status})`)
   const data = (await res.json()) as { identities?: VerifiedSendAsIdentity[] }
   return data.identities ?? []

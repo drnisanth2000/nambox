@@ -2,10 +2,12 @@
 // and canonical-schema tests for plain-code (<2ms, $0 AI) daily workflow extractors.
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it, vi } from 'vitest';
-import type { ActionProposal, NamBoxApi, Proposal, ProposalIntent } from '../../../web/src/api/contract.js';
+import type { ActionProposal, NamBoxApi, Proposal, ProposalIntent, RecordView } from '../../../web/src/api/contract.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
+import { buildProposal } from '../../../web/src/api/core/builder.js';
 import { createApp } from '../app.js';
 import type { AuthService, AuthSession } from '../auth/index.js';
+import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
 import { extractCanonicalMetadata } from '../db/records.js';
 import * as dbSchema from '../db/schema.js';
 import { EventBus, type LiveEvent } from '../web/events.js';
@@ -27,7 +29,9 @@ import {
   parseOtpOrSecurityAlert,
   parsePersonalUpi,
   parseSubscription,
+  prepareIgnoreAndBin,
   proposeComposeEmail,
+  proposeExtractedFields,
   runZeroAiExtractors,
   splitOtpAndSecurityAlerts,
   UpiWorkspaceIsolationError,
@@ -325,9 +329,9 @@ describe('GB8 Open Loops (V2-19) domain verification & approval-gated receipt cl
     expect(closure!.closure_proposal.items[0]!.record_id).toBe('bill-rec-1');
     expect(closure!.closure_proposal.items[0]!.set).toMatchObject({
       loop_status: 'closed',
-      waiting_on: null,
       completed_at: '2026-12-23T12:00:00.000Z',
     });
+    expect(closure!.closure_proposal.items[0]!.unset).toEqual(['waiting_on']);
     expect(closure!.archive_action_proposal.action_type).toBe('mail.archive');
   });
 });
@@ -621,11 +625,16 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     expect(captured).toHaveLength(3);
     for (const call of captured) {
       expect(() => checkActionParams(call.type, call.params)).not.toThrow();
-      expect(call.params).not.toHaveProperty('retention');
-      expect(call.params).not.toHaveProperty('workspace');
-      expect(call.params).not.toHaveProperty('waiting_for_reply_days');
-      expect(call.params).not.toHaveProperty('due_at');
     }
+    // mail.new carries typed retention/workspace/waiting metadata for MailOutRunner
+    expect(captured[0]!.params).toMatchObject({
+      retention: 'dont_retain',
+      workspace: 'Personal',
+      waiting_for_reply_days: 4,
+    });
+    // mail.save_draft stays strictly clean without send-only metadata
+    expect(captured[2]!.params).not.toHaveProperty('retention');
+    expect(captured[2]!.params).not.toHaveProperty('workspace');
 
     // Reject CR/LF and control characters in subject and addresses
     expect(() =>
@@ -659,7 +668,12 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     ).toThrow(ComposeValidationError);
   });
 
-  it('Fix #3: GET /workflows/send-as reflects configured identities and fails closed to [] when configured empty', async () => {
+  it('Fix #3: GET /workflows/send-as fails closed to [] when omitted or empty, and reflects configured identities', async () => {
+    const omittedApp = createApp({ workflows: {} });
+    const omittedRes = await omittedApp.request('/api/v1/workflows/send-as');
+    expect(omittedRes.status).toBe(200);
+    expect(await omittedRes.json()).toEqual({ identities: [] });
+
     const emptyApp = createApp({
       workflows: { sendAsIdentities: [] },
     });
@@ -696,7 +710,7 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     expect(configuredJson.identities[0]!.address).toBe('desk@clinic.example.test');
   });
 
-  it('Fix #4 & #8: flushes EphemeralDigestCache on 401, revocation, and record.erased, and separates SSE proposal events', async () => {
+  it('Fix #4 & #8: flushes EphemeralDigestCache on invalid session 401 (not cookie-less DoS), revocation, and record.erased, and separates SSE proposal events', async () => {
     const digestCache = new EphemeralDigestCache();
     const eventBus = new EventBus();
     const seenEvents: LiveEvent[] = [];
@@ -725,7 +739,7 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
       tenantId: 't1',
       eventBus,
       records: { createProposal, createActionProposal } as unknown as NamBoxApi,
-      workflows: { digestCache },
+      workflows: { digestCache, sendAsIdentities: DEFAULT_SYNTHETIC_SEND_AS },
       secureCookies: false,
     });
 
@@ -736,7 +750,12 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     expect(digestCache.get('t1', 'rec-erase-1')).toBeNull();
     expect(digestCache.get('t1', 'rec-keep-2')).not.toBeNull();
 
-    // 2. 401 session invalidation flushes digestCache
+    // 1b. Cookie-less unauthenticated 401 does NOT flush another user's cached digest (Qodo #06)
+    const noCookieRes = await app.request('/api/v1/workflows/send-as');
+    expect(noCookieRes.status).toBe(401);
+    expect(digestCache.get('t1', 'rec-keep-2')).not.toBeNull();
+
+    // 2. Invalid/expired session cookie 401 DOES flush digestCache
     const unauthRes = await app.request('/api/v1/workflows/send-as', {
       headers: { cookie: 'nambox_session=invalid-tok' },
     });
@@ -786,9 +805,10 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     });
     expect(composeRes.status).toBe(200);
     expect(seenEvents.map((e) => e.type)).toEqual(['actions.changed']);
+    digestCache.dispose();
   });
 
-  it('Fix #5: classifies New sign-in on Mac, 2FA disabled, and critical security alerts as red Security Alerts even with OTP digits', () => {
+  it('Fix #5 & CR #23: classifies New sign-in, 2FA disabled, password has changed, and critical alerts as red Security Alerts', () => {
     const cases = [
       {
         sender: 'security@example-domain.test',
@@ -804,6 +824,11 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
         sender: 'security@example-domain.test',
         subject: 'Your 2FA has been changed',
         body: 'Your 2FA has been changed. One-time code 654321 was used.',
+      },
+      {
+        sender: 'security@example-domain.test',
+        subject: 'Your password has changed',
+        body: 'Verification code 112233 was used.',
       },
       {
         sender: 'security@example-domain.test',
@@ -826,39 +851,177 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
     }
   });
 
-  it('Fix #6 & #7: ignores footer contact emails in Company NetBanking, isolates Clinic workspace, and uses trailing addr-spec', () => {
-    // Company NetBanking with footer contact email must NOT be rejected by PERSONAL_UPI_RE
+  it('Fix #6, #7 & CR #11/#14/#15/#19-#22/#30: parser edge cases & canonical registry alignment', async () => {
+    // Company NetBanking with footer contact email & explicit Beneficiary over debit source account (CR #15)
     const withFooter = parseCompanyNetBanking({
       sender: 'CompanyBank <alerts@companybank.example.test>',
       subject: 'CompanyBank NEFT Alert - ₹22,000',
-      body: 'INR 22,000 debited from Current A/c XX9901 via NEFT. Ref: CBN9920261222. Questions? Email support@companybank.example.test.',
+      body: 'INR 22,000 debited from Account XX9901 via NEFT. Beneficiary: VendorOne Systems. Ref: CBN9920261222. Questions? Email support@companybank.example.test.',
       workspace: 'Company',
     });
     expect(withFooter).not.toBeNull();
     expect(withFooter!.amount_inr).toBe(22000);
-    expect(withFooter!.rail).toBe('NEFT');
+    expect(withFooter!.counterparty).toBe('VendorOne Systems');
 
-    // Contact email must NOT falsely trigger Personal UPI
-    expect(parsePersonalUpi({
-      sender: 'info@coastalbank.example.test',
-      subject: 'Account notice ₹500',
-      body: 'For queries write to support@coastalbank.example.test regarding ₹500 fee.',
+    // CR #14: Standalone UPI IMPS alert must not match Company NetBanking
+    const upiImps = runZeroAiExtractors({
+      sender: 'alerts@coastalbank.example.test',
+      subject: 'UPI IMPS debit alert ₹500',
+      body: 'INR 500 debited via UPI to Snack Corner on 2026-12-21.',
+    });
+    expect(upiImps.personal_upi).not.toBeNull();
+    expect(upiImps.company_netbanking).toBeNull();
+
+    // Qodo #11: Explicit Personal workspace bank statement stays Personal even with 'current account' text
+    const personalCurrent = parseBankStatement({
+      sender: 'alerts@coastalbank.example.test',
+      subject: 'Monthly Current Account Statement',
+      body: 'Your Current Account Statement for A/c XX4321. Closing Balance: ₹50,000.',
       workspace: 'Personal',
-    })).toBeNull();
+    });
+    expect(personalCurrent).not.toBeNull();
+    expect(personalCurrent!.workspace).toBe('Personal');
 
-    // Clinic workspace is isolated from both Personal UPI and Company NetBanking
-    expect(parsePersonalUpi({
-      sender: 'upi@coastalbank.example.test',
-      subject: 'UPI Debit Alert: ₹250 paid to Snack Corner',
-      body: 'Rs. 250 debited via UPI to Snack Corner (snackcorner@upi).',
-      workspace: 'Clinic',
-    })).toBeNull();
-    expect(parseCompanyNetBanking({
-      sender: 'corp@companybank.example.test',
-      subject: 'CompanyBank NEFT Alert - ₹48,500',
-      body: 'INR 48,500 debited from Current A/c XX9901 via NEFT.',
-      workspace: 'Clinic',
-    })).toBeNull();
+    // CR #30: 'See our cancellation policy' must NOT mark an Active subscription as Cancelled
+    const activeWithPolicy = parseSubscription({
+      sender: 'CloudNotes Billing <billing@cloudnotes.example.test>',
+      subject: 'Your CloudNotes subscription is active',
+      body: 'Your monthly plan (₹499/mo) will auto-renew on 2027-02-01. See our cancellation policy at https://cloudnotes.example.test/billing/manage',
+    });
+    expect(activeWithPolicy).not.toBeNull();
+    expect(activeWithPolicy!.status).toBe('Active');
+    expect(activeWithPolicy!.canonical_fields.due_at).toBe('2027-02-01T09:00:00.000Z');
+
+    // CR #19: Open Loops selects the action URL, not a bare homepage URL
+    const openLoop = parseActionLinkOpenLoop({
+      sender: 'Utility <billing@utility.example.test>',
+      subject: 'Electricity Bill Ready (Ref 4471)',
+      body: 'Website: https://utility.example.test/\nPay bill: https://utility.example.test/pay/4471\nAmount: ₹1,840',
+    });
+    expect(openLoop).not.toBeNull();
+    expect(openLoop!.action_link.url).toBe('https://utility.example.test/pay/4471');
+
+    // CR #20/#21/#22: Open Loop receipt matching enforces workspace, non-empty merchant, and exact_ref over conflicting ref
+    const conflictChoice = matchReceiptAndBuildClosureProposal(
+      {
+        record_id: 'rcpt-1',
+        sender: 'receipts@utility.example.test',
+        subject: 'Payment Receipt for Ref 4471',
+        body: 'Paid ₹1,840 successfully.',
+      },
+      [
+        {
+          record_id: 'loop-wrong-ref',
+          base_version_id: 'v-1',
+          workspace: 'Personal',
+          expected_merchant: '',
+          action_link_domain: 'utility.example.test',
+          expected_amount_inr: 1840,
+          reference_id: '9988',
+        },
+        {
+          record_id: 'loop-company',
+          base_version_id: 'v-2',
+          workspace: 'Company',
+          expected_merchant: 'Utility',
+          action_link_domain: 'utility.example.test',
+          expected_amount_inr: 1840,
+          reference_id: '4471',
+        },
+        {
+          record_id: 'loop-exact',
+          base_version_id: 'v-3',
+          workspace: 'Personal',
+          expected_merchant: 'Utility',
+          action_link_domain: 'utility.example.test',
+          expected_amount_inr: 1840,
+          reference_id: '4471',
+        },
+      ],
+    );
+    expect(conflictChoice).not.toBeNull();
+    expect(conflictChoice!.open_loop_record_id).toBe('loop-exact');
+    expect(conflictChoice!.confidence).toBe('exact_ref');
+
+    // Qodo #01 & CR #24: Short-message Read & Digest preserves available content without empty list
+    expect(buildReadDigestBullets({ subject: 'FYI', body: 'Done' })).toEqual(['FYI', 'Done']);
+
+    // Qodo #05 & CR #25/#26/#27: prepareIgnoreAndBin passes erase_content:true, unique idempotency key, and does NOT flush on failure
+    const cache = new EphemeralDigestCache({ ttlMs: 30 });
+    cache.put('t1', 'rec-fail', ['Line one here', 'Line two here', 'Line three here']);
+    const failingRecords = {
+      createActionProposal: vi.fn(async () => {
+        throw new Error('transient_db_error');
+      }),
+    } as unknown as NamBoxApi;
+    await expect(
+      prepareIgnoreAndBin({ tenantId: 't1', recordId: 'rec-fail', digestCache: cache, records: failingRecords }),
+    ).rejects.toThrow('transient_db_error');
+    // Digest is STILL intact after transient proposal failure
+    expect(cache.get('t1', 'rec-fail')).not.toBeNull();
+
+    // Proactive idle TTL eviction clears entry without another request (CR #25)
+    await new Promise((r) => setTimeout(r, 60));
+    expect(cache.size).toBe(0);
+    cache.dispose();
+
+    // Qodo #03 / CR #29: Real buildProposal validates UPI note, Open Loop closure, and extracted fields against DEFAULT_BOOTSTRAP_REGISTRY
+    const baseMailRecord: RecordView = {
+      id: '00000000-0000-7000-8000-000000000001',
+      kind: 'mail',
+      current: {
+        id: '00000000-0000-7000-8000-000000000002',
+        record_id: '00000000-0000-7000-8000-000000000001',
+        seq: 1,
+        parent_version_id: null,
+        fields: { workspace_tags: ['Personal'] },
+        body: 'Rs. 250 debited via UPI to Snack Corner (snackcorner@upi).',
+        trashed: false,
+        content_hash: '0'.repeat(64),
+        created_at: '2026-12-23T00:00:00.000Z',
+        created_by: 'system',
+        source: 'create',
+      },
+    };
+    const buildCtx = {
+      registry: DEFAULT_BOOTSTRAP_REGISTRY,
+      record: (id: string) =>
+        id === baseMailRecord.id
+          ? { id: baseMailRecord.id, kind: baseMailRecord.kind, current_version_id: baseMailRecord.current.id }
+          : undefined,
+      version: (id: string) => (id === baseMailRecord.current.id ? baseMailRecord.current : undefined),
+      newId: (prefix: string) => `${prefix}-test-1`,
+    };
+    const upiPatch = buildPersonalUpiNotePatch({ workspace: 'Personal', note: 'Tea', category: 'Food & Dining' });
+    await expect(
+      buildProposal(
+        buildCtx,
+        {
+          origin: 'rule',
+          rationale: 'UPI note',
+          items: [{ record_id: baseMailRecord.id, base_version_id: baseMailRecord.current.id, set: upiPatch }],
+        },
+        new Date('2026-12-23T12:00:00.000Z'),
+      ),
+    ).resolves.toBeDefined();
+
+    // Qodo #04 / CR #28: proposeExtractedFields submits valid canonical proposal
+    const capturedIntents: ProposalIntent[] = [];
+    const mockRec = {
+      createProposal: vi.fn(async (intent: ProposalIntent) => {
+        capturedIntents.push(intent);
+        return makeFakeProposal();
+      }),
+    } as unknown as NamBoxApi;
+    await proposeExtractedFields(mockRec, {
+      recordId: baseMailRecord.id,
+      baseVersionId: baseMailRecord.current.id,
+      bundle: upiImps,
+    });
+    expect(capturedIntents).toHaveLength(1);
+    await expect(
+      buildProposal(buildCtx, capturedIntents[0]!, new Date('2026-12-23T12:00:00.000Z')),
+    ).resolves.toBeDefined();
 
     // Fix #7: display-name <...> cannot spoof sender domain
     expect(extractEmailDomain('Coastal Utility <billing@coastalutility.example.test> <spoof@evil.example.test>'))

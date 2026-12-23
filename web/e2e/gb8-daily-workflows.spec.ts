@@ -94,8 +94,8 @@ function buildHarnessHtml(reactQuery: string): string {
                 'Lab courier pickup shifts to 5:30 PM on weekdays.',
                 'Quarterly calibration certificates are ready for review.',
               ],
-              created_at: '2026-12-23T10:00:00.000Z',
-              expires_at: '2026-12-23T10:10:00.000Z',
+              created_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 600000).toISOString(),
               ephemeral: true,
               retained_in_outbox: false,
             },
@@ -159,6 +159,8 @@ test.describe('GB8 Daily Workflows: + New -> Email composer & inline Personal UP
     })
 
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }))
+    // Warm up Vite's dep optimizer so _metadata.json has the current browserHash.
+    await page.request.get('/')
     await page.route('**/gb8-workflows-harness', (route) =>
       route.fulfill({ status: 200, contentType: 'text/html', body: buildHarnessHtml(viteBrowserHash()) }),
     )

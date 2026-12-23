@@ -1,6 +1,6 @@
 // GB8 (V2-20, V2-33): Shared `+ New` modal shell with `Email` and `Capture / Note` tabs.
 // `Capture / Note` tab body is filled by GB10 (`CaptureTab*`); GB8 ships the shared shell + `EmailTab`.
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { EmailTab, type EmailTabProps } from './EmailTab'
 import './NewModal.css'
 
@@ -14,6 +14,9 @@ export interface NewModalProps {
   captureSlot?: ReactNode
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function NewModal({
   open,
   initialTab = 'email',
@@ -22,16 +25,72 @@ export function NewModal({
   captureSlot,
 }: NewModalProps) {
   const [activeTab, setActiveTab] = useState<NewModalTab>(initialTab)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const dialog = dialogRef.current
+    if (dialog) {
+      const firstFocusable = dialog.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)
+      ;(firstFocusable ?? dialog).focus()
+    }
+    const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose?.()
+      }
+    }
+    window.addEventListener('keydown', onWindowKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onWindowKeyDown)
+      previousFocusRef.current?.focus?.()
+    }
+  }, [open, onClose])
 
   if (!open) return null
 
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      onClose?.()
+      return
+    }
+    if (e.key !== 'Tab') return
+    const dialog = dialogRef.current
+    if (!dialog) return
+    const focusables = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)]
+      .filter((el) => el.offsetParent !== null && !el.closest('[hidden]'))
+    if (focusables.length === 0) return
+    const first = focusables[0]!
+    const last = focusables[focusables.length - 1]!
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault()
+      first.focus()
+    }
+  }
+
   return (
-    <div className="nb-new-modal-backdrop" role="presentation">
+    <div
+      className="nb-new-modal-backdrop"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose?.()
+      }}
+    >
       <div
+        ref={dialogRef}
         className="nb-new-modal"
         role="dialog"
         aria-modal="true"
         aria-label="New item"
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
         data-testid="new-modal"
       >
         <div className="nb-new-modal__header">
@@ -71,14 +130,18 @@ export function NewModal({
         </div>
 
         <div className="nb-new-modal__body">
-          {activeTab === 'email' ? (
+          {/* Keep EmailTab mounted while hidden so switching tabs preserves the unsent draft. */}
+          <div role="tabpanel" hidden={activeTab !== 'email'}>
             <EmailTab {...emailProps} />
-          ) : (
-            captureSlot ?? (
-              <div className="nb-alert-ok" data-testid="capture-tab-placeholder">
-                Quick Capture / Note arrives in the next Wave 1 block (GB10).
-              </div>
-            )
+          </div>
+          {activeTab === 'capture' && (
+            <div role="tabpanel">
+              {captureSlot ?? (
+                <div className="nb-alert-ok" data-testid="capture-tab-placeholder">
+                  Quick Capture / Note arrives in the next Wave 1 block (GB10).
+                </div>
+              )}
+            </div>
           )}
         </div>
       </div>

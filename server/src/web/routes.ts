@@ -291,7 +291,6 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       const token = readSessionCookie(c.req.header('cookie'));
       if (!token) {
-        workflowsDigestCache.flushAll();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       let session = sessionCache.get(token);

@@ -114,10 +114,12 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
       note: 'Evening snacks with family',
       category: 'Family',
     })
+    expect(screen.getByTestId('upi-note-status').textContent).toContain('Note proposed — awaiting approval')
     expect(screen.getByTestId('upi-note-status').textContent).toContain('Family')
   })
 
-  it('renders ephemeral Read & Digest bullets and flushes on Ignore & Bin', async () => {
+  it('renders ephemeral Read & Digest bullets, flushes on Ignore & Bin, and expires past expires_at', async () => {
+    const futureIso = new Date(Date.now() + 60_000).toISOString()
     const digest: EphemeralReadDigest = {
       record_id: 'dig-1',
       bullets: [
@@ -125,8 +127,8 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
         'Lab courier shifts to 5:30 PM on weekdays.',
         'Quarterly calibration certificates ready for review.',
       ],
-      created_at: '2026-12-23T10:00:00.000Z',
-      expires_at: '2026-12-23T10:10:00.000Z',
+      created_at: new Date().toISOString(),
+      expires_at: futureIso,
       ephemeral: true,
       retained_in_outbox: false,
     }
@@ -146,6 +148,42 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
 
     await waitFor(() => expect(onIgnoreAndBin).toHaveBeenCalledWith('dig-1'))
     expect(screen.getByTestId('ignore-and-bin-status').textContent).toContain('zero body or summary retained')
+
+    cleanup()
+    const onExpired = vi.fn()
+    render(
+      <ReadDigestCard
+        digest={{ ...digest, expires_at: new Date(Date.now() - 1000).toISOString() }}
+        onExpired={onExpired}
+      />,
+    )
+    expect(screen.queryByTestId('read-digest-bullets')).toBeNull()
+    expect(screen.getByTestId('digest-expired-status')).toBeTruthy()
+    expect(onExpired).toHaveBeenCalledWith('dig-1')
+  })
+
+  it('preserves EmailTab draft across tab switches, closes on Escape, and fails closed when send-as is empty', () => {
+    const onClose = vi.fn()
+    render(
+      <NewModal
+        open
+        onClose={onClose}
+        emailProps={{ sendAsIdentities: [] }}
+      />,
+    )
+
+    expect(screen.getByTestId('send-as-unconfigured')).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'Propose Email' }) as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'Unsent draft subject' } })
+    fireEvent.click(screen.getByTestId('new-modal-tab-capture'))
+    expect(screen.getByTestId('capture-tab-placeholder')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('new-modal-tab-email'))
+    expect((screen.getByLabelText('Subject') as HTMLInputElement).value).toBe('Unsent draft subject')
+
+    fireEvent.keyDown(screen.getByTestId('new-modal'), { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 
   it('renders domain-verified Open Link ↗ pill with Waiting for Receipt status and blocks non-HTTPS', () => {

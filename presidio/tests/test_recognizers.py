@@ -131,5 +131,63 @@ class Service(unittest.TestCase):
             self.assertEqual(json.load(response), {"ok": True})
 
 
+class HipaaSafeHarbor18(unittest.TestCase):
+    """Covers all 18 HIPAA Safe Harbor identifiers (45 CFR §164.514(b)(2)) + Indian ABHA/PIN.
+    100% synthetic values only."""
+
+    def test_indian_abha_and_pincode(self) -> None:
+        found = types_in("ABHA 14-5678-9012-3456, PIN code: 560001.")
+        self.assertIn("IN_ABHA", found)
+        self.assertIn("IN_PINCODE", found)
+
+    def test_all_18_hipaa_safe_harbor_identifiers(self) -> None:
+        cases = [
+            # 1. Names
+            ("1_name", "Patient Dr. Meera Nair reported chest discomfort.", {"PERSON"}),
+            # 2. Geographic subdivisions smaller than a State (street, city, ZIP, PIN)
+            ("2_geo_street", "Lives at 42 Lotus Nagar in Bengaluru, ZIP: 94107, PIN: 560034.",
+             {"HIPAA_STREET_ADDRESS", "LOCATION", "HIPAA_ZIP_CODE", "IN_PINCODE"}),
+            # 3. Dates & ages over 89
+            ("3_dates_age89", "Admitted on 14 March 2026; patient is 92 years old.",
+             {"DATE_TIME", "HIPAA_AGE_OVER_89"}),
+            # 4. Telephone numbers
+            ("4_phone", "Call +91 98765 43210 for lab pickup.", {"IN_PHONE"}),
+            # 5. Fax numbers
+            ("5_fax", "Send referral to Fax: +1-555-234-5678 today.", {"HIPAA_FAX"}),
+            # 6. Email addresses
+            ("6_email", "Reply to owner@example.test with results.", {"EMAIL_ADDRESS"}),
+            # 7. SSN
+            ("7_ssn", "SSN 123-45-6789 on intake sheet.", {"HIPAA_SSN"}),
+            # 8. Medical record numbers
+            ("8_mrn", "Chart MRN: MRN-884120 and UHID: UHID/2026/0091.", {"HIPAA_MRN"}),
+            # 9. Health plan beneficiary numbers
+            ("9_health_plan", "Insurance Policy ID: POL-99887766.", {"HIPAA_HEALTH_PLAN_ID"}),
+            # 10. Account numbers
+            ("10_account", "Bank a/c 123456789012 for reimbursement.", {"IN_BANK_ACCOUNT"}),
+            # 11. Certificate/license numbers
+            ("11_license", "Clinician License No: MCI-445566.", {"HIPAA_LICENSE_NUMBER"}),
+            # 12. Vehicle identifiers & license plates
+            ("12_vehicle", "Vehicle VIN: 1HGCM82633A004352 plate KA-01-AB-1234.", {"HIPAA_VEHICLE_ID"}),
+            # 13. Device identifiers & serial numbers
+            ("13_device", "Pacemaker Serial No: SN-DEV-778899.", {"HIPAA_DEVICE_ID"}),
+            # 14. Web URLs
+            ("14_url", "Portal at https://clinic.example.test/chart/42.", {"URL"}),
+            # 15. IP addresses
+            ("15_ip", "Submitted from IP 192.0.2.45.", {"IP_ADDRESS"}),
+            # 16. Biometric identifiers
+            ("16_biometric", "Biometric template: BIO_FP_998122.", {"HIPAA_BIOMETRIC_ID"}),
+            # 17. Full-face photographic images
+            ("17_photo", "Attached full-face photo: patient_face_01.jpg.", {"HIPAA_PHOTO_REF"}),
+            # 18. Any other unique identifying number/code
+            ("18_unique_id", "Study Subject ID: SUBJ-2026-4471.", {"HIPAA_UNIQUE_ID"}),
+        ]
+        for label, sample, expected_types in cases:
+            with self.subTest(identifier=label):
+                found = types_in(sample)
+                for expected in expected_types:
+                    self.assertIn(expected, found, f"{label}: expected {expected} in {found}")
+
+
 if __name__ == "__main__":
     unittest.main()
+

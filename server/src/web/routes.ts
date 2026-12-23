@@ -31,6 +31,7 @@ import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
 import { mountWorkflowRoutes, type WorkflowRouteDeps } from '../extractors/routes.js';
+import { mountPatientRoutes, type PatientRouteDeps } from '../ai/patient/index.js';
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
@@ -196,6 +197,8 @@ export interface ApiRouterDeps {
   workflows?: WorkflowRouteDeps;
   /** Optional GB7 History Dedup, Mixed-Sender, and Spam Rescue Watchdog dependencies. */
   guards?: GuardsRouteDeps;
+  /** Optional GB4 Patient / Classified toggle and Codebook case question dependencies. */
+  patient?: PatientRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1100,6 +1103,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   mountGuardRoutes(api, {
     onActionChanged: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.guards,
+  });
+
+  mountPatientRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
+    onRecordChanged: () => eventBus.publish('records.changed', undefined, deps.tenantId),
+    ...deps.patient,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

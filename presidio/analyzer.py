@@ -4,13 +4,17 @@ plus NamBox's Indian ID detectors."""
 from presidio_analyzer import AnalyzerEngine
 from presidio_analyzer.nlp_engine import NlpEngineProvider
 
-from recognizers import indian_recognizers
+from recognizers import hipaa_recognizers, indian_recognizers
 
 # What the encoder asks for. Anything else Presidio finds is not reported.
 ENTITIES = [
     "PERSON", "ORGANIZATION", "LOCATION", "EMAIL_ADDRESS", "PHONE_NUMBER", "URL", "IP_ADDRESS",
     "DATE_TIME", "CREDIT_CARD", "IBAN_CODE",
     "IN_AADHAAR", "IN_PAN", "IN_GSTIN", "IN_PHONE", "IN_BANK_ACCOUNT", "IN_IFSC",
+    "IN_ABHA", "IN_PINCODE",
+    "HIPAA_STREET_ADDRESS", "HIPAA_ZIP_CODE", "HIPAA_AGE_OVER_89", "HIPAA_FAX", "HIPAA_SSN",
+    "HIPAA_MRN", "HIPAA_HEALTH_PLAN_ID", "HIPAA_LICENSE_NUMBER", "HIPAA_VEHICLE_ID",
+    "HIPAA_DEVICE_ID", "HIPAA_BIOMETRIC_ID", "HIPAA_PHOTO_REF", "HIPAA_UNIQUE_ID",
 ]
 
 SCORE_THRESHOLD = 0.35
@@ -34,7 +38,7 @@ def build_analyzer() -> AnalyzerEngine:
         },
     })
     engine = AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["en"])
-    for recognizer in indian_recognizers():
+    for recognizer in [*indian_recognizers(), *hipaa_recognizers()]:
         engine.registry.add_recognizer(recognizer)
     return engine
 

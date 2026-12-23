@@ -334,3 +334,124 @@ describe('Inbox GB3 tab/label filtering and read-only Bin/Spam', () => {
     expect(screen.queryByRole('button', { name: 'Save my choice' })).toBeNull()
   })
 })
+
+describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners', () => {
+  it('expands inline accordion with visual attachment thumbnails and .exe/.xlsm red quarantine lock', async () => {
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              const page = await target.queryRecords(q)
+              return {
+                ...page,
+                rows: page.rows.map((r) => (r.id !== 'mail-1' ? r : {
+                  ...r,
+                  current: {
+                    ...r.current,
+                    body: 'Synthetic invoice body for inline preview.',
+                    fields: {
+                      ...r.current.fields,
+                      attachments: [
+                        { name: 'invoice.pdf', mime: 'application/pdf', size_bytes: 24500 },
+                        { name: 'payload.exe', mime: 'application/x-msdownload', size_bytes: 51200 },
+                        { name: 'macro.xlsm', mime: 'application/vnd.ms-excel.sheet.macroEnabled.12', size_bytes: 12000 },
+                      ],
+                    },
+                  },
+                })),
+              }
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    open('Invoice for November')
+    expect(await screen.findByTestId('accordion-body-mail-1')).toBeTruthy()
+    expect(screen.getByTestId('thumb-quarantine-payload.exe')).toBeTruthy()
+    expect(screen.getByTestId('thumb-quarantine-macro.xlsm')).toBeTruthy()
+  })
+
+  it('batch bar exposes Archive and Bin (30d) only — never batched Delete forever', async () => {
+    await renderInbox()
+    const cb = screen.getByLabelText('Select Invoice for November')
+    fireEvent.click(cb)
+    const bar = await screen.findByTestId('inbox-batch-bar')
+    expect(within(bar).getByRole('button', { name: 'Archive selected' })).toBeTruthy()
+    expect(within(bar).getByRole('button', { name: 'Bin selected (30d)' })).toBeTruthy()
+    expect(within(bar).queryByRole('button', { name: /delete forever/i })).toBeNull()
+  })
+
+  it('1-click Ignore & Bin shows 5s Undo toast and Undo restores the mail', async () => {
+    await renderInbox()
+    open('Invoice for November')
+    const ignoreBinBtn = await screen.findByTestId('ignore-and-bin-btn')
+    fireEvent.click(ignoreBinBtn)
+
+    expect(await screen.findByTestId('undo-toast')).toBeTruthy()
+    expect(screen.queryByText('Invoice for November', { selector: 'div' })).toBeNull()
+
+    fireEvent.click(screen.getByTestId('undo-toast-btn'))
+    expect(screen.queryByTestId('undo-toast')).toBeNull()
+    expect(await screen.findByText('Invoice for November', { selector: 'div' })).toBeTruthy()
+  })
+
+  it('supports 1-click red Patient / Classified toggle and panel collapse/expand', async () => {
+    await renderInbox()
+    open('Invoice for November')
+    const toggle = await screen.findByTestId('patient-classified-toggle')
+    expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('phi-owner-banner-mail-1')).toBeTruthy()
+
+    // Collapse & expand right panel
+    fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
+    expect(screen.queryByTestId('proposal-command-center')).toBeNull()
+    fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
+    expect(await screen.findByTestId('proposal-command-center')).toBeTruthy()
+  })
+
+  it('renders quiet dismissible Decode Mismatch and Budget Prompt banners when active', async () => {
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'listDecodeMismatches') {
+            return async () => [{
+              id: 'dm-1',
+              mail_id: 'mail-1',
+              sent: 'P1',
+              answer: 'P9',
+              unmatched_code: 'P9',
+              candidates: ['P1'],
+              state: 'open' as const,
+            }]
+          }
+          if (prop === 'getBudgets') {
+            return async () => ({
+              ordinary: { limit_usd: 15, spent_usd: 15, warn_at: 0.8, paused: true },
+              study: { limit_usd: 50, spent_usd: 5, warn_at: 0.8, paused: false },
+              questions: [{ budget: 'ordinary' as const, asked_at: '2026-12-23T09:00:00Z' }],
+            })
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    const decodeBanner = await screen.findByTestId('banner-decode-mismatch')
+    const budgetBanner = await screen.findByTestId('banner-budget-prompt')
+    expect(decodeBanner).toBeTruthy()
+    expect(budgetBanner).toBeTruthy()
+
+    fireEvent.click(screen.getByLabelText('Dismiss decode mismatch banner'))
+    fireEvent.click(screen.getByLabelText('Dismiss budget prompt banner'))
+    expect(screen.queryByTestId('banner-decode-mismatch')).toBeNull()
+    expect(screen.queryByTestId('banner-budget-prompt')).toBeNull()
+  })
+})
+

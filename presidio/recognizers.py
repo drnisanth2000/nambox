@@ -91,4 +91,167 @@ def indian_recognizers() -> list[PatternRecognizer]:
             patterns=[Pattern("ifsc", r"\b[A-Z]{4}0[A-Z0-9]{6}\b", 0.7)],
             context=["ifsc", "branch"],
         ),
+        PatternRecognizer(
+            # 14-digit Ayushman Bharat Health Account (ABHA) number: NN-NNNN-NNNN-NNNN
+            supported_entity="IN_ABHA",
+            patterns=[Pattern("abha", r"\b\d{2}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b", 0.65)],
+            context=["abha", "health id", "ayushman", "ndhm", "abdm"],
+        ),
+        PatternRecognizer(
+            # Indian 6-digit postal PIN code (HIPAA #2 geographic subdivision smaller than a state)
+            supported_entity="IN_PINCODE",
+            patterns=[Pattern("pincode", r"\b(?:pin\s*(?:code)?\s*[:\-]?\s*)[1-9]\d{5}\b", 0.75)],
+            context=["pin", "pincode", "postal", "address"],
+        ),
     ]
+
+
+def hipaa_recognizers() -> list[PatternRecognizer]:
+    """Recognizers completing coverage of all 18 HIPAA Safe Harbor identifiers
+    (45 CFR §164.514(b)(2)) alongside spaCy NER and Presidio built-ins."""
+    return [
+        # #2 Geographic subdivisions smaller than a state (street address, US ZIP)
+        PatternRecognizer(
+            supported_entity="HIPAA_STREET_ADDRESS",
+            patterns=[Pattern(
+                "street_address",
+                r"\b\d{1,5}\s+[A-Za-z0-9.'-]{2,25}(?:\s+[A-Za-z0-9.'-]{2,25}){0,3}\s+"
+                r"(?:Road|Rd\.?|Street|St\.?|Avenue|Ave\.?|Lane|Ln\.?|Drive|Dr\.?|Boulevard|Blvd\.?"
+                r"|Nagar|Colony|Layout|Sector|Cross|Main)\b",
+                0.7,
+            )],
+            context=["address", "residence", "residing", "street", "road"],
+        ),
+        PatternRecognizer(
+            supported_entity="HIPAA_ZIP_CODE",
+            patterns=[Pattern("zip_code", r"\b(?:zip(?:\s+code)?\s*[:\-]?\s*)\d{5}(?:-\d{4})?\b", 0.75)],
+            context=["zip", "postal", "address"],
+        ),
+        # #3 Ages over 89 (HIPAA Safe Harbor requires aggregating ages > 89 into 90+)
+        PatternRecognizer(
+            supported_entity="HIPAA_AGE_OVER_89",
+            patterns=[Pattern(
+                "age_over_89",
+                r"\b(?:9\d|1[0-2]\d)\s*(?:-|\s)?(?:years?\s+old|yrs?\s+old|y/o|yo|years?-old|yrs?-old)\b"
+                r"|\bage\s*[:\-]?\s*(?:9\d|1[0-2]\d)\b",
+                0.8,
+            )],
+            context=["age", "patient", "elderly", "born"],
+        ),
+        # #5 Fax numbers
+        PatternRecognizer(
+            supported_entity="HIPAA_FAX",
+            patterns=[Pattern(
+                "fax",
+                r"\bfax\s*(?:no\.?|number|#|:|-)?\s*(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?){2,4}\d{2,4}\b",
+                0.85,
+            )],
+            context=["fax", "facsimile"],
+        ),
+        # #6 Email addresses (supplements built-in TLD check so internal/reserved TLDs are also caught)
+        PatternRecognizer(
+            supported_entity="EMAIL_ADDRESS",
+            patterns=[Pattern("email_any_tld", r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b", 0.75)],
+            context=["email", "mail", "contact", "reply"],
+        ),
+        # #14 Web URLs (supplements built-in TLD check so internal/reserved TLDs are also caught)
+        PatternRecognizer(
+            supported_entity="URL",
+            patterns=[Pattern("url_any_tld", r"\bhttps?://[A-Za-z0-9.-]+(?::\d+)?(?:/[^\s<>\"']*)?", 0.75)],
+            context=["url", "link", "portal", "website"],
+        ),
+        # #7 US Social Security numbers
+        PatternRecognizer(
+            supported_entity="HIPAA_SSN",
+            patterns=[Pattern("ssn", r"\b(?!000|666|9\d{2})\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b", 0.8)],
+            context=["ssn", "social security", "ss#"],
+        ),
+        # #8 Medical record numbers (MRN, UHID, IP/OP/Patient ID)
+        PatternRecognizer(
+            supported_entity="HIPAA_MRN",
+            patterns=[Pattern(
+                "mrn",
+                r"\b(?:mrn|uhid|patient[\s_-]*id|hospital[\s_-]*no\.?|ip[\s_-]*no\.?|op[\s_-]*no\.?|cr[\s_-]*no\.?)"
+                r"\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9/-]{2,20}\b",
+                0.85,
+            )],
+            context=["mrn", "uhid", "medical record", "patient", "hospital", "chart"],
+        ),
+        # #9 Health plan beneficiary numbers
+        PatternRecognizer(
+            supported_entity="HIPAA_HEALTH_PLAN_ID",
+            patterns=[Pattern(
+                "health_plan_id",
+                r"\b(?:policy|member|beneficiary|subscriber|insurance|tpa|health\s+plan)"
+                r"\s*(?:id|no\.?|number|#)\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9/-]{3,24}\b",
+                0.85,
+            )],
+            context=["insurance", "health plan", "policy", "beneficiary", "tpa", "claim"],
+        ),
+        # #11 Certificate / license numbers
+        PatternRecognizer(
+            supported_entity="HIPAA_LICENSE_NUMBER",
+            patterns=[Pattern(
+                "license_number",
+                r"\b(?:licen[cs]e|certificate|mci|nmc|dea|driver'?s?\s+licen[cs]e|dl|reg(?:istration)?)"
+                r"\s*(?:no\.?|number|id|#)\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9/-]{3,20}\b",
+                0.8,
+            )],
+            context=["license", "licence", "certificate", "registration", "mci", "nmc", "dea"],
+        ),
+        # #12 Vehicle identifiers, VINs, and license plates (incl. Indian plates)
+        PatternRecognizer(
+            supported_entity="HIPAA_VEHICLE_ID",
+            patterns=[
+                Pattern("vin", r"\b(?:VIN|Vin|vin)\s*[:#\-]?\s*[A-HJ-NPR-Z0-9]{17}\b", 0.85),
+                Pattern("in_plate", r"\b[A-Z]{2}[- ]?\d{2}[- ]?[A-Z]{1,2}[- ]?\d{4}\b", 0.7),
+            ],
+            context=["vin", "vehicle", "plate", "car", "registration"],
+            global_regex_flags=CASE_SENSITIVE,
+        ),
+        # #13 Device identifiers and serial numbers (UDI, IMEI, implant serial)
+        PatternRecognizer(
+            supported_entity="HIPAA_DEVICE_ID",
+            patterns=[Pattern(
+                "device_id",
+                r"\b(?:udi|imei|device[\s_-]*id|serial[\s_-]*(?:no\.?|number)|implant[\s_-]*(?:id|serial))"
+                r"\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9()/-]{4,28}\b",
+                0.85,
+            )],
+            context=["device", "serial", "imei", "udi", "implant", "pacemaker", "pump"],
+        ),
+        # #16 Biometric identifiers (fingerprints, voiceprints, iris/retina templates)
+        PatternRecognizer(
+            supported_entity="HIPAA_BIOMETRIC_ID",
+            patterns=[Pattern(
+                "biometric_id",
+                r"\b(?:fingerprint|voiceprint|voice[\s_-]*print|iris[\s_-]*scan|retina[\s_-]*scan|biometric)"
+                r"\s*(?:id|hash|template|ref(?:erence)?|no\.?|#)?\s*[:#\-]?\s*[A-Za-z0-9_-]{4,32}\b",
+                0.8,
+            )],
+            context=["biometric", "fingerprint", "voiceprint", "iris", "retina"],
+        ),
+        # #17 Full-face photographic images and comparable images
+        PatternRecognizer(
+            supported_entity="HIPAA_PHOTO_REF",
+            patterns=[Pattern(
+                "photo_ref",
+                r"\b(?:full[\s_-]*face[\s_-]*photo(?:graph)?|facial[\s_-]*photo|patient[\s_-]*photo|headshot|portrait)"
+                r"(?:\s*[:#\-]?\s*[A-Za-z0-9._-]{2,40})?\b",
+                0.75,
+            )],
+            context=["photo", "photograph", "image", "face", "portrait", "headshot"],
+        ),
+        # #18 Any other unique identifying number, characteristic, or code
+        PatternRecognizer(
+            supported_entity="HIPAA_UNIQUE_ID",
+            patterns=[Pattern(
+                "unique_id",
+                r"\b(?:case|study|subject|sample|specimen|barcode|token|participant)"
+                r"\s*(?:id|code|no\.?|number|#)\s*[:#\-]?\s*[A-Za-z0-9][A-Za-z0-9/_-]{2,24}\b",
+                0.8,
+            )],
+            context=["case", "study", "subject", "specimen", "barcode", "unique"],
+        ),
+    ]
+

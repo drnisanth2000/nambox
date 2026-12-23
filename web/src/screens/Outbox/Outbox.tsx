@@ -601,7 +601,7 @@ function RuleEditorRow({
   rule: Rule
   busy: boolean
   onToggle: (rule: Rule) => Promise<void>
-  onSaveSubject: (rule: Rule, subjectDraft: string) => Promise<void>
+  onSaveSubject: (rule: Rule, subjectDraft: string) => Promise<boolean>
 }) {
   const [editing, setEditing] = useState(false)
   const [subjectDraft, setSubjectDraft] = useState(rule.when.subject_has ?? '')
@@ -612,8 +612,8 @@ function RuleEditorRow({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
-    await onSaveSubject(rule, subjectDraft)
-    setEditing(false)
+    const ok = await onSaveSubject(rule, subjectDraft)
+    if (ok) setEditing(false)
   }
 
   return (
@@ -699,7 +699,7 @@ function RulesManagementSection({
     }
   }
 
-  const handleSaveSubject = async (rule: Rule, subjectDraft: string) => {
+  const handleSaveSubject = async (rule: Rule, subjectDraft: string): Promise<boolean> => {
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -711,8 +711,10 @@ function RulesManagementSection({
       )
       setNotice(`Updated rule "${updated.name}".`)
       await onMutated()
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not update rule.')
+      return false
     } finally {
       setBusy(false)
     }
@@ -1039,7 +1041,7 @@ function OutboxRowCard({
     }
   }
 
-  const handleSaveRuleTweak = async (rule: Rule, subjectDraft: string) => {
+  const handleSaveRuleTweak = async (rule: Rule, subjectDraft: string): Promise<boolean> => {
     setBusy(true)
     setRowError(null)
     setRowNotice(null)
@@ -1051,8 +1053,10 @@ function OutboxRowCard({
       )
       setRowNotice(`Updated rule "${updated.name}".`)
       await onMutated()
+      return true
     } catch (err) {
       setRowError(err instanceof Error ? err.message : 'Could not tweak rule.')
+      return false
     } finally {
       setBusy(false)
     }

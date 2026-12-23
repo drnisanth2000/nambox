@@ -597,7 +597,10 @@ function after(a: ActionRow, mail: MailRow): VersionContent {
   switch (a.action_type as ChangeType) {
     case 'mail.archive': state.location = 'archived'; break;
     case 'mail.trash': {
-      if (state.location !== 'trash') state.prior_location = state.location;
+      const currentLocation = state.location as string;
+      if (currentLocation !== 'trash' && currentLocation !== 'trashed') {
+        state.prior_location = currentLocation;
+      }
       state.location = 'trash';
       if (a.params.erase_content === true) {
         // V2-18: Content-free tombstone on Ignore & Bin (zero retained body/summary/digest).

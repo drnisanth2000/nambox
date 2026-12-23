@@ -226,7 +226,7 @@ export function MyBox({
       if (lifeMapStatus === 'loading' || !lifeMap) return
       const cursor = lifeMap[section].next_cursor
       if (!cursor) return
-      const reqId = ++lifeMapReqRef.current
+      const baseGen = lifeMapReqRef.current
       setLoadingMoreSection(section)
       setActionError(null)
       try {
@@ -235,7 +235,7 @@ export function MyBox({
           ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
           [cursorKey]: cursor,
         })
-        if (reqId !== lifeMapReqRef.current) return
+        if (baseGen !== lifeMapReqRef.current) return
         setLifeMap((prev) => {
           if (!prev) return next
           const seen = new Set(prev[section].items.map((i) => i.id))
@@ -250,11 +250,11 @@ export function MyBox({
           }
         })
       } catch (err) {
-        if (reqId !== lifeMapReqRef.current) return
+        if (baseGen !== lifeMapReqRef.current) return
         setActionError(err instanceof Error ? err.message : 'Could not load more items.')
       } finally {
-        if (reqId === lifeMapReqRef.current) {
-          setLoadingMoreSection(null)
+        if (baseGen === lifeMapReqRef.current) {
+          setLoadingMoreSection((cur) => (cur === section ? null : cur))
         }
       }
     },
@@ -263,7 +263,7 @@ export function MyBox({
 
   const handleLoadMoreNeedsNote = useCallback(async () => {
     if (lifeMapStatus === 'loading' || !lifeMap?.money.needs_note_next_cursor) return
-    const reqId = ++lifeMapReqRef.current
+    const baseGen = lifeMapReqRef.current
     setLoadingMoreSection('needs_note')
     setActionError(null)
     try {
@@ -271,7 +271,7 @@ export function MyBox({
         ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
         needs_note_cursor: lifeMap.money.needs_note_next_cursor,
       })
-      if (reqId !== lifeMapReqRef.current) return
+      if (baseGen !== lifeMapReqRef.current) return
       setLifeMap((prev) => {
         if (!prev) return next
         const seen = new Set(prev.money.needs_note_items.map((i) => i.id))
@@ -288,11 +288,11 @@ export function MyBox({
         }
       })
     } catch (err) {
-      if (reqId !== lifeMapReqRef.current) return
+      if (baseGen !== lifeMapReqRef.current) return
       setActionError(err instanceof Error ? err.message : 'Could not load more UPI items.')
     } finally {
-      if (reqId === lifeMapReqRef.current) {
-        setLoadingMoreSection(null)
+      if (baseGen === lifeMapReqRef.current) {
+        setLoadingMoreSection((cur) => (cur === 'needs_note' ? null : cur))
       }
     }
   }, [lifeMap, lifeMapStatus, selectedWorkspace, viewsApi])

@@ -33,7 +33,10 @@ export interface WorkflowRouteDeps {
   digestCache?: EphemeralDigestCache;
   sendAsIdentities?: readonly VerifiedSendAsIdentity[] | (() => Promise<readonly VerifiedSendAsIdentity[]> | readonly VerifiedSendAsIdentity[]);
   trustedActionDomains?: readonly string[];
-  onProposalCreated?: () => void;
+  /** Fired after a record proposal (UPI note / Open Loop closure) is created. */
+  onRecordProposalCreated?: () => void;
+  /** Fired after an action proposal (Ignore & Bin / Compose Email) is created. */
+  onActionProposalCreated?: () => void;
 }
 
 async function readJsonObject(
@@ -96,8 +99,10 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
   const digestCache = deps.digestCache ?? new EphemeralDigestCache();
   const tenantId = deps.tenantId ?? 'default-tenant';
 
+  // Fail closed when sendAsIdentities is explicitly configured (even if empty `[]`).
+  // Only fall back to DEFAULT_SYNTHETIC_SEND_AS when sendAsIdentities is omitted.
   const resolveSendAs = async (): Promise<readonly VerifiedSendAsIdentity[]> => {
-    if (!deps.sendAsIdentities) return DEFAULT_SYNTHETIC_SEND_AS;
+    if (deps.sendAsIdentities === undefined) return DEFAULT_SYNTHETIC_SEND_AS;
     return typeof deps.sendAsIdentities === 'function'
       ? await deps.sendAsIdentities()
       : deps.sendAsIdentities;
@@ -143,7 +148,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
       ...(deps.records ? { records: deps.records } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
     });
-    if (plan.action_proposal) deps.onProposalCreated?.();
+    if (plan.action_proposal) deps.onActionProposalCreated?.();
     return c.json(plan);
   });
 
@@ -165,7 +170,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
       if (deps.records) {
         proposal = await deps.records.createProposal(
           {
-            origin: 'owner_edit',
+            origin: 'rule',
             rationale: `Save Personal UPI note and category (${category})`,
             items: [
               {
@@ -177,7 +182,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
           },
           c.req.header('idempotency-key') ?? `upi-note-${recordId}-${Date.now()}`,
         );
-        deps.onProposalCreated?.();
+        deps.onRecordProposalCreated?.();
       }
       return c.json({
         record_id: recordId,
@@ -227,7 +232,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
         match.closure_proposal,
         c.req.header('idempotency-key') ?? `close-loop-${match.open_loop_record_id}`,
       );
-      deps.onProposalCreated?.();
+      deps.onRecordProposalCreated?.();
     }
     return c.json({
       matched: true,
@@ -270,7 +275,7 @@ export function mountWorkflowRoutes(api: Hono, deps: WorkflowRouteDeps = {}): Ep
         ...(deps.records ? { records: deps.records } : {}),
         ...(idempotencyKey ? { idempotencyKey } : {}),
       });
-      if (plan.action_proposal) deps.onProposalCreated?.();
+      if (plan.action_proposal) deps.onActionProposalCreated?.();
       return c.json(plan);
     } catch (err) {
       if (err instanceof ComposeValidationError) {

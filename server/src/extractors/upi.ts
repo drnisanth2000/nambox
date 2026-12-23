@@ -44,10 +44,10 @@ export interface PersonalUpiExtraction {
   canonical_fields: CanonicalFieldsPatch;
 }
 
-const UPI_SIGNAL_RE = /\b(?:upi|vpa|unified\s+payments\s+interface|@[a-z]{2,15})\b/i;
+const UPI_SIGNAL_RE = /\b(?:upi|vpa|unified\s+payments\s+interface)\b|[a-z0-9._-]{2,64}@[a-z]{2,15}(?![.\w])/i;
 const COMPANY_NETBANKING_RE = /\b(?:companybank|corporate\s+netbanking|neft\s+corporate|rtgs\s+corporate|current\s+account\s+transfer)\b/i;
 const AMOUNT_RE = /(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i;
-const VPA_RE = /\b([a-z0-9._-]{2,64}@(?:upi|okaxis|okicici|okhdfcbank|oksbi|ybl|ibl|axl|paytm|coastalupi))\b/i;
+const VPA_RE = /\b([a-z0-9._-]{2,64}@(?:upi|okaxis|okicici|okhdfcbank|oksbi|ybl|ibl|axl|paytm|coastalupi))(?![.\w])/i;
 const UTR_RE = /\b(?:utr|upi\s*ref(?:erence)?|ref(?:\s*no\.?|\s*id)?)\s*[:#\-]?\s*([A-Z0-9]{8,22})\b/i;
 const MERCHANT_RE = /(?:paid\s+to|sent\s+to|transfer\s+to|debited\s+(?:towards|for)|received\s+from|via\s+upi\s+to|to\s+vpa\s+[^\s]+\s*\(?)\s+([A-Z][A-Za-z0-9 &'-]{1,40}?)(?=\s*\(|\s+on\s+\d|\s+via\s+upi|\s+ref|\s*·|\s*[-–]\s*(?:₹|rs|inr)|\n|\.(?:\s|$)|$)/i;
 const DATE_RE = /\bon\s+(\d{4}-\d{2}-\d{2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4})/i;
@@ -76,10 +76,10 @@ export function assertPersonalUpiWorkspaceIsolation(workspace: string | undefine
 
 /**
  * Parses a Personal UPI email alert in <2ms with zero AI calls.
- * Returns null if the message belongs to Company workspace or is not a Personal UPI alert.
+ * Returns null if the message belongs to any non-Personal workspace or is not a Personal UPI alert.
  */
 export function parsePersonalUpi(msg: ExtractableMessage): PersonalUpiExtraction | null {
-  if (msg.workspace && msg.workspace.trim().toLowerCase() === 'company') {
+  if (msg.workspace && msg.workspace.trim().toLowerCase() !== 'personal') {
     return null;
   }
   const combined = `${msg.subject}\n${msg.body}`;

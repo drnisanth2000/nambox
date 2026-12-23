@@ -42,27 +42,27 @@ export type OtpOrSecurityExtraction = DisposableOtpExtraction | SecurityAlertExt
 
 const SECURITY_ALERT_PATTERNS: Array<{ re: RegExp; category: SecurityAlertCategory; label: string }> = [
   {
-    re: /\b(?:unrecogni[sz]ed\s+(?:login|log-?in|sign-?in|device)|new\s+(?:login|sign-?in)\s+(?:from|detected|on\s+a\s+new\s+device)|unknown\s+(?:device|location)\s+(?:login|sign-?in)|was\s+this\s+you\?)\b/i,
+    re: /\b(?:unrecogni[sz]ed\s+(?:login|log-?in|sign-?in|device)\b|new\s+(?:login|sign-?in)\s+(?:from|on|detected)\b|(?:login|sign-?in)\s+from\s+a\s+new\s+device\b|unknown\s+(?:device|location)\s+(?:login|sign-?in)\b|was\s+this\s+you\?)/i,
     category: 'unrecognized_login',
     label: 'Unrecognized Login',
   },
   {
-    re: /\b(?:password\s+(?:was\s+)?(?:changed|reset|updated)|your\s+password\s+has\s+been\s+(?:changed|reset|updated)|pin\s+(?:was\s+)?changed)\b/i,
+    re: /\b(?:password\s+(?:was\s+|has\s+been\s+)?(?:changed|reset|updated)|your\s+password\s+has\s+been\s+(?:changed|reset|updated)|pin\s+(?:was\s+|has\s+been\s+)?changed)\b/i,
     category: 'password_changed',
     label: 'Password Changed',
   },
   {
-    re: /\b(?:2fa|two-?factor|authenticator|passkey|security\s+key)\s+(?:was\s+)?(?:disabled|removed|changed|enrolled)\b/i,
+    re: /\b(?:2fa|two-?factor(?:\s+authentication)?|multi-?factor(?:\s+authentication)?|authenticator|passkey|security\s+key)\s+(?:was\s+|has\s+been\s+|is\s+)?(?:disabled|removed|changed|turned\s+off|enrolled)\b/i,
     category: 'mfa_changed',
     label: '2FA / Passkey Changed',
   },
   {
-    re: /\b(?:recovery\s+(?:email|phone|address)|backup\s+email)\s+(?:was\s+)?(?:changed|updated|added|removed)\b/i,
+    re: /\b(?:recovery\s+(?:email|phone|address)|backup\s+email)\s+(?:was\s+|has\s+been\s+)?(?:changed|updated|added|removed)\b/i,
     category: 'recovery_changed',
     label: 'Recovery Contact Changed',
   },
   {
-    re: /\b(?:suspicious\s+(?:activity|sign-?in|login)|unauthori[sz]ed\s+(?:access|login|transaction)|account\s+(?:locked|compromised|suspended\s+for\s+security))\b/i,
+    re: /\b(?:critical\s+security\s+alert|suspicious\s+(?:activity|sign-?in|login)|unauthori[sz]ed\s+(?:access|login|transaction)|account\s+(?:locked|compromised|suspended\s+for\s+security))\b/i,
     category: 'suspicious_activity',
     label: 'Suspicious Activity',
   },

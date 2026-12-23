@@ -23,9 +23,10 @@ export type CanonicalFieldsPatch = { [key: string]: Json };
 
 /**
  * Extracts a lowercase email domain from a `Name <user@domain>` or `user@domain` string.
+ * Matches only the trailing `<addr-spec>` so display-name angle brackets cannot spoof the domain.
  */
 export function extractEmailDomain(address: string): string | null {
-  const angle = /<([^<>]+)>/.exec(address);
+  const angle = /<([^<>]+)>\s*$/.exec(address);
   const candidate = (angle?.[1] ?? address).trim().toLowerCase();
   const at = candidate.lastIndexOf('@');
   if (at <= 0 || at === candidate.length - 1) return null;

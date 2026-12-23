@@ -291,6 +291,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       const token = readSessionCookie(c.req.header('cookie'));
       if (!token) {
+        workflowsDigestCache.flushAll();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       let session = sessionCache.get(token);
@@ -300,6 +301,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         if (session) {
           const put = sessionCache.setIfGeneration(token, session, gen);
           if (put === 'expired') {
+            workflowsDigestCache.flushAll();
             return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
           }
           if (put === 'stale_generation') {
@@ -309,10 +311,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
             session = await auth.verifySession(token);
             if (!session) {
               sessionCache.deleteByToken(token, { onlyIfPresent: true });
+              workflowsDigestCache.flushAll();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
             if (put2 !== 'stored') {
+              workflowsDigestCache.flushAll();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
           }
@@ -320,6 +324,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       if (!session) {
         sessionCache.deleteByToken(token, { onlyIfPresent: true });
+        workflowsDigestCache.flushAll();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -849,10 +854,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const id = c.req.param('id');
     const key = idempotencyKey(c);
     if (deps.devices && await deps.devices.hasDevice(id)) {
-      return c.json(await deps.devices.revokeDevice(id, key));
+      const revokedDevice = await deps.devices.revokeDevice(id, key);
+      workflowsDigestCache.flushAll();
+      return c.json(revokedDevice);
     }
     const revoked = await deps.auth.revokeDevice(id, key);
     sessionCache.invalidateByPasskey(revoked.id);
+    workflowsDigestCache.flushAll();
     eventBus.disconnectByPasskey(revoked.id, deps.tenantId);
     return c.json(revoked);
   });
@@ -1066,9 +1074,19 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   const workflowsDigestCache = mountWorkflowRoutes(api, {
     ...(deps.records ? { records: deps.records } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
-    onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    onRecordProposalCreated: () => eventBus.publish('proposals.changed', undefined, deps.tenantId),
+    onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.workflows,
   });
+
+  eventBus.subscribe(
+    (ev) => {
+      if (ev.type === 'record.erased' && ev.record_id) {
+        workflowsDigestCache.flushRecord(deps.tenantId ?? 'default-tenant', ev.record_id);
+      }
+    },
+    ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),
+  );
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

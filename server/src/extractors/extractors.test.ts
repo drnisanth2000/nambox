@@ -2,11 +2,13 @@
 // and canonical-schema tests for plain-code (<2ms, $0 AI) daily workflow extractors.
 import { performance } from 'node:perf_hooks';
 import { describe, expect, it, vi } from 'vitest';
-import type { ActionProposal, NamBoxApi, Proposal } from '../../../web/src/api/contract.js';
+import type { ActionProposal, NamBoxApi, Proposal, ProposalIntent } from '../../../web/src/api/contract.js';
+import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { createApp } from '../app.js';
 import type { AuthService, AuthSession } from '../auth/index.js';
 import { extractCanonicalMetadata } from '../db/records.js';
 import * as dbSchema from '../db/schema.js';
+import { EventBus, type LiveEvent } from '../web/events.js';
 import {
   assertCompanyNetBankingIsolation,
   assertPersonalUpiWorkspaceIsolation,
@@ -17,6 +19,7 @@ import {
   ComposeValidationError,
   DEFAULT_SYNTHETIC_SEND_AS,
   EphemeralDigestCache,
+  extractEmailDomain,
   matchReceiptAndBuildClosureProposal,
   parseActionLinkOpenLoop,
   parseBankStatement,
@@ -24,6 +27,7 @@ import {
   parseOtpOrSecurityAlert,
   parsePersonalUpi,
   parseSubscription,
+  proposeComposeEmail,
   runZeroAiExtractors,
   splitOtpAndSecurityAlerts,
   UpiWorkspaceIsolationError,
@@ -554,5 +558,312 @@ describe('GB8 Ephemeral Read & Digest (V2-18) + Compose Email (V2-20) + HTTP rou
     });
     expect(okRes.status).toBe(200);
     expect(createProposal).toHaveBeenCalledTimes(1);
+    const firstIntent = (createProposal.mock.calls[0] as unknown as [ProposalIntent])[0];
+    expect(firstIntent.origin).toBe('rule');
+    expect(firstIntent.origin).not.toBe('owner_edit');
+  });
+});
+
+describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
+  it('Fix #1: createActionProposal params strictly pass checkActionParams and reject control chars', async () => {
+    const captured: Array<{ type: ActionProposal['action_type']; params: Record<string, unknown> }> = [];
+    const createActionProposal = vi.fn(async (actionType: ActionProposal['action_type'], params: Record<string, unknown>) => {
+      captured.push({ type: actionType, params });
+      return makeFakeActionProposal(actionType, params);
+    });
+    const records = { createActionProposal } as unknown as NamBoxApi;
+
+    await proposeComposeEmail({
+      request: {
+        mode: 'new',
+        workspace: 'Personal',
+        from_address: 'personal@example.test',
+        to: ['friend@example.test'],
+        subject: 'Hello there',
+        body: 'Quick check-in.',
+        retention: 'dont_retain',
+        waiting_for_reply_days: 4,
+      },
+      verifiedIdentities: DEFAULT_SYNTHETIC_SEND_AS,
+      records,
+    });
+
+    await proposeComposeEmail({
+      request: {
+        mode: 'reply',
+        reply_to_mail_id: 'mail-42',
+        workspace: 'Company',
+        from_address: 'company@example.test',
+        to: ['vendor@example.test'],
+        cc: ['billing@example.test'],
+        subject: 'Re: Invoice 4471',
+        body: 'Received, thank you.',
+        retention: 'keep_short_summary',
+      },
+      verifiedIdentities: DEFAULT_SYNTHETIC_SEND_AS,
+      records,
+    });
+
+    await proposeComposeEmail({
+      request: {
+        mode: 'new',
+        workspace: 'Clinic',
+        from_address: 'clinic@example.test',
+        to: ['referral-desk@example.test'],
+        subject: 'Schedule draft',
+        body: 'Holding for review.',
+        retention: 'save_gmail_draft',
+      },
+      verifiedIdentities: DEFAULT_SYNTHETIC_SEND_AS,
+      records,
+    });
+
+    expect(captured).toHaveLength(3);
+    for (const call of captured) {
+      expect(() => checkActionParams(call.type, call.params)).not.toThrow();
+      expect(call.params).not.toHaveProperty('retention');
+      expect(call.params).not.toHaveProperty('workspace');
+      expect(call.params).not.toHaveProperty('waiting_for_reply_days');
+      expect(call.params).not.toHaveProperty('due_at');
+    }
+
+    // Reject CR/LF and control characters in subject and addresses
+    expect(() =>
+      buildComposeEmailPlan(
+        {
+          mode: 'new',
+          workspace: 'Personal',
+          from_address: 'personal@example.test',
+          to: ['friend@example.test'],
+          subject: 'Injected\r\nBcc: evil@example.test',
+          body: 'Test body',
+          retention: 'keep_short_summary',
+        },
+        DEFAULT_SYNTHETIC_SEND_AS,
+      ),
+    ).toThrow(ComposeValidationError);
+
+    expect(() =>
+      buildComposeEmailPlan(
+        {
+          mode: 'new',
+          workspace: 'Personal',
+          from_address: 'personal@example.test',
+          to: ['friend@example.test\nX-Inject: 1'],
+          subject: 'Clean subject',
+          body: 'Test body',
+          retention: 'keep_short_summary',
+        },
+        DEFAULT_SYNTHETIC_SEND_AS,
+      ),
+    ).toThrow(ComposeValidationError);
+  });
+
+  it('Fix #3: GET /workflows/send-as reflects configured identities and fails closed to [] when configured empty', async () => {
+    const emptyApp = createApp({
+      workflows: { sendAsIdentities: [] },
+    });
+    const emptyRes = await emptyApp.request('/api/v1/workflows/send-as');
+    expect(emptyRes.status).toBe(200);
+    expect(await emptyRes.json()).toEqual({ identities: [] });
+
+    const composeBlocked = await emptyApp.request('/api/v1/workflows/compose/propose', {
+      method: 'POST',
+      headers: SAME_ORIGIN_JSON,
+      body: JSON.stringify({
+        mode: 'new',
+        workspace: 'Personal',
+        from_address: 'personal@example.test',
+        to: ['friend@example.test'],
+        subject: 'Hi',
+        body: 'Hello',
+        retention: 'keep_short_summary',
+      }),
+    });
+    expect(composeBlocked.status).toBe(422);
+
+    const configuredApp = createApp({
+      workflows: {
+        sendAsIdentities: [
+          { workspace: 'Clinic', address: 'desk@clinic.example.test', display_name: 'Clinic Desk', verified: true },
+        ],
+      },
+    });
+    const configuredRes = await configuredApp.request('/api/v1/workflows/send-as');
+    expect(configuredRes.status).toBe(200);
+    const configuredJson = await configuredRes.json() as { identities: Array<{ address: string }> };
+    expect(configuredJson.identities).toHaveLength(1);
+    expect(configuredJson.identities[0]!.address).toBe('desk@clinic.example.test');
+  });
+
+  it('Fix #4 & #8: flushes EphemeralDigestCache on 401, revocation, and record.erased, and separates SSE proposal events', async () => {
+    const digestCache = new EphemeralDigestCache();
+    const eventBus = new EventBus();
+    const seenEvents: LiveEvent[] = [];
+    eventBus.subscribe((ev) => seenEvents.push(ev), { tenantId: 't1' });
+
+    const fakeSession: AuthSession = {
+      id: 'sess-1',
+      passkeyId: 'pk-1',
+      deviceName: 'Synthetic Mac',
+      createdAt: '2026-12-23T00:00:00.000Z',
+      expiresAt: '2026-12-30T00:00:00.000Z',
+    };
+    const fakeAuth = {
+      verifySession: vi.fn(async (token: string) => (token === 'valid-tok' ? fakeSession : null)),
+      logout: vi.fn(async () => {}),
+      revokeDevice: vi.fn(async (id: string) => ({ id, name: 'Synthetic Mac', paired_at: '', last_seen_at: null, revoked_at: '2026-12-23T01:00:00.000Z' })),
+    } as unknown as AuthService;
+
+    const createProposal = vi.fn(async () => makeFakeProposal());
+    const createActionProposal = vi.fn(async (actionType: ActionProposal['action_type'], params: Record<string, unknown>) =>
+      makeFakeActionProposal(actionType, params),
+    );
+
+    const app = createApp({
+      auth: fakeAuth,
+      tenantId: 't1',
+      eventBus,
+      records: { createProposal, createActionProposal } as unknown as NamBoxApi,
+      workflows: { digestCache },
+      secureCookies: false,
+    });
+
+    // 1. record.erased flushes specific record from digestCache
+    digestCache.put('t1', 'rec-erase-1', ['Bullet one', 'Bullet two', 'Bullet three']);
+    digestCache.put('t1', 'rec-keep-2', ['Bullet one', 'Bullet two', 'Bullet three']);
+    eventBus.publish('record.erased', 'rec-erase-1', 't1');
+    expect(digestCache.get('t1', 'rec-erase-1')).toBeNull();
+    expect(digestCache.get('t1', 'rec-keep-2')).not.toBeNull();
+
+    // 2. 401 session invalidation flushes digestCache
+    const unauthRes = await app.request('/api/v1/workflows/send-as', {
+      headers: { cookie: 'nambox_session=invalid-tok' },
+    });
+    expect(unauthRes.status).toBe(401);
+    expect(digestCache.size).toBe(0);
+
+    // 3. Device/passkey revocation flushes digestCache
+    digestCache.put('t1', 'rec-revoke-1', ['Bullet one', 'Bullet two', 'Bullet three']);
+    expect(digestCache.size).toBe(1);
+    const revokeRes = await app.request('/api/v1/devices/pk-1/revoke', {
+      method: 'POST',
+      headers: { ...SAME_ORIGIN_JSON, cookie: 'nambox_session=valid-tok' },
+      body: JSON.stringify({}),
+    });
+    expect(revokeRes.status).toBe(200);
+    expect(digestCache.size).toBe(0);
+
+    // 4. Fix #8: UPI note emits proposals.changed; Compose Email emits actions.changed
+    seenEvents.length = 0;
+    const upiRes = await app.request('/api/v1/workflows/upi/note', {
+      method: 'POST',
+      headers: { ...SAME_ORIGIN_JSON, cookie: 'nambox_session=valid-tok' },
+      body: JSON.stringify({
+        record_id: 'upi-1',
+        base_version_id: 'v-1',
+        workspace: 'Personal',
+        note: 'Snacks',
+        category: 'Food & Dining',
+      }),
+    });
+    expect(upiRes.status).toBe(200);
+    expect(seenEvents.map((e) => e.type)).toEqual(['proposals.changed']);
+
+    seenEvents.length = 0;
+    const composeRes = await app.request('/api/v1/workflows/compose/propose', {
+      method: 'POST',
+      headers: { ...SAME_ORIGIN_JSON, cookie: 'nambox_session=valid-tok' },
+      body: JSON.stringify({
+        mode: 'new',
+        workspace: 'Personal',
+        from_address: 'personal@example.test',
+        to: ['friend@example.test'],
+        subject: 'Hello',
+        body: 'Test body',
+        retention: 'keep_short_summary',
+      }),
+    });
+    expect(composeRes.status).toBe(200);
+    expect(seenEvents.map((e) => e.type)).toEqual(['actions.changed']);
+  });
+
+  it('Fix #5: classifies New sign-in on Mac, 2FA disabled, and critical security alerts as red Security Alerts even with OTP digits', () => {
+    const cases = [
+      {
+        sender: 'security@example-domain.test',
+        subject: 'New sign-in on Mac',
+        body: 'New sign-in on Mac. Verification code 482913. Was this you?',
+      },
+      {
+        sender: 'security@example-domain.test',
+        subject: 'Two-factor authentication has been disabled',
+        body: 'Two-factor authentication has been disabled (code 123456).',
+      },
+      {
+        sender: 'security@example-domain.test',
+        subject: 'Your 2FA has been changed',
+        body: 'Your 2FA has been changed. One-time code 654321 was used.',
+      },
+      {
+        sender: 'security@example-domain.test',
+        subject: 'Sign-in from a new device',
+        body: 'Sign-in from a new device detected. OTP 112233.',
+      },
+      {
+        sender: 'security@example-domain.test',
+        subject: 'Critical security alert for your account',
+        body: 'Critical security alert: verification code 778899.',
+      },
+    ];
+
+    for (const msg of cases) {
+      const parsed = parseOtpOrSecurityAlert(msg);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.kind).toBe('security_alert');
+      expect(parsed!.batchable).toBe(false);
+      expect(parsed!.never_batch_with_otp).toBe(true);
+    }
+  });
+
+  it('Fix #6 & #7: ignores footer contact emails in Company NetBanking, isolates Clinic workspace, and uses trailing addr-spec', () => {
+    // Company NetBanking with footer contact email must NOT be rejected by PERSONAL_UPI_RE
+    const withFooter = parseCompanyNetBanking({
+      sender: 'CompanyBank <alerts@companybank.example.test>',
+      subject: 'CompanyBank NEFT Alert - ₹22,000',
+      body: 'INR 22,000 debited from Current A/c XX9901 via NEFT. Ref: CBN9920261222. Questions? Email support@companybank.example.test.',
+      workspace: 'Company',
+    });
+    expect(withFooter).not.toBeNull();
+    expect(withFooter!.amount_inr).toBe(22000);
+    expect(withFooter!.rail).toBe('NEFT');
+
+    // Contact email must NOT falsely trigger Personal UPI
+    expect(parsePersonalUpi({
+      sender: 'info@coastalbank.example.test',
+      subject: 'Account notice ₹500',
+      body: 'For queries write to support@coastalbank.example.test regarding ₹500 fee.',
+      workspace: 'Personal',
+    })).toBeNull();
+
+    // Clinic workspace is isolated from both Personal UPI and Company NetBanking
+    expect(parsePersonalUpi({
+      sender: 'upi@coastalbank.example.test',
+      subject: 'UPI Debit Alert: ₹250 paid to Snack Corner',
+      body: 'Rs. 250 debited via UPI to Snack Corner (snackcorner@upi).',
+      workspace: 'Clinic',
+    })).toBeNull();
+    expect(parseCompanyNetBanking({
+      sender: 'corp@companybank.example.test',
+      subject: 'CompanyBank NEFT Alert - ₹48,500',
+      body: 'INR 48,500 debited from Current A/c XX9901 via NEFT.',
+      workspace: 'Clinic',
+    })).toBeNull();
+
+    // Fix #7: display-name <...> cannot spoof sender domain
+    expect(extractEmailDomain('Coastal Utility <billing@coastalutility.example.test> <spoof@evil.example.test>'))
+      .toBe('evil.example.test');
+    expect(extractEmailDomain('Coastal Utility <billing@coastalutility.example.test>'))
+      .toBe('coastalutility.example.test');
   });
 });

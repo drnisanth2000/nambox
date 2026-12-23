@@ -88,10 +88,19 @@ export const DEFAULT_SYNTHETIC_SEND_AS: readonly VerifiedSendAsIdentity[] = [
   },
 ];
 
-const SIMPLE_EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const SIMPLE_EMAIL_RE = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
+const CONTROL_CHAR_RE = /[\r\n\u0000-\u001f\u007f]/;
 
 function normalizeEmail(addr: string): string {
   return addr.trim().toLowerCase();
+}
+
+function isSafeHeaderText(value: string): boolean {
+  return value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
+}
+
+function isSafeSingleAddress(value: string): boolean {
+  return isSafeHeaderText(value) && SIMPLE_EMAIL_RE.test(value.trim());
 }
 
 function buildShortSummary(subject: string, body: string): string {
@@ -125,6 +134,9 @@ export function buildComposeEmailPlan(
   }
 
   const workspace = req.workspace.trim();
+  if (!isSafeSingleAddress(req.from_address)) {
+    throw new ComposeValidationError('invalid_from', 'From address must be a valid single email address without control characters.');
+  }
   const fromNorm = normalizeEmail(req.from_address);
   const matchedIdentity = verifiedIdentities.find(
     (id) =>
@@ -139,18 +151,21 @@ export function buildComposeEmailPlan(
     );
   }
 
-  const toList = req.to.map(normalizeEmail).filter(Boolean);
-  if (toList.length === 0 || !toList.every((a) => SIMPLE_EMAIL_RE.test(a))) {
+  const toRaw = req.to.map((a) => a.trim()).filter(Boolean);
+  if (toRaw.length === 0 || !toRaw.every(isSafeSingleAddress)) {
     throw new ComposeValidationError('invalid_recipients', 'Provide at least one valid recipient email address.');
   }
-  const ccList = (req.cc ?? []).map(normalizeEmail).filter(Boolean);
-  if (!ccList.every((a) => SIMPLE_EMAIL_RE.test(a))) {
+  const toList = toRaw.map(normalizeEmail);
+
+  const ccRaw = (req.cc ?? []).map((a) => a.trim()).filter(Boolean);
+  if (!ccRaw.every(isSafeSingleAddress)) {
     throw new ComposeValidationError('invalid_cc', 'All Cc addresses must be valid email addresses.');
   }
+  const ccList = ccRaw.map(normalizeEmail);
 
   const subject = req.subject.trim();
-  if (!subject) {
-    throw new ComposeValidationError('missing_subject', 'Subject is required.');
+  if (!isSafeHeaderText(subject)) {
+    throw new ComposeValidationError('missing_subject', 'Subject is required and must not contain line breaks or control characters.');
   }
   const body = req.body.trim();
   if (!body) {
@@ -181,15 +196,14 @@ export function buildComposeEmailPlan(
       ? 'mail.reply'
       : 'mail.new';
 
+  // Strictly match checkActionParams (web/src/api/core/actions.ts): only from_address, to, cc, subject, body, and mail_id.
+  // Retention, workspace, waiting_for_reply_days, and due_at stay on ComposeEmailPlan / canonical_retention_fields.
   const outgoingBase: Record<string, unknown> = {
     from_address: matchedIdentity.address,
     to: toList,
     ...(ccList.length > 0 ? { cc: ccList } : {}),
     subject,
     body,
-    retention: req.retention,
-    workspace: matchedIdentity.workspace,
-    ...(waitingDays !== null ? { waiting_for_reply_days: waitingDays, due_at: dueAt } : {}),
   };
 
   const actionParams: Record<string, unknown> = actionType === 'mail.reply'

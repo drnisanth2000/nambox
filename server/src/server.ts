@@ -187,6 +187,28 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
       };
+      const setupForWorkflows = appOpts.setup as SetupService;
+      appOpts.workflows = {
+        sendAsIdentities: async () => {
+          if (verifiedSendAs.size === 0) return [];
+          const setupState = await setupForWorkflows.getSetup();
+          const byAddress = new Map<string, string>();
+          for (const ws of setupState.workspaces) {
+            for (const addr of ws.addresses) {
+              byAddress.set(addr.trim().toLowerCase(), ws.name);
+            }
+          }
+          return [...verifiedSendAs].map((address) => {
+            const workspace = byAddress.get(address) ?? 'Personal';
+            return {
+              workspace,
+              address,
+              display_name: `${workspace} Mailbox`,
+              verified: true as const,
+            };
+          });
+        },
+      };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
       const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();

@@ -314,6 +314,21 @@ describe('Filing HTTP routes (GB5)', () => {
     });
     expect(nestedStringFlagRes.status).toBe(422);
 
+    const gdriveOnlyLockedRes = await app.request('/api/v1/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'gdrive-locked-1' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'locked.pdf',
+        attachment_hash: fakeHash,
+        target: 'gdrive',
+        workspace: 'Personal',
+        document_date: '2026-04-01',
+        password_protected: true,
+      }),
+    });
+    expect(gdriveOnlyLockedRes.status).toBe(422);
+
     expect(createdProposals).toHaveLength(2);
     expect(createdProposals[0]!.state).toBe('pending');
     expect(gdrive.uploadCalls).toBe(0); // never files directly!

@@ -250,6 +250,12 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         422,
       );
     }
+    if (body.target === 'gdrive' && body.password_protected === true) {
+      return c.json(
+        { code: 'invalid_params', message: 'Password-protected PDFs must target mac or both so your Mac helper can unlock them first.' },
+        422,
+      );
+    }
 
     const idempotencyKey = c.req.header('idempotency-key')
       ?? (typeof body.idempotency_key === 'string' ? body.idempotency_key : '');

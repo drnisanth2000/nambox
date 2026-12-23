@@ -366,6 +366,8 @@ function AuthenticatedShell({
   const [syncingManual, setSyncingManual] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [syncErrorBaselineAt, setSyncErrorBaselineAt] = useState<string | null | undefined>(undefined)
+  const [syncErrorSinceGen, setSyncErrorSinceGen] = useState<number | null>(null)
+  const syncStatusFetchGenRef = useRef(0)
   const [syncRefreshTick, setSyncRefreshTick] = useState(0)
   const [manualPulledAt, setManualPulledAt] = useState<string | null>(null)
   const [clockTick, setClockTick] = useState(() => Date.now())
@@ -419,16 +421,23 @@ function AuthenticatedShell({
   const labels = labelsState.data ?? []
 
   const syncStatusState = useApiData(
-    () => mailV2.getSyncStatus(),
+    async () => {
+      const data = await mailV2.getSyncStatus()
+      syncStatusFetchGenRef.current += 1
+      return data
+    },
     [mailV2, writes],
     { cacheKey: 'mail:sync-status' },
   )
 
-  // Clear local syncError once server lastPulledAt advances past the pre-failure baseline (clock-skew safe).
+  // Clear local syncError only after a post-failure ready status observation advances past the baseline (clock-skew safe).
   useEffect(() => {
     const remoteAt = syncStatusState.data?.lastPulledAt ?? null
     if (
       syncError
+      && syncStatusState.status === 'ready'
+      && syncErrorSinceGen !== null
+      && syncStatusFetchGenRef.current > syncErrorSinceGen
       && syncErrorBaselineAt !== undefined
       && remoteAt !== null
       && remoteAt !== syncErrorBaselineAt
@@ -436,8 +445,16 @@ function AuthenticatedShell({
     ) {
       setSyncError(null)
       setSyncErrorBaselineAt(undefined)
+      setSyncErrorSinceGen(null)
     }
-  }, [syncError, syncErrorBaselineAt, syncStatusState.data?.lastError, syncStatusState.data?.lastPulledAt])
+  }, [
+    syncError,
+    syncErrorBaselineAt,
+    syncErrorSinceGen,
+    syncStatusState.data?.lastError,
+    syncStatusState.data?.lastPulledAt,
+    syncStatusState.status,
+  ])
 
   useLiveEventsSync(requireAuth)
 
@@ -447,6 +464,7 @@ function AuthenticatedShell({
       setManualPulledAt(null)
       setSyncError(null)
       setSyncErrorBaselineAt(undefined)
+      setSyncErrorSinceGen(null)
       setPaletteOpen(false)
       setNewDialogOpen(false)
       setExpandedWhileCompact(false)
@@ -529,6 +547,7 @@ function AuthenticatedShell({
     setSyncingManual(true)
     setSyncError(null)
     setSyncErrorBaselineAt(undefined)
+    setSyncErrorSinceGen(null)
     try {
       await api.syncMail()
       const nowIso = new Date().toISOString()
@@ -542,8 +561,11 @@ function AuthenticatedShell({
     } catch {
       setSyncError('Sync failed; will retry.')
       setSyncErrorBaselineAt(baselineAt)
-      // Still invalidate and refresh readers so any mail imported before failure shows up.
-      cache.invalidate()
+      setSyncErrorSinceGen(syncStatusFetchGenRef.current)
+      // Still invalidate and refresh only mail keys so unrelated pending reads (e.g. listDevices) stay intact.
+      cache.invalidate('mail:sync-status')
+      cache.invalidate('mail:labels')
+      cache.invalidate('shell:mail:all')
       syncStatusState.reload()
       labelsState.reload()
       setSyncRefreshTick((n) => n + 1)

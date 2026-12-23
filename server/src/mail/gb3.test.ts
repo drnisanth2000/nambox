@@ -752,6 +752,8 @@ describe('GB3 Qodo delta: trash sync mirrors folder_kind bin & Delivered-To back
     const parsed = await parseMail(Buffer.from(raw));
     const f = await box.openReadOnly('INBOX');
     const uidValidity = f.state.uidValidity;
+    const [observed] = await f.observe();
+    const realGmailId = observed!.gmailId!;
     await f.close();
 
     // Seed an existing record that is already held in DB even though the current gate says ordinary.
@@ -767,7 +769,7 @@ describe('GB3 Qodo delta: trash sync mirrors folder_kind bin & Delivered-To back
             gmail: {
               message_key: parsed.messageKey,
               message_id: parsed.messageId,
-              gmail_id: '60',
+              gmail_id: realGmailId,
               folder: 'INBOX',
               uid,
               uid_validity: uidValidity,

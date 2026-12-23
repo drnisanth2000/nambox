@@ -21,6 +21,7 @@ import {
   DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
 import { mountFilingRoutes, type FilingRouteDeps } from '../filing/routes.js';
+import { mountGuardRoutes, type GuardsRouteDeps } from '../guards/routes.js';
 import { AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from '../mail/in/index.js';
 import { mountMailV2Routes, type MailV2RouteDeps } from '../mail/routes.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
@@ -193,6 +194,8 @@ export interface ApiRouterDeps {
   routerV2?: RouterV2RouteDeps;
   /** Optional GB8 daily workflows (extractors, ephemeral digest, open loops, compose) dependencies. */
   workflows?: WorkflowRouteDeps;
+  /** Optional GB7 History Dedup, Mixed-Sender, and Spam Rescue Watchdog dependencies. */
+  guards?: GuardsRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1086,6 +1089,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     },
     ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),
   );
+
+  mountGuardRoutes(api, {
+    onActionChanged: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    ...deps.guards,
+  });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

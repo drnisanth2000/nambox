@@ -54,6 +54,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.filing !== undefined
     || opts.routerV2 !== undefined
     || opts.workflows !== undefined
+    || opts.guards !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -80,6 +81,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.filing !== undefined ? { filing: opts.filing } : {}),
       ...(opts.routerV2 !== undefined ? { routerV2: opts.routerV2 } : {}),
       ...(opts.workflows !== undefined ? { workflows: opts.workflows } : {}),
+      ...(opts.guards !== undefined ? { guards: opts.guards } : {}),
     }));
   }
 

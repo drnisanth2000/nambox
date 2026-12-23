@@ -1,0 +1,309 @@
+.nb-guards-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.nb-guard-card {
+  background: var(--window);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  padding: 12px 14px;
+  color: var(--text);
+  box-sizing: border-box;
+  max-width: 100%;
+}
+
+.nb-guard-card--dedup {
+  border-left: 4px solid var(--accent);
+  background: var(--card);
+}
+
+.nb-guard-card--info {
+  border-left: 4px solid var(--accent);
+}
+
+.nb-guard-card--warn {
+  border-left: 4px solid #d97706;
+}
+
+.nb-guard-card--danger {
+  border-left: 4px solid var(--danger);
+}
+
+.nb-guard-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.nb-guard-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nb-guard-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+
+.nb-guard-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--label-bg);
+  color: var(--label);
+  white-space: nowrap;
+}
+
+.nb-guard-pill--danger {
+  background: rgba(198, 40, 40, 0.12);
+  color: var(--danger);
+}
+
+.nb-guard-pill--warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.nb-guard-pill--ok {
+  background: rgba(34, 160, 107, 0.14);
+  color: var(--ok);
+}
+
+.nb-guard-desc {
+  margin: 0 0 8px 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.nb-guard-link-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.nb-guard-link-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.nb-guard-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.nb-guard-choice-btn {
+  border: 1px solid var(--hairline);
+  background: var(--window);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 7px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+  max-width: 100%;
+  text-align: left;
+}
+
+.nb-guard-choice-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.nb-guard-choice-btn--selected {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.nb-guard-choice-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.nb-guard-anchors {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.nb-guard-anchor-chip {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(198, 40, 40, 0.08);
+  color: var(--danger);
+  border: 1px solid rgba(198, 40, 40, 0.25);
+}
+
+.nb-guard-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* Quiet dismissible Spam Rescue review pill */
+.nb-spam-pill-wrap {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.nb-spam-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--card);
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.nb-spam-pill-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.nb-spam-pill-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.nb-spam-pill-btn {
+  border: 1px solid var(--hairline);
+  background: var(--window);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.nb-spam-pill-btn--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.nb-spam-pill-btn--ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-3);
+}
+
+.nb-spam-drawer {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.nb-spam-item {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--window);
+}
+
+.nb-spam-item--spoofed {
+  border-color: var(--danger);
+  border-left-width: 4px;
+  background: rgba(198, 40, 40, 0.04);
+}
+
+.nb-spam-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.nb-spam-item-subject {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.nb-spam-item-sender {
+  font-size: 11.5px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.nb-spam-item-auth {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text-2);
+}
+
+.nb-spam-item-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+@media (max-width: 640px) {
+  .nb-spam-pill-bar {
+    border-radius: 12px;
+  }
+  .nb-guard-choices {
+    flex-direction: column;
+  }
+  .nb-guard-choice-btn {
+    width: 100%;
+  }
+}

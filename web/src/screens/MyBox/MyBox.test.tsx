@@ -251,7 +251,13 @@ describe('MyBox (GB9)', () => {
     const makeResponse = (workspace: string | null, dealCount: number): Awaited<ReturnType<ViewsApi['getLifeMap']>> => ({
       generated_at: FIXED_NOW.toISOString(),
       workspace,
-      money: { kpi: { total_count: 0, total_amount_inr: 0, needs_note_count: 0 }, items: [], needs_note_items: [], next_cursor: null },
+      money: {
+        kpi: { total_count: 0, total_amount_inr: 0, needs_note_count: 0 },
+        items: [],
+        needs_note_items: [],
+        needs_note_next_cursor: null,
+        next_cursor: null,
+      },
       subscriptions: { kpi: { active_count: 0, upcoming_renewals_count: 0, monthly_total_inr: 0 }, items: [], next_cursor: null },
       open_loops: { kpi: { open_count: 0, overdue_count: 0 }, items: [], next_cursor: null },
       deals: { kpi: { active_count: dealCount, total_value_inr: dealCount * 1000 }, items: [], next_cursor: null },
@@ -292,5 +298,29 @@ describe('MyBox (GB9)', () => {
     await new Promise((r) => setTimeout(r, 20))
     expect(screen.getByTestId('lifemap-kpi-deals').textContent).toContain('7')
     expect(screen.getByTestId('lifemap-kpi-deals').textContent).not.toContain('99')
+  })
+
+  it('never prefills raw mail body into Edit Note input (#09) and clears mounted state on nambox:record-erased (#19)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const ids = await seedLifeMapRecords(api)
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox now={() => FIXED_NOW} />
+      </ApiProvider>,
+    )
+
+    // Subscription has no kept_summary (only title/due_at): clicking Edit Note must start empty.
+    const subRows = await screen.findAllByTestId(`lifemap-item-${ids.subId}`)
+    const subRow = subRows[0]!
+    fireEvent.click(within(subRow).getByRole('button', { name: 'Edit Note' }))
+    const editInput = within(subRow).getByRole('textbox', { name: /Edit note for Cloud Storage Pro/ }) as HTMLInputElement
+    expect(editInput.value).toBe('')
+
+    // Dispatching nambox:record-erased wipes mounted state (editingId cleared & fresh reload triggered).
+    window.dispatchEvent(new CustomEvent('nambox:record-erased'))
+    await waitFor(() => {
+      expect(screen.queryByRole('textbox', { name: /Edit note for Cloud Storage Pro/ })).toBeNull()
+    })
   })
 })

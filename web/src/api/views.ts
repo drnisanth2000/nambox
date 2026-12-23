@@ -58,6 +58,7 @@ export interface LifeMapResponse {
   workspace: string | null
   money: LifeMapSection<MoneyKpi> & {
     needs_note_items: LifeMapItem[]
+    needs_note_next_cursor: string | null
   }
   subscriptions: LifeMapSection<SubscriptionsKpi>
   open_loops: LifeMapSection<OpenLoopsKpi>
@@ -122,6 +123,7 @@ export interface GetLifeMapParams {
   workspace?: string | null
   limit?: number
   money_cursor?: string | null
+  needs_note_cursor?: string | null
   subscriptions_cursor?: string | null
   open_loops_cursor?: string | null
   deals_cursor?: string | null
@@ -197,6 +199,7 @@ export function createHttpViewsApi(opts: {
         workspace: params.workspace,
         limit: params.limit,
         money_cursor: params.money_cursor,
+        needs_note_cursor: params.needs_note_cursor,
         subscriptions_cursor: params.subscriptions_cursor,
         open_loops_cursor: params.open_loops_cursor,
         deals_cursor: params.deals_cursor,
@@ -337,7 +340,11 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
       )
 
       const subsAll = active
-        .filter((i) => i.record_kind === 'subscription' || i.tags.includes('subscription'))
+        .filter(
+          (i) =>
+            (i.record_kind === 'subscription' || i.tags.includes('subscription'))
+            && (asStr(i.fields.subscription_status)?.toLowerCase() ?? 'active') !== 'cancelled',
+        )
         .sort((a, b) => (a.due_at ?? '9999').localeCompare(b.due_at ?? '9999'))
 
       const loopsAll = active
@@ -349,9 +356,22 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
         .sort((a, b) => (b.occurred_at ?? b.version_created_at).localeCompare(a.occurred_at ?? a.version_created_at))
 
       const moneyPage = paginateStandIn(moneyAll, limit, params.money_cursor)
+      const needsNotePage = paginateStandIn(needsNote, limit, params.needs_note_cursor)
       const subsPage = paginateStandIn(subsAll, limit, params.subscriptions_cursor)
       const loopsPage = paginateStandIn(loopsAll, limit, params.open_loops_cursor)
       const dealsPage = paginateStandIn(dealsAll, limit, params.deals_cursor)
+
+      const monthlySubAmount = (item: LifeMapItem): number => {
+        const cur = asStr(item.fields.subscription_currency)?.toUpperCase() ?? 'INR'
+        if (cur !== 'INR') return 0
+        const amt = asNum(item.fields.subscription_amount)
+        const cadence = asStr(item.fields.subscription_cadence)?.toLowerCase() ?? 'monthly'
+        if (cadence === '' || cadence === 'monthly') return amt
+        if (cadence === 'yearly' || cadence === 'annual' || cadence === 'annually') return amt / 12
+        if (cadence === 'quarterly') return amt / 3
+        if (cadence === 'weekly') return (amt * 52) / 12
+        return 0
+      }
 
       return {
         generated_at: nowDate.toISOString(),
@@ -364,14 +384,14 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
                 sum
                 + (asNum(i.fields.upi_amount_inr)
                   || asNum(i.fields.netbanking_amount_inr)
-                  || asNum(i.fields.amount_inr)
-                  || asNum(i.fields.closing_balance_inr)),
+                  || asNum(i.fields.amount_inr)),
               0,
             ),
             needs_note_count: needsNote.length,
           },
           items: moneyPage.items,
-          needs_note_items: needsNote.slice(0, limit),
+          needs_note_items: needsNotePage.items,
+          needs_note_next_cursor: needsNotePage.next_cursor,
           next_cursor: moneyPage.next_cursor,
         },
         subscriptions: {
@@ -382,10 +402,7 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
               const ms = Date.parse(i.due_at)
               return ms >= nowDate.getTime() && ms <= horizonMs
             }).length,
-            monthly_total_inr: subsAll.reduce((sum, i) => {
-              const cur = asStr(i.fields.subscription_currency)?.toUpperCase() ?? 'INR'
-              return cur === 'INR' ? sum + asNum(i.fields.subscription_amount) : sum
-            }, 0),
+            monthly_total_inr: Math.round(subsAll.reduce((sum, i) => sum + monthlySubAmount(i), 0) * 100) / 100,
           },
           items: subsPage.items,
           next_cursor: subsPage.next_cursor,
@@ -424,13 +441,17 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
         .filter((i) => Boolean(i.completed_at) && matchesWorkspace(i, workspace))
         .filter((i) => {
           if (!qLower) return true
+          // Search all underlying canonical fields independently, matching server/src/views/service.ts.
           const hay = [
-            i.title,
-            i.summary ?? '',
-            i.record_kind ?? '',
+            asStr(i.fields.title) ?? '',
+            asStr(i.fields.subject) ?? '',
+            asStr(i.fields.kept_summary) ?? '',
+            asStr(i.fields.upi_note) ?? '',
             asStr(i.fields.expected_merchant) ?? '',
-            asStr(i.fields.upi_merchant) ?? '',
             asStr(i.fields.subscription_service) ?? '',
+            asStr(i.fields.counterparty) ?? '',
+            asStr(i.fields.upi_merchant) ?? '',
+            i.record_kind ?? '',
           ]
             .join(' ')
             .toLowerCase()
@@ -451,12 +472,14 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
     async getOutbox(params = {}): Promise<OutboxViewResponse> {
       const tab = params.tab ?? 'all'
       const limit = params.limit ?? 50
-      const [actions, audit, records] = await Promise.all([
+      const [actions, waitingActions, audit, records] = await Promise.all([
         api.listActionProposals({ include: 'all' }),
+        api.listActionProposals({ include: 'waiting' }),
         api.getAudit(),
         loadAllCanonical(),
       ])
 
+      const waitingIds = new Set(waitingActions.map((a) => a.id))
       const recordById = new Map(records.map((r) => [r.id, r]))
       const auditByAction = new Map<string, (typeof audit)[number]>()
       for (const ev of audit) {
@@ -469,6 +492,9 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
       const mapped: OutboxLedgerItem[] = actions.map((action) => {
         const ev = auditByAction.get(action.id)
         const rec = action.about_record_id ? recordById.get(action.about_record_id) : undefined
+        const isEffectivelyExpired =
+          action.state === 'pending' && action.outcome === null && !waitingIds.has(action.id)
+        const effectiveState: ProposalState = isEffectivelyExpired ? 'expired' : action.state
         let linked_record: OutboxLinkedRecord | null = null
         if (rec) {
           const restricted = isRestricted(rec.current.fields)
@@ -486,8 +512,9 @@ export function createStandInViewsApi(api: NamBoxApi, now: () => Date = () => ne
         }
         return {
           ...action,
+          state: effectiveState,
           receipt: action.receipt ?? ev?.receipt ?? null,
-          tab: classifyOutboxTab(action.state, action.outcome),
+          tab: classifyOutboxTab(effectiveState, action.outcome),
           failure_reason: action.outcome === 'failed' ? (ev?.reason ?? null) : null,
           linked_record,
         }

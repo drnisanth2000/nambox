@@ -18,12 +18,27 @@ import type {
 } from './types.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
 
 function isValidIsoTimestamp(v: unknown): v is string {
-  return typeof v === 'string' && ISO_TS_RE.test(v) && !Number.isNaN(Date.parse(v));
+  if (typeof v !== 'string') return false;
+  const m = ISO_TS_RE.exec(v);
+  if (!m) return false;
+  const [, yStr, moStr, dStr, hStr, miStr, sStr] = m;
+  const y = Number(yStr);
+  const mo = Number(moStr);
+  const d = Number(dStr);
+  const h = Number(hStr);
+  const mi = Number(miStr);
+  const s = Number(sStr);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return false;
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+    return false;
+  }
+  return !Number.isNaN(Date.parse(v));
 }
 
 interface DescCursor {
@@ -208,6 +223,7 @@ export interface GetLifeMapOptions {
   workspace?: string;
   limit?: number;
   money_cursor?: string;
+  needs_note_cursor?: string;
   subscriptions_cursor?: string;
   open_loops_cursor?: string;
   deals_cursor?: string;
@@ -241,6 +257,7 @@ export class ViewsService {
     const limit = parseLimit(opts.limit);
     const workspace = asNonEmptyString(opts.workspace);
     const moneyCursor = decodeDescCursor(opts.money_cursor);
+    const needsNoteCursor = decodeDescCursor(opts.needs_note_cursor);
     const subsCursor = decodeDueCursor(opts.subscriptions_cursor);
     const loopsCursor = decodeDueCursor(opts.open_loops_cursor);
     const dealsCursor = decodeDescCursor(opts.deals_cursor);
@@ -248,7 +265,7 @@ export class ViewsService {
     const upcomingHorizon = new Date(nowDate.getTime() + 30 * 24 * 60 * 60 * 1000);
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
-      // 1. Money & UPI (`v_lifemap_money`)
+      // 1. Money & UPI (`v_lifemap_money`) — excludes bank statement closing balances from transaction spend totals.
       const [moneyAgg] = await tx<{
         total_count: string;
         total_amount_inr: string;
@@ -260,7 +277,6 @@ export class ViewsService {
                    WHEN (fields->>'upi_amount_inr') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (fields->>'upi_amount_inr')::numeric
                    WHEN (fields->>'netbanking_amount_inr') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (fields->>'netbanking_amount_inr')::numeric
                    WHEN (fields->>'amount_inr') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (fields->>'amount_inr')::numeric
-                   WHEN (fields->>'closing_balance_inr') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (fields->>'closing_balance_inr')::numeric
                    ELSE 0
                  END
                ), 0)::text AS total_amount_inr,
@@ -296,7 +312,8 @@ export class ViewsService {
       const needsNoteRows = await tx<ViewRecordRow[]>`
         SELECT id, kind, record_kind, current_version_id, content_hash, seq,
                fields, workspaces, tags, waiting_on, due_at, completed_at,
-               occurred_at, version_created_at
+               occurred_at, version_created_at,
+               to_char(coalesce(occurred_at, version_created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ts
           FROM v_lifemap_money
          WHERE completed_at IS NULL
            AND record_kind IN ('upi', 'upi_transaction')
@@ -304,11 +321,15 @@ export class ViewsService {
            AND (${workspace}::text IS NULL OR EXISTS (
                  SELECT 1 FROM unnest(workspaces) AS w WHERE lower(w) = lower(${workspace}::text)
                ))
+           AND (${needsNoteCursor ? needsNoteCursor.t : null}::timestamptz IS NULL
+                OR coalesce(occurred_at, version_created_at) < ${needsNoteCursor ? needsNoteCursor.t : null}::timestamptz
+                OR (coalesce(occurred_at, version_created_at) = ${needsNoteCursor ? needsNoteCursor.t : null}::timestamptz
+                    AND id < ${needsNoteCursor ? needsNoteCursor.id : null}::uuid))
          ORDER BY coalesce(occurred_at, version_created_at) DESC, id DESC
-         LIMIT ${limit}
+         LIMIT ${limit + 1}
       `;
 
-      // 2. Subscriptions & Renewals (`v_lifemap_subscriptions`)
+      // 2. Subscriptions & Renewals (`v_lifemap_subscriptions`) — excludes Cancelled and normalizes cadence to monthly.
       const [subsAgg] = await tx<{
         active_count: string;
         upcoming_renewals_count: string;
@@ -320,16 +341,26 @@ export class ViewsService {
                    AND due_at >= ${nowDate}::timestamptz
                    AND due_at <= ${upcomingHorizon}::timestamptz
                )::text AS upcoming_renewals_count,
-               coalesce(sum(
+               coalesce(round(sum(
                  CASE
                    WHEN (fields->>'subscription_amount') ~ '^-?[0-9]+(\\.[0-9]+)?$'
                         AND upper(coalesce(fields->>'subscription_currency', 'INR')) = 'INR'
-                   THEN (fields->>'subscription_amount')::numeric
+                   THEN CASE lower(btrim(coalesce(fields->>'subscription_cadence', 'monthly')))
+                     WHEN '' THEN (fields->>'subscription_amount')::numeric
+                     WHEN 'monthly' THEN (fields->>'subscription_amount')::numeric
+                     WHEN 'yearly' THEN (fields->>'subscription_amount')::numeric / 12.0
+                     WHEN 'annual' THEN (fields->>'subscription_amount')::numeric / 12.0
+                     WHEN 'annually' THEN (fields->>'subscription_amount')::numeric / 12.0
+                     WHEN 'quarterly' THEN (fields->>'subscription_amount')::numeric / 3.0
+                     WHEN 'weekly' THEN (fields->>'subscription_amount')::numeric * 52.0 / 12.0
+                     ELSE 0
+                   END
                    ELSE 0
                  END
-               ), 0)::text AS monthly_total_inr
+               ), 2), 0)::text AS monthly_total_inr
           FROM v_lifemap_subscriptions
          WHERE completed_at IS NULL
+           AND lower(btrim(coalesce(fields->>'subscription_status', 'active'))) <> 'cancelled'
            AND (${workspace}::text IS NULL OR EXISTS (
                  SELECT 1 FROM unnest(workspaces) AS w WHERE lower(w) = lower(${workspace}::text)
                ))
@@ -343,6 +374,7 @@ export class ViewsService {
                to_char(version_created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_ver_ts
           FROM v_lifemap_subscriptions
          WHERE completed_at IS NULL
+           AND lower(btrim(coalesce(fields->>'subscription_status', 'active'))) <> 'cancelled'
            AND (${workspace}::text IS NULL OR EXISTS (
                  SELECT 1 FROM unnest(workspaces) AS w WHERE lower(w) = lower(${workspace}::text)
                ))
@@ -494,6 +526,7 @@ export class ViewsService {
       };
 
       const moneyPage = paginateDesc(moneyRows);
+      const needsNotePage = paginateDesc(needsNoteRows);
       const subsPage = paginateDue(subsRows);
       const loopsPage = paginateDue(loopsRows);
       const dealsPage = paginateDesc(dealsRows);
@@ -508,7 +541,8 @@ export class ViewsService {
             needs_note_count: Number(moneyAgg?.needs_note_count ?? 0),
           },
           items: moneyPage.items,
-          needs_note_items: needsNoteRows.map(toLifeMapItem),
+          needs_note_items: needsNotePage.items,
+          needs_note_next_cursor: needsNotePage.next_cursor,
           next_cursor: moneyPage.next_cursor,
         },
         subscriptions: {
@@ -624,6 +658,7 @@ export class ViewsService {
     }
     const limit = parseLimit(opts.limit);
     const cursor = decodeDescCursor(opts.cursor);
+    const nowDate = this.now();
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const [agg] = await tx<{
@@ -632,11 +667,14 @@ export class ViewsService {
         done: string;
         total: string;
       }[]>`
-        SELECT count(*) FILTER (WHERE state = 'pending' AND outcome IS NULL)::text AS scheduled,
+        SELECT count(*) FILTER (
+                 WHERE state = 'pending' AND outcome IS NULL AND expires_at > ${nowDate}::timestamptz
+               )::text AS scheduled,
                count(*) FILTER (WHERE state = 'approved' AND outcome IS NULL)::text AS queue,
                count(*) FILTER (
                  WHERE outcome IN ('committed', 'failed')
                     OR state IN ('refused', 'expired', 'superseded')
+                    OR (state = 'pending' AND outcome IS NULL AND expires_at <= ${nowDate}::timestamptz)
                )::text AS done,
                count(*)::text AS total
           FROM v_outbox_ledger
@@ -696,9 +734,13 @@ export class ViewsService {
           ) ae ON true
          WHERE (
            ${tab === 'all'}::boolean
-           OR (${tab === 'scheduled'}::boolean AND ol.state = 'pending' AND ol.outcome IS NULL)
+           OR (${tab === 'scheduled'}::boolean AND ol.state = 'pending' AND ol.outcome IS NULL AND ol.expires_at > ${nowDate}::timestamptz)
            OR (${tab === 'queue'}::boolean AND ol.state = 'approved' AND ol.outcome IS NULL)
-           OR (${tab === 'done'}::boolean AND (ol.outcome IN ('committed', 'failed') OR ol.state IN ('refused', 'expired', 'superseded')))
+           OR (${tab === 'done'}::boolean AND (
+                ol.outcome IN ('committed', 'failed')
+                OR ol.state IN ('refused', 'expired', 'superseded')
+                OR (ol.state = 'pending' AND ol.outcome IS NULL AND ol.expires_at <= ${nowDate}::timestamptz)
+              ))
          )
            AND (${cursor ? cursor.t : null}::timestamptz IS NULL
                 OR coalesce(ol.decided_at, ol.created_at) < ${cursor ? cursor.t : null}::timestamptz
@@ -716,6 +758,9 @@ export class ViewsService {
         : null;
 
       const items: OutboxLedgerItem[] = page.map((row) => {
+        const isEffectivelyExpired =
+          row.state === 'pending' && row.outcome === null && row.expires_at.getTime() <= nowDate.getTime();
+        const effectiveState: ProposalState = isEffectivelyExpired ? 'expired' : row.state;
         let linked_record: OutboxLinkedRecord | null = null;
         if (row.rec_id && row.rec_version_id && row.rec_content_hash) {
           const sens = row.rec_sensitivity ?? 'normal';
@@ -738,7 +783,7 @@ export class ViewsService {
           action_type: row.action_type,
           params: row.params && typeof row.params === 'object' ? row.params : {},
           action_hash: row.action_hash,
-          state: row.state,
+          state: effectiveState,
           origin: row.origin,
           on_behalf_of: row.on_behalf_of,
           rationale: row.rationale,
@@ -749,7 +794,7 @@ export class ViewsService {
           outcome: row.outcome,
           receipt: row.receipt ?? row.audit_receipt ?? null,
           owner_note: row.owner_note,
-          tab: classifyOutboxTab(row.state, row.outcome),
+          tab: classifyOutboxTab(effectiveState, row.outcome),
           failure_reason: row.outcome === 'failed' ? row.audit_reason ?? null : null,
           linked_record,
         };

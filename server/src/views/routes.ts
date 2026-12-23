@@ -38,6 +38,7 @@ export function mountViewsRoutes(api: Hono, deps: ViewsRouteDeps = {}): void {
     const workspace = c.req.query('workspace');
     const limit = parseOptionalInt(c.req.query('limit'), 'limit');
     const moneyCursor = c.req.query('money_cursor');
+    const needsNoteCursor = c.req.query('needs_note_cursor');
     const subsCursor = c.req.query('subscriptions_cursor');
     const loopsCursor = c.req.query('open_loops_cursor');
     const dealsCursor = c.req.query('deals_cursor');
@@ -45,6 +46,7 @@ export function mountViewsRoutes(api: Hono, deps: ViewsRouteDeps = {}): void {
       ...(workspace ? { workspace } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(moneyCursor ? { money_cursor: moneyCursor } : {}),
+      ...(needsNoteCursor ? { needs_note_cursor: needsNoteCursor } : {}),
       ...(subsCursor ? { subscriptions_cursor: subsCursor } : {}),
       ...(loopsCursor ? { open_loops_cursor: loopsCursor } : {}),
       ...(dealsCursor ? { deals_cursor: dealsCursor } : {}),

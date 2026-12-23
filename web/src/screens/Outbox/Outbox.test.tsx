@@ -224,7 +224,11 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     const alert = await screen.findByTestId('outbox-error')
     expect(alert.textContent).toContain('network down')
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
-    await waitFor(() => expect(listSpy).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(
+        listSpy.mock.calls.filter((args) => (args[0] as { include?: string } | undefined)?.include === 'all'),
+      ).toHaveLength(2),
+    )
 
     cleanup()
     const api2 = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
@@ -363,5 +367,135 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     const notice = within(failed).getByTestId('failed-receipt-notice')
     expect(notice.textContent).toContain('the mail provider refused the connection')
     expect(notice.textContent).not.toContain('proposal_not_pending')
+  })
+
+  it('renders full §11 record diffs (#23) and complete action parameters (#25) before Approve on Scheduled tab', async () => {
+    const api = await renderOutbox(undefined, { initialTab: 'scheduled' })
+
+    // Record proposal shows item title and old -> new facet values before Approve.
+    const pendingProposals = await api.listProposals({ include: 'waiting' })
+    const firstProp = pendingProposals[0]!
+    const propCard = await screen.findByTestId(`outbox-proposal-${firstProp.id}`)
+    const firstItem = firstProp.items[0]!
+    const firstChange = firstItem.changes[0]!
+    expect(propCard.textContent).toContain(String(firstChange.new))
+    expect(propCard.textContent).toContain('→')
+
+    // Pending action proposal shows complete ActionParams preview before Approve.
+    const actionPreview = await screen.findByTestId('outbox-action-preview-action-1')
+    expect(actionPreview.textContent).toBeTruthy()
+  })
+
+  it('keeps all rules manageable with empty action history (#18), clears subject_has when emptied (#02/#24), and builds batch undo from committed per-mail receipts only (#05/#21) while omitting mail.archive undo (#03/#22)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const rule = await api.createRule(
+      {
+        name: 'Newsletter rule',
+        when: { sender: 'news@example.test', subject_has: 'Digest' },
+        then: { add_tags: ['Clinic'], action: 'archive' },
+      },
+      'gb9-rule-clear-1',
+    )
+    const editRuleSpy = vi.spyOn(api, 'editRule')
+
+    const emptyViews: NonNullable<OutboxProps['viewsApi']> = {
+      getLifeMap: vi.fn(),
+      getLifeMapHistory: vi.fn(),
+      getOutbox: vi.fn().mockResolvedValue({
+        tab: 'done',
+        counts: { scheduled: 0, queue: 0, done: 2, total: 2 },
+        items: [
+          {
+            id: 'partial-batch-1',
+            action_type: 'mail.trash_batch',
+            params: { mail_ids: ['m-ok-1', 'm-failed-2', 'm-gone-3'] },
+            action_hash: 'h-batch-1',
+            state: 'approved',
+            origin: 'owner',
+            on_behalf_of: null,
+            rationale: 'Clean up 3 items',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: FIXED_NOW,
+            outcome: 'failed',
+            receipt: {
+              receipts: [
+                { mail_id: 'm-ok-1', status: 'committed' },
+                { mail_id: 'm-failed-2', status: 'failed' },
+                { mail_id: 'm-gone-3', status: 'already_gone' },
+              ],
+            },
+            owner_note: null,
+            tab: 'done',
+            failure_reason: '1 mail failed',
+            linked_record: null,
+          },
+          {
+            id: 'archived-1',
+            action_type: 'mail.archive',
+            params: { mail_id: 'm-arch-1' },
+            action_hash: 'h-arch-1',
+            state: 'approved',
+            origin: 'owner',
+            on_behalf_of: null,
+            rationale: 'Archive newsletter',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: FIXED_NOW,
+            outcome: 'committed',
+            receipt: { provider: 'gmail' },
+            owner_note: null,
+            tab: 'done',
+            failure_reason: null,
+            linked_record: null,
+          },
+        ],
+        next_cursor: null,
+      }),
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <Outbox viewsApi={emptyViews} initialTab="done" />
+      </ApiProvider>,
+    )
+
+    // #18 & #02/#24: Dedicated Rules & Automation section renders rule; clearing subject_has omits it from `when`.
+    const rulesSection = await screen.findByTestId('outbox-rules-management')
+    const ruleRow = await within(rulesSection).findByTestId(`outbox-rule-${rule.id}`)
+    fireEvent.click(within(ruleRow).getByRole('button', { name: 'Tweak Rule' }))
+    const subjInput = within(ruleRow).getByRole('textbox', { name: /Subject match for Newsletter rule/ })
+    fireEvent.change(subjInput, { target: { value: '' } })
+    fireEvent.click(within(ruleRow).getByRole('button', { name: 'Save Rule' }))
+    await waitFor(() => {
+      expect(editRuleSpy).toHaveBeenCalledWith(
+        rule.id,
+        { when: { sender: 'news@example.test' } },
+        expect.any(String),
+      )
+    })
+
+    // #05 & #21: Partially failed mail.trash_batch proposes undo ONLY for status==='committed' mail ('m-ok-1').
+    const batchCard = await screen.findByTestId('outbox-item-partial-batch-1')
+    fireEvent.click(within(batchCard).getByTestId('outbox-expand-partial-batch-1'))
+    const createActionSpy = vi.spyOn(api, 'createActionProposal')
+    fireEvent.click(await within(batchCard).findByTestId('outbox-undo-btn-partial-batch-1'))
+    await waitFor(() => {
+      expect(createActionSpy).toHaveBeenCalledWith(
+        'mail.untrash_batch',
+        { mail_ids: ['m-ok-1'], undoes_action_id: 'partial-batch-1' },
+        'Undo batch move to Trash',
+        null,
+        expect.any(String),
+      )
+    })
+
+    // #03 & #22: Committed mail.archive does NOT offer broken mail.label_add('INBOX') undo.
+    const archCard = await screen.findByTestId('outbox-item-archived-1')
+    fireEvent.click(within(archCard).getByTestId('outbox-expand-archived-1'))
+    await within(archCard).findByTestId('outbox-drawer-archived-1')
+    expect(within(archCard).queryByTestId('outbox-undo-btn-archived-1')).toBeNull()
   })
 })

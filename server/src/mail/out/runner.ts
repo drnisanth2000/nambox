@@ -585,13 +585,19 @@ function changeOf(a: ActionRow): GmailChange {
 /** The record after the change: the same mail, with Gmail's new state. */
 function after(a: ActionRow, mail: MailRow): VersionContent {
   const fields = mail.fields;
-  const state = { ...((fields.gmail_state as unknown as GmailState | undefined) ?? { read: false, starred: false,
-    location: 'in_folder' }) };
+  const state = {
+    ...((fields.gmail_state as unknown as (GmailState & { prior_location?: string }) | undefined) ?? {
+      read: false,
+      starred: false,
+      location: 'in_folder',
+    }),
+  };
   const held = typeof fields.held === 'string';
   const labels = new Set(state.labels ?? []);
   switch (a.action_type as ChangeType) {
     case 'mail.archive': state.location = 'archived'; break;
     case 'mail.trash': {
+      if (state.location !== 'trash') state.prior_location = state.location;
       state.location = 'trash';
       if (a.params.erase_content === true) {
         // V2-18: Content-free tombstone on Ignore & Bin (zero retained body/summary/digest).

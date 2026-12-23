@@ -56,6 +56,7 @@ export interface LifeMapResponse {
   workspace: string | null;
   money: LifeMapSection<MoneyKpi> & {
     needs_note_items: LifeMapItem[];
+    needs_note_next_cursor: string | null;
   };
   subscriptions: LifeMapSection<SubscriptionsKpi>;
   open_loops: LifeMapSection<OpenLoopsKpi>;

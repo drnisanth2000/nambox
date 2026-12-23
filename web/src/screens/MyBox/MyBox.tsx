@@ -72,6 +72,13 @@ function recordDisplaySummary(row: RecordView): string | null {
   return null
 }
 
+/** Returns only an explicitly saved kept_summary for editing so raw body/derived text is never copied into kept_summary. */
+function recordEditableNote(row: RecordView): string {
+  if (isHeldRecord(row)) return ''
+  const v = row.current.fields.kept_summary
+  return typeof v === 'string' ? v : ''
+}
+
 const DEFAULT_NOW = () => new Date()
 
 export function MyBox({
@@ -94,7 +101,9 @@ export function MyBox({
   const [activeTab, setActiveTab] = useState<MyBoxTab>('lifemap')
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>('')
   const [historyQuery, setHistoryQuery] = useState<string>('')
+  const [debouncedHistoryQuery, setDebouncedHistoryQuery] = useState<string>('')
   const [everythingQuery, setEverythingQuery] = useState<string>('')
+  const [erasedTick, setErasedTick] = useState<number>(0)
 
   const [lifeMap, setLifeMap] = useState<LifeMapResponse | null>(null)
   const [lifeMapStatus, setLifeMapStatus] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -113,6 +122,44 @@ export function MyBox({
 
   const lifeMapReqRef = useRef(0)
   const historyReqRef = useRef(0)
+
+  // #10: Debounce completed-history search so typing does not fire a DB ILIKE scan on every keystroke.
+  useEffect(() => {
+    const trimmed = historyQuery.trim()
+    if (trimmed === '') {
+      setDebouncedHistoryQuery('')
+      return
+    }
+    const timer = setTimeout(() => setDebouncedHistoryQuery(trimmed), 250)
+    return () => clearTimeout(timer)
+  }, [historyQuery])
+
+  // #19 (CWE-459): Immediately wipe mounted React state on record erasure or session invalidation.
+  useEffect(() => {
+    const clearLocal = (reload: boolean) => {
+      lifeMapReqRef.current += 1
+      historyReqRef.current += 1
+      setLifeMap(null)
+      setHistory(null)
+      setEditingId(null)
+      setEditDraft('')
+      setActionStatus(null)
+      setActionError(null)
+      setLoadingMoreSection(null)
+      cache.invalidate('mybox:everything')
+      if (reload) setErasedTick((n) => n + 1)
+    }
+    const onErased = () => clearLocal(true)
+    const onUnauthorized = () => clearLocal(false)
+    window.addEventListener('nambox:record-erased', onErased)
+    window.addEventListener('nambox:unauthorized', onUnauthorized)
+    window.addEventListener('nambox:logout', onUnauthorized)
+    return () => {
+      window.removeEventListener('nambox:record-erased', onErased)
+      window.removeEventListener('nambox:unauthorized', onUnauthorized)
+      window.removeEventListener('nambox:logout', onUnauthorized)
+    }
+  }, [cache])
 
   const loadLifeMap = useCallback(async () => {
     const reqId = ++lifeMapReqRef.current
@@ -141,7 +188,7 @@ export function MyBox({
     try {
       const data = await viewsApi.getLifeMapHistory({
         ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
-        ...(historyQuery.trim() ? { q: historyQuery.trim() } : {}),
+        ...(debouncedHistoryQuery ? { q: debouncedHistoryQuery } : {}),
       })
       if (reqId !== historyReqRef.current) return
       setHistory(data)
@@ -151,15 +198,15 @@ export function MyBox({
       setHistoryError(err instanceof Error ? err.message : 'Could not load completed history.')
       setHistoryStatus('error')
     }
-  }, [historyQuery, selectedWorkspace, viewsApi])
+  }, [debouncedHistoryQuery, selectedWorkspace, viewsApi])
 
   useEffect(() => {
     void loadLifeMap()
-  }, [loadLifeMap, refreshTick, writes])
+  }, [loadLifeMap, refreshTick, writes, erasedTick])
 
   useEffect(() => {
     void loadHistory()
-  }, [loadHistory, refreshTick, writes])
+  }, [loadHistory, refreshTick, writes, erasedTick])
 
   const registryState = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
   const allRecords = useApiData(
@@ -169,13 +216,14 @@ export function MyBox({
       const pages = await Promise.all(kinds.map((k) => loadAllKindRecords(a, k.key)))
       return pages.flat().filter((r) => !r.current.trashed)
     },
-    [activeTab, refreshTick, writes, registryState.data],
+    [activeTab, refreshTick, writes, erasedTick, registryState.data],
     { cacheKey: activeTab === 'lifemap' ? 'mybox:everything:idle' : 'mybox:everything' },
   )
 
   const handleLoadMoreSection = useCallback(
     async (section: 'money' | 'subscriptions' | 'open_loops' | 'deals') => {
-      if (!lifeMap) return
+      // #20: Ignore Load more while a LifeMap reload is already pending so stale cursors never mix workspaces.
+      if (lifeMapStatus === 'loading' || !lifeMap) return
       const cursor = lifeMap[section].next_cursor
       if (!cursor) return
       const reqId = ++lifeMapReqRef.current
@@ -210,18 +258,54 @@ export function MyBox({
         }
       }
     },
-    [lifeMap, selectedWorkspace, viewsApi],
+    [lifeMap, lifeMapStatus, selectedWorkspace, viewsApi],
   )
 
+  const handleLoadMoreNeedsNote = useCallback(async () => {
+    if (lifeMapStatus === 'loading' || !lifeMap?.money.needs_note_next_cursor) return
+    const reqId = ++lifeMapReqRef.current
+    setLoadingMoreSection('needs_note')
+    setActionError(null)
+    try {
+      const next = await viewsApi.getLifeMap({
+        ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
+        needs_note_cursor: lifeMap.money.needs_note_next_cursor,
+      })
+      if (reqId !== lifeMapReqRef.current) return
+      setLifeMap((prev) => {
+        if (!prev) return next
+        const seen = new Set(prev.money.needs_note_items.map((i) => i.id))
+        return {
+          ...prev,
+          money: {
+            ...prev.money,
+            needs_note_items: [
+              ...prev.money.needs_note_items,
+              ...next.money.needs_note_items.filter((i) => !seen.has(i.id)),
+            ],
+            needs_note_next_cursor: next.money.needs_note_next_cursor,
+          },
+        }
+      })
+    } catch (err) {
+      if (reqId !== lifeMapReqRef.current) return
+      setActionError(err instanceof Error ? err.message : 'Could not load more UPI items.')
+    } finally {
+      if (reqId === lifeMapReqRef.current) {
+        setLoadingMoreSection(null)
+      }
+    }
+  }, [lifeMap, lifeMapStatus, selectedWorkspace, viewsApi])
+
   const handleLoadMoreHistory = useCallback(async () => {
-    if (!history?.next_cursor) return
+    if (historyStatus === 'loading' || !history?.next_cursor) return
     const reqId = ++historyReqRef.current
     setLoadingMoreSection('history')
     setActionError(null)
     try {
       const next = await viewsApi.getLifeMapHistory({
         ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
-        ...(historyQuery.trim() ? { q: historyQuery.trim() } : {}),
+        ...(debouncedHistoryQuery ? { q: debouncedHistoryQuery } : {}),
         cursor: history.next_cursor,
       })
       if (reqId !== historyReqRef.current) return
@@ -242,7 +326,7 @@ export function MyBox({
         setLoadingMoreSection(null)
       }
     }
-  }, [history, historyQuery, selectedWorkspace, viewsApi])
+  }, [debouncedHistoryQuery, history, historyStatus, selectedWorkspace, viewsApi])
 
   const handleCompleteItem = useCallback(
     async (item: LifeMapItem) => {
@@ -376,7 +460,12 @@ export function MyBox({
                   <button
                     type="button"
                     className={css.btn}
-                    onClick={() => startEditing(item.id, item.summary)}
+                    onClick={() =>
+                      startEditing(
+                        item.id,
+                        typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : '',
+                      )
+                    }
                     disabled={busyId === item.id}
                   >
                     Edit Note
@@ -431,7 +520,7 @@ export function MyBox({
           <button
             type="button"
             className={css.btn}
-            disabled={loadingMoreSection === section}
+            disabled={lifeMapStatus === 'loading' || loadingMoreSection === section}
             onClick={() => void handleLoadMoreSection(section)}
           >
             {loadingMoreSection === section ? 'Loading…' : 'Load more'}
@@ -581,6 +670,18 @@ export function MyBox({
                   />
                 ))}
               </div>
+              {lifeMap.money.needs_note_next_cursor ? (
+                <div>
+                  <button
+                    type="button"
+                    className={css.btn}
+                    disabled={lifeMapStatus === 'loading' || loadingMoreSection === 'needs_note'}
+                    onClick={() => void handleLoadMoreNeedsNote()}
+                  >
+                    {loadingMoreSection === 'needs_note' ? 'Loading…' : 'Load more UPI notes'}
+                  </button>
+                </div>
+              ) : null}
             </section>
           ) : null}
 
@@ -726,7 +827,7 @@ export function MyBox({
                         <button
                           type="button"
                           className={css.btn}
-                          onClick={() => startEditing(row.id, summary)}
+                          onClick={() => startEditing(row.id, recordEditableNote(row))}
                           disabled={busyId === row.id}
                         >
                           Edit Note

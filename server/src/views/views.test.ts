@@ -396,8 +396,8 @@ describe('GB9 ViewsService & /api/v1/views/* over canonical SQL VIEWs', () => {
     const viewsService = new ViewsService({ sql: appSql, tenantId: TENANT_A, clock: { now: () => FIXED_NOW } });
     const app = createApp({ views: { service: viewsService }, secureCookies: false });
 
-    // #5: Non-ISO-8601 cursor timestamps that JS Date.parse() accepts must return 422 (never 500).
-    for (const badTs of ['foo 2026-01-01', '2026', 'Dec 23, 2026']) {
+    // #5 & #12: Non-ISO-8601 and calendar-invalid cursor timestamps must return 422 (never 500).
+    for (const badTs of ['foo 2026-01-01', '2026', 'Dec 23, 2026', '2026-02-30T12:00:00Z', '2026-02-31T00:00:00Z']) {
       const badDesc = Buffer.from(
         JSON.stringify({ t: badTs, id: '0190f000-0000-7000-8000-00000000aaaa' }),
         'utf8',
@@ -482,5 +482,172 @@ describe('GB9 ViewsService & /api/v1/views/* over canonical SQL VIEWs', () => {
     ).json()) as LifeMapResponse;
     expect(p2.money.items.map((i) => i.id)).toEqual([us1.recordId]);
     expect(p2.money.next_cursor).toBeNull();
+  });
+
+  it('excludes bank closing balances, normalizes subscription cadence, excludes cancelled subscriptions, paginates UPI needs-note queue, and expires stale Scheduled actions', async () => {
+    const clock = { now: () => FIXED_NOW };
+    const recordsApi = new ServerApi({ sql: appSql, tenantId: TENANT_A, clock });
+    const viewsService = new ViewsService({ sql: appSql, tenantId: TENANT_A, clock });
+    const app = createApp({ records: recordsApi, views: { service: viewsService }, secureCookies: false });
+
+    // Bank statement with closing_balance_inr=500000 must NOT inflate total_amount_inr.
+    await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Monthly Bank Statement',
+            record_kind: 'bank_statement',
+            workspaces: ['AuditBatch'],
+            tags: ['money'],
+            closing_balance_inr: 500000,
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    // Two UPI items needing notes -> verify needs_note_next_cursor pagination with limit=1.
+    const upi1 = await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Cafe One · ₹150',
+            record_kind: 'upi_transaction',
+            workspaces: ['AuditBatch'],
+            tags: ['money', 'upi'],
+            upi_amount_inr: 150,
+            occurred_at: '2026-12-22T09:00:00Z',
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    const upi2 = await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Cafe Two · ₹250',
+            record_kind: 'upi_transaction',
+            workspaces: ['AuditBatch'],
+            tags: ['money', 'upi'],
+            upi_amount_inr: 250,
+            occurred_at: '2026-12-22T10:00:00Z',
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    // Yearly subscription (₹1200/year -> ₹100/month) + Cancelled subscription (excluded).
+    await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Annual Domain Plan',
+            record_kind: 'subscription',
+            workspaces: ['AuditBatch'],
+            tags: ['subscription'],
+            subscription_status: 'Active',
+            subscription_amount: 1200,
+            subscription_currency: 'INR',
+            subscription_cadence: 'yearly',
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    await withTenant(appSql, TENANT_A, (tx) =>
+      createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Cancelled Streaming Plan',
+            record_kind: 'subscription',
+            workspaces: ['AuditBatch'],
+            tags: ['subscription'],
+            subscription_status: 'Cancelled',
+            subscription_amount: 799,
+            subscription_currency: 'INR',
+            subscription_cadence: 'monthly',
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+
+    const lmPage1 = (await (
+      await app.request('http://localhost/api/v1/views/lifemap?workspace=AuditBatch&limit=1')
+    ).json()) as LifeMapResponse;
+    expect(lmPage1.money.kpi.total_amount_inr).toBe(400); // 150 + 250, excludes 500000 closing_balance_inr
+    expect(lmPage1.money.kpi.needs_note_count).toBe(2);
+    expect(lmPage1.money.needs_note_items.map((i) => i.id)).toEqual([upi2.recordId]);
+    expect(lmPage1.money.needs_note_next_cursor).toBeTruthy();
+
+    const lmPage2 = (await (
+      await app.request(
+        `http://localhost/api/v1/views/lifemap?workspace=AuditBatch&limit=1&needs_note_cursor=${encodeURIComponent(lmPage1.money.needs_note_next_cursor!)}`,
+      )
+    ).json()) as LifeMapResponse;
+    expect(lmPage2.money.needs_note_items.map((i) => i.id)).toEqual([upi1.recordId]);
+    expect(lmPage2.money.needs_note_next_cursor).toBeNull();
+
+    // Subscriptions: 1 active (cancelled excluded), monthly total = 1200 / 12 = 100
+    expect(lmPage1.subscriptions.kpi.active_count).toBe(1);
+    expect(lmPage1.subscriptions.kpi.monthly_total_inr).toBe(100);
+
+    // #15: Expired pending action moves out of Scheduled and is projected as expired in Done / History.
+    const pastApi = new ServerApi({
+      sql: appSql,
+      tenantId: TENANT_A,
+      clock: { now: () => new Date(FIXED_NOW.getTime() - 10 * 24 * 60 * 60 * 1000) },
+    });
+    const expiredAct = await pastApi.createActionProposal(
+      'mail.mark_read',
+      { mail_id: upi1.recordId },
+      'Mark read before expiry',
+      upi1.recordId,
+      'gb9-expired-act-1',
+    );
+
+    const schedRes = (await (
+      await app.request('http://localhost/api/v1/views/outbox?tab=scheduled')
+    ).json()) as OutboxViewResponse;
+    expect(schedRes.items.some((i) => i.id === expiredAct.id)).toBe(false);
+
+    const doneRes = (await (
+      await app.request('http://localhost/api/v1/views/outbox?tab=done')
+    ).json()) as OutboxViewResponse;
+    const foundExpired = doneRes.items.find((i) => i.id === expiredAct.id);
+    expect(foundExpired?.state).toBe('expired');
+    expect(foundExpired?.tab).toBe('done');
   });
 });

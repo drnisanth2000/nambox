@@ -694,6 +694,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
     await vi.waitFor(() => {
       expect(screen.queryByTestId('lifemap-error')).toBeNull()
+      expect(screen.getByTestId('lifemap-kpi-money').textContent).toMatch(/\d+ items/)
     })
     expect(listLabels).toHaveBeenCalledTimes(1)
 

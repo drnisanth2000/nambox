@@ -248,4 +248,24 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.getByRole('radio', { name: 'Normal' }).getAttribute('aria-checked')).toBe('true')
     expect(screen.getByRole('radio', { name: 'Urgent' }).getAttribute('aria-checked')).toBe('false')
   })
+
+  it('rejects negated local instructions such as "don\'t mark urgent", "do not set urgent", and "not urgent" (Minor #4)', async () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    for (const phrase of ["don't mark urgent", 'do not set urgent', 'not urgent', 'combine these']) {
+      fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: phrase } })
+      fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
+      expect((await screen.findByTestId('ai-draft-notice')).textContent).toContain('No draft changes matched')
+      expect(screen.getByRole('radio', { name: 'Urgent' }).getAttribute('aria-checked')).toBe('false')
+      expect(screen.getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('false')
+    }
+  })
 })

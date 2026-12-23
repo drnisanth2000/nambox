@@ -591,5 +591,102 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
       globalThis.fetch = origFetch
     }
   })
+
+  it('dispatches nambox:unauthorized on 401 from POST /api/v1/patient/:id/toggle (Major #3)', async () => {
+    const origFetch = globalThis.fetch
+    let unauthorizedEvents = 0
+    const onUnauthorized = () => { unauthorizedEvents += 1 }
+    window.addEventListener('nambox:unauthorized', onUnauthorized)
+    globalThis.fetch = (async () => new Response(JSON.stringify({ code: 'unauthorized' }), { status: 401 })) as typeof fetch
+
+    try {
+      await renderInbox()
+      open('Invoice for November')
+      const toggle = await screen.findByTestId('patient-classified-toggle')
+      fireEvent.click(toggle)
+      await screen.findByRole('alert')
+      expect(unauthorizedEvents).toBe(1)
+      expect(toggle.getAttribute('aria-pressed')).toBe('false')
+    } finally {
+      window.removeEventListener('nambox:unauthorized', onUnauthorized)
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('fails closed on mail.save_draft when no verified send-as identity is configured and never emits hardcoded @example.test (Critical #1)', async () => {
+    const origFetch = globalThis.fetch
+    const savedDraftParams: unknown[] = []
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('/api/v1/workflows/send-as')) {
+        return new Response(JSON.stringify({ identities: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    }) as typeof fetch
+
+    try {
+      await renderInbox(undefined, {
+        wrap: (api) => new Proxy(api, {
+          get(target, prop, receiver) {
+            if (prop === 'createActionProposal') {
+              return async (...args: unknown[]) => {
+                if (args[0] === 'mail.save_draft') savedDraftParams.push(args[1])
+                return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+              }
+            }
+            const v = Reflect.get(target, prop, receiver)
+            return typeof v === 'function' ? v.bind(target) : v
+          },
+        }),
+      })
+      open('Invoice for November')
+      fireEvent.click(await screen.findByTestId('followup-draft'))
+      fireEvent.change(screen.getByLabelText('Reply draft'), { target: { value: 'Thanks, received.' } })
+      fireEvent.click(screen.getByTestId('do-it-btn'))
+
+      const retryBanner = await screen.findByTestId('partial-failure-retry')
+      expect(retryBanner.textContent).toContain('verified send-as')
+      expect(savedDraftParams).toHaveLength(0)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('does NOT send erase_content:true when committing retention=Full mail with disposition=Bin (Major #2)', async () => {
+    const { vi } = await import('vitest')
+    const trashParams: Array<Record<string, unknown>> = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'mail.trash') trashParams.push(args[1] as Record<string, unknown>)
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Full mail' }))
+    fireEvent.click(within(center).getByRole('radio', { name: 'Bin' }))
+
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(within(center).getByTestId('do-it-btn'))
+      await Promise.resolve()
+      vi.advanceTimersByTime(5000)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(trashParams).toHaveLength(1)
+      expect(trashParams[0]?.erase_content).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 

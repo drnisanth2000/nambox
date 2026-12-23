@@ -137,14 +137,19 @@ function initialDraftFor(mail: RecordView, isPatientClassified: boolean): Propos
 /** Local deterministic instruction parser: whole commands only, rejects negations (CR #24). */
 function parseLocalDraftInstruction(instruction: string): Partial<ProposalDraftState> {
   const patch: Partial<ProposalDraftState> = {}
-  if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\b(?:mark|set)?\s*urgent\b/i.test(instruction)) {
+  const negatedUrgent = /\b(?:not|never|don't|do\s+not)\s+(?:(?:mark|set)\s+)?urgent\b/i.test(instruction)
+  if (!negatedUrgent && /\b(?:(?:mark|set)\s+)?urgent\b/i.test(instruction)) {
     patch.priority = 'urgent'
   }
-  if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\bkeep(?:\s+in\s+inbox)?\b/i.test(instruction)) {
+  const negatedKeep = /\b(?:not|never|don't|do\s+not)\s+keep(?:\s+in\s+inbox)?\b/i.test(instruction)
+  const negatedBin = /\b(?:not|never|don't|do\s+not)\s+(?:move\s+to\s+bin|bin(?:\s+(?:this|it|mail))?)\b/i.test(instruction)
+  const negatedArchive = /\b(?:not|never|don't|do\s+not)\s+archive(?:\s+(?:this|it|mail))?\b/i.test(instruction)
+
+  if (!negatedKeep && /\bkeep(?:\s+in\s+inbox)?\b/i.test(instruction)) {
     patch.disposition = 'keep'
-  } else if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\b(?:move\s+to\s+bin|bin\s+(?:this|it|mail))\b/i.test(instruction)) {
+  } else if (!negatedBin && /\b(?:move\s+to\s+bin|bin\s+(?:this|it|mail))\b/i.test(instruction)) {
     patch.disposition = 'bin'
-  } else if (/(?<!\b(?:not|never|don't|do\s+not)\s+)\barchive(?:\s+(?:this|it|mail))?\b/i.test(instruction)) {
+  } else if (!negatedArchive && /\barchive(?:\s+(?:this|it|mail))?\b/i.test(instruction)) {
     patch.disposition = 'archive'
   }
   return patch

@@ -20,6 +20,7 @@ import {
   tabOfMailRecord,
   type GmailTabKey,
 } from '../../api/mailV2'
+import { fetchVerifiedSendAs } from '../../api/workflows'
 import { useApi } from '../../app/ApiContext'
 import { Link, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
@@ -274,6 +275,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         credentials: 'same-origin',
       })
         .then(async (res) => {
+          if (res.status === 401 && typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+          }
           if (!res.ok || !alive) return
           const data = (await res.json()) as {
             ownerVisible?: { subject?: string; body?: string; sender?: string }
@@ -422,26 +426,34 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
   }, [api])
 
-  // CR #48: Send erase_content: true for Ignore & Bin so zero body/digest/PDF is retained.
-  const handleIgnoreAndBin = useCallback((target: RecordView, afterCommit?: () => Promise<void>) => {
+  // CR #48 + Re-review Major #2: Send erase_content: true ONLY for Ignore & Bin (never when retaining mail).
+  const handleIgnoreAndBin = useCallback((
+    target: RecordView,
+    opts?: { afterCommit?: () => Promise<void>; eraseContent?: boolean },
+  ) => {
+    const eraseContent = opts?.eraseContent ?? true
     const decrypted = ownerDecryptedViews[target.id]
     const title = decrypted?.subject || text(target.current.fields.title) || '(no subject)'
     submitNonceRef.current += 1
     const nonce = submitNonceRef.current
-    const key = boundedKey('gb4-ignore-bin', [target.id, target.current.content_hash], nonce)
+    const key = boundedKey(eraseContent ? 'gb4-ignore-bin' : 'gb4-bin', [target.id, target.current.content_hash], nonce)
     scheduleUndoableAction(
       [target.id],
-      `Ignored & moved "${title}" to Bin (30d · zero body retained)`,
+      eraseContent
+        ? `Ignored & moved "${title}" to Bin (30d · zero body retained)`
+        : `Moved "${title}" to Bin (30d)`,
       async () => {
         const created = await api.createActionProposal(
           'mail.trash',
-          { mail_id: target.id, erase_content: true },
-          'Ignore & Bin (V2-18/V2-36): zero body/digest/PDF retained; content-free tombstone only.',
+          eraseContent ? { mail_id: target.id, erase_content: true } : { mail_id: target.id },
+          eraseContent
+            ? 'Ignore & Bin (V2-18/V2-36): zero body/digest/PDF retained; content-free tombstone only.'
+            : 'Move mail to Bin (30d) while keeping selected retention.',
           target.id,
           key,
         )
         await api.approveAction(created.id, created.action_hash, `${key}-ok`)
-        if (afterCommit) await afterCommit()
+        if (opts?.afterCommit) await opts.afterCommit()
         mail.reload()
       },
     )
@@ -690,22 +702,52 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       }
     }
 
-    // Step 5B: Reply / Draft follow-up -> approval-gated mail.save_draft proposal (CR #49)
+    // Step 5B: Reply / Draft follow-up -> approval-gated mail.save_draft proposal (CR #49, Critical #1)
     if (
       (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
       && draft.replyText.trim()
       && shouldRun('reply-draft')
     ) {
-      const senderAddr = text(target.current.fields.sender)
+      const decrypted = ownerDecryptedViews[target.id]
+      const rawSender = decrypted?.sender || text(target.current.fields.sender)
+      const recipientEmail = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
+      const subjectTitle = decrypted?.subject || text(target.current.fields.title) || '(no subject)'
       const draftKey = boundedKey('gb4-draft', [target.id, draft.replyText.trim()], nonce)
       try {
+        const identities = await fetchVerifiedSendAs()
+        const primaryWs = (draft.workspaces[0] ?? '').toLowerCase()
+        const matched = identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
+          ?? identities.find((id) => id.verified)
+        const fromAddress = matched?.address?.trim() ?? ''
+        if (!fromAddress) {
+          setFailedStep({
+            mailId: target.id,
+            stepKey: 'reply-draft',
+            label: 'Save Reply Draft',
+            error: 'No verified send-as address is configured for this workspace.',
+            idempotencyKey: draftKey,
+            draft,
+          })
+          return
+        }
+        if (!recipientEmail || !recipientEmail.includes('@')) {
+          setFailedStep({
+            mailId: target.id,
+            stepKey: 'reply-draft',
+            label: 'Save Reply Draft',
+            error: 'Cannot save reply draft: a valid recipient address is required.',
+            idempotencyKey: draftKey,
+            draft,
+          })
+          return
+        }
         await api.createActionProposal(
           'mail.save_draft',
           {
             mail_id: target.id,
-            from_address: 'owner@example.test',
-            to: senderAddr ? [senderAddr] : ['owner@example.test'],
-            subject: `Re: ${text(target.current.fields.title) || '(no subject)'}`,
+            from_address: fromAddress,
+            to: [recipientEmail],
+            subject: `Re: ${subjectTitle}`,
             body: draft.replyText.trim(),
           },
           'Save approval-gated reply draft from Proposal Command Center.',
@@ -726,7 +768,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
 
     // Step 5A: Gmail disposition + CR #36 learned rule inside delayed commit callback
-    const senderAddr = text(target.current.fields.sender)
+    const senderAddr = ownerDecryptedViews[target.id]?.sender || text(target.current.fields.sender)
     const effectiveDisposition = draft.disposition === 'keep' && draft.removeInbox ? 'archive' : draft.disposition
     const ruleActionMap: Record<'keep' | 'archive' | 'bin', 'keep' | 'archive' | 'trash'> = {
       keep: 'keep',
@@ -744,7 +786,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       : undefined
 
     if (effectiveDisposition === 'bin') {
-      handleIgnoreAndBin(target, learnAfter)
+      handleIgnoreAndBin(target, {
+        ...(learnAfter ? { afterCommit: learnAfter } : {}),
+        eraseContent: draft.retention === 'ignore',
+      })
     } else if (effectiveDisposition === 'archive') {
       handleQuickArchive(target, learnAfter)
     } else if (learnAfter) {
@@ -761,7 +806,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       setSelected(next?.id ?? null)
       setExpandedId(next?.id ?? null)
     }
-  }, [api, handleIgnoreAndBin, handleQuickArchive, patientOverrides, shown, upsertLearnedRule])
+  }, [api, handleIgnoreAndBin, handleQuickArchive, ownerDecryptedViews, patientOverrides, shown, upsertLearnedRule])
 
   const handleCommitPipeline = useCallback(
     (target: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) =>
@@ -945,6 +990,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           ...(confirmDeclassify ? { confirm_declassify: true } : {}),
         }),
       })
+      if (res.status === 401 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+      }
       if (res.ok) {
         const data = (await res.json()) as {
           view?: { ownerVisible?: { subject?: string; body?: string; sender?: string } }

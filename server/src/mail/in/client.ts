@@ -10,7 +10,13 @@ export interface FolderState {
   uidNext: number;
 }
 
-/** What Gmail says about one mail right now: read, starred and its own labels. */
+/** Gmail inbox category detected from X-GM-LABELS or header fallback (V2-32). */
+export type GmailCategory = 'primary' | 'promotions' | 'social' | 'updates' | 'forums';
+
+/** High-level Gmail folder classification; Bin and Spam remain strictly read-only (V2-32). */
+export type GmailFolderKind = 'inbox' | 'bin' | 'spam' | 'all_mail';
+
+/** What Gmail says about one mail right now: read, starred, category and its own labels. */
 export interface ObservedMail {
   uid: number;
   /** Gmail's id for the mail, the same in every folder (X-GM-MSGID); null off Gmail. */
@@ -19,6 +25,8 @@ export interface ObservedMail {
   starred: boolean;
   /** The owner's labels; Gmail's system labels (\Inbox, \Important ...) are left out. */
   labels: string[];
+  /** Gmail category detected from X-GM-LABELS when present. */
+  category?: GmailCategory | null;
 }
 
 export interface FetchedMail extends ObservedMail {
@@ -47,6 +55,8 @@ export interface MailClient {
   openReadOnly(folder: string): Promise<ReadOnlyFolder>;
   /** Where a mail went after it left a folder: Trash, All Mail (archived), or nowhere. */
   locate(gmailId: string): Promise<Whereabouts>;
+  /** Read-only list of owner Gmail labels (system folders filtered out). */
+  listLabels?(): Promise<string[]>;
   /**
    * Waits for Gmail to say something changed in the folder (IMAP IDLE), up to `ms`. True when it
    * did, false on time-out or abort.
@@ -91,8 +101,89 @@ export function wrapImapFlow(client: ImapFlow): MailClient {
 const TRASH = '[Gmail]/Trash';
 const ALL_MAIL = '[Gmail]/All Mail';
 
+const SYSTEM_SPECIAL_USES = new Set([
+  '\\Inbox', '\\All', '\\Trash', '\\Junk', '\\Spam', '\\Sent', '\\Drafts', '\\Flagged', '\\Important', '\\Archive',
+]);
+
+const SYSTEM_FLAGS = new Set([
+  '\\Noselect', '\\All', '\\Trash', '\\Junk', '\\Spam', '\\Sent', '\\Drafts', '\\Flagged', '\\Important', '\\Archive', '\\Inbox',
+]);
+
 export function ownLabels(labels: Iterable<string> | undefined): string[] {
-  return [...(labels ?? [])].filter((l) => !l.startsWith('\\')).sort();
+  const out = new Set<string>();
+  for (const raw of labels ?? []) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (lower.startsWith('\\') || lower.startsWith('^smartlabel_') || lower.startsWith('category_')) {
+      continue;
+    }
+    out.add(trimmed);
+  }
+  return [...out].sort();
+}
+
+/** Extracts Gmail's category tab from raw IMAP X-GM-LABELS tokens. */
+export function detectCategoryFromLabels(labels: Iterable<string> | undefined): GmailCategory | null {
+  if (!labels) return null;
+  for (const raw of labels) {
+    const token = raw.trim().toLowerCase();
+    if (token === '\\promotions' || token === '^smartlabel_promo' || token === 'category_promotions') return 'promotions';
+    if (token === '\\social' || token === '^smartlabel_social' || token === 'category_social') return 'social';
+    if (
+      token === '\\updates'
+      || token === '^smartlabel_updates'
+      || token === '^smartlabel_notification'
+      || token === '^smartlabel_receipt'
+      || token === '^smartlabel_finance'
+      || token === '^smartlabel_travel'
+      || token === 'category_updates'
+    ) {
+      return 'updates';
+    }
+    if (token === '\\forums' || token === '^smartlabel_forums' || token === '^smartlabel_group' || token === 'category_forums') {
+      return 'forums';
+    }
+    if (token === '\\personal' || token === '^smartlabel_personal' || token === 'category_primary') return 'primary';
+  }
+  return null;
+}
+
+/** Classifies a Gmail folder path / IMAP special-use attribute into a canonical folder kind. */
+export function classifyFolderKind(folder: string, specialUse?: string): GmailFolderKind {
+  const use = (specialUse ?? '').trim().toLowerCase();
+  if (use === '\\trash') return 'bin';
+  if (use === '\\junk' || use === '\\spam') return 'spam';
+  if (use === '\\inbox') return 'inbox';
+  if (use === '\\all') return 'all_mail';
+  const name = folder.trim().toLowerCase();
+  if (name === 'inbox') return 'inbox';
+  if (name === '[gmail]/trash' || name === '[gmail]/bin' || name === '[google mail]/trash' || name === '[google mail]/bin') {
+    return 'bin';
+  }
+  if (name === '[gmail]/spam' || name === '[gmail]/junk' || name === '[google mail]/spam' || name === '[google mail]/junk') {
+    return 'spam';
+  }
+  return 'all_mail';
+}
+
+/** Returns true for Gmail/IMAP system mailboxes that should not appear as owner label filters. */
+export function isSystemFolder(folder: { path: string; specialUse?: string; flags?: Iterable<string> }): boolean {
+  const path = folder.path.trim();
+  if (!path) return true;
+  const lower = path.toLowerCase();
+  if (lower === 'inbox' || lower === '[gmail]' || lower.startsWith('[gmail]/')
+    || lower === '[google mail]' || lower.startsWith('[google mail]/')
+    || path.startsWith('\\')) {
+    return true;
+  }
+  if (folder.specialUse && SYSTEM_SPECIAL_USES.has(folder.specialUse)) return true;
+  if (folder.flags) {
+    for (const flag of folder.flags) {
+      if (SYSTEM_FLAGS.has(flag)) return true;
+    }
+  }
+  return false;
 }
 
 class ImapFlowClient implements MailClient {
@@ -122,6 +213,26 @@ class ImapFlowClient implements MailClient {
     return this.specialFolders;
   }
 
+  async listLabels(): Promise<string[]> {
+    const err = this.connectionError();
+    if (err) throw err;
+    if (typeof this.client.list !== 'function') return [];
+    const boxes = await this.client.list();
+    const out = new Set<string>();
+    for (const box of boxes) {
+      if (!box.path) continue;
+      if (isSystemFolder({
+        path: box.path,
+        ...(box.specialUse ? { specialUse: box.specialUse } : {}),
+        ...(box.flags ? { flags: box.flags } : {}),
+      })) {
+        continue;
+      }
+      out.add(box.path);
+    }
+    return [...out].sort((a, b) => a.localeCompare(b));
+  }
+
   async openReadOnly(folder: string): Promise<ReadOnlyFolder> {
     const err = this.connectionError();
     if (err) throw err;
@@ -135,13 +246,17 @@ class ImapFlowClient implements MailClient {
     const uids = async (query: Parameters<ImapFlow['search']>[0]): Promise<number[]> =>
       ((await client.search(query, { uid: true })) || []).sort((a, b) => a - b);
     const observed = (m: { uid: number; emailId?: string | undefined; flags?: Set<string> | undefined;
-      labels?: Set<string> | undefined }) => ({
-      uid: m.uid,
-      gmailId: m.emailId ?? null,
-      read: m.flags?.has('\\Seen') ?? false,
-      starred: m.flags?.has('\\Flagged') ?? false,
-      labels: ownLabels(m.labels),
-    });
+      labels?: Set<string> | undefined }) => {
+      const category = detectCategoryFromLabels(m.labels);
+      return {
+        uid: m.uid,
+        gmailId: m.emailId ?? null,
+        read: m.flags?.has('\\Seen') ?? false,
+        starred: m.flags?.has('\\Flagged') ?? false,
+        labels: ownLabels(m.labels),
+        ...(category ? { category } : {}),
+      };
+    };
     return {
       state: { uidValidity: box.uidValidity.toString(), uidNext: box.uidNext },
       unreadUids: async () => {

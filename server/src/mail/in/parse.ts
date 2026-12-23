@@ -2,6 +2,7 @@
 // stay in Gmail until a filing proposal is approved (design §3, §7).
 import { createHash } from 'node:crypto';
 import { simpleParser, type AddressObject } from 'mailparser';
+import type { GmailCategory } from './client.js';
 
 export interface AttachmentInfo {
   name: string;
@@ -23,6 +24,10 @@ export interface ParsedMail {
   sentAt: string | null;
   text: string;
   attachments: AttachmentInfo[];
+  /** True when the message contains a List-Unsubscribe header (fallback promotions signal). */
+  listUnsubscribe?: boolean;
+  /** Lowercased addresses from Delivered-To headers (fallback for recipient backfill on BCC mail). */
+  deliveredTo?: string[];
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex');
@@ -46,6 +51,27 @@ function firstSender(value: AddressObject | AddressObject[] | undefined): { from
   return { from: '' };
 }
 
+function extractDeliveredTo(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): string[] {
+  for (const h of headerLines ?? []) {
+    if (h.key.toLowerCase() !== 'delivered-to') continue;
+    const raw = h.line.replace(/^delivered-to:\s*/i, '').trim();
+    const angle = raw.match(/<([^>\s]+@[^>\s]+)>/);
+    const candidate = (angle?.[1] ?? raw).trim().toLowerCase();
+    return candidate && /^[^\s<>@]+@[^\s<>@]+$/.test(candidate) ? [candidate] : [];
+  }
+  return [];
+}
+
+/** Resolves Gmail tab category: IMAP X-GM-LABELS first, then List-Unsubscribe header fallback, else primary. */
+export function resolveGmailCategory(
+  imapCategory: GmailCategory | null | undefined,
+  mail: Pick<ParsedMail, 'listUnsubscribe'>,
+): GmailCategory {
+  if (imapCategory) return imapCategory;
+  if (mail.listUnsubscribe) return 'promotions';
+  return 'primary';
+}
+
 export async function parseMail(raw: Buffer): Promise<ParsedMail> {
   const mail = await simpleParser(raw, { skipImageLinks: true, skipTextToHtml: true, skipTextLinks: true });
   const { from, fromName } = firstSender(mail.from);
@@ -57,6 +83,12 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
     size: a.size,
     type: a.contentType || 'application/octet-stream',
   }));
+  const hasListUnsubscribe = (mail.headerLines ?? []).some((h) => {
+    if (h.key.toLowerCase() !== 'list-unsubscribe') return false;
+    const value = h.line.replace(/^list-unsubscribe:\s*/i, '').trim();
+    return value.length > 0;
+  });
+  const deliveredTo = extractDeliveredTo(mail.headerLines);
   // A mail with no Message-ID is recognised by its headers plus a digest of its content.
   const contentDigest = sha256(JSON.stringify({ text, attachments }));
   const rawMessageId = mail.messageId?.trim() || null;
@@ -71,5 +103,7 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
     sentAt,
     text,
     attachments,
+    ...(hasListUnsubscribe ? { listUnsubscribe: true } : {}),
+    ...(deliveredTo.length > 0 ? { deliveredTo } : {}),
   };
 }

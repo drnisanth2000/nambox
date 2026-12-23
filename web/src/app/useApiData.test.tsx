@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
-import { ApiProvider } from './ApiContext'
+import { ApiProvider, useSwrCache } from './ApiContext'
 import { useApiData } from './useApiData'
 
 afterEach(cleanup)
@@ -384,5 +384,93 @@ describe('useApiData', () => {
 
     expect(screen.getByTestId('oa').textContent).toBe('ready:post-write-fresh')
     expect(screen.getByTestId('ob').textContent).toBe('ready:post-write-fresh')
+  })
+
+  it('recovers an in-flight ignoreWrites read after ordinary cache.invalidate() without retrying on logout', async () => {
+    const api = await setup()
+    const first = deferred<string>()
+    const second = deferred<string>()
+    let call = 0
+    const loader = vi.fn(() => {
+      call += 1
+      return call === 1 ? first.promise : second.promise
+    })
+    let cacheRef!: ReturnType<typeof useSwrCache>
+    function Probe() {
+      cacheRef = useSwrCache()
+      const r = useApiData(() => loader(), [], { cacheKey: 'mail:labels-test', ignoreWrites: true })
+      return <p data-testid="iw">{r.status}:{r.data ?? ''}</p>
+    }
+    render(
+      <ApiProvider api={api}>
+        <Probe />
+      </ApiProvider>,
+    )
+    expect(call).toBe(1)
+    expect(screen.getByTestId('iw').textContent).toBe('loading:')
+
+    // Ordinary invalidation bumps epoch while first load is still in-flight.
+    await act(async () => {
+      cacheRef.invalidate()
+    })
+    await act(async () => first.resolve('stale-before-invalidate'))
+    await act(async () => Promise.resolve())
+    expect(call).toBe(2)
+
+    await act(async () => second.resolve('fresh-after-invalidate'))
+    expect(screen.getByTestId('iw').textContent).toBe('ready:fresh-after-invalidate')
+
+    // Logout wipe must NOT trigger another retry.
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:logout'))
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('iw').textContent).toBe('loading:')
+    expect(call).toBe(2)
+  })
+
+  it('caps automatic ignoreWrites epoch-change retries at 1 per load until explicit reload()', async () => {
+    const api = await setup()
+    const d1 = deferred<string>()
+    const d2 = deferred<string>()
+    const d3 = deferred<string>()
+    const queue = [d1, d2, d3]
+    let call = 0
+    const loader = vi.fn(() => {
+      call += 1
+      return queue[call - 1]?.promise ?? Promise.resolve(`extra-${call}`)
+    })
+    let cacheRef!: ReturnType<typeof useSwrCache>
+    let reloadRef!: () => void
+    function Probe() {
+      cacheRef = useSwrCache()
+      const r = useApiData(() => loader(), [], { cacheKey: 'mail:labels-cap', ignoreWrites: true })
+      reloadRef = r.reload
+      return <p data-testid="cap">{r.status}:{r.data ?? ''}</p>
+    }
+    render(
+      <ApiProvider api={api}>
+        <Probe />
+      </ApiProvider>,
+    )
+    expect(call).toBe(1)
+
+    // First mid-flight invalidation -> retries once (call 2).
+    await act(async () => { cacheRef.invalidate() })
+    await act(async () => d1.resolve('stale-1'))
+    await act(async () => Promise.resolve())
+    expect(call).toBe(2)
+
+    // Second mid-flight invalidation -> MUST NOT loop a 3rd automatic retry.
+    await act(async () => { cacheRef.invalidate() })
+    await act(async () => d2.resolve('stale-2'))
+    await act(async () => Promise.resolve())
+    expect(call).toBe(2)
+
+    // Explicit reload() resets the cap and triggers call 3.
+    await act(async () => { reloadRef() })
+    expect(call).toBe(3)
+    await act(async () => d3.resolve('fresh-3'))
+    expect(screen.getByTestId('cap').textContent).toBe('ready:fresh-3')
   })
 })

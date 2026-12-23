@@ -1,0 +1,322 @@
+// GB3 (V2-07): global ⌘K / Ctrl+K command & search palette.
+// Searches screens, workspaces, Gmail tabs/labels, and cached synthetic/ordinary records.
+// Held possible patient mail is never surfaced beyond its generic held title.
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { GMAIL_TABS, loadAllKindRecords, tabOfMailRecord, type WorkspaceOption } from '../api/mailV2'
+import { Icon, type IconName } from './icons'
+import { navigate, workspacePath } from './router'
+import { useApiData } from './useApiData'
+import css from './CommandPalette.module.css'
+
+export interface CommandPaletteProps {
+  open: boolean
+  workspaces: readonly WorkspaceOption[]
+  labels: readonly string[]
+  onClose: () => void
+  onOpenNew?: (opener?: HTMLElement | null) => void
+}
+
+interface PaletteItem {
+  id: string
+  label: string
+  group: 'Screens' | 'Workspaces' | 'Mail tabs' | 'Labels' | 'Records' | 'Actions'
+  keywords: string
+  icon: IconName
+  run: () => void
+}
+
+const SCREEN_ITEMS: ReadonlyArray<{ label: string; to: string; icon: IconName; keywords: string }> = [
+  { label: 'Today', to: '/today', icon: 'sun', keywords: 'gate home daily' },
+  { label: 'Inbox', to: '/inbox', icon: 'inbox', keywords: 'mail messages email' },
+  { label: 'MyBox', to: '/mybox', icon: 'box', keywords: 'lifemap library saved' },
+  { label: 'Outbox', to: '/outbox', icon: 'out', keywords: 'drafts sent pending' },
+  { label: 'Approvals', to: '/approvals', icon: 'action', keywords: 'queue proposals approve' },
+  { label: 'Clean-up', to: '/cleanup', icon: 'trash', keywords: 'bulk trash archive' },
+  { label: 'Settings', to: '/settings', icon: 'gear', keywords: 'preferences theme kill switch' },
+  { label: 'Devices', to: '/devices', icon: 'device', keywords: 'mac helper pairing passkey' },
+  { label: 'Rules', to: '/rules', icon: 'knowledge', keywords: 'automation triage' },
+  { label: 'Study', to: '/study', icon: 'shield', keywords: 'blind comparison evaluation' },
+  { label: 'Audit', to: '/audit', icon: 'audit', keywords: 'log history events' },
+  { label: 'First-run setup', to: '/setup', icon: 'gear', keywords: 'onboarding setup' },
+]
+
+export function CommandPalette({ open, workspaces, labels, onClose, onOpenNew }: CommandPaletteProps) {
+  if (!open) return null
+  return (
+    <OpenCommandPalette
+      workspaces={workspaces}
+      labels={labels}
+      onClose={onClose}
+      {...(onOpenNew ? { onOpenNew } : {})}
+    />
+  )
+}
+
+function OpenCommandPalette({
+  workspaces,
+  labels,
+  onClose,
+  onOpenNew,
+}: Omit<CommandPaletteProps, 'open'>) {
+  const [query, setQuery] = useState('')
+  const [activeIndex, setActiveIndex] = useState(0)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const inputRef = useRef<HTMLInputElement | null>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
+  const handedOffRef = useRef(false)
+
+  const mailRows = useApiData(
+    (api) => loadAllKindRecords(api, 'mail'),
+    [],
+    { cacheKey: 'shell:mail:all' },
+  )
+  const matterRows = useApiData(
+    (api) => loadAllKindRecords(api, 'matter'),
+    [],
+    { cacheKey: 'shell:matter:all' },
+  )
+
+  useEffect(() => {
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    handedOffRef.current = false
+    const timer = setTimeout(() => inputRef.current?.focus(), 0)
+    const onWindowKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onWindowKey)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('keydown', onWindowKey)
+      if (!handedOffRef.current) {
+        openerRef.current?.focus()
+      }
+    }
+  }, [onClose])
+
+  const items = useMemo<PaletteItem[]>(() => {
+    const all: PaletteItem[] = []
+    if (onOpenNew) {
+      all.push({
+        id: 'action:new',
+        label: 'New message or record',
+        group: 'Actions',
+        keywords: 'compose create draft new',
+        icon: 'plus',
+        run: () => {
+          handedOffRef.current = true
+          const opener = openerRef.current
+          onClose()
+          onOpenNew(opener)
+        },
+      })
+    }
+    for (const s of SCREEN_ITEMS) {
+      all.push({
+        id: `screen:${s.to}`,
+        label: s.label,
+        group: 'Screens',
+        keywords: s.keywords,
+        icon: s.icon,
+        run: () => {
+          navigate(s.to)
+          onClose()
+        },
+      })
+    }
+    for (const ws of workspaces) {
+      all.push({
+        id: `ws:${ws.key}`,
+        label: ws.label,
+        group: 'Workspaces',
+        keywords: `workspace tag ${ws.key.toLowerCase()} ${ws.label.toLowerCase()}`,
+        icon: 'bldg',
+        run: () => {
+          navigate(workspacePath(ws.key))
+          onClose()
+        },
+      })
+    }
+    for (const tab of GMAIL_TABS) {
+      all.push({
+        id: `tab:${tab.key}`,
+        label: `${tab.label} mail`,
+        group: 'Mail tabs',
+        keywords: `gmail tab ${tab.label.toLowerCase()} ${tab.readOnly ? 'read-only' : ''}`,
+        icon: tab.readOnly ? 'shield' : 'inbox',
+        run: () => {
+          navigate(`/inbox?tab=${encodeURIComponent(tab.key)}`)
+          onClose()
+        },
+      })
+    }
+    for (const label of labels) {
+      all.push({
+        id: `label:${label}`,
+        label,
+        group: 'Labels',
+        keywords: `gmail label ${label.toLowerCase()}`,
+        icon: 'tag',
+        run: () => {
+          navigate(`/inbox?label=${encodeURIComponent(label)}`)
+          onClose()
+        },
+      })
+    }
+    for (const row of mailRows.data ?? []) {
+      if (row.current.trashed) continue
+      const held = typeof row.current.fields.held === 'string'
+      const title = held
+        ? 'Held: possible patient mail'
+        : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
+      const sender = held ? '' : (typeof row.current.fields.sender === 'string' ? row.current.fields.sender : '')
+      const tab = tabOfMailRecord(row)
+      all.push({
+        id: `mail:${row.id}`,
+        label: title,
+        group: 'Records',
+        keywords: `mail ${sender.toLowerCase()} ${title.toLowerCase()}`,
+        icon: held ? 'shield' : 'inbox',
+        run: () => {
+          navigate(tab === 'primary' ? '/inbox' : `/inbox?tab=${encodeURIComponent(tab)}`)
+          onClose()
+        },
+      })
+    }
+    for (const row of matterRows.data ?? []) {
+      if (row.current.trashed) continue
+      const title = typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'
+      all.push({
+        id: `matter:${row.id}`,
+        label: title,
+        group: 'Records',
+        keywords: `matter mybox ${title.toLowerCase()}`,
+        icon: 'box',
+        run: () => {
+          navigate('/mybox')
+          onClose()
+        },
+      })
+    }
+    const q = query.trim().toLowerCase()
+    if (!q) return all.slice(0, 20)
+    return all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q))
+  }, [labels, mailRows.data, matterRows.data, onClose, onOpenNew, query, workspaces])
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [query])
+
+  const boundedIndex = items.length === 0 ? -1 : Math.min(activeIndex, items.length - 1)
+  const activeOptionId = boundedIndex >= 0 ? `palette-opt-${boundedIndex}` : undefined
+
+  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      onClose()
+      return
+    }
+    if (e.key === 'Tab' && dialogRef.current) {
+      const focusable = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      )
+      if (focusable.length === 0) return
+      const first = focusable[0]!
+      const last = focusable[focusable.length - 1]!
+      const active = document.activeElement
+      if (e.shiftKey && (active === first || !dialogRef.current.contains(active))) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && (active === last || !dialogRef.current.contains(active))) {
+        e.preventDefault()
+        first.focus()
+      }
+      return
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      if (items.length > 0) setActiveIndex((i) => (i + 1) % items.length)
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (items.length > 0) setActiveIndex((i) => (i - 1 + items.length) % items.length)
+      return
+    }
+    if (e.key === 'Enter' && e.target === inputRef.current && boundedIndex >= 0) {
+      e.preventDefault()
+      items[boundedIndex]?.run()
+    }
+  }
+
+  return (
+    <div
+      className={css.backdrop}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose()
+      }}
+      onKeyDown={onKeyDown}
+    >
+      <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="Search NamBox" className={css.dialog}>
+        <div className={css.inputRow}>
+          <Icon name="search" size={16} />
+          <input
+            ref={inputRef}
+            type="search"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="command-palette-list"
+            aria-activedescendant={activeOptionId}
+            aria-label="Search screens, workspaces, labels, and records"
+            placeholder="Search screens, workspaces, tabs, labels, or mail…"
+            className={css.input}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          <button type="button" className={css.escBtn} onClick={onClose} aria-label="Close search">
+            Esc
+          </button>
+        </div>
+
+        <ul id="command-palette-list" role="listbox" aria-label="Search results" className={css.list}>
+          {items.length === 0 ? (
+            <li className={css.empty}>No matching screens, labels, or records.</li>
+          ) : (
+            items.map((item, idx) => {
+              const selected = idx === boundedIndex
+              return (
+                <li key={item.id} role="presentation">
+                  <button
+                    id={`palette-opt-${idx}`}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    className={`${css.option} ${selected ? css.optionActive : ''}`}
+                    onMouseEnter={() => setActiveIndex(idx)}
+                    onClick={item.run}
+                  >
+                    <span className={css.optionLeft}>
+                      <Icon name={item.icon} size={15} />
+                      <span className={css.optionLabel}>{item.label}</span>
+                    </span>
+                    <span className={css.optionGroup}>{item.group}</span>
+                  </button>
+                </li>
+              )
+            })
+          )}
+        </ul>
+
+        <div className={css.footer}>
+          <span>↑↓ Navigate</span>
+          <span>↵ Open</span>
+          <span>Esc Close</span>
+        </div>
+      </div>
+    </div>
+  )
+}

@@ -21,6 +21,7 @@ import {
   DeviceAuthError, readBearerToken, type DevicePairingService, type HelperActionType, type HelperJob,
 } from '../devices/index.js';
 import { AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from '../mail/in/index.js';
+import { mountMailV2Routes, type MailV2RouteDeps } from '../mail/routes.js';
 import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
@@ -173,6 +174,8 @@ export interface ApiRouterDeps {
     conflicts?: number;
     triage_failed?: number;
   }>;
+  /** Optional read-only Mail V2 route dependencies (sync-status + Gmail labels). */
+  mailV2?: MailV2RouteDeps;
   /** Set false only for local HTTP tests; defaults to true (Secure cookie flag). */
   secureCookies?: boolean;
   /** Optional bounded session verification cache (V2-25). Defaults to a per-router instance. */
@@ -1026,6 +1029,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         502,
       );
     }
+  });
+
+  mountMailV2Routes(api, {
+    ...(deps.mailV2 ?? {}),
+    onError: deps.mailV2?.onError ?? deps.onError ?? (() => {}),
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

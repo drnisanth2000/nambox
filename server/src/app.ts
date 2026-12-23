@@ -50,6 +50,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.auth !== undefined
     || opts.devices !== undefined
     || opts.syncMail !== undefined
+    || opts.mailV2 !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -68,6 +69,7 @@ export function createApp(opts: AppOptions = {}): Hono {
         ? { verifyCloudflareAccess: opts.verifyCloudflareAccess }
         : {}),
       ...(opts.syncMail !== undefined ? { syncMail: opts.syncMail } : {}),
+      ...(opts.mailV2 !== undefined ? { mailV2: opts.mailV2 } : {}),
       ...(opts.secureCookies !== undefined ? { secureCookies: opts.secureCookies } : {}),
       ...(opts.sessionCache !== undefined ? { sessionCache: opts.sessionCache } : {}),
       ...(opts.eventBus !== undefined ? { eventBus: opts.eventBus } : {}),

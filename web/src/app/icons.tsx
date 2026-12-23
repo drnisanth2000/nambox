@@ -1,7 +1,11 @@
 // Icon paths copied from design/tools/sidebar.py (SV). Drawn inline, no icon library.
 import type { ReactNode } from 'react'
 
-export type IconName = 'collapse' | 'bldg' | 'updown' | 'sun' | 'inbox' | 'out' | 'map' | 'search' | 'star' | 'action' | 'knowledge' | 'people' | 'memory' | 'more' | 'gear' | 'moon' | 'power' | 'chev' | 'home' | 'half' | 'trash'
+export type IconName =
+  | 'collapse' | 'bldg' | 'updown' | 'sun' | 'inbox' | 'out' | 'map' | 'search' | 'star'
+  | 'action' | 'knowledge' | 'people' | 'memory' | 'more' | 'gear' | 'moon' | 'power'
+  | 'chev' | 'home' | 'half' | 'trash' | 'plus' | 'refresh' | 'box' | 'shield' | 'tag'
+  | 'close' | 'menu' | 'audit' | 'device';
 
 const PATHS: Record<IconName, ReactNode> = {
   collapse: (
@@ -124,6 +128,57 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="8" />
       <path d="M12 4v16" />
+    </>
+  ),
+  plus: (
+    <>
+      <path d="M12 5v14M5 12h14" />
+    </>
+  ),
+  refresh: (
+    <>
+      <path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.8" />
+      <path d="M20 4v5h-5" />
+    </>
+  ),
+  box: (
+    <>
+      <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z" />
+      <path d="M4 7.5 12 12l8-4.5M12 12v9" />
+    </>
+  ),
+  shield: (
+    <>
+      <path d="M12 3 5 6v5.5c0 4.6 3 8.1 7 9.5 4-1.4 7-4.9 7-9.5V6z" />
+      <path d="m9.2 12 1.9 1.9 3.7-3.8" />
+    </>
+  ),
+  tag: (
+    <>
+      <path d="M3 12V4h8l9 9-8 8z" />
+      <circle cx="7.5" cy="8.5" r="1.3" />
+    </>
+  ),
+  close: (
+    <>
+      <path d="M6 6l12 12M18 6 6 18" />
+    </>
+  ),
+  menu: (
+    <>
+      <path d="M4 7h16M4 12h16M4 17h16" />
+    </>
+  ),
+  audit: (
+    <>
+      <rect x="5" y="4" width="14" height="16" rx="2" />
+      <path d="M9 9h6M9 13h6M9 17h4" />
+    </>
+  ),
+  device: (
+    <>
+      <rect x="4" y="5" width="16" height="11" rx="2" />
+      <path d="M8 19h8M12 16v3" />
     </>
   ),
 }

@@ -1,17 +1,14 @@
-import type { ReactNode } from 'react'
+// GB3 (V2-07): refactored collapsible navigation shell.
+// Primary nav: Today, Inbox, MyBox, Outbox.
+// Workspace group: Clinic, Home & Bills, Education, Personal (merged with registry tags).
+// Bottom utility Settings groups Devices, Rules, Study, Audit while keeping all legacy routes alive.
+import { useState } from 'react'
+import type { WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
-import { Link, useRoute } from './router'
+import { Link, matchWorkspaceRoute, useLocationSearch, useRoute, workspacePath } from './router'
 import { useApiData } from './useApiData'
 import type { UiPreferences } from './preferences'
 import css from './Sidebar.module.css'
-
-const APPS = [
-  { letter: 'H', colour: '#2C4B75', name: 'Hospital mail' },
-  { letter: 'W', colour: '#1F7A55', name: 'WhatsApp' },
-  { letter: 'T', colour: '#2A7FB8', name: 'Telegram' },
-  { letter: 'N', colour: '#3D4A5C', name: 'Notion' },
-  { letter: 'S', colour: '#6B4C9A', name: 'Slack' },
-]
 
 const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
   light: 'dark',
@@ -20,159 +17,278 @@ const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
 }
 const THEME_ICON: Record<UiPreferences['theme'], IconName> = { light: 'sun', dark: 'moon', system: 'half' }
 
-/** Shown, not yet live. Clicking does nothing. */
-function Disabled({ icon, label, hint }: { icon: IconName; label: string; hint?: string }) {
-  return (
-    <button type="button" aria-disabled="true" title="Not in this phase" aria-label={label} className={css.item}>
-      <Icon name={icon} />
-      <span className={css.label}>{label}</span>
-      {hint ? (
-        <span className={css.hint} aria-hidden="true">
-          {hint}
-        </span>
-      ) : null}
-    </button>
-  )
-}
+export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
+  { to: '/today', icon: 'sun', label: 'Today' },
+  { to: '/inbox', icon: 'inbox', label: 'Inbox' },
+  { to: '/mybox', icon: 'box', label: 'MyBox' },
+  { to: '/outbox', icon: 'out', label: 'Outbox' },
+]
 
-function LiveItem({ to, icon, label, active }: { to: string; icon: IconName; label: string; active: boolean }) {
+export const SETTINGS_SUBLINKS: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
+  { to: '/devices', icon: 'device', label: 'Devices' },
+  { to: '/rules', icon: 'knowledge', label: 'Rules' },
+  { to: '/study', icon: 'shield', label: 'Study' },
+  { to: '/audit', icon: 'audit', label: 'Audit' },
+]
+
+function LiveItem({
+  to,
+  icon,
+  label,
+  active,
+  onNavigate,
+}: {
+  to: string
+  icon: IconName
+  label: string
+  active: boolean
+  onNavigate?: () => void
+}) {
   return (
-    <Link to={to} aria-label={label} aria-current={active ? 'page' : undefined} className={`${css.item} ${active ? css.active : ''}`}>
+    <Link
+      to={to}
+      aria-label={label}
+      aria-current={active ? 'page' : undefined}
+      className={`${css.item} ${active ? css.active : ''}`}
+      {...(onNavigate ? { onClick: onNavigate } : {})}
+    >
       <Icon name={icon} />
       <span className={css.label}>{label}</span>
     </Link>
   )
 }
 
-function Heading({ children, extra }: { children: ReactNode; extra?: ReactNode }) {
-  return (
-    <div className={css.heading}>
-      <span className={css.headingText}>{children}</span>
-      {extra}
-    </div>
-  )
+export interface SidebarProps {
+  collapsed: boolean
+  preferences: UiPreferences
+  workspaces: readonly WorkspaceOption[]
+  onToggleCollapsed: () => void
+  onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
+  onOpenSearch: () => void
+  onOpenNew: () => void
+  onCloseMobile?: () => void
 }
 
 export function Sidebar({
   collapsed,
   preferences,
-  onPreferences,
+  workspaces,
   onToggleCollapsed,
-}: {
-  collapsed: boolean
-  preferences: UiPreferences
-  onToggleCollapsed: () => void
-  onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
-}) {
+  onPreferences,
+  onOpenSearch,
+  onOpenNew,
+  onCloseMobile,
+}: SidebarProps) {
   const route = useRoute()
-  const account = useApiData((api) => api.getAccount(), [])
-  const kill = useApiData((api) => api.getKillSwitch(), [route])
+  const search = useLocationSearch()
+  const activeWorkspace = matchWorkspaceRoute(route, search)
+  const [workspacesOpen, setWorkspacesOpen] = useState(true)
+  const [settingsOpen, setSettingsOpen] = useState(true)
+
+  const account = useApiData((api) => api.getAccount(), [], { cacheKey: 'shell:account' })
+  const kill = useApiData((api) => api.getKillSwitch(), [route], { cacheKey: 'shell:kill-switch' })
 
   const killLabel =
     kill.status === 'error' ? 'Kill switch (state unknown)' : kill.data?.on ? 'Kill switch (on)' : 'Kill switch'
 
+  const settingsActive = route === '/settings' || SETTINGS_SUBLINKS.some((s) => s.to === route)
+
   return (
-    <aside className={`${css.sidebar} ${collapsed ? css.collapsed : ''}`}>
-      <div className={css.header}>
-        <div className={css.logo}>
-          <Icon name="home" size={17} strokeWidth={2} />
-        </div>
-        {collapsed ? null : (
-          <div className={css.brand}>
-            NamBox
-            <br />
-            <span className={css.brandSub}>Clinic workspace</span>
+    <>
+      {!collapsed && onCloseMobile ? (
+        <button
+          type="button"
+          className={css.mobileBackdrop}
+          aria-label="Close navigation menu"
+          onClick={onCloseMobile}
+        />
+      ) : null}
+
+      <aside className={`${css.sidebar} ${collapsed ? css.collapsed : ''}`} aria-label="Primary sidebar">
+        <div className={css.header}>
+          <div className={css.logo}>
+            <Icon name="home" size={17} strokeWidth={2} />
           </div>
-        )}
-        <button
-          type="button"
-          aria-label={collapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
-          className={css.square}
-          onClick={onToggleCollapsed}
-        >
-          <Icon name="collapse" strokeWidth={1.8} />
-        </button>
-      </div>
-
-      <div className={css.sectionLabel}>WORKSPACE</div>
-      <button type="button" aria-disabled="true" title="Not in this phase" aria-label="Clinic" className={css.picker}>
-        <span className={css.wsIcon}>
-          <Icon name="bldg" />
-        </span>
-        <span className={css.label}>Clinic</span>
-        <Icon name="updown" size={14} strokeWidth={2} />
-      </button>
-
-      <nav aria-label="Places" className={css.places}>
-        <LiveItem to="/inbox" icon="inbox" label="Inbox" active={route === '/inbox'} />
-        <LiveItem to="/today" icon="sun" label="Today" active={route === '/today'} />
-        <LiveItem to="/outbox" icon="out" label="Outbox" active={route === '/outbox'} />
-        <Disabled icon="map" label="Life map" />
-        <Disabled icon="search" label="Search" hint="⌘K" />
-      </nav>
-
-      {/* First-release screens (A7): placeholders until their E tickets build them. Inbox (E2) stays in Places. */}
-      <Heading>FIRST RELEASE</Heading>
-      <nav aria-label="First release" className={css.places}>
-        <LiveItem to="/approvals" icon="action" label="Approvals" active={route === '/approvals'} />
-        <LiveItem to="/cleanup" icon="trash" label="Clean-up" active={route === '/cleanup'} />
-        <LiveItem to="/rules" icon="knowledge" label="Rules" active={route === '/rules'} />
-        <LiveItem to="/setup" icon="gear" label="First-run setup" active={route === '/setup'} />
-      </nav>
-
-      <Heading extra={<span className={css.plus}>+</span>}>APPS</Heading>
-      <div className={css.tiles}>
-        {APPS.map((a) => (
+          {collapsed ? null : (
+            <div className={css.brand}>
+              NamBox
+              <br />
+              <span className={css.brandSub}>Clinic workspace</span>
+            </div>
+          )}
           <button
-            key={a.name}
             type="button"
-            aria-disabled="true"
-            title="Not in this phase"
-            aria-label={a.name}
-            className={css.tile}
-            style={{ background: a.colour }}
+            aria-label={collapsed ? 'Expand the sidebar' : 'Collapse the sidebar'}
+            className={css.square}
+            onClick={onToggleCollapsed}
           >
-            {a.letter}
+            <Icon name="collapse" strokeWidth={1.8} />
           </button>
-        ))}
-      </div>
+        </div>
 
-      <Heading>FAVOURITES</Heading>
-      <Disabled icon="star" label="Invoices · unpaid" />
-      <Disabled icon="star" label="Matters · open" />
-
-      <Heading>BOXES</Heading>
-      <Disabled icon="action" label="Action" />
-      <Disabled icon="knowledge" label="Knowledge" />
-      <Disabled icon="people" label="People" />
-      <Disabled icon="memory" label="Memory" />
-
-      <button type="button" aria-disabled="true" title="Not in this phase" aria-label="Agents" className={css.heading}>
-        <span className={css.headingText}>▸ AGENTS</span>
-      </button>
-      <Disabled icon="more" label="More" hint="Private, Archive…" />
-
-      <div className={css.footer}>
-        <span className={css.avatar}>{account.data?.initials ?? ''}</span>
-        <span className={css.name}>{account.data?.display_name ?? ''}</span>
         <button
           type="button"
-          aria-label="Theme"
-          title={`Theme: ${preferences.theme}`}
-          className={css.square}
-          onClick={() => onPreferences((p) => ({ ...p, theme: NEXT_THEME[p.theme] }))}
+          aria-label="New item"
+          className={css.newBtn}
+          onClick={onOpenNew}
         >
-          <Icon name={THEME_ICON[preferences.theme]} />
+          <Icon name="plus" size={15} strokeWidth={2.2} />
+          <span className={css.label}>New</span>
         </button>
-        <Link to="/settings" aria-label="Settings" className={`${css.square} ${route === '/settings' ? css.active : ''}`}>
-          <Icon name="gear" strokeWidth={1.8} />
-        </Link>
-        <Link to="/settings" aria-label={killLabel} className={`${css.square} ${css.power}`}>
-          <Icon name="power" />
-          {kill.status === 'error' ? <span className={`${css.killDot} ${css.killUnknown}`} data-testid="kill-switch-unknown" /> : null}
-          {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}
-        </Link>
-      </div>
-    </aside>
+
+        <button
+          type="button"
+          aria-label="Search"
+          className={css.searchBtn}
+          onClick={onOpenSearch}
+        >
+          <Icon name="search" size={14} />
+          <span className={css.label}>Search</span>
+          <span className={css.hint} aria-hidden="true">⌘K</span>
+        </button>
+
+        <nav aria-label="Places" className={css.places}>
+          {PRIMARY_NAV.map((item) => (
+            <LiveItem
+              key={item.to}
+              to={item.to}
+              icon={item.icon}
+              label={item.label}
+              active={route === item.to}
+              {...(onCloseMobile ? { onNavigate: onCloseMobile } : {})}
+            />
+          ))}
+        </nav>
+
+        <div className={css.groupSection} role="group" aria-label="Workspaces">
+          <button
+            type="button"
+            className={css.groupToggle}
+            aria-expanded={workspacesOpen}
+            onClick={() => setWorkspacesOpen((v) => !v)}
+          >
+            <span>Workspaces</span>
+            <Icon name="chev" size={13} />
+          </button>
+          {workspacesOpen ? (
+            <nav aria-label="Workspace links" className={css.places}>
+              {workspaces.map((ws) => {
+                const to = workspacePath(ws.key)
+                const active = activeWorkspace?.toLowerCase() === ws.key.toLowerCase()
+                return (
+                  <Link
+                    key={ws.key}
+                    to={to}
+                    aria-label={ws.label}
+                    aria-current={active ? 'page' : undefined}
+                    className={`${css.item} ${active ? css.active : ''}`}
+                    {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+                  >
+                    <span className={css.wsDot} aria-hidden="true" />
+                    <span className={css.label}>{ws.label}</span>
+                  </Link>
+                )
+              })}
+            </nav>
+          ) : null}
+        </div>
+
+        <div className={css.settingsUtility}>
+          {collapsed ? (
+            <LiveItem
+              to="/settings"
+              icon="gear"
+              label="Settings utility"
+              active={settingsActive}
+              {...(onCloseMobile ? { onNavigate: onCloseMobile } : {})}
+            />
+          ) : (
+            <>
+              <button
+                type="button"
+                className={css.groupToggle}
+                aria-expanded={settingsOpen}
+                onClick={() => setSettingsOpen((v) => !v)}
+              >
+                <span>Settings</span>
+                <Icon name="chev" size={13} />
+              </button>
+              {settingsOpen ? (
+                <nav aria-label="Settings links" className={css.subNav}>
+                  {SETTINGS_SUBLINKS.map((item) => (
+                    <Link
+                      key={item.to}
+                      to={item.to}
+                      aria-label={item.label}
+                      aria-current={route === item.to ? 'page' : undefined}
+                      className={`${css.subItem} ${route === item.to ? css.active : ''}`}
+                      {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+                    >
+                      <Icon name={item.icon} size={14} />
+                      <span>{item.label}</span>
+                    </Link>
+                  ))}
+                </nav>
+              ) : null}
+            </>
+          )}
+        </div>
+
+        <div className={css.footer}>
+          <span className={css.avatar}>{account.data?.initials ?? ''}</span>
+          <span className={css.name}>{account.data?.display_name ?? ''}</span>
+          <button
+            type="button"
+            aria-label="Theme"
+            title={`Theme: ${preferences.theme}`}
+            className={css.square}
+            onClick={() => onPreferences((p) => ({ ...p, theme: NEXT_THEME[p.theme] }))}
+          >
+            <Icon name={THEME_ICON[preferences.theme]} />
+          </button>
+          <Link
+            to="/settings"
+            aria-label="Settings"
+            className={`${css.square} ${route === '/settings' ? css.active : ''}`}
+            {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+          >
+            <Icon name="gear" strokeWidth={1.8} />
+          </Link>
+          <Link
+            to="/settings"
+            aria-label={killLabel}
+            className={`${css.square} ${css.power}`}
+            {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+          >
+            <Icon name="power" />
+            {kill.status === 'error' ? <span className={`${css.killDot} ${css.killUnknown}`} data-testid="kill-switch-unknown" /> : null}
+            {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}
+          </Link>
+        </div>
+      </aside>
+    </>
+  )
+}
+
+/** Compact bottom tab bar rendered on Phone viewports (<768px). */
+export function MobileBottomNav() {
+  const route = useRoute()
+  return (
+    <nav aria-label="Mobile navigation" className={css.bottomBar}>
+      {PRIMARY_NAV.map((item) => {
+        const active = route === item.to
+        return (
+          <Link
+            key={item.to}
+            to={item.to}
+            aria-current={active ? 'page' : undefined}
+            className={`${css.bottomTab} ${active ? css.bottomTabActive : ''}`}
+          >
+            <Icon name={item.icon} size={18} />
+            <span>{item.label}</span>
+          </Link>
+        )
+      })}
+    </nav>
   )
 }

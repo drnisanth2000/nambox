@@ -4,6 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { ImapFlow } from 'imapflow';
 import MailComposer from 'nodemailer/lib/mail-composer';
+import { isSystemFolder } from '../in/client.js';
 import type { MailLogin } from '../login/index.js';
 
 export type GmailChange =
@@ -14,13 +15,38 @@ export type GmailChange =
   | { kind: 'mark_unread' }
   | { kind: 'trash' }
   | { kind: 'untrash'; to?: string }
-  | { kind: 'delete_forever' };
+  | { kind: 'delete_forever' }
+  | { kind: 'compound'; addLabel?: string; markRead?: boolean; archive?: boolean };
+
+/** Builds a single compound GmailChange (label_add + mark_read + archive) bound to one approved proposal. */
+export function createCompoundChange(opts: { label?: string; markRead?: boolean; archive?: boolean }): GmailChange {
+  const label = opts.label?.trim();
+  const markRead = Boolean(opts.markRead);
+  const archive = Boolean(opts.archive);
+  if (!label && !markRead && !archive) {
+    throw new GmailRefused('refused');
+  }
+  return {
+    kind: 'compound',
+    ...(label ? { addLabel: label } : {}),
+    ...(markRead ? { markRead: true } : {}),
+    ...(archive ? { archive: true } : {}),
+  };
+}
+
+export type CompoundStep = 'label_add' | 'mark_read' | 'archive';
 
 /** A refusal from Gmail, in words safe to keep: never the mail's content. */
 export class GmailRefused extends Error {
-  constructor(readonly code: 'not_found' | 'refused' | 'unreachable') {
-    super(code === 'not_found' ? 'the mail is no longer in Gmail'
-      : code === 'unreachable' ? 'Gmail could not be reached' : 'Gmail refused the change');
+  constructor(
+    readonly code: 'not_found' | 'refused' | 'unreachable',
+    readonly completedSteps?: readonly CompoundStep[],
+  ) {
+    const base = code === 'not_found' ? 'the mail is no longer in Gmail'
+      : code === 'unreachable' ? 'Gmail could not be reached' : 'Gmail refused the change';
+    super(completedSteps && completedSteps.length > 0
+      ? `${base} (completed: ${completedSteps.join(', ')})`
+      : base);
     this.name = 'GmailRefused';
   }
 }
@@ -112,6 +138,44 @@ async function inFolder<T>(client: ImapFlow, folder: string, gmailId: string,
   }
 }
 
+function isForbiddenLabelName(label: string): boolean {
+  if (!label || /[\u0000-\u001f\u007f]/.test(label)) return true;
+  const lower = label.toLowerCase();
+  if (lower.startsWith('^smartlabel_') || lower.startsWith('category_')) return true;
+  return isSystemFolder({ path: label });
+}
+
+async function ensureGmailLabel(client: ImapFlow, trimmedLabel: string): Promise<void> {
+  if (isForbiddenLabelName(trimmedLabel)) {
+    throw new GmailRefused('refused');
+  }
+  if (typeof client.list !== 'function') return;
+  const boxes = await client.list();
+  const existing = boxes.find(
+    (b) => typeof b.path === 'string' && b.path.toLowerCase() === trimmedLabel.toLowerCase(),
+  );
+  if (existing) {
+    if (isSystemFolder({
+      path: existing.path,
+      ...(existing.specialUse ? { specialUse: existing.specialUse } : {}),
+      ...(existing.flags ? { flags: existing.flags } : {}),
+    })) {
+      throw new GmailRefused('refused');
+    }
+    return;
+  }
+  if (typeof client.mailboxCreate !== 'function') return;
+  try {
+    await client.mailboxCreate(trimmedLabel);
+  } catch (err) {
+    // Ignore benign races where another client created the label between LIST and CREATE.
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    const code = (err as { serverResponseCode?: string; code?: string } | null)?.serverResponseCode?.toLowerCase() ?? '';
+    if (code === 'alreadyexists' || msg.includes('already exists')) return;
+    throw err;
+  }
+}
+
 async function applyWith(
   client: ImapFlow,
   gmailId: string,
@@ -127,18 +191,89 @@ async function applyWith(
       case 'archive':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Inbox'], labels));
         break;
-      case 'label_add':
-        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [change.label], labels));
+      case 'label_add': {
+        const labelName = change.label.trim();
+        if (isForbiddenLabelName(labelName)) {
+          throw new GmailRefused('refused');
+        }
+        // Verify the message exists in All Mail BEFORE creating a label so missing/trashed mail
+        // never leaves an orphaned Gmail label behind.
+        const exists = await inFolder(client, allMail, gmailId, async (uid) => uid);
+        if (exists === undefined) {
+          done = undefined;
+          break;
+        }
+        await ensureGmailLabel(client, labelName);
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, [labelName], labels));
         break;
-      case 'label_remove':
-        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [change.label], labels));
+      }
+      case 'label_remove': {
+        const labelName = change.label.trim();
+        if (!labelName) {
+          throw new GmailRefused('refused');
+        }
+        done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, [labelName], labels));
         break;
+      }
       case 'mark_read':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsAdd(uid, ['\\Seen'], opts));
         break;
       case 'mark_unread':
         done = await inFolder(client, allMail, gmailId, (uid) => client.messageFlagsRemove(uid, ['\\Seen'], opts));
         break;
+      case 'compound': {
+        const labelName = change.addLabel?.trim() ?? '';
+        const hasLabel = labelName.length > 0;
+        const hasRead = Boolean(change.markRead);
+        const hasArchive = Boolean(change.archive);
+        if (!hasLabel && !hasRead && !hasArchive) {
+          throw new GmailRefused('refused');
+        }
+        if (hasLabel && isForbiddenLabelName(labelName)) {
+          throw new GmailRefused('refused');
+        }
+        if (hasLabel) {
+          // Verify the message exists in All Mail BEFORE creating a missing label.
+          const exists = await inFolder(client, allMail, gmailId, async (uid) => uid);
+          if (exists === undefined) {
+            done = undefined;
+            break;
+          }
+          await ensureGmailLabel(client, labelName);
+        }
+        const completedSteps: CompoundStep[] = [];
+        try {
+          done = await inFolder(client, allMail, gmailId, async (uid) => {
+            if (hasLabel) {
+              const added = await client.messageFlagsAdd(uid, [labelName], labels);
+              if (added === false) return false;
+              completedSteps.push('label_add');
+            }
+            if (hasRead) {
+              const marked = await client.messageFlagsAdd(uid, ['\\Seen'], opts);
+              if (marked === false) return false;
+              completedSteps.push('mark_read');
+            }
+            if (hasArchive) {
+              const archived = await client.messageFlagsRemove(uid, ['\\Inbox'], labels);
+              if (archived === false) return false;
+              completedSteps.push('archive');
+            }
+            return true;
+          });
+        } catch (err) {
+          if (err instanceof GmailRefused) {
+            throw new GmailRefused(err.code, completedSteps.length > 0 ? completedSteps : err.completedSteps);
+          }
+          const code = (err as { code?: string }).code;
+          const kind = code === 'NoConnection' || code === 'ETIMEDOUT' || code === 'ECONNRESET' ? 'unreachable' : 'refused';
+          throw new GmailRefused(kind, completedSteps);
+        }
+        if (done === false) {
+          throw new GmailRefused('refused', completedSteps);
+        }
+        break;
+      }
       case 'trash':
         done = await inFolder(client, allMail, gmailId, async (uid) => !!(await client.messageMove(uid, trash, opts)));
         if (done === undefined) {

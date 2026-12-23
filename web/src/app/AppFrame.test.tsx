@@ -5,6 +5,7 @@ import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
 import { ApiProvider, useApi } from './ApiContext'
 import { AppFrame } from './AppFrame'
+import { navigate, workspacePath } from './router'
 
 async function renderAt(path: string, prepare?: (api: StandInApi) => Promise<void>) {
   window.history.replaceState({}, '', path)
@@ -28,35 +29,43 @@ describe('AppFrame', () => {
     expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
   })
 
-  it('sidebar lists the round 89 places in order', async () => {
+  it('sidebar lists the V2-07 primary places in order', async () => {
     await renderAt('/today')
     const nav = screen.getByRole('navigation', { name: 'Places' })
     const ordered = Array.from(nav.querySelectorAll('a, button')).map((el) => el.getAttribute('aria-label') ?? el.textContent)
-    expect(ordered).toEqual(['Inbox', 'Today', 'Outbox', 'Life map', 'Search'])
+    expect(ordered).toEqual(['Today', 'Inbox', 'MyBox', 'Outbox'])
     expect(within(nav).getByRole('link', { name: 'Today' }).getAttribute('aria-current')).toBe('page')
   })
 
-  it('sidebar links to each first-release placeholder, and to the Inbox (E2)', async () => {
+  it('sidebar groups Devices, Rules, Study, and Audit under Settings utility and keeps legacy routes working', async () => {
     await renderAt('/today')
-    const nav = screen.getByRole('navigation', { name: 'First release' })
+    const nav = screen.getByRole('navigation', { name: 'Settings links' })
     const links = within(nav).getAllByRole('link').map((el) => [el.getAttribute('aria-label'), el.getAttribute('href')])
-    expect(links).toEqual([['Approvals', '/approvals'], ['Clean-up', '/cleanup'], ['Rules', '/rules'], ['First-run setup', '/setup']])
+    expect(links).toEqual([
+      ['Devices', '/devices'],
+      ['Rules', '/rules'],
+      ['Study', '/study'],
+      ['Audit', '/audit'],
+    ])
     fireEvent.click(within(nav).getByRole('link', { name: 'Rules' }))
     expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy()
-    expect(screen.getByRole('link', { name: 'Inbox' }).getAttribute('href')).toBe('/inbox')
+    expect(screen.getByRole('navigation', { name: 'Places' }).querySelector('a[href="/inbox"]')).toBeTruthy()
   })
 
-  it('disabled entries do not navigate', async () => {
+  it('workspaces group lists V2-07 defaults and navigates to /workspaces/:tag', async () => {
     await renderAt('/today')
-    const lifeMap = screen.getByRole('button', { name: 'Life map' })
-    expect(lifeMap.getAttribute('aria-disabled')).toBe('true')
-    fireEvent.click(lifeMap)
-    expect(window.location.pathname).toBe('/today')
+    const wsNav = screen.getByRole('navigation', { name: 'Workspace links' })
+    for (const ws of ['Clinic', 'Home & Bills', 'Education', 'Personal']) {
+      expect(within(wsNav).getByRole('link', { name: ws })).toBeTruthy()
+    }
+    fireEvent.click(within(wsNav).getByRole('link', { name: 'Home & Bills' }))
+    expect(window.location.pathname).toBe('/workspaces/Home%20%26%20Bills')
+    expect(await screen.findByRole('heading', { name: 'Home & Bills' })).toBeTruthy()
   })
 
   it('Outbox link navigates', async () => {
     await renderAt('/today')
-    fireEvent.click(screen.getByRole('link', { name: 'Outbox' }))
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Places' })).getByRole('link', { name: 'Outbox' }))
     expect(window.location.pathname).toBe('/outbox')
     expect(await screen.findByRole('heading', { name: 'Outbox' })).toBeTruthy()
   })
@@ -272,3 +281,418 @@ describe('AppFrame, reads refresh after writes', () => {
     expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
   })
 })
+
+describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', () => {
+  it('opens CommandPalette via Ctrl+K, navigates with keyboard, and closes on Escape', async () => {
+    await renderAt('/today')
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+    const dialog = await screen.findByRole('dialog', { name: 'Search NamBox' })
+    const input = within(dialog).getByRole('combobox')
+    fireEvent.change(input, { target: { value: 'Promotions' } })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    fireEvent.keyDown(input, { key: 'ArrowUp' })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    expect(window.location.pathname).toBe('/inbox')
+    expect(window.location.search).toBe('?tab=promotions')
+    expect(screen.queryByRole('dialog', { name: 'Search NamBox' })).toBeNull()
+
+    // Reopen with Meta+K and close with Escape.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true })
+    expect(await screen.findByRole('dialog', { name: 'Search NamBox' })).toBeTruthy()
+    fireEvent.keyDown(within(screen.getByRole('dialog', { name: 'Search NamBox' })).getByRole('combobox'), { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Search NamBox' })).toBeNull()
+  })
+
+  it('renders Primary | Promotions | Bin | Spam tabs with read-only banners and label pills on /inbox', async () => {
+    await renderAt('/inbox')
+    const tablist = await screen.findByRole('tablist', { name: 'Mail tabs' })
+    expect(within(tablist).getAllByRole('tab').map((t) => t.textContent)).toEqual([
+      'Primary',
+      'Promotions',
+      'BinRead-only',
+      'SpamRead-only',
+    ])
+
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Bin/i }))
+    expect(await screen.findByTestId('mail-readonly-banner')).toBeTruthy()
+    expect(screen.getByTestId('mail-readonly-banner').textContent).toContain('Restore to Inbox')
+
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Spam/i }))
+    expect(screen.getByTestId('mail-readonly-banner').textContent).toContain('Not Spam')
+
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Primary/i }))
+    expect(screen.queryByTestId('mail-readonly-banner')).toBeNull()
+
+    const labelsGroup = await screen.findByRole('group', { name: 'Gmail labels' })
+    fireEvent.click(within(labelsGroup).getByRole('button', { name: 'Company' }))
+    expect(window.location.search).toContain('label=Company')
+  })
+
+  it('renders Last pulled status chip and triggers manual sync on Refresh', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const syncSpy = vi.spyOn(api, 'syncMail')
+    const fiveMinAgo = new Date(Date.now() - 5 * 60_000 - 10_000).toISOString()
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({
+              lastPulledAt: fiveMinAgo,
+              syncing: false,
+              lastError: null,
+            }),
+            listLabels: async () => ['Clinic'],
+          }}
+        />
+      </ApiProvider>,
+    )
+    const chip = await screen.findByTestId('last-pulled-chip')
+    expect(chip.textContent).toContain('Last pulled: 5m ago')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(/Last pulled:\s*Just now/i)).toBeTruthy()
+  })
+
+  it('opens non-mutating + New dialog and closes on Escape', async () => {
+    await renderAt('/today')
+    fireEvent.click(screen.getByRole('button', { name: 'New item' }))
+    const dialog = await screen.findByRole('dialog', { name: 'New item' })
+    expect(dialog.textContent).toContain('Nothing is sent or changed in Gmail without your approval.')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'New item' })).toBeNull()
+  })
+
+  it('routes legacy /devices, /study, /audit, and /mybox cleanly and adopts SwrCache wipe on logout/401/erase', async () => {
+    await renderAt('/mybox')
+    expect(await screen.findByRole('heading', { name: 'MyBox' })).toBeTruthy()
+    await screen.findByText('[YOUR NAME]')
+
+    window.history.replaceState({}, '', '/audit')
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')))
+    expect(await screen.findByRole('heading', { name: 'Audit' })).toBeTruthy()
+
+    window.history.replaceState({}, '', '/study')
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')))
+    expect(await screen.findByRole('heading', { name: 'Study' })).toBeTruthy()
+
+    window.history.replaceState({}, '', '/devices')
+    act(() => window.dispatchEvent(new PopStateEvent('popstate')))
+    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy()
+
+    // record-erased wipes cache and reloads fresh data.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:record-erased'))
+    })
+    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+
+    // logout and 401 wipe cached shell state immediately without repopulating.
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+    })
+    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+  })
+
+  it('fires zero pre-login registry/labels/sync-status fetches when requireAuth is true, then loads post-login', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const getRegistrySpy = vi.spyOn(api, 'getRegistry')
+    const getSyncStatus = vi.fn(async () => ({
+      lastPulledAt: new Date(Date.now() - 60_000).toISOString(),
+      syncing: false,
+      lastError: null,
+    }))
+    const listLabels = vi.fn(async () => ['Clinic'])
+    const unauthFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ authenticated: false, has_passkeys: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    const { unmount } = render(
+      <ApiProvider api={api}>
+        <AppFrame
+          requireAuth
+          authFetchImpl={unauthFetch}
+          mailV2Api={{ getSyncStatus, listLabels }}
+        />
+      </ApiProvider>,
+    )
+    expect(await screen.findByRole('button', { name: /sign in with passkey/i })).toBeTruthy()
+    expect(getRegistrySpy).not.toHaveBeenCalled()
+    expect(listLabels).not.toHaveBeenCalled()
+    expect(getSyncStatus).not.toHaveBeenCalled()
+    unmount()
+
+    const authedFetch = vi.fn<typeof fetch>(async () =>
+      new Response(JSON.stringify({ authenticated: true, has_passkeys: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          requireAuth
+          authFetchImpl={authedFetch}
+          mailV2Api={{ getSyncStatus, listLabels }}
+        />
+      </ApiProvider>,
+    )
+    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+    expect(getRegistrySpy).toHaveBeenCalledTimes(1)
+    expect(listLabels).toHaveBeenCalledTimes(1)
+    expect(getSyncStatus).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not refetch mail labels on unrelated writes (prevents IMAP connection storms)', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const listLabels = vi.fn(async () => ['Clinic', 'Receipts'])
+
+    function TriggerWrite() {
+      const ctxApi = useApi()
+      return (
+        <button type="button" onClick={() => void ctxApi.setKillSwitch(true, 'gb3-write-label-check')}>
+          Toggle kill switch
+        </button>
+      )
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: null }),
+            listLabels,
+          }}
+        />
+        <TriggerWrite />
+      </ApiProvider>,
+    )
+    await screen.findByText('[YOUR NAME]')
+    expect(listLabels).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Toggle kill switch' }))
+    expect(await screen.findByTestId('kill-switch-on')).toBeTruthy()
+    // Unrelated write invalidated SwrCache, wait — ensure ignoreWrites prevents refetch when cached.
+    expect(listLabels).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes renamed workspace links by opt.key while displaying opt.label so tagged mail still appears', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origGetRegistry = api.getRegistry.bind(api)
+    api.getRegistry = async () => {
+      const reg = await origGetRegistry()
+      return {
+        ...reg,
+        facets: reg.facets.map((f) =>
+          f.key === 'workspace_tags'
+            ? {
+              ...f,
+              options: (f.options ?? []).map((o) =>
+                o.key === 'Company' ? { ...o, label: 'Acme Corp' } : o,
+              ),
+            }
+            : f,
+        ),
+      }
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+    const wsNav = await screen.findByRole('navigation', { name: 'Workspace links' })
+    const renamedLink = await within(wsNav).findByRole('link', { name: 'Acme Corp' })
+    expect(renamedLink.getAttribute('href')).toBe('/workspaces/Company')
+    fireEvent.click(renamedLink)
+    expect(window.location.pathname).toBe('/workspaces/Company')
+    expect(await screen.findByRole('heading', { name: 'Acme Corp' })).toBeTruthy()
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+  })
+
+  it('searches paginated records beyond row 30 in CommandPalette and ignores Enter when focus is outside the input', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const makeMail = (n: number) => ({
+      ...sample,
+      id: `0190e000-0000-7000-8000-${String(n).padStart(12, '0')}`,
+      current: {
+        ...sample.current,
+        fields: {
+          title: `Paginated synthetic mail #${n}`,
+          sender: `sender${n}@example.test`,
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    })
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail')) {
+        if (!q.cursor) {
+          return {
+            rows: Array.from({ length: 30 }, (_, i) => makeMail(i + 1)),
+            next_cursor: 'page-2',
+          }
+        }
+        return {
+          rows: Array.from({ length: 5 }, (_, i) => makeMail(31 + i)),
+          next_cursor: null,
+        }
+      }
+      return origQuery(q)
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open search' }))
+    const input = await screen.findByRole('combobox', { name: 'Search screens, workspaces, labels, and records' })
+    fireEvent.change(input, { target: { value: '#35' } })
+    expect(await screen.findByText('Paginated synthetic mail #35')).toBeTruthy()
+
+    // Pressing Enter while focused on the Close button must NOT select/navigate to the active search result.
+    const closeBtn = screen.getByRole('button', { name: 'Close search' })
+    closeBtn.focus()
+    fireEvent.keyDown(closeBtn, { key: 'Enter', bubbles: true })
+    expect(window.location.pathname).toBe('/today')
+  })
+
+  it('navigates dot-only workspace keys without URL normalization and renders matching heading', async () => {
+    expect(workspacePath('.')).toBe('/workspaces?tag=.')
+    expect(workspacePath('..')).toBe('/workspaces?tag=..')
+    await renderAt(workspacePath('.'))
+    expect(window.location.pathname).toBe('/workspaces')
+    expect(window.location.search).toBe('?tag=.')
+    expect(await screen.findByRole('heading', { name: '.' })).toBeTruthy()
+
+    act(() => navigate(workspacePath('..')))
+    expect(window.location.pathname).toBe('/workspaces')
+    expect(window.location.search).toBe('?tag=..')
+    expect(await screen.findByRole('heading', { name: '..' })).toBeTruthy()
+  })
+
+  it('clears local syncError when server lastPulledAt advances even if client clock is +5 min ahead', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const serverStart = new Date(Date.now() - 5 * 60_000).toISOString()
+    const serverNext = new Date(Date.now() - 4 * 60_000).toISOString()
+    let remoteLastPulled = serverStart
+    const getSyncStatus = vi.fn(async () => ({
+      lastPulledAt: remoteLastPulled,
+      syncing: false,
+      lastError: null,
+    }))
+    const syncSpy = vi.spyOn(api, 'syncMail').mockRejectedValueOnce(new Error('partial fail'))
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus,
+            listLabels: async () => ['Clinic'],
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    const chip = await screen.findByTestId('last-pulled-chip')
+    expect(chip.textContent).not.toContain('· error')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(/· error/)).toBeTruthy()
+
+    // Server advances its timestamp (still behind client's Date.now() by ~4 minutes).
+    remoteLastPulled = serverNext
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:record-erased'))
+    })
+    await screen.findByTestId('last-pulled-chip')
+    await vi.waitFor(() => {
+      expect(screen.getByTestId('last-pulled-chip').textContent).not.toContain('· error')
+    })
+  })
+
+  it('supports arrow/Home/End keyboard navigation in MailTabsBar linked to Inbox tabpanel', async () => {
+    await renderAt('/inbox')
+    const primaryTab = await screen.findByRole('tab', { name: 'Primary' })
+    expect(primaryTab.getAttribute('aria-controls')).toBe('nambox-inbox-tabpanel')
+    const panel = await screen.findByRole('tabpanel')
+    expect(panel.getAttribute('id')).toBe('nambox-inbox-tabpanel')
+
+    primaryTab.focus()
+    fireEvent.keyDown(primaryTab, { key: 'ArrowRight' })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('promotions')
+
+    const endTab = await screen.findByRole('tab', { name: 'Promotions' })
+    fireEvent.keyDown(endTab, { key: 'End' })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBe('spam')
+
+    const spamTab = await screen.findByRole('tab', { name: /Spam/i })
+    fireEvent.keyDown(spamTab, { key: 'Home' })
+    expect(new URLSearchParams(window.location.search).get('tab')).toBeNull()
+  })
+
+  it('shows error state with Retry on MyBox load failure and refreshes labels on manual Refresh', async () => {
+    window.history.replaceState({}, '', '/mybox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    let failOnce = true
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail') && failOnce) {
+        failOnce = false
+        throw new Error('temporary network error')
+      }
+      return origQuery(q)
+    }
+    const listLabels = vi.fn(async () => ['Clinic'])
+    const syncSpy = vi.spyOn(api, 'syncMail').mockResolvedValue({
+      imported: 0,
+      already_had: 0,
+      held: 0,
+      failed: 0,
+      changed: 0,
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: null }),
+            listLabels,
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Could not load mail.')
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+    expect(listLabels).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))
+    await act(async () => Promise.resolve())
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(listLabels.mock.calls.length).toBeGreaterThanOrEqual(2)
+  })
+})
+

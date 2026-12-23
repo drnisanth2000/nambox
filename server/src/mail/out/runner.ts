@@ -500,8 +500,8 @@ function draftOf(a: ActionRow): DraftMessage {
 function changeOf(a: ActionRow): GmailChange {
   switch (a.action_type as ChangeType) {
     case 'mail.archive': return { kind: 'archive' };
-    case 'mail.label_add': return { kind: 'label_add', label: String(a.params.label) };
-    case 'mail.label_remove': return { kind: 'label_remove', label: String(a.params.label) };
+    case 'mail.label_add': return { kind: 'label_add', label: String(a.params.label).trim() };
+    case 'mail.label_remove': return { kind: 'label_remove', label: String(a.params.label).trim() };
     case 'mail.mark_read': return { kind: 'mark_read' };
     case 'mail.mark_unread': return { kind: 'mark_unread' };
     case 'mail.trash': return { kind: 'trash' };
@@ -521,8 +521,8 @@ function after(a: ActionRow, mail: MailRow): VersionContent {
     case 'mail.trash': state.location = 'trash'; break;
     case 'mail.mark_read': state.read = true; break;
     case 'mail.mark_unread': state.read = false; break;
-    case 'mail.label_add': labels.add(String(a.params.label)); break;
-    case 'mail.label_remove': labels.delete(String(a.params.label)); break;
+    case 'mail.label_add': labels.add(String(a.params.label).trim()); break;
+    case 'mail.label_remove': labels.delete(String(a.params.label).trim()); break;
     case 'mail.delete_forever': {
       // A tombstone: the record stays, so the mail is never imported again, but its content goes.
       const ref = fields.gmail as { message_key?: string } | undefined;

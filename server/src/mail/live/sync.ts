@@ -9,8 +9,10 @@ import type { Sql, TransactionSql } from 'postgres';
 import type { Json } from '../../db/canonical.js';
 import { changeRecord, RecordConflict, type VersionContent } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
-import type { MailClient, ObservedMail } from '../in/client.js';
-import { stateOf, type GmailState, type MailLocation } from '../in/import.js';
+import { classifyFolderKind, type GmailCategory, type GmailFolderKind, type MailClient, type ObservedMail } from '../in/client.js';
+import { backfillMissingRecipients, stateOf, type BackfillRecipientsReport, type GmailState, type MailLocation } from '../in/import.js';
+
+export { backfillMissingRecipients, type BackfillRecipientsReport };
 
 /** NamBox's own Gmail writes still on their way back (B6 supplies the real one). */
 export interface OwnWrites {
@@ -51,8 +53,10 @@ interface GmailRef {
   message_key: string;
   gmail_id: string | null;
   folder: string;
+  folder_kind?: GmailFolderKind;
   uid: number;
   uid_validity: string;
+  category?: GmailCategory;
 }
 
 const IMPORTER = { id: null, kind: 'system' } as const;
@@ -93,8 +97,26 @@ export class GmailSync {
       let nextRef = ref;
       if (now) {
         state = stateOf(now, 'in_folder', held);
-        if (now.uid !== ref.uid || ref.uid_validity !== uidValidity || (now.gmailId && ref.gmail_id !== now.gmailId)) {
-          nextRef = { ...ref, gmail_id: now.gmailId ?? ref.gmail_id, uid: now.uid, uid_validity: uidValidity };
+        const categoryChanged = !held && Boolean(now.category) && ref.category !== now.category;
+        const expectedFolderKind = classifyFolderKind(this.folder);
+        const folderKindRestored = !held
+          && (ref.folder_kind === 'bin' || ref.folder_kind === 'spam')
+          && expectedFolderKind !== ref.folder_kind;
+        if (
+          now.uid !== ref.uid
+          || ref.uid_validity !== uidValidity
+          || (now.gmailId && ref.gmail_id !== now.gmailId)
+          || categoryChanged
+          || folderKindRestored
+        ) {
+          nextRef = {
+            ...ref,
+            gmail_id: now.gmailId ?? ref.gmail_id,
+            uid: now.uid,
+            uid_validity: uidValidity,
+            ...(categoryChanged && now.category ? { category: now.category } : {}),
+            ...(folderKindRestored ? { folder_kind: expectedFolderKind } : {}),
+          };
         }
       } else {
         // Without a gmail_id we cannot tell a UIDVALIDITY renumber from a deletion; avoid falsely marking gone.
@@ -104,6 +126,11 @@ export class GmailSync {
         const location: MailLocation = ref.gmail_id ? await this.o.client.locate(ref.gmail_id) : 'gone';
         state = { ...(before ?? { read: false, starred: false }), location };
         if (held) delete state.labels;
+        if (!held && location === 'trash' && ref.folder_kind !== 'bin') {
+          nextRef = { ...ref, folder_kind: 'bin' };
+        } else if (!held && location === 'archived' && (ref.folder_kind === 'bin' || ref.folder_kind === 'spam')) {
+          nextRef = { ...ref, folder_kind: 'all_mail' };
+        }
       }
 
       if (before && sameState(before, state) && nextRef === ref) continue;

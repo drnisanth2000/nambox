@@ -45,7 +45,7 @@ frozen. Decisions, brainstorming, specs and plans are written here.
 | `mac/` | Unsigned Apple-silicon Electron shell (`cfHeaders.js`, `folderPicker.js`, `main-preload.cjs`), first-run pairing modal, and local helper runtime (`mac/src/helper/`) |
 | `presidio/` | Python 3.12 Presidio analyzer + Indian ID recognizers (no anonymizer; replacement lives in `server/src/ai/encode/`) |
 | `deploy/` | Production Arm64 Dockerfile, `compose.yml`, isolated staging stack (`compose.staging.yml`), Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |
-| `.agents/agents/nambox-adversarial-reviewer/` | NamBox-specific v2 3-Pass + Reflexion adversarial reviewer agent definition |
+| `.agents/agents/nambox-adversarial-reviewer/` | NamBox-specific v3 4-Pass (State-Machine, Wiring/Contracts, Security/Probing, Reflexion/UI) adversarial reviewer agent definition |
 | `STATUS.md` | Standing telemetry authorization, retention, and study governance rules |
 | `docs/product-notes-brief.md` | The live brief: philosophy, decision register (§4), open questions (§5), week-zero specs (§11), screens (§12), updates log |
 | `docs/product-notes-history.md` | Rounds 1–43, frozen. Read only for background |
@@ -152,7 +152,7 @@ resolve it yourself.
    wave-end check** on `main` (delivered in the morning briefing before any
    production deploy). Follow the review routine in `docs/cloud-development.md`
    (234).
-5. **Always** run the v2 3-Pass + Reflexion adversarial review
+5. **Always** run the v3 4-Pass adversarial review
    (`.agents/agents/nambox-adversarial-reviewer/agent.md`, plus `AGENTS.md`'s
    `Rules` 1–7 and `Review guidelines` 1–7 below) alongside free reviewers
    (Codex, Gemini, Qodo) on **every** pull request — including tiny docs-only
@@ -197,7 +197,7 @@ resolve it yourself.
    (not code, APIs, DB, logs, or brief dates, which keep ISO-8601/UTC), report
    timestamps in **12-hour AM/PM IST first** with UTC in parentheses (e.g.
    `4:15 PM IST (10:45 AM UTC)`). Periodically run the `full-project-sync`
-   skill from `drnisanth2000/drnambison-skills` pinned at `749c052` (not yet
+   skill from `drnisanth2000/drnambison-skills` pinned at `f25170e` (not yet
    vendored in `.claude/skills/`; do not execute unpinned upstream revisions —
    `full` every 5 merges or weekly, `audit` at wave gates) to keep docs
    reconciled with the code.

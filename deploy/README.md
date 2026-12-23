@@ -171,12 +171,20 @@ NAMBOX_CF_ACCESS_CLIENT_SECRET=<cf-service-token-client-secret-from-step-4c>
 NAMBOX_GMAIL_ADDRESS=<owner-gmail-address>
 NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
 NAMBOX_STUDY_START=<study-start-iso-utc>
+# Optional AI & filing integrations (omit to keep disabled):
+# NAMBOX_INBOUND_MAIL_SYNC=true
+# NAMBOX_OPENROUTER_MODEL=<pinned-openrouter-generative-model>
+# NAMBOX_DECISION_MODEL=<pinned-zdr-decision-model, e.g. openai/gpt-4o-mini-2024-07-18>
+# NAMBOX_GDRIVE_CLIENT_ID=<google-oauth-client-id-for-drive.file-scope>
+# NAMBOX_GDRIVE_REDIRECT_URI=https://nambox.<your-domain>/api/v1/filing/drive/callback
 ```
 
 > - `NAMBOX_BOOTSTRAP_TOKEN` gates first-time passkey enrollment; remove it from `.env` once your passkey is registered.
 > - `NAMBOX_CF_ACCESS_CLIENT_ID` and `NAMBOX_CF_ACCESS_CLIENT_SECRET` (must be set together) enforce defense-in-depth service-token verification on `/api/v1/helper/*` inside the server in addition to Cloudflare's edge.
-> - `NAMBOX_STUDY_START` (operator-supplied ISO-8601 UTC timestamp, e.g., `YYYY-MM-DDT00:00:00Z`) anchors the 6-month side-by-side study window — set it to your actual study start date and keep it unchanged across container restarts (or omit it to default to container startup time).
+> - `NAMBOX_STUDY_START` (operator-supplied ISO-8601 UTC timestamp, e.g., `YYYY-MM-DDT00:00:00Z`) anchors the 6-month side-by-side / 3-way study window — set it to your actual study start date and keep it unchanged across container restarts (or omit it to default to container startup time).
 > - `NAMBOX_GMAIL_ADDRESS` enables the background Gmail worker (`MailWorker`) and on-demand attachment streaming for approved `pdf.file` helper jobs. Leaving it unset disables outbound Gmail execution while keeping the web app usable.
+> - `NAMBOX_DECISION_MODEL` (optional) configures the explicitly pinned ZDR Decision Model version (`V2-15`); an invalid/unpinned value logs a warning and disables only the Decision Model tier without aborting server startup.
+> - `NAMBOX_GDRIVE_CLIENT_ID` and `NAMBOX_GDRIVE_REDIRECT_URI` (optional) enable Google Drive OAuth PKCE (`drive.file` scope only) for unified `GDrive | Mac | Both` filing (`V2-08`); leaving them unset keeps Drive filing cleanly disconnected.
 > - Before approved Gmail actions can run on a fresh install, once `nambox` is running (`docker compose -f deploy/compose.yml up -d`), save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
 >
 > ```bash

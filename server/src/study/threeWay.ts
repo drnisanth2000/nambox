@@ -395,6 +395,63 @@ export class ThreeWayStudyService {
   }
 
   /**
+   * Pre-dispatch study budget admission check (V2-04): verifies the study window,
+   * the owner's monthly study decline flag, the per-mail 2-hosted-call cap, and the
+   * separate $50/mo study spend ledger BEFORE any hosted call is sent.
+   */
+  async checkHostedCallAdmission(input: {
+    arrivedAt: Date;
+    estimatedCostMicros: number;
+    hostedCallsAlreadyUsed?: number;
+  }): Promise<{ allowed: true; remainingMicros: number } | { allowed: false; status: 'paused' | 'declined'; reason: ThreeWayDeviationReason }> {
+    if (!(input.arrivedAt instanceof Date) || Number.isNaN(input.arrivedAt.getTime())) {
+      throw new ApiError(422, 'invalid_params', 'arrivedAt must be a valid Date');
+    }
+    const alreadyUsed = input.hostedCallsAlreadyUsed ?? 0;
+    if (alreadyUsed >= MAX_HOSTED_STUDY_CALLS_PER_MAIL) {
+      return { allowed: false, status: 'paused', reason: 'budget_paused' };
+    }
+    const estCost = Math.max(0, Math.floor(input.estimatedCostMicros));
+    const arrivedMonth = `${input.arrivedAt.getUTCFullYear()}-${String(input.arrivedAt.getUTCMonth() + 1).padStart(2, '0')}`;
+
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:study`}, 0))`;
+      const [countRow] = await tx<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM records WHERE kind = ${STUDY_ENTRY_KIND}`;
+      if (!this.isWindowOpen(input.arrivedAt, countRow?.n ?? 0)) {
+        return { allowed: false as const, status: 'paused' as const, reason: 'study_window_ended' as const };
+      }
+      const [budgetRow] = await tx<{ declined: string | null }[]>`
+        SELECT v.fields->'study'->>'declined_until_month' AS declined
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.kind = 'ai_budget_state'
+        LIMIT 1`;
+      if (budgetRow?.declined === arrivedMonth) {
+        return { allowed: false as const, status: 'declined' as const, reason: 'budget_declined' as const };
+      }
+      const monthRows = await tx<{ fields: ThreeWayEntryFields }[]>`
+        SELECT v.fields
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.kind = ${STUDY_ENTRY_KIND}
+          AND v.fields->>'study_mode' = 'three_way'
+          AND left(v.fields->>'arrived_at', 7) = ${arrivedMonth}`;
+      let monthSpentMicros = 0;
+      for (const mr of monthRows) {
+        for (const k of ['decision_model', 'generative_llm'] as const) {
+          const c = mr.fields.engines?.[k]?.cost_micros;
+          if (typeof c === 'number' && Number.isFinite(c) && c > 0) monthSpentMicros += Math.floor(c);
+        }
+      }
+      if (monthSpentMicros + estCost > this.monthlyStudyCapMicros) {
+        return { allowed: false as const, status: 'paused' as const, reason: 'budget_paused' as const };
+      }
+      return { allowed: true as const, remainingMicros: this.monthlyStudyCapMicros - monthSpentMicros };
+    });
+  }
+
+  /**
    * Enrolls a non-PHI mail into the 3-way blinded study with CSPRNG Option A/B/C permutation
    * and 1-in-10 `blind_all` holdout. Excludes `phi === true` with zero records and zero telemetry.
    */
@@ -419,7 +476,6 @@ export class ThreeWayStudyService {
       return excludedCard(input.mailId);
     }
 
-    const arrivedMonth = `${input.arrivedAt.getUTCFullYear()}-${String(input.arrivedAt.getUTCMonth() + 1).padStart(2, '0')}`;
     const nowIso = this.now().toISOString();
 
     const result = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
@@ -435,31 +491,6 @@ export class ThreeWayStudyService {
         return { card: excludedCard(input.mailId), created: false as const, deviations: [] as ThreeWayDeviationRecord[] };
       }
 
-      // Compute separate monthly study spend ledger (capped at $50/mo by default, V2-04) inside the advisory lock.
-      const monthRows = await tx<{ fields: ThreeWayEntryFields }[]>`
-        SELECT v.fields
-        FROM records r
-        JOIN record_versions v ON v.id = r.current_version_id
-        WHERE r.kind = ${STUDY_ENTRY_KIND}
-          AND v.fields->>'study_mode' = 'three_way'
-          AND left(v.fields->>'arrived_at', 7) = ${arrivedMonth}`;
-      let monthSpentMicros = 0;
-      for (const mr of monthRows) {
-        for (const k of ['decision_model', 'generative_llm'] as const) {
-          const c = mr.fields.engines?.[k]?.cost_micros;
-          if (typeof c === 'number' && Number.isFinite(c) && c > 0) monthSpentMicros += Math.floor(c);
-        }
-      }
-
-      // Read optional ai_budget_state declined flag (read-only, zero lock-order cycle).
-      const [budgetRow] = await tx<{ declined: string | null }[]>`
-        SELECT v.fields->'study'->>'declined_until_month' AS declined
-        FROM records r
-        JOIN record_versions v ON v.id = r.current_version_id
-        WHERE r.kind = 'ai_budget_state'
-        LIMIT 1`;
-      const studyDeclinedThisMonth = budgetRow?.declined === arrivedMonth;
-
       const normalizedEngines: Record<ThreeWayEngineKey, StoredEngineData> = {} as Record<ThreeWayEngineKey, StoredEngineData>;
       const deviations: ThreeWayDeviationRecord[] = [];
       let hostedCallsCount = 0;
@@ -468,40 +499,26 @@ export class ThreeWayStudyService {
         const eng = input.engines[key];
         const isHosted = key === 'decision_model' || key === 'generative_llm';
         const rawCostMicros = Math.max(0, Math.floor(eng.costMicros));
-        let effStatus: ThreeWayEngineStatus = eng.status;
-        let effDeviationReason: ThreeWayDeviationReason | null | undefined = eng.deviationReason;
-
-        if (isHosted && effStatus === 'completed') {
-          if (hostedCallsCount >= MAX_HOSTED_STUDY_CALLS_PER_MAIL) {
-            effStatus = 'paused';
-            effDeviationReason = 'budget_paused';
-          } else if (studyDeclinedThisMonth) {
-            effStatus = 'declined';
-            effDeviationReason = 'budget_declined';
-          } else if (monthSpentMicros + rawCostMicros > this.monthlyStudyCapMicros) {
-            effStatus = 'paused';
-            effDeviationReason = 'budget_paused';
-          } else {
-            hostedCallsCount += 1;
-            monthSpentMicros += rawCostMicros;
-          }
+        if (isHosted && (eng.status === 'completed' || rawCostMicros > 0)) {
+          hostedCallsCount += 1;
         }
 
-        const completedWithChoice = effStatus === 'completed' && eng.choice !== null;
+        const completedWithChoice = eng.status === 'completed' && eng.choice !== null;
         const choice = completedWithChoice ? validateAndNormalizeChoice(eng.choice) : null;
-        if (effStatus !== 'completed') {
+        if (eng.status !== 'completed') {
           deviations.push({
             engine: key,
-            status: effStatus,
-            reason: effDeviationReason ?? defaultDeviationReason(effStatus),
+            status: eng.status,
+            reason: eng.deviationReason ?? defaultDeviationReason(eng.status),
             recorded_at: nowIso,
           });
         }
         normalizedEngines[key] = {
-          status: effStatus,
+          status: eng.status,
           choice,
           latency_ms: Math.max(0, Math.round(eng.latencyMs * 100) / 100),
-          cost_micros: effStatus === 'completed' ? rawCostMicros : 0,
+          // Preserve supplied cost regardless of answer availability so charged errored calls remain accounted.
+          cost_micros: rawCostMicros,
           model: key === 'local_ml_rules'
             ? null
             : (eng.model ?? (key === 'decision_model' ? 'decision/pinned-v1' : 'generative/pinned-v1')),

@@ -557,7 +557,10 @@ export class SmartRouter {
               : dmRes.reason === 'leak_blocked' ? 'leak_blocked'
                 : 'error';
         const dmFailCostMicros =
-          dmRes.reason === 'malformed_answer' && typeof dmRes.costMicros === 'number' && Number.isFinite(dmRes.costMicros) && dmRes.costMicros >= 0
+          (dmRes.reason === 'malformed_answer' || dmRes.reason === 'transport_error')
+          && typeof dmRes.costMicros === 'number'
+          && Number.isFinite(dmRes.costMicros)
+          && dmRes.costMicros >= 0
             ? Math.floor(dmRes.costMicros)
             : 0;
         trace.push({

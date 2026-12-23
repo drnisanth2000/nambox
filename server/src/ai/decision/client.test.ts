@@ -490,10 +490,13 @@ describe('ai/decision: ZDR hosted Decision Model client (V2-03, V2-15)', () => {
       estimatedCostUsd: 0.0012,
     });
     expect(badRes.ok).toBe(false);
-    if (!badRes.ok && badRes.reason === 'malformed_answer') {
-      expect(badRes.promptTokens).toBe(150);
-      expect(badRes.completionTokens).toBe(18);
-      expect(badRes.costMicros).toBe(1200);
+    if (!badRes.ok) {
+      expect(badRes.reason).toBe('malformed_answer');
+      if (badRes.reason === 'malformed_answer') {
+        expect(badRes.promptTokens).toBe(150);
+        expect(badRes.completionTokens).toBe(18);
+        expect(badRes.costMicros).toBe(1200);
+      }
     }
   });
 });

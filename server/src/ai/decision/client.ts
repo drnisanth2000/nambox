@@ -196,7 +196,13 @@ export type DecisionClassifyResult =
       completionTokens?: number;
       costMicros?: number;
     }
-  | { ok: false; reason: 'transport_error'; detail: string; latencyMs: number };
+  | {
+      ok: false;
+      reason: 'transport_error';
+      detail: string;
+      latencyMs: number;
+      costMicros?: number;
+    };
 
 export interface DecisionModelClientOptions {
   pinnedModel: string;
@@ -490,6 +496,7 @@ export class DecisionModelClient {
         reason: 'transport_error',
         detail: err instanceof Error ? err.name : 'TransportError',
         latencyMs: elapsed(),
+        ...(this.o.budgets ? { costMicros } : {}),
       };
     }
 

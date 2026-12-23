@@ -333,23 +333,41 @@ describe('study: 3-Way Blind Shadow Study (V2-04, V2-15, STATUS.md)', () => {
     });
     expect(callbackCalls).toBe(0);
 
-    // Second mail exceeds monthly cap (800 + 500 > 1000): generative_llm paused -> callback fires once, throwing callback does NOT fail enroll.
+    // Pre-dispatch checkHostedCallAdmission blocks excess spend BEFORE dispatch (800 + 500 > 1000).
+    const admitGen = await svc.checkHostedCallAdmission({
+      arrivedAt: new Date('2027-01-08T10:00:00Z'),
+      estimatedCostMicros: 500,
+      hostedCallsAlreadyUsed: 0,
+    });
+    expect(admitGen).toEqual({ allowed: false, status: 'paused', reason: 'budget_paused' });
+
+    const admitDm = await svc.checkHostedCallAdmission({
+      arrivedAt: new Date('2027-01-08T10:00:00Z'),
+      estimatedCostMicros: 150,
+      hostedCallsAlreadyUsed: 0,
+    });
+    expect(admitDm).toEqual({ allowed: true, remainingMicros: 200 });
+
+    // Enrolling paused generative + completed decision + errored cost preserves all supplied costs and fires callback once without failing.
     const cap2 = await svc.enrollThreeWayMail({
       mailId: 'tw-cap-2',
       phi: false,
       arrivedAt: new Date('2027-01-08T10:00:00Z'),
       engines: {
-        generative_llm: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 100, costMicros: 500 },
-        decision_model: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 50, costMicros: 150 },
+        generative_llm: { status: 'paused', choice: null, latencyMs: 0, costMicros: 0, deviationReason: 'budget_paused' },
+        decision_model: { status: 'error', choice: null, latencyMs: 50, costMicros: 150 },
         local_ml_rules: { status: 'completed', choice: { tags: ['Company'], action: 'keep' }, latencyMs: 0.2, costMicros: 0 },
       },
     });
     expect(cap2.in_study).toBe(true);
-    expect(callbackCalls).toBe(1);
+    expect(callbackCalls).toBe(2);
 
     const decided2 = await svc.decideThreeWayMail('tw-cap-2', { tags: ['Company'], action: 'keep' }, 'tw-cap-2-key');
     expect(decided2.outcomes?.generative_llm_matched).toBeNull();
-    expect(decided2.outcomes?.decision_model_matched).toBe(true);
+    expect(decided2.outcomes?.decision_model_matched).toBeNull();
     expect(decided2.protocol_deviations.some((d) => d.engine === 'generative_llm' && d.reason === 'budget_paused')).toBe(true);
+    const scorecard = await svc.getStudyScorecard();
+    // 600 + 200 (tw-cap-1) + 150 (charged error on tw-cap-2) = 950 micros preserved in scorecard.
+    expect(scorecard.total_cost_micros).toBe(950);
   });
 });

@@ -59,11 +59,13 @@ export function Study({
   const [retryNonce, setRetryNonce] = useState(0)
   const [busy, setBusy] = useState(false)
   const [decideError, setDecideError] = useState<string | null>(null)
-  const pendingKey = useRef<{ sig: string; key: string; mailId: string } | null>(null)
+  const pendingKeysRef = useRef<Map<string, { sig: string; key: string }>>(new Map())
   const mountedRef = useRef(true)
   const activeMailIdRef = useRef(mailId)
   activeMailIdRef.current = mailId
   const genRef = useRef({ status: 0, card: 0, scorecard: 0, contextCards: 0 })
+  const loadingRef = useRef(loadingResources)
+  loadingRef.current = loadingResources
 
   // Never display or submit a card that belongs to a different mailId.
   const activeCard = card?.mail_id === mailId
@@ -79,13 +81,23 @@ export function Study({
     }
   }, [])
 
+  // Sync changed initial* props independently from retryNonce so clicking Retry never clobbers saved mutations.
+  useEffect(() => {
+    if (initialStatus !== undefined) setStatus(initialStatus)
+  }, [initialStatus])
+
+  useEffect(() => {
+    if (initialScorecard !== undefined) setScorecard(initialScorecard)
+  }, [initialScorecard])
+
+  useEffect(() => {
+    if (initialContextCards !== undefined) setContextCards(initialContextCards)
+  }, [initialContextCards])
+
   useEffect(() => {
     setBusy(false)
     setDecideError(null)
     setLoadErrors((prev) => ({ ...prev, card: undefined }))
-    if (pendingKey.current && pendingKey.current.mailId !== mailId) {
-      pendingKey.current = null
-    }
     setCard(initialCard && initialCard.mail_id === mailId ? initialCard : null)
   }, [mailId, initialCard])
 
@@ -102,11 +114,6 @@ export function Study({
       scorecard: needsScorecard,
       contextCards: needsContext,
     })
-
-    if (initialStatus !== undefined) setStatus(initialStatus)
-    if (initialCard !== undefined && initialCard?.mail_id === mailId) setCard(initialCard)
-    if (initialScorecard !== undefined) setScorecard(initialScorecard)
-    if (initialContextCards !== undefined) setContextCards(initialContextCards)
 
     const tasks: Array<Promise<void>> = []
     if (needsStatus) {
@@ -215,21 +222,24 @@ export function Study({
     setBusy(true)
     setDecideError(null)
     const sig = decisionSignature(reqMailId, choice, chosenOption)
+    const existingPending = pendingKeysRef.current.get(reqMailId)
 
     // Before replacing a retry key after an uncertain failure, check if the server already saved a decision.
-    if (!onDecide && pendingKey.current && pendingKey.current.mailId === reqMailId && pendingKey.current.sig !== sig) {
+    if (!onDecide && existingPending && existingPending.sig !== sig) {
       const reconcileGen = ++genRef.current.card
       const latest = await fetchThreeWayCard(reqMailId, apiOptions).catch(() => null)
       if (!mountedRef.current || activeMailIdRef.current !== reqMailId) return
       if (latest && latest.mail_id === reqMailId && latest.decided) {
-        pendingKey.current = null
+        pendingKeysRef.current.delete(reqMailId)
         if (genRef.current.card === reconcileGen) {
           setCard(latest)
+          setLoadingResources((prev) => ({ ...prev, card: false }))
         }
         const sg = ++genRef.current.scorecard
         const nextScorecard = await fetchStudyScorecard(apiOptions).catch(() => null)
-        if (nextScorecard && mountedRef.current && genRef.current.scorecard === sg) {
-          setScorecard(nextScorecard)
+        if (mountedRef.current && genRef.current.scorecard === sg) {
+          if (nextScorecard) setScorecard(nextScorecard)
+          setLoadingResources((prev) => ({ ...prev, scorecard: false }))
         }
         if (mountedRef.current && activeMailIdRef.current === reqMailId) {
           setBusy(false)
@@ -238,27 +248,31 @@ export function Study({
       }
     }
 
-    const key = pendingKey.current?.sig === sig
-      ? pendingKey.current.key
+    const key = existingPending?.sig === sig
+      ? existingPending.key
       : `three-way-${reqMailId}-${typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now()}`
-    pendingKey.current = { sig, key, mailId: reqMailId }
+    pendingKeysRef.current.set(reqMailId, { sig, key })
     try {
       const updated = onDecide
         ? await onDecide(choice, chosenOption)
         : await decideThreeWayStudy(reqMailId, choice, key, chosenOption, apiOptions)
-      if (pendingKey.current?.key === key) {
-        pendingKey.current = null
+      if (pendingKeysRef.current.get(reqMailId)?.key === key) {
+        pendingKeysRef.current.delete(reqMailId)
       }
       if (!mountedRef.current || activeMailIdRef.current !== reqMailId) return
       genRef.current.card += 1
       setCard(updated)
+      setLoadingResources((prev) => ({ ...prev, card: false }))
       setLoadErrors((prev) => ({ ...prev, card: undefined }))
       if (!onDecide) {
         const sg = ++genRef.current.scorecard
         const nextScorecard = await fetchStudyScorecard(apiOptions).catch(() => null)
-        if (nextScorecard && mountedRef.current && activeMailIdRef.current === reqMailId && genRef.current.scorecard === sg) {
-          setScorecard(nextScorecard)
-          setLoadErrors((prev) => ({ ...prev, scorecard: undefined }))
+        if (mountedRef.current && genRef.current.scorecard === sg) {
+          if (nextScorecard && activeMailIdRef.current === reqMailId) {
+            setScorecard(nextScorecard)
+            setLoadErrors((prev) => ({ ...prev, scorecard: undefined }))
+          }
+          setLoadingResources((prev) => ({ ...prev, scorecard: false }))
         }
       }
     } catch (err) {
@@ -277,7 +291,8 @@ export function Study({
       ? await onSaveContextCard(input)
       : await saveContextCard(input, apiOptions)
     // Invalidate any slower in-flight initial context-cards GET so it cannot clobber the saved card.
-    genRef.current.contextCards += 1
+    const wasLoading = loadingRef.current.contextCards
+    const cg = ++genRef.current.contextCards
     setLoadErrors((prev) => ({ ...prev, contextCards: undefined }))
     setContextCards((prev) => {
       const idx = prev.findIndex((c) => c.workspace_key === saved.workspace_key)
@@ -288,6 +303,22 @@ export function Study({
       }
       return [...prev, saved]
     })
+    if (wasLoading && !onSaveContextCard) {
+      void fetchContextCards(apiOptions)
+        .then((allCards) => {
+          if (mountedRef.current && genRef.current.contextCards === cg) {
+            setContextCards(allCards)
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (mountedRef.current && genRef.current.contextCards === cg) {
+            setLoadingResources((prev) => ({ ...prev, contextCards: false }))
+          }
+        })
+    } else {
+      setLoadingResources((prev) => ({ ...prev, contextCards: false }))
+    }
     return saved
   }
 

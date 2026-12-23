@@ -44,6 +44,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'pdf.file': 'File PDF',
   'file.cleanup': 'Clean up filed PDFs',
   'agent.handoff': 'Hand off to Agent project',
+  'zoho.file_deal': 'File deal to Zoho',
   'browser.open': 'Open in browser',
   'email.send': 'Send email',
   'archive.copy': 'Copy to archive',

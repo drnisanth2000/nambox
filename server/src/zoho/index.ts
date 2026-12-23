@@ -1,0 +1,33 @@
+export {
+  assertApprovedZohoProposal,
+  assertValidStageTransition,
+  buildDealCanonicalFields,
+  computeDealMargin,
+  createDbZohoDealStore,
+  createMemoryZohoDealStore,
+  DEAL_STAGES,
+  evaluatePhoneContextPrompt,
+  formatPaiseAsInr,
+  proposeZohoFiling,
+  ZohoDealError,
+  type AdvanceDealInput,
+  type CreateDealInput,
+  type DealMarginSummary,
+  type DealRecordView,
+  type DealStage,
+  type PhoneContextEvaluation,
+  type ZohoApprovalVerifier,
+  type ZohoDealStore,
+} from './deals.js';
+export {
+  DEFAULT_ZOHO_PARSER_TIMEOUT_MS,
+  MAX_ZOHO_PARSER_STDOUT_BYTES,
+  MAX_ZOHO_PARSER_TIMEOUT_MS,
+  runZohoParserSlot,
+  zohoParserConfigFromEnv,
+  type ZohoParsedDealHint,
+  type ZohoParserInput,
+  type ZohoParserResult,
+  type ZohoParserSlotConfig,
+} from './parserSlot.js';
+export { mountZohoRoutes, type ZohoRouteDeps } from './routes.js';

@@ -128,6 +128,7 @@ describe('Approvals', () => {
       makeAction('a-pdf', 'pdf.file', { mail_id: 'mail-1', attachment_name: 'bill.pdf', attachment_hash: 'sha-pdf', folder: 'Finance/Invoices', naming: 'iso_date_content', file_name: '2026-11-30_bill.pdf', password_protected: false }),
       makeAction('a-clean', 'file.cleanup', { folder: 'Finance/Invoices', files: [{ path: 'Finance/Invoices/2023-04-01_old.pdf', filed_by_action_id: 'a-old' }] }),
       makeAction('a-hand', 'agent.handoff', { filed_action_id: 'a-pdf', document: 'bank_statement' }),
+      makeAction('a-zoho', 'zoho.file_deal', { deal_record_id: 'deal-1', customer_name: 'Apex Diagnostics', sale_amount_paise: 1250000, vendor_cost_paise: 900000, gst_fees_paise: 50000, net_margin_paise: 300000, currency: 'INR' }),
       makeAction('a-open', 'browser.open', { url: '[LINK]' }),
       makeAction('a-send', 'email.send', { to: '[RECIPIENT]', subject: 'Legacy', body: '[TEXT]' }),
       makeAction('a-copy', 'archive.copy', { record_id: 'matter-1', destination: '[ARCHIVE]' }),

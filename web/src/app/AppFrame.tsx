@@ -591,6 +591,15 @@ function AuthenticatedShell({
               <span className={css.searchChipText}>Search NamBox…</span>
               <span className={css.kbd} aria-hidden="true">⌘K</span>
             </button>
+
+            <button
+              type="button"
+              className={css.mobileNewBtn}
+              aria-label="New"
+              onClick={() => openNewDialog()}
+            >
+              + New
+            </button>
           </div>
 
           <div className={css.topbarRight}>

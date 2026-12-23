@@ -120,6 +120,22 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   },
   'file.cleanup': { required: { folder: text, files: list(filedFile, 1) }, optional: { device_id: uuid } },
   'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') }, optional: { device_id: uuid } },
+  'zoho.file_deal': {
+    required: {
+      deal_record_id: text,
+      customer_name: text,
+      sale_amount_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+      vendor_cost_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+      gst_fees_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+      net_margin_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v),
+      currency: oneOf('INR'),
+    },
+    optional: {
+      invoice_number: text,
+      po_number: text,
+      phone_context_note: text,
+    },
+  },
 };
 
 /**

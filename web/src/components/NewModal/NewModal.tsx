@@ -1,6 +1,7 @@
 // GB8 (V2-20, V2-33): Shared `+ New` modal shell with `Email` and `Capture / Note` tabs.
 // `Capture / Note` tab body is filled by GB10 (`CaptureTab*`); GB8 ships the shared shell + `EmailTab`.
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { CaptureTab, type CaptureTabProps } from './CaptureTab'
 import { EmailTab, type EmailTabProps } from './EmailTab'
 import './NewModal.css'
 
@@ -11,6 +12,7 @@ export interface NewModalProps {
   initialTab?: NewModalTab
   onClose?: () => void
   emailProps?: EmailTabProps
+  captureProps?: CaptureTabProps
   captureSlot?: ReactNode
 }
 
@@ -22,6 +24,7 @@ export function NewModal({
   initialTab = 'email',
   onClose,
   emailProps,
+  captureProps,
   captureSlot,
 }: NewModalProps) {
   const [activeTab, setActiveTab] = useState<NewModalTab>(initialTab)
@@ -130,19 +133,13 @@ export function NewModal({
         </div>
 
         <div className="nb-new-modal__body">
-          {/* Keep EmailTab mounted while hidden so switching tabs preserves the unsent draft. */}
+          {/* Keep both tabs mounted while hidden so switching tabs preserves unsent drafts. */}
           <div role="tabpanel" hidden={activeTab !== 'email'}>
             <EmailTab {...emailProps} />
           </div>
-          {activeTab === 'capture' && (
-            <div role="tabpanel">
-              {captureSlot ?? (
-                <div className="nb-alert-ok" data-testid="capture-tab-placeholder">
-                  Quick Capture / Note arrives in the next Wave 1 block (GB10).
-                </div>
-              )}
-            </div>
-          )}
+          <div role="tabpanel" hidden={activeTab !== 'capture'}>
+            {captureSlot ?? <CaptureTab {...captureProps} />}
+          </div>
         </div>
       </div>
     </div>

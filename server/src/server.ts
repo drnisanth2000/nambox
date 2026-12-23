@@ -50,8 +50,15 @@ import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
 import { ViewsService } from './views/index.js';
+import {
+  CaptureTokenService,
+  createDbCapturePersistence,
+  SecretStoreCaptureTokenStore,
+  SlidingWindowRateLimiter,
+} from './capture/index.js';
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
+import { createDbZohoDealStore, zohoParserConfigFromEnv } from './zoho/index.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -105,6 +112,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let drainAiOnShutdown: () => Promise<void> = () => Promise.resolve();
   let invalidateLabelsOnShutdown: () => void = () => {};
   let clearSpamCacheOnShutdown: () => void = () => {};
+  let clearCaptureLimiterOnShutdown: () => void = () => {};
   let stopSpamWatchdogOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const eventBus = new EventBus();
@@ -280,6 +288,20 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       };
       appOpts.views = {
         service: new ViewsService({ sql, tenantId, clock: systemClock }),
+      };
+      const captureLimiter = new SlidingWindowRateLimiter();
+      clearCaptureLimiterOnShutdown = () => captureLimiter.clear();
+      appOpts.capture = {
+        tokens: new CaptureTokenService({
+          store: new SecretStoreCaptureTokenStore(secrets, tenantId),
+          baseUrl: expectedOrigin,
+        }),
+        persistence: createDbCapturePersistence(sql, tenantId),
+        rateLimiter: captureLimiter,
+      };
+      appOpts.zoho = {
+        store: createDbZohoDealStore(sql, tenantId),
+        parserConfig: zohoParserConfigFromEnv(env),
       };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
@@ -646,6 +668,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
     clearSpamCacheOnShutdown();
+    clearCaptureLimiterOnShutdown();
     await stopSpamWatchdogOnShutdown().catch(() => {});
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
@@ -659,6 +682,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     shuttingDown = true;
     invalidateLabelsOnShutdown();
     clearSpamCacheOnShutdown();
+    clearCaptureLimiterOnShutdown();
     try {
       await Promise.allSettled([
         stopSpamWatchdogOnShutdown(),

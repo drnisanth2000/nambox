@@ -1,0 +1,96 @@
+/* GB10 (V2-13): Cross-screen adaptive Desktop (>=1200px), Tablet (768-1199px),
+ * and Phone / PWA (<768px) responsive hardening with zero horizontal overflow or clipping.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  max-width: 100%;
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
+}
+
+img,
+svg,
+canvas,
+video {
+  max-width: 100%;
+}
+
+pre,
+code {
+  overflow-wrap: anywhere;
+}
+
+/* Prevent flex and grid descendants from forcing horizontal overflow */
+main,
+section,
+article,
+aside {
+  min-width: 0;
+}
+
+/* Tablet breakpoint (768px - 1199px) */
+@media (max-width: 1199px) {
+  .nb-new-modal {
+    width: min(560px, 100%);
+    max-height: 90dvh;
+  }
+}
+
+/* Phone / PWA breakpoint (<768px) */
+@media (max-width: 767px) {
+  body {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .nb-new-modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .nb-new-modal {
+    width: 100%;
+    max-width: 100vw;
+    max-height: 92dvh;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .nb-new-modal__tab,
+  .nb-new-modal__close,
+  .nb-btn-primary,
+  .nb-btn-secondary {
+    min-height: 40px;
+  }
+
+  .nb-form-row {
+    grid-template-columns: 1fr;
+  }
+
+  .nb-form-actions {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .nb-form-actions > button {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

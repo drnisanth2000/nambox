@@ -359,4 +359,81 @@ describe('GB5 Postgres constraints, helper_jobs gating & non-identifying audit r
       expect(serialized).not.toContain('gdrive-file-');
     }
   });
+
+  it('re-queues failed target=both Mac helper jobs while open, and enforces unlocked:true & exact-depth path in reportJobResult', async () => {
+    const tenantId = await newTenant();
+    const api = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const devices = new DevicePairingService({ sql: appSql, tenantId });
+    const store = createDbFilingStore(appSql, tenantId, api);
+
+    const pairCode = await devices.createPairingCode({ deviceName: 'Retry Mac' });
+    const paired = await devices.exchangePairingCode({ code: pairCode.code });
+
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-retry-locked',
+      attachmentName: 'locked.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-04-05',
+      passwordProtected: true,
+      idempotencyKey: 'gb5-retry-locked-1',
+    });
+    await api.approveAction(proposed.id, proposed.action_hash, 'gb5-retry-locked-approve');
+
+    const job1 = await devices.claimNextJob(paired.device.id, ['pdf.file'], { supportsPasswordPdf: true });
+    expect(job1?.action_proposal_id).toBe(proposed.id);
+
+    // Report missing unlocked:true on password-protected target=both -> rejected as failed, outcome stays NULL!
+    const badRes = await devices.reportJobResult(paired.device.id, job1!.id, {
+      ok: true,
+      claim_id: job1!.claim_id!,
+      receipt: {
+        saved: true,
+        path: 'Personal/FY2026-27/Bank Statements/2026-04-05 Statement.pdf',
+        sha256: 'c'.repeat(64),
+      },
+    });
+    expect(badRes.state).toBe('failed');
+    expect((await store.getActionProposal(proposed.id))?.outcome).toBeNull();
+
+    // enqueueApprovedJob MUST re-queue the failed target=both row so it is genuinely retryable!
+    const requeued = await devices.enqueueApprovedJob(proposed.id);
+    expect(requeued.id).toBe(job1!.id);
+    expect(requeued.state).toBe('queued');
+
+    const job2 = await devices.claimNextJob(paired.device.id, ['pdf.file'], { supportsPasswordPdf: true });
+    expect(job2?.id).toBe(job1!.id);
+
+    // Nested subdirectory path must be rejected for target=both!
+    const nestedRes = await devices.reportJobResult(paired.device.id, job2!.id, {
+      ok: true,
+      claim_id: job2!.claim_id!,
+      receipt: {
+        saved: true,
+        unlocked: true,
+        path: 'Personal/FY2026-27/Bank Statements/sub/2026-04-05 Statement.pdf',
+        sha256: 'c'.repeat(64),
+      },
+    });
+    expect(nestedRes.state).toBe('failed');
+    expect((await store.getActionProposal(proposed.id))?.outcome).toBeNull();
+
+    // Valid exact-depth unlocked receipt succeeds!
+    await devices.enqueueApprovedJob(proposed.id);
+    const job3 = await devices.claimNextJob(paired.device.id, ['pdf.file'], { supportsPasswordPdf: true });
+    const okRes = await devices.reportJobResult(paired.device.id, job3!.id, {
+      ok: true,
+      claim_id: job3!.claim_id!,
+      receipt: {
+        saved: true,
+        unlocked: true,
+        path: 'Personal/FY2026-27/Bank Statements/2026-04-05 Statement.pdf',
+        sha256: 'c'.repeat(64),
+      },
+    });
+    expect(okRes.state).toBe('succeeded');
+    expect((await store.getActionProposal(proposed.id))?.outcome).toBeNull();
+  });
 });

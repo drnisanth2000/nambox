@@ -35,6 +35,8 @@ export interface FilingRouteDeps {
   onPkceCreated?: (state: string, codeVerifier: string) => void | Promise<void>;
   /** Called after token removal and cache flush on disconnect. */
   onDisconnected?: () => void | Promise<void>;
+  /** Optional hook fired after POST /filing/propose creates a pending proposal (e.g. SSE invalidation). */
+  onProposalCreated?: () => void;
   /** Resolves the actor for SecretStore audit events. */
   actor?: Actor;
 }
@@ -50,7 +52,9 @@ function containsSensitivePasswordKey(value: unknown, depth = 0): boolean {
     return value.some((item) => containsSensitivePasswordKey(item, depth + 1));
   }
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SENSITIVE_PASSWORD_KEY_RE.test(k)) return true;
+    // Allow the exact boolean metadata field `password_protected` (validated separately as boolean),
+    // while still recursing into its value so nested password keys cannot be smuggled.
+    if (k !== 'password_protected' && SENSITIVE_PASSWORD_KEY_RE.test(k)) return true;
     if (containsSensitivePasswordKey(v, depth + 1)) return true;
   }
   return false;
@@ -173,6 +177,12 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         503,
       );
     }
+    if (!deps.onPkceCreated) {
+      return c.json(
+        { code: 'gdrive_oauth_not_configured', message: 'Google Drive OAuth PKCE storage is not configured on this server.' },
+        503,
+      );
+    }
 
     const pkce = createDrivePkceState();
     try {
@@ -183,7 +193,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         state: pkce.state,
         ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
       });
-      await deps.onPkceCreated?.(pkce.state, pkce.codeVerifier);
+      await deps.onPkceCreated(pkce.state, pkce.codeVerifier);
       // Never return code_verifier over HTTP.
       return c.json({
         auth_url: authUrl,
@@ -228,6 +238,12 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     if (containsSensitivePasswordKey(body)) {
       return c.json(
         { code: 'password_not_allowed', message: 'PDF passwords stay strictly on your Mac and are never sent to the server.' },
+        422,
+      );
+    }
+    if (body.password_protected !== undefined && typeof body.password_protected !== 'boolean') {
+      return c.json(
+        { code: 'invalid_params', message: 'password_protected must be a boolean.' },
         422,
       );
     }
@@ -280,6 +296,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
           idempotencyKey,
         },
       );
+      deps.onProposalCreated?.();
       return c.json(proposal, 201);
     } catch (err) {
       if (err instanceof FilingPathError) {

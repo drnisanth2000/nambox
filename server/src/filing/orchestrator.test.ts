@@ -289,7 +289,7 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
   });
 
   it('defers GDrive on password-protected target=both until Mac unlocks, and deduplicates concurrent executeApprovedFiling calls', async () => {
-    const { store, proposals } = makeMemoryFilingStore();
+    const { store, proposals, killSwitch } = makeMemoryFilingStore();
     const gdrive = new FakeGDriveClient();
 
     const locked = await proposeUnifiedFiling(store, {
@@ -348,16 +348,64 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
       ),
     ).rejects.toThrow(/fetchUnlockedPdfBytes/);
 
+    // Mismatched unlocked bytes against recorded Mac receipt sha256 are rejected.
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchUnlockedPdfBytes: async () => Buffer.from('%PDF-1.4\nwrong-bytes\n', 'utf8'),
+        },
+        locked.id,
+      ),
+    ).rejects.toThrow(/hash mismatch/i);
+    expect(gdrive.uploadCalls).toBe(0);
+
+    // Matching unlocked bytes succeed cleanly.
+    const lockedMatch = await proposeUnifiedFiling(store, {
+      mailId: 'mail-locked-match',
+      attachmentName: 'locked-match.pdf',
+      attachmentHash: sampleHash,
+      target: 'both',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-04-01',
+      passwordProtected: true,
+      idempotencyKey: 'gb5-locked-match',
+    });
+    proposals.set(lockedMatch.id, { ...lockedMatch, state: 'approved' });
+    await recordMacDestinationComplete(store, lockedMatch.id, {
+      path: 'Personal/FY2026-27/Bank Statements/2026-04-01 Bank Statement.pdf',
+      sha256: sampleHash,
+      unlocked: true,
+    });
     const unlockedDone = await executeApprovedFiling(
       {
         store,
         gdrive,
         fetchUnlockedPdfBytes: async () => Buffer.from(samplePdf),
       },
-      locked.id,
+      lockedMatch.id,
     );
     expect(unlockedDone.proposal.outcome).toBe('committed');
     expect(gdrive.uploadCalls).toBe(1);
+
+    // Non-.pdf extension is rejected so Drive and Mac never diverge.
+    await expect(
+      proposeUnifiedFiling(store, {
+        mailId: 'mail-bad-ext',
+        attachmentName: 'doc.pdf',
+        attachmentHash: sampleHash,
+        target: 'both',
+        workspace: 'Clinic',
+        category: 'General',
+        documentDate: '2026-04-01',
+        entity: 'Apex',
+        docType: 'Note',
+        extension: 'txt',
+        idempotencyKey: 'gb5-bad-ext',
+      }),
+    ).rejects.toThrow(/\.pdf extension/);
 
     // Transient GDrive failure leaves target='gdrive' retryable (outcome stays NULL), while hash_mismatch seals failed.
     const transient = await proposeUnifiedFiling(store, {
@@ -379,6 +427,37 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     ).rejects.toThrow(/503/);
     expect(proposals.get(transient.id)?.outcome).toBeNull();
 
+    // Kill switch flipped mid-fetch aborts BEFORE calling gdrive.uploadPdf().
+    const ksMid = await proposeUnifiedFiling(store, {
+      mailId: 'mail-ks-mid',
+      attachmentName: 'ks.pdf',
+      attachmentHash: sampleHash,
+      target: 'gdrive',
+      workspace: 'Clinic',
+      category: 'Invoices & Receipts',
+      documentDate: '2026-04-01',
+      entity: 'Apex',
+      docType: 'Invoice',
+      idempotencyKey: 'gb5-ks-mid',
+    });
+    proposals.set(ksMid.id, { ...ksMid, state: 'approved' });
+    const uploadsBeforeKs = gdrive.uploadCalls;
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchPdfBytes: async () => {
+            killSwitch.on = true;
+            return Buffer.from(samplePdf);
+          },
+        },
+        ksMid.id,
+      ),
+    ).rejects.toThrow(/Kill switch is ON/);
+    killSwitch.on = false;
+    expect(gdrive.uploadCalls).toBe(uploadsBeforeKs);
+
     const hashFail = await proposeUnifiedFiling(store, {
       mailId: 'mail-hash-fail',
       attachmentName: 'h.pdf',
@@ -396,6 +475,11 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
       executeApprovedFiling({ store, gdrive, fetchPdfBytes: async () => Buffer.from(samplePdf) }, hashFail.id),
     ).rejects.toThrow(/hash mismatch/i);
     expect(proposals.get(hashFail.id)?.outcome).toBe('failed');
+
+    // Already-failed proposal cannot be executed again.
+    await expect(
+      executeApprovedFiling({ store, gdrive, fetchPdfBytes: async () => Buffer.from(samplePdf) }, hashFail.id),
+    ).rejects.toThrow(/already failed/);
 
     // recordMacDestinationComplete rejects an already-failed proposal.
     const failedMac = await proposeUnifiedFiling(store, {

@@ -186,5 +186,28 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     })
     expect(permPassword.ok).toBe(true)
     expect(permPassword.folderPath).toBe('Personal/Permanent')
+
+    // Invalid filename tokens match server 422 rejections (5029319786).
+    for (const badEntity of ['///', 'Desktop', 'Downloads', 'CON']) {
+      const badToken = buildClientFilingPreview({
+        workspace: 'Clinic',
+        category: 'General',
+        permanent: false,
+        documentDate: '2026-04-01',
+        entity: badEntity,
+        docType: 'Invoice',
+        shortRef: '',
+        customFolderPath: '',
+      })
+      expect(badToken.ok, badEntity).toBe(false)
+    }
+  })
+
+  it('disables Open PDF when onOpenPdf handler is not provided (5029319801)', () => {
+    render(<FilingPicker initialDocumentDate="2026-04-01" />)
+    fireEvent.click(screen.getByLabelText(/Password-protected PDF/i))
+    const openBtn = screen.getByRole('button', { name: 'Open PDF' }) as HTMLButtonElement
+    expect(openBtn.disabled).toBe(true)
+    expect(openBtn.title).toMatch(/Mac app/i)
   })
 })

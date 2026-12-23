@@ -496,8 +496,9 @@ export class DevicePairingService {
         action_type: string;
         params: Record<string, unknown>;
         state: string;
+        outcome: string | null;
       }[]>`
-        SELECT id, action_type, params, state
+        SELECT id, action_type, params, state, outcome
           FROM action_proposals
          WHERE id = ${actionProposalId}
          FOR UPDATE
@@ -535,7 +536,48 @@ export class DevicePairingService {
           FROM helper_jobs
          WHERE action_proposal_id = ${actionProposalId}
       `;
-      if (existing) return toJob(existing);
+      if (existing) {
+        // Allow retry for target='both' pdf.file when the previous Mac attempt failed and proposal is still open.
+        if (
+          existing.state === 'failed'
+          && proposal.action_type === 'pdf.file'
+          && proposal.params?.target === 'both'
+          && proposal.outcome === null
+        ) {
+          const [requeued] = await tx<HelperJobRow[]>`
+            UPDATE helper_jobs
+               SET state = 'queued',
+                   claimed_by_device_id = NULL,
+                   claim_id = NULL,
+                   claimed_at = NULL,
+                   lease_expires_at = NULL,
+                   completed_at = NULL,
+                   receipt = NULL,
+                   error_message = NULL,
+                   created_at = ${now}
+             WHERE id = ${existing.id}
+            RETURNING id, action_proposal_id, action_type, params, state,
+                      target_device_id, claim_id,
+                      claimed_by_device_id, claimed_at, lease_expires_at,
+                      completed_at, receipt, error_message, created_at
+          `;
+          await appendAuditEvent(tx, this.tenantId, {
+            actorId: this.tenantId,
+            actorKind: 'system',
+            action: 'helper.job_queued',
+            outcome: 'committed',
+            detail: {
+              contract: true,
+              job_id: existing.id,
+              action_proposal_id: actionProposalId,
+              action_type: proposal.action_type,
+              retry: true,
+            },
+          });
+          return toJob(requeued!);
+        }
+        return toJob(existing);
+      }
 
       let targetDeviceId: string | null = null;
       if (proposal.params.device_id !== undefined) {
@@ -864,17 +906,29 @@ export class DevicePairingService {
           ? claimed.params.attachment_hash.trim()
           : '';
         const passwordProtected = claimed.params.password_protected === true;
+        const isBothTarget = claimed.params.target === 'both';
         const rec = receipt ?? {};
         const recPath = typeof rec.path === 'string' ? rec.path.replaceAll('\\', '/').replace(/^\/+/, '') : '';
         const normFolder = approvedFolder.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+        const recSegs = recPath.split('/');
+        const folderSegs = normFolder.split('/');
+        const baseName = recSegs[recSegs.length - 1] ?? '';
+        const exactDepthPdf = !isBothTarget || (
+          recSegs.length === folderSegs.length + 1
+          && !baseName.startsWith('.')
+          && baseName.toLowerCase().endsWith('.pdf')
+          && baseName.length > 4
+        );
         const safePath = normFolder.length > 0
           && !isForbiddenFolder(normFolder)
           && !isForbiddenFolder(recPath)
           && recPath.startsWith(`${normFolder}/`)
-          && !recPath.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
+          && !recSegs.some((seg) => seg === '' || seg === '.' || seg === '..')
+          && exactDepthPdf;
         const recHash = typeof rec.sha256 === 'string' ? rec.sha256 : '';
+        const unlockedOk = !isBothTarget || !passwordProtected || rec.unlocked === true;
         const validHash = passwordProtected
-          ? SHA256_HEX.test(recHash)
+          ? (unlockedOk && SHA256_HEX.test(recHash))
           : (SHA256_HEX.test(recHash) && SHA256_HEX.test(approvedHash) && recHash.toLowerCase() === approvedHash.toLowerCase());
         if (rec.saved !== true || !safePath || !validHash) {
           effectiveOk = false;

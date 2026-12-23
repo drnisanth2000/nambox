@@ -514,6 +514,12 @@ export async function proposeUnifiedFiling(
     // Password-protected PDFs are unlocked and named strictly on the Mac helper (Decision A2).
     resolvedFileName = null;
   } else if (input.entity && input.docType) {
+    if (input.extension !== undefined) {
+      const normExt = input.extension.trim().replace(/^\.+/, '').toLowerCase();
+      if (normExt !== 'pdf') {
+        throw new FilingPathError('Unified pdf.file filing only supports the .pdf extension.');
+      }
+    }
     resolvedFileName = buildDocumentFileName({
       documentDate: input.documentDate ?? null,
       allowMissingDocumentDate: input.allowMissingDocumentDate === true,
@@ -674,6 +680,9 @@ async function runExecuteApprovedFiling(
   if (proposal.state !== 'approved') {
     throw new Error('PDF filing requires an approved action proposal before anything can be written.');
   }
+  if (proposal.outcome === 'failed') {
+    throw new Error('Cannot execute a PDF filing proposal that has already failed.');
+  }
 
   const killSwitch = await deps.store.getKillSwitch();
   if (killSwitch.on) {
@@ -732,10 +741,32 @@ async function runExecuteApprovedFiling(
 
       let bytes: Buffer | null = null;
       let gdriveUploaded = false;
+      let abortedByKillSwitch = false;
       try {
         bytes = await byteFetcher(proposal);
+        // Recheck kill switch AFTER awaiting byte fetch, immediately before creating Drive folders / uploading.
+        if ((await deps.store.getKillSwitch()).on) {
+          abortedByKillSwitch = true;
+          await deps.store.recordProgressEvent({
+            proposalId: proposal.id,
+            aboutRecordId: proposal.about_record_id,
+            receipt: {
+              ...receipt,
+              destinations: { ...receipt.destinations, gdrive: 'pending' },
+              error_code: 'kill_switch_on',
+            },
+            auditAction: 'pdf.filing_failed',
+            auditOutcome: 'failed',
+            reason: 'kill_switch_on',
+          });
+          throw new Error('Kill switch is ON: PDF filing execution is paused.');
+        }
         const actualSha256 = hashPdfBytes(bytes);
-        if (!isPasswordProtected && expectedHash && actualSha256 !== expectedHash) {
+        if (isPasswordProtected && target === 'both' && receipt.sha256) {
+          if (actualSha256 !== receipt.sha256.toLowerCase()) {
+            throw new Error('Unlocked PDF SHA-256 hash mismatch against recorded Mac filing receipt.');
+          }
+        } else if (!isPasswordProtected && expectedHash && actualSha256 !== expectedHash) {
           throw new Error('Attachment SHA-256 hash mismatch before Google Drive upload.');
         }
         const uploaded = await deps.gdrive.uploadPdf({
@@ -761,8 +792,9 @@ async function runExecuteApprovedFiling(
           error_code: null,
         };
       } catch (err) {
-        // Never overwrite `destinations.gdrive = 'done'` with 'failed' after uploadPdf() succeeded!
-        if (gdriveUploaded) throw err;
+        // Never overwrite `destinations.gdrive = 'done'` with 'failed' after uploadPdf() succeeded,
+        // and never duplicate-log a kill_switch_on abort as gdrive_upload_failed!
+        if (gdriveUploaded || abortedByKillSwitch) throw err;
         const code = classifyGDriveError(err);
         receipt = {
           ...receipt,

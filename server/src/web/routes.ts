@@ -1045,6 +1045,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.devices
       ? { macAvailable: async () => (await deps.devices!.listDevices()).some((d) => d.revoked_at === null) }
       : {}),
+    onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.filing,
   });
 

@@ -127,6 +127,22 @@ export interface ClientFilingPreview {
   error: string | null
 }
 
+const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
+
+function validateFilenameTokenInput(raw: string, label: string, maxLen: number): { ok: true; value: string } | { ok: false; error: string } {
+  const value = sanitizeFilenameToken(raw, maxLen)
+  if (!value) {
+    return { ok: false, error: `${label} cannot be empty after sanitization.` }
+  }
+  if (FORBIDDEN_SEGMENT.test(value)) {
+    return { ok: false, error: `${label} cannot use Downloads or Desktop.` }
+  }
+  if (WINDOWS_RESERVED_RE.test(value)) {
+    return { ok: false, error: `${label} cannot use a reserved system name.` }
+  }
+  return { ok: true, value }
+}
+
 /** Pure client-side preview matching `server/src/filing/indiaFy.ts`. */
 export function buildClientFilingPreview(input: ClientFilingPreviewInput): ClientFilingPreview {
   const workspace = sanitizeFilenameToken(input.workspace, 60)
@@ -219,9 +235,34 @@ export function buildClientFilingPreview(input: ClientFilingPreviewInput): Clien
     }
   }
 
-  const entity = sanitizeFilenameToken(input.entity, 48) || 'Document'
-  const docType = sanitizeFilenameToken(input.docType, 40) || 'PDF'
-  const shortRef = sanitizeFilenameToken(input.shortRef, 32)
+  const rawEntity = input.entity.trim()
+  const rawDocType = input.docType.trim()
+  const rawShortRef = input.shortRef.trim()
+
+  let entity = 'Document'
+  if (rawEntity) {
+    const check = validateFilenameTokenInput(rawEntity, 'Entity', 48)
+    if (!check.ok) {
+      return { ok: false, blocked: true, fyLabel, folderPath: '', fileName: '', fullPath: '', error: check.error }
+    }
+    entity = check.value
+  }
+  let docType = 'PDF'
+  if (rawDocType) {
+    const check = validateFilenameTokenInput(rawDocType, 'Document type', 40)
+    if (!check.ok) {
+      return { ok: false, blocked: true, fyLabel, folderPath: '', fileName: '', fullPath: '', error: check.error }
+    }
+    docType = check.value
+  }
+  let shortRef = ''
+  if (rawShortRef) {
+    const check = validateFilenameTokenInput(rawShortRef, 'Short reference', 32)
+    if (!check.ok) {
+      return { ok: false, blocked: true, fyLabel, folderPath: '', fileName: '', fullPath: '', error: check.error }
+    }
+    shortRef = check.value
+  }
   const datePart = input.documentDate.trim()
   const suffix = '.pdf'
   const baseName = truncateUtf8(

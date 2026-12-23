@@ -411,6 +411,8 @@ export function FilingPicker({
             <button
               type="button"
               className="nb-fp-button"
+              disabled={!onOpenPdf}
+              title={!onOpenPdf ? 'Available in the Mac app' : undefined}
               onClick={() => onOpenPdf?.()}
             >
               Open PDF
@@ -418,6 +420,7 @@ export function FilingPicker({
           </div>
           <span className="nb-fp-meta">
             Password stays in memory on your Mac to unlock locally and is never sent to or saved on the server.
+            {!onOpenPdf ? ' Open PDF is available in the Mac app.' : ''}
           </span>
         </div>
       ) : null}

@@ -35,6 +35,17 @@ const registry: Registry = {
     facet({ key: 'sender', label: 'Sender', type: 'email', sensitivity: 'sensitive', applies_to: ['mail'] }),
     facet({ key: 'workspace_tags', label: 'Workspaces', type: 'multi_select', cardinality: 'many',
       options: options('Company', 'College', 'Clinic'), applies_to: ['mail'] }),
+    // V2-18..V2-22 / GB9 canonical LifeMap & Outbox facets (additive, optional).
+    facet({ key: 'kept_summary', label: 'Kept Summary', type: 'text', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'waiting_on', label: 'Waiting On', type: 'text', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'due_at', label: 'Due At', type: 'datetime', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'completed_at', label: 'Completed At', type: 'datetime', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'loop_status', label: 'Open Loop Status', type: 'text', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'record_kind', label: 'Record Kind', type: 'text', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'workspaces', label: 'Canonical Workspaces', type: 'text', cardinality: 'many', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'tags', label: 'Tags', type: 'text', cardinality: 'many', applies_to: ['matter', 'inbox_item', 'mail'] }),
+    facet({ key: 'upi_note', label: 'UPI Note', type: 'text', applies_to: ['mail'] }),
+    facet({ key: 'upi_category', label: 'UPI Category', type: 'text', applies_to: ['mail'] }),
   ],
 };
 

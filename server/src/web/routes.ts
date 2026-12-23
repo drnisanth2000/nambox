@@ -37,6 +37,7 @@ import {
   type PatientRouteDeps,
 } from '../ai/patient/index.js';
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
+import { mountViewsRoutes, type ViewsRouteDeps } from '../views/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
 
@@ -203,6 +204,8 @@ export interface ApiRouterDeps {
   guards?: GuardsRouteDeps;
   /** Optional GB4 Patient / Classified toggle and Codebook case question dependencies. */
   patient?: PatientRouteDeps;
+  /** Optional GB9 read-only canonical SQL VIEW projection routes (LifeMap, History, Outbox). */
+  views?: ViewsRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1128,6 +1131,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: () => eventBus.publish('records.changed', undefined, deps.tenantId),
     ...deps.patient,
+  });
+
+  mountViewsRoutes(api, {
+    ...deps.views,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

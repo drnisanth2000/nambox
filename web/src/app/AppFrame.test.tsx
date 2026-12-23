@@ -23,37 +23,36 @@ beforeEach(() => window.localStorage.clear())
 afterEach(cleanup)
 
 describe('AppFrame', () => {
-  it('/ redirects to /today', async () => {
+  it('/ redirects to /inbox and retired V1 routes redirect cleanly', async () => {
     await renderAt('/')
-    expect(window.location.pathname).toBe('/today')
-    expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
+    expect(window.location.pathname).toBe('/inbox')
+    expect(await screen.findByRole('heading', { name: 'Inbox' })).toBeTruthy()
   })
 
-  it('sidebar lists the V2-07 primary places in order', async () => {
-    await renderAt('/today')
+  it('sidebar lists the V2-33 primary places in order', async () => {
+    await renderAt('/inbox')
     const nav = screen.getByRole('navigation', { name: 'Places' })
     const ordered = Array.from(nav.querySelectorAll('a, button')).map((el) => el.getAttribute('aria-label') ?? el.textContent)
-    expect(ordered).toEqual(['Today', 'Inbox', 'MyBox', 'Outbox'])
-    expect(within(nav).getByRole('link', { name: 'Today' }).getAttribute('aria-current')).toBe('page')
+    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox'])
+    expect(within(nav).getByRole('link', { name: 'Inbox' }).getAttribute('aria-current')).toBe('page')
   })
 
-  it('sidebar groups Devices, Rules, Study, and Audit under Settings utility and keeps legacy routes working', async () => {
-    await renderAt('/today')
+  it('sidebar groups Devices, Study, and Audit under Settings utility and retires top-level V1 routes', async () => {
+    await renderAt('/inbox')
     const nav = screen.getByRole('navigation', { name: 'Settings links' })
     const links = within(nav).getAllByRole('link').map((el) => [el.getAttribute('aria-label'), el.getAttribute('href')])
     expect(links).toEqual([
       ['Devices', '/devices'],
-      ['Rules', '/rules'],
       ['Study', '/study'],
       ['Audit', '/audit'],
     ])
-    fireEvent.click(within(nav).getByRole('link', { name: 'Rules' }))
-    expect(await screen.findByRole('heading', { name: 'Rules' })).toBeTruthy()
+    fireEvent.click(within(nav).getByRole('link', { name: 'Audit' }))
+    expect(await screen.findByRole('heading', { name: 'Audit' })).toBeTruthy()
     expect(screen.getByRole('navigation', { name: 'Places' }).querySelector('a[href="/inbox"]')).toBeTruthy()
   })
 
   it('workspaces group lists V2-07 defaults and navigates to /workspaces/:tag', async () => {
-    await renderAt('/today')
+    await renderAt('/inbox')
     const wsNav = screen.getByRole('navigation', { name: 'Workspace links' })
     for (const ws of ['Clinic', 'Home & Bills', 'Education', 'Personal']) {
       expect(within(wsNav).getByRole('link', { name: ws })).toBeTruthy()
@@ -121,8 +120,8 @@ describe('AppFrame', () => {
   })
 
   it('trailing slash is the same path', async () => {
-    await renderAt('/today/')
-    expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
+    await renderAt('/mybox/')
+    expect(await screen.findByRole('heading', { name: 'MyBox' })).toBeTruthy()
   })
 
   it('below 900px the sidebar starts collapsed and Expand opens it without touching the stored choice', async () => {
@@ -131,7 +130,7 @@ describe('AppFrame', () => {
       addEventListener: () => {}, removeEventListener: () => {},
     }))
     try {
-      await renderAt('/today')
+      await renderAt('/mybox')
       expect(screen.queryByText('Clinic workspace')).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
       expect(screen.getByText('Clinic workspace')).toBeTruthy()
@@ -145,21 +144,28 @@ describe('AppFrame', () => {
   })
 
   it.each([
-    ['/inbox', 'Inbox'], ['/approvals', 'Approvals'], ['/cleanup', 'Clean-up'], ['/rules', 'Rules'],
-    ['/setup', 'First-run setup'],
-  ])('%s shows its placeholder', async (path, title) => {
+    ['/inbox', 'Inbox', '/inbox'],
+    ['/mybox', 'MyBox', '/mybox'],
+    ['/outbox', 'Outbox', '/outbox'],
+    ['/today', 'MyBox', '/mybox'],
+    ['/approvals', 'Outbox', '/outbox'],
+    ['/cleanup', 'Inbox', '/inbox'],
+    ['/rules', 'Outbox', '/outbox'],
+    ['/setup', 'First-run setup', '/setup'],
+  ])('%s renders %s at %s', async (path, title, expectedPath) => {
     await renderAt(path)
     expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
+    expect(window.location.pathname).toBe(expectedPath)
   })
 
   it('unknown path shows Not found', async () => {
     await renderAt('/nowhere')
     expect(screen.getByText('Not found')).toBeTruthy()
-    expect(within(screen.getByRole('main')).getByRole('link', { name: 'Today' })).toBeTruthy()
+    expect(within(screen.getByRole('main')).getByRole('link', { name: 'Inbox' })).toBeTruthy()
   })
 
   it('theme button cycles light, dark, system and saves', async () => {
-    await renderAt('/today')
+    await renderAt('/mybox')
     const btn = screen.getByRole('button', { name: 'Theme' })
     fireEvent.click(btn) // system -> light
     expect(document.documentElement.dataset.theme).toBe('light')
@@ -169,7 +175,7 @@ describe('AppFrame', () => {
   })
 
   it('collapse button toggles and saves the preference', async () => {
-    await renderAt('/today')
+    await renderAt('/mybox')
     fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
     expect(window.localStorage.getItem('nambox.ui-preferences')).toContain('"sidebarCollapsed":true')
     expect(screen.queryByText('Clinic workspace')).toBeNull()
@@ -185,8 +191,8 @@ describe('AppFrame, PR 34 review', () => {
       throw new DOMException('Storage is blocked', 'SecurityError')
     })
     try {
-      await renderAt('/today')
-      expect(await screen.findByRole('heading', { name: 'Today' })).toBeTruthy()
+      await renderAt('/mybox')
+      expect(await screen.findByRole('heading', { name: 'MyBox' })).toBeTruthy()
       fireEvent.click(screen.getByRole('button', { name: 'Theme' }))
       expect(document.documentElement.dataset.theme).toBe('light')
     } finally {
@@ -204,7 +210,7 @@ describe('AppFrame, PR 34 review', () => {
       removeEventListener: () => {},
     }))
     try {
-      await renderAt('/today')
+      await renderAt('/mybox')
       // Stored theme is system; the OS turning dark applies dark.
       osDark = true
       act(() => listeners.forEach((fn) => fn()))
@@ -234,7 +240,7 @@ describe('AppFrame, reads refresh after writes', () => {
   }
 
   it('a write through the api from context updates the sidebar without a route change', async () => {
-    window.history.replaceState({}, '', '/today')
+    window.history.replaceState({}, '', '/mybox')
     const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
     render(
       <ApiProvider api={api}>
@@ -246,7 +252,7 @@ describe('AppFrame, reads refresh after writes', () => {
     expect(screen.queryByTestId('kill-switch-on')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Switch off sending' }))
     expect(await screen.findByTestId('kill-switch-on')).toBeTruthy()
-    expect(window.location.pathname).toBe('/today')
+    expect(window.location.pathname).toBe('/mybox')
   })
 
   it('when requireAuth is true, gates the workspace behind Login until authenticated', async () => {
@@ -572,7 +578,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     const closeBtn = screen.getByRole('button', { name: 'Close search' })
     closeBtn.focus()
     fireEvent.keyDown(closeBtn, { key: 'Enter', bubbles: true })
-    expect(window.location.pathname).toBe('/today')
+    expect(window.location.pathname).toBe('/mybox')
   })
 
   it('navigates dot-only workspace keys without URL normalization and renders matching heading', async () => {
@@ -590,7 +596,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
   })
 
   it('clears local syncError when server lastPulledAt advances even if client clock is +5 min ahead', async () => {
-    window.history.replaceState({}, '', '/today')
+    window.history.replaceState({}, '', '/mybox')
     const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
     const serverStart = new Date(Date.now() - 5 * 60_000).toISOString()
     const serverNext = new Date(Date.now() - 4 * 60_000).toISOString()
@@ -683,10 +689,12 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
       </ApiProvider>,
     )
 
-    const alert = await screen.findByRole('alert')
-    expect(alert.textContent).toContain('Could not load mail.')
+    const alert = await screen.findByTestId('lifemap-error')
+    expect(alert.textContent).toContain('temporary network error')
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
-    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+    await vi.waitFor(() => {
+      expect(screen.queryByTestId('lifemap-error')).toBeNull()
+    })
     expect(listLabels).toHaveBeenCalledTimes(1)
 
     fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))

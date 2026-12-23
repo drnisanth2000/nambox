@@ -26,15 +26,11 @@ interface PaletteItem {
 }
 
 const SCREEN_ITEMS: ReadonlyArray<{ label: string; to: string; icon: IconName; keywords: string }> = [
-  { label: 'Today', to: '/today', icon: 'sun', keywords: 'gate home daily' },
-  { label: 'Inbox', to: '/inbox', icon: 'inbox', keywords: 'mail messages email' },
-  { label: 'MyBox', to: '/mybox', icon: 'box', keywords: 'lifemap library saved' },
-  { label: 'Outbox', to: '/outbox', icon: 'out', keywords: 'drafts sent pending' },
-  { label: 'Approvals', to: '/approvals', icon: 'action', keywords: 'queue proposals approve' },
-  { label: 'Clean-up', to: '/cleanup', icon: 'trash', keywords: 'bulk trash archive' },
+  { label: 'Inbox', to: '/inbox', icon: 'inbox', keywords: 'mail messages email cleanup triage' },
+  { label: 'Outbox', to: '/outbox', icon: 'out', keywords: 'drafts sent pending approvals rules history ledger' },
+  { label: 'MyBox', to: '/mybox', icon: 'box', keywords: 'lifemap today library saved notes money upi' },
   { label: 'Settings', to: '/settings', icon: 'gear', keywords: 'preferences theme kill switch' },
   { label: 'Devices', to: '/devices', icon: 'device', keywords: 'mac helper pairing passkey' },
-  { label: 'Rules', to: '/rules', icon: 'knowledge', keywords: 'automation triage' },
   { label: 'Study', to: '/study', icon: 'shield', keywords: 'blind comparison evaluation' },
   { label: 'Audit', to: '/audit', icon: 'audit', keywords: 'log history events' },
   { label: 'First-run setup', to: '/setup', icon: 'gear', keywords: 'onboarding setup' },

@@ -1,0 +1,746 @@
+// GB9 (V2-22, V2-25, V2-29, V2-33): MyBox screen with LifeMap | Everything | Notes tabs.
+// Powered strictly by the 4 canonical read-only SQL VIEWs via /api/v1/views/lifemap and
+// /api/v1/views/lifemap/history (zero duplicate tables), with GB8 UPI Needs-a-Note queue
+// and vanish-to-History lifecycle.
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import type { RecordView } from '../../api/contract'
+import { loadAllKindRecords, type WorkspaceOption } from '../../api/mailV2'
+import {
+  createHttpViewsApi,
+  createIntentIdempotencyKey,
+  createStandInViewsApi,
+  type LifeMapHistoryResponse,
+  type LifeMapItem,
+  type LifeMapResponse,
+  type ViewsApi,
+} from '../../api/views'
+import { savePersonalUpiNote, type UpiNotePayload, type UpiNoteResponse } from '../../api/workflows'
+import { useApi, useSwrCache, useWriteCount } from '../../app/ApiContext'
+import { useApiData } from '../../app/useApiData'
+import { UpiNotePrompt } from '../../components/NewModal/UpiNotePrompt'
+import { ScreenHeader } from '../../ui/ScreenHeader'
+import css from './MyBox.module.css'
+
+export type MyBoxTab = 'lifemap' | 'everything' | 'notes'
+
+export interface MyBoxProps {
+  viewsApi?: ViewsApi
+  useHttpViews?: boolean
+  workspaces?: readonly WorkspaceOption[]
+  refreshTick?: number
+  now?: () => Date
+  onSaveUpiNote?: (payload: UpiNotePayload) => Promise<UpiNoteResponse>
+}
+
+function formatInr(amount: number): string {
+  if (!Number.isFinite(amount) || amount === 0) return '₹0'
+  return `₹${Math.round(amount).toLocaleString('en-IN')}`
+}
+
+function formatShortDate(iso: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  return d.toISOString().slice(0, 10)
+}
+
+function recordDisplayTitle(row: RecordView): string {
+  const f = row.current.fields
+  if (typeof f.held === 'string' && f.held.trim()) return 'Held: possible patient mail'
+  for (const key of ['title', 'subject', 'upi_display_label', 'subscription_service', 'expected_merchant']) {
+    const val = f[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  return `Untitled ${row.kind}`
+}
+
+function recordDisplaySummary(row: RecordView): string | null {
+  const f = row.current.fields
+  if (typeof f.held === 'string' && f.held.trim()) return null
+  for (const key of ['kept_summary', 'upi_note', 'summary', 'next_step']) {
+    const val = f[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  if (row.current.body.trim()) return row.current.body.trim().slice(0, 180)
+  return null
+}
+
+function isHeldRecord(row: RecordView): boolean {
+  const f = row.current.fields
+  if (typeof f.held === 'string' && f.held.trim()) return true
+  const sens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''
+  return sens === 'phi' || sens === 'vault'
+}
+
+const DEFAULT_NOW = () => new Date()
+
+export function MyBox({
+  viewsApi: viewsApiProp,
+  useHttpViews = false,
+  workspaces = [],
+  refreshTick = 0,
+  now = DEFAULT_NOW,
+  onSaveUpiNote,
+}: MyBoxProps) {
+  const api = useApi()
+  const cache = useSwrCache()
+  const writes = useWriteCount()
+
+  const viewsApi = useMemo<ViewsApi>(
+    () => viewsApiProp ?? (useHttpViews ? createHttpViewsApi() : createStandInViewsApi(api, now)),
+    [api, now, useHttpViews, viewsApiProp],
+  )
+
+  const [activeTab, setActiveTab] = useState<MyBoxTab>('lifemap')
+  const [selectedWorkspace, setSelectedWorkspace] = useState<string>('')
+  const [historyQuery, setHistoryQuery] = useState<string>('')
+  const [everythingQuery, setEverythingQuery] = useState<string>('')
+
+  const [lifeMap, setLifeMap] = useState<LifeMapResponse | null>(null)
+  const [lifeMapStatus, setLifeMapStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [lifeMapError, setLifeMapError] = useState<string | null>(null)
+
+  const [history, setHistory] = useState<LifeMapHistoryResponse | null>(null)
+  const [historyStatus, setHistoryStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [historyError, setHistoryError] = useState<string | null>(null)
+
+  const [actionStatus, setActionStatus] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editDraft, setEditDraft] = useState<string>('')
+  const [loadingMoreSection, setLoadingMoreSection] = useState<string | null>(null)
+
+  const loadLifeMap = useCallback(async () => {
+    setLifeMapStatus('loading')
+    setLifeMapError(null)
+    try {
+      const data = await viewsApi.getLifeMap({
+        ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
+      })
+      setLifeMap(data)
+      setLifeMapStatus('ready')
+    } catch (err) {
+      setLifeMapError(err instanceof Error ? err.message : 'Could not load LifeMap views.')
+      setLifeMapStatus('error')
+    }
+  }, [selectedWorkspace, viewsApi])
+
+  const loadHistory = useCallback(async () => {
+    setHistoryStatus('loading')
+    setHistoryError(null)
+    try {
+      const data = await viewsApi.getLifeMapHistory({
+        ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
+        ...(historyQuery.trim() ? { q: historyQuery.trim() } : {}),
+      })
+      setHistory(data)
+      setHistoryStatus('ready')
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : 'Could not load completed history.')
+      setHistoryStatus('error')
+    }
+  }, [historyQuery, selectedWorkspace, viewsApi])
+
+  useEffect(() => {
+    void loadLifeMap()
+  }, [loadLifeMap, refreshTick, writes])
+
+  useEffect(() => {
+    void loadHistory()
+  }, [loadHistory, refreshTick, writes])
+
+  const registryState = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
+  const allRecords = useApiData(
+    async (a) => {
+      if (activeTab === 'lifemap') return []
+      const kinds = registryState.data?.kinds ?? (await a.getRegistry()).kinds
+      const pages = await Promise.all(kinds.map((k) => loadAllKindRecords(a, k.key)))
+      return pages.flat().filter((r) => !r.current.trashed)
+    },
+    [activeTab, refreshTick, writes, registryState.data],
+    { cacheKey: activeTab === 'lifemap' ? 'mybox:everything:idle' : 'mybox:everything' },
+  )
+
+  const handleLoadMoreSection = useCallback(
+    async (section: 'money' | 'subscriptions' | 'open_loops' | 'deals') => {
+      if (!lifeMap) return
+      const cursor = lifeMap[section].next_cursor
+      if (!cursor) return
+      setLoadingMoreSection(section)
+      setActionError(null)
+      try {
+        const cursorKey = `${section}_cursor` as const
+        const next = await viewsApi.getLifeMap({
+          ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
+          [cursorKey]: cursor,
+        })
+        setLifeMap((prev) => {
+          if (!prev) return next
+          const seen = new Set(prev[section].items.map((i) => i.id))
+          const merged = [...prev[section].items, ...next[section].items.filter((i) => !seen.has(i.id))]
+          return {
+            ...prev,
+            [section]: {
+              ...prev[section],
+              items: merged,
+              next_cursor: next[section].next_cursor,
+            },
+          }
+        })
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Could not load more items.')
+      } finally {
+        setLoadingMoreSection(null)
+      }
+    },
+    [lifeMap, selectedWorkspace, viewsApi],
+  )
+
+  const handleLoadMoreHistory = useCallback(async () => {
+    if (!history?.next_cursor) return
+    setLoadingMoreSection('history')
+    setActionError(null)
+    try {
+      const next = await viewsApi.getLifeMapHistory({
+        ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
+        ...(historyQuery.trim() ? { q: historyQuery.trim() } : {}),
+        cursor: history.next_cursor,
+      })
+      setHistory((prev) => {
+        if (!prev) return next
+        const seen = new Set(prev.items.map((i) => i.id))
+        return {
+          ...prev,
+          items: [...prev.items, ...next.items.filter((i) => !seen.has(i.id))],
+          next_cursor: next.next_cursor,
+        }
+      })
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Could not load more history.')
+    } finally {
+      setLoadingMoreSection(null)
+    }
+  }, [history, historyQuery, selectedWorkspace, viewsApi])
+
+  const handleCompleteItem = useCallback(
+    async (item: LifeMapItem) => {
+      setBusyId(item.id)
+      setActionError(null)
+      setActionStatus(null)
+      try {
+        const nowIso = now().toISOString()
+        await api.editRecord(
+          item.id,
+          item.current_version_id,
+          item.content_hash,
+          {
+            set: { completed_at: nowIso, loop_status: 'closed' },
+            ...(item.waiting_on ? { unset: ['waiting_on'] } : {}),
+          },
+          createIntentIdempotencyKey(`mybox-complete-${item.id}`),
+        )
+        cache.invalidate('mybox:everything')
+        setActionStatus(`Completed "${item.title}" — moved to searchable History.`)
+        await Promise.all([loadLifeMap(), loadHistory()])
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Could not mark item complete.')
+      } finally {
+        setBusyId(null)
+      }
+    },
+    [api, cache, loadHistory, loadLifeMap, now],
+  )
+
+  const startEditing = useCallback((id: string, currentSummary: string | null) => {
+    setEditingId(id)
+    setEditDraft(currentSummary ?? '')
+    setActionError(null)
+    setActionStatus(null)
+  }, [])
+
+  const handleSaveSummary = useCallback(
+    async (
+      e: FormEvent,
+      target: { id: string; versionId: string; contentHash: string; title: string },
+    ) => {
+      e.preventDefault()
+      setBusyId(target.id)
+      setActionError(null)
+      setActionStatus(null)
+      try {
+        await api.editRecord(
+          target.id,
+          target.versionId,
+          target.contentHash,
+          { set: { kept_summary: editDraft.trim() } },
+          createIntentIdempotencyKey(`mybox-summary-${target.id}`),
+        )
+        setEditingId(null)
+        cache.invalidate('mybox:everything')
+        setActionStatus(`Saved note for "${target.title}" (new immutable version).`)
+        await Promise.all([loadLifeMap(), loadHistory()])
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Could not save summary.')
+      } finally {
+        setBusyId(null)
+      }
+    },
+    [api, cache, editDraft, loadHistory, loadLifeMap],
+  )
+
+  const handleUpiNoteSave = useCallback(
+    async (payload: UpiNotePayload): Promise<UpiNoteResponse> => {
+      const resp = onSaveUpiNote
+        ? await onSaveUpiNote(payload)
+        : await savePersonalUpiNote(payload, createIntentIdempotencyKey(`upi-note-${payload.record_id}`))
+      await loadLifeMap()
+      return resp
+    },
+    [loadLifeMap, onSaveUpiNote],
+  )
+
+  const filteredEverything = useMemo(() => {
+    const rows = allRecords.data ?? []
+    const q = everythingQuery.trim().toLowerCase()
+    const ws = selectedWorkspace.trim().toLowerCase()
+    return rows.filter((r) => {
+      if (ws) {
+        const w1 = Array.isArray(r.current.fields.workspaces) ? r.current.fields.workspaces : []
+        const w2 = Array.isArray(r.current.fields.workspace_tags) ? r.current.fields.workspace_tags : []
+        const tags = [...w1, ...w2].filter((x): x is string => typeof x === 'string')
+        if (!tags.some((t) => t.toLowerCase() === ws)) return false
+      }
+      if (!q) return true
+      const title = recordDisplayTitle(r).toLowerCase()
+      const summary = (recordDisplaySummary(r) ?? '').toLowerCase()
+      return title.includes(q) || summary.includes(q)
+    })
+  }, [allRecords.data, everythingQuery, selectedWorkspace])
+
+  const notesRows = useMemo(
+    () =>
+      filteredEverything.filter((r) => {
+        if (isHeldRecord(r)) return false
+        const summary = recordDisplaySummary(r)
+        return Boolean(summary && summary.length > 0)
+      }),
+    [filteredEverything],
+  )
+
+  const renderLifeMapList = (
+    items: LifeMapItem[],
+    section: 'money' | 'subscriptions' | 'open_loops' | 'deals',
+    nextCursor: string | null,
+    completable: boolean,
+  ) => (
+    <>
+      {items.length === 0 ? (
+        <p className={css.empty}>No active items in this view.</p>
+      ) : (
+        <ul className={css.list}>
+          {items.map((item) => (
+            <li key={item.id} className={css.itemRow} data-testid={`lifemap-item-${item.id}`}>
+              <div className={css.itemTop}>
+                <div className={css.itemTitleGroup}>
+                  <div className={css.itemTitle}>{item.title}</div>
+                  <div className={css.itemMeta}>
+                    {item.workspaces.length > 0 ? item.workspaces.join(', ') : item.kind}
+                    {item.waiting_on ? ` · ${item.waiting_on}` : ''}
+                    {item.due_at ? ` · Due ${formatShortDate(item.due_at)}` : ''}
+                    {` · v${item.seq}`}
+                  </div>
+                </div>
+                <div className={css.actions}>
+                  <button
+                    type="button"
+                    className={css.btn}
+                    onClick={() => startEditing(item.id, item.summary)}
+                    disabled={busyId === item.id}
+                  >
+                    Edit Note
+                  </button>
+                  {completable ? (
+                    <button
+                      type="button"
+                      className={`${css.btn} ${css.btnPrimary}`}
+                      onClick={() => void handleCompleteItem(item)}
+                      disabled={busyId === item.id}
+                    >
+                      {busyId === item.id ? 'Completing…' : 'Mark Complete'}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              {item.summary ? <p className={css.itemSummary}>{item.summary}</p> : null}
+              {editingId === item.id ? (
+                <form
+                  className={css.editForm}
+                  onSubmit={(e) =>
+                    void handleSaveSummary(e, {
+                      id: item.id,
+                      versionId: item.current_version_id,
+                      contentHash: item.content_hash,
+                      title: item.title,
+                    })
+                  }
+                >
+                  <input
+                    type="text"
+                    className={css.input}
+                    aria-label={`Edit note for ${item.title}`}
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    placeholder="Add or update kept summary…"
+                  />
+                  <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busyId === item.id}>
+                    Save
+                  </button>
+                  <button type="button" className={css.btn} onClick={() => setEditingId(null)}>
+                    Cancel
+                  </button>
+                </form>
+              ) : null}
+            </li>
+          ))}
+        </ul>
+      )}
+      {nextCursor ? (
+        <div>
+          <button
+            type="button"
+            className={css.btn}
+            disabled={loadingMoreSection === section}
+            onClick={() => void handleLoadMoreSection(section)}
+          >
+            {loadingMoreSection === section ? 'Loading…' : 'Load more'}
+          </button>
+        </div>
+      ) : null}
+    </>
+  )
+
+  return (
+    <div className={css.page}>
+      <ScreenHeader
+        eyebrow="MYBOX"
+        title="MyBox"
+        right={<span className={css.badge}>Single source of truth · Live SQL views</span>}
+      />
+
+      <div className={css.tabBar}>
+        <div role="tablist" aria-label="MyBox tabs" className={css.tabs}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'lifemap'}
+            className={css.tab}
+            onClick={() => setActiveTab('lifemap')}
+          >
+            LifeMap
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'everything'}
+            className={css.tab}
+            onClick={() => setActiveTab('everything')}
+          >
+            Everything ({filteredEverything.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'notes'}
+            className={css.tab}
+            onClick={() => setActiveTab('notes')}
+          >
+            Notes ({notesRows.length})
+          </button>
+        </div>
+
+        <select
+          aria-label="Filter by workspace"
+          className={css.wsSelect}
+          value={selectedWorkspace}
+          onChange={(e) => setSelectedWorkspace(e.target.value)}
+        >
+          <option value="">All Workspaces</option>
+          {workspaces.map((ws) => (
+            <option key={ws.key} value={ws.key}>
+              {ws.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {actionError ? (
+        <div role="alert" className={css.errorBox}>
+          <span>{actionError}</span>
+        </div>
+      ) : null}
+      {actionStatus ? (
+        <div role="status" className={css.statusBox}>
+          {actionStatus}
+        </div>
+      ) : null}
+
+      {activeTab === 'lifemap' ? (
+        <>
+          {lifeMapStatus === 'error' ? (
+            <div role="alert" className={css.errorBox} data-testid="lifemap-error">
+              <span>{lifeMapError ?? 'Could not load LifeMap views.'}</span>
+              <button type="button" className={css.btn} onClick={() => void loadLifeMap()}>
+                Retry
+              </button>
+            </div>
+          ) : null}
+
+          <div className={css.kpiGrid} aria-label="LifeMap summary cards">
+            <div className={css.kpiCard} data-testid="lifemap-kpi-money">
+              <span className={css.kpiLabel}>Money &amp; UPI</span>
+              <span className={css.kpiValue}>{lifeMap ? formatInr(lifeMap.money.kpi.total_amount_inr) : '—'}</span>
+              <span className={css.kpiSub}>
+                {lifeMap ? `${lifeMap.money.kpi.total_count} items` : 'Loading…'}
+                {lifeMap && lifeMap.money.kpi.needs_note_count > 0
+                  ? ` · ${lifeMap.money.kpi.needs_note_count} need a note`
+                  : ''}
+              </span>
+            </div>
+
+            <div className={css.kpiCard} data-testid="lifemap-kpi-subscriptions">
+              <span className={css.kpiLabel}>Subscriptions &amp; Renewals</span>
+              <span className={css.kpiValue}>{lifeMap ? lifeMap.subscriptions.kpi.active_count : '—'}</span>
+              <span className={css.kpiSub}>
+                {lifeMap
+                  ? `${lifeMap.subscriptions.kpi.upcoming_renewals_count} renewing soon · ${formatInr(lifeMap.subscriptions.kpi.monthly_total_inr)}`
+                  : 'Loading…'}
+              </span>
+            </div>
+
+            <div className={css.kpiCard} data-testid="lifemap-kpi-open-loops">
+              <span className={css.kpiLabel}>Open Loops &amp; Waiting-On</span>
+              <span className={css.kpiValue}>{lifeMap ? lifeMap.open_loops.kpi.open_count : '—'}</span>
+              <span className={`${css.kpiSub} ${lifeMap && lifeMap.open_loops.kpi.overdue_count > 0 ? css.kpiWarn : ''}`}>
+                {lifeMap ? `${lifeMap.open_loops.kpi.overdue_count} overdue` : 'Loading…'}
+              </span>
+            </div>
+
+            <div className={css.kpiCard} data-testid="lifemap-kpi-deals">
+              <span className={css.kpiLabel}>Orders, Deals &amp; Travel</span>
+              <span className={css.kpiValue}>{lifeMap ? lifeMap.deals.kpi.active_count : '—'}</span>
+              <span className={css.kpiSub}>
+                {lifeMap ? `${formatInr(lifeMap.deals.kpi.total_value_inr)} active value` : 'Loading…'}
+              </span>
+            </div>
+          </div>
+
+          {lifeMap && lifeMap.money.needs_note_items.length > 0 ? (
+            <section className={css.section} aria-label="Needs a Note UPI queue" data-testid="lifemap-upi-needs-note">
+              <div className={css.sectionHead}>
+                <h2 className={css.sectionTitle}>Needs a Note (Personal UPI)</h2>
+                <span className={`${css.badge} ${css.badgeWarn}`}>
+                  {lifeMap.money.kpi.needs_note_count} waiting
+                </span>
+              </div>
+              <div className={css.list}>
+                {lifeMap.money.needs_note_items.map((upi) => (
+                  <UpiNotePrompt
+                    key={upi.id}
+                    recordId={upi.id}
+                    baseVersionId={upi.current_version_id}
+                    displayLabel={upi.title}
+                    onSave={handleUpiNoteSave}
+                  />
+                ))}
+              </div>
+            </section>
+          ) : null}
+
+          {lifeMap ? (
+            <>
+              <section className={css.section} aria-label="Open Loops and Waiting-On">
+                <div className={css.sectionHead}>
+                  <h2 className={css.sectionTitle}>Open Loops &amp; Waiting-On</h2>
+                  <span className={css.badge}>{lifeMap.open_loops.kpi.open_count}</span>
+                </div>
+                {renderLifeMapList(lifeMap.open_loops.items, 'open_loops', lifeMap.open_loops.next_cursor, true)}
+              </section>
+
+              <section className={css.section} aria-label="Money and UPI">
+                <div className={css.sectionHead}>
+                  <h2 className={css.sectionTitle}>Money &amp; UPI</h2>
+                  <span className={css.badge}>{lifeMap.money.kpi.total_count}</span>
+                </div>
+                {renderLifeMapList(lifeMap.money.items, 'money', lifeMap.money.next_cursor, false)}
+              </section>
+
+              <section className={css.section} aria-label="Subscriptions and Renewals">
+                <div className={css.sectionHead}>
+                  <h2 className={css.sectionTitle}>Subscriptions &amp; Renewals</h2>
+                  <span className={css.badge}>{lifeMap.subscriptions.kpi.active_count}</span>
+                </div>
+                {renderLifeMapList(
+                  lifeMap.subscriptions.items,
+                  'subscriptions',
+                  lifeMap.subscriptions.next_cursor,
+                  false,
+                )}
+              </section>
+
+              <section className={css.section} aria-label="Orders, Deals, Travel and Credentials">
+                <div className={css.sectionHead}>
+                  <h2 className={css.sectionTitle}>Orders, Deals, Travel &amp; Credentials</h2>
+                  <span className={css.badge}>{lifeMap.deals.kpi.active_count}</span>
+                </div>
+                {renderLifeMapList(lifeMap.deals.items, 'deals', lifeMap.deals.next_cursor, true)}
+              </section>
+            </>
+          ) : null}
+
+          <section className={css.section} aria-label="Completed History" data-testid="lifemap-history-section">
+            <div className={css.sectionHead}>
+              <h2 className={css.sectionTitle}>Completed History (Vanished from Active LifeMap)</h2>
+              <span className={css.badge}>{history?.total_count ?? 0}</span>
+            </div>
+            <div className={css.searchRow}>
+              <input
+                type="search"
+                className={css.input}
+                aria-label="Search completed history"
+                placeholder="Search completed loops, deals, or notes…"
+                value={historyQuery}
+                onChange={(e) => setHistoryQuery(e.target.value)}
+              />
+            </div>
+            {historyStatus === 'error' ? (
+              <div role="alert" className={css.errorBox}>
+                <span>{historyError ?? 'Could not load completed history.'}</span>
+                <button type="button" className={css.btn} onClick={() => void loadHistory()}>
+                  Retry
+                </button>
+              </div>
+            ) : (history?.items.length ?? 0) === 0 ? (
+              <p className={css.empty}>No completed items match this filter yet.</p>
+            ) : (
+              <>
+                <ul className={css.list}>
+                  {history!.items.map((item) => (
+                    <li key={item.id} className={css.itemRow} data-testid={`history-item-${item.id}`}>
+                      <div className={css.itemTop}>
+                        <div className={css.itemTitleGroup}>
+                          <div className={css.itemTitle}>{item.title}</div>
+                          <div className={css.itemMeta}>
+                            Completed {formatShortDate(item.completed_at)} · v{item.seq}
+                          </div>
+                        </div>
+                      </div>
+                      {item.summary ? <p className={css.itemSummary}>{item.summary}</p> : null}
+                    </li>
+                  ))}
+                </ul>
+                {history?.next_cursor ? (
+                  <div>
+                    <button
+                      type="button"
+                      className={css.btn}
+                      disabled={loadingMoreSection === 'history'}
+                      onClick={() => void handleLoadMoreHistory()}
+                    >
+                      {loadingMoreSection === 'history' ? 'Loading…' : 'Load more history'}
+                    </button>
+                  </div>
+                ) : null}
+              </>
+            )}
+          </section>
+        </>
+      ) : null}
+
+      {activeTab === 'everything' || activeTab === 'notes' ? (
+        <section className={css.section} aria-label={activeTab === 'everything' ? 'Everything' : 'Notes'}>
+          <div className={css.searchRow}>
+            <input
+              type="search"
+              className={css.input}
+              aria-label={activeTab === 'everything' ? 'Filter all records' : 'Filter notes'}
+              placeholder={activeTab === 'everything' ? 'Filter all canonical records…' : 'Filter notes and summaries…'}
+              value={everythingQuery}
+              onChange={(e) => setEverythingQuery(e.target.value)}
+            />
+          </div>
+
+          {allRecords.status === 'error' ? (
+            <div role="alert" className={css.errorBox}>
+              <span>Could not load canonical records.</span>
+              <button type="button" className={css.btn} onClick={allRecords.reload}>
+                Retry
+              </button>
+            </div>
+          ) : (activeTab === 'everything' ? filteredEverything : notesRows).length === 0 ? (
+            <p className={css.empty}>No records in this view yet.</p>
+          ) : (
+            <ul className={css.list}>
+              {(activeTab === 'everything' ? filteredEverything : notesRows).map((row) => {
+                const title = recordDisplayTitle(row)
+                const summary = recordDisplaySummary(row)
+                const held = isHeldRecord(row)
+                return (
+                  <li key={row.id} className={css.itemRow} data-testid={`mybox-record-${row.id}`}>
+                    <div className={css.itemTop}>
+                      <div className={css.itemTitleGroup}>
+                        <div className={css.itemTitle}>{title}</div>
+                        <div className={css.itemMeta}>
+                          {row.kind} · v{row.current.seq}
+                          {held ? ' · held' : ''}
+                        </div>
+                      </div>
+                      {!held ? (
+                        <button
+                          type="button"
+                          className={css.btn}
+                          onClick={() => startEditing(row.id, summary)}
+                          disabled={busyId === row.id}
+                        >
+                          Edit Note
+                        </button>
+                      ) : null}
+                    </div>
+                    {summary ? <p className={css.itemSummary}>{summary}</p> : null}
+                    {editingId === row.id && !held ? (
+                      <form
+                        className={css.editForm}
+                        onSubmit={(e) =>
+                          void handleSaveSummary(e, {
+                            id: row.id,
+                            versionId: row.current.id,
+                            contentHash: row.current.content_hash,
+                            title,
+                          })
+                        }
+                      >
+                        <input
+                          type="text"
+                          className={css.input}
+                          aria-label={`Edit note for ${title}`}
+                          value={editDraft}
+                          onChange={(e) => setEditDraft(e.target.value)}
+                        />
+                        <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busyId === row.id}>
+                          Save
+                        </button>
+                        <button type="button" className={css.btn} onClick={() => setEditingId(null)}>
+                          Cancel
+                        </button>
+                      </form>
+                    ) : null}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </section>
+      ) : null}
+    </div>
+  )
+}

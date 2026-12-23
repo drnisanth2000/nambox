@@ -10,15 +10,13 @@ import {
   type MailV2Api,
   type WorkspaceOption,
 } from '../api/mailV2'
-import { Approvals } from '../screens/Approvals/Approvals'
-import { Cleanup } from '../screens/Cleanup/Cleanup'
+import type { OutboxTab } from '../api/views'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
+import { MyBox } from '../screens/MyBox/MyBox'
 import { Outbox } from '../screens/Outbox/Outbox'
-import { Rules } from '../screens/Rules/Rules'
 import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
-import { Today } from '../screens/Today/Today'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
 import { ScreenHeader } from '../ui/ScreenHeader'
@@ -51,65 +49,6 @@ function useCompact(): boolean {
     return () => mq.removeEventListener('change', on)
   }, [])
   return compact
-}
-
-function MyBoxShellView({ refreshTick = 0 }: { refreshTick?: number }) {
-  const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [refreshTick], { cacheKey: 'shell:mail:all' })
-  const matters = useApiData((api) => loadAllKindRecords(api, 'matter'), [refreshTick], { cacheKey: 'shell:matter:all' })
-  const mailRows = mail.data ?? []
-  const matterRows = matters.data ?? []
-  return (
-    <div>
-      <ScreenHeader eyebrow="MYBOX" title="MyBox" />
-      <p className={css.recordMeta}>
-        Unified view of your matters and filed mail across workspaces. All edits remain versioned in canonical records.
-      </p>
-      <div className={css.shellCard}>
-        <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Matters ({matterRows.length})</h2>
-        {matters.status === 'error' ? (
-          <div role="alert">
-            <p style={{ margin: '0 0 8px', color: 'var(--danger)' }}>Could not load matters.</p>
-            <button type="button" className={css.refreshBtn} onClick={matters.reload}>Retry</button>
-          </div>
-        ) : (
-          <ul className={css.recordList}>
-            {matterRows.map((row) => (
-              <li key={row.id} className={css.recordRow}>
-                <span>{typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'}</span>
-                <span className={css.recordMeta}>
-                  {typeof row.current.fields.stage === 'string' ? row.current.fields.stage : 'open'}
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
-      </div>
-      <div className={css.shellCard}>
-        <h2 style={{ margin: '0 0 10px', fontSize: 15 }}>Mail ({mailRows.length})</h2>
-        {mail.status === 'error' ? (
-          <div role="alert">
-            <p style={{ margin: '0 0 8px', color: 'var(--danger)' }}>Could not load mail.</p>
-            <button type="button" className={css.refreshBtn} onClick={mail.reload}>Retry</button>
-          </div>
-        ) : (
-          <ul className={css.recordList}>
-            {mailRows.map((row) => {
-              const held = typeof row.current.fields.held === 'string'
-              const title = held
-                ? 'Held: possible patient mail'
-                : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
-              return (
-                <li key={row.id} className={css.recordRow}>
-                  <span>{title}</span>
-                  <span className={css.recordMeta}>{held ? 'held' : 'ordinary'}</span>
-                </li>
-              )
-            })}
-          </ul>
-        )}
-      </div>
-    </div>
-  )
 }
 
 function WorkspaceView({ tag, displayLabel, refreshTick = 0 }: { tag: string; displayLabel: string; refreshTick?: number }) {
@@ -207,6 +146,18 @@ function AuditShellView() {
   )
 }
 
+function isOutboxTab(v: string | null): v is OutboxTab {
+  return v === 'scheduled' || v === 'queue' || v === 'done'
+}
+
+const RETIRED_ROUTE_REDIRECTS: Record<string, string> = {
+  '/': '/inbox',
+  '/today': '/mybox',
+  '/approvals': '/outbox?tab=scheduled',
+  '/cleanup': '/inbox',
+  '/rules': '/outbox?tab=done',
+}
+
 function Screen({
   route,
   search,
@@ -215,6 +166,7 @@ function Screen({
   preferences,
   onPreferences,
   refreshTick,
+  useHttpViews,
 }: {
   route: string
   search: string
@@ -223,6 +175,7 @@ function Screen({
   preferences: UiPreferences
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   refreshTick: number
+  useHttpViews: boolean
 }) {
   const workspaceTag = matchWorkspaceRoute(route, search)
   if (workspaceTag) {
@@ -231,12 +184,14 @@ function Screen({
   }
 
   switch (route) {
-    case '/today':
-      return <Today />
-    case '/outbox':
-      return <Outbox />
+    case '/outbox': {
+      const params = new URLSearchParams(search)
+      const rawTab = params.get('tab')
+      const initialTab: OutboxTab = isOutboxTab(rawTab) ? rawTab : 'done'
+      return <Outbox initialTab={initialTab} useHttpViews={useHttpViews} refreshTick={refreshTick} />
+    }
     case '/mybox':
-      return <MyBoxShellView refreshTick={refreshTick} />
+      return <MyBox workspaces={workspaces} useHttpViews={useHttpViews} refreshTick={refreshTick} />
     case '/settings':
     case '/devices':
       return <Settings preferences={preferences} onPreferences={onPreferences} />
@@ -277,12 +232,6 @@ function Screen({
         </>
       )
     }
-    case '/approvals':
-      return <Approvals />
-    case '/cleanup':
-      return <Cleanup />
-    case '/rules':
-      return <Rules />
     case '/setup':
       return <Setup />
     default:
@@ -290,7 +239,7 @@ function Screen({
         <div>
           <h1>Not found</h1>
           <p>
-            <Link to="/today">Today</Link>
+            <Link to="/inbox">Inbox</Link>
           </p>
         </div>
       )
@@ -489,7 +438,8 @@ function AuthenticatedShell({
   }, [syncStatusState.reload])
 
   useEffect(() => {
-    if (route === '/') replaceRoute('/today')
+    const target = RETIRED_ROUTE_REDIRECTS[route]
+    if (target) replaceRoute(target)
   }, [route])
 
   useEffect(() => {
@@ -667,7 +617,7 @@ function AuthenticatedShell({
         </header>
 
         <main className={css.main}>
-          {route === '/' ? null : (
+          {RETIRED_ROUTE_REDIRECTS[route] ? null : (
             <Screen
               route={route}
               search={search}
@@ -676,6 +626,7 @@ function AuthenticatedShell({
               preferences={preferences}
               onPreferences={change}
               refreshTick={syncRefreshTick}
+              useHttpViews={requireAuth}
             />
           )}
         </main>

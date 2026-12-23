@@ -5,7 +5,7 @@ import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
 import { ApiProvider, useApi } from './ApiContext'
 import { AppFrame } from './AppFrame'
-import { matchWorkspaceRoute, workspacePath } from './router'
+import { navigate, workspacePath } from './router'
 
 async function renderAt(path: string, prepare?: (api: StandInApi) => Promise<void>) {
   window.history.replaceState({}, '', path)
@@ -575,11 +575,60 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     expect(window.location.pathname).toBe('/today')
   })
 
-  it('round-trips dot-only workspace keys via workspacePath and matchWorkspaceRoute', () => {
-    expect(workspacePath('.')).toBe('/workspaces/%2E')
-    expect(workspacePath('..')).toBe('/workspaces/%2E%2E')
-    expect(matchWorkspaceRoute(workspacePath('.'))).toBe('.')
-    expect(matchWorkspaceRoute(workspacePath('..'))).toBe('..')
+  it('navigates dot-only workspace keys without URL normalization and renders matching heading', async () => {
+    expect(workspacePath('.')).toBe('/workspaces?tag=.')
+    expect(workspacePath('..')).toBe('/workspaces?tag=..')
+    await renderAt(workspacePath('.'))
+    expect(window.location.pathname).toBe('/workspaces')
+    expect(window.location.search).toBe('?tag=.')
+    expect(await screen.findByRole('heading', { name: '.' })).toBeTruthy()
+
+    act(() => navigate(workspacePath('..')))
+    expect(window.location.pathname).toBe('/workspaces')
+    expect(window.location.search).toBe('?tag=..')
+    expect(await screen.findByRole('heading', { name: '..' })).toBeTruthy()
+  })
+
+  it('clears local syncError when server lastPulledAt advances even if client clock is +5 min ahead', async () => {
+    window.history.replaceState({}, '', '/today')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const serverStart = new Date(Date.now() - 5 * 60_000).toISOString()
+    const serverNext = new Date(Date.now() - 4 * 60_000).toISOString()
+    let remoteLastPulled = serverStart
+    const getSyncStatus = vi.fn(async () => ({
+      lastPulledAt: remoteLastPulled,
+      syncing: false,
+      lastError: null,
+    }))
+    const syncSpy = vi.spyOn(api, 'syncMail').mockRejectedValueOnce(new Error('partial fail'))
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus,
+            listLabels: async () => ['Clinic'],
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    const chip = await screen.findByTestId('last-pulled-chip')
+    expect(chip.textContent).not.toContain('· error')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh mail' }))
+    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(/· error/)).toBeTruthy()
+
+    // Server advances its timestamp (still behind client's Date.now() by ~4 minutes).
+    remoteLastPulled = serverNext
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:record-erased'))
+    })
+    await screen.findByTestId('last-pulled-chip')
+    await vi.waitFor(() => {
+      expect(screen.getByTestId('last-pulled-chip').textContent).not.toContain('· error')
+    })
   })
 
   it('supports arrow/Home/End keyboard navigation in MailTabsBar linked to Inbox tabpanel', async () => {

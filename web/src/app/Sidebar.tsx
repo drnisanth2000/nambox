@@ -5,7 +5,7 @@
 import { useState } from 'react'
 import type { WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
-import { Link, matchWorkspaceRoute, useRoute, workspacePath } from './router'
+import { Link, matchWorkspaceRoute, useLocationSearch, useRoute, workspacePath } from './router'
 import { useApiData } from './useApiData'
 import type { UiPreferences } from './preferences'
 import css from './Sidebar.module.css'
@@ -80,7 +80,8 @@ export function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const route = useRoute()
-  const activeWorkspace = matchWorkspaceRoute(route)
+  const search = useLocationSearch()
+  const activeWorkspace = matchWorkspaceRoute(route, search)
   const [workspacesOpen, setWorkspacesOpen] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(true)
 

@@ -29,6 +29,8 @@ export function useApiData<T>(
   const ignoreWrites = Boolean(options?.ignoreWrites)
   const effectiveWrites = ignoreWrites ? 0 : writes
   const wipedRef = useRef(false)
+  const epochRetryCountRef = useRef(0)
+  const prevDepsRef = useRef<unknown[]>(deps)
   const [state, setState] = useState<State<T>>(() => {
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
@@ -39,6 +41,7 @@ export function useApiData<T>(
   const [tick, setTick] = useState(0)
   const reload = useCallback(() => {
     wipedRef.current = false
+    epochRetryCountRef.current = 0
     if (cacheKey) cache.invalidate(cacheKey)
     setTick((n) => n + 1)
   }, [cache, cacheKey])
@@ -48,13 +51,29 @@ export function useApiData<T>(
       if (reason === 'device-revoked' && !cacheKey) return
       wipedRef.current = reason !== 'erased'
       setState({ status: 'loading' })
-      if (reason === 'erased') setTick((n) => n + 1)
+      if (reason === 'erased') {
+        epochRetryCountRef.current = 0
+        setTick((n) => n + 1)
+      }
     })
   }, [cache, cacheKey])
 
   useEffect(() => {
+    const prevDeps = prevDepsRef.current
+    if (prevDeps.length !== deps.length || prevDeps.some((d, i) => !Object.is(d, deps[i]))) {
+      epochRetryCountRef.current = 0
+      prevDepsRef.current = deps
+    }
     let current = true // false after unmount or when deps change: a stale response is ignored
     const startEpoch = cache.getEpoch()
+    const maybeRetryEpochChange = () => {
+      // An ordinary cache.invalidate() (not logout/401/device-revoked wipe) bumped epoch
+      // while an ignoreWrites read was in-flight; retry at most once per load/reload to avoid loops.
+      if (ignoreWrites && !wipedRef.current && epochRetryCountRef.current < 1 && !cache.get<T>(cacheKey!)) {
+        epochRetryCountRef.current += 1
+        setTick((n) => n + 1)
+      }
+    }
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
       if (hit) {
@@ -77,11 +96,7 @@ export function useApiData<T>(
           (res) => {
             if (!current) return
             if (cache.getEpoch() !== startEpoch) {
-              // An ordinary cache.invalidate() (not logout/401/device-revoked wipe) bumped epoch
-              // while an ignoreWrites read was in-flight; retry once instead of hanging in loading.
-              if (ignoreWrites && !wipedRef.current && !cache.get<T>(cacheKey)) {
-                setTick((n) => n + 1)
-              }
+              maybeRetryEpochChange()
               return
             }
             if (res.committed) {
@@ -98,9 +113,7 @@ export function useApiData<T>(
           (error: unknown) => {
             if (!current) return
             if (cache.getEpoch() !== startEpoch) {
-              if (ignoreWrites && !wipedRef.current && !cache.get<T>(cacheKey)) {
-                setTick((n) => n + 1)
-              }
+              maybeRetryEpochChange()
               return
             }
             if (!hit) setState({ status: 'error', error })

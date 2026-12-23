@@ -428,4 +428,49 @@ describe('useApiData', () => {
     expect(screen.getByTestId('iw').textContent).toBe('loading:')
     expect(call).toBe(2)
   })
+
+  it('caps automatic ignoreWrites epoch-change retries at 1 per load until explicit reload()', async () => {
+    const api = await setup()
+    const d1 = deferred<string>()
+    const d2 = deferred<string>()
+    const d3 = deferred<string>()
+    const queue = [d1, d2, d3]
+    let call = 0
+    const loader = vi.fn(() => {
+      call += 1
+      return queue[call - 1]?.promise ?? Promise.resolve(`extra-${call}`)
+    })
+    let cacheRef!: ReturnType<typeof useSwrCache>
+    let reloadRef!: () => void
+    function Probe() {
+      cacheRef = useSwrCache()
+      const r = useApiData(() => loader(), [], { cacheKey: 'mail:labels-cap', ignoreWrites: true })
+      reloadRef = r.reload
+      return <p data-testid="cap">{r.status}:{r.data ?? ''}</p>
+    }
+    render(
+      <ApiProvider api={api}>
+        <Probe />
+      </ApiProvider>,
+    )
+    expect(call).toBe(1)
+
+    // First mid-flight invalidation -> retries once (call 2).
+    await act(async () => { cacheRef.invalidate() })
+    await act(async () => d1.resolve('stale-1'))
+    await act(async () => Promise.resolve())
+    expect(call).toBe(2)
+
+    // Second mid-flight invalidation -> MUST NOT loop a 3rd automatic retry.
+    await act(async () => { cacheRef.invalidate() })
+    await act(async () => d2.resolve('stale-2'))
+    await act(async () => Promise.resolve())
+    expect(call).toBe(2)
+
+    // Explicit reload() resets the cap and triggers call 3.
+    await act(async () => { reloadRef() })
+    expect(call).toBe(3)
+    await act(async () => d3.resolve('fresh-3'))
+    expect(screen.getByTestId('cap').textContent).toBe('ready:fresh-3')
+  })
 })

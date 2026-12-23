@@ -54,8 +54,10 @@ export class LiveMail {
     };
     while (!signal.aborted) {
       let failed = false;
+      let roundStarted = false;
       try {
         this.o.onRoundStart?.();
+        roundStarted = true;
       } catch {
         // Observer errors must never stop the live mail loop.
       }
@@ -67,10 +69,12 @@ export class LiveMail {
         failed = true;
         await notify({ failed: true }); // no detail: an error here may quote a mail
       } finally {
-        try {
-          this.o.onRoundEnd?.();
-        } catch {
-          // Observer errors must never stop the live mail loop.
+        if (roundStarted) {
+          try {
+            this.o.onRoundEnd?.();
+          } catch {
+            // Observer errors must never stop the live mail loop.
+          }
         }
       }
       if (signal.aborted) break;

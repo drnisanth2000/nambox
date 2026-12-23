@@ -51,7 +51,7 @@ export class DatabaseOwnWrites implements OwnWrites {
       if (actions.length === 0) return false;
 
       for (const a of actions) {
-        const label = a.label.toLowerCase();
+        const label = a.label.trim().toLowerCase();
         if (a.action_type === 'mail.label_add') expected.add(label);
         else expected.delete(label);
         if (sameStringList([...expected].sort(), observedSorted)) return true;

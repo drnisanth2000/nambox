@@ -222,7 +222,7 @@ function Screen({
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   refreshTick: number
 }) {
-  const workspaceTag = matchWorkspaceRoute(route)
+  const workspaceTag = matchWorkspaceRoute(route, search)
   if (workspaceTag) {
     const matched = workspaces.find((w) => w.key.toLowerCase() === workspaceTag.toLowerCase())
     return <WorkspaceView tag={matched?.key ?? workspaceTag} displayLabel={matched?.label ?? workspaceTag} refreshTick={refreshTick} />
@@ -365,7 +365,7 @@ function AuthenticatedShell({
   const [newDialogOpen, setNewDialogOpen] = useState(false)
   const [syncingManual, setSyncingManual] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
-  const [syncErrorAt, setSyncErrorAt] = useState<string | null>(null)
+  const [syncErrorBaselineAt, setSyncErrorBaselineAt] = useState<string | null | undefined>(undefined)
   const [syncRefreshTick, setSyncRefreshTick] = useState(0)
   const [manualPulledAt, setManualPulledAt] = useState<string | null>(null)
   const [clockTick, setClockTick] = useState(() => Date.now())
@@ -424,20 +424,20 @@ function AuthenticatedShell({
     { cacheKey: 'mail:sync-status' },
   )
 
-  // Clear local syncError once a newer healthy background sync arrives.
+  // Clear local syncError once server lastPulledAt advances past the pre-failure baseline (clock-skew safe).
   useEffect(() => {
-    const remoteAt = syncStatusState.data?.lastPulledAt
+    const remoteAt = syncStatusState.data?.lastPulledAt ?? null
     if (
       syncError
-      && syncErrorAt
-      && remoteAt
-      && remoteAt > syncErrorAt
+      && syncErrorBaselineAt !== undefined
+      && remoteAt !== null
+      && remoteAt !== syncErrorBaselineAt
       && !syncStatusState.data?.lastError
     ) {
       setSyncError(null)
-      setSyncErrorAt(null)
+      setSyncErrorBaselineAt(undefined)
     }
-  }, [syncError, syncErrorAt, syncStatusState.data?.lastError, syncStatusState.data?.lastPulledAt])
+  }, [syncError, syncErrorBaselineAt, syncStatusState.data?.lastError, syncStatusState.data?.lastPulledAt])
 
   useLiveEventsSync(requireAuth)
 
@@ -446,7 +446,7 @@ function AuthenticatedShell({
     const clearShellState = () => {
       setManualPulledAt(null)
       setSyncError(null)
-      setSyncErrorAt(null)
+      setSyncErrorBaselineAt(undefined)
       setPaletteOpen(false)
       setNewDialogOpen(false)
       setExpandedWhileCompact(false)
@@ -525,9 +525,10 @@ function AuthenticatedShell({
 
   const handleManualRefresh = useCallback(async () => {
     if (syncingManual) return
+    const baselineAt = syncStatusState.data?.lastPulledAt ?? null
     setSyncingManual(true)
     setSyncError(null)
-    setSyncErrorAt(null)
+    setSyncErrorBaselineAt(undefined)
     try {
       await api.syncMail()
       const nowIso = new Date().toISOString()
@@ -540,7 +541,7 @@ function AuthenticatedShell({
       labelsState.reload()
     } catch {
       setSyncError('Sync failed; will retry.')
-      setSyncErrorAt(new Date().toISOString())
+      setSyncErrorBaselineAt(baselineAt)
       // Still invalidate and refresh readers so any mail imported before failure shows up.
       cache.invalidate()
       syncStatusState.reload()
@@ -549,7 +550,7 @@ function AuthenticatedShell({
     } finally {
       setSyncingManual(false)
     }
-  }, [api, cache, labelsState.reload, syncStatusState.reload, syncingManual])
+  }, [api, cache, labelsState.reload, syncStatusState.data?.lastPulledAt, syncStatusState.reload, syncingManual])
 
   const onNewDialogKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'Tab' || !newDialogRef.current) return
@@ -561,10 +562,11 @@ function AuthenticatedShell({
     if (focusables.length === 0) return
     const first = focusables[0]!
     const last = focusables[focusables.length - 1]!
-    if (e.shiftKey && document.activeElement === first) {
+    const active = document.activeElement
+    if (e.shiftKey && (active === first || !newDialogRef.current.contains(active))) {
       e.preventDefault()
       last.focus()
-    } else if (!e.shiftKey && document.activeElement === last) {
+    } else if (!e.shiftKey && (active === last || !newDialogRef.current.contains(active))) {
       e.preventDefault()
       first.focus()
     }

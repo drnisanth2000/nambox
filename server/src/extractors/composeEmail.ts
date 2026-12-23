@@ -216,7 +216,7 @@ export function buildComposeEmailPlan(
   const actionParams: Record<string, unknown> = actionType === 'mail.reply'
     ? { mail_id: req.reply_to_mail_id!.trim(), ...outgoingBase, ...sendMeta }
     : actionType === 'mail.save_draft'
-      ? { mail_id: req.reply_to_mail_id?.trim() ?? null, ...outgoingBase }
+      ? { mail_id: req.reply_to_mail_id?.trim() || null, ...outgoingBase }
       : { ...outgoingBase, ...sendMeta };
 
   const isDontRetain = req.retention === 'dont_retain';

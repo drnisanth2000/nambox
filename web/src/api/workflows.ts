@@ -27,7 +27,7 @@ export const RETENTION_OPTIONS: readonly RetentionOptionMeta[] = [
   {
     value: 'dont_retain',
     label: "Don't Retain",
-    hint: 'Zero body or summary saved in NamBox (minimal audit metadata only).',
+    hint: 'Zero-body sent record in NamBox (no body or summary retained on the record).',
   },
   {
     value: 'save_gmail_draft',

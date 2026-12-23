@@ -104,6 +104,39 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
   packs: [],
 };
 
+/**
+ * Idempotently merges any missing default kinds/facets from DEFAULT_BOOTSTRAP_REGISTRY into an
+ * existing tenant registry. Strictly additive: never overwrites existing facets or owner-customized options.
+ */
+export function mergeDefaultRegistryFacets(existing: Registry): { registry: Registry; changed: boolean } {
+  const next: Registry = {
+    kinds: [...(existing.kinds ?? [])],
+    facets: [...(existing.facets ?? [])],
+    packs: [...(existing.packs ?? [])],
+  };
+  let changed = false;
+
+  const existingKinds = new Set(next.kinds.map((k) => k.key));
+  for (const kind of DEFAULT_BOOTSTRAP_REGISTRY.kinds) {
+    if (!existingKinds.has(kind.key)) {
+      next.kinds.push(kind);
+      existingKinds.add(kind.key);
+      changed = true;
+    }
+  }
+
+  const existingFacets = new Set(next.facets.map((f) => f.key));
+  for (const facet of DEFAULT_BOOTSTRAP_REGISTRY.facets) {
+    if (!existingFacets.has(facet.key)) {
+      next.facets.push(facet);
+      existingFacets.add(facet.key);
+      changed = true;
+    }
+  }
+
+  return { registry: next, changed };
+}
+
 function quoteLiteral(text: string): string {
   return `'${text.replaceAll("'", "''")}'`;
 }
@@ -188,12 +221,28 @@ export async function bootstrapDatabase(env: NodeJS.ProcessEnv = process.env): P
       if (!exists) {
         await createTenant(migrator, tenantId, env.NAMBOX_TENANT_NAME?.trim() || 'Owner');
       }
-      // Ensure the tenant has an initial registry with core + GB8 canonical mail facets (preserving any existing registry).
-      await withTenant(migrator, tenantId, (tx) => tx`
-        INSERT INTO registries (tenant_id, registry)
-        VALUES (${tenantId}, ${JSON.stringify(DEFAULT_BOOTSTRAP_REGISTRY)}::text::jsonb)
-        ON CONFLICT (tenant_id) DO NOTHING
-      `);
+      // Ensure the tenant has an initial registry with core + GB8 canonical mail facets,
+      // and idempotently merge any newly added default facets onto existing tenants without overwriting customizations.
+      await withTenant(migrator, tenantId, async (tx) => {
+        await tx`
+          INSERT INTO registries (tenant_id, registry)
+          VALUES (${tenantId}, ${JSON.stringify(DEFAULT_BOOTSTRAP_REGISTRY)}::text::jsonb)
+          ON CONFLICT (tenant_id) DO NOTHING
+        `;
+        const [existingRow] = await tx<{ registry: Registry }[]>`
+          SELECT registry FROM registries WHERE tenant_id = ${tenantId} FOR UPDATE
+        `;
+        if (existingRow) {
+          const merged = mergeDefaultRegistryFacets(existingRow.registry);
+          if (merged.changed) {
+            await tx`
+              UPDATE registries
+                 SET registry = ${JSON.stringify(merged.registry)}::text::jsonb
+               WHERE tenant_id = ${tenantId}
+            `;
+          }
+        }
+      });
     }
   } finally {
     await migrator.end({ timeout: 5 });

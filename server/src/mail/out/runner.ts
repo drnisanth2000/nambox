@@ -450,12 +450,10 @@ export class MailActionRunner {
             });
             await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
                      WHERE id = ${a.id}`;
-            if (retention === 'dont_retain') {
-              // Scrub body from settled action_proposals row once sent so Don't Retain leaves zero body behind.
-              await eraseRecordHistory(tx, this.o.tenantId, {
-                recordId: sentRecordId, actor: SYSTEM, keepCurrent: true, reason: 'compose_dont_retain',
-              });
-            }
+            // Note: `dont_retain` writes a zero-body canonical sent record (`body: ''`, `retention_mode: 'ephemeral'`).
+            // Scrubbing `action_proposals.params` for `mail.new`/`mail.reply` (which do not reference `sentRecordId`
+            // via `about_record_id` or `params->>'mail_id'`) requires a dedicated `0006_record_erasure.sql` trigger
+            // migration and is intentionally deferred to keep GB8 schema-free.
             return 'committed';
           }
 

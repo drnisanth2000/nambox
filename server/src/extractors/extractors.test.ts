@@ -7,7 +7,7 @@ import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { buildProposal } from '../../../web/src/api/core/builder.js';
 import { createApp } from '../app.js';
 import type { AuthService, AuthSession } from '../auth/index.js';
-import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
+import { DEFAULT_BOOTSTRAP_REGISTRY, mergeDefaultRegistryFacets } from '../db/bootstrap.js';
 import { extractCanonicalMetadata } from '../db/records.js';
 import * as dbSchema from '../db/schema.js';
 import { EventBus, type LiveEvent } from '../web/events.js';
@@ -1028,5 +1028,56 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
       .toBe('evil.example.test');
     expect(extractEmailDomain('Coastal Utility <billing@coastalutility.example.test>'))
       .toBe('coastalutility.example.test');
+
+    // Additive registry merge preserves existing tenant options while adding missing GB8 facets
+    const existingTenantRegistry = {
+      kinds: [],
+      facets: [
+        {
+          key: 'workspace_tags',
+          label: 'Workspaces',
+          type: 'multi_select' as const,
+          cardinality: 'many' as const,
+          required: false,
+          sensitivity: 'normal' as const,
+          applies_to: ['mail'],
+          origin: 'core' as const,
+          retired_at: null,
+          options: [
+            { key: 'Personal', label: 'Personal', position: 0 },
+            { key: 'Clinic', label: 'Clinic', position: 1 },
+          ],
+        },
+      ],
+      packs: ['custom-pack'],
+    };
+    const mergedOnce = mergeDefaultRegistryFacets(existingTenantRegistry);
+    expect(mergedOnce.changed).toBe(true);
+    expect(mergedOnce.registry.kinds.some((k) => k.key === 'mail')).toBe(true);
+    expect(mergedOnce.registry.facets.some((f) => f.key === 'upi_note')).toBe(true);
+    expect(mergedOnce.registry.facets.some((f) => f.key === 'loop_status')).toBe(true);
+    // Existing owner-customized workspace_tags options and packs remain untouched
+    const wsFacet = mergedOnce.registry.facets.find((f) => f.key === 'workspace_tags');
+    expect(wsFacet?.options?.map((o) => o.key)).toEqual(['Personal', 'Clinic']);
+    expect(mergedOnce.registry.packs).toEqual(['custom-pack']);
+    // Second merge is idempotent
+    expect(mergeDefaultRegistryFacets(mergedOnce.registry).changed).toBe(false);
+
+    // Whitespace-only reply_to_mail_id normalizes to null on mail.save_draft and passes checkActionParams
+    const draftBlankReplyId = buildComposeEmailPlan(
+      {
+        mode: 'new',
+        reply_to_mail_id: '   ',
+        workspace: 'Personal',
+        from_address: 'personal@example.test',
+        to: ['friend@example.test'],
+        subject: 'Draft note',
+        body: 'Holding draft.',
+        retention: 'save_gmail_draft',
+      },
+      DEFAULT_SYNTHETIC_SEND_AS,
+    );
+    expect(draftBlankReplyId.action_params.mail_id).toBeNull();
+    expect(() => checkActionParams('mail.save_draft', draftBlankReplyId.action_params)).not.toThrow();
   });
 });

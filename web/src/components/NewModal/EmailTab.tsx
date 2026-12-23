@@ -1,0 +1,296 @@
+// GB8 (V2-20): + New -> Email / Reply composer wired to verified Gmail send-as per workspace,
+// 4 explicit retention choices, and optional Waiting for Reply (N days).
+// Never sends email directly: submits an approval-gated §11 proposal.
+import { useMemo, useState, type FormEvent } from 'react'
+import {
+  DEFAULT_SYNTHETIC_SEND_AS,
+  proposeComposeEmail,
+  RETENTION_OPTIONS,
+  type ComposeEmailPayload,
+  type ComposeEmailResponse,
+  type EmailRetentionChoice,
+  type VerifiedSendAsIdentity,
+} from '../../api/workflows'
+import './NewModal.css'
+
+export interface EmailTabProps {
+  mode?: 'new' | 'reply'
+  replyToMailId?: string | null
+  initialWorkspace?: string
+  initialTo?: string
+  initialSubject?: string
+  sendAsIdentities?: readonly VerifiedSendAsIdentity[]
+  onPropose?: (payload: ComposeEmailPayload) => Promise<ComposeEmailResponse>
+}
+
+function parseAddressList(raw: string): string[] {
+  return raw
+    .split(/[,;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+export function EmailTab({
+  mode = 'new',
+  replyToMailId = null,
+  initialWorkspace,
+  initialTo = '',
+  initialSubject = '',
+  sendAsIdentities = DEFAULT_SYNTHETIC_SEND_AS,
+  onPropose,
+}: EmailTabProps) {
+  const workspaces = useMemo(() => {
+    const unique = new Set<string>()
+    for (const id of sendAsIdentities) {
+      if (id.verified) unique.add(id.workspace)
+    }
+    return [...unique]
+  }, [sendAsIdentities])
+
+  const defaultWs = initialWorkspace && workspaces.includes(initialWorkspace)
+    ? initialWorkspace
+    : (workspaces[0] ?? 'Personal')
+
+  const [workspace, setWorkspace] = useState<string>(defaultWs)
+
+  const workspaceIdentities = useMemo(
+    () => sendAsIdentities.filter((id) => id.verified && id.workspace === workspace),
+    [sendAsIdentities, workspace],
+  )
+
+  const [fromAddress, setFromAddress] = useState<string>(
+    workspaceIdentities[0]?.address ?? sendAsIdentities[0]?.address ?? '',
+  )
+  const [toInput, setToInput] = useState<string>(initialTo)
+  const [ccInput, setCcInput] = useState<string>('')
+  const [subject, setSubject] = useState<string>(initialSubject)
+  const [body, setBody] = useState<string>('')
+  const [retention, setRetention] = useState<EmailRetentionChoice>('keep_short_summary')
+  const [waitEnabled, setWaitEnabled] = useState<boolean>(false)
+  const [waitDays, setWaitDays] = useState<number>(3)
+  const [submitting, setSubmitting] = useState<boolean>(false)
+  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<ComposeEmailResponse | null>(null)
+
+  const handleWorkspaceChange = (nextWs: string) => {
+    setWorkspace(nextWs)
+    const nextMatch = sendAsIdentities.find((id) => id.verified && id.workspace === nextWs)
+    setFromAddress(nextMatch?.address ?? '')
+    setError(null)
+  }
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    setResult(null)
+
+    const to = parseAddressList(toInput)
+    const cc = parseAddressList(ccInput)
+    if (to.length === 0) {
+      setError('Enter at least one recipient email address.')
+      return
+    }
+    if (!subject.trim()) {
+      setError('Enter a subject line.')
+      return
+    }
+    if (!body.trim()) {
+      setError('Enter a message body.')
+      return
+    }
+
+    const payload: ComposeEmailPayload = {
+      mode,
+      ...(mode === 'reply' && replyToMailId ? { reply_to_mail_id: replyToMailId } : {}),
+      workspace,
+      from_address: fromAddress,
+      to,
+      ...(cc.length > 0 ? { cc } : {}),
+      subject: subject.trim(),
+      body: body.trim(),
+      retention,
+      ...(waitEnabled ? { waiting_for_reply_days: waitDays } : {}),
+    }
+
+    setSubmitting(true)
+    try {
+      const response = onPropose
+        ? await onPropose(payload)
+        : await proposeComposeEmail(payload)
+      setResult(response)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create email proposal.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <form className="nb-email-form" onSubmit={handleSubmit} data-testid="compose-email-form">
+      <div className="nb-email-grid">
+        <div className="nb-field">
+          <label htmlFor="nb-email-workspace">Workspace</label>
+          <select
+            id="nb-email-workspace"
+            value={workspace}
+            onChange={(e) => handleWorkspaceChange(e.target.value)}
+          >
+            {workspaces.map((ws) => (
+              <option key={ws} value={ws}>
+                {ws}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="nb-field">
+          <label htmlFor="nb-email-from">Verified Gmail send-as</label>
+          <select
+            id="nb-email-from"
+            value={fromAddress}
+            onChange={(e) => setFromAddress(e.target.value)}
+            data-testid="send-as-select"
+          >
+            {workspaceIdentities.map((id) => (
+              <option key={id.address} value={id.address}>
+                {id.display_name} ({id.address})
+              </option>
+            ))}
+          </select>
+          <span className="nb-send-as-badge" data-testid="send-as-verified-badge">
+            ✓ Verified send-as for {workspace}
+          </span>
+        </div>
+      </div>
+
+      <div className="nb-email-grid">
+        <div className="nb-field">
+          <label htmlFor="nb-email-to">To</label>
+          <input
+            id="nb-email-to"
+            type="text"
+            placeholder="recipient@example.test"
+            value={toInput}
+            onChange={(e) => setToInput(e.target.value)}
+          />
+        </div>
+        <div className="nb-field">
+          <label htmlFor="nb-email-cc">Cc (optional)</label>
+          <input
+            id="nb-email-cc"
+            type="text"
+            placeholder="cc@example.test"
+            value={ccInput}
+            onChange={(e) => setCcInput(e.target.value)}
+          />
+        </div>
+      </div>
+
+      <div className="nb-field">
+        <label htmlFor="nb-email-subject">Subject</label>
+        <input
+          id="nb-email-subject"
+          type="text"
+          placeholder="Subject"
+          value={subject}
+          onChange={(e) => setSubject(e.target.value)}
+        />
+      </div>
+
+      <div className="nb-field">
+        <label htmlFor="nb-email-body">Message</label>
+        <textarea
+          id="nb-email-body"
+          placeholder="Write your email…"
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+        />
+      </div>
+
+      <fieldset className="nb-retention-group" data-testid="retention-choices">
+        <legend>NamBox Retention</legend>
+        <div className="nb-retention-options">
+          {RETENTION_OPTIONS.map((opt) => {
+            const active = retention === opt.value
+            return (
+              <label
+                key={opt.value}
+                className={`nb-retention-option${active ? ' nb-retention-option--active' : ''}`}
+                data-testid={`retention-option-${opt.value}`}
+              >
+                <input
+                  type="radio"
+                  name="email-retention"
+                  value={opt.value}
+                  checked={active}
+                  onChange={() => setRetention(opt.value)}
+                />
+                <span>
+                  <span className="nb-retention-option__title">{opt.label}</span>
+                  <span className="nb-retention-option__hint">{opt.hint}</span>
+                </span>
+              </label>
+            )
+          })}
+        </div>
+      </fieldset>
+
+      <div className="nb-waiting-row">
+        <label htmlFor="nb-waiting-toggle">
+          <input
+            id="nb-waiting-toggle"
+            type="checkbox"
+            checked={waitEnabled}
+            onChange={(e) => setWaitEnabled(e.target.checked)}
+          />
+          Waiting for Reply (N days)
+        </label>
+        {waitEnabled && (
+          <label htmlFor="nb-waiting-days">
+            Days
+            <input
+              id="nb-waiting-days"
+              type="number"
+              min={1}
+              max={90}
+              value={waitDays}
+              onChange={(e) => setWaitDays(Math.max(1, Math.min(90, Number(e.target.value) || 1)))}
+              data-testid="waiting-days-input"
+            />
+          </label>
+        )}
+      </div>
+
+      {error && (
+        <div role="alert" className="nb-alert-error" data-testid="compose-email-error">
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div role="status" className="nb-alert-ok" data-testid="compose-email-status">
+          {result.action_type === 'mail.save_draft'
+            ? 'Proposal created to save draft in Gmail Drafts (awaiting your approval).'
+            : `Proposal created (${result.action_type}) — awaiting your approval before sending.`}
+          {result.retention === 'dont_retain' ? ' Zero body or summary will be retained in NamBox.' : ''}
+          {result.waiting_for_reply_days ? ` Tracking Waiting for Reply (${result.waiting_for_reply_days}d).` : ''}
+        </div>
+      )}
+
+      <div className="nb-email-footer">
+        <span className="nb-approval-note">
+          Nothing leaves without you — submits a pending approval proposal.
+        </span>
+        <button type="submit" className="nb-btn-primary" disabled={submitting}>
+          {submitting
+            ? 'Proposing…'
+            : retention === 'save_gmail_draft'
+              ? 'Propose Gmail Draft'
+              : mode === 'reply'
+                ? 'Propose Reply'
+                : 'Propose Email'}
+        </button>
+      </div>
+    </form>
+  )
+}

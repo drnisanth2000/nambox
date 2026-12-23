@@ -29,6 +29,7 @@ import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
+import { mountWorkflowRoutes, type WorkflowRouteDeps } from '../extractors/routes.js';
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
@@ -190,6 +191,8 @@ export interface ApiRouterDeps {
   filing?: FilingRouteDeps;
   /** Optional GB6 V2 router, 3-way study, and Workspace Context Cards dependencies. */
   routerV2?: RouterV2RouteDeps;
+  /** Optional GB8 daily workflows (extractors, ephemeral digest, open loops, compose) dependencies. */
+  workflows?: WorkflowRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -800,6 +803,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       await deps.auth.logout(token);
     } finally {
       sessionCache.deleteByToken(token);
+      workflowsDigestCache.flushAll();
       if (cachedSession) eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
@@ -1057,6 +1061,13 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       : {}),
     onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.filing,
+  });
+
+  const workflowsDigestCache = mountWorkflowRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    ...deps.workflows,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

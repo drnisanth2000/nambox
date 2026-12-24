@@ -48,6 +48,7 @@ import { SmartRouter } from './router/index.js';
 import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
+import { SettingsConfigService } from './setup/SettingsConfigService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
 import { ViewsService } from './views/index.js';
 import {
@@ -153,12 +154,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       }
       const bootstrapToken = env.NAMBOX_BOOTSTRAP_TOKEN?.trim() || undefined;
 
-      const verifiedSendAs = new Set(
+      const envVerifiedSendAs = new Set(
         (env.NAMBOX_VERIFIED_SEND_AS ?? '')
           .split(',')
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean),
       );
+      const verifiedSendAs = new Set<string>(envVerifiedSendAs);
+      const syncVerifiedSendAs = (saved: readonly { address: string }[]) => {
+        verifiedSendAs.clear();
+        for (const addr of envVerifiedSendAs) verifiedSendAs.add(addr);
+        for (const item of saved) verifiedSendAs.add(item.address.trim().toLowerCase());
+      };
       appOpts.records = new ServerApi({
         sql,
         tenantId,
@@ -196,6 +203,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         tenantId,
       };
       const secrets = new SecretStore(sql, keyring);
+      const settingsConfig = new SettingsConfigService({
+        secrets,
+        tenantId,
+        ...(env.NAMBOX_OPENROUTER_MODEL?.trim() ? { defaultModel: env.NAMBOX_OPENROUTER_MODEL.trim() } : {}),
+        onSendAsUpdated: syncVerifiedSendAs,
+      });
+      try {
+        syncVerifiedSendAs(await settingsConfig.getSendAsIdentities());
+      } catch {
+        // Leave env-configured verifiedSendAs active if initial SecretStore load fails.
+      }
+      appOpts.settingsConfig = settingsConfig;
       appOpts.auth = new AuthService({
         sql,
         tenantId,
@@ -218,25 +237,33 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const setupForWorkflows = appOpts.setup as SetupService;
       appOpts.workflows = {
         sendAsIdentities: async () => {
-          if (verifiedSendAs.size === 0) return [];
-          const setupState = await setupForWorkflows.getSetup();
+          const saved = await settingsConfig.getSendAsIdentities();
           const identities: Array<{ workspace: string; address: string; display_name: string; verified: true }> = [];
           const seenPairs = new Set<string>();
-          for (const ws of setupState.workspaces) {
-            const wsName = ws.name.trim();
-            if (!wsName) continue;
-            for (const rawAddr of ws.addresses) {
-              const address = rawAddr.trim().toLowerCase();
-              if (!address || !verifiedSendAs.has(address)) continue;
-              const pairKey = `${wsName.toLowerCase()}::${address}`;
-              if (seenPairs.has(pairKey)) continue;
-              seenPairs.add(pairKey);
-              identities.push({
-                workspace: wsName,
-                address,
-                display_name: `${wsName} Mailbox`,
-                verified: true,
-              });
+          for (const item of saved) {
+            const pairKey = `${item.workspace.toLowerCase()}::${item.address.toLowerCase()}`;
+            if (seenPairs.has(pairKey)) continue;
+            seenPairs.add(pairKey);
+            identities.push(item);
+          }
+          if (envVerifiedSendAs.size > 0) {
+            const setupState = await setupForWorkflows.getSetup();
+            for (const ws of setupState.workspaces) {
+              const wsName = ws.name.trim();
+              if (!wsName) continue;
+              for (const rawAddr of ws.addresses) {
+                const address = rawAddr.trim().toLowerCase();
+                if (!address || !envVerifiedSendAs.has(address)) continue;
+                const pairKey = `${wsName.toLowerCase()}::${address}`;
+                if (seenPairs.has(pairKey)) continue;
+                seenPairs.add(pairKey);
+                identities.push({
+                  workspace: wsName,
+                  address,
+                  display_name: `${wsName} Mailbox`,
+                  verified: true,
+                });
+              }
             }
           }
           return identities;

@@ -28,6 +28,7 @@ import { maybeProposePasswordPdfMismatch } from '../pdf/filing.js';
 import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
+import type { SettingsConfigService } from '../setup/SettingsConfigService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
 import { mountCaptureRoutes, type CaptureRouteDeps } from '../capture/routes.js';
@@ -212,6 +213,11 @@ export interface ApiRouterDeps {
   capture?: CaptureRouteDeps;
   /** Optional GB10 Zoho 4-stage reseller deal tracker & isolated Python worker slot dependencies. */
   zoho?: ZohoRouteDeps;
+  /** Optional tenant-scoped Settings config (per-workspace Send-As + OpenAI-compatible AI provider). */
+  settingsConfig?: Pick<
+    SettingsConfigService,
+    'getSendAsIdentities' | 'saveSendAsIdentities' | 'getAiProviderConfig' | 'saveAiProviderConfig' | 'testAiProviderConnection'
+  >;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1126,9 +1132,44 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   const workflowsDigestCache = mountWorkflowRoutes(api, {
     ...(deps.records ? { records: deps.records } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    ...(deps.settingsConfig && !deps.workflows?.sendAsIdentities
+      ? { sendAsIdentities: () => deps.settingsConfig!.getSendAsIdentities() }
+      : {}),
     onRecordProposalCreated: () => eventBus.publish('proposals.changed', undefined, deps.tenantId),
     onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.workflows,
+  });
+
+  // --- Settings: Per-workspace Send-As & OpenAI-compatible AI provider ---
+
+  api.get('/settings/send-as', async (c) => {
+    if (!deps.settingsConfig) return notBuiltResponse(c);
+    const identities = await deps.settingsConfig.getSendAsIdentities();
+    return c.json({ identities });
+  });
+
+  api.post('/settings/send-as', async (c) => {
+    if (!deps.settingsConfig) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const identities = await deps.settingsConfig.saveSendAsIdentities(body.identities);
+    return c.json({ identities });
+  });
+
+  api.get('/settings/ai-provider', async (c) => {
+    if (!deps.settingsConfig) return notBuiltResponse(c);
+    return c.json(await deps.settingsConfig.getAiProviderConfig());
+  });
+
+  api.post('/settings/ai-provider', async (c) => {
+    if (!deps.settingsConfig) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.settingsConfig.saveAiProviderConfig(body));
+  });
+
+  api.post('/settings/ai-provider/test', async (c) => {
+    if (!deps.settingsConfig) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.settingsConfig.testAiProviderConnection(body));
   });
 
   eventBus.onInternal(

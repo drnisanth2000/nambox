@@ -10,6 +10,7 @@ import {
   type MailV2Api,
   type WorkspaceOption,
 } from '../api/mailV2'
+import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
@@ -19,6 +20,7 @@ import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
+import { formatAuditAction, formatAuditOutcome, formatLocalTime } from '../ui/formatTime'
 import { ScreenHeader } from '../ui/ScreenHeader'
 import { useApi, useLiveEventsSync, useSwrCache, useWriteCount } from './ApiContext'
 import { CommandPalette } from './CommandPalette'
@@ -26,7 +28,7 @@ import { Icon } from './icons'
 import { MailTabsBar } from './MailTabsBar'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
 import { Link, matchWorkspaceRoute, navigate, replaceRoute, useLocationSearch, useRoute } from './router'
-import { MobileBottomNav, Sidebar } from './Sidebar'
+import { MobileBottomNav, Sidebar, type SidebarCounts } from './Sidebar'
 import { useApiData } from './useApiData'
 import css from './AppFrame.module.css'
 
@@ -127,16 +129,24 @@ function AuditShellView() {
     <div>
       <ScreenHeader eyebrow="SETTINGS" title="Audit" />
       <div className={css.shellCard}>
-        {audit.status === 'loading' ? (
+        {audit.status === 'loading' && !audit.data ? (
           <p style={{ margin: 0, color: 'var(--text-3)' }}>Loading audit events…</p>
         ) : (audit.data ?? []).length === 0 ? (
           <p style={{ margin: 0, color: 'var(--text-3)' }}>No audit events recorded yet.</p>
         ) : (
-          <ul className={css.recordList}>
+          <ul className={css.recordList} data-testid="audit-event-list">
             {(audit.data ?? []).slice(0, 30).map((ev) => (
               <li key={ev.id} className={css.recordRow}>
-                <span>{ev.action}</span>
-                <span className={css.recordMeta}>{ev.outcome}</span>
+                <div className={css.auditMain}>
+                  <span className={css.auditAction}>{formatAuditAction(ev.action)}</span>
+                  {ev.reason ? <span className={css.auditReason}>{ev.reason}</span> : null}
+                </div>
+                <div className={css.auditRight}>
+                  <span className={css.auditBadge}>{formatAuditOutcome(ev.outcome)}</span>
+                  <time className={css.recordMeta} dateTime={ev.at}>
+                    {formatLocalTime(ev.at)}
+                  </time>
+                </div>
               </li>
             ))}
           </ul>
@@ -361,8 +371,58 @@ function AuthenticatedShell({
     [api, authFetchImpl, mailV2Api, onUnauthorized, requireAuth],
   )
 
+  const v2Api = useMemo(
+    () =>
+      requireAuth
+        ? createHttpV2Api({
+          ...(authFetchImpl ? { fetch: authFetchImpl } : {}),
+          onUnauthorized,
+        })
+        : createStandInV2Api(api),
+    [api, authFetchImpl, onUnauthorized, requireAuth],
+  )
+
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
   const workspaces = useMemo(() => deriveWorkspaceOptions(registry.data), [registry.data])
+
+  const bootstrapState = useApiData(
+    () => v2Api.getBootstrap(),
+    [v2Api, writes, syncRefreshTick],
+    { cacheKey: 'shell:bootstrap' },
+  )
+
+  const navCounts = useMemo<SidebarCounts | undefined>(() => {
+    const c = bootstrapState.data?.counts
+    if (!c) return undefined
+    const inbox = typeof c.inbox === 'number' ? c.inbox : undefined
+    const pendingActions = typeof c.pending_actions === 'number' ? c.pending_actions : 0
+    const pendingProposals = typeof c.pending_proposals === 'number' ? c.pending_proposals : 0
+    const outbox =
+      typeof c.pending_actions === 'number' || typeof c.pending_proposals === 'number'
+        ? pendingActions + pendingProposals
+        : undefined
+    const items = bootstrapState.data?.initial_records?.items ?? []
+    const myboxOpen = items.filter((item) => {
+      const f = item.fields
+      if (!f || typeof f !== 'object') return false
+      if (typeof f.completed_at === 'string' && f.completed_at.length > 0) return false
+      return Boolean(
+        f.due_at
+        || f.waiting_on
+        || f.needs_note
+        || f.record_kind === 'open_loop'
+        || f.record_kind === 'money'
+        || f.record_kind === 'subscription'
+        || f.record_kind === 'deal',
+      )
+    }).length
+    const mybox = myboxOpen > 0 ? myboxOpen : (typeof c.pending_proposals === 'number' ? c.pending_proposals : undefined)
+    return {
+      ...(inbox !== undefined ? { inbox } : {}),
+      ...(outbox !== undefined ? { outbox } : {}),
+      ...(mybox !== undefined ? { mybox } : {}),
+    }
+  }, [bootstrapState.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -509,6 +569,7 @@ function AuthenticatedShell({
       cache.invalidate('mail:sync-status')
       cache.invalidate('mail:labels')
       cache.invalidate('shell:mail:all')
+      cache.invalidate('shell:bootstrap')
       syncStatusState.reload()
       labelsState.reload()
     } catch {
@@ -519,6 +580,7 @@ function AuthenticatedShell({
       cache.invalidate('mail:sync-status')
       cache.invalidate('mail:labels')
       cache.invalidate('shell:mail:all')
+      cache.invalidate('shell:bootstrap')
       syncStatusState.reload()
       labelsState.reload()
       setSyncRefreshTick((n) => n + 1)
@@ -552,9 +614,16 @@ function AuthenticatedShell({
     : (syncStatusState.data?.lastPulledAt ?? null)
   const effectiveSyncing = syncingManual || Boolean(syncStatusState.data?.syncing)
   const effectiveSyncError = syncError ?? syncStatusState.data?.lastError ?? null
+  const gmailNotConnected = !effectiveSyncing && effectiveLastPulled === null && !syncError
+  const showSyncError = !gmailNotConnected && Boolean(effectiveSyncError)
   const lastPulledText = effectiveSyncing
     ? 'Syncing…'
     : `Last pulled: ${formatLastPulled(effectiveLastPulled, clockTick)}`
+  const syncChipText = gmailNotConnected
+    ? 'Gmail not connected'
+    : showSyncError
+      ? `${lastPulledText} · error`
+      : lastPulledText
 
   return (
     <div className={css.frame}>
@@ -562,9 +631,10 @@ function AuthenticatedShell({
         collapsed={collapsed}
         preferences={preferences}
         workspaces={workspaces}
+        labels={labels}
+        {...(navCounts ? { counts: navCounts } : {})}
         onPreferences={change}
         onToggleCollapsed={toggleCollapsed}
-        onOpenSearch={() => setPaletteOpen(true)}
         onOpenNew={() => openNewDialog()}
         {...(compact ? { onCloseMobile: () => setExpandedWhileCompact(false) } : {})}
       />
@@ -607,10 +677,10 @@ function AuthenticatedShell({
               role="status"
               aria-live="polite"
               data-testid="last-pulled-chip"
-              className={`${css.syncChip} ${effectiveSyncError ? css.syncError : ''}`}
-              title={effectiveSyncError ?? undefined}
+              className={`${css.syncChip} ${showSyncError ? css.syncError : ''} ${gmailNotConnected ? css.syncNeutral : ''}`}
+              title={showSyncError ? (effectiveSyncError ?? undefined) : undefined}
             >
-              <span>{effectiveSyncError ? `${lastPulledText} · error` : lastPulledText}</span>
+              <span>{syncChipText}</span>
             </span>
             <button
               type="button"

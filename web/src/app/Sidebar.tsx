@@ -17,10 +17,22 @@ const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
 }
 const THEME_ICON: Record<UiPreferences['theme'], IconName> = { light: 'sun', dark: 'moon', system: 'half' }
 
-export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
-  { to: '/inbox', icon: 'inbox', label: 'Inbox' },
-  { to: '/outbox', icon: 'out', label: 'Outbox' },
-  { to: '/mybox', icon: 'box', label: 'MyBox' },
+export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' }> = [
+  { to: '/inbox', icon: 'inbox', label: 'Inbox', countKey: 'inbox' },
+  { to: '/outbox', icon: 'out', label: 'Outbox', countKey: 'outbox' },
+  { to: '/mybox', icon: 'box', label: 'MyBox', countKey: 'mybox' },
+]
+
+export const DEFAULT_SIDEBAR_TAGS: ReadonlyArray<string> = [
+  'Invoices',
+  'Memorandums',
+  'Finance',
+]
+
+export const PLACEHOLDER_GMAIL_LABELS: ReadonlyArray<string> = [
+  'Work',
+  'Receipts',
+  'Follow-up',
 ]
 
 export const SETTINGS_SUBLINKS: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
@@ -29,17 +41,57 @@ export const SETTINGS_SUBLINKS: ReadonlyArray<{ to: string; icon: IconName; labe
   { to: '/audit', icon: 'audit', label: 'Audit' },
 ]
 
+export interface SidebarCounts {
+  inbox?: number
+  outbox?: number
+  mybox?: number
+}
+
+const HONORIFICS = new Set(['dr', 'dr.', 'mr', 'mr.', 'mrs', 'mrs.', 'ms', 'ms.', 'prof', 'prof.'])
+
+export function resolveAccountDisplay(
+  account: { display_name?: string; initials?: string } | undefined,
+): { displayName: string; initials: string } {
+  if (!account) return { displayName: '', initials: '' }
+  const rawName = (account.display_name ?? '').trim()
+  const isPlaceholder =
+    rawName.length === 0
+    || /^\[.*\]$/.test(rawName)
+    || /^your\s+name$/i.test(rawName)
+  if (isPlaceholder) {
+    return { displayName: 'Owner', initials: 'NB' }
+  }
+  const words = rawName.split(/\s+/).filter(Boolean)
+  const meaningful = words.length > 1 && HONORIFICS.has(words[0]!.toLowerCase()) ? words.slice(1) : words
+  let derivedInitials = 'NB'
+  if (meaningful.length >= 2) {
+    derivedInitials = `${meaningful[0]![0] ?? ''}${meaningful[meaningful.length - 1]![0] ?? ''}`.toUpperCase()
+  } else if (meaningful.length === 1) {
+    derivedInitials = meaningful[0]!.slice(0, 2).toUpperCase()
+  }
+  const rawInitials = (account.initials ?? '').trim().toUpperCase()
+  const initials =
+    rawInitials.length >= 1 && rawInitials.length <= 2 && rawInitials !== 'YN'
+      ? rawInitials
+      : derivedInitials
+  return { displayName: rawName, initials }
+}
+
 function LiveItem({
   to,
   icon,
   label,
   active,
+  badge,
+  badgeTestId,
   onNavigate,
 }: {
   to: string
   icon: IconName
   label: string
   active: boolean
+  badge?: number
+  badgeTestId?: string
   onNavigate?: () => void
 }) {
   return (
@@ -52,6 +104,11 @@ function LiveItem({
     >
       <Icon name={icon} />
       <span className={css.label}>{label}</span>
+      {typeof badge === 'number' && badge > 0 ? (
+        <span className={css.badge} data-testid={badgeTestId} aria-hidden="true">
+          {badge}
+        </span>
+      ) : null}
     </Link>
   )
 }
@@ -60,9 +117,10 @@ export interface SidebarProps {
   collapsed: boolean
   preferences: UiPreferences
   workspaces: readonly WorkspaceOption[]
+  labels?: readonly string[]
+  counts?: SidebarCounts
   onToggleCollapsed: () => void
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
-  onOpenSearch: () => void
   onOpenNew: () => void
   onCloseMobile?: () => void
 }
@@ -71,16 +129,22 @@ export function Sidebar({
   collapsed,
   preferences,
   workspaces,
+  labels = [],
+  counts,
   onToggleCollapsed,
   onPreferences,
-  onOpenSearch,
   onOpenNew,
   onCloseMobile,
 }: SidebarProps) {
   const route = useRoute()
   const search = useLocationSearch()
   const activeWorkspace = matchWorkspaceRoute(route, search)
+  const searchParams = new URLSearchParams(search)
+  const activeTag = route === '/inbox' ? (searchParams.get('tag') || null) : null
+  const activeLabel = route === '/inbox' ? (searchParams.get('label') || null) : null
   const [workspacesOpen, setWorkspacesOpen] = useState(true)
+  const [tagsOpen, setTagsOpen] = useState(true)
+  const [labelsOpen, setLabelsOpen] = useState(true)
   const [settingsOpen, setSettingsOpen] = useState(true)
 
   const account = useApiData((api) => api.getAccount(), [], { cacheKey: 'shell:account' })
@@ -90,6 +154,13 @@ export function Sidebar({
     kill.status === 'error' ? 'Kill switch (state unknown)' : kill.data?.on ? 'Kill switch (on)' : 'Kill switch'
 
   const settingsActive = route === '/settings' || SETTINGS_SUBLINKS.some((s) => s.to === route)
+  const activeWsOption = activeWorkspace
+    ? workspaces.find((w) => w.key.toLowerCase() === activeWorkspace.toLowerCase())
+    : null
+  const brandSubtitle = activeWorkspace
+    ? `${activeWsOption?.label ?? activeWorkspace} workspace`
+    : 'One inbox, one outbox'
+  const accountDisplay = resolveAccountDisplay(account.data)
 
   return (
     <>
@@ -111,7 +182,7 @@ export function Sidebar({
             <div className={css.brand}>
               NamBox
               <br />
-              <span className={css.brandSub}>Clinic workspace</span>
+              <span className={css.brandSub} data-testid="sidebar-subtitle">{brandSubtitle}</span>
             </div>
           )}
           <button
@@ -134,28 +205,22 @@ export function Sidebar({
           <span className={css.label}>New</span>
         </button>
 
-        <button
-          type="button"
-          aria-label="Search"
-          className={css.searchBtn}
-          onClick={onOpenSearch}
-        >
-          <Icon name="search" size={14} />
-          <span className={css.label}>Search</span>
-          <span className={css.hint} aria-hidden="true">⌘K</span>
-        </button>
-
         <nav aria-label="Places" className={css.places}>
-          {PRIMARY_NAV.map((item) => (
-            <LiveItem
-              key={item.to}
-              to={item.to}
-              icon={item.icon}
-              label={item.label}
-              active={route === item.to}
-              {...(onCloseMobile ? { onNavigate: onCloseMobile } : {})}
-            />
-          ))}
+          {PRIMARY_NAV.map((item) => {
+            const badgeValue = counts?.[item.countKey]
+            return (
+              <LiveItem
+                key={item.to}
+                to={item.to}
+                icon={item.icon}
+                label={item.label}
+                active={route === item.to}
+                badgeTestId={`nav-badge-${item.countKey}`}
+                {...(typeof badgeValue === 'number' ? { badge: badgeValue } : {})}
+                {...(onCloseMobile ? { onNavigate: onCloseMobile } : {})}
+              />
+            )
+          })}
         </nav>
 
         <div className={css.groupSection} role="group" aria-label="Workspaces">
@@ -188,6 +253,84 @@ export function Sidebar({
                 )
               })}
             </nav>
+          ) : null}
+        </div>
+
+        <div className={css.groupSection} role="group" aria-label="Tags">
+          <button
+            type="button"
+            className={css.groupToggle}
+            aria-expanded={tagsOpen}
+            onClick={() => setTagsOpen((v) => !v)}
+          >
+            <span>Tags</span>
+            <Icon name="chev" size={13} />
+          </button>
+          {tagsOpen ? (
+            <nav aria-label="Tag links" className={css.places}>
+              {DEFAULT_SIDEBAR_TAGS.map((tag) => {
+                const to = `/inbox?tag=${encodeURIComponent(tag)}`
+                const active = activeTag?.toLowerCase() === tag.toLowerCase()
+                return (
+                  <Link
+                    key={tag}
+                    to={to}
+                    aria-label={tag}
+                    aria-current={active ? 'page' : undefined}
+                    className={`${css.item} ${active ? css.active : ''}`}
+                    {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+                  >
+                    <Icon name="tag" size={14} />
+                    <span className={css.label}>{tag}</span>
+                  </Link>
+                )
+              })}
+            </nav>
+          ) : null}
+        </div>
+
+        <div className={css.groupSection} role="group" aria-label="Labels">
+          <button
+            type="button"
+            className={css.groupToggle}
+            aria-expanded={labelsOpen}
+            onClick={() => setLabelsOpen((v) => !v)}
+          >
+            <span>Labels</span>
+            <Icon name="chev" size={13} />
+          </button>
+          {labelsOpen ? (
+            labels.length > 0 ? (
+              <nav aria-label="Label links" className={css.places}>
+                {labels.map((label) => {
+                  const to = `/inbox?label=${encodeURIComponent(label)}`
+                  const active = activeLabel?.toLowerCase() === label.toLowerCase()
+                  return (
+                    <Link
+                      key={label}
+                      to={to}
+                      aria-label={label}
+                      aria-current={active ? 'page' : undefined}
+                      className={`${css.item} ${active ? css.active : ''}`}
+                      {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+                    >
+                      <span className={css.labelDot} aria-hidden="true" />
+                      <span className={css.label}>{label}</span>
+                    </Link>
+                  )
+                })}
+              </nav>
+            ) : (
+              <div className={css.placeholderList} data-testid="sidebar-labels-placeholder">
+                {PLACEHOLDER_GMAIL_LABELS.map((placeholder) => (
+                  <span key={placeholder} className={css.placeholderItem} aria-disabled="true">
+                    <span className={css.labelDotMuted} aria-hidden="true" />
+                    <span className={css.label}>{placeholder}</span>
+                  </span>
+                ))}
+                <span className={css.placeholderHint}>Sync Gmail to populate</span>
+              </div>
+            )
           ) : null}
         </div>
 
@@ -233,8 +376,8 @@ export function Sidebar({
         </div>
 
         <div className={css.footer}>
-          <span className={css.avatar}>{account.data?.initials ?? ''}</span>
-          <span className={css.name}>{account.data?.display_name ?? ''}</span>
+          <span className={css.avatar} data-testid="sidebar-avatar">{accountDisplay.initials}</span>
+          <span className={css.name} data-testid="sidebar-account-name">{accountDisplay.displayName}</span>
           <button
             type="button"
             aria-label="Theme"

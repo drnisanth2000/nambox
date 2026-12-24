@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
-import { ApiProvider, useSwrCache } from './ApiContext'
+import { ApiProvider, useApi, useSwrCache } from './ApiContext'
 import { useApiData } from './useApiData'
 
 afterEach(cleanup)
@@ -472,5 +472,79 @@ describe('useApiData', () => {
     expect(call).toBe(3)
     await act(async () => d3.resolve('fresh-3'))
     expect(screen.getByTestId('cap').textContent).toBe('ready:fresh-3')
+  })
+
+  it('keeps cached data visible with zero loading flash during background revalidation after writes', async () => {
+    const api = await setup()
+    const second = deferred<string>()
+    let call = 0
+    const loader = vi.fn(() => {
+      call += 1
+      return call === 1 ? Promise.resolve('initial-view') : second.promise
+    })
+    let ctxApiRef!: ReturnType<typeof useApi>
+    const observedStatuses: string[] = []
+    function SwrProbe() {
+      ctxApiRef = useApi()
+      const r = useApiData(() => loader(), [], { cacheKey: 'route:inbox' })
+      observedStatuses.push(`${r.status}:${r.data ?? ''}`)
+      return <p data-testid="swr">{r.status}:{r.data ?? ''}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <SwrProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('swr').textContent).toBe('ready:initial-view')
+
+    // Trigger a write through ApiProvider: cache.markStale() keeps previous data visible (no loading flash) while revalidating.
+    observedStatuses.length = 0
+    await act(async () => {
+      await ctxApiRef.setKillSwitch(true, 'swr-no-flash-1')
+    })
+    expect(screen.getByTestId('swr').textContent).toBe('ready:initial-view')
+    expect(observedStatuses.some((s) => s.startsWith('loading:'))).toBe(false)
+
+    await act(async () => second.resolve('revalidated-view'))
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('swr').textContent).toBe('ready:revalidated-view')
+  })
+
+  it('hydrates unkeyed pure API readers instantly across route unmount/remount', async () => {
+    const api = await setup()
+    const spy = vi.spyOn(api, 'getRegistry')
+
+    function RouteA() {
+      const reg = useApiData((a) => a.getRegistry(), [])
+      return <p data-testid="reg">{reg.status}:{reg.data ? reg.data.kinds.length : 0}</p>
+    }
+    function Host({ show }: { show: boolean }) {
+      return show ? <RouteA /> : <p data-testid="other">other</p>
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <Host show={true} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('reg').textContent).toMatch(/^ready:[1-9]/)
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    // Switch route away and back: renders ready immediately from SWR cache without loading flash.
+    rerender(
+      <ApiProvider api={api}>
+        <Host show={false} />
+      </ApiProvider>,
+    )
+    rerender(
+      <ApiProvider api={api}>
+        <Host show={true} />
+      </ApiProvider>,
+    )
+    expect(screen.getByTestId('reg').textContent).toMatch(/^ready:[1-9]/)
+    expect(spy).toHaveBeenCalledTimes(1)
   })
 })

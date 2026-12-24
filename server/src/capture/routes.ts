@@ -230,9 +230,12 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
         throw new ApiError(422, 'invalid_params', 'The request body must be a JSON object');
       }
       const body = raw as Record<string, unknown>;
+      if (body.ttl_days !== undefined && typeof body.ttl_days !== 'number') {
+        throw new ApiError(422, 'invalid_params', 'ttl_days must be an integer between 1 and 365 days');
+      }
       const minted = await tokens.mint({
         label: typeof body.label === 'string' ? body.label : '',
-        ...(typeof body.ttl_days === 'number' ? { ttl_days: body.ttl_days } : {}),
+        ...(body.ttl_days !== undefined ? { ttl_days: body.ttl_days } : {}),
       });
       return c.json(minted, 201);
     } catch (err) {

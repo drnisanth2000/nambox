@@ -5,6 +5,7 @@
 // Every Zoho write is strictly §11 approval-gated (`zoho.file_deal` ActionProposal).
 import type { Sql } from 'postgres';
 import type { ActionParamsByType, ActionProposal, NamBoxApi } from '../../../web/src/api/contract.js';
+import { assertValidAuditAction } from '../db/audit.js';
 import { type Json, uuidv7 } from '../db/canonical.js';
 import { changeRecord, contentHash, createRecord, RecordConflict } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
@@ -651,6 +652,7 @@ export function createMemoryZohoDealStore(): ZohoDealStore & {
       return view;
     },
     async updateDeal(recordId, expectedVersionId, next) {
+      assertValidAuditAction(next.action);
       const entry = deals.get(recordId);
       if (!entry) throw new ZohoDealError(404, 'not_found', 'Deal record not found');
       const existing = entry.view;

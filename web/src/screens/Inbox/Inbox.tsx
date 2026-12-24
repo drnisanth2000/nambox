@@ -229,10 +229,11 @@ function buildEngineProposalsForRecord(
     ]
   }
   const fields = record.current.fields
+  const pendingSuggestions = suggestions.filter((p) => p.state === 'pending')
 
   // 1. Generative AI
   const aiFromField = parseFieldEngineSuggestion(fields.ai_suggestion, 'ai', 'Generative AI')
-  const aiProposal = suggestions.find((p) => p.origin === 'agent')
+  const aiProposal = pendingSuggestions.find((p) => p.origin === 'agent')
   let aiOption: EngineProposalOption = aiFromField ?? {
     engine: 'ai',
     label: 'Generative AI',
@@ -274,7 +275,7 @@ function buildEngineProposalsForRecord(
 
   // 3. Plain Code / Rules
   const ruleFromField = parseFieldEngineSuggestion(fields.rule_suggestion, 'rules', 'Plain Code / Rules')
-  const ruleProposal = suggestions.find((p) => p.origin === 'rule')
+  const ruleProposal = pendingSuggestions.find((p) => p.origin === 'rule')
   const senderLower = text(fields.sender).toLowerCase()
   const titleLower = text(fields.title).toLowerCase()
   const matchedRule = rules.find((r) => {
@@ -899,8 +900,22 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         setMobileDrawerOpen(false)
         setExpandedId(null)
       }
-      const idx = shown.findIndex((m) => m.id === target.id)
-      const next = shown[idx + 1] ?? shown[idx - 1] ?? null
+      // Qodo #5: Prefer the next visible item on the current page; if crossing pages, sync page state.
+      const pageIdx = pageItems.findIndex((m) => m.id === target.id)
+      const nextOnPage = pageIdx >= 0 ? (pageItems[pageIdx + 1] ?? pageItems[pageIdx - 1] ?? null) : null
+      let next = nextOnPage
+      if (!next) {
+        const shownIdx = shown.findIndex((m) => m.id === target.id)
+        const fallbackNext = shownIdx >= 0 ? (shown[shownIdx + 1] ?? shown[shownIdx - 1] ?? null) : null
+        next = fallbackNext
+        if (next) {
+          const remaining = shown.filter((m) => m.id !== target.id)
+          const nextRemainingIdx = remaining.findIndex((m) => m.id === next!.id)
+          if (nextRemainingIdx >= 0) {
+            setPage(Math.floor(nextRemainingIdx / INBOX_PAGE_SIZE) + 1)
+          }
+        }
+      }
       setSelected(next?.id ?? null)
       if (!isCompactViewport) {
         setExpandedId(next?.id ?? null)
@@ -975,14 +990,19 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       return boundedKey(prefix, parts, nonce)
     }
 
-    // Step 2: Saved or Renamed non-quarantined attachments -> approval-gated pdf.file proposals
+    // Step 2: Saved or Renamed non-quarantined PDF attachments -> approval-gated pdf.file proposals
     // Critical #1: Never run pdf.file on held or un-decrypted PHI records.
+    // Qodo #2 & #3: Only submit PDFs to pdf.file, and apply shared FilingPicker filename only for single-PDF emails.
     if (draft.retention !== 'ignore' && !isMaskedTarget) {
       const attachments = extractAttachments(target)
-      for (const att of attachments) {
-        if (att.quarantined) continue
+      const savedPdfs = attachments.filter((att) => {
+        if (att.quarantined || !att.isPdf) return false
+        const act = draft.attachmentActions[att.id]
+        return act === 'save' || act === 'rename'
+      })
+      const useSharedFilingName = savedPdfs.length === 1
+      for (const att of savedPdfs) {
         const action = draft.attachmentActions[att.id]
-        if (action !== 'save' && action !== 'rename') continue
         const stepKey = `pdf-${att.id}`
         if (!shouldRun(stepKey)) continue
 
@@ -998,12 +1018,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           })
           return
         }
-        // CR #50 + Major #2: password_protected=false sends file_name; password_protected=true MUST send null.
+        // CR #50 + Major #2 + Qodo #3: password_protected=true MUST send null; multi-PDF uses per-attachment name.
         const passwordProtected = Boolean(att.passwordProtected || draft.filingPasswordProtected)
         const resolvedName = passwordProtected
           ? null
           : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '')
-            || (draft.filingFileName?.trim() || '')
+            || (useSharedFilingName ? (draft.filingFileName?.trim() || '') : '')
             || att.name
         const fileKey = keyForStep(stepKey, 'gb4-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'])
         try {
@@ -1318,17 +1338,16 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           return
         }
       }
-      setActionedIds((prev) => new Set(prev).add(target.id))
-      advanceAfterAction()
-      setSyncNotice(
-        queuedOutbox
-          ? 'Queued in Outbox'
-          : (wroteServer || tagsChanged || Boolean(draft.internalRemark.trim()))
-            ? 'Saved to MyBox'
-            : 'Kept in Inbox',
-      )
+      const didTriageAction = queuedOutbox || wroteServer || tagsChanged || Boolean(draft.internalRemark.trim())
+      if (didTriageAction) {
+        setActionedIds((prev) => new Set(prev).add(target.id))
+        advanceAfterAction()
+        setSyncNotice(queuedOutbox ? 'Queued in Outbox' : 'Saved to MyBox')
+      } else {
+        setSyncNotice('Kept in Inbox')
+      }
     }
-  }, [api, captures, handleIgnoreAndBin, handleQuickArchive, isCompactViewport, ownerDecryptedViews, patientOverrides, shown, tagOptions, upsertLearnedRule])
+  }, [api, captures, handleIgnoreAndBin, handleQuickArchive, isCompactViewport, ownerDecryptedViews, pageItems, patientOverrides, shown, tagOptions, upsertLearnedRule])
 
   const handleCommitPipeline = useCallback(
     (target: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) =>
@@ -2243,6 +2262,7 @@ function MailPanel({
           ) : null}
 
           <ProposalCommandCenter
+            key={mail.id}
             mail={mail}
             tagOptions={tagOptions}
             similarMails={similarMails}

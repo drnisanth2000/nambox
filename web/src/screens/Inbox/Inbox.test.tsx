@@ -1277,5 +1277,66 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
       vi.useRealTimers()
     }
   })
+
+  it('preserves per-attachment filenames for multi-PDF emails and keeps no-op Keep emails visible in Inbox (Qodo #3, #4)', async () => {
+    const pdfParams: Array<Record<string, unknown>> = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              const page = await target.queryRecords(q)
+              if (q.kinds[0] !== 'mail') return page
+              return {
+                ...page,
+                rows: page.rows.map((r) => (r.id !== 'mail-1' ? r : {
+                  ...r,
+                  current: {
+                    ...r.current,
+                    fields: {
+                      ...r.current.fields,
+                      attachments: [
+                        { name: 'first-invoice.pdf', mime: 'application/pdf', size_bytes: 12000, sha256: '1'.repeat(64) },
+                        { name: 'second-receipt.pdf', mime: 'application/pdf', size_bytes: 14000, sha256: '2'.repeat(64) },
+                      ],
+                    },
+                  },
+                })),
+              }
+            }
+          }
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'pdf.file') pdfParams.push(args[1] as Record<string, unknown>)
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    // Qodo #3: Multi-PDF email does NOT overwrite both filenames with one shared FilingPicker name
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+    await screen.findByTestId('inbox-action-status')
+    expect(pdfParams).toHaveLength(2)
+    expect(pdfParams[0]?.file_name).toBe('first-invoice.pdf')
+    expect(pdfParams[1]?.file_name).toBe('second-receipt.pdf')
+
+    // Qodo #4: No-op Keep (Learn unchecked, zero edits) shows "Kept in Inbox" and leaves mail visible
+    open('Timetable change')
+    const center2 = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center2).getByRole('radio', { name: 'Keep' }))
+    const learnCb = within(center2).getByLabelText('Learn') as HTMLInputElement
+    if (learnCb.checked) fireEvent.click(learnCb)
+    fireEvent.click(within(center2).getByTestId('do-it-btn'))
+
+    expect((await screen.findByTestId('inbox-action-status')).textContent).toBe('Kept in Inbox')
+    expect(screen.getByTestId('inbox-row-mail-2')).toBeTruthy()
+  })
 })
 

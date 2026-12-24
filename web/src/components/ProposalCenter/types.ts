@@ -190,15 +190,15 @@ export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
       : typeof obj.size === 'number' && Number.isFinite(obj.size)
         ? obj.size
         : 0
-    const dedupKey = `${name.toLowerCase()}::${sizeBytes}`
-    if (seen.has(dedupKey)) continue
-    seen.add(dedupKey)
     const rawSha = typeof obj.sha256 === 'string'
       ? obj.sha256.trim()
       : typeof obj.blob_sha256 === 'string'
         ? obj.blob_sha256.trim()
         : ''
     const sha256 = SHA256_HEX_RE.test(rawSha) ? rawSha.toLowerCase() : null
+    const dedupKey = sha256 ? `sha:${sha256}` : `ns:${name.toLowerCase()}::${sizeBytes}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
     const isPdf = mime.toLowerCase() === 'application/pdf' || /\.pdf$/i.test(name)
     const inline = obj.inline === true
     const passwordProtected = obj.password_protected === true

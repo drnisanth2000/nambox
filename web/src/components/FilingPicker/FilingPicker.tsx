@@ -95,7 +95,9 @@ export function FilingPicker({
     return base
   }, [workspaces, initialWorkspace])
 
-  const [target, setTarget] = useState<FilingTarget>(initialTarget)
+  const [target, setTarget] = useState<FilingTarget>(
+    initialPasswordProtected && initialTarget === 'gdrive' ? 'mac' : initialTarget,
+  )
   const [workspace, setWorkspace] = useState(initialWorkspace.trim() || workspaceOptions[0] || 'Personal')
   const [category, setCategory] = useState(initialCategory)
   const [permanent, setPermanent] = useState(false)
@@ -114,10 +116,14 @@ export function FilingPicker({
   const desktopBridge = getDesktopBridge()
   const hasMacFolderPicker = typeof desktopBridge?.pickFilingFolder === 'function'
 
-  // Clear transient password whenever unchecked or unmounted.
+  // Clear transient password whenever unchecked or unmounted; switch gdrive -> mac while locked (Qodo #7).
   useEffect(() => {
-    if (!passwordProtected) setLocalPassword('')
-  }, [passwordProtected])
+    if (!passwordProtected) {
+      setLocalPassword('')
+    } else if (target === 'gdrive') {
+      setTarget('mac')
+    }
+  }, [passwordProtected, target])
 
   useEffect(() => {
     return () => {
@@ -238,20 +244,25 @@ export function FilingPicker({
       </p>
 
       <div className="nb-fp-segmented" role="group" aria-label="Filing destination">
-        {TARGET_OPTIONS.map((opt) => (
-          <button
-            key={opt.key}
-            type="button"
-            className="nb-fp-segment"
-            aria-pressed={target === opt.key}
-            onClick={() => {
-              setTarget(opt.key)
-              setStatusMessage(null)
-            }}
-          >
-            {opt.label}
-          </button>
-        ))}
+        {TARGET_OPTIONS.map((opt) => {
+          const disabled = passwordProtected && opt.key === 'gdrive'
+          return (
+            <button
+              key={opt.key}
+              type="button"
+              className="nb-fp-segment"
+              aria-pressed={target === opt.key}
+              disabled={disabled}
+              title={disabled ? 'Password-protected PDFs unlock locally on Mac first' : undefined}
+              onClick={() => {
+                setTarget(opt.key)
+                setStatusMessage(null)
+              }}
+            >
+              {opt.label}
+            </button>
+          )
+        })}
       </div>
 
       <div className="nb-fp-grid">

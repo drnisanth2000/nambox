@@ -157,7 +157,7 @@ function initialDraftFor(mail: RecordView, isPatientClassified: boolean): Propos
   const attachments = extractAttachments(mail)
   const attachmentActions: Record<string, AttachmentAction> = {}
   for (const att of attachments) {
-    attachmentActions[att.id] = att.quarantined || att.autoSkippedSignature ? 'dont_save' : 'save'
+    attachmentActions[att.id] = att.quarantined || att.autoSkippedSignature || !att.isPdf ? 'dont_save' : 'save'
   }
   const existingWorkspaces = Array.isArray(mail.current.fields.workspace_tags)
     ? (mail.current.fields.workspace_tags as string[])
@@ -293,15 +293,8 @@ export function ProposalCommandCenter({
     setEngineNotice(`Loaded ${opt.label} proposal into draft — review and click Do it! to approve.`)
   }
 
-  const validTagKeys = useMemo(() => new Set(tagOptions.map((t) => t.key)), [tagOptions])
-
   const handleFilingPickerChange = useCallback((filingDraft: FilingProposalDraft) => {
     setDraft((prev) => {
-      const nextWorkspaces = filingDraft.workspace
-        && validTagKeys.has(filingDraft.workspace)
-        && !prev.workspaces.includes(filingDraft.workspace)
-        ? [filingDraft.workspace, ...prev.workspaces]
-        : prev.workspaces
       if (
         prev.filingTarget === filingDraft.target
         && prev.filingFolder === filingDraft.folder
@@ -311,7 +304,6 @@ export function ProposalCommandCenter({
         && prev.filingCategory === filingDraft.category
         && prev.filingPermanent === filingDraft.permanent
         && prev.filingWorkspace === filingDraft.workspace
-        && nextWorkspaces === prev.workspaces
       ) {
         return prev
       }
@@ -325,10 +317,9 @@ export function ProposalCommandCenter({
         filingCategory: filingDraft.category,
         filingPermanent: filingDraft.permanent,
         filingWorkspace: filingDraft.workspace,
-        workspaces: nextWorkspaces,
       }
     })
-  }, [validTagKeys])
+  }, [])
 
   useEffect(() => {
     setDraft((prev) => {
@@ -358,9 +349,9 @@ export function ProposalCommandCenter({
     ? (isPatientClassified ? 'Patient / Classified (encrypted)' : 'Held: possible patient mail')
     : (typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)')
   const hasQuarantined = attachments.some((a) => a.quarantined)
-  // CR #33: show filing target box whenever either Save or Rename is active on a non-quarantined attachment.
+  // CR #33 + Qodo #2: show filing target box whenever Save or Rename is active on a non-quarantined PDF attachment.
   const hasSavedAttachment = !masked && attachments.some(
-    (a) => !a.quarantined && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
+    (a) => !a.quarantined && a.isPdf && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
   )
   const hasPasswordPdf = !masked && attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
@@ -602,13 +593,16 @@ export function ProposalCommandCenter({
                           ) : att.autoSkippedSignature ? (
                             <span className={css.attMeta}>Auto-skipped signature</span>
                           ) : !att.isPdf ? (
-                            <span className={css.attMeta}>{att.mime.includes('word') ? 'DOCX' : att.mime.includes('sheet') || att.mime.includes('excel') ? 'XLSX' : 'Document'}</span>
+                            <span className={css.attMeta}>
+                              Non-PDF ({att.mime.includes('word') ? 'DOCX' : att.mime.includes('sheet') || att.mime.includes('excel') ? 'XLSX' : 'Document'})
+                            </span>
                           ) : null}
                         </div>
                         <div className={css.segmented} role="group" aria-label={`Action for ${att.name}`}>
                           {ATTACHMENT_ACTIONS.map((act) => {
                             const disabled = Boolean(act.comingSoon)
                               || (att.quarantined && act.key !== 'dont_save')
+                              || (!att.isPdf && (act.key === 'save' || act.key === 'rename'))
                             return (
                               <button
                                 key={act.key}

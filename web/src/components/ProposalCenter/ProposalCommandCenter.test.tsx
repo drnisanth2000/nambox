@@ -500,4 +500,37 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('true')
     expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('false')
   })
+
+  it('defaults non-PDF attachments to Don\'t save, deduplicates distinct attachments by sha256, and does not mutate draft.workspaces from FilingPicker (Qodo #2, #6, #11)', () => {
+    const mail = makeSyntheticMail({
+      workspace_tags: [],
+      attachments: [
+        { name: 'report.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size_bytes: 12000 },
+        { name: 'receipt.pdf', mime: 'application/pdf', size_bytes: 20480, sha256: 'a'.repeat(64) },
+        { name: 'receipt.pdf', mime: 'application/pdf', size_bytes: 20480, sha256: 'b'.repeat(64) },
+      ],
+    })
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Qodo #2: DOCX defaults to Don't save and disables Save/Rename
+    const docxGroup = screen.getByRole('group', { name: 'Action for report.docx' })
+    expect((within(docxGroup).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(docxGroup).getByRole('button', { name: 'Rename' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(within(docxGroup).getByRole('button', { name: "Don't save" }).getAttribute('aria-pressed')).toBe('true')
+
+    // Qodo #6: Both receipt.pdf files with distinct sha256 hashes are preserved
+    expect(screen.getAllByTestId('pipeline-att-receipt.pdf')).toHaveLength(2)
+
+    // Qodo #11: FilingPicker workspace does NOT silently press Personal in Step 3 NamBox chips
+    const namboxZone = screen.getByTestId('step-3-nambox')
+    expect(within(namboxZone).getByRole('button', { name: 'Personal' }).getAttribute('aria-pressed')).toBe('false')
+  })
 })

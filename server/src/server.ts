@@ -345,7 +345,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const gmailAddress = env.NAMBOX_GMAIL_ADDRESS?.trim();
       if (gmailAddress) {
         const login = gmailLogin(secrets, tenantId, gmailAddress);
-        const sender = createGmailSender({ login, verifiedSendAs });
+        const sender = createGmailSender({ login, verifiedSendAs: () => verifiedSendAs });
         let activeSpamScan: Promise<import('./guards/index.js').SpamRescueScanResult> | null = null;
         const runSpamRescueScan = async (): Promise<import('./guards/index.js').SpamRescueScanResult> => {
           if (activeSpamScan) return activeSpamScan;

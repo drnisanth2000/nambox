@@ -153,29 +153,54 @@ describe('SettingsConfigService & /api/v1/settings/* routes', () => {
     expect(store.get(`${TENANT_ID}:${AI_PROVIDER_API_KEY_SECRET_KEY}`)).toBe(fakeKey);
     expect(store.get(`${TENANT_ID}:${OPENROUTER_API_KEY_SECRET_KEY}`)).toBe(fakeKey);
 
-    // Updating model without api_key preserves the sealed key
+    // Updating model on the SAME origin without api_key preserves the sealed key
     const p2 = await app.request(postJson('/settings/ai-provider', {
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'anthropic/claude-3.5-sonnet',
+    }));
+    expect(p2.status).toBe(200);
+    expect(await p2.json()).toEqual({
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'anthropic/claude-3.5-sonnet',
+      has_api_key: true,
+    });
+
+    // Qodo #7: Changing base_url to a DIFFERENT origin without api_key automatically clears the old provider's sealed keys
+    const pOriginChange = await app.request(postJson('/settings/ai-provider', {
       preset: 'openai_compatible',
       base_url: 'http://localhost:11434/v1',
       model: 'llama3.2:latest',
     }));
-    expect(p2.status).toBe(200);
-    expect(await p2.json()).toEqual({
+    expect(pOriginChange.status).toBe(200);
+    expect(await pOriginChange.json()).toEqual({
       preset: 'openai_compatible',
       base_url: 'http://localhost:11434/v1',
       model: 'llama3.2:latest',
-      has_api_key: true,
+      has_api_key: false,
     });
+    expect(store.has(`${TENANT_ID}:${AI_PROVIDER_API_KEY_SECRET_KEY}`)).toBe(false);
+    expect(store.has(`${TENANT_ID}:${OPENROUTER_API_KEY_SECRET_KEY}`)).toBe(false);
 
-    // clear_api_key removes the sealed key
+    // Save a new key on localhost, then clear_api_key removes it
     const p3 = await app.request(postJson('/settings/ai-provider', {
+      preset: 'openai_compatible',
+      base_url: 'http://localhost:11434/v1',
+      model: 'llama3.2:latest',
+      api_key: 'test-ai-key-local-2',
+    }));
+    expect(p3.status).toBe(200);
+    expect(await p3.json()).toMatchObject({ has_api_key: true });
+
+    const p4 = await app.request(postJson('/settings/ai-provider', {
       preset: 'openai_compatible',
       base_url: 'http://localhost:11434/v1',
       model: 'llama3.2:latest',
       clear_api_key: true,
     }));
-    expect(p3.status).toBe(200);
-    expect(await p3.json()).toEqual({
+    expect(p4.status).toBe(200);
+    expect(await p4.json()).toEqual({
       preset: 'openai_compatible',
       base_url: 'http://localhost:11434/v1',
       model: 'llama3.2:latest',

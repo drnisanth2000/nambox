@@ -334,6 +334,16 @@ export class SettingsConfigService {
       }
     }
 
+    const prev = await this.getAiProviderConfig();
+    let originChanged = false;
+    if (prev.base_url) {
+      try {
+        originChanged = new URL(base_url).origin !== new URL(prev.base_url).origin;
+      } catch {
+        originChanged = true;
+      }
+    }
+
     await this.secrets.put(
       this.tenantId,
       AI_PROVIDER_CONFIG_SECRET_KEY,
@@ -352,6 +362,13 @@ export class SettingsConfigService {
       } else {
         await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
       }
+    } else if (originChanged) {
+      // Closing 2-step origin-change exfiltration: changing base_url origin without supplying a new key
+      // automatically clears the previous provider's sealed API key(s).
+      await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
+      await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
+    } else if (preset !== 'openrouter') {
+      await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
     }
 
     return this.getAiProviderConfig();

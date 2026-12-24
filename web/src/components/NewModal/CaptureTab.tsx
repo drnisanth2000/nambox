@@ -7,6 +7,7 @@ import {
   type CapturePayload,
   type CaptureReceipt,
 } from '../../api/capture'
+import { Link } from '../../app/router'
 import './NewModal.css'
 import './CaptureTab.css'
 
@@ -17,6 +18,7 @@ export interface CaptureTabProps {
   workspaces?: readonly CaptureWorkspaceOption[]
   onCapture?: (payload: CapturePayload, idempotencyKey?: string) => Promise<CaptureReceipt>
   onCaptured?: (receipt: CaptureReceipt) => void
+  onNavigateSettings?: () => void
 }
 
 function makeCaptureIntentKey(): string {
@@ -31,6 +33,7 @@ export function CaptureTab({
   workspaces = ['Personal', 'Company', 'Clinic'],
   onCapture,
   onCaptured,
+  onNavigateSettings,
 }: CaptureTabProps) {
   const normalizedWorkspaces = workspaces.map((ws) =>
     typeof ws === 'string' ? { key: ws, label: ws } : { key: ws.key, label: ws.label },
@@ -120,6 +123,10 @@ export function CaptureTab({
       data-testid="capture-tab-form"
       noValidate
     >
+      <p className="nb-capture-lead">
+        Capture a quick note, link, or follow-up straight to your Inbox.
+      </p>
+
       <div className="nb-field">
         <label className="nb-field__label" htmlFor="nb-capture-text">
           Quick Capture
@@ -134,7 +141,7 @@ export function CaptureTab({
             if (error) setError(null)
           }}
           onKeyDown={handleTextareaKeyDown}
-          placeholder="Jot a note, paste a link, or drop a quick thought… lands straight in Inbox (⌘↵ to save)"
+          placeholder="Write a quick note, paste a link, or jot a follow-up…"
           rows={5}
           data-testid="capture-textarea"
         />
@@ -150,7 +157,6 @@ export function CaptureTab({
         >
           {showOptions ? 'Hide optional fields' : 'More options (title, link, workspace)'}
         </button>
-        <span className="nb-capture-hint">Zero-field default · ⌘↵</span>
       </div>
 
       {showOptions && (
@@ -225,9 +231,18 @@ export function CaptureTab({
       )}
 
       <div className="nb-form-actions">
-        <span className="nb-capture-shortcut-note">
-          iPhone Shortcut posts to <code>/api/v1/capture</code> with a scoped Bearer token.
-        </span>
+        <Link
+          to="/settings"
+          className="nb-capture-settings-link"
+          data-testid="capture-shortcut-settings-link"
+          onClick={(e) => {
+            if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              onNavigateSettings?.()
+            }
+          }}
+        >
+          Set up iPhone Shortcut in Settings
+        </Link>
         <button
           type="submit"
           className="nb-btn-primary"

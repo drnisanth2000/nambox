@@ -308,4 +308,285 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(draftBtn.disabled).toBe(true)
     expect(screen.queryByTestId('microform-reply')).toBeNull()
   })
+
+  it('embeds unified FilingPicker in Step 2, reads record.current.attachments and fields.attachments (PDF/DOCX/XLSX), and shows password-protected PDF badge (#8)', () => {
+    const base = makeSyntheticMail({
+      attachments: [
+        { name: '2026-11-01 CoastalBank Statement.pdf', mime: 'application/pdf', size_bytes: 48200, password_protected: true },
+      ],
+    })
+    const withTopLevel = {
+      ...base,
+      current: {
+        ...base.current,
+        attachments: [
+          { name: 'Q3-Report.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size_bytes: 21500 },
+          { name: 'GST-Ledger.xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', size_bytes: 16400 },
+        ],
+      },
+    } as unknown as RecordView
+
+    render(
+      <ProposalCommandCenter
+        mail={withTopLevel}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('pipeline-att-Q3-Report.docx')).toBeTruthy()
+    expect(screen.getByTestId('pipeline-att-GST-Ledger.xlsx')).toBeTruthy()
+    expect(screen.getByTestId('att-password-2026-11-01 CoastalBank Statement.pdf').textContent).toContain('Password-protected')
+
+    const filingBox = screen.getByTestId('filing-target-box')
+    expect(within(filingBox).getByRole('button', { name: 'Google Drive' })).toBeTruthy()
+    expect(within(filingBox).getByRole('button', { name: 'Mac Folder' })).toBeTruthy()
+    expect(within(filingBox).getByRole('button', { name: 'Both' })).toBeTruthy()
+    expect(within(filingBox).getByTestId('filing-fy-badge').textContent).toBe('FY2026-27')
+    expect(within(filingBox).getByTestId('filing-path-preview').textContent).toContain('FY2026-27')
+  })
+
+  it('surfaces all 3 engines (Generative AI, Decision Model / Local ML, Plain Code / Rules) and populates draft on click without auto-executing (#9)', () => {
+    const onCommit = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'Generative AI',
+            status: 'ready',
+            workspaces: ['Clinic'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+          },
+          {
+            engine: 'ml',
+            label: 'Decision Model / Local ML',
+            status: 'not_run',
+            workspaces: [],
+            tags: [],
+            disposition: null,
+          },
+          {
+            engine: 'rules',
+            label: 'Plain Code / Rules',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Receipts'],
+            disposition: 'archive',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const strip = screen.getByTestId('three-engine-selector')
+    const aiCard = within(strip).getByTestId('engine-proposal-ai') as HTMLButtonElement
+    const mlCard = within(strip).getByTestId('engine-proposal-ml') as HTMLButtonElement
+    const rulesCard = within(strip).getByTestId('engine-proposal-rules') as HTMLButtonElement
+
+    expect(mlCard.disabled).toBe(true)
+    expect(mlCard.textContent).toContain('Not run yet')
+    expect(aiCard.disabled).toBe(false)
+    expect(rulesCard.disabled).toBe(false)
+
+    fireEvent.click(aiCard)
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(aiCard.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('engine-applied-notice').textContent).toContain('Generative AI')
+    expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('true')
+    const namboxZone = screen.getByTestId('step-3-nambox')
+    expect(within(namboxZone).getByRole('button', { name: 'Clinic' }).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('shows a direct Configure Send-As in Settings link inside the Send-As error banner (#3)', () => {
+    const mail = makeSyntheticMail()
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        failedStep={{
+          mailId: mail.id,
+          stepKey: 'reply-draft',
+          label: 'Save Reply Draft',
+          error: 'No verified send-as address is configured for this workspace.',
+          idempotencyKey: 'key-1',
+          draft: {} as never,
+          retryableWithSameKey: false,
+        }}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const banner = screen.getByTestId('partial-failure-retry')
+    const link = within(banner).getByTestId('configure-send-as-link') as HTMLAnchorElement
+    expect(link.textContent).toContain('Configure Send-As in Settings')
+    expect(link.getAttribute('href')).toBe('/settings')
+  })
+
+  it('suppresses attachments, FilingPicker, and raw title/sender when masked=true (Critical #1)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail({ title: 'Secret Patient Chart', sender: 'clinic-lab@example.test' })}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified
+        masked
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('masked-attachments-notice')).toBeTruthy()
+    expect(screen.queryByTestId('filing-target-box')).toBeNull()
+    expect(screen.queryByTestId('pipeline-att-2026-11-01 CoastalBank Statement.pdf')).toBeNull()
+    expect(screen.getByTestId('hazel-rule-preview').textContent).not.toContain('clinic-lab@example.test')
+    expect(document.body.textContent).not.toContain('Secret Patient Chart')
+  })
+
+  it('replaces engine tags cleanly when switching engines and preserves Ignore mode Bin lock (Major #5)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'Generative AI',
+            status: 'ready',
+            workspaces: ['Clinic'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+          },
+          {
+            engine: 'rules',
+            label: 'Plain Code / Rules',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Receipts'],
+            disposition: 'archive',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const strip = screen.getByTestId('three-engine-selector')
+    const tagsGroup = screen.getByRole('group', { name: 'Tags' })
+
+    // Select Generative AI -> Invoices pressed
+    fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('false')
+
+    // Switch to Plain Code / Rules -> Invoices cleared, Receipts pressed (no accumulation)
+    fireEvent.click(within(strip).getByTestId('engine-proposal-rules'))
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('false')
+    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('true')
+
+    // Enable Ignore mode -> locks disposition to Bin even when clicking AI engine (disposition: keep)
+    fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
+    fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
+    expect(screen.getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('defaults non-PDF attachments to Don\'t save, deduplicates distinct attachments by sha256, and does not mutate draft.workspaces from FilingPicker (Qodo #2, #6, #11)', () => {
+    const mail = makeSyntheticMail({
+      workspace_tags: [],
+      attachments: [
+        { name: 'report.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size_bytes: 12000 },
+        { name: 'receipt.pdf', mime: 'application/pdf', size_bytes: 20480, sha256: 'a'.repeat(64) },
+        { name: 'receipt.pdf', mime: 'application/pdf', size_bytes: 20480, sha256: 'b'.repeat(64) },
+      ],
+    })
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Qodo #2: DOCX defaults to Don't save and disables Save/Rename
+    const docxGroup = screen.getByRole('group', { name: 'Action for report.docx' })
+    expect((within(docxGroup).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(docxGroup).getByRole('button', { name: 'Rename' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(within(docxGroup).getByRole('button', { name: "Don't save" }).getAttribute('aria-pressed')).toBe('true')
+
+    // Qodo #6: Both receipt.pdf files with distinct sha256 hashes are preserved
+    expect(screen.getAllByTestId('pipeline-att-receipt.pdf')).toHaveLength(2)
+
+    // Qodo #11: FilingPicker workspace does NOT silently press Personal in Step 3 NamBox chips
+    const namboxZone = screen.getByTestId('step-3-nambox')
+    expect(within(namboxZone).getByRole('button', { name: 'Personal' }).getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('disables Do it! when FilingPicker preview becomes invalid and preserves manual tags across engine switches (CodeRabbit Major #1, Minor #5)', () => {
+    const onCommit = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail({
+          attachments: [
+            { name: 'invoice.pdf', mime: 'application/pdf', size_bytes: 24000, sha256: 'a'.repeat(64) },
+          ],
+        })}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'Generative AI',
+            status: 'ready',
+            workspaces: ['Clinic'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+          },
+          {
+            engine: 'rules',
+            label: 'Plain Code / Rules',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Receipts'],
+            disposition: 'archive',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // CodeRabbit Minor #5: User manually selects 'Invoices' BEFORE clicking AI engine (which also proposes 'Invoices')
+    const tagsGroup = screen.getByRole('group', { name: 'Tags' })
+    fireEvent.click(within(tagsGroup).getByRole('button', { name: 'Invoices' }))
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+
+    const strip = screen.getByTestId('three-engine-selector')
+    fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
+    fireEvent.click(within(strip).getByTestId('engine-proposal-rules'))
+    // Manually selected 'Invoices' must NOT be stripped when switching engines
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('true')
+
+    // CodeRabbit Major #1: Clearing Document date makes FilingPicker invalid -> disables Do it!
+    const filingBox = screen.getByTestId('filing-target-box')
+    fireEvent.change(within(filingBox).getByLabelText('Document date'), { target: { value: '' } })
+    const doItBtn = screen.getByTestId('do-it-btn') as HTMLButtonElement
+    expect(doItBtn.disabled).toBe(true)
+    expect(screen.getByTestId('filing-invalid-notice')).toBeTruthy()
+    fireEvent.click(doItBtn)
+    expect(onCommit).not.toHaveBeenCalled()
+  })
 })

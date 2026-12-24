@@ -2,20 +2,25 @@
 // Strictly zero AI calls in the approval/commit path.
 // Zero Gmail "delete attachment" actions (per-attachment "Don't save" pill only).
 // Single-item explicit confirmation modal for "Delete forever…"; never batched or default.
-import { useEffect, useMemo, useRef, useState } from 'react'
-import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { FacetOption, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
+import { Link } from '../../app/router'
+import { FilingPicker, type FilingProposalDraft } from '../FilingPicker'
 import {
   buildHazelRulePreview,
   deriveIndiaFy,
   extractAttachments,
+  extractDocumentDateIso,
   formatBytes,
   type AttachmentAction,
+  type EngineProposalOption,
   type FollowUpAction,
   type GmailDisposition,
   type PartialFailureStep,
   type PriorityLevel,
   type ProposalDraftState,
+  type ProposalEngineKey,
   type RetentionMode,
   type SimilarMailRef,
   type TriageStage,
@@ -27,7 +32,10 @@ export interface ProposalCommandCenterProps {
   tagOptions: FacetOption[]
   gmailLabelsAvailable?: string[]
   similarMails?: SimilarMailRef[]
+  engineProposals?: readonly EngineProposalOption[]
   isPatientClassified?: boolean
+  /** True when the record is held or un-decrypted PHI — masks metadata and suppresses attachments/FilingPicker. */
+  masked?: boolean
   trustedSender?: boolean
   onTogglePatient?: (classified: boolean) => void | Promise<void>
   onIgnoreAndBin: (mail: RecordView) => void | Promise<void>
@@ -57,11 +65,61 @@ const ATTACHMENT_ACTIONS: Array<{ key: AttachmentAction; label: string; comingSo
   { key: 'rename', label: 'Rename' },
 ]
 
-const FILING_TARGETS: Array<{ key: FilingTarget; label: string }> = [
-  { key: 'gdrive', label: 'GDrive' },
-  { key: 'mac', label: 'Mac' },
-  { key: 'both', label: 'Both' },
+const DEFAULT_ENGINE_SLOTS: ReadonlyArray<{ engine: ProposalEngineKey; label: string }> = [
+  { engine: 'ai', label: 'Generative AI' },
+  { engine: 'ml', label: 'Decision Model / Local ML' },
+  { engine: 'rules', label: 'Plain Code / Rules' },
 ]
+
+function resolveEngineProposals(
+  provided: readonly EngineProposalOption[] | undefined,
+): EngineProposalOption[] {
+  const byKey = new Map<ProposalEngineKey, EngineProposalOption>()
+  for (const item of provided ?? []) {
+    byKey.set(item.engine, item)
+  }
+  return DEFAULT_ENGINE_SLOTS.map((slot) => {
+    const existing = byKey.get(slot.engine)
+    if (existing) return existing
+    return {
+      engine: slot.engine,
+      label: slot.label,
+      status: 'not_run',
+      workspaces: [],
+      tags: [],
+      disposition: null,
+    }
+  })
+}
+
+function summarizeEngineOption(opt: EngineProposalOption): string {
+  if (opt.status !== 'ready') return 'Not run yet'
+  const parts: string[] = []
+  if (opt.workspaces.length > 0) parts.push(opt.workspaces.join(', '))
+  if (opt.tags.length > 0) parts.push(opt.tags.map((t) => `#${t}`).join(' '))
+  if (opt.disposition) {
+    const dispText: Record<GmailDisposition, string> = {
+      keep: 'Keep in Inbox',
+      archive: 'Archive',
+      bin: 'Bin',
+      spam: 'Spam',
+    }
+    parts.push(dispText[opt.disposition])
+  }
+  return parts.length > 0 ? parts.join(' · ') : (opt.rationale || 'Suggestion ready')
+}
+
+function deriveFilingEntity(mail: RecordView): string {
+  const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender.trim() : ''
+  if (sender) {
+    const beforeAngle = sender.split('<')[0]?.trim().replace(/^["']|["']$/g, '')
+    if (beforeAngle && !beforeAngle.includes('@')) return beforeAngle.slice(0, 40)
+    const domain = sender.match(/@([^.>\s]+)/)?.[1]
+    if (domain) return `${domain.charAt(0).toUpperCase()}${domain.slice(1)}`
+  }
+  const title = typeof mail.current.fields.title === 'string' ? mail.current.fields.title.trim() : ''
+  return title.split(/\s+/).slice(0, 2).join(' ').slice(0, 40) || 'Document'
+}
 
 const PRIORITIES: Array<{ key: PriorityLevel; label: string }> = [
   { key: 'low', label: 'Low' },
@@ -160,7 +218,9 @@ export function ProposalCommandCenter({
   tagOptions,
   gmailLabelsAvailable = ['Invoices', 'Receipts', 'Clinic', 'Follow-Up'],
   similarMails = [],
+  engineProposals,
   isPatientClassified = false,
+  masked = false,
   trustedSender = false,
   onTogglePatient,
   onIgnoreAndBin,
@@ -173,8 +233,11 @@ export function ProposalCommandCenter({
   onRetryFailedStep,
   commitTrigger = 0,
 }: ProposalCommandCenterProps) {
-  const attachments = useMemo(() => extractAttachments(mail), [mail])
+  const attachments = useMemo(() => (masked ? [] : extractAttachments(mail)), [mail, masked])
+  const resolvedEngines = useMemo(() => resolveEngineProposals(engineProposals), [engineProposals])
   const [draft, setDraft] = useState<ProposalDraftState>(() => initialDraftFor(mail, isPatientClassified))
+  const [selectedEngine, setSelectedEngine] = useState<ProposalEngineKey | null>(null)
+  const [engineNotice, setEngineNotice] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
   const [newGmailLabel, setNewGmailLabel] = useState('')
@@ -184,6 +247,8 @@ export function ProposalCommandCenter({
 
   // CR #26: remember pre-Ignore disposition so leaving Ignore restores it cleanly.
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
+  // Major #5: track engine-applied tags so switching engines replaces cleanly without accumulating stale tags.
+  const lastEngineTagsRef = useRef<string[]>([])
   // Critical #4: track last handled trigger so remounting with commitTrigger > 0 never auto-approves.
   const lastHandledTrigger = useRef(commitTrigger)
   // Major #7: track active mail ID so stale async AI revisions never overwrite another mail's draft.
@@ -194,11 +259,75 @@ export function ProposalCommandCenter({
     const nextDraft = initialDraftFor(mail, isPatientClassified)
     setDraft(nextDraft)
     preIgnoreDispositionRef.current = nextDraft.disposition
+    lastEngineTagsRef.current = []
+    setSelectedEngine(null)
+    setEngineNotice(null)
     setMenuOpen(false)
     setDeleteModalOpen(false)
     setAiDraftStatus(null)
     setRevisingAi(false)
   }, [mail.id])
+
+  function applyEngineProposal(opt: EngineProposalOption) {
+    if (opt.status !== 'ready') return
+    setSelectedEngine(opt.engine)
+    setDraft((prev) => {
+      const prevEngineTags = lastEngineTagsRef.current
+      const manualTags = prev.tags.filter((t) => !prevEngineTags.includes(t))
+      // CodeRabbit Minor #5: Track only tags actually added by this engine so switching engines never strips manual tags.
+      const addedByEngine = opt.tags.filter((t) => !manualTags.includes(t))
+      lastEngineTagsRef.current = addedByEngine
+      const nextTags = Array.from(new Set([...manualTags, ...addedByEngine]))
+      if (opt.disposition && prev.retention === 'ignore') {
+        // CWE-212: Preserve Ignore mode's Bin lock; store engine disposition for when leaving Ignore.
+        preIgnoreDispositionRef.current = opt.disposition
+      }
+      const nextDisposition = prev.retention === 'ignore'
+        ? 'bin'
+        : (opt.disposition ?? prev.disposition)
+      return {
+        ...prev,
+        workspaces: opt.workspaces.length > 0 ? [...opt.workspaces] : prev.workspaces,
+        tags: nextTags,
+        disposition: nextDisposition,
+      }
+    })
+    setEngineNotice(`Loaded ${opt.label} proposal into draft — review and click Do it! to approve.`)
+  }
+
+  const handleFilingPickerChange = useCallback((filingDraft: FilingProposalDraft & { valid?: boolean; error?: string | null }) => {
+    const valid = filingDraft.valid ?? true
+    const error = filingDraft.error ?? null
+    setDraft((prev) => {
+      if (
+        prev.filingTarget === filingDraft.target
+        && prev.filingFolder === filingDraft.folder
+        && prev.filingFileName === filingDraft.file_name
+        && prev.filingPasswordProtected === filingDraft.password_protected
+        && prev.filingFyFolder === filingDraft.fy_folder
+        && prev.filingCategory === filingDraft.category
+        && prev.filingPermanent === filingDraft.permanent
+        && prev.filingWorkspace === filingDraft.workspace
+        && prev.filingValid === valid
+        && prev.filingError === error
+      ) {
+        return prev
+      }
+      return {
+        ...prev,
+        filingTarget: filingDraft.target,
+        filingFolder: filingDraft.folder,
+        filingFileName: filingDraft.file_name,
+        filingPasswordProtected: filingDraft.password_protected,
+        filingFyFolder: filingDraft.fy_folder,
+        filingCategory: filingDraft.category,
+        filingPermanent: filingDraft.permanent,
+        filingWorkspace: filingDraft.workspace,
+        filingValid: valid,
+        filingError: error,
+      }
+    })
+  }, [])
 
   useEffect(() => {
     setDraft((prev) => {
@@ -216,25 +345,29 @@ export function ProposalCommandCenter({
     })
   }, [isPatientClassified])
 
+  const sender = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
+  const title = masked
+    ? (isPatientClassified ? 'Patient / Classified (encrypted)' : 'Held: possible patient mail')
+    : (typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)')
+  const hasQuarantined = attachments.some((a) => a.quarantined)
+  // CR #33 + Qodo #2: show filing target box whenever Save or Rename is active on a non-quarantined PDF attachment.
+  const hasSavedAttachment = !masked && attachments.some(
+    (a) => !a.quarantined && a.isPdf && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
+  )
+  const filingInvalid = draft.retention !== 'ignore' && hasSavedAttachment && draft.filingValid === false
+
   useEffect(() => {
     if (commitTrigger > lastHandledTrigger.current) {
       lastHandledTrigger.current = commitTrigger
-      void onCommit(mail, draft)
+      if (!filingInvalid) {
+        void onCommit(mail, draft)
+      }
     }
-  }, [commitTrigger])
-
-  const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : ''
-  const title = typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)'
-  const hasQuarantined = attachments.some((a) => a.quarantined)
-  // CR #33: show filing target box whenever either Save or Rename is active on a non-quarantined attachment.
-  const hasSavedAttachment = attachments.some(
-    (a) => !a.quarantined && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
-  )
-  const hasPasswordPdf = attachments.some((a) => a.passwordProtected)
+  }, [commitTrigger, filingInvalid])
+  const hasPasswordPdf = !masked && attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
   const showTrustedWarning = trustedSender && (draft.disposition === 'bin' || draft.disposition === 'spam')
   const hazelPreview = buildHazelRulePreview(sender, draft)
-  const fy = deriveIndiaFy(mail)
 
   // Qodo #20 + CR #40: strict single-workspace constraint for "Apply to N similar" (V2-36 / Decision 226).
   // Never spans multiple workspaces; if 0 workspaces selected, matches only mails that also have 0 workspaces.
@@ -380,6 +513,35 @@ export function ProposalCommandCenter({
         </button>
       </div>
 
+      {/* 3-Engine Proposal Selector: Generative AI | Decision Model / Local ML | Plain Code / Rules */}
+      <div className={css.engineStrip} data-testid="three-engine-selector">
+        <div className={css.zoneLabel}>3-Engine Proposals</div>
+        <div className={css.engineGrid} role="group" aria-label="Compare 3 engine proposals">
+          {resolvedEngines.map((eng) => {
+            const ready = eng.status === 'ready'
+            return (
+              <button
+                key={eng.engine}
+                type="button"
+                className={`${css.engineCard} ${ready ? '' : css.engineCardIdle}`}
+                aria-pressed={selectedEngine === eng.engine}
+                disabled={!ready}
+                data-testid={`engine-proposal-${eng.engine}`}
+                onClick={() => applyEngineProposal(eng)}
+              >
+                <span className={css.engineTitle}>{eng.label}</span>
+                <span className={css.engineMeta}>{summarizeEngineOption(eng)}</span>
+              </button>
+            )
+          })}
+        </div>
+        {engineNotice ? (
+          <div className={css.aiDraftNotice} data-testid="engine-applied-notice">
+            {engineNotice}
+          </div>
+        ) : null}
+      </div>
+
       {/* 1→5 Dashed Pipeline */}
       <div className={css.pipeline}>
         {/* Step 1 · File in NB */}
@@ -412,7 +574,11 @@ export function ProposalCommandCenter({
             <div className={css.step} data-testid="pipeline-step-2">
               <span className={css.stepNumber} aria-hidden="true">2</span>
               <div className={css.stepTitle}>Files &amp; Data</div>
-              {attachments.length === 0 ? (
+              {masked ? (
+                <div className={css.attMeta} data-testid="masked-attachments-notice">
+                  Attachments hidden until decrypted or released.
+                </div>
+              ) : attachments.length === 0 ? (
                 <div className={css.attMeta}>No attachments detected.</div>
               ) : (
                 <div className={css.attList}>
@@ -431,10 +597,16 @@ export function ProposalCommandCenter({
                             <span className={css.quarantineBadge} data-testid={`att-quarantine-${att.name}`}>
                               🔒 Quarantined
                             </span>
+                          ) : att.passwordProtected ? (
+                            <span className={css.passwordBadge} data-testid={`att-password-${att.name}`}>
+                              🔒 Password-protected PDF
+                            </span>
                           ) : att.autoSkippedSignature ? (
                             <span className={css.attMeta}>Auto-skipped signature</span>
                           ) : !att.isPdf ? (
-                            <span className={css.attMeta}>Non-PDF</span>
+                            <span className={css.attMeta}>
+                              Non-PDF ({att.mime.includes('word') ? 'DOCX' : att.mime.includes('sheet') || att.mime.includes('excel') ? 'XLSX' : 'Document'})
+                            </span>
                           ) : null}
                         </div>
                         <div className={css.segmented} role="group" aria-label={`Action for ${att.name}`}>
@@ -481,39 +653,22 @@ export function ProposalCommandCenter({
 
               {hasSavedAttachment ? (
                 <div className={css.subBox} data-testid="filing-target-box">
-                  <div className={css.inlineRow} role="radiogroup" aria-label="Filing target">
-                    {FILING_TARGETS.map((t) => (
-                      <button
-                        key={t.key}
-                        type="button"
-                        role="radio"
-                        aria-checked={draft.filingTarget === t.key}
-                        className={css.pill}
-                        onClick={() => setDraft((prev) => ({ ...prev, filingTarget: t.key }))}
-                      >
-                        {t.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className={css.inlineRow}>
-                    <input
-                      type="text"
-                      className={css.input}
-                      style={{ flex: 1 }}
-                      aria-label="Filing folder path"
-                      value={draft.filingFolder}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, filingFolder: e.target.value }))}
+                  <div className={css.filingPickerHost}>
+                    <FilingPicker
+                      key={mail.id}
+                      workspaces={tagOptions.map((t) => t.key)}
+                      initialTarget={draft.filingTarget}
+                      initialWorkspace={draft.workspaces[0] || tagOptions[0]?.key || 'Personal'}
+                      initialCategory="Invoices & Receipts"
+                      initialDocumentDate={extractDocumentDateIso(mail)}
+                      initialEntity={deriveFilingEntity(mail)}
+                      initialDocType={attachments.some((a) => !a.quarantined && a.isPdf) ? 'Statement' : 'Document'}
+                      initialPasswordProtected={hasPasswordPdf}
+                      submitLabel="Apply to filing draft"
+                      submitStatusMessage="Filing destination applied to draft — click Do it! to propose & approve."
+                      onChange={handleFilingPickerChange}
+                      onPropose={handleFilingPickerChange}
                     />
-                    <button
-                      type="button"
-                      className={css.secondaryBtn}
-                      onClick={() => setDraft((prev) => ({
-                        ...prev,
-                        filingFolder: `${prev.workspaces[0] || 'Personal'}/${fy}/Receipts-and-Bills`,
-                      }))}
-                    >
-                      Select…
-                    </button>
                   </div>
                 </div>
               ) : null}
@@ -809,15 +964,26 @@ export function ProposalCommandCenter({
           <span>
             Step failed ({visibleFailedStep.label}): {visibleFailedStep.error}
           </span>
-          {onRetryFailedStep ? (
-            <button
-              type="button"
-              className={css.secondaryBtn}
-              onClick={() => void onRetryFailedStep(visibleFailedStep)}
-            >
-              Retry failed step
-            </button>
-          ) : null}
+          <div className={css.inlineRow}>
+            {/send-as/i.test(visibleFailedStep.error) ? (
+              <Link
+                to="/settings"
+                className={css.settingsLink}
+                data-testid="configure-send-as-link"
+              >
+                Configure Send-As in Settings →
+              </Link>
+            ) : null}
+            {onRetryFailedStep ? (
+              <button
+                type="button"
+                className={css.secondaryBtn}
+                onClick={() => void onRetryFailedStep(visibleFailedStep)}
+              >
+                Retry failed step
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -839,14 +1005,23 @@ export function ProposalCommandCenter({
           ) : null}
         </div>
 
+        {filingInvalid ? (
+          <div className={css.retryBanner} role="alert" data-testid="filing-invalid-notice">
+            <span>{draft.filingError || 'Fix the filing destination in Step 2 before approving.'}</span>
+          </div>
+        ) : null}
+
         <div className={css.footerActions}>
           <span className={css.attMeta}>Zero AI calls on approval</span>
           <div className={css.splitBtnWrap}>
             <button
               type="button"
               className={css.doItBtn}
+              disabled={filingInvalid}
               data-testid="do-it-btn"
-              onClick={() => void onCommit(mail, draft)}
+              onClick={() => {
+                if (!filingInvalid) void onCommit(mail, draft)
+              }}
             >
               Do it! ⌘↵
             </button>
@@ -867,7 +1042,9 @@ export function ProposalCommandCenter({
                   type="button"
                   role="menuitem"
                   className={css.dropdownItem}
+                  disabled={filingInvalid}
                   onClick={() => {
+                    if (filingInvalid) return
                     setMenuOpen(false)
                     void onCommit(mail, draft, { advanceNext: true })
                   }}

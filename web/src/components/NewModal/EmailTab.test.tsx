@@ -176,6 +176,9 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
     )
 
     expect(screen.getByTestId('send-as-unconfigured')).toBeTruthy()
+    const settingsLink = screen.getByTestId('email-tab-configure-send-as') as HTMLAnchorElement
+    expect(settingsLink.textContent).toContain('Configure Send-As in Settings')
+    expect(settingsLink.getAttribute('href')).toBe('/settings')
     expect((screen.getByRole('button', { name: 'Propose Email' }) as HTMLButtonElement).disabled).toBe(true)
 
     fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'Unsent draft subject' } })
@@ -185,8 +188,11 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
     fireEvent.click(screen.getByTestId('new-modal-tab-email'))
     expect((screen.getByLabelText('Subject') as HTMLInputElement).value).toBe('Unsent draft subject')
 
-    fireEvent.keyDown(screen.getByTestId('new-modal'), { key: 'Escape' })
+    fireEvent.click(settingsLink)
     expect(onClose).toHaveBeenCalledTimes(1)
+
+    fireEvent.keyDown(screen.getByTestId('new-modal'), { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(2)
 
     cleanup()
     render(

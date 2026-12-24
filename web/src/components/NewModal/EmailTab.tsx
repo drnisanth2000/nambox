@@ -11,6 +11,7 @@ import {
   type EmailRetentionChoice,
   type VerifiedSendAsIdentity,
 } from '../../api/workflows'
+import { Link } from '../../app/router'
 import './NewModal.css'
 
 export interface EmailTabProps {
@@ -22,6 +23,7 @@ export interface EmailTabProps {
   /** Verified send-as identities. When omitted, EmailTab loads them from `/api/v1/workflows/send-as` (failing closed to `[]`). */
   sendAsIdentities?: readonly VerifiedSendAsIdentity[]
   onPropose?: (payload: ComposeEmailPayload, idempotencyKey?: string) => Promise<ComposeEmailResponse>
+  onNavigateSettings?: () => void
 }
 
 function parseAddressList(raw: string): string[] {
@@ -46,6 +48,7 @@ export function EmailTab({
   initialSubject = '',
   sendAsIdentities,
   onPropose,
+  onNavigateSettings,
 }: EmailTabProps) {
   const [loadedIdentities, setLoadedIdentities] = useState<readonly VerifiedSendAsIdentity[]>([])
   const [loadingSendAs, setLoadingSendAs] = useState<boolean>(sendAsIdentities === undefined)
@@ -230,7 +233,20 @@ export function EmailTab({
 
       {noVerifiedSendAs && (
         <div role="alert" className="nb-alert-error" data-testid="send-as-unconfigured">
-          No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses in Settings before proposing outgoing mail.
+          <span>
+            No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses before proposing outgoing mail.{' '}
+          </span>
+          <Link
+            to="/settings"
+            data-testid="email-tab-configure-send-as"
+            onClick={(e) => {
+              if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                onNavigateSettings?.()
+              }
+            }}
+          >
+            Configure Send-As in Settings →
+          </Link>
         </div>
       )}
 
@@ -382,7 +398,23 @@ export function EmailTab({
 
       {error && (
         <div role="alert" className="nb-alert-error" data-testid="compose-email-error">
-          {error}
+          <span>{error}</span>
+          {/send-as/i.test(error) ? (
+            <>
+              {' '}
+              <Link
+                to="/settings"
+                data-testid="email-tab-error-configure-send-as"
+                onClick={(e) => {
+                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    onNavigateSettings?.()
+                  }
+                }}
+              >
+                Configure Send-As in Settings →
+              </Link>
+            </>
+          ) : null}
         </div>
       )}
 

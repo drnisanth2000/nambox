@@ -25,6 +25,11 @@ export interface FilingProposalDraft {
   password_protected: boolean
 }
 
+export interface FilingPickerChangeState extends FilingProposalDraft {
+  valid: boolean
+  error: string | null
+}
+
 export interface FilingPickerProps {
   initialTarget?: FilingTarget
   initialWorkspace?: string
@@ -33,8 +38,17 @@ export interface FilingPickerProps {
   initialEntity?: string
   initialDocType?: string
   initialShortRef?: string
+  initialPasswordProtected?: boolean
+  /** Optional list of valid workspace options (defaults to DEFAULT_WORKSPACES). */
+  workspaces?: readonly string[]
+  /** Live draft sync callback including validity/error state (never includes local PDF password). */
+  onChange?: (draft: FilingPickerChangeState) => void
   /** Optional handler invoked with the validated proposal draft (never includes PDF password!). */
   onPropose?: (draft: FilingProposalDraft) => void | Promise<void>
+  /** Optional custom submit button label (e.g. "Apply to filing draft" when embedded in ProposalCommandCenter). */
+  submitLabel?: string
+  /** Optional honest status message shown after clicking the submit button. */
+  submitStatusMessage?: string
   /** Optional handler for "Open PDF" preview button on password-protected PDFs. */
   onOpenPdf?: () => void
   /** Whether Google Drive is connected (display badge only; omit when status is unknown). */
@@ -70,12 +84,26 @@ export function FilingPicker({
   initialEntity = '',
   initialDocType = '',
   initialShortRef = '',
+  initialPasswordProtected = false,
+  workspaces,
+  onChange,
   onPropose,
+  submitLabel = 'Propose Filing',
+  submitStatusMessage,
   onOpenPdf,
   driveConnected,
 }: FilingPickerProps = {}) {
-  const [target, setTarget] = useState<FilingTarget>(initialTarget)
-  const [workspace, setWorkspace] = useState(initialWorkspace)
+  const workspaceOptions = useMemo(() => {
+    const base = workspaces && workspaces.length > 0 ? [...workspaces] : [...DEFAULT_WORKSPACES]
+    const init = initialWorkspace.trim()
+    if (init && !base.includes(init)) base.unshift(init)
+    return base
+  }, [workspaces, initialWorkspace])
+
+  const [target, setTarget] = useState<FilingTarget>(
+    initialPasswordProtected && initialTarget === 'gdrive' ? 'mac' : initialTarget,
+  )
+  const [workspace, setWorkspace] = useState(initialWorkspace.trim() || workspaceOptions[0] || 'Personal')
   const [category, setCategory] = useState(initialCategory)
   const [permanent, setPermanent] = useState(false)
   const [documentDate, setDocumentDate] = useState(initialDocumentDate)
@@ -83,8 +111,8 @@ export function FilingPicker({
   const [docType, setDocType] = useState(initialDocType)
   const [shortRef, setShortRef] = useState(initialShortRef)
   const [customFolderPath, setCustomFolderPath] = useState('')
-  const [passwordProtected, setPasswordProtected] = useState(false)
-  // Transient in-memory state ONLY — never passed to onPropose, HTTP, or localStorage.
+  const [passwordProtected, setPasswordProtected] = useState(initialPasswordProtected)
+  // Transient in-memory state ONLY — never passed to onPropose, onChange, HTTP, or localStorage.
   const [localPassword, setLocalPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
@@ -93,10 +121,14 @@ export function FilingPicker({
   const desktopBridge = getDesktopBridge()
   const hasMacFolderPicker = typeof desktopBridge?.pickFilingFolder === 'function'
 
-  // Clear transient password whenever unchecked or unmounted.
+  // Clear transient password whenever unchecked or unmounted; switch gdrive -> mac while locked (Qodo #7).
   useEffect(() => {
-    if (!passwordProtected) setLocalPassword('')
-  }, [passwordProtected])
+    if (!passwordProtected) {
+      setLocalPassword('')
+    } else if (target === 'gdrive') {
+      setTarget('mac')
+    }
+  }, [passwordProtected, target])
 
   useEffect(() => {
     return () => {
@@ -121,6 +153,34 @@ export function FilingPicker({
       }),
     [workspace, category, permanent, documentDate, entity, docType, shortRef, effectiveCustomFolderPath, passwordProtected],
   )
+
+  const currentDraft = useMemo<FilingProposalDraft>(
+    () => ({
+      target,
+      workspace: workspace.trim(),
+      category: permanent ? 'Permanent' : category,
+      permanent,
+      document_date: documentDate.trim(),
+      entity: entity.trim(),
+      doc_type: docType.trim(),
+      short_ref: shortRef.trim(),
+      folder: preview.folderPath,
+      file_name: passwordProtected ? null : preview.fileName,
+      fy_folder: preview.fyLabel,
+      password_protected: passwordProtected,
+    }),
+    [target, workspace, category, permanent, documentDate, entity, docType, shortRef, preview.folderPath, preview.fileName, preview.fyLabel, passwordProtected],
+  )
+
+  // Live sync filing state AND validity into parent draft (never includes localPassword).
+  useEffect(() => {
+    if (!onChange) return
+    onChange({
+      ...currentDraft,
+      valid: preview.ok,
+      error: preview.ok ? null : (preview.error ?? 'Invalid filing destination.'),
+    })
+  }, [onChange, preview.ok, preview.error, currentDraft])
 
   const targetSummary = target === 'both'
     ? 'Google Drive + Mac'
@@ -155,28 +215,15 @@ export function FilingPicker({
     setSubmitting(true)
     try {
       // Never include `localPassword` in the proposal payload (Decision A2).
-      const draft: FilingProposalDraft = {
-        target,
-        workspace: workspace.trim(),
-        category: permanent ? 'Permanent' : category,
-        permanent,
-        document_date: documentDate.trim(),
-        entity: entity.trim(),
-        doc_type: docType.trim(),
-        short_ref: shortRef.trim(),
-        folder: preview.folderPath,
-        file_name: passwordProtected ? null : preview.fileName,
-        fy_folder: preview.fyLabel,
-        password_protected: passwordProtected,
-      }
       if (onPropose) {
-        await onPropose(draft)
+        await onPropose(currentDraft)
         setStatusMessage(
-          `Filing proposal queued for approval (${targetSummary}: ${preview.folderPath}).`,
+          submitStatusMessage ?? `Filing proposal queued for approval (${targetSummary}: ${preview.folderPath}).`,
         )
       } else {
         setStatusMessage(
-          `Filing target prepared for ${targetSummary}: ${passwordProtected ? `${preview.folderPath}/ (name set after unlock on Mac)` : preview.fullPath}. Approval is required before anything is written.`,
+          submitStatusMessage
+            ?? `Filing target prepared for ${targetSummary}: ${passwordProtected ? `${preview.folderPath}/ (name set after unlock on Mac)` : preview.fullPath}. Approval is required before anything is written.`,
         )
       }
       setLocalPassword('')
@@ -206,20 +253,25 @@ export function FilingPicker({
       </p>
 
       <div className="nb-fp-segmented" role="group" aria-label="Filing destination">
-        {TARGET_OPTIONS.map((opt) => (
-          <button
-            key={opt.key}
-            type="button"
-            className="nb-fp-segment"
-            aria-pressed={target === opt.key}
-            onClick={() => {
-              setTarget(opt.key)
-              setStatusMessage(null)
-            }}
-          >
-            {opt.label}
-          </button>
-        ))}
+        {TARGET_OPTIONS.map((opt) => {
+          const disabled = passwordProtected && opt.key === 'gdrive'
+          return (
+            <button
+              key={opt.key}
+              type="button"
+              className="nb-fp-segment"
+              aria-pressed={target === opt.key}
+              disabled={disabled}
+              title={disabled ? 'Password-protected PDFs unlock locally on Mac first' : undefined}
+              onClick={() => {
+                setTarget(opt.key)
+                setStatusMessage(null)
+              }}
+            >
+              {opt.label}
+            </button>
+          )
+        })}
       </div>
 
       <div className="nb-fp-grid">
@@ -236,7 +288,7 @@ export function FilingPicker({
               setStatusMessage(null)
             }}
           >
-            {DEFAULT_WORKSPACES.map((ws) => (
+            {workspaceOptions.map((ws) => (
               <option key={ws} value={ws}>
                 {ws}
               </option>
@@ -476,7 +528,7 @@ export function FilingPicker({
           disabled={!preview.ok || submitting}
           onClick={() => void handlePropose()}
         >
-          {submitting ? 'Proposing…' : 'Propose Filing'}
+          {submitting ? 'Applying…' : submitLabel}
         </button>
       </div>
     </section>

@@ -7,7 +7,7 @@ import { fixedClock } from '../../api/clock'
 import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
 import type { NamBoxApi, RecordView } from '../../api/contract'
-import { Inbox, loadMail } from './Inbox'
+import { Inbox, loadCapturedNotes, loadMail } from './Inbox'
 
 async function renderInbox(prepare?: (api: StandInApi) => Promise<void>,
   opts: { lose?: { method: string; times: number }; wrap?: (api: StandInApi) => NamBoxApi } = {}) {
@@ -170,52 +170,9 @@ describe('Inbox', () => {
     expect(listed()).toHaveLength(3)
   })
 
-  it('refreshes the inbox on demand when Refresh is clicked', async () => {
-    let syncCalls = 0
-    let synced = false
-    await renderInbox(undefined, {
-      wrap: (api) => new Proxy(api, {
-        get(target, prop, receiver) {
-          if (prop === 'syncMail') {
-            return async () => {
-              syncCalls += 1
-              synced = true
-              return { imported: 1, already_had: 1, held: 0, failed: 0, changed: 1 }
-            }
-          }
-          if (prop === 'queryRecords') {
-            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
-              const page = await target.queryRecords(q)
-              if (!synced || page.rows.length === 0) return page
-              const template = page.rows[0]!
-              return {
-                ...page,
-                rows: [
-                  ...page.rows,
-                  {
-                    ...template,
-                    id: 'mail-synced-new',
-                    current: {
-                      ...template.current,
-                      id: 'ver-synced-new',
-                      fields: { ...template.current.fields, title: 'Newly synced receipt' },
-                    },
-                  },
-                ],
-              }
-            }
-          }
-          const v = Reflect.get(target, prop, receiver)
-          return typeof v === 'function' ? v.bind(target) : v
-        },
-      }),
-    })
-    const btn = screen.getByRole('button', { name: 'Refresh' })
-    fireEvent.click(btn)
-    const status = await screen.findByRole('status')
-    expect(status.textContent).toBe('Synced: 1 new, 1 updated.')
-    expect(await screen.findByText('Newly synced receipt')).toBeTruthy()
-    expect(syncCalls).toBe(1)
+  it('omits the duplicate Refresh button from the Inbox header (global top bar owns Refresh, #2)', async () => {
+    await renderInbox()
+    expect(screen.queryByRole('button', { name: 'Refresh' })).toBeNull()
   })
 })
 
@@ -736,6 +693,654 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
     expect(editedRules).toHaveLength(0)
     expect(createdRules).toHaveLength(1)
     expect((createdRules[0] as { when?: { sender?: string } })?.when?.sender).toBe('billing@vendor.example.test')
+  })
+})
+
+describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
+  it('optimistically removes actioned email on Do it!, shows honest destination notice, advances selection, and excludes server-triaged emails (#1)', async () => {
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              const page = await target.queryRecords(q)
+              if (q.kinds[0] !== 'mail') return page
+              return {
+                ...page,
+                rows: [
+                  ...page.rows,
+                  {
+                    ...page.rows[0]!,
+                    id: 'mail-already-triaged',
+                    current: {
+                      ...page.rows[0]!.current,
+                      id: 'ver-already-triaged',
+                      fields: {
+                        ...page.rows[0]!.current.fields,
+                        title: 'Already Triaged Mail',
+                        inbox_state: 'triaged',
+                      },
+                    },
+                  },
+                ],
+              }
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    // Server-side triaged mail is excluded from Inbox
+    expect(screen.queryByText('Already Triaged Mail')).toBeNull()
+
+    // Click Do it! with Keep disposition -> optimistically removed & notice says Saved to MyBox
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+
+    expect(await screen.findByTestId('inbox-action-status')).toBeTruthy()
+    expect(screen.getByTestId('inbox-action-status').textContent).toContain('Saved to MyBox')
+    expect(screen.queryByTestId('inbox-row-mail-1')).toBeNull()
+  })
+
+  it('opens the Action Panel in a slide-up bottom sheet drawer on phone viewport (<=1023px) and closes on Close button, backdrop, and Escape (#2)', async () => {
+    const origMatchMedia = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('max-width: 1023px'),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia
+
+    try {
+      await renderInbox()
+      expect(screen.queryByTestId('mobile-action-drawer')).toBeNull()
+
+      // Tap row -> mobile bottom sheet opens with ProposalCommandCenter
+      open('Invoice for November')
+      const drawer = await screen.findByTestId('mobile-action-drawer')
+      expect(within(drawer).getByTestId('proposal-command-center')).toBeTruthy()
+
+      // CodeRabbit Major #3: Type a draft remark, close drawer, reopen same row -> draft is preserved!
+      fireEvent.change(within(drawer).getByLabelText('Internal Remark'), { target: { value: 'Mobile draft note' } })
+
+      // Close button closes drawer
+      fireEvent.click(screen.getByTestId('mobile-drawer-close'))
+      expect(screen.queryByTestId('mobile-action-drawer')).toBeNull()
+
+      // Reopen and verify draft preserved, then close with Escape
+      open('Invoice for November')
+      const reopenedDrawer = await screen.findByTestId('mobile-action-drawer')
+      expect((within(reopenedDrawer).getByLabelText('Internal Remark') as HTMLTextAreaElement).value).toBe('Mobile draft note')
+      fireEvent.keyDown(window, { key: 'Escape' })
+      expect(screen.queryByTestId('mobile-action-drawer')).toBeNull()
+
+      // Reopen and close via backdrop click
+      open('Invoice for November')
+      expect(await screen.findByTestId('mobile-action-drawer')).toBeTruthy()
+      fireEvent.click(screen.getByTestId('mobile-action-backdrop'))
+      expect(screen.queryByTestId('mobile-action-drawer')).toBeNull()
+    } finally {
+      window.matchMedia = origMatchMedia
+    }
+  })
+
+  it('integrates untriaged Quick Capture rows directly inside Inbox with colored Quick Capture / Email pills and opens Action Panel on click (#11, #14)', async () => {
+    const editedCalls: unknown[] = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              if (q.kinds[0] === 'note') {
+                return {
+                  rows: [
+                    {
+                      id: 'cap-qa-1',
+                      kind: 'note',
+                      current: {
+                        id: 'ver-cap-1',
+                        record_id: 'cap-qa-1',
+                        seq: 1,
+                        parent_version_id: null,
+                        fields: {
+                          title: 'Call Apex Lab about report',
+                          record_kind: 'capture',
+                          source_channel: 'web_modal',
+                          inbox_state: 'triage',
+                          workspace_tags: ['Clinic'],
+                        },
+                        body: 'Confirm synthetic calibration report delivery time.',
+                        trashed: false,
+                        content_hash: 'c'.repeat(64),
+                        created_at: '2026-12-14T10:30:00Z',
+                        created_by: 'owner',
+                        source: 'create' as const,
+                      },
+                    },
+                  ],
+                  next_cursor: null,
+                }
+              }
+              const page = await target.queryRecords(q)
+              return {
+                ...page,
+                rows: page.rows.map((r) => (r.id !== 'mail-1' ? r : {
+                  ...r,
+                  current: {
+                    ...r.current,
+                    body: 'Synthetic monthly invoice details enclosed.',
+                    fields: { ...r.current.fields, has_pdf: true },
+                  },
+                })),
+              }
+            }
+          }
+          if (prop === 'editRecord') {
+            return async (...args: unknown[]) => {
+              editedCalls.push(args)
+              return {
+                id: 'ver-cap-2',
+                record_id: 'cap-qa-1',
+                seq: 2,
+                parent_version_id: 'ver-cap-1',
+                fields: { inbox_state: 'triaged' },
+                body: '',
+                trashed: false,
+                content_hash: 'd'.repeat(64),
+                created_at: '2026-12-14T10:35:00Z',
+                created_by: 'owner',
+                source: 'owner_edit' as const,
+              }
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    // No separate Quick Captures banner above Inbox
+    expect(screen.queryByTestId('inbox-captures-section')).toBeNull()
+
+    // Quick Capture renders inside Inbox list with Quick Capture pill; mail renders with Email pill, snippet, paperclip, and local AM/PM time
+    expect(await screen.findByTestId('inbox-row-cap-qa-1')).toBeTruthy()
+    expect(screen.getByTestId('source-pill-cap-qa-1').textContent).toBe('Quick Capture')
+    expect(screen.getByTestId('source-pill-mail-1').textContent).toBe('Email')
+    expect(screen.getByTestId('row-snippet-mail-1').textContent).toContain('Synthetic monthly invoice details enclosed.')
+    expect(screen.getByTestId('row-attachment-mail-1')).toBeTruthy()
+    expect(screen.getByTestId('row-time-mail-1').textContent).toMatch(/AM|PM/i)
+    expect(screen.getByTestId('row-time-mail-1').textContent).not.toMatch(/UTC|T09:00:00Z/)
+
+    // Clicking Quick Capture row opens the Action Panel and Do it! triages and removes it
+    open('Call Apex Lab about report')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+
+    expect(await screen.findByTestId('inbox-action-status')).toBeTruthy()
+    expect(screen.getByTestId('inbox-action-status').textContent).toContain('Saved to MyBox')
+    expect(screen.queryByTestId('inbox-row-cap-qa-1')).toBeNull()
+    expect(editedCalls).toHaveLength(1)
+  })
+
+  it('paginates Inbox at 100 items per page with Previous/Next controls and range indicator (#15)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const basePage = await api.queryRecords({ kinds: ['mail'], limit: 100, cursor: null })
+    const template = basePage.rows[0]!
+    const manyRows: RecordView[] = Array.from({ length: 125 }, (_, i) => ({
+      ...template,
+      id: `mail-pg-${i + 1}`,
+      current: {
+        ...template.current,
+        id: `ver-pg-${i + 1}`,
+        record_id: `mail-pg-${i + 1}`,
+        fields: {
+          ...template.current.fields,
+          title: `Synthetic Mail #${i + 1}`,
+          workspace_tags: i < 10 ? ['Company'] : ['Personal'],
+        },
+      },
+    }))
+
+    const wrapped = new Proxy(api, {
+      get(target, prop, receiver) {
+        if (prop === 'queryRecords') {
+          return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+            if (q.kinds[0] !== 'mail') return { rows: [], next_cursor: null }
+            return { rows: manyRows, next_cursor: null }
+          }
+        }
+        const v = Reflect.get(target, prop, receiver)
+        return typeof v === 'function' ? v.bind(target) : v
+      },
+    })
+
+    render(<ApiProvider api={wrapped}><Inbox /></ApiProvider>)
+    await screen.findByText('Synthetic Mail #1')
+
+    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('1–100 of 125')
+    expect(screen.queryByText('Synthetic Mail #101')).toBeNull()
+    expect((screen.getByTestId('inbox-page-prev') as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByTestId('inbox-page-next') as HTMLButtonElement).disabled).toBe(false)
+
+    fireEvent.click(screen.getByTestId('inbox-page-next'))
+    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('101–125 of 125')
+    expect(screen.getByText('Synthetic Mail #101')).toBeTruthy()
+    expect(screen.queryByText('Synthetic Mail #1')).toBeNull()
+    expect((screen.getByTestId('inbox-page-next') as HTMLButtonElement).disabled).toBe(true)
+
+    // Switching workspace view resets pagination to page 1
+    view('Company')
+    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('1–10 of 10')
+  })
+
+  it('masks held and un-decrypted PHI records, suppresses attachments/FilingPicker/pdf.file, and keeps 3-engine proposals not_run (Critical #1)', async () => {
+    const origFetch = globalThis.fetch
+    // Fail /api/v1/patient/:id/view so PHI record remains un-decrypted
+    globalThis.fetch = (async () => new Response('{}', { status: 503 })) as typeof fetch
+    const pdfProposals: unknown[] = []
+    try {
+      await renderInbox(undefined, {
+        wrap: (api) => new Proxy(api, {
+          get(target, prop, receiver) {
+            if (prop === 'queryRecords') {
+              return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+                const page = await target.queryRecords(q)
+                if (q.kinds[0] !== 'mail') return page
+                return {
+                  ...page,
+                  rows: page.rows.map((r) => {
+                    if (r.id === 'mail-2') {
+                      return {
+                        ...r,
+                        current: {
+                          ...r.current,
+                          body: 'Raw held body must never leak',
+                          fields: {
+                            ...r.current.fields,
+                            title: 'Raw Held Subject',
+                            sender: 'raw-held@clinic.example.test',
+                            held: 'possible_phi',
+                            attachments: [{ name: 'held-lab.pdf', mime: 'application/pdf', size_bytes: 12000, sha256: 'a'.repeat(64) }],
+                          },
+                        },
+                      }
+                    }
+                    if (r.id === 'mail-3') {
+                      return {
+                        ...r,
+                        current: {
+                          ...r.current,
+                          body: 'Raw encrypted PHI body must never leak',
+                          fields: {
+                            ...r.current.fields,
+                            title: 'Raw PHI Subject',
+                            sender: 'raw-phi@clinic.example.test',
+                            sensitivity: 'phi',
+                            attachments: [{ name: 'phi-chart.pdf', mime: 'application/pdf', size_bytes: 18000, sha256: 'b'.repeat(64) }],
+                          },
+                        },
+                      }
+                    }
+                    return r
+                  }),
+                }
+              }
+            }
+            if (prop === 'createActionProposal') {
+              return async (...args: unknown[]) => {
+                if (args[0] === 'pdf.file') pdfProposals.push(args[1])
+                return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+              }
+            }
+            const v = Reflect.get(target, prop, receiver)
+            return typeof v === 'function' ? v.bind(target) : v
+          },
+        }),
+      })
+
+      // Held record masked in list
+      const heldRow = screen.getByTestId('inbox-row-mail-2')
+      expect(heldRow.textContent).toContain('Held: possible patient mail')
+      expect(heldRow.textContent).not.toContain('Raw Held Subject')
+      expect(heldRow.textContent).not.toContain('raw-held@clinic.example.test')
+      expect(screen.queryByTestId('row-attachment-mail-2')).toBeNull()
+
+      // Un-decrypted PHI record masked in list
+      const phiRow = screen.getByTestId('inbox-row-mail-3')
+      expect(phiRow.textContent).toContain('Patient / Classified (encrypted)')
+      expect(phiRow.textContent).not.toContain('Raw PHI Subject')
+      expect(phiRow.textContent).not.toContain('raw-phi@clinic.example.test')
+      expect(screen.queryByTestId('row-attachment-mail-3')).toBeNull()
+
+      // Open un-decrypted PHI record -> FilingPicker suppressed, all 3 engines not_run, pdf.file never invoked on Do it!
+      open('Patient / Classified (encrypted)')
+      const center = await screen.findByTestId('proposal-command-center')
+      expect(within(center).getByTestId('masked-attachments-notice')).toBeTruthy()
+      expect(within(center).queryByTestId('filing-target-box')).toBeNull()
+      expect((within(center).getByTestId('engine-proposal-ai') as HTMLButtonElement).disabled).toBe(true)
+      expect((within(center).getByTestId('engine-proposal-ml') as HTMLButtonElement).disabled).toBe(true)
+      expect((within(center).getByTestId('engine-proposal-rules') as HTMLButtonElement).disabled).toBe(true)
+
+      fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+      fireEvent.click(within(center).getByTestId('do-it-btn'))
+      await new Promise((r) => setTimeout(r, 20))
+      expect(pdfProposals).toHaveLength(0)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+
+  it('syncs Step 2 FilingPicker target/category/entity live and forwards them to pdf.file proposal (Major #2)', async () => {
+    const pdfParams: Array<Record<string, unknown>> = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              const page = await target.queryRecords(q)
+              if (q.kinds[0] !== 'mail') return page
+              return {
+                ...page,
+                rows: page.rows.map((r) => (r.id !== 'mail-1' ? r : {
+                  ...r,
+                  current: {
+                    ...r.current,
+                    fields: {
+                      ...r.current.fields,
+                      attachments: [
+                        { name: 'statement.pdf', mime: 'application/pdf', size_bytes: 32000, sha256: 'e'.repeat(64) },
+                      ],
+                    },
+                  },
+                })),
+              }
+            }
+          }
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'pdf.file') pdfParams.push(args[1] as Record<string, unknown>)
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    open('Invoice for November')
+    const filingBox = await screen.findByTestId('filing-target-box')
+    expect(within(filingBox).getByRole('button', { name: 'Apply to filing draft' })).toBeTruthy()
+
+    // Change target to Google Drive, category to Bank Statements, and entity to Horizon
+    fireEvent.click(within(filingBox).getByRole('button', { name: 'Google Drive' }))
+    fireEvent.change(within(filingBox).getByLabelText('Category'), { target: { value: 'Bank Statements' } })
+    fireEvent.change(within(filingBox).getByLabelText('Entity / main word'), { target: { value: 'Horizon' } })
+
+    const center = screen.getByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+
+    await screen.findByTestId('inbox-action-status')
+    expect(pdfParams).toHaveLength(1)
+    expect(pdfParams[0]?.target).toBe('gdrive')
+    expect(pdfParams[0]?.category).toBe('Bank Statements')
+    expect(pdfParams[0]?.fy_folder).toBe('FY2026-27')
+    expect(String(pdfParams[0]?.file_name ?? '')).toContain('Horizon')
+  })
+
+  it('keeps notices honest on Undo, failed delayed Archive, and failed learnAfter rollback (Major #3)', async () => {
+    const { vi } = await import('vitest')
+    let failArchive = true
+    let failRule = true
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'mail.archive' && failArchive) {
+                throw new Error('Archive backend unavailable')
+              }
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          if (prop === 'createRule' || prop === 'editRule') {
+            return async (...args: unknown[]) => {
+              if (failRule) throw new Error('Rule store unavailable')
+              return (target[prop] as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    // 1. Failed learnAfter() on Keep: mail stays selected & visible, error shown, no success notice
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+
+    const errAlert = await screen.findByRole('alert')
+    expect(errAlert.textContent).toContain('Rule store unavailable')
+    expect(screen.queryByTestId('inbox-action-status')).toBeNull()
+    expect(screen.getByTestId('inbox-row-mail-1')).toBeTruthy()
+
+    // 2. Archive failure after 5s undo window: no premature "Moved to Archive" notice, error shown on settle
+    failRule = false
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(within(center).getByRole('radio', { name: 'Archive' }))
+      fireEvent.click(within(center).getByTestId('do-it-btn'))
+      expect(screen.queryByTestId('inbox-action-status')).toBeNull()
+      vi.advanceTimersByTime(5000)
+    } finally {
+      vi.useRealTimers()
+    }
+    const archiveErr = await screen.findByRole('alert')
+    expect(screen.queryByTestId('inbox-action-status')).toBeNull()
+    expect(archiveErr.textContent).toContain('Archive backend unavailable')
+  })
+
+  it('ignores Escape on mobile drawer while nested Delete forever modal is open (Major #6)', async () => {
+    const origMatchMedia = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('max-width: 1023px'),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia
+
+    try {
+      await renderInbox()
+      open('Invoice for November')
+      const drawer = await screen.findByTestId('mobile-action-drawer')
+      fireEvent.click(within(drawer).getByTestId('do-it-menu-btn'))
+      fireEvent.click(within(drawer).getByTestId('delete-forever-menu-item'))
+      expect(screen.getByTestId('delete-forever-modal')).toBeTruthy()
+
+      // Escape while nested modal is open must NOT close the underlying mobile drawer
+      fireEvent.keyDown(window, { key: 'Escape' })
+      expect(screen.getByTestId('mobile-action-drawer')).toBeTruthy()
+    } finally {
+      window.matchMedia = origMatchMedia
+    }
+  })
+
+  it('paginates loadCapturedNotes across cursors and triages Quick Captures via editRecord on Ignore & Bin (Major #7)', async () => {
+    // 1. Cursor pagination check
+    const fakeApi = {
+      queryRecords: async (q: { cursor?: string | null }) => {
+        if (!q.cursor) {
+          return {
+            rows: [{
+              id: 'cap-p1',
+              kind: 'note',
+              current: {
+                id: 'v1', record_id: 'cap-p1', seq: 1, parent_version_id: null,
+                fields: { record_kind: 'capture', inbox_state: 'triage', title: 'Page 1 capture' },
+                body: '', trashed: false, content_hash: '1'.repeat(64),
+                created_at: '2026-12-14T09:00:00Z', created_by: 'owner', source: 'create' as const,
+              },
+            }],
+            next_cursor: 'page-2',
+          }
+        }
+        return {
+          rows: [{
+            id: 'cap-p2',
+            kind: 'note',
+            current: {
+              id: 'v2', record_id: 'cap-p2', seq: 1, parent_version_id: null,
+              fields: { record_kind: 'capture', inbox_state: 'triage', title: 'Page 2 capture' },
+              body: '', trashed: false, content_hash: '2'.repeat(64),
+              created_at: '2026-12-14T09:05:00Z', created_by: 'owner', source: 'create' as const,
+            },
+          }],
+          next_cursor: null,
+        }
+      },
+    } as unknown as NamBoxApi
+    const loaded = await loadCapturedNotes(fakeApi)
+    expect(loaded.map((r) => r.id)).toEqual(['cap-p1', 'cap-p2'])
+
+    // 2. Ignore & Bin on a Quick Capture uses editRecord (NOT mail.trash action proposal)
+    const { vi } = await import('vitest')
+    const mailTrashCalls: unknown[] = []
+    const editCalls: unknown[] = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              if (q.kinds[0] === 'note') {
+                return {
+                  rows: [{
+                    id: 'cap-bin-1',
+                    kind: 'note',
+                    current: {
+                      id: 'v-cap-bin-1', record_id: 'cap-bin-1', seq: 1, parent_version_id: null,
+                      fields: { record_kind: 'capture', inbox_state: 'triage', title: 'Discardable Note' },
+                      body: 'Temporary note', trashed: false, content_hash: 'f'.repeat(64),
+                      created_at: '2026-12-14T10:00:00Z', created_by: 'owner', source: 'create' as const,
+                    },
+                  }],
+                  next_cursor: null,
+                }
+              }
+              return target.queryRecords(q)
+            }
+          }
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'mail.trash') mailTrashCalls.push(args)
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          if (prop === 'editRecord') {
+            return async (...args: unknown[]) => {
+              editCalls.push(args)
+              return {
+                id: 'v-cap-bin-2', record_id: 'cap-bin-1', seq: 2, parent_version_id: 'v-cap-bin-1',
+                fields: { inbox_state: 'triaged' }, body: '', trashed: true, content_hash: '9'.repeat(64),
+                created_at: '2026-12-14T10:01:00Z', created_by: 'owner', source: 'owner_edit' as const,
+              }
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    open('Discardable Note')
+    const ignoreBtn = await screen.findByTestId('ignore-and-bin-btn')
+    vi.useFakeTimers()
+    try {
+      fireEvent.click(ignoreBtn)
+      vi.advanceTimersByTime(5000)
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(mailTrashCalls).toHaveLength(0)
+      expect(editCalls).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves per-attachment filenames for multi-PDF emails and keeps no-op Keep emails visible in Inbox (Qodo #3, #4)', async () => {
+    const pdfParams: Array<Record<string, unknown>> = []
+    await renderInbox(undefined, {
+      wrap: (api) => new Proxy(api, {
+        get(target, prop, receiver) {
+          if (prop === 'queryRecords') {
+            return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+              const page = await target.queryRecords(q)
+              if (q.kinds[0] !== 'mail') return page
+              return {
+                ...page,
+                rows: page.rows.map((r) => (r.id !== 'mail-1' ? r : {
+                  ...r,
+                  current: {
+                    ...r.current,
+                    fields: {
+                      ...r.current.fields,
+                      attachments: [
+                        { name: 'first-invoice.pdf', mime: 'application/pdf', size_bytes: 12000, sha256: '1'.repeat(64) },
+                        { name: 'second-receipt.pdf', mime: 'application/pdf', size_bytes: 14000, sha256: '2'.repeat(64) },
+                      ],
+                    },
+                  },
+                })),
+              }
+            }
+          }
+          if (prop === 'createActionProposal') {
+            return async (...args: unknown[]) => {
+              if (args[0] === 'pdf.file') pdfParams.push(args[1] as Record<string, unknown>)
+              return (target.createActionProposal as (...a: unknown[]) => Promise<unknown>)(...args)
+            }
+          }
+          const v = Reflect.get(target, prop, receiver)
+          return typeof v === 'function' ? v.bind(target) : v
+        },
+      }),
+    })
+
+    // Qodo #3: Multi-PDF email does NOT overwrite both filenames with one shared FilingPicker name
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+    fireEvent.click(within(center).getByTestId('do-it-btn'))
+    await screen.findByTestId('inbox-action-status')
+    expect(pdfParams).toHaveLength(2)
+    expect(pdfParams[0]?.file_name).toBe('first-invoice.pdf')
+    expect(pdfParams[1]?.file_name).toBe('second-receipt.pdf')
+
+    // Qodo #4: No-op Keep (Learn unchecked, zero edits) shows "Kept in Inbox" and leaves mail visible
+    open('Timetable change')
+    const center2 = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center2).getByRole('radio', { name: 'Keep' }))
+    const learnCb = within(center2).getByLabelText('Learn') as HTMLInputElement
+    if (learnCb.checked) fireEvent.click(learnCb)
+    fireEvent.click(within(center2).getByTestId('do-it-btn'))
+
+    expect((await screen.findByTestId('inbox-action-status')).textContent).toBe('Kept in Inbox')
+    expect(screen.getByTestId('inbox-row-mail-2')).toBeTruthy()
   })
 })
 

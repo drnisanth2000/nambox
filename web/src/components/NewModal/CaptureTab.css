@@ -29,10 +29,29 @@
   text-decoration: underline;
 }
 
+.nb-capture-lead {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .nb-capture-hint,
 .nb-capture-shortcut-note {
   font-size: 12px;
   color: var(--text-3);
+}
+
+.nb-capture-settings-link {
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.nb-capture-settings-link:hover {
+  text-decoration: underline;
 }
 
 .nb-capture-options {
@@ -46,7 +65,8 @@
 }
 
 @media (max-width: 767px) {
-  .nb-capture-shortcut-note {
+  .nb-capture-shortcut-note,
+  .nb-capture-settings-link {
     width: 100%;
   }
 }

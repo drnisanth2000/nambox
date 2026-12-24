@@ -103,4 +103,30 @@ describe('GB10 CaptureTab inside NewModal', () => {
 
     window.removeEventListener('nambox:unauthorized', unauthorizedListener)
   })
+
+  it('uses plain user copy with a Settings link for iPhone Shortcut and closes modal on click (#11, Major #4)', () => {
+    const onClose = vi.fn()
+    render(
+      <NewModal
+        open
+        initialTab="capture"
+        onClose={onClose}
+        emailProps={{ sendAsIdentities: [] }}
+      />,
+    )
+
+    const form = screen.getByTestId('capture-tab-form')
+    expect(form.textContent).toContain('Capture a quick note, link, or follow-up straight to your Inbox.')
+    expect(form.textContent).not.toMatch(/\/api\/v1\/capture/i)
+    expect(form.textContent).not.toMatch(/Bearer token/i)
+    expect(form.textContent).not.toMatch(/Zero-field default/i)
+
+    const settingsLink = screen.getByTestId('capture-shortcut-settings-link') as HTMLAnchorElement
+    expect(settingsLink.textContent).toContain('Set up iPhone Shortcut in Settings')
+    expect(settingsLink.getAttribute('href')).toBe('/settings')
+    fireEvent.click(settingsLink, { ctrlKey: true })
+    expect(onClose).toHaveBeenCalledTimes(0)
+    fireEvent.click(settingsLink)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
 })

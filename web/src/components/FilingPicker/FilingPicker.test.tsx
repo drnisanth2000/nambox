@@ -210,4 +210,17 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     expect(openBtn.disabled).toBe(true)
     expect(openBtn.title).toMatch(/Mac app/i)
   })
+
+  it('auto-switches Google Drive to Mac Folder and disables Google Drive when password-protected is checked (Qodo #7)', () => {
+    render(<FilingPicker initialTarget="gdrive" initialDocumentDate="2026-04-01" />)
+    const gdriveBtn = screen.getByRole('button', { name: 'Google Drive' }) as HTMLButtonElement
+    const macBtn = screen.getByRole('button', { name: 'Mac Folder' }) as HTMLButtonElement
+    expect(gdriveBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(gdriveBtn.disabled).toBe(false)
+
+    fireEvent.click(screen.getByLabelText(/Password-protected PDF/i))
+    expect(gdriveBtn.disabled).toBe(true)
+    expect(gdriveBtn.getAttribute('aria-pressed')).toBe('false')
+    expect(macBtn.getAttribute('aria-pressed')).toBe('true')
+  })
 })

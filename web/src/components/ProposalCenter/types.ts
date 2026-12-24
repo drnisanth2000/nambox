@@ -48,6 +48,14 @@ export interface ProposalDraftState {
   attachmentRenames: Record<string, string>
   filingTarget: FilingTarget
   filingFolder: string
+  filingFileName?: string | null
+  filingPasswordProtected?: boolean
+  filingFyFolder?: string | null
+  filingCategory?: string
+  filingPermanent?: boolean
+  filingWorkspace?: string
+  filingValid?: boolean
+  filingError?: string | null
   workspaces: string[]
   department: string
   gmailLabels: string[]
@@ -78,6 +86,18 @@ export interface PartialFailureStep {
   retryableWithSameKey?: boolean
 }
 
+export type ProposalEngineKey = 'ai' | 'ml' | 'rules'
+
+export interface EngineProposalOption {
+  engine: ProposalEngineKey
+  label: string
+  status: 'ready' | 'not_run'
+  workspaces: string[]
+  tags: string[]
+  disposition: GmailDisposition | null
+  rationale?: string
+}
+
 export interface SimilarMailRef {
   id: string
   versionId: string
@@ -103,6 +123,23 @@ export function isInlineSignatureAttachment(name: string, sizeBytes: number, inl
 }
 
 /**
+ * Extracts a YYYY-MM-DD document date from a mail's sent_at / received_at / created_at.
+ */
+export function extractDocumentDateIso(mail: RecordView): string {
+  const rawDate = typeof mail.current.fields.sent_at === 'string'
+    ? mail.current.fields.sent_at
+    : typeof mail.current.fields.received_at === 'string'
+      ? mail.current.fields.received_at
+      : mail.current.created_at
+  const parsed = new Date(rawDate)
+  const d = Number.isNaN(parsed.getTime()) ? new Date() : parsed
+  const y = d.getUTCFullYear()
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0')
+  const day = String(d.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
  * Computes the India April–March Financial Year folder label (e.g. `FY2026-27`) from a mail's
  * document/sent date (`sent_at`, `received_at`, or `created_at`).
  */
@@ -121,21 +158,35 @@ export function deriveIndiaFy(mail: RecordView): string {
   return `FY${startYear}-${endShort}`
 }
 
-/** Extracts normalized attachment metadata from a canonical mail RecordView (supporting both importer `{ name, size, type }` and `{ name, size_bytes, mime, sha256 }`). */
+/**
+ * Extracts normalized attachment metadata from a canonical mail RecordView, reading BOTH
+ * `mail.current.attachments` (when present) and `mail.current.fields.attachments` so staging
+ * synthetic PDF/DOCX/XLSX attachments appear automatically.
+ */
 export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
-  const raw = mail.current.fields.attachments
-  if (!Array.isArray(raw)) return []
+  const currentWithAtts = mail.current as unknown as { attachments?: unknown }
+  const topLevelRaw = Array.isArray(currentWithAtts.attachments) ? currentWithAtts.attachments : []
+  const fieldsRaw = Array.isArray(mail.current.fields.attachments) ? mail.current.fields.attachments : []
+  const combined = [...topLevelRaw, ...fieldsRaw]
+  if (combined.length === 0) return []
   const items: MailAttachmentItem[] = []
-  for (let i = 0; i < raw.length; i += 1) {
-    const entry = raw[i]
+  const seen = new Set<string>()
+  for (let i = 0; i < combined.length; i += 1) {
+    const entry = combined[i]
     if (!entry || typeof entry !== 'object') continue
     const obj = entry as Record<string, unknown>
-    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : `attachment-${i + 1}`
+    const name = typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim()
+      : typeof obj.filename === 'string' && obj.filename.trim()
+        ? obj.filename.trim()
+        : `attachment-${i + 1}`
     const mime = typeof obj.mime === 'string' && obj.mime.trim()
       ? obj.mime.trim()
       : typeof obj.type === 'string' && obj.type.trim()
         ? obj.type.trim()
-        : 'application/octet-stream'
+        : typeof obj.content_type === 'string' && obj.content_type.trim()
+          ? obj.content_type.trim()
+          : 'application/octet-stream'
     const sizeBytes = typeof obj.size_bytes === 'number' && Number.isFinite(obj.size_bytes)
       ? obj.size_bytes
       : typeof obj.size === 'number' && Number.isFinite(obj.size)
@@ -147,13 +198,16 @@ export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
         ? obj.blob_sha256.trim()
         : ''
     const sha256 = SHA256_HEX_RE.test(rawSha) ? rawSha.toLowerCase() : null
+    const dedupKey = sha256 ? `sha:${sha256}` : `ns:${name.toLowerCase()}::${sizeBytes}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
     const isPdf = mime.toLowerCase() === 'application/pdf' || /\.pdf$/i.test(name)
     const inline = obj.inline === true
     const passwordProtected = obj.password_protected === true
     const quarantined = isQuarantinedFilename(name)
     const autoSkippedSignature = isInlineSignatureAttachment(name, sizeBytes, inline)
     items.push({
-      id: `${mail.id}-att-${i}`,
+      id: `${mail.id}-att-${items.length}`,
       name,
       mime,
       sizeBytes,

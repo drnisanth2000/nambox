@@ -171,7 +171,7 @@ NAMBOX_CF_ACCESS_CLIENT_SECRET=<cf-service-token-client-secret-from-step-4c>
 NAMBOX_GMAIL_ADDRESS=<owner-gmail-address>
 NAMBOX_VERIFIED_SEND_AS=<owner-verified-gmail-address>
 NAMBOX_STUDY_START=<study-start-iso-utc>
-# Optional AI, filing & mail-guard integrations (omit to keep defaults/disabled):
+# Optional AI, filing, mail-guard & Zoho parser integrations (omit to keep defaults/disabled):
 # NAMBOX_INBOUND_MAIL_SYNC=true
 # NAMBOX_OPENROUTER_MODEL=<pinned-openrouter-generative-model>
 # NAMBOX_DECISION_MODEL=<pinned-zdr-decision-model, e.g. openai/gpt-4o-mini-2024-07-18>
@@ -179,6 +179,8 @@ NAMBOX_STUDY_START=<study-start-iso-utc>
 # NAMBOX_GDRIVE_REDIRECT_URI=<google-oauth-redirect-uri>
 # NAMBOX_TRUSTED_SENDERS=<comma-separated-trusted-senders-or-domains>
 # NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES=20
+# NAMBOX_ZOHO_PARSER_CMD=/opt/nambox/zoho-worker/parser.py
+# NAMBOX_ZOHO_PARSER_TIMEOUT_MS=10000
 ```
 
 > - `NAMBOX_BOOTSTRAP_TOKEN` gates first-time passkey enrollment; remove it from `.env` once your passkey is registered.
@@ -189,6 +191,8 @@ NAMBOX_STUDY_START=<study-start-iso-utc>
 > - `NAMBOX_GDRIVE_CLIENT_ID` and `NAMBOX_GDRIVE_REDIRECT_URI` (optional) are forwarded to `FilingRouteDeps` for Google Drive `drive.file`-only filing (`V2-26`); server-side PKCE verifier storage (`onPkceCreated`) and the OAuth callback/token-exchange route are not yet wired, so `POST /api/v1/filing/drive/auth-url` intentionally fails closed with `503` until that handler lands.
 > - `NAMBOX_TRUSTED_SENDERS` (optional) accepts a comma-separated list of trusted sender email addresses or domains added to the Mixed-Sender Protection and Spam Rescue Watchdog allowlist (`server/src/guards/`).
 > - `NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES` (optional) sets the Spam Rescue Watchdog background scan interval in minutes (defaults to `20`, clamped to `15`–`30` minutes in `server/src/server.ts`); background scans only run when `NAMBOX_INBOUND_MAIL_SYNC=true` (and `NAMBOX_GMAIL_ADDRESS` is set).
+> - `NAMBOX_ZOHO_PARSER_CMD` and `NAMBOX_ZOHO_PARSER_TIMEOUT_MS` (optional, forwarded in `deploy/compose.yml`) configure the isolated Zoho reseller parser worker slot (`V2-27`, `server/src/zoho/parserSlot.ts`). When `NAMBOX_ZOHO_PARSER_CMD` is unset, NamBox fails closed (`503 parser_not_configured`) and never spawns a subprocess; `NAMBOX_ZOHO_PARSER_TIMEOUT_MS` defaults to `10000` ms (values `< 500` fall back to `10000`, capped at `30000` ms). Because `deploy/Dockerfile` ships a minimal Node.js image without Python or `zoho-worker/` baked in, see [`zoho-worker/README.md`](../zoho-worker/README.md) for container-side read-only mount setup (`../zoho-worker:/opt/nambox/zoho-worker:ro`) and supplying either a standalone Linux Arm64 executable or a thin `python3` overlay image.
+> - **PWA manifest & iPhone Shortcuts behind Cloudflare Zero Trust:** `/manifest.webmanifest` is served same-origin with `Content-Type: application/manifest+json; charset=utf-8` (`server/src/web/static.ts`) for adaptive Tablet/Phone installability. When hosting behind Cloudflare Zero Trust, iPhone Apple Shortcuts posting to `POST /api/v1/capture` with a scoped NamBox capture bearer token can include optional `CF-Access-Client-Id` and `CF-Access-Client-Secret` service token headers (see `server/src/capture/tokens.ts`) so requests pass Cloudflare Access cleanly.
 > - Before approved Gmail actions can run on a fresh install, once `nambox` is running (`docker compose -f deploy/compose.yml up -d`), save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
 >
 > ```bash

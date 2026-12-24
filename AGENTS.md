@@ -14,10 +14,10 @@ only after approval. The full product thinking is in
 
 ## State of the repository
 
-The First Release codebase is implemented across `server/`, `web/`, `mac/`,
-`presidio/`, and `deploy/` (all with automated tests and CI in
-`.github/workflows/checks.yml`). The build goes in milestones, each a GitHub
-milestone:
+The First Release and V2 Core (Wave 1, `GB1`–`GB10`) codebases are implemented
+across `server/`, `web/`, `mac/`, `presidio/`, `zoho-worker/`, and `deploy/`
+(all with automated tests and CI in `.github/workflows/checks.yml`). The build
+goes in milestones, each a GitHub milestone:
 
 | Milestone | Scope |
 |---|---|
@@ -40,10 +40,11 @@ frozen. Decisions, brainstorming, specs and plans are written here.
 
 | Path | What it is |
 |---|---|
-| `server/` | Node 22 + TypeScript + Hono + Postgres 17 backend, Drizzle SQL migrations `0000`–`0009` (`server/drizzle/`), canonical `security_invoker` views & `record_relations` graph, passkey + password/TOTP auth, `SessionCache`, content-free SSE, Gmail IMAP/SMTP workers & `/mail/sync-status` + `/mail/labels`, unified `GDrive \| Mac \| Both` India FY filing (`server/src/filing/`), 4-tier Smart Router (`server/src/router/`), structural-only Local ML (`server/src/ml/`), ZDR Decision Model (`server/src/ai/decision/`), 3-way blinded study (`server/src/study/threeWay.ts`), Workspace Context Cards (`server/src/context/`), Patient Codebook toggle & HIPAA-18 scrubber (`server/src/ai/patient/`), History Dedup / Mixed-Sender / Spam Rescue guards (`server/src/guards/`), Daily Workflows / Read & Digest / Open Loops / `+ New → Email` / zero-AI money, UPI, subscriptions & OTP extractors (`server/src/extractors/`), AI encode/leak/ask, helper device channel, backups CLI, `server/scripts/seed-staging.ts` |
-| `web/` | React + TypeScript + Vite web client (served same-origin by `server/`), V2-07 nav shell + `⌘K` `CommandPalette` + `MailTabsBar`, `FilingPicker`, `EngineCards` + `ContextCardsPanel` + `Study` screen, 5-step `ProposalCommandCenter` & Patient Codebook toggle (`web/src/components/ProposalCenter/`), `GuardBanners` (`web/src/components/GuardBanners/`), `+ New → Email` / Read & Digest / Open Loops / UPI prompt (`web/src/components/NewModal/`), `SwrCache`, SSE client, dev-only Playwright 3-viewport E2E (`web/e2e/`) |
+| `server/` | Node 22 + TypeScript + Hono + Postgres 17 backend, Drizzle SQL migrations `0000`–`0009` (`server/drizzle/`), canonical `security_invoker` views & `record_relations` graph, passkey + password/TOTP auth, `SessionCache`, content-free SSE, Gmail IMAP/SMTP workers & `/mail/sync-status` + `/mail/labels`, unified `GDrive \| Mac \| Both` India FY filing (`server/src/filing/`), 4-tier Smart Router (`server/src/router/`), structural-only Local ML (`server/src/ml/`), ZDR Decision Model (`server/src/ai/decision/`), 3-way blinded study (`server/src/study/threeWay.ts`), Workspace Context Cards (`server/src/context/`), Patient Codebook toggle & HIPAA-18 scrubber (`server/src/ai/patient/`), History Dedup / Mixed-Sender / Spam Rescue guards (`server/src/guards/`), Daily Workflows / Read & Digest / Open Loops / `+ New → Email` / zero-AI money, UPI, subscriptions & OTP extractors (`server/src/extractors/`), live `MyBox` LifeMap / History & `Outbox` canonical SQL view projections (`server/src/views/`), Quick Capture + scoped revocable `POST /api/v1/capture` for iPhone Apple Shortcut (`server/src/capture/`), Zoho 4-stage canonical `deal` tracker & isolated Python parser worker slot (`server/src/zoho/`), AI encode/leak/ask, helper device channel, backups CLI, `server/scripts/seed-staging.ts` |
+| `web/` | React + TypeScript + Vite web client (served same-origin by `server/`), V2-07 nav shell + `⌘K` `CommandPalette` + `MailTabsBar`, `FilingPicker`, `EngineCards` + `ContextCardsPanel` + `Study` screen, 5-step `ProposalCommandCenter` & Patient Codebook toggle (`web/src/components/ProposalCenter/`), `GuardBanners` (`web/src/components/GuardBanners/`), `+ New → Email` / `+ New → Capture / Note` (`web/src/components/NewModal/CaptureTab*`) / Read & Digest / Open Loops / UPI prompt (`web/src/components/NewModal/`), live `MyBox` LifeMap cards + vanish-to-History (`web/src/screens/MyBox/`), editable `Outbox` ledger with inline §11 approvals & rule management (`web/src/screens/Outbox/`), adaptive Tablet/Phone PWA manifest (`web/public/manifest.webmanifest`) & responsive styles (`web/src/styles/responsive.css`), `SwrCache`, SSE client, dev-only Playwright 3-viewport E2E (`web/e2e/`) |
 | `mac/` | Unsigned Apple-silicon Electron shell (`cfHeaders.js`, `folderPicker.js`, `main-preload.cjs`), first-run pairing modal, and local helper runtime (`mac/src/helper/`) |
 | `presidio/` | Python 3.12 Presidio analyzer + Indian ID and HIPAA-18 Safe Harbor recognizers (no anonymizer; replacement lives in `server/src/ai/encode/`) |
+| `zoho-worker/` | Isolated Python Zoho reseller parser worker slot (`V2-27`), stdin/stdout JSON v1 contract (`zoho-worker/README.md`), and synthetic `stub_parser.py` |
 | `deploy/` | Production Arm64 Dockerfile, `compose.yml`, isolated staging stack (`compose.staging.yml`), Cloudflare/Oracle Vault runbook (`deploy/README.md`), and encrypted backup scripts (`deploy/BACKUPS.md`) |
 | `.agents/agents/nambox-adversarial-reviewer/` | NamBox-specific v3 4-Pass (State-Machine, Wiring/Contracts, Security/Probing, Reflexion/UI) adversarial reviewer agent definition |
 | `STATUS.md` | Standing telemetry authorization, retention, and study governance rules |

@@ -53,6 +53,29 @@ export async function loadMail(api: NamBoxApi): Promise<RecordView[]> {
   return rows
 }
 
+/** Loads untriaged Quick Capture notes (`kind: 'note'`, `record_kind === 'capture'`) for Inbox triage (V2-37). */
+export async function loadCapturedNotes(api: NamBoxApi): Promise<RecordView[]> {
+  try {
+    const result = await api.queryRecords({ kinds: ['note'], limit: 50, cursor: null })
+    return result.rows.filter(
+      (r) =>
+        !r.current.trashed
+        && r.current.fields.record_kind === 'capture'
+        && r.current.fields.inbox_state !== 'triaged',
+    )
+  } catch (err) {
+    // Legacy stand-in fixtures without a registered 'note' kind fail safely to [];
+    // propagate real server/network failures so Inbox can render an inline error + Retry.
+    if (
+      (err instanceof ApiError && err.code === 'unknown_kind')
+      || (err instanceof Error && /unknown kind/i.test(err.message))
+    ) {
+      return []
+    }
+    throw err
+  }
+}
+
 export const tagsOf = (m: RecordView): string[] =>
   Array.isArray(m.current.fields.workspace_tags) ? (m.current.fields.workspace_tags as string[]) : []
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
@@ -145,7 +168,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
 
   const registry = useApiData((a) => a.getRegistry(), [])
   const mail = useApiData(loadMail, [])
+  const captures = useApiData(loadCapturedNotes, [])
   const proposals = useApiData((a) => a.listProposals(), [])
+  const [triagedCaptureIds, setTriagedCaptureIds] = useState<Set<string>>(() => new Set())
+  const [expandedCaptureIds, setExpandedCaptureIds] = useState<Set<string>>(() => new Set())
 
   const [view, setView] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
@@ -1222,6 +1248,105 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           ) : null}
         </div>
       ) : null}
+
+      {(() => {
+        const visibleCaptures = (captures.data ?? []).filter((cap) => !triagedCaptureIds.has(cap.id))
+        if (!captures.error && visibleCaptures.length === 0) return null
+        return (
+          <section
+            className={css.banners}
+            aria-label="Quick Captures"
+            data-testid="inbox-captures-section"
+          >
+            {captures.error ? (
+              <div className={css.banner} role="alert" data-testid="inbox-captures-error">
+                <span>
+                  Could not load Quick Captures:{' '}
+                  {captures.error instanceof Error ? captures.error.message : 'Unexpected error'}
+                </span>
+                <button
+                  type="button"
+                  className={css.button}
+                  onClick={() => captures.reload()}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : null}
+            {visibleCaptures.map((cap) => {
+              const capTitle = text(cap.current.fields.title) || 'Quick Capture'
+              const capSource = text(cap.current.fields.source_channel) === 'iphone_shortcut'
+                ? 'iPhone Shortcut'
+                : 'Quick Capture'
+              const capUrl = text(cap.current.fields.url)
+              const hasDistinctBody = Boolean(cap.current.body && cap.current.body !== capTitle)
+              const isLongBody = hasDistinctBody && cap.current.body.length > 120
+              const isExpanded = expandedCaptureIds.has(cap.id)
+              return (
+                <div key={cap.id} className={css.banner} data-testid={`inbox-capture-${cap.id}`}>
+                  <span>
+                    <strong>{capTitle}</strong> ({capSource})
+                    {hasDistinctBody
+                      ? ` — ${isLongBody && !isExpanded ? `${cap.current.body.slice(0, 120)}…` : cap.current.body}`
+                      : ''}
+                    {isLongBody ? (
+                      <>
+                        {' '}
+                        <button
+                          type="button"
+                          className={css.button}
+                          aria-expanded={isExpanded}
+                          onClick={() => {
+                            setExpandedCaptureIds((prev) => {
+                              const next = new Set(prev)
+                              if (next.has(cap.id)) next.delete(cap.id)
+                              else next.add(cap.id)
+                              return next
+                            })
+                          }}
+                        >
+                          {isExpanded ? 'Collapse' : 'Show full note'}
+                        </button>
+                      </>
+                    ) : null}
+                    {capUrl && /^https?:\/\//i.test(capUrl) ? (
+                      <>
+                        {' · '}
+                        <a href={capUrl} target="_blank" rel="noreferrer noopener">
+                          Link ↗
+                        </a>
+                      </>
+                    ) : null}
+                  </span>
+                  <button
+                    type="button"
+                    className={css.button}
+                    onClick={() => {
+                      void api
+                        .editRecord(
+                          cap.id,
+                          cap.current.id,
+                          cap.current.content_hash,
+                          { set: { inbox_state: 'triaged' } },
+                          boundedKey('cap-triage', [cap.id, cap.current.id], 1),
+                        )
+                        .then(() => {
+                          setTriagedCaptureIds((prev) => new Set(prev).add(cap.id))
+                          captures.reload()
+                        })
+                        .catch(() => {
+                          setSyncError('Could not mark capture as triaged.')
+                        })
+                    }}
+                  >
+                    Mark Triaged
+                  </button>
+                </div>
+              )
+            })}
+          </section>
+        )
+      })()}
 
       <div className={css.views} role="group" aria-label="Views">
         <button type="button" className={css.view} aria-pressed={view === null} onClick={() => setView(null)}>

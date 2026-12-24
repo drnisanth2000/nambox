@@ -78,11 +78,21 @@ function valueFits(def: FacetDef, value: unknown): boolean {
   }
 }
 
+const NON_NEG_PAISE_KEYS = new Set(['sale_amount_paise', 'vendor_cost_paise', 'gst_fees_paise']);
+
 function checkValue(ctx: BuildContext, kind: string, key: string, value: unknown): void {
   const def = ctx.registry.facets.find((f) => f.key === key && f.applies_to.includes(kind));
   if (def && !valueFits(def, value)) {
     // PROVISIONAL: invalid_value, 11.6 names no code for a value its facet cannot take
     throw new ApiError(422, 'invalid_value', `${def.label} has a value it cannot take`, { facet: key });
+  }
+  if (kind === 'deal') {
+    if (NON_NEG_PAISE_KEYS.has(key) && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)) {
+      throw new ApiError(422, 'invalid_value', `${key} must be a non-negative integer in paise`, { facet: key });
+    }
+    if (key === 'net_margin_paise' && (typeof value !== 'number' || !Number.isSafeInteger(value))) {
+      throw new ApiError(422, 'invalid_value', `${key} must be an integer in paise`, { facet: key });
+    }
   }
 }
 

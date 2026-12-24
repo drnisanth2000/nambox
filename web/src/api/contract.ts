@@ -38,7 +38,7 @@ export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.
   | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
   | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
-  | 'pdf.file' | 'file.cleanup' | 'agent.handoff';
+  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal';
 export type ActionType = LegacyActionType | FirstReleaseActionType;
 
 export type FilingTarget = 'gdrive' | 'mac' | 'both';
@@ -90,6 +90,20 @@ export interface ActionParamsByType {
   /** Names every file; only files NamBox filed, each by its filing action (218). */
   'file.cleanup': { folder: string; files: { path: string; filed_by_action_id: string; sha256?: string }[]; device_id?: string };
   'agent.handoff': { filed_action_id: string; document: 'bank_statement' | 'invoice'; device_id?: string };
+  /** V2-27 Zoho 4-stage reseller deal filing (approval-gated §11 write). */
+  'zoho.file_deal': {
+    deal_record_id: string;
+    deal_title?: string;
+    customer_name: string;
+    sale_amount_paise: number;
+    vendor_cost_paise: number;
+    gst_fees_paise: number;
+    net_margin_paise: number;
+    currency: 'INR';
+    invoice_number?: string;
+    po_number?: string;
+    phone_context_note?: string;
+  };
 }
 export interface ActionProposal { id: string; action_type: ActionType; params: Record<string, unknown>;
   action_hash: string; state: ProposalState; origin: 'rule' | 'agent' | 'owner';

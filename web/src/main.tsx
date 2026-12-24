@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client'
 import './theme/tokens.css'
+import './styles/responsive.css'
 import { systemClock } from './api/clock'
 import type { NamBoxApi } from './api/contract'
 import { HttpApi } from './api/http/HttpApi'

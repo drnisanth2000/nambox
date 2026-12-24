@@ -1,3 +1,4 @@
+export { CaptureTab, type CaptureTabProps } from './CaptureTab'
 export { EmailTab, type EmailTabProps } from './EmailTab'
 export { NewModal, type NewModalProps, type NewModalTab } from './NewModal'
 export { OpenLoopPill, type OpenLoopPillProps } from './OpenLoopPill'

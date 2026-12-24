@@ -1,0 +1,52 @@
+/* GB10 (V2-37): Quick Capture tab styles inside NewModal */
+.nb-capture-textarea {
+  min-height: 120px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.nb-capture-options-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.nb-capture-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.nb-capture-toggle:hover {
+  text-decoration: underline;
+}
+
+.nb-capture-hint,
+.nb-capture-shortcut-note {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.nb-capture-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+@media (max-width: 767px) {
+  .nb-capture-shortcut-note {
+    width: 100%;
+  }
+}

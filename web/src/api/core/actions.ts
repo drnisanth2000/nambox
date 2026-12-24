@@ -120,6 +120,23 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   },
   'file.cleanup': { required: { folder: text, files: list(filedFile, 1) }, optional: { device_id: uuid } },
   'agent.handoff': { required: { filed_action_id: text, document: oneOf('bank_statement', 'invoice') }, optional: { device_id: uuid } },
+  'zoho.file_deal': {
+    required: {
+      deal_record_id: uuid,
+      customer_name: text,
+      sale_amount_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+      vendor_cost_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+      gst_fees_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+      net_margin_paise: (v) => typeof v === 'number' && Number.isSafeInteger(v),
+      currency: oneOf('INR'),
+    },
+    optional: {
+      deal_title: text,
+      invoice_number: text,
+      po_number: text,
+      phone_context_note: text,
+    },
+  },
 };
 
 /**
@@ -173,6 +190,16 @@ export function checkActionParams(type: ActionType, params: Params): Params {
     if (params.password_protected === true && params.file_name !== null) {
       throw invalid('A password-protected PDF is named after it is unlocked');
     }
+  }
+  if (type === 'zoho.file_deal') {
+    const sale = params.sale_amount_paise as number;
+    const cost = params.vendor_cost_paise as number;
+    const gst = params.gst_fees_paise as number;
+    const net = params.net_margin_paise as number;
+    if (net !== sale - cost - gst) {
+      throw invalid('net_margin_paise must equal sale_amount_paise - vendor_cost_paise - gst_fees_paise');
+    }
+    return { ...params, deal_record_id: (params.deal_record_id as string).toLowerCase() };
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };

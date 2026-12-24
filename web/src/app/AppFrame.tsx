@@ -591,6 +591,15 @@ function AuthenticatedShell({
               <span className={css.searchChipText}>Search NamBox…</span>
               <span className={css.kbd} aria-hidden="true">⌘K</span>
             </button>
+
+            <button
+              type="button"
+              className={css.mobileNewBtn}
+              aria-label="New"
+              onClick={() => openNewDialog()}
+            >
+              + New
+            </button>
           </div>
 
           <div className={css.topbarRight}>
@@ -646,7 +655,11 @@ function AuthenticatedShell({
         open={newDialogOpen}
         onClose={closeNewDialog}
         emailProps={{
-          ...(matchWorkspaceRoute(route) ? { initialWorkspace: matchWorkspaceRoute(route)! } : {}),
+          ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),
+        }}
+        captureProps={{
+          ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => ({ key: w.key, label: w.label })) } : {}),
+          ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),
         }}
       />
     </div>

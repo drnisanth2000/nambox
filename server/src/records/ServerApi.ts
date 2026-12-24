@@ -795,7 +795,9 @@ export class ServerApi implements NamBoxApi {
                 ? 'approved; Google Drive and the Mac helper carry it out'
                 : isHelperAction(a.action_type)
                   ? 'approved; the Mac helper carries it out'
-                  : 'approved; the mail runner carries it out' });
+                  : a.action_type === 'zoho.file_deal'
+                    ? 'approved; ready for Zoho filing'
+                    : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -941,6 +943,10 @@ export class ServerApi implements NamBoxApi {
           return;
         }
       }
+    } else if (a.action_type === 'zoho.file_deal') {
+      // V2-27: Zoho filing is carried out explicitly after approval via /api/v1/zoho/deals/:id/advance;
+      // leave outcome = null here instead of fabricating a synthetic 'committed' receipt.
+      return;
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';
@@ -952,6 +958,32 @@ export class ServerApi implements NamBoxApi {
              WHERE id = ${a.id}`;
     await this._audit(tx, { ...this._about(a), outcome, contentHash: a.action_hash, receipt, reason });
     await this._runWaiting(tx, a.id);
+  }
+
+  /**
+   * V2-27 (Qodo #13 / CR #20): Settles an approved `zoho.file_deal` action proposal once the
+   * external Zoho filing receipt/reference is confirmed, recording its outcome, receipt, audit
+   * event, and running any dependent waiting actions.
+   */
+  async settleZohoFilingAction(proposalId: string, receipt: Record<string, unknown>): Promise<void> {
+    await this.tx(async (tx) => {
+      await this._lockAuditHead(tx);
+      const a = await this._actionOf(tx, proposalId);
+      if (a.action_type !== 'zoho.file_deal' || a.state !== 'approved') return;
+      if (a.outcome !== null) return;
+      const jsonReceipt = receipt as { [key: string]: Json };
+      await tx`UPDATE action_proposals
+                  SET outcome = 'committed', receipt = ${JSON.stringify(jsonReceipt)}::text::jsonb
+                WHERE id = ${a.id}`;
+      await this._audit(tx, {
+        ...this._about(a),
+        outcome: 'committed',
+        contentHash: a.action_hash,
+        receipt: jsonReceipt,
+        reason: null,
+      });
+      await this._runWaiting(tx, a.id);
+    });
   }
 
   /** An action that expired while still pending ends there: any approved action waiting on it fails now. */
@@ -1357,7 +1389,9 @@ export class ServerApi implements NamBoxApi {
     return this.tx(async (tx) => {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
-          (SELECT count(*)::int FROM v_current_records WHERE kind = 'mail' AND deleted_at IS NULL AND NOT trashed) AS inbox,
+          (SELECT count(*)::int FROM v_current_records
+            WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture' AND coalesce(fields->>'inbox_state', 'triage') <> 'triaged'))
+              AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
           (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;
       return row ?? { inbox: 0, pending_proposals: 0, pending_actions: 0 };

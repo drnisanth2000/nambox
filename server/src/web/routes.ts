@@ -30,6 +30,7 @@ import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
+import { mountCaptureRoutes, type CaptureRouteDeps } from '../capture/routes.js';
 import { mountWorkflowRoutes, type WorkflowRouteDeps } from '../extractors/routes.js';
 import {
   mountPatientRoutes,
@@ -38,6 +39,7 @@ import {
 } from '../ai/patient/index.js';
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { mountViewsRoutes, type ViewsRouteDeps } from '../views/routes.js';
+import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
 
@@ -206,6 +208,10 @@ export interface ApiRouterDeps {
   patient?: PatientRouteDeps;
   /** Optional GB9 read-only canonical SQL VIEW projection routes (LifeMap, History, Outbox). */
   views?: ViewsRouteDeps;
+  /** Optional GB10 Quick Capture + scoped iPhone Shortcut bearer token dependencies. */
+  capture?: CaptureRouteDeps;
+  /** Optional GB10 Zoho 4-stage reseller deal tracker & isolated Python worker slot dependencies. */
+  zoho?: ZohoRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -228,6 +234,13 @@ function isPublicAuthPath(path: string): boolean {
 function isHelperPath(path: string): boolean {
   const normalized = normalizeApiPath(path);
   return normalized === '/helper' || normalized.startsWith('/helper/');
+}
+
+function isBearerCapturePost(method: string, path: string, authHeader: string | undefined): boolean {
+  if (method.toUpperCase() !== 'POST') return false;
+  const normalized = normalizeApiPath(path).replace(/\/+$/, '');
+  if (normalized !== '/capture') return false;
+  return typeof authHeader === 'string' && authHeader.trim().length > 0;
 }
 
 /**
@@ -272,13 +285,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   // §11.7 HTTP boundary checks on every state-changing / JSON-body request under /api/v1:
   // 1. Sec-Fetch-Site must be `same-origin` for browser routes (rejects cross-site, same-site, and absent).
-  //    Helper routes (/helper/*) authenticate with a Bearer device token (never cookies), so CSRF
-  //    headers do not apply to them.
+  //    Helper routes (/helper/*) and bearer-authenticated POST /capture authenticate with a Bearer token
+  //    (never cookies), so CSRF headers do not apply to them.
   // 2. Content-Type must be `application/json`.
   api.use('*', async (c, next) => {
     const method = c.req.method.toUpperCase();
     if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-      if (!isHelperPath(c.req.path)) {
+      const bearerCapture = isBearerCapturePost(method, c.req.path, c.req.header('authorization'));
+      if (!isHelperPath(c.req.path) && !bearerCapture) {
         const secFetchSite = c.req.header('sec-fetch-site');
         if (secFetchSite !== 'same-origin') {
           return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
@@ -294,11 +308,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   // A5: every browser API route except public passkey login/bootstrap endpoints requires an active session.
-  // Helper routes (/helper/*) use their own pairing-code / Bearer device-token authentication.
+  // Helper routes (/helper/*) and bearer POST /capture use their own scoped Bearer token authentication.
   if (deps.auth) {
     const auth = deps.auth;
     api.use('*', async (c, next) => {
-      if (isPublicAuthPath(c.req.path) || isHelperPath(c.req.path)) {
+      if (
+        isPublicAuthPath(c.req.path)
+        || isHelperPath(c.req.path)
+        || isBearerCapturePost(c.req.method, c.req.path, c.req.header('authorization'))
+      ) {
         await next();
         return;
       }
@@ -1135,6 +1153,27 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   mountViewsRoutes(api, {
     ...deps.views,
+  });
+
+  mountCaptureRoutes(api, {
+    hasSessionAuth: Boolean(deps.auth),
+    isOwnerSession: (req) => authSessions.has(req),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    ...deps.capture,
+  });
+
+  const recWithZohoSettle = deps.records as (ServerApi | undefined);
+  mountZohoRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
+    ...(recWithZohoSettle && typeof recWithZohoSettle.settleZohoFilingAction === 'function'
+      ? {
+          settleApprovedAction: (proposalId, receipt) =>
+            recWithZohoSettle.settleZohoFilingAction(proposalId, receipt),
+        }
+      : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+    ...deps.zoho,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

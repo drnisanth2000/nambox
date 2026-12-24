@@ -180,7 +180,7 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
 
     fireEvent.change(screen.getByLabelText('Subject'), { target: { value: 'Unsent draft subject' } })
     fireEvent.click(screen.getByTestId('new-modal-tab-capture'))
-    expect(screen.getByTestId('capture-tab-placeholder')).toBeTruthy()
+    expect(screen.getByTestId('capture-tab-form')).toBeTruthy()
 
     fireEvent.click(screen.getByTestId('new-modal-tab-email'))
     expect((screen.getByLabelText('Subject') as HTMLInputElement).value).toBe('Unsent draft subject')

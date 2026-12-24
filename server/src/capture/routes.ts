@@ -79,9 +79,17 @@ export function mountCaptureRoutes(api: Hono, deps: CaptureRouteDeps = {}): {
     let rateKey: string;
 
     if (authHeader !== undefined) {
-      // Qodo #10: rate-limit pre-auth bearer attempts BEFORE decrypting/loading SecretStore.
-      const preKey = `preauth:${createHash('sha256').update(authHeader, 'utf8').digest('hex').slice(0, 16)}`;
-      const preVerdict = preAuthLimiter.check(preKey);
+      // Qodo #10 + CR: rate-limit pre-auth bearer attempts by BOTH shared client/global bucket
+      // and per-header hash BEFORE decrypting/loading SecretStore, so rotating random tokens
+      // cannot bypass pre-auth protection.
+      const rawIp = c.req.header('cf-connecting-ip')
+        ?? c.req.header('x-forwarded-for')?.split(',', 1)[0]?.trim()
+        ?? 'global';
+      const sharedPreKey = `preauth:ip:${rawIp.slice(0, 64)}`;
+      const sharedVerdict = preAuthLimiter.check(sharedPreKey);
+      const headerPreKey = `preauth:hdr:${createHash('sha256').update(authHeader, 'utf8').digest('hex').slice(0, 16)}`;
+      const headerVerdict = sharedVerdict.allowed ? preAuthLimiter.check(headerPreKey) : sharedVerdict;
+      const preVerdict = !sharedVerdict.allowed ? sharedVerdict : headerVerdict;
       if (!preVerdict.allowed) {
         c.header('Retry-After', String(preVerdict.retry_after_seconds));
         return c.json(

@@ -60,6 +60,26 @@ async function readJsonObject(
 export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: ZohoDealStore } {
   const store = deps.store ?? createMemoryZohoDealStore();
   const now = deps.now ?? (() => new Date());
+  const proposeLocks = new Map<string, Promise<void>>();
+
+  async function withDealProposeLock<T>(dealId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = proposeLocks.get(dealId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next);
+    proposeLocks.set(dealId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (proposeLocks.get(dealId) === tail) {
+        proposeLocks.delete(dealId);
+      }
+    }
+  }
 
   const verifier: ZohoApprovalVerifier | undefined = deps.approvalVerifier ?? (
     deps.records
@@ -188,6 +208,20 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
             'Cannot alter financial amounts, invoice/PO, or phone context while finalizing approved Zoho filing; create a new proposal',
           );
         }
+        const requestedProposalId = typeof body.approved_action_proposal_id === 'string'
+          ? body.approved_action_proposal_id.trim()
+          : '';
+        if (
+          existing.zoho_filing_proposal_id
+          && requestedProposalId
+          && requestedProposalId.toLowerCase() !== existing.zoho_filing_proposal_id.toLowerCase()
+        ) {
+          throw new ZohoDealError(
+            409,
+            'approval_mismatch',
+            'Provided action proposal ID does not match this deal\'s linked filing proposal',
+          );
+        }
         approvedProposalId = await assertApprovedZohoProposal({
           dealRecordId: existing.record_id,
           expectedDeal: {
@@ -198,9 +232,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
             po_number: nextPo,
             phone_context_note: nextPhoneNote,
           },
-          proposalId: typeof body.approved_action_proposal_id === 'string'
-            ? body.approved_action_proposal_id
-            : existing.zoho_filing_proposal_id ?? undefined,
+          proposalId: requestedProposalId || existing.zoho_filing_proposal_id || undefined,
           verifier,
         });
 
@@ -270,49 +302,61 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
       if (!deps.records) {
         return c.json({ code: 'not_built', message: 'Action proposals service is not wired' }, 501);
       }
-      const existing = await store.getDeal(recordId);
-      if (!existing) {
-        return c.json({ code: 'not_found', message: 'Deal record not found' }, 404);
-      }
-      // Qodo #03: Guard against duplicate LIVE pending filing proposals, while allowing re-proposal
-      // after a prior proposal was refused or expired (never wedge a deal permanently).
-      if (existing.zoho_filing_state === 'pending_approval' && existing.zoho_filing_proposal_id) {
-        const prior = verifier ? await verifier.getActionProposal(existing.zoho_filing_proposal_id) : null;
-        const stillLivePending = !verifier
-          || (prior?.state === 'pending' && Date.parse(prior.expires_at) > now().getTime());
-        if (stillLivePending) {
-          return c.json(
-            {
-              code: 'already_proposed',
-              message: 'A pending Zoho filing proposal already exists for this deal',
-              action_proposal_id: existing.zoho_filing_proposal_id,
-            },
-            409,
-          );
+      return await withDealProposeLock(recordId, async () => {
+        const existing = await store.getDeal(recordId);
+        if (!existing) {
+          return c.json({ code: 'not_found', message: 'Deal record not found' }, 404);
         }
-      }
-      const proposal = await proposeZohoFiling({
-        deal: existing,
-        records: deps.records,
-        ...(c.req.header('idempotency-key') ? { idempotencyKey: c.req.header('idempotency-key')! } : {}),
+        // Guard against duplicate LIVE pending filing proposals or overwriting an already-approved proposal,
+        // while allowing re-proposal after a prior proposal was refused or expired.
+        if (existing.zoho_filing_state === 'pending_approval' && existing.zoho_filing_proposal_id) {
+          const prior = verifier ? await verifier.getActionProposal(existing.zoho_filing_proposal_id) : null;
+          if (prior?.state === 'approved') {
+            return c.json(
+              {
+                code: 'already_approved',
+                message: 'An approved Zoho filing proposal already exists for this deal',
+                action_proposal_id: existing.zoho_filing_proposal_id,
+              },
+              409,
+            );
+          }
+          const stillLivePending = !verifier
+            || (prior?.state === 'pending' && Date.parse(prior.expires_at) > now().getTime());
+          if (stillLivePending) {
+            return c.json(
+              {
+                code: 'already_proposed',
+                message: 'A pending Zoho filing proposal already exists for this deal',
+                action_proposal_id: existing.zoho_filing_proposal_id,
+              },
+              409,
+            );
+          }
+        }
+        const proposal = await proposeZohoFiling({
+          deal: existing,
+          records: deps.records!,
+          ...(c.req.header('idempotency-key') ? { idempotencyKey: c.req.header('idempotency-key')! } : {}),
+        });
+        const updated = await store.updateDeal(existing.record_id, existing.version_id, {
+          stage: existing.stage,
+          margin: existing.margin,
+          invoice_number: existing.invoice_number,
+          po_number: existing.po_number,
+          phone_context_note: existing.phone_context_note,
+          zoho_filing_proposal_id: proposal.id,
+          zoho_filing_state: 'pending_approval',
+          zoho_filing_receipt: existing.zoho_filing_receipt,
+          completed_at: existing.completed_at,
+          notes: existing.notes,
+          action: 'zoho.deal_propose_filing',
+          auditDetail: { action_proposal_id: proposal.id },
+        });
+        deps.onActionProposalCreated?.();
+        deps.onRecordChanged?.(updated.record_id);
+        return c.json({ deal: updated, action_proposal: proposal }, 201);
       });
-      const updated = await store.updateDeal(existing.record_id, existing.version_id, {
-        stage: existing.stage,
-        margin: existing.margin,
-        invoice_number: existing.invoice_number,
-        po_number: existing.po_number,
-        phone_context_note: existing.phone_context_note,
-        zoho_filing_proposal_id: proposal.id,
-        zoho_filing_state: 'pending_approval',
-        zoho_filing_receipt: existing.zoho_filing_receipt,
-        completed_at: existing.completed_at,
-        notes: existing.notes,
-        action: 'zoho.deal_propose_filing',
-        auditDetail: { action_proposal_id: proposal.id },
-      });
-      deps.onActionProposalCreated?.();
-      deps.onRecordChanged?.(updated.record_id);
-      return c.json({ deal: updated, action_proposal: proposal }, 201);
     } catch (err) {
       if (err instanceof ZohoDealError) {
         return c.json({ code: err.code, message: err.message }, err.status);

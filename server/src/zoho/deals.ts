@@ -818,15 +818,15 @@ export async function assertApprovedZohoProposal(params: {
   const normOpt = (v: unknown): string | null =>
     typeof v === 'string' && v.trim() ? v.trim() : null;
   if (
-    normOpt(p.customer_name) !== params.expectedDeal.customer_name
-    || (p.deal_title !== undefined && normOpt(p.deal_title) !== params.expectedDeal.title)
+    normOpt(p.customer_name) !== normOpt(params.expectedDeal.customer_name)
+    || (p.deal_title !== undefined && normOpt(p.deal_title) !== normOpt(params.expectedDeal.title))
     || p.sale_amount_paise !== params.expectedDeal.margin.sale_amount_paise
     || p.vendor_cost_paise !== params.expectedDeal.margin.vendor_cost_paise
     || p.gst_fees_paise !== params.expectedDeal.margin.gst_fees_paise
     || p.net_margin_paise !== params.expectedDeal.margin.net_margin_paise
-    || normOpt(p.invoice_number) !== params.expectedDeal.invoice_number
-    || normOpt(p.po_number) !== params.expectedDeal.po_number
-    || normOpt(p.phone_context_note) !== params.expectedDeal.phone_context_note
+    || normOpt(p.invoice_number) !== normOpt(params.expectedDeal.invoice_number)
+    || normOpt(p.po_number) !== normOpt(params.expectedDeal.po_number)
+    || normOpt(p.phone_context_note) !== normOpt(params.expectedDeal.phone_context_note)
   ) {
     throw new ZohoDealError(
       409,

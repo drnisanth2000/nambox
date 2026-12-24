@@ -25,14 +25,44 @@ async function renderSettings(
   return used
 }
 
+let defaultFetchSpy: ReturnType<typeof vi.spyOn> | null = null
+
 beforeEach(() => {
   window.localStorage.clear()
   document.documentElement.removeAttribute('data-theme')
   document.documentElement.removeAttribute('data-density')
   document.documentElement.style.removeProperty('--accent')
+  defaultFetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    if (url === '/api/v1/settings/send-as') {
+      return new Response(JSON.stringify({ identities: [] }), { status: 200 })
+    }
+    if (url === '/api/v1/settings/ai-provider') {
+      return new Response(JSON.stringify({
+        preset: 'openrouter',
+        base_url: 'https://openrouter.ai/api/v1',
+        model: '',
+        has_api_key: false,
+      }), { status: 200 })
+    }
+    if (url === '/api/v1/capture/tokens') {
+      return new Response(JSON.stringify({ tokens: [], shortcut_setup: null }), { status: 200 })
+    }
+    if (url === '/api/v1/filing/status') {
+      return new Response(JSON.stringify({
+        gdrive: { connected: false, scope: 'drive.file', root_folder_name: 'NamBox' },
+        mac: { available: false },
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 200 })
+  })
 })
 
-afterEach(cleanup)
+afterEach(() => {
+  defaultFetchSpy?.mockRestore()
+  defaultFetchSpy = null
+  cleanup()
+})
 
 describe('Settings', () => {
   it('shows kill switch status and toggles on and off', async () => {
@@ -238,4 +268,270 @@ describe('Settings', () => {
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain('Pairing temporarily unavailable')
   })
+
+  it('retires per-file PDF Filing Destination form and shows high-level Filing connections status', async () => {
+    await renderSettings()
+    expect(screen.queryByText(/PDF Filing Destination/i)).toBeNull()
+    expect(screen.queryByRole('button', { name: /Propose Filing/i })).toBeNull()
+
+    const section = screen.getByRole('region', { name: 'Filing connections' })
+    expect(within(section).getByText('Google Drive')).toBeTruthy()
+    expect(within(section).getByText('Mac Helper')).toBeTruthy()
+  })
+
+  it('adds, edits, and removes per-workspace Send-As addresses', async () => {
+    let savedList: Array<{ workspace: string; address: string; display_name: string; verified: true }> = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/v1/settings/send-as' && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ identities: savedList }), { status: 200 })
+      }
+      if (url === '/api/v1/settings/send-as' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { identities: Array<{ workspace: string; address: string; display_name?: string }> }
+        savedList = body.identities.map((x) => ({
+          workspace: x.workspace,
+          address: x.address.toLowerCase(),
+          display_name: x.display_name || `${x.workspace} Mailbox`,
+          verified: true,
+        }))
+        return new Response(JSON.stringify({ identities: savedList }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      await renderSettings()
+      const section = screen.getByRole('region', { name: 'Send-As addresses' })
+      await within(section).findByText(/No verified Send-As addresses configured yet/i)
+
+      fireEvent.change(within(section).getByLabelText('Workspace'), { target: { value: 'Clinic' } })
+      fireEvent.change(within(section).getByLabelText('Verified email address'), {
+        target: { value: 'desk@clinic.example.test' },
+      })
+      fireEvent.change(within(section).getByLabelText('Display name (optional)'), {
+        target: { value: 'Clinic Desk' },
+      })
+      fireEvent.click(within(section).getByRole('button', { name: 'Add address' }))
+
+      expect(await within(section).findByText(/desk@clinic\.example\.test/)).toBeTruthy()
+      expect(within(section).getByText('1 configured')).toBeTruthy()
+
+      fireEvent.click(within(section).getByRole('button', { name: 'Edit' }))
+      fireEvent.change(within(section).getByLabelText('Display name (optional)'), {
+        target: { value: 'Clinic Front Desk' },
+      })
+      fireEvent.click(within(section).getByRole('button', { name: 'Update address' }))
+      expect(await within(section).findByText('Clinic Front Desk')).toBeTruthy()
+
+      fireEvent.click(within(section).getByRole('button', { name: 'Remove' }))
+      expect(await within(section).findByText('0 configured')).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('configures OpenAI-compatible AI provider, seals key without echoing it, and runs connection test', async () => {
+    let providerState = {
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: '',
+      has_api_key: false,
+    }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/v1/settings/ai-provider' && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(providerState), { status: 200 })
+      }
+      if (url === '/api/v1/settings/ai-provider' && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        providerState = {
+          preset: String(body.preset),
+          base_url: String(body.base_url),
+          model: String(body.model),
+          has_api_key: body.clear_api_key === true ? false : Boolean(body.api_key) || providerState.has_api_key,
+        }
+        return new Response(JSON.stringify(providerState), { status: 200 })
+      }
+      if (url === '/api/v1/settings/ai-provider/test' && init?.method === 'POST') {
+        return new Response(JSON.stringify({
+          ok: true,
+          status: 200,
+          latency_ms: 42,
+          message: 'Connection succeeded — endpoint is reachable.',
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      await renderSettings()
+      const section = screen.getByRole('region', { name: 'AI provider' })
+      await within(section).findByLabelText('Provider preset')
+
+      fireEvent.change(within(section).getByLabelText('Provider preset'), {
+        target: { value: 'openai_compatible' },
+      })
+      fireEvent.change(within(section).getByLabelText('Base URL'), {
+        target: { value: 'http://localhost:11434/v1' },
+      })
+      fireEvent.change(within(section).getByLabelText('Model name'), {
+        target: { value: 'llama3.2:latest' },
+      })
+      fireEvent.change(within(section).getByLabelText(/API key/i), {
+        target: { value: 'test-ai-key-ui' },
+      })
+      fireEvent.click(within(section).getByRole('button', { name: 'Save provider' }))
+
+      expect(await within(section).findByText('Key sealed')).toBeTruthy()
+      expect((within(section).getByLabelText(/API key/i) as HTMLInputElement).value).toBe('')
+
+      fireEvent.click(within(section).getByRole('button', { name: 'Test connection' }))
+      expect(await within(section).findByText(/Connection succeeded — endpoint is reachable\. \(42 ms\)/)).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('customizes soft pill colours for Email, Quick Capture, and Workspaces', async () => {
+    await renderSettings()
+    const section = screen.getByRole('region', { name: 'Pill colours' })
+
+    fireEvent.click(within(section).getByRole('button', { name: 'Email Emerald' }))
+    fireEvent.click(within(section).getByRole('button', { name: 'Quick Capture Rose' }))
+    fireEvent.click(within(section).getByRole('button', { name: 'Clinic Amber' }))
+
+    const stored = loadPreferences(window.localStorage)
+    expect(stored.pillColors.email).toBe('emerald')
+    expect(stored.pillColors.quickCapture).toBe('rose')
+    expect(stored.pillColors.workspaces.Clinic).toBe('amber')
+    expect(document.documentElement.style.getPropertyValue('--pill-email-bg')).toBe('#D1FAE5')
+    expect(document.documentElement.style.getPropertyValue('--pill-capture-bg')).toBe('#FFE4E6')
+    expect(document.documentElement.style.getPropertyValue('--pill-ws-clinic-bg')).toBe('#FEF3C7')
+  })
+
+  it('mints and revokes iPhone Quick Capture Shortcut tokens in Settings', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/v1/capture/tokens' && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          tokens: [],
+          shortcut_setup: {
+            name: 'NamBox Quick Capture',
+            endpoint: 'https://nambox.example.test/api/v1/capture',
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer <token>',
+              'Content-Type': 'application/json',
+              'Idempotency-Key': '<uuid>',
+            },
+            body_template: { text: '<Shortcut Input>', source: 'iphone_shortcut' },
+            steps: ['Create Shortcut', 'POST JSON to endpoint'],
+          },
+        }), { status: 200 })
+      }
+      if (url === '/api/v1/capture/tokens' && init?.method === 'POST') {
+        return new Response(JSON.stringify({
+          id: 'tok-1',
+          label: 'Travel iPhone',
+          scope: 'capture:write',
+          created_at: '2026-12-24T09:00:00Z',
+          expires_at: '2027-03-24T09:00:00Z',
+          revoked_at: null,
+          last_used_at: null,
+          active: true,
+          token: 'nbcap_synthetic_test_token',
+          shortcut_setup: {
+            name: 'NamBox Quick Capture',
+            endpoint: 'https://nambox.example.test/api/v1/capture',
+            method: 'POST',
+            headers: {
+              Authorization: 'Bearer <token>',
+              'Content-Type': 'application/json',
+              'Idempotency-Key': '<uuid>',
+            },
+            body_template: { text: '<Shortcut Input>', source: 'iphone_shortcut' },
+            steps: ['Create Shortcut', 'POST JSON to endpoint'],
+          },
+        }), { status: 200 })
+      }
+      if (url === '/api/v1/capture/tokens/tok-1' && init?.method === 'DELETE') {
+        return new Response(JSON.stringify({
+          id: 'tok-1',
+          revoked: true,
+          revoked_at: '2026-12-24T09:05:00Z',
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      await renderSettings()
+      const section = screen.getByRole('region', { name: 'iPhone Quick Capture Shortcut' })
+      await within(section).findByText('No Shortcut tokens created yet.')
+
+      fireEvent.change(within(section).getByLabelText('Device / Shortcut label'), {
+        target: { value: 'Travel iPhone' },
+      })
+      fireEvent.click(within(section).getByRole('button', { name: 'Create Shortcut token' }))
+
+      expect((await within(section).findByTestId('shortcut-token-value')).textContent).toBe('nbcap_synthetic_test_token')
+      expect(within(section).getByText('1 active')).toBeTruthy()
+
+      fireEvent.click(within(section).getByRole('button', { name: 'Revoke' }))
+      expect(await within(section).findByText('0 active')).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('Major #6: shows error alert with Retry and disables Send-As mutations when initial GET returns 500', async () => {
+    let failSendAs = true
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/v1/settings/send-as') {
+        if (failSendAs) {
+          return new Response(JSON.stringify({ message: 'Database temporarily unavailable' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({ identities: [] }), { status: 200 })
+      }
+      if (url === '/api/v1/settings/ai-provider') {
+        return new Response(JSON.stringify({
+          preset: 'openrouter',
+          base_url: 'https://openrouter.ai/api/v1',
+          model: '',
+          has_api_key: false,
+        }), { status: 200 })
+      }
+      if (url === '/api/v1/capture/tokens') {
+        return new Response(JSON.stringify({ tokens: [], shortcut_setup: null }), { status: 200 })
+      }
+      if (url === '/api/v1/filing/status') {
+        return new Response(JSON.stringify({
+          gdrive: { connected: false, scope: 'drive.file', root_folder_name: 'NamBox' },
+          mac: { available: false },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    try {
+      await renderSettings()
+      const section = screen.getByRole('region', { name: 'Send-As addresses' })
+      const alert = await within(section).findByRole('alert')
+      expect(alert.textContent).toContain('Database temporarily unavailable')
+
+      const addBtn = within(section).getByRole('button', { name: 'Add address' }) as HTMLButtonElement
+      expect(addBtn.disabled).toBe(true)
+
+      const retryBtn = within(section).getByRole('button', { name: 'Retry' })
+      failSendAs = false
+      fireEvent.click(retryBtn)
+
+      await within(section).findByText(/No verified Send-As addresses configured yet/i)
+      expect((within(section).getByRole('button', { name: 'Add address' }) as HTMLButtonElement).disabled).toBe(false)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
+

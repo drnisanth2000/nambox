@@ -1,12 +1,99 @@
 // V2-23: Deterministic 1,000-email synthetic staging dataset generator.
 // Guarded by NAMBOX_STAGING=true so it refuses to run against any non-staging database.
 // 100% invented names and @example.test domains — zero real data, ever.
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import postgres, { type Sql } from 'postgres';
 import { createRecord, type VersionContent } from '../src/db/records.js';
 import { createTenant, withTenant } from '../src/db/tenant.js';
 
 export const DEFAULT_SYNTHETIC_COUNT = 1000;
+
+export interface SyntheticAttachmentMeta {
+  [key: string]: string | number | boolean;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+}
+
+const MIME_PDF = 'application/pdf';
+const MIME_DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+function syntheticSha256(seed: string): string {
+  return createHash('sha256').update(seed).digest('hex');
+}
+
+function buildSyntheticAttachments(index: number, ref: number, workspace: string): SyntheticAttachmentMeta[] {
+  // Deterministic ~16.1% subset across all 12 templates and all pages (including index 0).
+  if (index % 11 !== 0 && index % 13 !== 0) {
+    return [];
+  }
+  const slug = workspace.toLowerCase();
+  const variant = (index * 7 + Math.floor(index / 11)) % 10;
+  if (variant <= 4) {
+    const name = `${slug}-invoice-ref-${ref}.pdf`;
+    return [
+      {
+        name,
+        mime: MIME_PDF,
+        size: 48_000 + (index % 19) * 14_320,
+        sha256: syntheticSha256(`synth-att:${index}:${name}`),
+      },
+    ];
+  }
+  if (variant <= 6) {
+    const name = `${slug}-protected-statement-ref-${ref}.pdf`;
+    return [
+      {
+        name,
+        mime: MIME_PDF,
+        size: 92_000 + (index % 13) * 18_500,
+        sha256: syntheticSha256(`synth-att:${index}:${name}`),
+        password_protected: true,
+      },
+    ];
+  }
+  if (variant === 7) {
+    const name = `${slug}-notes-ref-${ref}.docx`;
+    return [
+      {
+        name,
+        mime: MIME_DOCX,
+        size: 31_400 + (index % 11) * 6_400,
+        sha256: syntheticSha256(`synth-att:${index}:${name}`),
+      },
+    ];
+  }
+  if (variant === 8) {
+    const name = `${slug}-ledger-ref-${ref}.xlsx`;
+    return [
+      {
+        name,
+        mime: MIME_XLSX,
+        size: 27_800 + (index % 17) * 5_120,
+        sha256: syntheticSha256(`synth-att:${index}:${name}`),
+      },
+    ];
+  }
+  const pdfName = `${slug}-summary-ref-${ref}.pdf`;
+  const xlsxName = `${slug}-breakdown-ref-${ref}.xlsx`;
+  return [
+    {
+      name: pdfName,
+      mime: MIME_PDF,
+      size: 64_200 + (index % 9) * 9_100,
+      sha256: syntheticSha256(`synth-att:${index}:${pdfName}`),
+    },
+    {
+      name: xlsxName,
+      mime: MIME_XLSX,
+      size: 22_500 + (index % 7) * 4_200,
+      sha256: syntheticSha256(`synth-att:${index}:${xlsxName}`),
+    },
+  ];
+}
 
 interface SyntheticTemplate {
   sender: string;
@@ -157,6 +244,8 @@ export function buildSyntheticEmails(count = DEFAULT_SYNTHETIC_COUNT): Synthetic
     const tpl = TEMPLATES[i % TEMPLATES.length]!;
     const ref = 4000 + i;
     const sentAt = new Date(baseMs - i * 36 * 60 * 1000).toISOString();
+    const syntheticAttachments = buildSyntheticAttachments(i, ref, tpl.workspace);
+    const hasPdf = syntheticAttachments.some((a) => a.mime === MIME_PDF);
     const content: VersionContent = {
       fields: {
         title: `${tpl.subjectPrefix} — Ref ${ref}`,
@@ -167,7 +256,8 @@ export function buildSyntheticEmails(count = DEFAULT_SYNTHETIC_COUNT): Synthetic
         workspace_tags: [tpl.workspace],
         tags: [...tpl.tags],
         received_at: sentAt,
-        has_pdf: tpl.hasPdf,
+        has_pdf: hasPdf,
+        ...(syntheticAttachments.length > 0 ? { attachments: syntheticAttachments } : {}),
         gmail: {
           gmail_id: `synth-msg-${String(i + 1).padStart(5, '0')}`,
           thread_id: `synth-thr-${String(Math.floor(i / 2) + 1).padStart(5, '0')}`,

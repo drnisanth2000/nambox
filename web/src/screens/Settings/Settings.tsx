@@ -12,8 +12,12 @@ import {
 } from '../../app/preferences'
 import { useApiData } from '../../app/useApiData'
 import { ACCENTS } from '../../theme/accents'
-import { FilingPicker } from '../../components/FilingPicker'
 import { ScreenHeader } from '../../ui/ScreenHeader'
+import { AiProviderCard } from './AiProviderCard'
+import { FilingStatusCard } from './FilingStatusCard'
+import { PillColorsCard } from './PillColorsCard'
+import { SendAsCard } from './SendAsCard'
+import { ShortcutCard } from './ShortcutCard'
 import css from './Settings.module.css'
 
 export interface SettingsProps {
@@ -79,6 +83,7 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
   const kill = useApiData((a) => a.getKillSwitch(), [])
   const budgets = useApiData((a) => a.getBudgets(), [])
   const devices = useApiData((a) => a.listDevices(), [])
+  const setup = useApiData((a) => a.getSetup(), [])
 
   const [localPrefs, setLocalPrefs] = useState<UiPreferences>(() => loadPreferences(browserStorage()))
   const latestLocal = useRef(localPrefs)
@@ -227,6 +232,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
   }
 
   const currentAccent = ACCENTS.find((a) => a.key === activePrefs.accent) ?? ACCENTS[0]!
+  const workspaceNames = setup.data?.workspaces.map((w) => w.name).filter((n) => n.trim().length > 0)
+  const hasActiveMacDevice = devices.data?.some((d) => d.revoked_at === null) ?? false
 
   return (
     <div>
@@ -275,6 +282,10 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
               </p>
             ) : null}
           </section>
+
+          <SendAsCard workspaceNames={workspaceNames} />
+
+          <AiProviderCard />
 
           <section className={css.card} aria-labelledby="settings-budgets">
             <h2 id="settings-budgets" className={css.cardTitle}>
@@ -512,6 +523,10 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
         </div>
 
         <div className={css.column}>
+          <FilingStatusCard hasActiveMacDevice={hasActiveMacDevice} />
+
+          <ShortcutCard />
+
           <section className={css.card} aria-labelledby="settings-theme">
             <h2 id="settings-theme" className={css.cardTitle}>
               Theme
@@ -567,6 +582,12 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
             </div>
           </section>
 
+          <PillColorsCard
+            preferences={activePrefs}
+            onUpdate={updatePreferences}
+            workspaceNames={workspaceNames}
+          />
+
           <section className={css.card} aria-labelledby="settings-density">
             <h2 id="settings-density" className={css.cardTitle}>
               Density
@@ -587,10 +608,6 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
             </div>
           </section>
         </div>
-      </div>
-
-      <div style={{ marginTop: 18 }}>
-        <FilingPicker />
       </div>
     </div>
   )

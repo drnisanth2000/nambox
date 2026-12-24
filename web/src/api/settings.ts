@@ -1,0 +1,103 @@
+// Typed web client helpers for Settings endpoints (/api/v1/settings/send-as and /api/v1/settings/ai-provider).
+import type { VerifiedSendAsIdentity } from './workflows'
+
+export type AiProviderPreset = 'openrouter' | 'openai_compatible'
+
+export interface SendAsIdentityInput {
+  workspace: string
+  address: string
+  display_name?: string
+}
+
+export interface AiProviderConfigPublic {
+  preset: AiProviderPreset
+  base_url: string
+  model: string
+  has_api_key: boolean
+}
+
+export interface AiProviderConfigInput {
+  preset: AiProviderPreset
+  base_url: string
+  model: string
+  api_key?: string
+  clear_api_key?: boolean
+}
+
+export interface AiProviderTestInput {
+  preset?: AiProviderPreset
+  base_url?: string
+  model?: string
+  api_key?: string
+}
+
+export interface AiProviderTestResult {
+  ok: boolean
+  status: number | null
+  latency_ms: number
+  message: string
+}
+
+function notifyUnauthorizedIf401(status: number): void {
+  if (status === 401 && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+  }
+}
+
+async function requestSettingsJson<T>(
+  method: 'GET' | 'POST',
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
+    ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+  })
+  notifyUnauthorizedIf401(res.status)
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const message =
+      typeof (data as { message?: unknown }).message === 'string'
+        ? (data as { message: string }).message
+        : `Settings request failed (${res.status})`
+    throw new Error(message)
+  }
+  return data as T
+}
+
+export async function fetchSendAsSettings(): Promise<VerifiedSendAsIdentity[]> {
+  const data = await requestSettingsJson<{ identities?: VerifiedSendAsIdentity[] }>(
+    'GET',
+    '/api/v1/settings/send-as',
+  )
+  return data.identities ?? []
+}
+
+export async function saveSendAsSettings(
+  identities: SendAsIdentityInput[],
+): Promise<VerifiedSendAsIdentity[]> {
+  const data = await requestSettingsJson<{ identities?: VerifiedSendAsIdentity[] }>(
+    'POST',
+    '/api/v1/settings/send-as',
+    { identities },
+  )
+  return data.identities ?? []
+}
+
+export async function fetchAiProviderSettings(): Promise<AiProviderConfigPublic> {
+  return requestSettingsJson<AiProviderConfigPublic>('GET', '/api/v1/settings/ai-provider')
+}
+
+export async function saveAiProviderSettings(
+  input: AiProviderConfigInput,
+): Promise<AiProviderConfigPublic> {
+  return requestSettingsJson<AiProviderConfigPublic>('POST', '/api/v1/settings/ai-provider', input)
+}
+
+export async function testAiProviderSettings(
+  input: AiProviderTestInput = {},
+): Promise<AiProviderTestResult> {
+  return requestSettingsJson<AiProviderTestResult>('POST', '/api/v1/settings/ai-provider/test', input)
+}

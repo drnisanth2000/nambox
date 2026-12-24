@@ -76,6 +76,33 @@ const OUTGOING_ACTION_TYPES: ReadonlySet<ActionType> = new Set([
   'email.send',
 ])
 
+// Matches KNOWN_ACTION_TYPES accepted by generic POST /api/v1/actions in server/src/web/routes.ts
+// (excludes mail.unspam and zoho.file_deal, which have dedicated endpoints and return 422 on generic create).
+const EDITABLE_ACTION_TYPES: ReadonlySet<ActionType> = new Set([
+  'browser.open',
+  'email.send',
+  'archive.copy',
+  'trash.move',
+  'mail.reply',
+  'mail.new',
+  'mail.forward',
+  'mail.archive',
+  'mail.label_add',
+  'mail.label_remove',
+  'mail.mark_read',
+  'mail.mark_unread',
+  'mail.save_draft',
+  'mail.trash',
+  'mail.delete_forever',
+  'mail.trash_batch',
+  'mail.untrash_batch',
+  'pdf.file',
+  'file.cleanup',
+  'agent.handoff',
+])
+
+const STRUCTURAL_LOOKUP_KEYS: ReadonlySet<string> = new Set(['mail_id', 'after_action_id'])
+
 const HEX_HASH_RE = /^[0-9a-f]{32,}$/i
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HIDDEN_RECEIPT_KEYS = new Set([
@@ -137,7 +164,8 @@ function resolveEmailContext(
     action.about_record_id ||
     (mailIds.length === 1 ? mailIds[0]!.trim() : '')
   const mail = singleMailId ? mailById.get(singleMailId) : undefined
-  const held = isHeldMail(mail)
+  const linkedSens = action.linked_record?.sensitivity?.trim().toLowerCase() ?? ''
+  const held = isHeldMail(mail) || linkedSens === 'phi' || linkedSens === 'vault'
 
   if (held) {
     return {
@@ -241,6 +269,10 @@ function stripHashParams(params: Record<string, unknown>): Record<string, unknow
   const clean: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(params)) {
     if (k.endsWith('_hash') || k === 'hash' || k === 'sha256') continue
+    if (STRUCTURAL_LOOKUP_KEYS.has(k)) {
+      clean[k] = v
+      continue
+    }
     if (typeof v === 'string' && looksLikeMachineId(v)) continue
     clean[k] = v
   }
@@ -1078,16 +1110,24 @@ function OutboxRowCard({
   const [busy, setBusy] = useState(false)
   const [rowNotice, setRowNotice] = useState<string | null>(null)
   const [rowError, setRowError] = useState<string | null>(null)
+  const revisionStateRef = useRef<{
+    createdId: string | null
+    createKey: string
+    refuseKey: string
+  } | null>(null)
 
   useEffect(() => {
     setSummaryDraft(action.linked_record?.kept_summary ?? '')
   }, [action.linked_record?.kept_summary, action.linked_record?.version_id])
 
+  const paramSubject = str(action.params.subject)
+  const paramBody = str(action.params.body)
   useEffect(() => {
+    if (editingProposal) return
     setRationaleDraft(action.rationale)
-    setSubjectDraft(str(action.params.subject))
-    setBodyDraft(str(action.params.body))
-  }, [action.id, action.rationale, action.params])
+    setSubjectDraft(paramSubject)
+    setBodyDraft(paramBody)
+  }, [action.id, action.action_hash, action.rationale, paramSubject, paramBody, editingProposal])
 
   const receiptEntries = useMemo(() => formatReceiptEntries(action.receipt), [action.receipt])
 
@@ -1101,6 +1141,7 @@ function OutboxRowCard({
 
   const undoSpec = useMemo(() => buildUndoSpec(action), [action])
   const isOutgoing = OUTGOING_ACTION_TYPES.has(action.action_type)
+  const canEditProposal = action.state === 'pending' && EDITABLE_ACTION_TYPES.has(action.action_type)
 
   const cardClass =
     status.kind === 'committed'
@@ -1161,59 +1202,73 @@ function OutboxRowCard({
     }
   }
 
-  const handleCancelQueuedAction = async () => {
-    setBusy(true)
-    setRowError(null)
-    setRowNotice(null)
-    try {
-      await api.refuseAction(
-        action.id,
-        'not_wanted',
-        'Cancelled from Outbox queue',
-        createIntentIdempotencyKey(`outbox-cancel-queued-${action.id}`),
-      )
-      setRowNotice('Cancelled queued action.')
-      await onMutated()
-    } catch {
-      // Once already approved and handed to the worker, the server rejects refusal as already decided.
-      setRowNotice(
-        'Already dispatched to the mail worker — cannot be cancelled here. Turn on the Kill Switch in Settings to pause remaining actions, or use Undo once it finishes.',
-      )
-    } finally {
-      setBusy(false)
+  const resetRevisionIfNotCreated = () => {
+    if (revisionStateRef.current && !revisionStateRef.current.createdId) {
+      revisionStateRef.current = null
     }
+  }
+
+  const handleCloseEditProposal = () => {
+    revisionStateRef.current = null
+    setEditingProposal(false)
   }
 
   const handleSaveRevisedProposal = async (e: FormEvent) => {
     e.preventDefault()
+    if (!canEditProposal) return
     const nextRationale = rationaleDraft.trim() || action.rationale
     const nextParams: Record<string, unknown> = { ...action.params }
     if (isOutgoing) {
       if (subjectDraft.trim()) nextParams.subject = subjectDraft.trim()
       if (bodyDraft.trim()) nextParams.body = bodyDraft.trim()
     }
+    if (!revisionStateRef.current) {
+      revisionStateRef.current = {
+        createdId: null,
+        createKey: createIntentIdempotencyKey(`outbox-revise-create-${action.id}`),
+        refuseKey: createIntentIdempotencyKey(`outbox-revise-refuse-${action.id}`),
+      }
+    }
+    const rev = revisionStateRef.current
+    let createdInThisAttempt = false
+
     setBusy(true)
     setRowError(null)
     setRowNotice(null)
     try {
-      await api.createActionProposal(
-        action.action_type as FirstReleaseActionType,
-        nextParams as never,
-        nextRationale,
-        action.about_record_id,
-        createIntentIdempotencyKey(`outbox-revise-create-${action.id}`),
-      )
+      if (!rev.createdId) {
+        const created = await api.createActionProposal(
+          action.action_type as FirstReleaseActionType,
+          nextParams as never,
+          nextRationale,
+          action.about_record_id,
+          rev.createKey,
+        )
+        rev.createdId = created.id
+        createdInThisAttempt = true
+      }
       await api.refuseAction(
         action.id,
         'not_now',
         'Replaced by edited proposal',
-        createIntentIdempotencyKey(`outbox-revise-refuse-${action.id}`),
+        rev.refuseKey,
       )
+      revisionStateRef.current = null
       setEditingProposal(false)
       setRowNotice('Saved updated proposal — awaiting your approval.')
       await onMutated()
     } catch (err) {
-      setRowError(err instanceof Error ? err.message : 'Could not save edited proposal.')
+      if (rev.createdId) {
+        const reason = err instanceof Error ? err.message : 'network error'
+        setRowError(
+          `Updated proposal was created, but retiring the previous proposal failed (${reason}). Click Save Changes again to finish retiring the previous proposal.`,
+        )
+        if (createdInThisAttempt) {
+          await onMutated()
+        }
+      } else {
+        setRowError(err instanceof Error ? err.message : 'Could not save edited proposal.')
+      }
     } finally {
       setBusy(false)
     }
@@ -1416,15 +1471,23 @@ function OutboxRowCard({
             >
               {killSwitchOn ? 'Approve (kill switch on)' : busy ? 'Approving…' : 'Approve'}
             </button>
-            <button
-              type="button"
-              className={css.btn}
-              disabled={busy}
-              data-testid={`outbox-edit-action-${action.id}`}
-              onClick={() => setEditingProposal((v) => !v)}
-            >
-              {editingProposal ? 'Close Edit' : 'Edit'}
-            </button>
+            {canEditProposal ? (
+              <button
+                type="button"
+                className={css.btn}
+                disabled={busy}
+                data-testid={`outbox-edit-action-${action.id}`}
+                onClick={() => {
+                  if (editingProposal) {
+                    handleCloseEditProposal()
+                  } else {
+                    setEditingProposal(true)
+                  }
+                }}
+              >
+                {editingProposal ? 'Close Edit' : 'Edit'}
+              </button>
+            ) : null}
             <button
               type="button"
               className={css.btn}
@@ -1439,15 +1502,9 @@ function OutboxRowCard({
 
         {status.kind === 'queued' ? (
           <div className={css.headActions} data-testid={`outbox-queue-actions-${action.id}`}>
-            <button
-              type="button"
-              className={css.btn}
-              disabled={busy}
-              data-testid={`outbox-cancel-queued-${action.id}`}
-              onClick={() => void handleCancelQueuedAction()}
-            >
-              {busy ? 'Cancelling…' : 'Cancel'}
-            </button>
+            <p className={css.footerNote} data-testid={`outbox-queued-guidance-${action.id}`}>
+              Approved and queued for execution. Turn on the Kill Switch in Settings to pause remaining actions, or use Undo after completion.
+            </p>
             {action.linked_record?.can_edit ? (
               <button
                 type="button"
@@ -1462,7 +1519,7 @@ function OutboxRowCard({
           </div>
         ) : null}
 
-        {action.state === 'pending' && editingProposal ? (
+        {canEditProposal && editingProposal ? (
           <form
             className={css.drawerSection}
             data-testid={`outbox-edit-form-${action.id}`}
@@ -1476,7 +1533,10 @@ function OutboxRowCard({
                 className={css.input}
                 aria-label="Edit proposal rationale"
                 value={rationaleDraft}
-                onChange={(e) => setRationaleDraft(e.target.value)}
+                onChange={(e) => {
+                  resetRevisionIfNotCreated()
+                  setRationaleDraft(e.target.value)
+                }}
                 placeholder="Describe why this action should run…"
               />
             </label>
@@ -1489,7 +1549,10 @@ function OutboxRowCard({
                     className={css.input}
                     aria-label="Edit draft subject"
                     value={subjectDraft}
-                    onChange={(e) => setSubjectDraft(e.target.value)}
+                    onChange={(e) => {
+                      resetRevisionIfNotCreated()
+                      setSubjectDraft(e.target.value)
+                    }}
                   />
                 </label>
                 <label className={css.fieldLabel}>
@@ -1499,7 +1562,10 @@ function OutboxRowCard({
                     aria-label="Edit draft message"
                     rows={3}
                     value={bodyDraft}
-                    onChange={(e) => setBodyDraft(e.target.value)}
+                    onChange={(e) => {
+                      resetRevisionIfNotCreated()
+                      setBodyDraft(e.target.value)
+                    }}
                   />
                 </label>
               </>
@@ -1508,7 +1574,7 @@ function OutboxRowCard({
               <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busy}>
                 {busy ? 'Saving…' : 'Save Changes'}
               </button>
-              <button type="button" className={css.btn} onClick={() => setEditingProposal(false)}>
+              <button type="button" className={css.btn} onClick={handleCloseEditProposal}>
                 Cancel
               </button>
             </div>

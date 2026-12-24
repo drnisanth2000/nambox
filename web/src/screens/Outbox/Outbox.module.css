@@ -4,6 +4,7 @@
   gap: 16px;
   min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
 }
 
 .pill {
@@ -13,6 +14,8 @@
   border: 1px solid var(--hairline);
   border-radius: 999px;
   padding: 6px 12px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .tabBar {
@@ -76,7 +79,8 @@
 .list {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
 }
 
 .card {
@@ -84,52 +88,103 @@
   border-radius: 12px;
   overflow: hidden;
   background: var(--window);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  transition: border-color 120ms ease;
+}
+
+.card:hover {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--hairline));
 }
 
 .cardCommitted {
-  border-color: color-mix(in srgb, var(--ok) 45%, var(--hairline));
+  border-left: 3px solid color-mix(in srgb, var(--ok) 70%, var(--hairline));
 }
 
 .cardFailed {
-  border-color: color-mix(in srgb, var(--danger) 55%, var(--hairline));
+  border-left: 3px solid color-mix(in srgb, var(--danger) 75%, var(--hairline));
+}
+
+.cardQueued {
+  border-left: 3px solid color-mix(in srgb, var(--accent) 65%, var(--hairline));
 }
 
 .cardHead {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   padding: 12px 15px;
   background: var(--card);
   border-bottom: 1px solid var(--hairline);
   flex-wrap: wrap;
+  cursor: pointer;
 }
 
 .cardCommitted .cardHead {
-  background: color-mix(in srgb, var(--ok) 10%, var(--card));
+  background: color-mix(in srgb, var(--ok) 6%, var(--card));
 }
 
 .cardFailed .cardHead {
-  background: color-mix(in srgb, var(--danger) 10%, var(--card));
+  background: color-mix(in srgb, var(--danger) 7%, var(--card));
 }
 
 .cardTitleGroup {
   flex: 1;
-  min-width: 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
-.eyebrow {
-  font-size: 10.5px;
+.titleLine {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.actionPill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.8px;
-  color: var(--text-3);
+  letter-spacing: 0.2px;
+  border-radius: 6px;
+  padding: 2px 8px;
+  background: var(--accent-soft);
+  color: var(--label);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--hairline));
+  white-space: nowrap;
 }
 
 .cardTitle {
-  margin: 2px 0 0;
+  margin: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.metaLine {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+}
+
+.partyText {
+  color: var(--text-2);
+}
+
+.metaDot {
+  opacity: 0.6;
 }
 
 .headActions {
@@ -169,17 +224,29 @@
 }
 
 .cardBody {
-  padding: 10px 15px 14px;
+  padding: 10px 15px 13px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+}
+
+.cardBody:empty {
+  display: none;
 }
 
 .rationale {
   margin: 0;
   font-size: 13px;
   color: var(--text-2);
-  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.queuedSummary {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
 .keptSummaryLine {
@@ -190,7 +257,7 @@
   border: 1px solid var(--hairline);
   border-radius: 8px;
   padding: 7px 10px;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .rows {
@@ -214,12 +281,7 @@
 .rows dd {
   margin: 0;
   color: var(--text);
-  word-break: break-word;
-}
-
-.mono {
-  font-family: var(--mono);
-  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .failureBox {
@@ -229,6 +291,7 @@
   border-radius: 8px;
   padding: 8px 11px;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .statusBox {
@@ -238,6 +301,7 @@
   border-radius: 8px;
   padding: 8px 11px;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .drawer {
@@ -246,6 +310,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .drawerSection {
@@ -256,6 +321,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .drawerTitle {
@@ -265,16 +332,27 @@
   color: var(--text);
 }
 
+.fieldLabel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
 .inlineForm {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
 }
 
-.input {
+.input,
+.textarea {
   flex: 1;
-  min-width: 180px;
+  min-width: 0;
+  width: 100%;
   max-width: 100%;
   border: 1px solid var(--hairline);
   background: var(--window);
@@ -286,6 +364,10 @@
   box-sizing: border-box;
 }
 
+.textarea {
+  resize: vertical;
+}
+
 .btn {
   border: 1px solid var(--hairline);
   background: var(--window);
@@ -295,6 +377,7 @@
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn:hover:not(:disabled) {
@@ -309,7 +392,7 @@
 .btnPrimary {
   border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent, #fff);
 }
 
 .ruleRow {
@@ -319,6 +402,7 @@
   gap: 8px;
   flex-wrap: wrap;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .footerNote {

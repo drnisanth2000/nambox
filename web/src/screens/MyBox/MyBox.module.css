@@ -1,9 +1,17 @@
 .page {
+  --tone-money: #10b981;
+  --tone-subscriptions: #6366f1;
+  --tone-open-loops: #d97706;
+  --tone-deals: #0d9488;
+  --tone-needs-note: #e11d48;
+  --tone-history: #64748b;
+
   display: flex;
   flex-direction: column;
   gap: 16px;
   min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
 }
 
 .tabBar {
@@ -55,6 +63,7 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
+  min-width: 0;
 }
 
 @media (max-width: 1024px) {
@@ -70,14 +79,17 @@
 }
 
 .kpiCard {
-  background: var(--card);
+  background: var(--window);
   border: 1px solid var(--hairline);
+  border-left-width: 3px;
   border-radius: 12px;
-  padding: 14px;
+  padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+  box-sizing: border-box;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .kpiLabel {
@@ -93,11 +105,13 @@
   font-weight: 700;
   color: var(--text);
   line-height: 1.2;
+  font-variant-numeric: tabular-nums;
 }
 
 .kpiSub {
   font-size: 12.5px;
   color: var(--text-2);
+  overflow-wrap: anywhere;
 }
 
 .kpiWarn {
@@ -105,15 +119,49 @@
   font-weight: 600;
 }
 
+/* Minimal, soothing category accents */
+.accentMoney {
+  border-left-color: color-mix(in srgb, var(--tone-money) 70%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-money) 4%, var(--window));
+}
+
+.accentSubscriptions {
+  border-left-color: color-mix(in srgb, var(--tone-subscriptions) 70%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-subscriptions) 4%, var(--window));
+}
+
+.accentOpenLoops {
+  border-left-color: color-mix(in srgb, var(--tone-open-loops) 70%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-open-loops) 4%, var(--window));
+}
+
+.accentDeals {
+  border-left-color: color-mix(in srgb, var(--tone-deals) 70%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-deals) 4%, var(--window));
+}
+
+.accentNeedsNote {
+  border-left-color: color-mix(in srgb, var(--tone-needs-note) 65%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-needs-note) 4%, var(--window));
+}
+
+.accentHistory {
+  border-left-color: color-mix(in srgb, var(--tone-history) 55%, var(--hairline));
+  background: var(--window);
+}
+
 .section {
   background: var(--window);
   border: 1px solid var(--hairline);
+  border-left-width: 3px;
   border-radius: 12px;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .sectionHead {
@@ -135,16 +183,47 @@
   font-size: 11.5px;
   font-weight: 600;
   border-radius: 999px;
-  padding: 2px 9px;
+  padding: 2px 10px;
   border: 1px solid var(--hairline);
   color: var(--text-2);
   background: var(--card);
+  white-space: nowrap;
 }
 
-.badgeWarn {
-  color: var(--label);
-  border-color: color-mix(in srgb, var(--label) 40%, var(--hairline));
-  background: var(--label-bg);
+.badgeMoney {
+  color: color-mix(in srgb, var(--tone-money) 82%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-money) 35%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-money) 12%, var(--window));
+}
+
+.badgeSubscriptions {
+  color: color-mix(in srgb, var(--tone-subscriptions) 82%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-subscriptions) 35%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-subscriptions) 12%, var(--window));
+}
+
+.badgeOpenLoops {
+  color: color-mix(in srgb, var(--tone-open-loops) 85%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-open-loops) 35%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-open-loops) 12%, var(--window));
+}
+
+.badgeDeals {
+  color: color-mix(in srgb, var(--tone-deals) 85%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-deals) 35%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-deals) 12%, var(--window));
+}
+
+.badgeNeedsNote {
+  color: color-mix(in srgb, var(--tone-needs-note) 82%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-needs-note) 35%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-needs-note) 11%, var(--window));
+}
+
+.badgeHistory {
+  color: var(--text-2);
+  border-color: color-mix(in srgb, var(--tone-history) 32%, var(--hairline));
+  background: color-mix(in srgb, var(--tone-history) 10%, var(--window));
 }
 
 .list {
@@ -154,17 +233,25 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .itemRow {
   border: 1px solid var(--hairline);
   border-radius: 10px;
-  padding: 10px 12px;
-  background: var(--card);
+  padding: 11px 13px;
+  background: var(--window);
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  transition: border-color 120ms ease;
+}
+
+.itemRow:hover {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
 }
 
 .itemTop {
@@ -173,6 +260,7 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .itemTitleGroup {
@@ -184,21 +272,45 @@
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .itemMeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-3);
-  margin-top: 2px;
-  word-break: break-word;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+
+.metaPill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--card);
+  border: 1px solid var(--hairline);
+  color: var(--text-2);
+}
+
+.metaText {
+  color: var(--text-2);
+}
+
+.metaMuted {
+  color: var(--text-3);
 }
 
 .itemSummary {
   font-size: 13px;
   color: var(--text-2);
   margin: 0;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .actions {
@@ -217,6 +329,7 @@
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn:hover:not(:disabled) {
@@ -231,7 +344,7 @@
 .btnPrimary {
   border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent, #fff);
 }
 
 .editForm {
@@ -239,11 +352,13 @@
   gap: 8px;
   flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
 }
 
 .input {
   flex: 1;
-  min-width: 180px;
+  min-width: 0;
+  width: 100%;
   max-width: 100%;
   border: 1px solid var(--hairline);
   background: var(--window);
@@ -260,6 +375,7 @@
   gap: 8px;
   flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
 }
 
 .errorBox {
@@ -274,6 +390,7 @@
   gap: 10px;
   flex-wrap: wrap;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .statusBox {
@@ -283,10 +400,26 @@
   border-radius: 10px;
   padding: 8px 12px;
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 .empty {
   margin: 0;
   font-size: 13px;
   color: var(--text-3);
+}
+
+@media (max-width: 600px) {
+  .section {
+    padding: 12px;
+  }
+
+  .itemTop {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .actions {
+    justify-content: flex-start;
+  }
 }

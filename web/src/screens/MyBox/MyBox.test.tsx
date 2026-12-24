@@ -323,4 +323,48 @@ describe('MyBox (GB9)', () => {
       expect(screen.queryByRole('textbox', { name: /Edit note for Cloud Storage Pro/ })).toBeNull()
     })
   })
+
+  it('formats all LifeMap, History, and Everything dates in local 12-hour AM/PM time with zero raw UTC and renders category accents (#16)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const ids = await seedLifeMapRecords(api)
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox now={() => FIXED_NOW} />
+      </ApiProvider>,
+    )
+
+    // KPI cards have distinct category accent classes and clean titles
+    const moneyKpi = await screen.findByTestId('lifemap-kpi-money')
+    const subsKpi = screen.getByTestId('lifemap-kpi-subscriptions')
+    const loopsKpi = screen.getByTestId('lifemap-kpi-open-loops')
+    const dealsKpi = screen.getByTestId('lifemap-kpi-deals')
+    expect(moneyKpi.className).toMatch(/accentMoney/)
+    expect(subsKpi.className).toMatch(/accentSubscriptions/)
+    expect(loopsKpi.className).toMatch(/accentOpenLoops/)
+    expect(dealsKpi.className).toMatch(/accentDeals/)
+
+    // Active LifeMap due_at uses local 12h AM/PM time (no raw ISO date or UTC)
+    const loopRow = await screen.findByTestId(`lifemap-item-${ids.loopId}`)
+    expect(loopRow.textContent).toMatch(/Due .*\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
+    expect(loopRow.textContent).not.toContain('2026-12-20')
+    expect(loopRow.textContent).not.toContain('UTC')
+
+    // Complete item and verify Completed History timestamp is also local 12h AM/PM
+    fireEvent.click(within(loopRow).getByRole('button', { name: 'Mark Complete' }))
+    const historySection = screen.getByTestId('lifemap-history-section')
+    const historyItem = await within(historySection).findByTestId(`history-item-${ids.loopId}`)
+    expect(historyItem.textContent).toMatch(/Completed .*\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
+    expect(historyItem.textContent).not.toContain('2026-12-23')
+    expect(historyItem.textContent).not.toContain('UTC')
+
+    // Everything tab renders humanized kind label ("Email") and local 12h AM/PM timestamp
+    const tablist = screen.getByRole('tablist', { name: 'MyBox tabs' })
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Everything/ }))
+    const everythingRow = await screen.findByTestId(`mybox-record-${ids.loopId}`)
+    expect(everythingRow.textContent).toContain('Email')
+    expect(everythingRow.textContent).toMatch(/\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
+    expect(everythingRow.textContent).not.toContain('UTC')
+  })
 })
+

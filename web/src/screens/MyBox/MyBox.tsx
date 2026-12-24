@@ -1,7 +1,8 @@
-// GB9 (V2-22, V2-25, V2-29, V2-33): MyBox screen with LifeMap | Everything | Notes tabs.
+// GB9 (V2-22, V2-25, V2-29, V2-33) + Staging QA (#16):
+// MyBox screen with LifeMap | Everything | Notes tabs.
 // Powered strictly by the 4 canonical read-only SQL VIEWs via /api/v1/views/lifemap and
-// /api/v1/views/lifemap/history (zero duplicate tables), with GB8 UPI Needs-a-Note queue
-// and vanish-to-History lifecycle.
+// /api/v1/views/lifemap/history (zero duplicate tables), with GB8 UPI Needs-a-Note queue,
+// vanish-to-History lifecycle, minimal soothing category accents, and local 12-hour AM/PM times.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { RecordView } from '../../api/contract'
 import { loadAllKindRecords, type WorkspaceOption } from '../../api/mailV2'
@@ -32,16 +33,44 @@ export interface MyBoxProps {
   onSaveUpiNote?: (payload: UpiNotePayload) => Promise<UpiNoteResponse>
 }
 
+const KIND_LABELS: Record<string, string> = {
+  mail: 'Email',
+  note: 'Note',
+  open_loop: 'Open Loop',
+  upi_transaction: 'UPI',
+  subscription: 'Subscription',
+  deal: 'Zoho Deal',
+  invoice: 'Invoice',
+  receipt: 'Receipt',
+  capture: 'Quick Capture',
+}
+
+function humanizeKind(kind: string): string {
+  const key = kind.trim().toLowerCase()
+  return (
+    KIND_LABELS[key] ??
+    kind
+      .replace(/[_-]+/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase())
+  )
+}
+
 function formatInr(amount: number): string {
   if (!Number.isFinite(amount) || amount === 0) return '₹0'
   return `₹${Math.round(amount).toLocaleString('en-IN')}`
 }
 
-function formatShortDate(iso: string | null): string {
+function formatLocalDateTime(iso: string | null): string {
   if (!iso) return ''
   const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toISOString().slice(0, 10)
+  if (Number.isNaN(d.getTime())) return ''
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(d)
 }
 
 function isHeldRecord(row: RecordView): boolean {
@@ -58,7 +87,7 @@ function recordDisplayTitle(row: RecordView): string {
     const val = f[key]
     if (typeof val === 'string' && val.trim()) return val.trim()
   }
-  return `Untitled ${row.kind}`
+  return `Untitled ${humanizeKind(row.kind)}`
 }
 
 function recordDisplaySummary(row: RecordView): string | null {
@@ -444,75 +473,82 @@ export function MyBox({
         <p className={css.empty}>No active items in this view.</p>
       ) : (
         <ul className={css.list}>
-          {items.map((item) => (
-            <li key={item.id} className={css.itemRow} data-testid={`lifemap-item-${item.id}`}>
-              <div className={css.itemTop}>
-                <div className={css.itemTitleGroup}>
-                  <div className={css.itemTitle}>{item.title}</div>
-                  <div className={css.itemMeta}>
-                    {item.workspaces.length > 0 ? item.workspaces.join(', ') : item.kind}
-                    {item.waiting_on ? ` · ${item.waiting_on}` : ''}
-                    {item.due_at ? ` · Due ${formatShortDate(item.due_at)}` : ''}
-                    {` · v${item.seq}`}
+          {items.map((item) => {
+            const dueFormatted = formatLocalDateTime(item.due_at)
+            return (
+              <li key={item.id} className={css.itemRow} data-testid={`lifemap-item-${item.id}`}>
+                <div className={css.itemTop}>
+                  <div className={css.itemTitleGroup}>
+                    <div className={css.itemTitle}>{item.title}</div>
+                    <div className={css.itemMeta}>
+                      {item.workspaces.length > 0 ? (
+                        <span className={css.metaPill}>{item.workspaces.join(', ')}</span>
+                      ) : (
+                        <span className={css.metaPill}>{humanizeKind(item.record_kind ?? item.kind)}</span>
+                      )}
+                      {item.waiting_on ? <span className={css.metaText}>{item.waiting_on}</span> : null}
+                      {dueFormatted ? <span className={css.metaText}>Due {dueFormatted}</span> : null}
+                      <span className={css.metaMuted}>v{item.seq}</span>
+                    </div>
                   </div>
-                </div>
-                <div className={css.actions}>
-                  <button
-                    type="button"
-                    className={css.btn}
-                    onClick={() =>
-                      startEditing(
-                        item.id,
-                        typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : '',
-                      )
-                    }
-                    disabled={busyId === item.id}
-                  >
-                    Edit Note
-                  </button>
-                  {completable ? (
+                  <div className={css.actions}>
                     <button
                       type="button"
-                      className={`${css.btn} ${css.btnPrimary}`}
-                      onClick={() => void handleCompleteItem(item)}
+                      className={css.btn}
+                      onClick={() =>
+                        startEditing(
+                          item.id,
+                          typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : '',
+                        )
+                      }
                       disabled={busyId === item.id}
                     >
-                      {busyId === item.id ? 'Completing…' : 'Mark Complete'}
+                      Edit Note
                     </button>
-                  ) : null}
+                    {completable ? (
+                      <button
+                        type="button"
+                        className={`${css.btn} ${css.btnPrimary}`}
+                        onClick={() => void handleCompleteItem(item)}
+                        disabled={busyId === item.id}
+                      >
+                        {busyId === item.id ? 'Completing…' : 'Mark Complete'}
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-              {item.summary ? <p className={css.itemSummary}>{item.summary}</p> : null}
-              {editingId === item.id ? (
-                <form
-                  className={css.editForm}
-                  onSubmit={(e) =>
-                    void handleSaveSummary(e, {
-                      id: item.id,
-                      versionId: item.current_version_id,
-                      contentHash: item.content_hash,
-                      title: item.title,
-                    })
-                  }
-                >
-                  <input
-                    type="text"
-                    className={css.input}
-                    aria-label={`Edit note for ${item.title}`}
-                    value={editDraft}
-                    onChange={(e) => setEditDraft(e.target.value)}
-                    placeholder="Add or update kept summary…"
-                  />
-                  <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busyId === item.id}>
-                    Save
-                  </button>
-                  <button type="button" className={css.btn} onClick={() => setEditingId(null)}>
-                    Cancel
-                  </button>
-                </form>
-              ) : null}
-            </li>
-          ))}
+                {item.summary ? <p className={css.itemSummary}>{item.summary}</p> : null}
+                {editingId === item.id ? (
+                  <form
+                    className={css.editForm}
+                    onSubmit={(e) =>
+                      void handleSaveSummary(e, {
+                        id: item.id,
+                        versionId: item.current_version_id,
+                        contentHash: item.content_hash,
+                        title: item.title,
+                      })
+                    }
+                  >
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Edit note for ${item.title}`}
+                      value={editDraft}
+                      onChange={(e) => setEditDraft(e.target.value)}
+                      placeholder="Add or update kept summary…"
+                    />
+                    <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busyId === item.id}>
+                      Save
+                    </button>
+                    <button type="button" className={css.btn} onClick={() => setEditingId(null)}>
+                      Cancel
+                    </button>
+                  </form>
+                ) : null}
+              </li>
+            )
+          })}
         </ul>
       )}
       {nextCursor ? (
@@ -607,8 +643,8 @@ export function MyBox({
           ) : null}
 
           <div className={css.kpiGrid} aria-label="LifeMap summary cards">
-            <div className={css.kpiCard} data-testid="lifemap-kpi-money">
-              <span className={css.kpiLabel}>Money &amp; UPI</span>
+            <div className={`${css.kpiCard} ${css.accentMoney}`} data-testid="lifemap-kpi-money">
+              <span className={css.kpiLabel}>Money &amp; Bills</span>
               <span className={css.kpiValue}>{lifeMap ? formatInr(lifeMap.money.kpi.total_amount_inr) : '—'}</span>
               <span className={css.kpiSub}>
                 {lifeMap
@@ -620,7 +656,7 @@ export function MyBox({
               </span>
             </div>
 
-            <div className={css.kpiCard} data-testid="lifemap-kpi-subscriptions">
+            <div className={`${css.kpiCard} ${css.accentSubscriptions}`} data-testid="lifemap-kpi-subscriptions">
               <span className={css.kpiLabel}>Subscriptions &amp; Renewals</span>
               <span className={css.kpiValue}>{lifeMap ? lifeMap.subscriptions.kpi.active_count : '—'}</span>
               <span className={css.kpiSub}>
@@ -630,7 +666,7 @@ export function MyBox({
               </span>
             </div>
 
-            <div className={css.kpiCard} data-testid="lifemap-kpi-open-loops">
+            <div className={`${css.kpiCard} ${css.accentOpenLoops}`} data-testid="lifemap-kpi-open-loops">
               <span className={css.kpiLabel}>Open Loops &amp; Waiting-On</span>
               <span className={css.kpiValue}>{lifeMap ? lifeMap.open_loops.kpi.open_count : '—'}</span>
               <span className={`${css.kpiSub} ${lifeMap && lifeMap.open_loops.kpi.overdue_count > 0 ? css.kpiWarn : ''}`}>
@@ -640,8 +676,8 @@ export function MyBox({
               </span>
             </div>
 
-            <div className={css.kpiCard} data-testid="lifemap-kpi-deals">
-              <span className={css.kpiLabel}>Orders, Deals &amp; Travel</span>
+            <div className={`${css.kpiCard} ${css.accentDeals}`} data-testid="lifemap-kpi-deals">
+              <span className={css.kpiLabel}>Zoho Deals &amp; Orders</span>
               <span className={css.kpiValue}>{lifeMap ? lifeMap.deals.kpi.active_count : '—'}</span>
               <span className={css.kpiSub}>
                 {lifeMap
@@ -652,10 +688,14 @@ export function MyBox({
           </div>
 
           {lifeMap && lifeMap.money.needs_note_items.length > 0 ? (
-            <section className={css.section} aria-label="Needs a Note UPI queue" data-testid="lifemap-upi-needs-note">
+            <section
+              className={`${css.section} ${css.accentNeedsNote}`}
+              aria-label="Needs a Note UPI queue"
+              data-testid="lifemap-upi-needs-note"
+            >
               <div className={css.sectionHead}>
                 <h2 className={css.sectionTitle}>Needs a Note (Personal UPI)</h2>
-                <span className={`${css.badge} ${css.badgeWarn}`}>
+                <span className={`${css.badge} ${css.badgeNeedsNote}`}>
                   {lifeMap.money.kpi.needs_note_count} waiting
                 </span>
               </div>
@@ -687,26 +727,26 @@ export function MyBox({
 
           {lifeMap ? (
             <>
-              <section className={css.section} aria-label="Open Loops and Waiting-On">
+              <section className={`${css.section} ${css.accentOpenLoops}`} aria-label="Open Loops and Waiting-On">
                 <div className={css.sectionHead}>
                   <h2 className={css.sectionTitle}>Open Loops &amp; Waiting-On</h2>
-                  <span className={css.badge}>{lifeMap.open_loops.kpi.open_count}</span>
+                  <span className={`${css.badge} ${css.badgeOpenLoops}`}>{lifeMap.open_loops.kpi.open_count}</span>
                 </div>
                 {renderLifeMapList(lifeMap.open_loops.items, 'open_loops', lifeMap.open_loops.next_cursor, true)}
               </section>
 
-              <section className={css.section} aria-label="Money and UPI">
+              <section className={`${css.section} ${css.accentMoney}`} aria-label="Money and UPI">
                 <div className={css.sectionHead}>
-                  <h2 className={css.sectionTitle}>Money &amp; UPI</h2>
-                  <span className={css.badge}>{lifeMap.money.kpi.total_count}</span>
+                  <h2 className={css.sectionTitle}>Money &amp; Bills</h2>
+                  <span className={`${css.badge} ${css.badgeMoney}`}>{lifeMap.money.kpi.total_count}</span>
                 </div>
                 {renderLifeMapList(lifeMap.money.items, 'money', lifeMap.money.next_cursor, false)}
               </section>
 
-              <section className={css.section} aria-label="Subscriptions and Renewals">
+              <section className={`${css.section} ${css.accentSubscriptions}`} aria-label="Subscriptions and Renewals">
                 <div className={css.sectionHead}>
                   <h2 className={css.sectionTitle}>Subscriptions &amp; Renewals</h2>
-                  <span className={css.badge}>{lifeMap.subscriptions.kpi.active_count}</span>
+                  <span className={`${css.badge} ${css.badgeSubscriptions}`}>{lifeMap.subscriptions.kpi.active_count}</span>
                 </div>
                 {renderLifeMapList(
                   lifeMap.subscriptions.items,
@@ -716,20 +756,24 @@ export function MyBox({
                 )}
               </section>
 
-              <section className={css.section} aria-label="Orders, Deals, Travel and Credentials">
+              <section className={`${css.section} ${css.accentDeals}`} aria-label="Orders, Deals, Travel and Credentials">
                 <div className={css.sectionHead}>
-                  <h2 className={css.sectionTitle}>Orders, Deals, Travel &amp; Credentials</h2>
-                  <span className={css.badge}>{lifeMap.deals.kpi.active_count}</span>
+                  <h2 className={css.sectionTitle}>Zoho Deals, Orders &amp; Travel</h2>
+                  <span className={`${css.badge} ${css.badgeDeals}`}>{lifeMap.deals.kpi.active_count}</span>
                 </div>
                 {renderLifeMapList(lifeMap.deals.items, 'deals', lifeMap.deals.next_cursor, true)}
               </section>
             </>
           ) : null}
 
-          <section className={css.section} aria-label="Completed History" data-testid="lifemap-history-section">
+          <section
+            className={`${css.section} ${css.accentHistory}`}
+            aria-label="Completed History"
+            data-testid="lifemap-history-section"
+          >
             <div className={css.sectionHead}>
-              <h2 className={css.sectionTitle}>Completed History (Vanished from Active LifeMap)</h2>
-              <span className={css.badge}>{history?.total_count ?? 0}</span>
+              <h2 className={css.sectionTitle}>Completed History</h2>
+              <span className={`${css.badge} ${css.badgeHistory}`}>{history?.total_count ?? 0}</span>
             </div>
             <div className={css.searchRow}>
               <input
@@ -753,19 +797,25 @@ export function MyBox({
             ) : (
               <>
                 <ul className={css.list}>
-                  {history!.items.map((item) => (
-                    <li key={item.id} className={css.itemRow} data-testid={`history-item-${item.id}`}>
-                      <div className={css.itemTop}>
-                        <div className={css.itemTitleGroup}>
-                          <div className={css.itemTitle}>{item.title}</div>
-                          <div className={css.itemMeta}>
-                            Completed {formatShortDate(item.completed_at)} · v{item.seq}
+                  {history!.items.map((item) => {
+                    const completedFormatted = formatLocalDateTime(item.completed_at)
+                    return (
+                      <li key={item.id} className={css.itemRow} data-testid={`history-item-${item.id}`}>
+                        <div className={css.itemTop}>
+                          <div className={css.itemTitleGroup}>
+                            <div className={css.itemTitle}>{item.title}</div>
+                            <div className={css.itemMeta}>
+                              <span className={css.metaText}>
+                                {completedFormatted ? `Completed ${completedFormatted}` : 'Completed'}
+                              </span>
+                              <span className={css.metaMuted}>v{item.seq}</span>
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      {item.summary ? <p className={css.itemSummary}>{item.summary}</p> : null}
-                    </li>
-                  ))}
+                        {item.summary ? <p className={css.itemSummary}>{item.summary}</p> : null}
+                      </li>
+                    )
+                  })}
                 </ul>
                 {history?.next_cursor ? (
                   <div>
@@ -813,14 +863,17 @@ export function MyBox({
                 const title = recordDisplayTitle(row)
                 const summary = recordDisplaySummary(row)
                 const held = isHeldRecord(row)
+                const updatedAt = formatLocalDateTime(row.current.created_at)
                 return (
                   <li key={row.id} className={css.itemRow} data-testid={`mybox-record-${row.id}`}>
                     <div className={css.itemTop}>
                       <div className={css.itemTitleGroup}>
                         <div className={css.itemTitle}>{title}</div>
                         <div className={css.itemMeta}>
-                          {row.kind} · v{row.current.seq}
-                          {held ? ' · held' : ''}
+                          <span className={css.metaPill}>{humanizeKind(row.kind)}</span>
+                          {updatedAt ? <span className={css.metaText}>{updatedAt}</span> : null}
+                          <span className={css.metaMuted}>v{row.current.seq}</span>
+                          {held ? <span className={css.metaMuted}>Held</span> : null}
                         </div>
                       </div>
                       {!held ? (

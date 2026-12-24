@@ -20,6 +20,16 @@ import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
+import { extractAttachments } from '../components/ProposalCenter'
+import {
+  bodySnippetOf,
+  emailPillStyle,
+  RecordActionPanel,
+  recordTimestampIso,
+  resolveSafeRecordDisplay,
+  workspacePillStyle,
+  workspacesOfRecord,
+} from '../components/UnifiedRecordPanel'
 import { formatAuditAction, formatAuditOutcome, formatAuditReason, formatLocalTime } from '../ui/formatTime'
 import { ScreenHeader } from '../ui/ScreenHeader'
 import { useApi, useLiveEventsSync, useSwrCache, useWriteCount } from './ApiContext'
@@ -64,13 +74,24 @@ function WorkspaceView({
   eyebrow?: string
   refreshTick?: number
 }) {
+  const cache = useSwrCache()
   const mail = useApiData(
     (api) => loadAllKindRecords(api, 'mail'),
     [refreshTick],
     { cacheKey: 'shell:mail:all' },
   )
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const lastTriggerRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    setSelectedId(null)
+    setExpandedId(null)
+  }, [tag, eyebrow])
+
   const target = tag.toLowerCase()
   const matching = (mail.data ?? []).filter((row) => {
+    if (row.current.trashed) return false
     if (eyebrow === 'TAG') {
       const itemTags = row.current.fields.tags
       return Array.isArray(itemTags) && itemTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
@@ -82,11 +103,23 @@ function WorkspaceView({
       Array.isArray(workspacesList) && workspacesList.some((t) => typeof t === 'string' && t.toLowerCase() === target)
     return hasWs || hasWorkspaces
   })
+
+  const selectedRecord = matching.find((r) => r.id === selectedId) ?? null
+
+  const handleClosePanel = useCallback(() => {
+    setSelectedId(null)
+  }, [])
+
+  const handleMutated = useCallback(() => {
+    cache.invalidate('shell:mail:all')
+    mail.reload()
+  }, [cache, mail])
+
   return (
     <div>
       <ScreenHeader eyebrow={eyebrow} title={displayLabel} />
       <p className={css.recordMeta}>
-        Showing mail tagged with <strong>{displayLabel}</strong>. Changes still go through your approval queue.
+        Showing mail tagged with <strong>{displayLabel}</strong>. Click any row to inspect, act, or update rules.
       </p>
       {mail.status === 'error' ? (
         <div role="alert" className={css.shellCard}>
@@ -101,20 +134,90 @@ function WorkspaceView({
           </p>
         </div>
       ) : (
-        <ul className={css.recordList} data-testid="workspace-mail-list">
-          {matching.map((row) => {
-            const held = typeof row.current.fields.held === 'string'
-            const title = held
-              ? 'Held: possible patient mail'
-              : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
-            return (
-              <li key={row.id} className={css.recordRow}>
-                <span>{title}</span>
-                <span className={css.recordMeta}>{held ? 'held' : displayLabel}</span>
-              </li>
-            )
-          })}
-        </ul>
+        <div className={`${css.workspaceSplit} ${selectedRecord ? css.workspaceSplitWithPanel : ''}`}>
+          <ul className={css.workspaceList} data-testid="workspace-mail-list">
+            {matching.map((row) => {
+              const safe = resolveSafeRecordDisplay(row)
+              const atts = safe.masked ? [] : extractAttachments(row)
+              const snippet = safe.masked ? '' : bodySnippetOf(safe.body)
+              const rowWorkspaces = safe.masked ? [] : workspacesOfRecord(row)
+              const isSelected = selectedId === row.id
+              const isExpanded = expandedId === row.id
+              const ts = recordTimestampIso(row)
+
+              return (
+                <li
+                  key={row.id}
+                  className={`${css.workspaceItem} ${isSelected ? css.workspaceItemSelected : ''}`}
+                  data-testid={`workspace-row-${row.id}`}
+                >
+                  <button
+                    type="button"
+                    className={css.workspaceRowBtn}
+                    aria-expanded={isExpanded}
+                    onClick={(e) => {
+                      lastTriggerRef.current = e.currentTarget
+                      setSelectedId(row.id)
+                      setExpandedId((prev) => (prev === row.id && isSelected ? null : row.id))
+                    }}
+                  >
+                    <span className={css.workspaceSender}>
+                      {safe.masked ? (safe.isHeld ? 'Held' : 'Encrypted') : safe.sender}
+                    </span>
+                    <span className={css.workspaceContent}>
+                      <span className={css.workspaceSubject}>{safe.title}</span>
+                      {snippet ? <span className={css.workspaceSnippet}>— {snippet}</span> : null}
+                    </span>
+                    <span className={css.workspaceRight}>
+                      {!safe.masked ? (
+                        <span className={css.workspacePill} style={emailPillStyle()}>Email</span>
+                      ) : null}
+                      {rowWorkspaces.length > 0 ? (
+                        rowWorkspaces.slice(0, 2).map((ws) => (
+                          <span key={ws} className={css.workspacePill} style={workspacePillStyle(ws)}>
+                            {ws}
+                          </span>
+                        ))
+                      ) : !safe.masked ? (
+                        <span className={css.workspacePill} style={workspacePillStyle(displayLabel)}>
+                          {displayLabel}
+                        </span>
+                      ) : null}
+                      {atts.length > 0 ? (
+                        <span
+                          className={css.workspaceAttach}
+                          title={`${atts.length} attachment${atts.length === 1 ? '' : 's'}`}
+                          data-testid={`workspace-attach-${row.id}`}
+                        >
+                          📎 {atts.length}
+                        </span>
+                      ) : null}
+                      <time className={css.recordMeta} dateTime={ts}>
+                        {formatLocalTime(ts)}
+                      </time>
+                    </span>
+                  </button>
+                  {isExpanded ? (
+                    <div className={css.workspacePreview} data-testid={`workspace-preview-${row.id}`}>
+                      {safe.masked
+                        ? (safe.isHeld
+                          ? 'Held: possible patient mail — content and attachments are hidden.'
+                          : 'Patient / Classified (encrypted) — content and attachments are hidden.')
+                        : (safe.body || 'No message preview available.')}
+                    </div>
+                  ) : null}
+                </li>
+              )
+            })}
+          </ul>
+
+          <RecordActionPanel
+            record={selectedRecord}
+            onClose={handleClosePanel}
+            onMutated={handleMutated}
+            returnFocusTo={lastTriggerRef.current}
+          />
+        </div>
       )}
     </div>
   )

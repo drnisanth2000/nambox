@@ -19,6 +19,13 @@ import { savePersonalUpiNote, type UpiNotePayload, type UpiNoteResponse } from '
 import { useApi, useSwrCache, useWriteCount } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import { UpiNotePrompt } from '../../components/NewModal/UpiNotePrompt'
+import {
+  capturePillStyle,
+  emailPillStyle,
+  RecordActionPanel,
+  workspacePillStyle,
+  workspacesOfRecord,
+} from '../../components/UnifiedRecordPanel'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import css from './MyBox.module.css'
 
@@ -151,9 +158,14 @@ export function MyBox({
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState<string>('')
   const [loadingMoreSection, setLoadingMoreSection] = useState<string | null>(null)
+  const [selectedRecord, setSelectedRecord] = useState<RecordView | null>(null)
+  const [panelLoading, setPanelLoading] = useState(false)
+  const [panelLoadError, setPanelLoadError] = useState<string | null>(null)
 
   const lifeMapReqRef = useRef(0)
   const historyReqRef = useRef(0)
+  const panelReqRef = useRef(0)
+  const lastPanelTriggerRef = useRef<HTMLElement | null>(null)
 
   // #10: Debounce completed-history search so typing does not fire a DB ILIKE scan on every keystroke.
   useEffect(() => {
@@ -171,6 +183,7 @@ export function MyBox({
     const clearLocal = (reload: boolean) => {
       lifeMapReqRef.current += 1
       historyReqRef.current += 1
+      panelReqRef.current += 1
       setLifeMap(null)
       setHistory(null)
       setEditingId(null)
@@ -178,6 +191,9 @@ export function MyBox({
       setActionStatus(null)
       setActionError(null)
       setLoadingMoreSection(null)
+      setSelectedRecord(null)
+      setPanelLoading(false)
+      setPanelLoadError(null)
       cache.invalidate('mybox:everything')
       if (reload) setErasedTick((n) => n + 1)
     }
@@ -465,6 +481,67 @@ export function MyBox({
     [filteredEverything],
   )
 
+  const openRecordPanel = useCallback((record: RecordView, trigger?: HTMLElement | null) => {
+    panelReqRef.current += 1
+    if (trigger) lastPanelTriggerRef.current = trigger
+    setSelectedRecord(record)
+    setPanelLoading(false)
+    setPanelLoadError(null)
+  }, [])
+
+  const openRecordById = useCallback(async (recordId: string, trigger?: HTMLElement | null) => {
+    if (trigger) lastPanelTriggerRef.current = trigger
+    const cached = (allRecords.data ?? []).find((r) => r.id === recordId)
+    if (cached) {
+      openRecordPanel(cached, trigger)
+      return
+    }
+    const reqId = ++panelReqRef.current
+    setSelectedRecord(null)
+    setPanelLoading(true)
+    setPanelLoadError(null)
+    try {
+      const rec = await api.getRecord(recordId)
+      if (reqId !== panelReqRef.current) return
+      setSelectedRecord(rec)
+    } catch (err) {
+      if (reqId !== panelReqRef.current) return
+      setPanelLoadError(err instanceof Error ? err.message : 'Could not load record details.')
+    } finally {
+      if (reqId === panelReqRef.current) {
+        setPanelLoading(false)
+      }
+    }
+  }, [allRecords.data, api, openRecordPanel])
+
+  const closeRecordPanel = useCallback(() => {
+    panelReqRef.current += 1
+    setSelectedRecord(null)
+    setPanelLoading(false)
+    setPanelLoadError(null)
+  }, [])
+
+  const handlePanelMutated = useCallback(async () => {
+    const startReqId = panelReqRef.current
+    const targetId = selectedRecord?.id ?? null
+    cache.invalidate('mybox:everything')
+    await Promise.all([loadLifeMap(), loadHistory()])
+    allRecords.reload()
+    if (targetId && panelReqRef.current === startReqId) {
+      try {
+        const refreshed = await api.getRecord(targetId)
+        if (panelReqRef.current !== startReqId) return
+        if (refreshed.current.trashed) {
+          setSelectedRecord(null)
+        } else {
+          setSelectedRecord(refreshed)
+        }
+      } catch {
+        // Ignore refresh error if record was erased
+      }
+    }
+  }, [allRecords, api, cache, loadHistory, loadLifeMap, selectedRecord])
+
   const renderLifeMapList = (
     items: LifeMapItem[],
     section: 'money' | 'subscriptions' | 'open_loops' | 'deals',
@@ -478,23 +555,53 @@ export function MyBox({
         <ul className={css.list}>
           {items.map((item) => {
             const dueFormatted = formatLocalDateTime(item.due_at, now())
+            const isSelected = selectedRecord?.id === item.id
+            const kindKey = (item.record_kind ?? item.kind).toLowerCase()
+            const kindStyle = kindKey === 'capture'
+              ? capturePillStyle()
+              : kindKey === 'mail'
+                ? emailPillStyle()
+                : undefined
             return (
-              <li key={item.id} className={css.itemRow} data-testid={`lifemap-item-${item.id}`}>
+              <li
+                key={item.id}
+                className={`${css.itemRow} ${css.itemRowClickable} ${isSelected ? css.itemRowSelected : ''}`}
+                data-testid={`lifemap-item-${item.id}`}
+                onClick={(e) => {
+                  const titleBtn = e.currentTarget.querySelector<HTMLElement>(`.${css.itemTitleBtn}`)
+                  void openRecordById(item.id, titleBtn ?? e.currentTarget)
+                }}
+              >
                 <div className={css.itemTop}>
                   <div className={css.itemTitleGroup}>
-                    <div className={css.itemTitle}>{item.title}</div>
+                    <button
+                      type="button"
+                      className={`${css.itemTitleBtn} ${css.itemTitle}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void openRecordById(item.id, e.currentTarget)
+                      }}
+                    >
+                      {item.title}
+                    </button>
                     <div className={css.itemMeta}>
                       {item.workspaces.length > 0 ? (
-                        <span className={css.metaPill}>{item.workspaces.join(', ')}</span>
+                        item.workspaces.map((ws) => (
+                          <span key={ws} className={css.metaPill} style={workspacePillStyle(ws)}>
+                            {ws}
+                          </span>
+                        ))
                       ) : (
-                        <span className={css.metaPill}>{humanizeKind(item.record_kind ?? item.kind)}</span>
+                        <span className={css.metaPill} style={kindStyle}>
+                          {humanizeKind(item.record_kind ?? item.kind)}
+                        </span>
                       )}
                       {item.waiting_on ? <span className={css.metaText}>{item.waiting_on}</span> : null}
                       {dueFormatted ? <span className={css.metaText}>Due {dueFormatted}</span> : null}
                       <span className={css.metaMuted}>v{item.seq}</span>
                     </div>
                   </div>
-                  <div className={css.actions}>
+                  <div className={css.actions} onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       className={css.btn}
@@ -524,6 +631,7 @@ export function MyBox({
                 {editingId === item.id ? (
                   <form
                     className={css.editForm}
+                    onClick={(e) => e.stopPropagation()}
                     onSubmit={(e) =>
                       void handleSaveSummary(e, {
                         id: item.id,
@@ -568,6 +676,8 @@ export function MyBox({
       ) : null}
     </>
   )
+
+  const panelOpen = Boolean(selectedRecord || panelLoading || panelLoadError)
 
   return (
     <div className={css.page}>
@@ -634,6 +744,8 @@ export function MyBox({
         </div>
       ) : null}
 
+      <div className={`${css.splitLayout} ${panelOpen ? css.splitLayoutWithPanel : ''}`}>
+        <div className={css.splitMain}>
       {activeTab === 'lifemap' ? (
         <>
           {lifeMapStatus === 'error' ? (
@@ -871,13 +983,45 @@ export function MyBox({
                   typeof row.current.fields.record_kind === 'string' && row.current.fields.record_kind.trim()
                     ? row.current.fields.record_kind.trim()
                     : row.kind
+                const kindKey = effectiveKind.toLowerCase()
+                const kindPillStyle = kindKey === 'capture'
+                  ? capturePillStyle()
+                  : kindKey === 'mail'
+                    ? emailPillStyle()
+                    : undefined
+                const rowWorkspaces = held ? [] : workspacesOfRecord(row)
+                const isSelected = selectedRecord?.id === row.id
                 return (
-                  <li key={row.id} className={css.itemRow} data-testid={`mybox-record-${row.id}`}>
+                  <li
+                    key={row.id}
+                    className={`${css.itemRow} ${css.itemRowClickable} ${isSelected ? css.itemRowSelected : ''}`}
+                    data-testid={`mybox-record-${row.id}`}
+                    onClick={(e) => {
+                      const titleBtn = e.currentTarget.querySelector<HTMLElement>(`.${css.itemTitleBtn}`)
+                      openRecordPanel(row, titleBtn ?? e.currentTarget)
+                    }}
+                  >
                     <div className={css.itemTop}>
                       <div className={css.itemTitleGroup}>
-                        <div className={css.itemTitle}>{title}</div>
+                        <button
+                          type="button"
+                          className={`${css.itemTitleBtn} ${css.itemTitle}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            openRecordPanel(row, e.currentTarget)
+                          }}
+                        >
+                          {title}
+                        </button>
                         <div className={css.itemMeta}>
-                          <span className={css.metaPill}>{humanizeKind(effectiveKind)}</span>
+                          <span className={css.metaPill} style={kindPillStyle}>
+                            {humanizeKind(effectiveKind)}
+                          </span>
+                          {rowWorkspaces.map((ws) => (
+                            <span key={ws} className={css.metaPill} style={workspacePillStyle(ws)}>
+                              {ws}
+                            </span>
+                          ))}
                           {updatedAt ? <span className={css.metaText}>{updatedAt}</span> : null}
                           <span className={css.metaMuted}>v{row.current.seq}</span>
                           {held ? <span className={css.metaMuted}>Held</span> : null}
@@ -887,7 +1031,10 @@ export function MyBox({
                         <button
                           type="button"
                           className={css.btn}
-                          onClick={() => startEditing(row.id, recordEditableNote(row))}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            startEditing(row.id, recordEditableNote(row))
+                          }}
                           disabled={busyId === row.id}
                         >
                           Edit Note
@@ -898,6 +1045,7 @@ export function MyBox({
                     {editingId === row.id && !held ? (
                       <form
                         className={css.editForm}
+                        onClick={(e) => e.stopPropagation()}
                         onSubmit={(e) =>
                           void handleSaveSummary(e, {
                             id: row.id,
@@ -929,6 +1077,17 @@ export function MyBox({
           )}
         </section>
       ) : null}
+        </div>
+
+        <RecordActionPanel
+          record={selectedRecord}
+          loading={panelLoading}
+          loadError={panelLoadError}
+          onClose={closeRecordPanel}
+          onMutated={handlePanelMutated}
+          returnFocusTo={lastPanelTriggerRef.current}
+        />
+      </div>
     </div>
   )
 }

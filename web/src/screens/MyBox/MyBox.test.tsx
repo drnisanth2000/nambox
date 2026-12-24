@@ -388,5 +388,99 @@ describe('MyBox (GB9)', () => {
     const everythingDealRow = screen.getByTestId(`mybox-record-${ids.dealId}`)
     expect(everythingDealRow.textContent).toContain('Deal')
   })
+
+  it('opens RecordActionPanel when clicking LifeMap or Everything rows while keeping Edit Note working and consuming var(--pill-*)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const ids = await seedLifeMapRecords(api)
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox
+          now={() => FIXED_NOW}
+          workspaces={[
+            { key: 'Clinic', label: 'Clinic' },
+            { key: 'Personal', label: 'Personal' },
+          ]}
+        />
+      </ApiProvider>,
+    )
+
+    // Clicking a LifeMap card opens RecordActionPanel and workspace pill consumes --pill-ws-clinic-bg
+    const loopRow = await screen.findByTestId(`lifemap-item-${ids.loopId}`)
+    const wsBadge = within(loopRow).getByText('Clinic')
+    expect(wsBadge.getAttribute('style') ?? '').toContain('--pill-ws-clinic-bg')
+
+    // Minor #6: Row title is a keyboard-focusable <button> trigger
+    const loopTitleBtn = within(loopRow).getByRole('button', { name: 'Coastal Utility Bill Follow-up' })
+    fireEvent.click(loopTitleBtn)
+    const panel = await screen.findByTestId('unified-action-panel')
+    expect(panel.textContent).toContain('Coastal Utility Bill Follow-up')
+
+    // Close panel, then verify Edit Note still opens inline form without reopening panel
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close action panel' }))
+    expect(screen.queryByTestId('unified-action-panel')).toBeNull()
+
+    fireEvent.click(within(loopRow).getByRole('button', { name: 'Edit Note' }))
+    expect(within(loopRow).getByRole('textbox', { name: /Edit note for Coastal Utility Bill Follow-up/i })).toBeTruthy()
+    expect(screen.queryByTestId('unified-action-panel')).toBeNull()
+
+    // Switch to Everything tab and click keyboard-focusable title button to open RecordActionPanel
+    const tablist = screen.getByRole('tablist', { name: 'MyBox tabs' })
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Everything/ }))
+    const everythingRow = await screen.findByTestId(`mybox-record-${ids.dealId}`)
+    const dealTitleBtn = within(everythingRow).getByRole('button', { name: 'Diagnostic Analyzer Deal' })
+    fireEvent.click(dealTitleBtn)
+    const panel2 = await screen.findByTestId('unified-action-panel')
+    expect(panel2.textContent).toContain('Diagnostic Analyzer Deal')
+  })
+
+  it('does not re-open a closed RecordActionPanel when an in-flight handlePanelMutated refresh finishes (Major #5)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const ids = await seedLifeMapRecords(api)
+
+    let releaseReload!: () => void
+    let lifeMapCalls = 0
+    const baseViews = (await import('../../api/views')).createStandInViewsApi(api, () => FIXED_NOW)
+    const gatedViews: ViewsApi = {
+      getLifeMap: async (opts) => {
+        lifeMapCalls += 1
+        if (lifeMapCalls >= 2) {
+          await new Promise<void>((resolve) => {
+            releaseReload = resolve
+          })
+        }
+        return baseViews.getLifeMap(opts)
+      },
+      getLifeMapHistory: (opts) => baseViews.getLifeMapHistory(opts),
+      getOutbox: (opts) => baseViews.getOutbox(opts),
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox viewsApi={gatedViews} now={() => FIXED_NOW} />
+      </ApiProvider>,
+    )
+
+    const loopRow = await screen.findByTestId(`lifemap-item-${ids.loopId}`)
+    fireEvent.click(within(loopRow).getByRole('button', { name: 'Coastal Utility Bill Follow-up' }))
+    const panel = await screen.findByTestId('unified-action-panel')
+
+    const getRecordSpy = vi.spyOn(api, 'getRecord')
+    // Trigger a panel mutation (Do it! archives the mail -> invokes handlePanelMutated -> awaits gated getLifeMap)
+    fireEvent.click(within(panel).getByRole('button', { name: /Do it!/i }))
+    await waitFor(() => expect(lifeMapCalls).toBeGreaterThanOrEqual(2))
+
+    // User closes the panel while handlePanelMutated is still awaiting loadLifeMap()
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close action panel' }))
+    expect(screen.queryByTestId('unified-action-panel')).toBeNull()
+
+    // Resolve the stale loadLifeMap(): panel MUST stay closed and never call getRecord for the stale selection
+    releaseReload()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(screen.queryByTestId('unified-action-panel')).toBeNull()
+    expect(getRecordSpy).not.toHaveBeenCalled()
+  })
 })
+
+
 

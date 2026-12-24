@@ -978,6 +978,86 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(list.textContent).not.toContain('UTC')
     expect(list.textContent).toMatch(/\b(AM|PM)\b/i)
   })
+
+  it('WorkspaceView renders clickable Gmail-like expandable rows with var(--pill-*) badges, masks PHI/held rows, and opens RecordActionPanel', async () => {
+    window.history.replaceState({}, '', '/workspaces/Clinic')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-24T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const syntheticNormal = {
+      ...sample,
+      id: 'ws-mail-normal-1',
+      current: {
+        ...sample.current,
+        id: 'ws-mail-normal-1-v1',
+        record_id: 'ws-mail-normal-1',
+        fields: {
+          title: 'Synthetic Clinic Roster Update',
+          sender: 'ops@synthetic-clinic.test',
+          workspace_tags: ['Clinic'],
+          sent_at: '2026-12-24T08:15:00Z',
+          attachments: [
+            { name: 'roster-dec.pdf', mime: 'application/pdf', size_bytes: 12000, sha256: 'b'.repeat(64) },
+          ],
+        },
+        body: 'Updated December synthetic clinic shift roster.',
+      },
+    }
+    const syntheticHeld = {
+      ...sample,
+      id: 'ws-mail-held-1',
+      current: {
+        ...sample.current,
+        id: 'ws-mail-held-1-v1',
+        record_id: 'ws-mail-held-1',
+        fields: {
+          title: 'SECRET-WS-PATIENT-TITLE',
+          sender: 'secret-ws@example.test',
+          workspace_tags: ['Clinic'],
+          held: 'possible_patient',
+          attachments: [{ name: 'SECRET-WS.pdf', mime: 'application/pdf', size_bytes: 5000 }],
+        },
+        body: 'SECRET-WS-BODY',
+      },
+    }
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail') && !q.cursor) {
+        return { rows: [syntheticNormal, syntheticHeld], next_cursor: null }
+      }
+      return origQuery(q)
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    const list = await screen.findByTestId('workspace-mail-list')
+    const normalRow = within(list).getByTestId('workspace-row-ws-mail-normal-1')
+    expect(normalRow.textContent).toContain('ops@synthetic-clinic.test')
+    expect(normalRow.textContent).toContain('Synthetic Clinic Roster Update')
+    expect(normalRow.textContent).toContain('Updated December synthetic clinic shift roster.')
+    expect(within(normalRow).getByTestId('workspace-attach-ws-mail-normal-1').textContent).toContain('1')
+    expect(normalRow.textContent).toMatch(/\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
+    expect(normalRow.textContent).not.toContain('UTC')
+
+    // Held row masks title, sender, body, and attachments
+    const heldRow = within(list).getByTestId('workspace-row-ws-mail-held-1')
+    expect(heldRow.textContent).toContain('Held: possible patient mail')
+    expect(heldRow.textContent).not.toContain('SECRET-WS-PATIENT-TITLE')
+    expect(heldRow.textContent).not.toContain('secret-ws@example.test')
+    expect(heldRow.textContent).not.toContain('SECRET-WS-BODY')
+    expect(within(heldRow).queryByTestId('workspace-attach-ws-mail-held-1')).toBeNull()
+
+    // Clicking normal row expands preview and opens right RecordActionPanel
+    fireEvent.click(within(normalRow).getByRole('button'))
+    expect(await within(normalRow).findByTestId('workspace-preview-ws-mail-normal-1')).toBeTruthy()
+    const panel = await screen.findByTestId('unified-action-panel')
+    expect(panel.textContent).toContain('Synthetic Clinic Roster Update')
+    expect(within(panel).getByRole('button', { name: /Do it!/i })).toBeTruthy()
+  })
 })
+
 
 

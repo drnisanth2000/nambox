@@ -388,5 +388,48 @@ describe('MyBox (GB9)', () => {
     const everythingDealRow = screen.getByTestId(`mybox-record-${ids.dealId}`)
     expect(everythingDealRow.textContent).toContain('Deal')
   })
+
+  it('opens RecordActionPanel when clicking LifeMap or Everything rows while keeping Edit Note working and consuming var(--pill-*)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const ids = await seedLifeMapRecords(api)
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox
+          now={() => FIXED_NOW}
+          workspaces={[
+            { key: 'Clinic', label: 'Clinic' },
+            { key: 'Personal', label: 'Personal' },
+          ]}
+        />
+      </ApiProvider>,
+    )
+
+    // Clicking a LifeMap card opens RecordActionPanel and workspace pill consumes --pill-ws-clinic-bg
+    const loopRow = await screen.findByTestId(`lifemap-item-${ids.loopId}`)
+    const wsBadge = within(loopRow).getByText('Clinic')
+    expect(wsBadge.getAttribute('style') ?? '').toContain('--pill-ws-clinic-bg')
+
+    fireEvent.click(loopRow)
+    const panel = await screen.findByTestId('unified-action-panel')
+    expect(panel.textContent).toContain('Coastal Utility Bill Follow-up')
+
+    // Close panel, then verify Edit Note still opens inline form without reopening panel
+    fireEvent.click(within(panel).getByRole('button', { name: 'Close action panel' }))
+    expect(screen.queryByTestId('unified-action-panel')).toBeNull()
+
+    fireEvent.click(within(loopRow).getByRole('button', { name: 'Edit Note' }))
+    expect(within(loopRow).getByRole('textbox', { name: /Edit note for Coastal Utility Bill Follow-up/i })).toBeTruthy()
+    expect(screen.queryByTestId('unified-action-panel')).toBeNull()
+
+    // Switch to Everything tab and click a row to open RecordActionPanel
+    const tablist = screen.getByRole('tablist', { name: 'MyBox tabs' })
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Everything/ }))
+    const everythingRow = await screen.findByTestId(`mybox-record-${ids.dealId}`)
+    fireEvent.click(everythingRow)
+    const panel2 = await screen.findByTestId('unified-action-panel')
+    expect(panel2.textContent).toContain('Diagnostic Analyzer Deal')
+  })
 })
+
 

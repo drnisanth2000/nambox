@@ -1244,6 +1244,69 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(mailCard.textContent).toContain('Message body cannot be empty.')
     expect(createSpy).not.toHaveBeenCalled()
   })
+
+  it('opens RecordActionPanel from Outbox rows with a linked record while keeping inline controls intact', async () => {
+    let linkedMailId = ''
+    let actionId = ''
+
+    await renderOutbox(
+      async (api) => {
+        const prop = await api.createProposal(
+          {
+            origin: 'rule',
+            rationale: 'Seed linked mail for Outbox Action Panel test',
+            items: [
+              {
+                record_id: null,
+                kind: 'mail',
+                base_version_id: null,
+                set: {
+                  title: 'Synthetic Supplier Quote #99',
+                  sender: 'quotes@synthetic-supply.test',
+                  workspace_tags: ['Clinic'],
+                },
+              },
+            ],
+          },
+          'outbox-panel-seed-mail-1',
+        )
+        const [ver] = await api.approveProposal(prop.id, [prop.items[0]!.content_hash], 'outbox-panel-seed-approve-1')
+        linkedMailId = ver!.record_id
+
+        const act = await api.createActionProposal(
+          'mail.archive',
+          { mail_id: linkedMailId },
+          'Archive supplier quote after review',
+          linkedMailId,
+          'outbox-panel-seed-act-1',
+        )
+        actionId = act.id
+      },
+      { initialTab: 'scheduled' },
+    )
+
+    const card = await screen.findByTestId(`outbox-item-${actionId}`)
+    // Workspace and email action pills consume CSS custom properties
+    const wsPill = await within(card).findByText('Clinic')
+    expect(wsPill.getAttribute('style') ?? '').toContain('--pill-ws-clinic-bg')
+    const actionPill = within(card).getByText('Archive')
+    expect(actionPill.getAttribute('style') ?? '').toContain('--pill-email-bg')
+
+    // Inline Approve & Cancel/Refuse controls remain intact
+    expect(within(card).getByTestId(`outbox-approve-action-${actionId}`)).toBeTruthy()
+    expect(within(card).getByTestId(`outbox-refuse-action-${actionId}`)).toBeTruthy()
+
+    // Clicking "Open Action Panel" opens RecordActionPanel for the linked record
+    const openBtn = within(card).getByTestId(`outbox-open-panel-${actionId}`)
+    expect(openBtn.textContent).toBe('Open Action Panel')
+    fireEvent.click(openBtn)
+
+    const panel = await screen.findByTestId('unified-action-panel')
+    expect(panel.textContent).toContain('Synthetic Supplier Quote #99')
+    expect(panel.textContent).toContain('quotes@synthetic-supply.test')
+    expect(within(panel).getByRole('button', { name: /Do it!/i })).toBeTruthy()
+  })
 })
+
 
 

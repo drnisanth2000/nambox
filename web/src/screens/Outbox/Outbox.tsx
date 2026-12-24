@@ -30,6 +30,12 @@ import {
 import { useApi, useSwrCache, useWriteCount } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import { ActionParams, facetLabel, formatValue, itemTitle, kindLabel } from '../Approvals/Approvals'
+import {
+  emailPillStyle,
+  RecordActionPanel,
+  workspacePillStyle,
+  workspacesOfRecord,
+} from '../../components/UnifiedRecordPanel'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import css from './Outbox.module.css'
 
@@ -446,6 +452,19 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
   }
 }
 
+function resolveLinkedRecordId(action: OutboxLedgerItem): string | null {
+  const mailId = str(action.params.mail_id).trim()
+  if (mailId) return mailId
+  if (action.about_record_id && action.about_record_id.trim()) {
+    return action.about_record_id.trim()
+  }
+  const mailIds = strList(action.params.mail_ids)
+  if (mailIds.length === 1 && mailIds[0]!.trim()) {
+    return mailIds[0]!.trim()
+  }
+  return null
+}
+
 export function Outbox({
   initialTab = 'done',
   viewsApi: viewsApiProp,
@@ -474,10 +493,15 @@ export function Outbox({
 
   const [pendingProposals, setPendingProposals] = useState<Proposal[]>([])
   const [proposalsError, setProposalsError] = useState<string | null>(null)
+  const [selectedRecord, setSelectedRecord] = useState<RecordView | null>(null)
+  const [panelLoading, setPanelLoading] = useState(false)
+  const [panelLoadError, setPanelLoadError] = useState<string | null>(null)
 
   const outboxReqRef = useRef(0)
   const proposalsReqRef = useRef(0)
   const mailResolveReqRef = useRef(0)
+  const panelReqRef = useRef(0)
+  const lastPanelTriggerRef = useRef<HTMLElement | null>(null)
 
   const killSwitch = useApiData((a) => a.getKillSwitch(), [refreshTick, writes])
   const rulesState = useApiData((a) => a.listRules(), [refreshTick, writes])
@@ -547,12 +571,16 @@ export function Outbox({
       outboxReqRef.current += 1
       proposalsReqRef.current += 1
       mailResolveReqRef.current += 1
+      panelReqRef.current += 1
       setLedger(null)
       setPendingProposals([])
       setMailById(new Map())
       setExpandedIds({})
       setLoadMoreError(null)
       setLoadingMore(false)
+      setSelectedRecord(null)
+      setPanelLoading(false)
+      setPanelLoadError(null)
       if (reload) setErasedTick((n) => n + 1)
     }
     const onErased = () => clearLocal(true)
@@ -646,6 +674,58 @@ export function Outbox({
     await Promise.all([loadOutbox(), loadPendingProposals()])
     rulesState.reload()
   }, [cache, loadOutbox, loadPendingProposals, rulesState])
+
+  const openActionPanelForRecord = useCallback(async (recordId: string, trigger?: HTMLElement | null) => {
+    if (trigger) lastPanelTriggerRef.current = trigger
+    const cached = mailById.get(recordId)
+    if (cached) {
+      panelReqRef.current += 1
+      setSelectedRecord(cached)
+      setPanelLoading(false)
+      setPanelLoadError(null)
+      return
+    }
+    const reqId = ++panelReqRef.current
+    setSelectedRecord(null)
+    setPanelLoading(true)
+    setPanelLoadError(null)
+    try {
+      const rec = await api.getRecord(recordId)
+      if (reqId !== panelReqRef.current) return
+      setSelectedRecord(rec)
+    } catch (err) {
+      if (reqId !== panelReqRef.current) return
+      setPanelLoadError(err instanceof Error ? err.message : 'Could not load linked record.')
+    } finally {
+      if (reqId === panelReqRef.current) {
+        setPanelLoading(false)
+      }
+    }
+  }, [api, mailById])
+
+  const closeActionPanel = useCallback(() => {
+    panelReqRef.current += 1
+    setSelectedRecord(null)
+    setPanelLoading(false)
+    setPanelLoadError(null)
+  }, [])
+
+  const handlePanelMutated = useCallback(async () => {
+    await refreshAll()
+    if (selectedRecord) {
+      const targetId = selectedRecord.id
+      const reqId = ++panelReqRef.current
+      try {
+        const refreshed = await api.getRecord(targetId)
+        if (reqId !== panelReqRef.current) return
+        setSelectedRecord(refreshed)
+      } catch {
+        // Ignore if record was erased
+      }
+    }
+  }, [api, refreshAll, selectedRecord])
+
+  const panelOpen = Boolean(selectedRecord || panelLoading || panelLoadError)
 
   const killSwitchOn = killSwitch.data?.on === true
   const counts = ledger?.counts ?? { scheduled: 0, queue: 0, done: 0, total: 0 }
@@ -741,6 +821,8 @@ export function Outbox({
         ) : null}
       </div>
 
+      <div className={`${css.splitLayout} ${panelOpen ? css.splitLayoutWithPanel : ''}`}>
+        <div className={css.splitMain}>
       {ledgerStatus === 'error' ? (
         <div role="alert" className={css.errorBox} data-testid="outbox-error">
           <span>{ledgerError ?? 'Could not load the outbox and receipts.'}</span>
@@ -797,6 +879,7 @@ export function Outbox({
             onExpand={() => expandRow(action.id)}
             rules={rules}
             mailById={mailById}
+            onOpenActionPanel={(recordId, trigger) => void openActionPanelForRecord(recordId, trigger)}
             onMutated={refreshAll}
           />
         ))}
@@ -822,6 +905,17 @@ export function Outbox({
         onRetry={rulesState.reload}
         onMutated={refreshAll}
       />
+        </div>
+
+        <RecordActionPanel
+          record={selectedRecord}
+          loading={panelLoading}
+          loadError={panelLoadError}
+          onClose={closeActionPanel}
+          onMutated={handlePanelMutated}
+          returnFocusTo={lastPanelTriggerRef.current}
+        />
+      </div>
     </div>
   )
 }
@@ -1136,6 +1230,7 @@ function OutboxRowCard({
   onExpand,
   rules,
   mailById,
+  onOpenActionPanel,
   onMutated,
 }: {
   action: OutboxLedgerItem
@@ -1146,6 +1241,7 @@ function OutboxRowCard({
   onExpand: () => void
   rules: readonly Rule[]
   mailById: ReadonlyMap<string, RecordView>
+  onOpenActionPanel: (recordId: string, trigger?: HTMLElement | null) => void
   onMutated: () => Promise<void>
 }) {
   const api = useApi()
@@ -1442,6 +1538,23 @@ function OutboxRowCard({
     }
   }
 
+  const linkedRecordId = resolveLinkedRecordId(action)
+  const linkedMail = linkedRecordId ? mailById.get(linkedRecordId) : undefined
+  const linkedHeld =
+    isHeldMail(linkedMail)
+    || action.linked_record?.sensitivity?.trim().toLowerCase() === 'phi'
+    || action.linked_record?.sensitivity?.trim().toLowerCase() === 'vault'
+  const rowWorkspaces = useMemo(() => {
+    if (linkedHeld) return []
+    const wsFromMail = linkedMail ? workspacesOfRecord(linkedMail) : []
+    const wsParam = str(action.params.workspace).trim()
+    if (wsParam && !wsFromMail.some((w) => w.toLowerCase() === wsParam.toLowerCase())) {
+      return [wsParam, ...wsFromMail]
+    }
+    return wsFromMail
+  }, [action.params.workspace, linkedHeld, linkedMail])
+  const isMailAction = action.action_type.startsWith('mail.') || action.action_type === 'email.send'
+
   const queuedSummary = emailCtx.partyValue
     ? `Will ${label.toLowerCase()} "${emailCtx.subject}" (${emailCtx.partyLabel}: ${emailCtx.partyValue}).`
     : `Will ${label.toLowerCase()} "${emailCtx.subject}".`
@@ -1454,7 +1567,17 @@ function OutboxRowCard({
       >
         <div className={css.cardTitleGroup}>
           <div className={css.titleLine}>
-            <span className={css.actionPill}>{label}</span>
+            <span
+              className={css.actionPill}
+              style={isMailAction ? emailPillStyle() : undefined}
+            >
+              {label}
+            </span>
+            {rowWorkspaces.slice(0, 2).map((ws) => (
+              <span key={ws} className={css.wsPill} style={workspacePillStyle(ws)}>
+                {ws}
+              </span>
+            ))}
             <h2 className={css.cardTitle}>{emailCtx.subject}</h2>
           </div>
           <div className={css.metaLine}>
@@ -1481,6 +1604,16 @@ function OutboxRowCard({
           <span className={badgeClass} data-testid={`outbox-status-badge-${action.id}`}>
             {status.label}
           </span>
+          {linkedRecordId ? (
+            <button
+              type="button"
+              className={css.btn}
+              data-testid={`outbox-open-panel-${action.id}`}
+              onClick={(e) => onOpenActionPanel(linkedRecordId, e.currentTarget)}
+            >
+              Open Action Panel
+            </button>
+          ) : null}
           <button
             type="button"
             className={css.btn}

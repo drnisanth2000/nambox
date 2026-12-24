@@ -358,13 +358,20 @@ describe('MyBox (GB9)', () => {
     expect(historyItem.textContent).not.toContain('2026-12-23')
     expect(historyItem.textContent).not.toContain('UTC')
 
-    // Everything tab renders humanized kind label ("Email") and local 12h AM/PM timestamp
+    // Everything tab renders humanized record_kind labels (Open Loop, UPI, Subscription, Deal) and local 12h AM/PM timestamps
     const tablist = screen.getByRole('tablist', { name: 'MyBox tabs' })
     fireEvent.click(within(tablist).getByRole('tab', { name: /Everything/ }))
-    const everythingRow = await screen.findByTestId(`mybox-record-${ids.loopId}`)
-    expect(everythingRow.textContent).toContain('Email')
-    expect(everythingRow.textContent).toMatch(/\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
-    expect(everythingRow.textContent).not.toContain('UTC')
+    const everythingLoopRow = await screen.findByTestId(`mybox-record-${ids.loopId}`)
+    expect(everythingLoopRow.textContent).toContain('Open Loop')
+    expect(everythingLoopRow.textContent).toMatch(/\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
+    expect(everythingLoopRow.textContent).not.toContain('UTC')
+
+    const everythingUpiRow = screen.getByTestId(`mybox-record-${ids.upiId}`)
+    expect(everythingUpiRow.textContent).toContain('UPI')
+    const everythingSubRow = screen.getByTestId(`mybox-record-${ids.subId}`)
+    expect(everythingSubRow.textContent).toContain('Subscription')
+    const everythingDealRow = screen.getByTestId(`mybox-record-${ids.dealId}`)
+    expect(everythingDealRow.textContent).toContain('Deal')
   })
 })
 

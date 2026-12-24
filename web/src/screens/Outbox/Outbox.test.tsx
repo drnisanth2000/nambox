@@ -829,8 +829,12 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(refuseSpy).toHaveBeenCalledTimes(1)
     expect(getOutboxMock.mock.calls.length).toBeGreaterThan(initialFetches)
 
-    // Retry attempt: must NOT re-invoke createActionProposal; only retries refuseAction.
-    fireEvent.click(within(form).getByRole('button', { name: 'Save Changes' }))
+    // Close and reopen edit form after partial failure, then retry:
+    // must STILL NOT re-invoke createActionProposal (Qodo #2); only retries refuseAction.
+    fireEvent.click(within(form).getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(within(card).getByTestId('outbox-edit-action-action-1'))
+    const reopenedForm = await within(card).findByTestId('outbox-edit-form-action-1')
+    fireEvent.click(within(reopenedForm).getByRole('button', { name: 'Save Changes' }))
     await waitFor(() => {
       expect(refuseSpy).toHaveBeenCalledTimes(2)
     })
@@ -917,43 +921,37 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(within(zohoCard).queryByTestId('outbox-edit-action-pend-zoho-1')).toBeNull()
   })
 
-  it('preserves UUIDv7 mail_id and after_action_id for ActionParams resolution without printing raw UUIDs (Major #4)', async () => {
+  it('resolves referenced UUIDv7 mail_id via getRecord without full-mailbox scan and preserves after_action_id (Major #4, Qodo #4)', async () => {
     const mailUuid = '01941234-5678-7abc-8def-0123456789ab'
     const afterUuid = '01941234-5678-7abc-8def-999999999999'
     const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
-    const origQuery = api.queryRecords.bind(api)
-    api.queryRecords = async (q) => {
-      const page = await origQuery(q)
-      if (q.kinds?.includes('mail') && !q.cursor) {
+    const querySpy = vi.spyOn(api, 'queryRecords')
+    const origGetRecord = api.getRecord.bind(api)
+    const getRecordSpy = vi.spyOn(api, 'getRecord').mockImplementation(async (id) => {
+      if (id === mailUuid) {
         return {
-          ...page,
-          rows: [
-            {
-              id: mailUuid,
-              kind: 'mail',
-              current: {
-                id: `${mailUuid}-v1`,
-                record_id: mailUuid,
-                seq: 1,
-                parent_version_id: null,
-                fields: {
-                  title: 'Quarterly Lab Statement',
-                  sender: 'billing@lab.example',
-                },
-                body: 'Synthetic statement body',
-                trashed: false,
-                content_hash: 'h-mail-uuid',
-                created_at: FIXED_NOW,
-                created_by: 'system',
-                source: 'create',
-              },
+          id: mailUuid,
+          kind: 'mail',
+          current: {
+            id: `${mailUuid}-v1`,
+            record_id: mailUuid,
+            seq: 1,
+            parent_version_id: null,
+            fields: {
+              title: 'Quarterly Lab Statement',
+              sender: 'billing@lab.example',
             },
-            ...page.rows,
-          ],
+            body: 'Synthetic statement body',
+            trashed: false,
+            content_hash: 'h-mail-uuid',
+            created_at: FIXED_NOW,
+            created_by: 'system',
+            source: 'create',
+          },
         }
       }
-      return page
-    }
+      return origGetRecord(id)
+    })
 
     const viewsApi: NonNullable<OutboxProps['viewsApi']> = {
       getLifeMap: vi.fn(),
@@ -1001,6 +999,8 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(preview.textContent).toContain('Waits for the linked filing action to finish first')
     expect(preview.textContent).not.toContain(mailUuid)
     expect(preview.textContent).not.toContain(afterUuid)
+    expect(getRecordSpy).toHaveBeenCalledWith(mailUuid)
+    expect(querySpy).not.toHaveBeenCalled()
   })
 
   it('masks PHI/vault linked_record sensitivity even when mailById is absent (Minor #5) and preserves draft edits across background refreshes (Minor #6)', async () => {
@@ -1101,6 +1101,23 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     )
     await waitFor(() => expect(viewsApi.getOutbox).toHaveBeenCalledTimes(2))
     expect(rationaleInput.value).toBe('My unsaved edit in progress')
+
+    // Qodo #5: Saving an outgoing draft preserves bodyDraft verbatim (no .trim()).
+    const createSpy = vi.spyOn(api, 'createActionProposal')
+    vi.spyOn(api, 'refuseAction').mockResolvedValue({} as never)
+    const bodyInput = within(form).getByRole('textbox', { name: 'Edit draft message' }) as HTMLTextAreaElement
+    const verbatimBody = '  Hello team,\n\nLine with trailing spaces  \n'
+    fireEvent.change(bodyInput, { target: { value: verbatimBody } })
+    fireEvent.click(within(form).getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        'mail.new',
+        expect.objectContaining({ body: verbatimBody }),
+        'My unsaved edit in progress',
+        null,
+        expect.any(String),
+      )
+    })
   })
 })
 

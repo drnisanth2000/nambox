@@ -18,7 +18,6 @@ import type {
   Registry,
   Rule,
 } from '../../api/contract'
-import { loadAllKindRecords } from '../../api/mailV2'
 import {
   createHttpViewsApi,
   createIntentIdempotencyKey,
@@ -100,8 +99,6 @@ const EDITABLE_ACTION_TYPES: ReadonlySet<ActionType> = new Set([
   'file.cleanup',
   'agent.handoff',
 ])
-
-const STRUCTURAL_LOOKUP_KEYS: ReadonlySet<string> = new Set(['mail_id', 'after_action_id'])
 
 const HEX_HASH_RE = /^[0-9a-f]{32,}$/i
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -269,11 +266,6 @@ function stripHashParams(params: Record<string, unknown>): Record<string, unknow
   const clean: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(params)) {
     if (k.endsWith('_hash') || k === 'hash' || k === 'sha256') continue
-    if (STRUCTURAL_LOOKUP_KEYS.has(k)) {
-      clean[k] = v
-      continue
-    }
-    if (typeof v === 'string' && looksLikeMachineId(v)) continue
     clean[k] = v
   }
   return clean
@@ -480,21 +472,65 @@ export function Outbox({
 
   const outboxReqRef = useRef(0)
   const proposalsReqRef = useRef(0)
+  const mailResolveReqRef = useRef(0)
 
   const killSwitch = useApiData((a) => a.getKillSwitch(), [refreshTick, writes])
   const rulesState = useApiData((a) => a.listRules(), [refreshTick, writes])
   const registryState = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
-  // Load mail records across all tabs so every Outbox row can show clear Email Subject + Sender.
-  const mailRecordsState = useApiData(
-    (a) => loadAllKindRecords(a, 'mail'),
-    [refreshTick, writes, erasedTick],
-    { cacheKey: 'outbox:mail:preview' },
-  )
+  const [mailById, setMailById] = useState<ReadonlyMap<string, RecordView>>(() => new Map())
 
-  const mailById = useMemo<ReadonlyMap<string, RecordView>>(
-    () => new Map((mailRecordsState.data ?? []).map((r) => [r.id, r])),
-    [mailRecordsState.data],
-  )
+  // Qodo #4: Resolve ONLY the unique mail IDs referenced by currently visible Outbox items
+  // instead of scanning the entire mailbox via loadAllKindRecords.
+  const referencedMailIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const item of ledger?.items ?? []) {
+      const p = item.params
+      const mailIds = strList(p.mail_ids)
+      const hasSubject = Boolean(
+        str(p.subject).trim() ||
+          str(p.subject_preview).trim() ||
+          item.linked_record?.title?.trim(),
+      )
+      const hasParty = Boolean(
+        str(p.sender).trim() ||
+          (Array.isArray(p.to) ? strList(p.to).length > 0 : Boolean(str(p.to).trim())),
+      )
+      const needsLookup = item.state === 'pending' || !hasSubject || !hasParty
+      if (!needsLookup) continue
+
+      const singleId = str(p.mail_id).trim()
+      if (singleId) ids.add(singleId)
+      if (item.about_record_id && item.about_record_id.trim()) ids.add(item.about_record_id.trim())
+      if (item.state === 'pending') {
+        for (const mid of mailIds) {
+          if (mid.trim()) ids.add(mid.trim())
+        }
+      } else if (mailIds.length === 1 && mailIds[0]!.trim()) {
+        ids.add(mailIds[0]!.trim())
+      }
+    }
+    return Array.from(ids).sort()
+  }, [ledger?.items])
+
+  const referencedMailKey = referencedMailIds.join('|')
+
+  useEffect(() => {
+    if (referencedMailIds.length === 0) {
+      setMailById(new Map())
+      return
+    }
+    const reqId = ++mailResolveReqRef.current
+    void Promise.allSettled(referencedMailIds.map((id) => api.getRecord(id))).then((results) => {
+      if (reqId !== mailResolveReqRef.current) return
+      const next = new Map<string, RecordView>()
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value) {
+          next.set(res.value.id, res.value)
+        }
+      }
+      setMailById(next)
+    })
+  }, [api, referencedMailKey, refreshTick, writes, erasedTick])
 
   useEffect(() => {
     setActiveTab(initialTab)
@@ -505,12 +541,13 @@ export function Outbox({
     const clearLocal = (reload: boolean) => {
       outboxReqRef.current += 1
       proposalsReqRef.current += 1
+      mailResolveReqRef.current += 1
       setLedger(null)
       setPendingProposals([])
+      setMailById(new Map())
       setExpandedIds({})
       setLoadMoreError(null)
       setLoadingMore(false)
-      cache.invalidate('outbox:mail:preview')
       if (reload) setErasedTick((n) => n + 1)
     }
     const onErased = () => clearLocal(true)
@@ -1209,7 +1246,9 @@ function OutboxRowCard({
   }
 
   const handleCloseEditProposal = () => {
-    revisionStateRef.current = null
+    if (revisionStateRef.current && !revisionStateRef.current.createdId) {
+      revisionStateRef.current = null
+    }
     setEditingProposal(false)
   }
 
@@ -1220,7 +1259,7 @@ function OutboxRowCard({
     const nextParams: Record<string, unknown> = { ...action.params }
     if (isOutgoing) {
       if (subjectDraft.trim()) nextParams.subject = subjectDraft.trim()
-      if (bodyDraft.trim()) nextParams.body = bodyDraft.trim()
+      if (bodyDraft.length > 0) nextParams.body = bodyDraft
     }
     if (!revisionStateRef.current) {
       revisionStateRef.current = {

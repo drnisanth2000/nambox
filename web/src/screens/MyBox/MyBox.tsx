@@ -37,9 +37,10 @@ const KIND_LABELS: Record<string, string> = {
   mail: 'Email',
   note: 'Note',
   open_loop: 'Open Loop',
+  upi_payment: 'UPI',
   upi_transaction: 'UPI',
   subscription: 'Subscription',
-  deal: 'Zoho Deal',
+  deal: 'Deal',
   invoice: 'Invoice',
   receipt: 'Receipt',
   capture: 'Quick Capture',
@@ -864,13 +865,17 @@ export function MyBox({
                 const summary = recordDisplaySummary(row)
                 const held = isHeldRecord(row)
                 const updatedAt = formatLocalDateTime(row.current.created_at)
+                const effectiveKind =
+                  typeof row.current.fields.record_kind === 'string' && row.current.fields.record_kind.trim()
+                    ? row.current.fields.record_kind.trim()
+                    : row.kind
                 return (
                   <li key={row.id} className={css.itemRow} data-testid={`mybox-record-${row.id}`}>
                     <div className={css.itemTop}>
                       <div className={css.itemTitleGroup}>
                         <div className={css.itemTitle}>{title}</div>
                         <div className={css.itemMeta}>
-                          <span className={css.metaPill}>{humanizeKind(row.kind)}</span>
+                          <span className={css.metaPill}>{humanizeKind(effectiveKind)}</span>
                           {updatedAt ? <span className={css.metaText}>{updatedAt}</span> : null}
                           <span className={css.metaMuted}>v{row.current.seq}</span>
                           {held ? <span className={css.metaMuted}>Held</span> : null}

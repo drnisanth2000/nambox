@@ -1,15 +1,12 @@
-// GB9 (V2-09, V2-33): Editable Outbox Action History Ledger, §11 Approval Queue & Rule Management.
+// GB9 (V2-09, V2-33) + Staging QA (#4, #13):
+// Human-readable Outbox Action History Ledger, §11 Approval Queue & Rule Management.
 // 3 tabs: Scheduled | Running / Queue | Done / History.
-// - Scheduled tab holds full §11 previews + hash-bound Approve / Refuse controls for BOTH pending
-//   action proposals (reusing ActionParams, respecting kill switch) AND pending record proposals
-//   (rendering item titles and full old -> new facet diffs).
-// - Dedicated Rules & Automation section keeps all existing rules manageable after retiring /rules
-//   even when action history is empty.
-// - Expanding an action row lets the owner:
-//   1) Edit kept summary/notes (writes a new immutable §11 record_versions version)
-//   2) Tweak/pause the exact matching rule (never falls back to unrelated rules)
-//   3) Trigger reversible undo/restore (creates an approval-gated §11 action proposal;
-//      NEVER executes an unapproved external mutation and NEVER claims "Restored" when only proposed).
+// - Zero raw 64-char hex hashes, machine IDs, or UTC timestamps in human-facing UI.
+// - Every row prominently shows plain-English action label, target Email Subject + Sender,
+//   ONE concise status badge, and local 12-hour AM/PM time.
+// - Scheduled rows support Approve, inline Edit (linked note or revised proposal), and Cancel / Refuse.
+// - Queued rows show a 1-line summary, Cancel, and Edit Linked Note (when editable).
+// - Every row expands on click to reveal clean human-readable details, note editor, matched rule, and undo.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type {
   ActionParamsByType,
@@ -21,7 +18,6 @@ import type {
   Registry,
   Rule,
 } from '../../api/contract'
-import { loadAllKindRecords } from '../../api/mailV2'
 import {
   createHttpViewsApi,
   createIntentIdempotencyKey,
@@ -47,29 +43,75 @@ export interface OutboxProps {
 }
 
 const ACTION_TITLES: Record<ActionType, string> = {
-  'mail.reply': 'Reply to email',
-  'mail.new': 'Send new email',
-  'mail.forward': 'Forward email',
-  'mail.archive': 'Archive email',
-  'mail.label_add': 'Add Gmail label',
-  'mail.label_remove': 'Remove Gmail label',
-  'mail.mark_read': 'Mark email read',
-  'mail.mark_unread': 'Mark email unread',
-  'mail.save_draft': 'Save draft in Gmail',
-  'mail.trash': 'Move email to Trash',
-  'mail.delete_forever': 'Delete email forever',
-  'mail.unspam': 'Rescue email from Spam',
-  'mail.trash_batch': 'Move batch to Trash',
-  'mail.untrash_batch': 'Restore batch from Trash',
-  'pdf.file': 'File PDF',
-  'file.cleanup': 'Clean up filed PDFs',
-  'agent.handoff': 'Hand off to Agent project',
-  'zoho.file_deal': 'File deal to Zoho',
-  'browser.open': 'Open in browser',
-  'email.send': 'Send email',
-  'archive.copy': 'Copy to archive',
-  'trash.move': 'Move to Trash',
+  'mail.reply': 'Reply',
+  'mail.new': 'Send Email',
+  'mail.forward': 'Forward Email',
+  'mail.archive': 'Archive',
+  'mail.label_add': 'Add Label',
+  'mail.label_remove': 'Remove Label',
+  'mail.mark_read': 'Mark as Read',
+  'mail.mark_unread': 'Mark as Unread',
+  'mail.save_draft': 'Save Draft',
+  'mail.trash': 'Move to Bin',
+  'mail.delete_forever': 'Delete Forever',
+  'mail.unspam': 'Rescue from Spam',
+  'mail.trash_batch': 'Move Batch to Bin',
+  'mail.untrash_batch': 'Restore Batch from Bin',
+  'pdf.file': 'File Document',
+  'file.cleanup': 'Clean Up Filed Documents',
+  'agent.handoff': 'Hand Off to Agent',
+  'zoho.file_deal': 'File Zoho Deal',
+  'browser.open': 'Open Link',
+  'email.send': 'Send Email',
+  'archive.copy': 'Copy to Archive',
+  'trash.move': 'Move to Bin',
 }
+
+const OUTGOING_ACTION_TYPES: ReadonlySet<ActionType> = new Set([
+  'mail.reply',
+  'mail.new',
+  'mail.forward',
+  'mail.save_draft',
+  'email.send',
+])
+
+// Matches KNOWN_ACTION_TYPES accepted by generic POST /api/v1/actions in server/src/web/routes.ts
+// (excludes mail.unspam and zoho.file_deal, which have dedicated endpoints and return 422 on generic create).
+const EDITABLE_ACTION_TYPES: ReadonlySet<ActionType> = new Set([
+  'browser.open',
+  'email.send',
+  'archive.copy',
+  'trash.move',
+  'mail.reply',
+  'mail.new',
+  'mail.forward',
+  'mail.archive',
+  'mail.label_add',
+  'mail.label_remove',
+  'mail.mark_read',
+  'mail.mark_unread',
+  'mail.save_draft',
+  'mail.trash',
+  'mail.delete_forever',
+  'mail.trash_batch',
+  'mail.untrash_batch',
+  'pdf.file',
+  'file.cleanup',
+  'agent.handoff',
+])
+
+const HEX_HASH_RE = /^[0-9a-f]{32,}$/i
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const HIDDEN_RECEIPT_KEYS = new Set([
+  'hash',
+  'sha256',
+  'action_hash',
+  'content_hash',
+  'undoes_action_id',
+  'record_id',
+  'mail_id',
+  'message_id',
+])
 
 function str(value: unknown): string {
   return typeof value === 'string' ? value : ''
@@ -79,87 +121,216 @@ function strList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
 }
 
-function describeAction(action: OutboxLedgerItem): string {
-  const p = action.params
-  const base = ACTION_TITLES[action.action_type]
-  switch (action.action_type) {
-    case 'mail.reply':
-    case 'mail.new':
-    case 'mail.save_draft':
-    case 'email.send': {
-      const to = Array.isArray(p.to) ? strList(p.to).join(', ') : str(p.to)
-      const subject = str(p.subject).trim()
-      if (to && subject) return `${base} to ${to} — "${subject}"`
-      if (to) return `${base} to ${to}`
-      if (subject) return `${base} — "${subject}"`
-      return base
-    }
-    case 'mail.forward': {
-      const to = strList(p.to).join(', ')
-      return to ? `${base} to ${to}` : base
-    }
-    case 'mail.label_add':
-    case 'mail.label_remove': {
-      const label = str(p.label).trim()
-      return label ? `${base}: ${label}` : base
-    }
-    case 'mail.trash_batch':
-    case 'mail.untrash_batch': {
-      const count = strList(p.mail_ids).length
-      return `${base} (${count} ${count === 1 ? 'email' : 'emails'})`
-    }
-    case 'pdf.file': {
-      const name = str(p.file_name).trim() || str(p.attachment_name).trim()
-      const folder = str(p.folder).trim()
-      if (folder && name) return `${base}: ${folder}/${name}`
-      return name ? `${base}: ${name}` : base
-    }
-    case 'file.cleanup': {
-      const folder = str(p.folder).trim()
-      const count = Array.isArray(p.files) ? p.files.length : 0
-      return folder ? `${base} in ${folder} (${count} ${count === 1 ? 'file' : 'files'})` : base
-    }
-    case 'archive.copy':
-    case 'trash.move': {
-      const dest = str(p.destination).trim()
-      return dest ? `${base} (${dest})` : base
-    }
-    case 'browser.open': {
-      const url = str(p.url).trim()
-      return url ? `${base}: ${url}` : base
-    }
-    default:
-      return base
-  }
+function looksLikeMachineId(value: string): boolean {
+  const trimmed = value.trim()
+  return HEX_HASH_RE.test(trimmed) || UUID_RE.test(trimmed)
 }
 
-function formatWhen(iso: string | null): string {
+function actionLabel(actionType: ActionType): string {
+  return (
+    ACTION_TITLES[actionType] ??
+    String(actionType)
+      .replace(/[._]/g, ' ')
+      .replace(/\b\w/g, (c) => c.toUpperCase())
+  )
+}
+
+function isHeldMail(mail: RecordView | undefined): boolean {
+  if (!mail) return false
+  const f = mail.current.fields
+  if (typeof f.held === 'string' && f.held.trim()) return true
+  const sens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''
+  return sens === 'phi' || sens === 'vault'
+}
+
+interface EmailContext {
+  subject: string
+  partyLabel: 'From' | 'To' | 'Customer' | null
+  partyValue: string | null
+  extraTag: string | null
+}
+
+function resolveEmailContext(
+  action: OutboxLedgerItem,
+  mailById: ReadonlyMap<string, RecordView>,
+): EmailContext {
+  const p = action.params
+  const mailIds = strList(p.mail_ids)
+  const singleMailId =
+    str(p.mail_id).trim() ||
+    action.about_record_id ||
+    (mailIds.length === 1 ? mailIds[0]!.trim() : '')
+  const mail = singleMailId ? mailById.get(singleMailId) : undefined
+  const linkedSens = action.linked_record?.sensitivity?.trim().toLowerCase() ?? ''
+  const held = isHeldMail(mail) || linkedSens === 'phi' || linkedSens === 'vault'
+
+  if (held) {
+    return {
+      subject: 'Held: possible patient mail',
+      partyLabel: null,
+      partyValue: null,
+      extraTag: null,
+    }
+  }
+
+  const mailSubject =
+    str(mail?.current.fields.title).trim() || str(mail?.current.fields.subject).trim()
+  const mailSender =
+    str(mail?.current.fields.sender).trim() || str(mail?.current.fields.from).trim()
+
+  const toList = Array.isArray(p.to) ? strList(p.to).join(', ') : str(p.to).trim()
+  const paramSubject = str(p.subject).trim() || str(p.subject_preview).trim()
+  const paramSender = str(p.sender).trim()
+  const linkedTitle = action.linked_record?.title?.trim() ?? ''
+
+  let subject =
+    paramSubject ||
+    str(p.deal_title).trim() ||
+    mailSubject ||
+    linkedTitle
+
+  let extraTag: string | null = null
+
+  if (action.action_type === 'pdf.file') {
+    const attachName = str(p.attachment_name).trim() || str(p.file_name).trim()
+    const folder = str(p.folder).trim()
+    if (attachName && subject && !subject.includes(attachName)) {
+      subject = `${attachName} — ${subject}`
+    } else if (!subject) {
+      const name = str(p.file_name).trim() || attachName
+      subject = folder && name ? `${folder}/${name}` : name || folder || 'PDF attachment'
+    }
+    if (folder && !subject.includes(folder)) extraTag = `Folder: ${folder}`
+  }
+
+  if (!subject) {
+    switch (action.action_type) {
+      case 'mail.trash_batch':
+      case 'mail.untrash_batch':
+        subject = `${mailIds.length} ${mailIds.length === 1 ? 'email' : 'emails'}`
+        break
+      case 'file.cleanup': {
+        const folder = str(p.folder).trim()
+        const count = Array.isArray(p.files) ? p.files.length : 0
+        subject = folder
+          ? `${folder} (${count} ${count === 1 ? 'file' : 'files'})`
+          : `${count} ${count === 1 ? 'file' : 'files'}`
+        break
+      }
+      case 'archive.copy':
+      case 'trash.move':
+        subject = str(p.destination).trim() || 'Selected email'
+        break
+      case 'browser.open':
+        subject = str(p.url).trim() || 'External link'
+        break
+      default:
+        subject = action.rationale.trim() || 'Selected email'
+        break
+    }
+  }
+
+  if (action.action_type === 'mail.label_add' || action.action_type === 'mail.label_remove') {
+    const label = str(p.label).trim()
+    if (label) extraTag = `Label: ${label}`
+  }
+
+  let partyLabel: EmailContext['partyLabel'] = null
+  let partyValue: string | null = null
+
+  if (OUTGOING_ACTION_TYPES.has(action.action_type) && toList) {
+    partyLabel = 'To'
+    partyValue = toList
+  } else if (paramSender || mailSender) {
+    partyLabel = 'From'
+    partyValue = paramSender || mailSender
+  } else if (str(p.customer_name).trim()) {
+    partyLabel = 'Customer'
+    partyValue = str(p.customer_name).trim()
+  }
+
+  return { subject, partyLabel, partyValue, extraTag }
+}
+
+function formatLocalTime(iso: string | null): string {
   if (!iso) return 'Not yet'
   const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`
+  if (Number.isNaN(date.getTime())) return '—'
+  const includeYear = date.getFullYear() !== new Date().getFullYear()
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(includeYear ? { year: 'numeric' } : {}),
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  }).format(date)
 }
 
-function formatReceiptValue(value: unknown): string {
-  if (value === null || value === undefined) return ''
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No'
-  if (typeof value === 'number' || typeof value === 'string') return String(value)
-  if (Array.isArray(value)) return value.map(formatReceiptValue).filter(Boolean).join(', ')
-  return JSON.stringify(value)
+function stripHashParams(params: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(params)) {
+    if (k.endsWith('_hash') || k === 'hash' || k === 'sha256') continue
+    clean[k] = v
+  }
+  return clean
 }
 
-function receiptLabel(key: string): string {
+function formatReceiptEntries(receipt: Record<string, unknown> | null): Array<[string, string]> {
+  if (!receipt) return []
   const labels: Record<string, string> = {
     provider: 'Provider',
-    response: 'Provider answer',
-    smtp_response: 'SMTP answer',
-    message_id: 'Message ref',
+    response: 'Provider response',
+    smtp_response: 'Mail server response',
     copied: 'Files copied',
     destination: 'Destination',
-    already_gone: 'Already gone',
+    already_gone: 'Already removed',
     path: 'Saved path',
+    receipts: 'Batch summary',
   }
-  return labels[key] ?? key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
+
+  const out: Array<[string, string]> = []
+  for (const [key, value] of Object.entries(receipt)) {
+    if (HIDDEN_RECEIPT_KEYS.has(key) || key.endsWith('_hash') || key.endsWith('_id')) continue
+    if (value === null || value === undefined) continue
+
+    if (key === 'receipts' && Array.isArray(value)) {
+      let committed = 0
+      let failed = 0
+      let gone = 0
+      for (const item of value) {
+        if (!item || typeof item !== 'object') continue
+        const st = (item as { status?: unknown }).status
+        if (st === 'committed') committed += 1
+        else if (st === 'failed') failed += 1
+        else if (st === 'already_gone') gone += 1
+      }
+      const parts: string[] = []
+      if (committed > 0) parts.push(`${committed} completed`)
+      if (failed > 0) parts.push(`${failed} failed`)
+      if (gone > 0) parts.push(`${gone} already removed`)
+      if (parts.length > 0) out.push([labels[key] ?? 'Batch summary', parts.join(', ')])
+      continue
+    }
+
+    let formatted = ''
+    if (typeof value === 'boolean') formatted = value ? 'Yes' : 'No'
+    else if (typeof value === 'number') formatted = String(value)
+    else if (typeof value === 'string') {
+      if (looksLikeMachineId(value)) continue
+      formatted = value.trim()
+    } else if (Array.isArray(value)) {
+      const safeItems = value
+        .filter((v): v is string | number => (typeof v === 'string' && !looksLikeMachineId(v)) || typeof v === 'number')
+        .map(String)
+      formatted = safeItems.join(', ')
+    }
+    if (!formatted) continue
+
+    const label = labels[key] ?? key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase())
+    out.push([label, formatted])
+  }
+  return out
 }
 
 function statusOf(action: OutboxLedgerItem, killSwitchOn: boolean): {
@@ -171,7 +342,7 @@ function statusOf(action: OutboxLedgerItem, killSwitchOn: boolean): {
   if (action.state === 'approved') {
     return {
       kind: 'queued',
-      label: killSwitchOn ? 'Approved: paused by kill switch' : 'Approved — waiting to run',
+      label: killSwitchOn ? 'Paused (kill switch)' : 'Queued to run',
     }
   }
   if (action.state === 'refused') return { kind: 'refused', label: 'Refused' }
@@ -179,13 +350,13 @@ function statusOf(action: OutboxLedgerItem, killSwitchOn: boolean): {
   if (action.state === 'superseded') return { kind: 'superseded', label: 'Superseded' }
   return {
     kind: 'waiting',
-    label: killSwitchOn ? 'Scheduled: kill switch on' : 'Scheduled · awaiting approval',
+    label: killSwitchOn ? 'Paused (kill switch)' : 'Pending approval',
   }
 }
 
 function formatOrigin(origin: OutboxLedgerItem['origin'], onBehalfOf: string | null): string {
-  if (origin === 'rule') return onBehalfOf ? `From the rule "${onBehalfOf}"` : 'From a rule'
-  if (origin === 'agent') return 'From the AI'
+  if (origin === 'rule') return onBehalfOf ? `Rule "${onBehalfOf}"` : 'Rule'
+  if (origin === 'agent') return 'AI suggestion'
   return 'Your request'
 }
 
@@ -200,7 +371,7 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
   const p = action.params
 
   // #05 & #21: For mail.trash_batch, inspect per-mail committed receipts even on partially failed batches
-  // so only mails actually moved to Trash (status === 'committed', excluding failed/already_gone) are restored.
+  // so only mails actually moved to Bin (status === 'committed', excluding failed/already_gone) are restored.
   if (action.action_type === 'mail.trash_batch') {
     if (action.outcome === null) return null
     const rawReceipts = Array.isArray(action.receipt?.receipts)
@@ -218,7 +389,7 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
       actionType: 'mail.untrash_batch',
       params: { mail_ids: committedIds, undoes_action_id: action.id },
       label: `Propose Restore Batch (${committedIds.length})`,
-      rationale: 'Undo batch move to Trash',
+      rationale: 'Undo batch move to Bin',
     }
   }
 
@@ -230,8 +401,8 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
       return {
         actionType: 'mail.untrash_batch',
         params: { mail_ids: [mailId], undoes_action_id: action.id },
-        label: 'Propose Restore from Trash',
-        rationale: 'Undo move to Trash',
+        label: 'Propose Restore from Bin',
+        rationale: 'Undo move to Bin',
       }
     case 'mail.label_add': {
       const label = str(p.label).trim()
@@ -258,7 +429,7 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
       return {
         actionType: 'mail.mark_unread',
         params: { mail_id: mailId },
-        label: 'Propose Mark Unread',
+        label: 'Propose Mark as Unread',
         rationale: 'Undo marking email read',
       }
     case 'mail.mark_unread':
@@ -266,7 +437,7 @@ function buildUndoSpec(action: OutboxLedgerItem): UndoSpec | null {
       return {
         actionType: 'mail.mark_read',
         params: { mail_id: mailId },
-        label: 'Propose Mark Read',
+        label: 'Propose Mark as Read',
         rationale: 'Undo marking email unread',
       }
     // #03 & #22: mail.archive is intentionally omitted here because mail.label_add rejects system folder 'INBOX'.
@@ -306,20 +477,65 @@ export function Outbox({
 
   const outboxReqRef = useRef(0)
   const proposalsReqRef = useRef(0)
+  const mailResolveReqRef = useRef(0)
 
   const killSwitch = useApiData((a) => a.getKillSwitch(), [refreshTick, writes])
   const rulesState = useApiData((a) => a.listRules(), [refreshTick, writes])
   const registryState = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
-  const mailRecordsState = useApiData(
-    (a) => (activeTab === 'scheduled' ? loadAllKindRecords(a, 'mail') : Promise.resolve([])),
-    [activeTab, refreshTick, writes, erasedTick],
-    { cacheKey: activeTab === 'scheduled' ? 'outbox:mail:preview' : 'outbox:mail:idle' },
-  )
+  const [mailById, setMailById] = useState<ReadonlyMap<string, RecordView>>(() => new Map())
 
-  const mailById = useMemo<ReadonlyMap<string, RecordView>>(
-    () => new Map((mailRecordsState.data ?? []).map((r) => [r.id, r])),
-    [mailRecordsState.data],
-  )
+  // Qodo #4: Resolve ONLY the unique mail IDs referenced by currently visible Outbox items
+  // instead of scanning the entire mailbox via loadAllKindRecords.
+  const referencedMailIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const item of ledger?.items ?? []) {
+      const p = item.params
+      const mailIds = strList(p.mail_ids)
+      const hasSubject = Boolean(
+        str(p.subject).trim() ||
+          str(p.subject_preview).trim() ||
+          item.linked_record?.title?.trim(),
+      )
+      const hasParty = Boolean(
+        str(p.sender).trim() ||
+          (Array.isArray(p.to) ? strList(p.to).length > 0 : Boolean(str(p.to).trim())),
+      )
+      const needsLookup = item.state === 'pending' || !hasSubject || !hasParty
+      if (!needsLookup) continue
+
+      const singleId = str(p.mail_id).trim()
+      if (singleId) ids.add(singleId)
+      if (item.about_record_id && item.about_record_id.trim()) ids.add(item.about_record_id.trim())
+      if (item.state === 'pending') {
+        for (const mid of mailIds) {
+          if (mid.trim()) ids.add(mid.trim())
+        }
+      } else if (mailIds.length === 1 && mailIds[0]!.trim()) {
+        ids.add(mailIds[0]!.trim())
+      }
+    }
+    return Array.from(ids).sort()
+  }, [ledger?.items])
+
+  const referencedMailKey = referencedMailIds.join('|')
+
+  useEffect(() => {
+    if (referencedMailIds.length === 0) {
+      setMailById(new Map())
+      return
+    }
+    const reqId = ++mailResolveReqRef.current
+    void Promise.allSettled(referencedMailIds.map((id) => api.getRecord(id))).then((results) => {
+      if (reqId !== mailResolveReqRef.current) return
+      const next = new Map<string, RecordView>()
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value) {
+          next.set(res.value.id, res.value)
+        }
+      }
+      setMailById(next)
+    })
+  }, [api, referencedMailKey, refreshTick, writes, erasedTick])
 
   useEffect(() => {
     setActiveTab(initialTab)
@@ -330,12 +546,13 @@ export function Outbox({
     const clearLocal = (reload: boolean) => {
       outboxReqRef.current += 1
       proposalsReqRef.current += 1
+      mailResolveReqRef.current += 1
       setLedger(null)
       setPendingProposals([])
+      setMailById(new Map())
       setExpandedIds({})
       setLoadMoreError(null)
       setLoadingMore(false)
-      cache.invalidate('outbox:mail:preview')
       if (reload) setErasedTick((n) => n + 1)
     }
     const onErased = () => clearLocal(true)
@@ -419,6 +636,10 @@ export function Outbox({
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }))
   }, [])
 
+  const expandRow = useCallback((id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: true }))
+  }, [])
+
   const refreshAll = useCallback(async () => {
     cache.invalidate('mybox:everything')
     cache.invalidate('outbox:mail:preview')
@@ -440,6 +661,16 @@ export function Outbox({
       : rawItems
 
   const rules = rulesState.data ?? []
+
+  // CodeRabbit #9: Protect prerequisite proposals referenced by another action's params.after_action_id.
+  const dependentPrerequisiteIds = useMemo(() => {
+    const deps = new Set<string>()
+    for (const item of rawItems) {
+      const afterId = str(item.params.after_action_id).trim()
+      if (afterId) deps.add(afterId)
+    }
+    return deps
+  }, [rawItems])
 
   return (
     <div className={css.page}>
@@ -560,8 +791,10 @@ export function Outbox({
             key={action.id}
             action={action}
             killSwitchOn={killSwitchOn}
+            hasDependentAction={dependentPrerequisiteIds.has(action.id)}
             expanded={Boolean(expandedIds[action.id])}
             onToggle={() => toggleExpanded(action.id)}
+            onExpand={() => expandRow(action.id)}
             rules={rules}
             mailById={mailById}
             onMutated={refreshAll}
@@ -620,7 +853,8 @@ function RuleEditorRow({
   return (
     <div className={css.ruleRow} data-testid={`outbox-rule-${rule.id}`}>
       <span>
-        <strong>{rule.name}</strong> ({rule.source} · {rule.enabled ? 'active' : 'paused'})
+        <strong>{rule.name}</strong> ({rule.source === 'learned' ? 'Learned' : 'Your rule'} ·{' '}
+        {rule.enabled ? 'Active' : 'Paused'})
         {rule.when.subject_has ? ` · subject contains "${rule.when.subject_has}"` : ''}
       </span>
       <div className={css.headActions}>
@@ -778,6 +1012,7 @@ function PendingRecordProposalCard({
   const [error, setError] = useState<string | null>(null)
 
   const facets = registry?.facets ?? []
+  // Hashes are passed internally to §11 approveProposal, never displayed as raw hex in UI.
   const hashes = proposal.items.map((i) => i.content_hash)
 
   const handleApprove = async () => {
@@ -819,14 +1054,25 @@ function PendingRecordProposalCard({
     <article className={css.card} data-testid={`outbox-proposal-${proposal.id}`}>
       <div className={css.cardHead}>
         <div className={css.cardTitleGroup}>
-          <div className={css.eyebrow}>
-            RECORD PROPOSAL · {proposal.origin === 'rule' ? 'From a rule' : proposal.origin === 'agent' ? 'From the AI' : proposal.origin}
+          <div className={css.titleLine}>
+            <span className={css.actionPill}>Record Update</span>
+            <h2 className={css.cardTitle}>
+              {proposal.rationale || `Update ${proposal.items.length} ${proposal.items.length === 1 ? 'record' : 'records'}`}
+            </h2>
           </div>
-          <h2 className={css.cardTitle}>
-            {proposal.rationale || `Update ${proposal.items.length} ${proposal.items.length === 1 ? 'record' : 'records'}`}
-          </h2>
+          <div className={css.metaLine}>
+            <span>
+              {proposal.origin === 'rule'
+                ? 'From a rule'
+                : proposal.origin === 'agent'
+                  ? 'AI suggestion'
+                  : 'Your edit'}
+            </span>
+            <span className={css.metaDot} aria-hidden="true">·</span>
+            <span>{formatLocalTime(proposal.created_at)}</span>
+          </div>
         </div>
-        <span className={`${css.badge} ${css.badgeWarn}`}>Awaiting approval</span>
+        <span className={`${css.badge} ${css.badgeWarn}`}>Pending approval</span>
       </div>
 
       <div className={css.cardBody}>
@@ -846,16 +1092,9 @@ function PendingRecordProposalCard({
                   </dd>
                 </div>
               ))}
-              <dt>Content hash</dt>
-              <dd className={css.mono}>{item.content_hash}</dd>
             </dl>
           </div>
         ))}
-
-        <dl className={css.rows}>
-          <dt>Created</dt>
-          <dd>{formatWhen(proposal.created_at)}</dd>
-        </dl>
 
         {error ? (
           <div role="alert" className={css.failureBox}>
@@ -880,7 +1119,7 @@ function PendingRecordProposalCard({
             data-testid={`outbox-refuse-proposal-${proposal.id}`}
             onClick={() => void handleRefuse()}
           >
-            Refuse
+            Cancel / Refuse
           </button>
         </div>
       </div>
@@ -891,34 +1130,62 @@ function PendingRecordProposalCard({
 function OutboxRowCard({
   action,
   killSwitchOn,
+  hasDependentAction,
   expanded,
   onToggle,
+  onExpand,
   rules,
   mailById,
   onMutated,
 }: {
   action: OutboxLedgerItem
   killSwitchOn: boolean
+  hasDependentAction: boolean
   expanded: boolean
   onToggle: () => void
+  onExpand: () => void
   rules: readonly Rule[]
   mailById: ReadonlyMap<string, RecordView>
   onMutated: () => Promise<void>
 }) {
   const api = useApi()
   const status = statusOf(action, killSwitchOn)
+  const label = actionLabel(action.action_type)
+  const emailCtx = useMemo(() => resolveEmailContext(action, mailById), [action, mailById])
+  const displayAction = useMemo(
+    () => ({ ...action, params: stripHashParams(action.params) }),
+    [action],
+  )
+
   const [summaryDraft, setSummaryDraft] = useState(action.linked_record?.kept_summary ?? '')
+  const [editingProposal, setEditingProposal] = useState(false)
+  const [rationaleDraft, setRationaleDraft] = useState(action.rationale)
+  const [subjectDraft, setSubjectDraft] = useState(str(action.params.subject))
+  const [bodyDraft, setBodyDraft] = useState(str(action.params.body))
   const [busy, setBusy] = useState(false)
+  const [pendingRetryOldRefusal, setPendingRetryOldRefusal] = useState(false)
   const [rowNotice, setRowNotice] = useState<string | null>(null)
   const [rowError, setRowError] = useState<string | null>(null)
+  const revisionStateRef = useRef<{
+    createdId: string | null
+    createKey: string
+    refuseKey: string
+  } | null>(null)
 
   useEffect(() => {
     setSummaryDraft(action.linked_record?.kept_summary ?? '')
   }, [action.linked_record?.kept_summary, action.linked_record?.version_id])
 
-  const receiptEntries = Object.entries(action.receipt ?? {})
-    .map(([k, v]) => [receiptLabel(k), formatReceiptValue(v)] as const)
-    .filter(([, v]) => v !== '')
+  const paramSubject = str(action.params.subject)
+  const paramBody = str(action.params.body)
+  useEffect(() => {
+    if (editingProposal) return
+    setRationaleDraft(action.rationale)
+    setSubjectDraft(paramSubject)
+    setBodyDraft(paramBody)
+  }, [action.id, action.action_hash, action.rationale, paramSubject, paramBody, editingProposal])
+
+  const receiptEntries = useMemo(() => formatReceiptEntries(action.receipt), [action.receipt])
 
   // #06: Only bind an action row to a rule when on_behalf_of actually matches by id or name.
   const matchingRules = useMemo(() => {
@@ -929,13 +1196,20 @@ function OutboxRowCard({
   }, [action.on_behalf_of, rules])
 
   const undoSpec = useMemo(() => buildUndoSpec(action), [action])
+  const isOutgoing = OUTGOING_ACTION_TYPES.has(action.action_type)
+  const canEditProposal =
+    action.state === 'pending' &&
+    EDITABLE_ACTION_TYPES.has(action.action_type) &&
+    !hasDependentAction
 
   const cardClass =
     status.kind === 'committed'
       ? `${css.card} ${css.cardCommitted}`
       : status.kind === 'failed'
         ? `${css.card} ${css.cardFailed}`
-        : css.card
+        : status.kind === 'queued'
+          ? `${css.card} ${css.cardQueued}`
+          : css.card
 
   const badgeClass =
     status.kind === 'committed'
@@ -946,16 +1220,8 @@ function OutboxRowCard({
           ? `${css.badge} ${css.badgeWarn}`
           : css.badge
 
-  const eyebrowLabel =
-    status.kind === 'waiting'
-      ? 'SCHEDULED'
-      : status.kind === 'queued'
-        ? 'RUNNING / QUEUE'
-        : status.kind === 'superseded'
-          ? 'SUPERSEDED'
-          : 'HISTORY RECEIPT'
-
   const when = action.decided_at ?? action.created_at
+  const formattedWhen = formatLocalTime(when)
 
   const handleApproveAction = async () => {
     if (killSwitchOn) return
@@ -989,7 +1255,97 @@ function OutboxRowCard({
       )
       await onMutated()
     } catch (err) {
-      setRowError(err instanceof Error ? err.message : 'Could not refuse action.')
+      setRowError(err instanceof Error ? err.message : 'Could not cancel action.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resetRevisionIfNotCreated = () => {
+    if (revisionStateRef.current && !revisionStateRef.current.createdId) {
+      revisionStateRef.current = null
+    }
+  }
+
+  const handleCloseEditProposal = () => {
+    if (revisionStateRef.current && !revisionStateRef.current.createdId) {
+      revisionStateRef.current = null
+    }
+    setEditingProposal(false)
+  }
+
+  const handleSaveRevisedProposal = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!canEditProposal) return
+
+    const alreadyCreated = Boolean(revisionStateRef.current?.createdId)
+    const requiresSubjectAndBody = action.action_type === 'mail.new' || action.action_type === 'mail.reply'
+    if (!alreadyCreated && requiresSubjectAndBody) {
+      if (!subjectDraft.trim()) {
+        setRowError('Subject cannot be empty.')
+        return
+      }
+      if (!bodyDraft.trim()) {
+        setRowError('Message body cannot be empty.')
+        return
+      }
+    }
+
+    const nextRationale = rationaleDraft.trim() || action.rationale
+    const nextParams: Record<string, unknown> = { ...action.params }
+    if (isOutgoing) {
+      if (subjectDraft.trim()) nextParams.subject = subjectDraft.trim()
+      if (bodyDraft.length > 0) nextParams.body = bodyDraft
+    }
+    if (!revisionStateRef.current) {
+      revisionStateRef.current = {
+        createdId: null,
+        createKey: createIntentIdempotencyKey(`outbox-revise-create-${action.id}`),
+        refuseKey: createIntentIdempotencyKey(`outbox-revise-refuse-${action.id}`),
+      }
+    }
+    const rev = revisionStateRef.current
+    let createdInThisAttempt = false
+
+    setBusy(true)
+    setRowError(null)
+    setRowNotice(null)
+    try {
+      if (!rev.createdId) {
+        const created = await api.createActionProposal(
+          action.action_type as FirstReleaseActionType,
+          nextParams as never,
+          nextRationale,
+          action.about_record_id,
+          rev.createKey,
+        )
+        rev.createdId = created.id
+        createdInThisAttempt = true
+      }
+      await api.refuseAction(
+        action.id,
+        'not_now',
+        'Replaced by edited proposal',
+        rev.refuseKey,
+      )
+      revisionStateRef.current = null
+      setPendingRetryOldRefusal(false)
+      setEditingProposal(false)
+      setRowNotice('Saved updated proposal — awaiting your approval.')
+      await onMutated()
+    } catch (err) {
+      if (rev.createdId) {
+        setPendingRetryOldRefusal(true)
+        const reason = err instanceof Error ? err.message : 'network error'
+        setRowError(
+          `Updated proposal was created, but retiring the previous proposal failed (${reason}). Click "Retry removing old proposal" to finish.`,
+        )
+        if (createdInThisAttempt) {
+          await onMutated()
+        }
+      } else {
+        setRowError(err instanceof Error ? err.message : 'Could not save edited proposal.')
+      }
     } finally {
       setBusy(false)
     }
@@ -1010,10 +1366,10 @@ function OutboxRowCard({
         { set: { kept_summary: summaryDraft.trim() } },
         createIntentIdempotencyKey(`outbox-summary-${rec.id}`),
       )
-      setRowNotice(`Saved kept summary (v${nextVer.seq}) — updated across Outbox, MyBox & search.`)
+      setRowNotice(`Saved note (v${nextVer.seq}) — updated across Outbox, MyBox & search.`)
       await onMutated()
     } catch (err) {
-      setRowError(err instanceof Error ? err.message : 'Could not save kept summary.')
+      setRowError(err instanceof Error ? err.message : 'Could not save note.')
     } finally {
       setBusy(false)
     }
@@ -1042,14 +1398,14 @@ function OutboxRowCard({
     }
   }
 
-  const handleSaveRuleTweak = async (rule: Rule, subjectDraft: string): Promise<boolean> => {
+  const handleSaveRuleTweak = async (rule: Rule, nextSubject: string): Promise<boolean> => {
     setBusy(true)
     setRowError(null)
     setRowNotice(null)
     try {
       const updated = await api.editRule(
         rule.id,
-        { when: buildNextRuleWhen(rule, subjectDraft) },
+        { when: buildNextRuleWhen(rule, nextSubject) },
         createIntentIdempotencyKey(`outbox-rule-tweak-${rule.id}`),
       )
       setRowNotice(`Updated rule "${updated.name}".`)
@@ -1086,17 +1442,45 @@ function OutboxRowCard({
     }
   }
 
+  const queuedSummary = emailCtx.partyValue
+    ? `Will ${label.toLowerCase()} "${emailCtx.subject}" (${emailCtx.partyLabel}: ${emailCtx.partyValue}).`
+    : `Will ${label.toLowerCase()} "${emailCtx.subject}".`
+
   return (
     <article className={cardClass} data-testid={`outbox-item-${action.id}`} data-outcome={status.kind}>
-      <div className={css.cardHead}>
+      <div
+        className={css.cardHead}
+        onClick={onToggle}
+      >
         <div className={css.cardTitleGroup}>
-          <div className={css.eyebrow}>
-            {eyebrowLabel} · {formatOrigin(action.origin, action.on_behalf_of)}
+          <div className={css.titleLine}>
+            <span className={css.actionPill}>{label}</span>
+            <h2 className={css.cardTitle}>{emailCtx.subject}</h2>
           </div>
-          <h2 className={css.cardTitle}>{describeAction(action)}</h2>
+          <div className={css.metaLine}>
+            {emailCtx.partyLabel && emailCtx.partyValue ? (
+              <>
+                <span className={css.partyText}>
+                  {emailCtx.partyLabel}: <strong>{emailCtx.partyValue}</strong>
+                </span>
+                <span className={css.metaDot} aria-hidden="true">·</span>
+              </>
+            ) : null}
+            {emailCtx.extraTag ? (
+              <>
+                <span>{emailCtx.extraTag}</span>
+                <span className={css.metaDot} aria-hidden="true">·</span>
+              </>
+            ) : null}
+            <span>{formatOrigin(action.origin, action.on_behalf_of)}</span>
+            <span className={css.metaDot} aria-hidden="true">·</span>
+            <time dateTime={when ?? undefined}>{formattedWhen}</time>
+          </div>
         </div>
-        <div className={css.headActions}>
-          <span className={badgeClass}>{status.label}</span>
+        <div className={css.headActions} onClick={(e) => e.stopPropagation()}>
+          <span className={badgeClass} data-testid={`outbox-status-badge-${action.id}`}>
+            {status.label}
+          </span>
           <button
             type="button"
             className={css.btn}
@@ -1104,17 +1488,23 @@ function OutboxRowCard({
             data-testid={`outbox-expand-${action.id}`}
             onClick={onToggle}
           >
-            {expanded ? 'Hide details' : 'Details & Actions'}
+            {expanded ? 'Hide details' : 'Details'}
           </button>
         </div>
       </div>
 
       <div className={css.cardBody}>
-        <p className={css.rationale}>{action.rationale}</p>
+        {status.kind === 'queued' ? (
+          <p className={css.queuedSummary} data-testid={`outbox-queued-summary-${action.id}`}>
+            {queuedSummary}
+          </p>
+        ) : action.rationale && action.rationale.trim() !== emailCtx.subject ? (
+          <p className={css.rationale}>{action.rationale}</p>
+        ) : null}
 
         {action.linked_record?.kept_summary ? (
           <p className={css.keptSummaryLine} data-testid={`outbox-summary-${action.id}`}>
-            <strong>Kept summary:</strong> {action.linked_record.kept_summary}
+            <strong>Note:</strong> {action.linked_record.kept_summary}
           </p>
         ) : null}
 
@@ -1128,41 +1518,12 @@ function OutboxRowCard({
           </div>
         ) : null}
 
-        {/* #25: Render complete external action parameters (sender, recipients, Cc, subject, body, targets) before Approve. */}
+        {/* #25: Render complete external action parameters (with hashes stripped) before Approve. */}
         {action.state === 'pending' ? (
           <div className={css.drawerSection} data-testid={`outbox-action-preview-${action.id}`}>
-            <ActionParams action={action} mailById={mailById} />
+            <ActionParams action={displayAction} mailById={mailById} />
           </div>
         ) : null}
-
-        <dl className={css.rows}>
-          <dt>{status.kind === 'waiting' ? 'Created' : 'When'}</dt>
-          <dd>{formatWhen(when)}</dd>
-
-          {status.kind !== 'waiting' ? (
-            <>
-              <dt>Outcome</dt>
-              <dd>{status.label}</dd>
-            </>
-          ) : null}
-
-          {receiptEntries.map(([label, value]) => (
-            <div key={label} style={{ display: 'contents' }}>
-              <dt>{label}</dt>
-              <dd>{value}</dd>
-            </div>
-          ))}
-
-          {status.kind === 'refused' && action.owner_note ? (
-            <>
-              <dt>Your note</dt>
-              <dd>{action.owner_note}</dd>
-            </>
-          ) : null}
-
-          <dt>Bound to</dt>
-          <dd className={css.mono}>{action.action_hash}</dd>
-        </dl>
 
         {rowError ? (
           <div role="alert" className={css.failureBox}>
@@ -1187,6 +1548,23 @@ function OutboxRowCard({
             >
               {killSwitchOn ? 'Approve (kill switch on)' : busy ? 'Approving…' : 'Approve'}
             </button>
+            {canEditProposal ? (
+              <button
+                type="button"
+                className={css.btn}
+                disabled={busy}
+                data-testid={`outbox-edit-action-${action.id}`}
+                onClick={() => {
+                  if (editingProposal) {
+                    handleCloseEditProposal()
+                  } else {
+                    setEditingProposal(true)
+                  }
+                }}
+              >
+                {editingProposal ? 'Close Edit' : 'Edit'}
+              </button>
+            ) : null}
             <button
               type="button"
               className={css.btn}
@@ -1194,17 +1572,143 @@ function OutboxRowCard({
               data-testid={`outbox-refuse-action-${action.id}`}
               onClick={() => void handleRefuseAction()}
             >
-              Refuse
+              Cancel / Refuse
             </button>
           </div>
         ) : null}
 
+        {status.kind === 'queued' ? (
+          <div className={css.headActions} data-testid={`outbox-queue-actions-${action.id}`}>
+            <p className={css.footerNote} data-testid={`outbox-queued-guidance-${action.id}`}>
+              Approved and queued for execution. Turn on the Kill Switch in Settings to pause remaining actions, or use Undo after completion.
+            </p>
+            {action.linked_record?.can_edit ? (
+              <button
+                type="button"
+                className={css.btn}
+                disabled={busy}
+                data-testid={`outbox-edit-note-${action.id}`}
+                onClick={onExpand}
+              >
+                Edit Linked Note
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {canEditProposal && editingProposal ? (
+          <form
+            className={css.drawerSection}
+            data-testid={`outbox-edit-form-${action.id}`}
+            onSubmit={(e) => void handleSaveRevisedProposal(e)}
+          >
+            <h3 className={css.drawerTitle}>Edit Proposal Before Approval</h3>
+            <label className={css.fieldLabel}>
+              <span>Reason / summary</span>
+              <input
+                type="text"
+                className={css.input}
+                aria-label="Edit proposal rationale"
+                value={rationaleDraft}
+                disabled={busy || pendingRetryOldRefusal}
+                onChange={(e) => {
+                  resetRevisionIfNotCreated()
+                  setRationaleDraft(e.target.value)
+                }}
+                placeholder="Describe why this action should run…"
+              />
+            </label>
+            {isOutgoing ? (
+              <>
+                <label className={css.fieldLabel}>
+                  <span>Subject</span>
+                  <input
+                    type="text"
+                    className={css.input}
+                    aria-label="Edit draft subject"
+                    value={subjectDraft}
+                    disabled={busy || pendingRetryOldRefusal}
+                    onChange={(e) => {
+                      resetRevisionIfNotCreated()
+                      setSubjectDraft(e.target.value)
+                    }}
+                  />
+                </label>
+                <label className={css.fieldLabel}>
+                  <span>Message</span>
+                  <textarea
+                    className={css.textarea}
+                    aria-label="Edit draft message"
+                    rows={3}
+                    value={bodyDraft}
+                    disabled={busy || pendingRetryOldRefusal}
+                    onChange={(e) => {
+                      resetRevisionIfNotCreated()
+                      setBodyDraft(e.target.value)
+                    }}
+                  />
+                </label>
+              </>
+            ) : null}
+            <div className={css.headActions}>
+              <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busy}>
+                {busy
+                  ? 'Saving…'
+                  : pendingRetryOldRefusal
+                    ? 'Retry removing old proposal'
+                    : 'Save Changes'}
+              </button>
+              <button type="button" className={css.btn} onClick={handleCloseEditProposal}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        ) : null}
+
         {expanded ? (
           <div className={css.drawer} data-testid={`outbox-drawer-${action.id}`}>
+            <div className={css.drawerSection}>
+              <h3 className={css.drawerTitle}>Action Details</h3>
+              <dl className={css.rows}>
+                <dt>Action</dt>
+                <dd>{label}</dd>
+
+                <dt>Email / Target</dt>
+                <dd>{emailCtx.subject}</dd>
+
+                {emailCtx.partyLabel && emailCtx.partyValue ? (
+                  <>
+                    <dt>{emailCtx.partyLabel}</dt>
+                    <dd>{emailCtx.partyValue}</dd>
+                  </>
+                ) : null}
+
+                <dt>Requested by</dt>
+                <dd>{formatOrigin(action.origin, action.on_behalf_of)}</dd>
+
+                <dt>{status.kind === 'waiting' ? 'Created' : 'When'}</dt>
+                <dd>{formattedWhen}</dd>
+
+                {receiptEntries.map(([rLabel, rValue]) => (
+                  <div key={rLabel} style={{ display: 'contents' }}>
+                    <dt>{rLabel}</dt>
+                    <dd>{rValue}</dd>
+                  </div>
+                ))}
+
+                {status.kind === 'refused' && action.owner_note ? (
+                  <>
+                    <dt>Your note</dt>
+                    <dd>{action.owner_note}</dd>
+                  </>
+                ) : null}
+              </dl>
+            </div>
+
             {action.linked_record ? (
               <div className={css.drawerSection}>
                 <h3 className={css.drawerTitle}>
-                  Kept Summary / Notes ({action.linked_record.title} · v{action.linked_record.seq})
+                  Linked Note ({action.linked_record.title} · v{action.linked_record.seq})
                 </h3>
                 {action.linked_record.can_edit ? (
                   <form className={css.inlineForm} onSubmit={(e) => void handleSaveSummary(e)}>
@@ -1214,7 +1718,7 @@ function OutboxRowCard({
                       aria-label="Edit kept summary"
                       value={summaryDraft}
                       onChange={(e) => setSummaryDraft(e.target.value)}
-                      placeholder="Write a concise kept summary…"
+                      placeholder="Write a concise note…"
                     />
                     <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busy}>
                       {busy ? 'Saving…' : 'Save Summary'}
@@ -1222,7 +1726,7 @@ function OutboxRowCard({
                   </form>
                 ) : (
                   <p className={css.footerNote}>
-                    Protected or erased record — summary editing is disabled.
+                    Protected or erased record — note editing is disabled.
                   </p>
                 )}
               </div>
@@ -1252,7 +1756,7 @@ function OutboxRowCard({
                 <div>
                   <button
                     type="button"
-                    className={css.btn}
+                    className={`${css.btn} ${css.undoBtn}`}
                     disabled={busy}
                     data-testid={`outbox-undo-btn-${action.id}`}
                     onClick={() => void handleProposeUndo()}
@@ -1264,14 +1768,6 @@ function OutboxRowCard({
             ) : null}
           </div>
         ) : null}
-
-        {status.kind === 'waiting' ? (
-          <p className={css.footerNote}>Waiting for your approval before anything leaves NamBox.</p>
-        ) : status.kind === 'queued' ? (
-          <p className={css.footerNote}>Approved and waiting for the outside action to finish.</p>
-        ) : (
-          <p className={css.footerNote}>Recorded in the audit log as a receipt.</p>
-        )}
       </div>
     </article>
   )

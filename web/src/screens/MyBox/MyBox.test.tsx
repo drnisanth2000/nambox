@@ -323,4 +323,70 @@ describe('MyBox (GB9)', () => {
       expect(screen.queryByRole('textbox', { name: /Edit note for Cloud Storage Pro/ })).toBeNull()
     })
   })
+
+  it('formats all LifeMap, History, and Everything dates in local 12-hour AM/PM time with zero raw UTC and renders category accents (#16)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW.toISOString()) })
+    const ids = await seedLifeMapRecords(api)
+
+    render(
+      <ApiProvider api={api}>
+        <MyBox now={() => FIXED_NOW} />
+      </ApiProvider>,
+    )
+
+    // KPI cards have distinct category accent classes and clean titles
+    const moneyKpi = await screen.findByTestId('lifemap-kpi-money')
+    const subsKpi = screen.getByTestId('lifemap-kpi-subscriptions')
+    const loopsKpi = screen.getByTestId('lifemap-kpi-open-loops')
+    const dealsKpi = screen.getByTestId('lifemap-kpi-deals')
+    expect(moneyKpi.className).toMatch(/accentMoney/)
+    expect(subsKpi.className).toMatch(/accentSubscriptions/)
+    expect(loopsKpi.className).toMatch(/accentOpenLoops/)
+    expect(dealsKpi.className).toMatch(/accentDeals/)
+
+    const formatExpected = (iso: string, includeYear = false) =>
+      new Intl.DateTimeFormat(undefined, {
+        month: 'short',
+        day: 'numeric',
+        ...(includeYear ? { year: 'numeric' } : {}),
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true,
+      }).format(new Date(iso))
+
+    // Active LifeMap due_at uses local 12h AM/PM time (no raw ISO date or UTC)
+    const loopRow = await screen.findByTestId(`lifemap-item-${ids.loopId}`)
+    expect(loopRow.textContent).toContain(`Due ${formatExpected('2026-12-20T09:00:00Z', false)}`)
+    expect(loopRow.textContent).not.toContain('2026-12-20')
+    expect(loopRow.textContent).not.toContain('UTC')
+
+    // Cross-year due_at (2027 vs FIXED_NOW 2026) retains the year so dates stay unambiguous
+    const subRows = await screen.findAllByTestId(`lifemap-item-${ids.subId}`)
+    expect(subRows[0]!.textContent).toContain('2027')
+    expect(subRows[0]!.textContent).toContain(`Due ${formatExpected('2027-01-05T09:00:00Z', true)}`)
+
+    // Complete item and verify Completed History timestamp is also local 12h AM/PM
+    fireEvent.click(within(loopRow).getByRole('button', { name: 'Mark Complete' }))
+    const historySection = screen.getByTestId('lifemap-history-section')
+    const historyItem = await within(historySection).findByTestId(`history-item-${ids.loopId}`)
+    expect(historyItem.textContent).toContain(`Completed ${formatExpected(FIXED_NOW.toISOString(), false)}`)
+    expect(historyItem.textContent).not.toContain('2026-12-23')
+    expect(historyItem.textContent).not.toContain('UTC')
+
+    // Everything tab renders humanized record_kind labels (Open Loop, UPI, Subscription, Deal) and local 12h AM/PM timestamps
+    const tablist = screen.getByRole('tablist', { name: 'MyBox tabs' })
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Everything/ }))
+    const everythingLoopRow = await screen.findByTestId(`mybox-record-${ids.loopId}`)
+    expect(everythingLoopRow.textContent).toContain('Open Loop')
+    expect(everythingLoopRow.textContent).toContain(formatExpected(FIXED_NOW.toISOString(), false))
+    expect(everythingLoopRow.textContent).not.toContain('UTC')
+
+    const everythingUpiRow = screen.getByTestId(`mybox-record-${ids.upiId}`)
+    expect(everythingUpiRow.textContent).toContain('UPI')
+    const everythingSubRow = screen.getByTestId(`mybox-record-${ids.subId}`)
+    expect(everythingSubRow.textContent).toContain('Subscription')
+    const everythingDealRow = screen.getByTestId(`mybox-record-${ids.dealId}`)
+    expect(everythingDealRow.textContent).toContain('Deal')
+  })
 })
+

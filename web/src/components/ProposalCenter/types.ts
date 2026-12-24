@@ -48,6 +48,12 @@ export interface ProposalDraftState {
   attachmentRenames: Record<string, string>
   filingTarget: FilingTarget
   filingFolder: string
+  filingFileName?: string | null
+  filingPasswordProtected?: boolean
+  filingFyFolder?: string | null
+  filingCategory?: string
+  filingPermanent?: boolean
+  filingWorkspace?: string
   workspaces: string[]
   department: string
   gmailLabels: string[]

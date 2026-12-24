@@ -23,6 +23,7 @@ export interface EmailTabProps {
   /** Verified send-as identities. When omitted, EmailTab loads them from `/api/v1/workflows/send-as` (failing closed to `[]`). */
   sendAsIdentities?: readonly VerifiedSendAsIdentity[]
   onPropose?: (payload: ComposeEmailPayload, idempotencyKey?: string) => Promise<ComposeEmailResponse>
+  onNavigateSettings?: () => void
 }
 
 function parseAddressList(raw: string): string[] {
@@ -47,6 +48,7 @@ export function EmailTab({
   initialSubject = '',
   sendAsIdentities,
   onPropose,
+  onNavigateSettings,
 }: EmailTabProps) {
   const [loadedIdentities, setLoadedIdentities] = useState<readonly VerifiedSendAsIdentity[]>([])
   const [loadingSendAs, setLoadingSendAs] = useState<boolean>(sendAsIdentities === undefined)
@@ -234,7 +236,11 @@ export function EmailTab({
           <span>
             No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses before proposing outgoing mail.{' '}
           </span>
-          <Link to="/settings" data-testid="email-tab-configure-send-as">
+          <Link
+            to="/settings"
+            data-testid="email-tab-configure-send-as"
+            onClick={() => onNavigateSettings?.()}
+          >
             Configure Send-As in Settings →
           </Link>
         </div>
@@ -392,7 +398,11 @@ export function EmailTab({
           {/send-as/i.test(error) ? (
             <>
               {' '}
-              <Link to="/settings" data-testid="email-tab-error-configure-send-as">
+              <Link
+                to="/settings"
+                data-testid="email-tab-error-configure-send-as"
+                onClick={() => onNavigateSettings?.()}
+              >
                 Configure Send-As in Settings →
               </Link>
             </>

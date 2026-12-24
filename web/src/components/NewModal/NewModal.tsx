@@ -135,10 +135,18 @@ export function NewModal({
         <div className="nb-new-modal__body">
           {/* Keep both tabs mounted while hidden so switching tabs preserves unsent drafts. */}
           <div role="tabpanel" hidden={activeTab !== 'email'}>
-            <EmailTab {...emailProps} />
+            <EmailTab
+              {...emailProps}
+              onNavigateSettings={emailProps?.onNavigateSettings ?? onClose}
+            />
           </div>
           <div role="tabpanel" hidden={activeTab !== 'capture'}>
-            {captureSlot ?? <CaptureTab {...captureProps} />}
+            {captureSlot ?? (
+              <CaptureTab
+                {...captureProps}
+                onNavigateSettings={captureProps?.onNavigateSettings ?? onClose}
+              />
+            )}
           </div>
         </div>
       </div>

@@ -188,8 +188,11 @@ describe('GB8 NewModal + EmailTab + UpiNotePrompt + ReadDigestCard + OpenLoopPil
     fireEvent.click(screen.getByTestId('new-modal-tab-email'))
     expect((screen.getByLabelText('Subject') as HTMLInputElement).value).toBe('Unsent draft subject')
 
-    fireEvent.keyDown(screen.getByTestId('new-modal'), { key: 'Escape' })
+    fireEvent.click(settingsLink)
     expect(onClose).toHaveBeenCalledTimes(1)
+
+    fireEvent.keyDown(screen.getByTestId('new-modal'), { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(2)
 
     cleanup()
     render(

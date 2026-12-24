@@ -18,6 +18,7 @@ export interface CaptureTabProps {
   workspaces?: readonly CaptureWorkspaceOption[]
   onCapture?: (payload: CapturePayload, idempotencyKey?: string) => Promise<CaptureReceipt>
   onCaptured?: (receipt: CaptureReceipt) => void
+  onNavigateSettings?: () => void
 }
 
 function makeCaptureIntentKey(): string {
@@ -32,6 +33,7 @@ export function CaptureTab({
   workspaces = ['Personal', 'Company', 'Clinic'],
   onCapture,
   onCaptured,
+  onNavigateSettings,
 }: CaptureTabProps) {
   const normalizedWorkspaces = workspaces.map((ws) =>
     typeof ws === 'string' ? { key: ws, label: ws } : { key: ws.key, label: ws.label },
@@ -233,6 +235,7 @@ export function CaptureTab({
           to="/settings"
           className="nb-capture-settings-link"
           data-testid="capture-shortcut-settings-link"
+          onClick={() => onNavigateSettings?.()}
         >
           Set up iPhone Shortcut in Settings
         </Link>

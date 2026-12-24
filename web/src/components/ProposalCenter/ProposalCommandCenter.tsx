@@ -2,7 +2,7 @@
 // Strictly zero AI calls in the approval/commit path.
 // Zero Gmail "delete attachment" actions (per-attachment "Don't save" pill only).
 // Single-item explicit confirmation modal for "Delete forever…"; never batched or default.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FacetOption, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
 import { Link } from '../../app/router'
@@ -34,6 +34,8 @@ export interface ProposalCommandCenterProps {
   similarMails?: SimilarMailRef[]
   engineProposals?: readonly EngineProposalOption[]
   isPatientClassified?: boolean
+  /** True when the record is held or un-decrypted PHI — masks metadata and suppresses attachments/FilingPicker. */
+  masked?: boolean
   trustedSender?: boolean
   onTogglePatient?: (classified: boolean) => void | Promise<void>
   onIgnoreAndBin: (mail: RecordView) => void | Promise<void>
@@ -218,6 +220,7 @@ export function ProposalCommandCenter({
   similarMails = [],
   engineProposals,
   isPatientClassified = false,
+  masked = false,
   trustedSender = false,
   onTogglePatient,
   onIgnoreAndBin,
@@ -230,7 +233,7 @@ export function ProposalCommandCenter({
   onRetryFailedStep,
   commitTrigger = 0,
 }: ProposalCommandCenterProps) {
-  const attachments = useMemo(() => extractAttachments(mail), [mail])
+  const attachments = useMemo(() => (masked ? [] : extractAttachments(mail)), [mail, masked])
   const resolvedEngines = useMemo(() => resolveEngineProposals(engineProposals), [engineProposals])
   const [draft, setDraft] = useState<ProposalDraftState>(() => initialDraftFor(mail, isPatientClassified))
   const [selectedEngine, setSelectedEngine] = useState<ProposalEngineKey | null>(null)
@@ -244,6 +247,8 @@ export function ProposalCommandCenter({
 
   // CR #26: remember pre-Ignore disposition so leaving Ignore restores it cleanly.
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
+  // Major #5: track engine-applied tags so switching engines replaces cleanly without accumulating stale tags.
+  const lastEngineTagsRef = useRef<string[]>([])
   // Critical #4: track last handled trigger so remounting with commitTrigger > 0 never auto-approves.
   const lastHandledTrigger = useRef(commitTrigger)
   // Major #7: track active mail ID so stale async AI revisions never overwrite another mail's draft.
@@ -254,6 +259,7 @@ export function ProposalCommandCenter({
     const nextDraft = initialDraftFor(mail, isPatientClassified)
     setDraft(nextDraft)
     preIgnoreDispositionRef.current = nextDraft.disposition
+    lastEngineTagsRef.current = []
     setSelectedEngine(null)
     setEngineNotice(null)
     setMenuOpen(false)
@@ -264,32 +270,65 @@ export function ProposalCommandCenter({
 
   function applyEngineProposal(opt: EngineProposalOption) {
     if (opt.status !== 'ready') return
+    const prevEngineTags = lastEngineTagsRef.current
+    lastEngineTagsRef.current = [...opt.tags]
     setSelectedEngine(opt.engine)
     setDraft((prev) => {
-      const nextDisposition = opt.disposition ?? prev.disposition
-      if (nextDisposition !== 'bin' && prev.retention === 'ignore') {
-        preIgnoreDispositionRef.current = nextDisposition
+      const manualTags = prev.tags.filter((t) => !prevEngineTags.includes(t))
+      const nextTags = Array.from(new Set([...manualTags, ...opt.tags]))
+      if (opt.disposition && prev.retention === 'ignore') {
+        // CWE-212: Preserve Ignore mode's Bin lock; store engine disposition for when leaving Ignore.
+        preIgnoreDispositionRef.current = opt.disposition
       }
+      const nextDisposition = prev.retention === 'ignore'
+        ? 'bin'
+        : (opt.disposition ?? prev.disposition)
       return {
         ...prev,
-        ...(opt.workspaces.length > 0 ? { workspaces: [...opt.workspaces] } : {}),
-        ...(opt.tags.length > 0 ? { tags: Array.from(new Set([...prev.tags, ...opt.tags])) } : {}),
-        ...(opt.disposition ? { disposition: opt.disposition } : {}),
+        workspaces: opt.workspaces.length > 0 ? [...opt.workspaces] : prev.workspaces,
+        tags: nextTags,
+        disposition: nextDisposition,
       }
     })
     setEngineNotice(`Loaded ${opt.label} proposal into draft — review and click Do it! to approve.`)
   }
 
-  function handleFilingPickerPropose(filingDraft: FilingProposalDraft) {
-    setDraft((prev) => ({
-      ...prev,
-      filingTarget: filingDraft.target,
-      filingFolder: filingDraft.folder,
-      ...(filingDraft.workspace && !prev.workspaces.includes(filingDraft.workspace)
-        ? { workspaces: [filingDraft.workspace, ...prev.workspaces] }
-        : {}),
-    }))
-  }
+  const validTagKeys = useMemo(() => new Set(tagOptions.map((t) => t.key)), [tagOptions])
+
+  const handleFilingPickerChange = useCallback((filingDraft: FilingProposalDraft) => {
+    setDraft((prev) => {
+      const nextWorkspaces = filingDraft.workspace
+        && validTagKeys.has(filingDraft.workspace)
+        && !prev.workspaces.includes(filingDraft.workspace)
+        ? [filingDraft.workspace, ...prev.workspaces]
+        : prev.workspaces
+      if (
+        prev.filingTarget === filingDraft.target
+        && prev.filingFolder === filingDraft.folder
+        && prev.filingFileName === filingDraft.file_name
+        && prev.filingPasswordProtected === filingDraft.password_protected
+        && prev.filingFyFolder === filingDraft.fy_folder
+        && prev.filingCategory === filingDraft.category
+        && prev.filingPermanent === filingDraft.permanent
+        && prev.filingWorkspace === filingDraft.workspace
+        && nextWorkspaces === prev.workspaces
+      ) {
+        return prev
+      }
+      return {
+        ...prev,
+        filingTarget: filingDraft.target,
+        filingFolder: filingDraft.folder,
+        filingFileName: filingDraft.file_name,
+        filingPasswordProtected: filingDraft.password_protected,
+        filingFyFolder: filingDraft.fy_folder,
+        filingCategory: filingDraft.category,
+        filingPermanent: filingDraft.permanent,
+        filingWorkspace: filingDraft.workspace,
+        workspaces: nextWorkspaces,
+      }
+    })
+  }, [validTagKeys])
 
   useEffect(() => {
     setDraft((prev) => {
@@ -314,14 +353,16 @@ export function ProposalCommandCenter({
     }
   }, [commitTrigger])
 
-  const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : ''
-  const title = typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)'
+  const sender = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
+  const title = masked
+    ? (isPatientClassified ? 'Patient / Classified (encrypted)' : 'Held: possible patient mail')
+    : (typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)')
   const hasQuarantined = attachments.some((a) => a.quarantined)
   // CR #33: show filing target box whenever either Save or Rename is active on a non-quarantined attachment.
-  const hasSavedAttachment = attachments.some(
+  const hasSavedAttachment = !masked && attachments.some(
     (a) => !a.quarantined && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
   )
-  const hasPasswordPdf = attachments.some((a) => a.passwordProtected)
+  const hasPasswordPdf = !masked && attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
   const showTrustedWarning = trustedSender && (draft.disposition === 'bin' || draft.disposition === 'spam')
   const hazelPreview = buildHazelRulePreview(sender, draft)
@@ -531,7 +572,11 @@ export function ProposalCommandCenter({
             <div className={css.step} data-testid="pipeline-step-2">
               <span className={css.stepNumber} aria-hidden="true">2</span>
               <div className={css.stepTitle}>Files &amp; Data</div>
-              {attachments.length === 0 ? (
+              {masked ? (
+                <div className={css.attMeta} data-testid="masked-attachments-notice">
+                  Attachments hidden until decrypted or released.
+                </div>
+              ) : attachments.length === 0 ? (
                 <div className={css.attMeta}>No attachments detected.</div>
               ) : (
                 <div className={css.attList}>
@@ -606,13 +651,18 @@ export function ProposalCommandCenter({
                   <div className={css.filingPickerHost}>
                     <FilingPicker
                       key={mail.id}
+                      workspaces={tagOptions.map((t) => t.key)}
                       initialTarget={draft.filingTarget}
-                      initialWorkspace={draft.workspaces[0] || 'Personal'}
+                      initialWorkspace={draft.workspaces[0] || tagOptions[0]?.key || 'Personal'}
                       initialCategory="Invoices & Receipts"
                       initialDocumentDate={extractDocumentDateIso(mail)}
                       initialEntity={deriveFilingEntity(mail)}
                       initialDocType={attachments.some((a) => !a.quarantined && a.isPdf) ? 'Statement' : 'Document'}
-                      onPropose={handleFilingPickerPropose}
+                      initialPasswordProtected={hasPasswordPdf}
+                      submitLabel="Apply to filing draft"
+                      submitStatusMessage="Filing destination applied to draft — click Do it! to propose & approve."
+                      onChange={handleFilingPickerChange}
+                      onPropose={handleFilingPickerChange}
                     />
                   </div>
                 </div>

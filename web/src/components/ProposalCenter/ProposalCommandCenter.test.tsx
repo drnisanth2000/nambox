@@ -431,4 +431,73 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(link.textContent).toContain('Configure Send-As in Settings')
     expect(link.getAttribute('href')).toBe('/settings')
   })
+
+  it('suppresses attachments, FilingPicker, and raw title/sender when masked=true (Critical #1)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail({ title: 'Secret Patient Chart', sender: 'clinic-lab@example.test' })}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified
+        masked
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('masked-attachments-notice')).toBeTruthy()
+    expect(screen.queryByTestId('filing-target-box')).toBeNull()
+    expect(screen.queryByTestId('pipeline-att-2026-11-01 CoastalBank Statement.pdf')).toBeNull()
+    expect(screen.getByTestId('hazel-rule-preview').textContent).not.toContain('clinic-lab@example.test')
+    expect(document.body.textContent).not.toContain('Secret Patient Chart')
+  })
+
+  it('replaces engine tags cleanly when switching engines and preserves Ignore mode Bin lock (Major #5)', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'Generative AI',
+            status: 'ready',
+            workspaces: ['Clinic'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+          },
+          {
+            engine: 'rules',
+            label: 'Plain Code / Rules',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Receipts'],
+            disposition: 'archive',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const strip = screen.getByTestId('three-engine-selector')
+    const tagsGroup = screen.getByRole('group', { name: 'Tags' })
+
+    // Select Generative AI -> Invoices pressed
+    fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('false')
+
+    // Switch to Plain Code / Rules -> Invoices cleared, Receipts pressed (no accumulation)
+    fireEvent.click(within(strip).getByTestId('engine-proposal-rules'))
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('false')
+    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('true')
+
+    // Enable Ignore mode -> locks disposition to Bin even when clicking AI engine (disposition: keep)
+    fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
+    fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
+    expect(screen.getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('false')
+  })
 })

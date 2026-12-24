@@ -58,11 +58,20 @@ export async function loadMail(api: NamBoxApi): Promise<RecordView[]> {
   return rows
 }
 
-/** Loads untriaged Quick Capture notes (`kind: 'note'`, `record_kind === 'capture'`) for Inbox triage (V2-37). */
+/** Loads all pages of untriaged Quick Capture notes (`kind: 'note'`, `record_kind === 'capture'`) for Inbox triage (V2-37, Major #7). */
 export async function loadCapturedNotes(api: NamBoxApi): Promise<RecordView[]> {
   try {
-    const result = await api.queryRecords({ kinds: ['note'], limit: 50, cursor: null })
-    return result.rows.filter(
+    const rows: RecordView[] = []
+    const seen = new Set<string>()
+    let cursor: string | null = null
+    do {
+      const result = await api.queryRecords({ kinds: ['note'], limit: 100, cursor })
+      rows.push(...result.rows)
+      cursor = result.next_cursor
+      if (cursor !== null && seen.has(cursor)) throw new Error('The capture list repeated a page')
+      if (cursor !== null) seen.add(cursor)
+    } while (cursor)
+    return rows.filter(
       (r) =>
         !r.current.trashed
         && r.current.fields.record_kind === 'capture'
@@ -91,6 +100,11 @@ function isCaptureRecord(r: RecordView): boolean {
   return r.kind === 'note' && r.current.fields.record_kind === 'capture'
 }
 
+function isHeldRecord(r: RecordView): boolean {
+  const f = r.current.fields
+  return (typeof f.held === 'string' && f.held.trim().length > 0) || f.sensitivity === 'vault'
+}
+
 function isActionedRecord(r: RecordView): boolean {
   if (r.current.trashed) return true
   const state = text(r.current.fields.inbox_state).trim().toLowerCase()
@@ -107,21 +121,56 @@ function bodySnippetOf(body: string): string {
   return clean.length > 120 ? `${clean.slice(0, 120)}…` : clean
 }
 
-const WORKSPACE_PILL_FALLBACKS: Readonly<Record<string, { bg: string; fg: string }>> = {
-  personal: { bg: '#ede9fe', fg: '#5b21b6' },
-  company: { bg: '#dcfce7', fg: '#166534' },
-  clinic: { bg: '#fce7f3', fg: '#9d174d' },
-  college: { bg: '#ffedd5', fg: '#9a3412' },
-  practice: { bg: '#e0e7ff', fg: '#3730a3' },
-  family: { bg: '#ccfbf1', fg: '#115e59' },
+function resolveSafeDisplay(
+  r: RecordView,
+  isPhi: boolean,
+  ownerDecrypted: OwnerDecryptedContent | undefined,
+): { title: string; sender: string; body: string; masked: boolean } {
+  if (isHeldRecord(r)) {
+    return {
+      title: 'Held: possible patient mail',
+      sender: '',
+      body: '',
+      masked: true,
+    }
+  }
+  if (isPhi && !ownerDecrypted) {
+    return {
+      title: 'Patient / Classified (encrypted)',
+      sender: 'Patient / Classified (encrypted)',
+      body: 'Patient / Classified (encrypted)',
+      masked: true,
+    }
+  }
+  const isCapture = isCaptureRecord(r)
+  const capSource = text(r.current.fields.source_channel) === 'iphone_shortcut'
+    ? 'iPhone Shortcut'
+    : 'Quick Capture'
+  return {
+    title: ownerDecrypted?.subject || text(r.current.fields.title) || (isCapture ? 'Quick Capture' : '(no subject)'),
+    sender: isCapture
+      ? capSource
+      : (ownerDecrypted?.sender || text(r.current.fields.sender) || 'Unknown sender'),
+    body: ownerDecrypted?.body ?? r.current.body,
+    masked: false,
+  }
+}
+
+const WORKSPACE_PILL_TINTS: Readonly<Record<string, string>> = {
+  personal: '#7c3aed',
+  company: '#16a34a',
+  clinic: '#db2777',
+  college: '#ea580c',
+  practice: '#4f46e5',
+  family: '#0d9488',
 }
 
 function workspacePillStyle(key: string): CSSProperties {
   const slug = key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'default'
-  const fallback = WORKSPACE_PILL_FALLBACKS[slug] ?? { bg: '#f1f5f9', fg: '#334155' }
+  const tint = WORKSPACE_PILL_TINTS[slug] ?? 'var(--accent)'
   return {
-    background: `var(--pill-ws-${slug}-bg, ${fallback.bg})`,
-    color: `var(--pill-ws-${slug}-fg, ${fallback.fg})`,
+    background: `var(--pill-ws-${slug}-bg, color-mix(in srgb, ${tint} 16%, var(--surface, transparent)))`,
+    color: `var(--pill-ws-${slug}-fg, var(--text))`,
   }
 }
 
@@ -170,7 +219,15 @@ function buildEngineProposalsForRecord(
   record: RecordView,
   suggestions: readonly Proposal[],
   rules: readonly Rule[],
+  masked: boolean,
 ): EngineProposalOption[] {
+  if (masked) {
+    return [
+      { engine: 'ai', label: 'Generative AI', status: 'not_run', workspaces: [], tags: [], disposition: null },
+      { engine: 'ml', label: 'Decision Model / Local ML', status: 'not_run', workspaces: [], tags: [], disposition: null },
+      { engine: 'rules', label: 'Plain Code / Rules', status: 'not_run', workspaces: [], tags: [], disposition: null },
+    ]
+  }
   const fields = record.current.fields
 
   // 1. Generative AI
@@ -369,6 +426,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
 
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [syncError, setSyncError] = useState<string | null>(null)
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null)
   const mobileDrawerCloseRef = useRef<HTMLButtonElement | null>(null)
   const lastRowTriggerRef = useRef<HTMLElement | null>(null)
 
@@ -448,14 +506,34 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     lastRowTriggerRef.current?.focus?.()
   }, [])
 
-  // Manage focus and Escape key for mobile bottom-sheet Action drawer
+  // Manage focus trap and Escape key for mobile bottom-sheet Action drawer (Major #6)
   useEffect(() => {
     if (!mobileDrawerOpen) return
     mobileDrawerCloseRef.current?.focus()
+    const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
     const onKeyDown = (e: KeyboardEvent) => {
+      // Do not close the drawer if a nested modal (e.g. Delete forever or Declassify confirm) is open above it.
+      if (document.querySelectorAll('[role="dialog"]').length > 1) return
       if (e.key === 'Escape') {
         e.preventDefault()
         closeMobileDrawer()
+        return
+      }
+      if (e.key === 'Tab') {
+        const container = mobileDrawerRef.current
+        if (!container) return
+        const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE))
+          .filter((el) => !el.closest('[hidden]'))
+        if (focusables.length === 0) return
+        const first = focusables[0]!
+        const last = focusables[focusables.length - 1]!
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault()
+          last.focus()
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -606,6 +684,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           }
           return next
         })
+        setSyncNotice(null)
         setSyncError(err instanceof Error && err.message ? err.message : 'Action failed after undo window.')
       })
   }, [])
@@ -667,6 +746,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     window.clearInterval(active.tickId)
     pendingUndoRef.current = null
     setPendingUndo(null)
+    setSyncNotice(null)
     setHiddenMailIds((prev) => {
       const next = new Set(prev)
       for (const id of active.mailIds) next.delete(id)
@@ -704,16 +784,36 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
   }, [api])
 
-  // CR #48 + Re-review Major #2: Send erase_content: true ONLY for Ignore & Bin (never when retaining mail).
+  // CR #48 + Re-review Major #2 + Major #7: Send erase_content: true ONLY for Ignore & Bin; guard Quick Captures to use editRecord.
   const handleIgnoreAndBin = useCallback((
     target: RecordView,
     opts?: { afterCommit?: () => Promise<void>; eraseContent?: boolean },
   ) => {
     const eraseContent = opts?.eraseContent ?? true
-    const decrypted = ownerDecryptedViews[target.id]
-    const title = decrypted?.subject || text(target.current.fields.title) || '(no subject)'
+    const isPhi = isMailPatientClassified(target, patientOverrides)
+    const safe = resolveSafeDisplay(target, isPhi, ownerDecryptedViews[target.id])
+    const title = safe.title
     submitNonceRef.current += 1
     const nonce = submitNonceRef.current
+    if (isCaptureRecord(target)) {
+      const capKey = boundedKey('cap-bin', [target.id, target.current.content_hash], nonce)
+      scheduleUndoableAction(
+        [target.id],
+        `Moved "${title}" to Bin`,
+        async () => {
+          await api.editRecord(
+            target.id,
+            target.current.id,
+            target.current.content_hash,
+            { set: { inbox_state: 'triaged' }, trashed: true },
+            capKey,
+          )
+          if (mountedRef.current) setSyncNotice('Bin queued (approved)')
+          captures.reload()
+        },
+      )
+      return
+    }
     const key = boundedKey(eraseContent ? 'gb4-ignore-bin' : 'gb4-bin', [target.id, target.current.content_hash], nonce)
     scheduleUndoableAction(
       [target.id],
@@ -732,16 +832,37 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         )
         await api.approveAction(created.id, created.action_hash, `${key}-ok`)
         if (opts?.afterCommit) await opts.afterCommit()
+        if (mountedRef.current) setSyncNotice('Bin queued (approved)')
         mail.reload()
       },
     )
-  }, [api, mail, ownerDecryptedViews, scheduleUndoableAction])
+  }, [api, captures, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
 
   const handleQuickArchive = useCallback((target: RecordView, afterCommit?: () => Promise<void>) => {
-    const decrypted = ownerDecryptedViews[target.id]
-    const title = decrypted?.subject || text(target.current.fields.title) || '(no subject)'
+    const isPhi = isMailPatientClassified(target, patientOverrides)
+    const safe = resolveSafeDisplay(target, isPhi, ownerDecryptedViews[target.id])
+    const title = safe.title
     submitNonceRef.current += 1
     const nonce = submitNonceRef.current
+    if (isCaptureRecord(target)) {
+      const capKey = boundedKey('cap-archive', [target.id, target.current.content_hash], nonce)
+      scheduleUndoableAction(
+        [target.id],
+        `Archived "${title}"`,
+        async () => {
+          await api.editRecord(
+            target.id,
+            target.current.id,
+            target.current.content_hash,
+            { set: { inbox_state: 'triaged' } },
+            capKey,
+          )
+          if (mountedRef.current) setSyncNotice('Saved to MyBox')
+          captures.reload()
+        },
+      )
+      return
+    }
     const key = boundedKey('gb4-archive', [target.id, target.current.content_hash], nonce)
     scheduleUndoableAction(
       [target.id],
@@ -756,10 +877,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         )
         await api.approveAction(created.id, created.action_hash, `${key}-ok`)
         if (afterCommit) await afterCommit()
+        if (mountedRef.current) setSyncNotice('Archive queued (approved)')
         mail.reload()
       },
     )
-  }, [api, mail, ownerDecryptedViews, scheduleUndoableAction])
+  }, [api, captures, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
 
   // Full 1->5 commit pipeline with retryStep support for targeted retry (CR #53, Qodo #19, CR re-review #5–#8).
   const runCommitPipeline = useCallback(async (
@@ -830,10 +952,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
 
     const isPhi = isMailPatientClassified(target, patientOverrides)
+    const isMaskedTarget = isHeldRecord(target) || (isPhi && !ownerDecryptedViews[target.id])
     const retryStep = opts?.retryStep ?? null
     const startFrom = retryStep?.stepKey ?? null
     let skipping = startFrom !== null
     let queuedOutbox = false
+    let wroteServer = false
 
     const shouldRun = (stepKey: string): boolean => {
       if (!skipping) return true
@@ -851,8 +975,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       return boundedKey(prefix, parts, nonce)
     }
 
-    // Step 2: Saved or Renamed non-quarantined PDF attachments -> approval-gated pdf.file proposals
-    if (draft.retention !== 'ignore') {
+    // Step 2: Saved or Renamed non-quarantined attachments -> approval-gated pdf.file proposals
+    // Critical #1: Never run pdf.file on held or un-decrypted PHI records.
+    if (draft.retention !== 'ignore' && !isMaskedTarget) {
       const attachments = extractAttachments(target)
       for (const att of attachments) {
         if (att.quarantined) continue
@@ -873,10 +998,13 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           })
           return
         }
-        // CR #50: password_protected=false MUST send full file_name; password_protected=true MUST send null.
-        const resolvedName = att.passwordProtected
+        // CR #50 + Major #2: password_protected=false sends file_name; password_protected=true MUST send null.
+        const passwordProtected = Boolean(att.passwordProtected || draft.filingPasswordProtected)
+        const resolvedName = passwordProtected
           ? null
-          : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '') || att.name
+          : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '')
+            || (draft.filingFileName?.trim() || '')
+            || att.name
         const fileKey = keyForStep(stepKey, 'gb4-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'])
         try {
           const created = await api.createActionProposal(
@@ -888,15 +1016,20 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               folder: draft.filingFolder,
               naming: 'iso_date_content',
               file_name: resolvedName,
-              password_protected: Boolean(att.passwordProtected),
+              password_protected: passwordProtected,
               target: draft.filingTarget,
-              workspace: draft.workspaces[0] || 'Personal',
+              workspace: draft.filingWorkspace || draft.workspaces[0] || tagOptions[0]?.key || 'Personal',
+              ...(draft.filingFyFolder ? { fy_folder: draft.filingFyFolder } : {}),
+              ...(draft.filingCategory ? { category: draft.filingCategory } : {}),
+              ...(draft.filingPermanent !== undefined ? { permanent: draft.filingPermanent } : {}),
             },
             `File attachment ${att.name} to ${draft.filingFolder}`,
             target.id,
             fileKey,
           )
           await api.approveAction(created.id, created.action_hash, `${fileKey}-ok`)
+          queuedOutbox = true
+          wroteServer = true
         } catch (err) {
           setFailedStep({
             mailId: target.id,
@@ -1125,6 +1258,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           draftKey,
         )
         queuedOutbox = true
+        wroteServer = true
       } catch (err) {
         setFailedStep({
           mailId: target.id,
@@ -1141,7 +1275,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
 
     // Step 5A: Gmail disposition + CR #36 learned rule inside delayed commit callback
     // CWE-212: Ignore mode promises zero body retained, so enforce Bin disposition when retention === 'ignore'.
-    const senderAddr = ownerDecryptedViews[target.id]?.sender || text(target.current.fields.sender)
+    const senderAddr = isMaskedTarget
+      ? ''
+      : (ownerDecryptedViews[target.id]?.sender || text(target.current.fields.sender))
     const effectiveDisposition = draft.retention === 'ignore'
       ? 'bin'
       : (draft.disposition === 'keep' && draft.removeInbox ? 'archive' : draft.disposition)
@@ -1160,41 +1296,39 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       ? () => upsertLearnedRule(senderAddr, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
       : undefined
 
-    const hadPdfStep = draft.retention !== 'ignore' && extractAttachments(target).some(
-      (att) => !att.quarantined && (draft.attachmentActions[att.id] === 'save' || draft.attachmentActions[att.id] === 'rename'),
-    )
-
     if (effectiveDisposition === 'bin') {
+      // Major #3: Do NOT claim "Moved to Bin" before approveAction resolves; Undo toast covers the 5s window.
       handleIgnoreAndBin(target, {
         ...(learnAfter ? { afterCommit: learnAfter } : {}),
         eraseContent: draft.retention === 'ignore',
       })
-      setSyncNotice('Moved to Bin')
       advanceAfterAction()
     } else if (effectiveDisposition === 'archive') {
+      // Major #3: Do NOT claim "Moved to Archive" before approveAction resolves; Undo toast covers the 5s window.
       handleQuickArchive(target, learnAfter)
-      setSyncNotice('Moved to Archive')
       advanceAfterAction()
     } else {
-      // Optimistically remove actioned email from Inbox; revert if learned rule save fails.
-      setActionedIds((prev) => new Set(prev).add(target.id))
-      advanceAfterAction()
+      // Major #3: Await learnAfter() before advancing selection or claiming success; keep mail selected on failure.
       if (learnAfter) {
         try {
           await learnAfter()
+          wroteServer = true
         } catch (err) {
-          setActionedIds((prev) => {
-            const next = new Set(prev)
-            next.delete(target.id)
-            return next
-          })
           setSyncError(err instanceof Error ? err.message : 'Failed to save learned rule.')
           return
         }
       }
-      setSyncNotice(queuedOutbox || hadPdfStep ? 'Queued in Outbox' : 'Saved to MyBox')
+      setActionedIds((prev) => new Set(prev).add(target.id))
+      advanceAfterAction()
+      setSyncNotice(
+        queuedOutbox
+          ? 'Queued in Outbox'
+          : (wroteServer || tagsChanged || Boolean(draft.internalRemark.trim()))
+            ? 'Saved to MyBox'
+            : 'Kept in Inbox',
+      )
     }
-  }, [api, captures, handleIgnoreAndBin, handleQuickArchive, isCompactViewport, ownerDecryptedViews, patientOverrides, shown, upsertLearnedRule])
+  }, [api, captures, handleIgnoreAndBin, handleQuickArchive, isCompactViewport, ownerDecryptedViews, patientOverrides, shown, tagOptions, upsertLearnedRule])
 
   const handleCommitPipeline = useCallback(
     (target: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) =>
@@ -1503,9 +1637,27 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     [current, proposals.data],
   )
 
+  const currentSafeDisplay = useMemo(
+    () => (current
+      ? resolveSafeDisplay(
+          current,
+          isMailPatientClassified(current, patientOverrides),
+          ownerDecryptedViews[current.id],
+        )
+      : null),
+    [current, patientOverrides, ownerDecryptedViews],
+  )
+
   const currentEngineProposals = useMemo(
-    () => (current ? buildEngineProposalsForRecord(current, currentSuggestions, rulesData.data ?? []) : []),
-    [current, currentSuggestions, rulesData.data],
+    () => (current
+      ? buildEngineProposalsForRecord(
+          current,
+          currentSuggestions,
+          rulesData.data ?? [],
+          Boolean(currentSafeDisplay?.masked),
+        )
+      : []),
+    [current, currentSuggestions, rulesData.data, currentSafeDisplay],
   )
 
   const openBudgetQuestions = budgets?.questions ?? []
@@ -1629,23 +1781,19 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           <ul className={css.list} aria-label="Mail">
             {pageItems.map((m) => {
               const isCapture = isCaptureRecord(m)
+              const isPhi = isMailPatientClassified(m, patientOverrides)
               const decrypted = ownerDecryptedViews[m.id]
-              const title = decrypted?.subject || text(m.current.fields.title) || (isCapture ? 'Quick Capture' : '(no subject)')
-              const capSource = text(m.current.fields.source_channel) === 'iphone_shortcut'
-                ? 'iPhone Shortcut'
-                : 'Quick Capture'
-              const senderDisplay = isCapture
-                ? capSource
-                : (decrypted?.sender || text(m.current.fields.sender) || 'Unknown sender')
-              const bodyText = decrypted?.body ?? m.current.body
-              const snippet = bodyText && bodyText.trim() !== title.trim() ? bodySnippetOf(bodyText) : ''
-              const capUrl = isCapture ? text(m.current.fields.url) : ''
+              const safe = resolveSafeDisplay(m, isPhi, decrypted)
+              const title = safe.title
+              const senderDisplay = safe.sender
+              const bodyText = safe.body
+              const snippet = !safe.masked && bodyText && bodyText.trim() !== title.trim() ? bodySnippetOf(bodyText) : ''
+              const capUrl = !safe.masked && isCapture ? text(m.current.fields.url) : ''
               const isSelected = m.id === current?.id
               const isExpanded = !isCompactViewport && expandedId === m.id
-              const isPhi = isMailPatientClassified(m, patientOverrides)
-              const attachments = extractAttachments(m)
-              const hasAttachments = attachments.length > 0 || m.current.fields.has_pdf === true
-              const hasQuarantined = attachments.some((a) => a.quarantined)
+              const attachments = safe.masked ? [] : extractAttachments(m)
+              const hasAttachments = !safe.masked && (attachments.length > 0 || m.current.fields.has_pdf === true)
+              const hasQuarantined = !safe.masked && attachments.some((a) => a.quarantined)
               const rowTime = formatLocalTime(recordTimestampIso(m))
 
               return (
@@ -1840,6 +1988,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
+                masked={Boolean(currentSafeDisplay?.masked)}
                 onTogglePatient={(next) => handleTogglePatient(current, next)}
                 onCollapse={() => setPanelCollapsed(true)}
                 onIgnoreAndBin={handleIgnoreAndBin}
@@ -1870,6 +2019,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           }}
         >
           <div
+            ref={mobileDrawerRef}
             className={css.mobileDrawerSheet}
             role="dialog"
             aria-modal="true"
@@ -1878,7 +2028,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           >
             <div className={css.mobileDrawerHeader}>
               <span className={css.mobileDrawerTitle}>
-                {ownerDecryptedViews[current.id]?.subject || text(current.current.fields.title) || 'Action Panel'}
+                {currentSafeDisplay?.title || 'Action Panel'}
               </span>
               <button
                 ref={mobileDrawerCloseRef}
@@ -1893,7 +2043,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             </div>
             <div className={css.mobileDrawerBody}>
               <div className={css.mobilePreviewBox}>
-                {ownerDecryptedViews[current.id]?.body || current.current.body || 'No preview text available for this message.'}
+                {currentSafeDisplay?.body || 'No preview text available for this message.'}
               </div>
               <MailPanel
                 mail={current}
@@ -1903,6 +2053,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
+                masked={Boolean(currentSafeDisplay?.masked)}
                 onTogglePatient={(next) => handleTogglePatient(current, next)}
                 onCollapse={closeMobileDrawer}
                 hideCollapseButton
@@ -1935,13 +2086,13 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           data-testid="declassify-confirm-modal"
         >
           <div style={{
-            background: 'var(--bg, #fff)', border: '1px solid var(--hairline)',
+            background: 'var(--window, #ffffff)', border: '1px solid var(--hairline)',
             borderRadius: 10, padding: 16, maxWidth: 420, width: '100%',
             display: 'flex', flexDirection: 'column', gap: 10,
           }}>
             <h3 style={{ margin: 0, fontSize: 16 }}>Remove Patient / Classified protection?</h3>
             <p style={{ margin: 0, fontSize: 13, color: 'var(--text-2)' }}>
-              <strong>{ownerDecryptedViews[declassifyTarget.id]?.subject || text(declassifyTarget.current.fields.title) || '(no subject)'}</strong> will return to normal sensitivity.
+              <strong>{resolveSafeDisplay(declassifyTarget, true, ownerDecryptedViews[declassifyTarget.id]).title}</strong> will return to normal sensitivity.
               Confirm only if this message contains no patient or clinical information.
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
@@ -1993,6 +2144,7 @@ function MailPanel({
   readOnlyTab,
   activeTab,
   isPatientClassified,
+  masked = false,
   onTogglePatient,
   onCollapse,
   hideCollapseButton = false,
@@ -2014,6 +2166,7 @@ function MailPanel({
   readOnlyTab: boolean
   activeTab: GmailTabKey
   isPatientClassified: boolean
+  masked?: boolean
   onTogglePatient: (next: boolean) => void
   onCollapse: () => void
   hideCollapseButton?: boolean
@@ -2031,10 +2184,9 @@ function MailPanel({
   const tags = tagsOf(mail)
   const isCapture = isCaptureRecord(mail)
   const restoreLabel = activeTab === 'bin' ? 'Restore to Inbox' : 'Not Spam'
-  const panelTitle = ownerDecrypted?.subject || text(mail.current.fields.title) || (isCapture ? 'Quick Capture' : '(no subject)')
-  const panelSender = isCapture
-    ? (text(mail.current.fields.source_channel) === 'iphone_shortcut' ? 'iPhone Shortcut' : 'Quick Capture')
-    : (ownerDecrypted?.sender || text(mail.current.fields.sender))
+  const safe = resolveSafeDisplay(mail, isPatientClassified, ownerDecrypted)
+  const panelTitle = safe.title
+  const panelSender = safe.sender
 
   return (
     <section className={css.panel} aria-label="Selected mail">
@@ -2096,6 +2248,7 @@ function MailPanel({
             similarMails={similarMails}
             engineProposals={engineProposals}
             isPatientClassified={isPatientClassified}
+            masked={masked || safe.masked}
             onTogglePatient={onTogglePatient}
             onIgnoreAndBin={onIgnoreAndBin}
             onCommit={onCommit}

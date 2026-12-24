@@ -104,11 +104,13 @@ describe('GB10 CaptureTab inside NewModal', () => {
     window.removeEventListener('nambox:unauthorized', unauthorizedListener)
   })
 
-  it('uses plain user copy with a Settings link for iPhone Shortcut and zero developer/API jargon (#11)', () => {
+  it('uses plain user copy with a Settings link for iPhone Shortcut and closes modal on click (#11, Major #4)', () => {
+    const onClose = vi.fn()
     render(
       <NewModal
         open
         initialTab="capture"
+        onClose={onClose}
         emailProps={{ sendAsIdentities: [] }}
       />,
     )
@@ -122,5 +124,7 @@ describe('GB10 CaptureTab inside NewModal', () => {
     const settingsLink = screen.getByTestId('capture-shortcut-settings-link') as HTMLAnchorElement
     expect(settingsLink.textContent).toContain('Set up iPhone Shortcut in Settings')
     expect(settingsLink.getAttribute('href')).toBe('/settings')
+    fireEvent.click(settingsLink)
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 })

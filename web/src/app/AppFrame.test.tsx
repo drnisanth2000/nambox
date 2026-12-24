@@ -69,9 +69,11 @@ describe('AppFrame', () => {
     expect(await screen.findByRole('heading', { name: 'Outbox' })).toBeTruthy()
   })
 
-  it('footer shows [YOUR NAME]', async () => {
+  it('footer replaces literal [YOUR NAME] / YN placeholder with clean Owner / NB fallback', async () => {
     await renderAt('/today')
-    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+    expect(await screen.findByText('Owner')).toBeTruthy()
+    expect(screen.getByTestId('sidebar-avatar').textContent).toBe('NB')
+    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
   })
 
   it('kill switch dot appears when on', async () => {
@@ -83,7 +85,7 @@ describe('AppFrame', () => {
 
   it('no kill switch dot when off', async () => {
     await renderAt('/today')
-    await screen.findByText('[YOUR NAME]')
+    await screen.findByText('Owner')
     expect(screen.queryByTestId('kill-switch-on')).toBeNull()
   })
 
@@ -131,12 +133,12 @@ describe('AppFrame', () => {
     }))
     try {
       await renderAt('/mybox')
-      expect(screen.queryByText('Clinic workspace')).toBeNull()
+      expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
-      expect(screen.getByText('Clinic workspace')).toBeTruthy()
+      expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('One inbox, one outbox')
       expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
       fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
-      expect(screen.queryByText('Clinic workspace')).toBeNull()
+      expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
       expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
     } finally {
       vi.unstubAllGlobals()
@@ -178,9 +180,9 @@ describe('AppFrame', () => {
     await renderAt('/mybox')
     fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
     expect(window.localStorage.getItem('nambox.ui-preferences')).toContain('"sidebarCollapsed":true')
-    expect(screen.queryByText('Clinic workspace')).toBeNull()
+    expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
-    expect(screen.getByText('Clinic workspace')).toBeTruthy()
+    expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('One inbox, one outbox')
     expect(window.localStorage.getItem('nambox.ui-preferences')).toContain('"sidebarCollapsed":false')
   })
 })
@@ -248,7 +250,7 @@ describe('AppFrame, reads refresh after writes', () => {
         <KillSwitchButton />
       </ApiProvider>,
     )
-    await screen.findByText('[YOUR NAME]')
+    await screen.findByText('Owner')
     expect(screen.queryByTestId('kill-switch-on')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Switch off sending' }))
     expect(await screen.findByTestId('kill-switch-on')).toBeTruthy()
@@ -270,7 +272,7 @@ describe('AppFrame, reads refresh after writes', () => {
       </ApiProvider>,
     )
     expect(await screen.findByRole('button', { name: /sign in with passkey/i })).toBeTruthy()
-    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+    expect(screen.queryByText('Owner')).toBeNull()
     unmount()
 
     const authedFetch = vi.fn<typeof fetch>(async () =>
@@ -284,7 +286,7 @@ describe('AppFrame, reads refresh after writes', () => {
         <AppFrame requireAuth authFetchImpl={authedFetch} />
       </ApiProvider>,
     )
-    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+    expect(await screen.findByText('Owner')).toBeTruthy()
   })
 })
 
@@ -374,7 +376,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
   it('routes legacy /devices, /study, /audit, and /mybox cleanly and adopts SwrCache wipe on logout/401/erase', async () => {
     await renderAt('/mybox')
     expect(await screen.findByRole('heading', { name: 'MyBox' })).toBeTruthy()
-    await screen.findByText('[YOUR NAME]')
+    await screen.findByText('Owner')
 
     window.history.replaceState({}, '', '/audit')
     act(() => window.dispatchEvent(new PopStateEvent('popstate')))
@@ -392,18 +394,18 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     act(() => {
       window.dispatchEvent(new CustomEvent('nambox:record-erased'))
     })
-    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+    expect(await screen.findByText('Owner')).toBeTruthy()
 
     // logout and 401 wipe cached shell state immediately without repopulating.
     act(() => {
       window.dispatchEvent(new CustomEvent('nambox:logout'))
     })
-    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+    expect(screen.queryByText('Owner')).toBeNull()
 
     act(() => {
       window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
     })
-    expect(screen.queryByText('[YOUR NAME]')).toBeNull()
+    expect(screen.queryByText('Owner')).toBeNull()
   })
 
   it('fires zero pre-login registry/labels/sync-status fetches when requireAuth is true, then loads post-login', async () => {
@@ -453,7 +455,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
         />
       </ApiProvider>,
     )
-    expect(await screen.findByText('[YOUR NAME]')).toBeTruthy()
+    expect(await screen.findByText('Owner')).toBeTruthy()
     expect(getRegistrySpy).toHaveBeenCalledTimes(1)
     expect(listLabels).toHaveBeenCalledTimes(1)
     expect(getSyncStatus).toHaveBeenCalledTimes(1)
@@ -484,7 +486,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
         <TriggerWrite />
       </ApiProvider>,
     )
-    await screen.findByText('[YOUR NAME]')
+    await screen.findByText('Owner')
     expect(listLabels).toHaveBeenCalledTimes(1)
 
     fireEvent.click(screen.getByRole('button', { name: 'Toggle kill switch' }))
@@ -704,4 +706,278 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     expect(listLabels.mock.calls.length).toBeGreaterThanOrEqual(2)
   })
 })
+
+describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, and readable Audit', () => {
+  it('removes duplicate sidebar Search button, shows context-aware subtitle, and derives real account initials', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    api.getAccount = async () => ({ display_name: 'Dr. Asha Nair', initials: 'YN' })
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    // Only the single topbar Search button exists; no duplicate Search button inside the sidebar.
+    const sidebar = screen.getByRole('complementary', { name: 'Primary sidebar' })
+    expect(within(sidebar).queryByRole('button', { name: /search/i })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Open search' })).toBeTruthy()
+
+    // Real account name and derived initials appear in footer.
+    expect(await screen.findByText('Dr. Asha Nair')).toBeTruthy()
+    expect(screen.getByTestId('sidebar-avatar').textContent).toBe('AN')
+
+    // Global pages show "One inbox, one outbox"; workspace pages show "<Workspace> workspace".
+    expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('One inbox, one outbox')
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Workspace links' })).getByRole('link', { name: 'Clinic' }))
+    expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('Clinic workspace')
+  })
+
+  it('renders pending count badges, filters mail on TAGS click, and renders LABELS placeholders when empty', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const invoiceMail = {
+      ...sample,
+      id: '0190f100-0000-7000-8000-000000000001',
+      current: {
+        ...sample.current,
+        fields: {
+          title: 'Synthetic November Invoice #101',
+          sender: 'billing@vendor.example.test',
+          tags: ['Invoices'],
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    }
+    const untaggedMail = {
+      ...sample,
+      id: '0190f100-0000-7000-8000-000000000002',
+      current: {
+        ...sample.current,
+        fields: {
+          title: 'Untagged General Notice',
+          sender: 'info@general.example.test',
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    }
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail')) {
+        return { rows: [invoiceMail, untaggedMail], next_cursor: null }
+      }
+      return origQuery(q)
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: 'IMAP not configured' }),
+            listLabels: async () => [],
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    // Pending count badge appears on Inbox from bootstrap counts.
+    const inboxBadge = await screen.findByTestId('nav-badge-inbox')
+    expect(Number(inboxBadge.textContent)).toBe(2)
+
+    // TAGS section lists Invoices, Memorandums, Finance and clicking Invoices filters to only Invoices-tagged mail.
+    const tagsNav = screen.getByRole('navigation', { name: 'Tag links' })
+    for (const tag of ['Invoices', 'Memorandums', 'Finance']) {
+      expect(within(tagsNav).getByRole('link', { name: tag })).toBeTruthy()
+    }
+    fireEvent.click(within(tagsNav).getByRole('link', { name: 'Invoices' }))
+    expect(window.location.pathname).toBe('/tags/Invoices')
+    expect(await screen.findByRole('heading', { name: 'Invoices' })).toBeTruthy()
+    const filteredList = await screen.findByTestId('workspace-mail-list')
+    expect(filteredList.textContent).toContain('Synthetic November Invoice #101')
+    expect(filteredList.textContent).not.toContain('Untagged General Notice')
+
+    // LABELS section renders placeholder labels + sync hint when Gmail labels are empty.
+    const placeholder = screen.getByTestId('sidebar-labels-placeholder')
+    expect(placeholder.textContent).toContain('Work')
+    expect(placeholder.textContent).toContain('Receipts')
+    expect(placeholder.textContent).toContain('Follow-up')
+    expect(placeholder.textContent).toContain('Sync Gmail to populate')
+
+    // Calm neutral "Gmail not connected" pill when lastPulledAt is null and server reports not configured.
+    const chip = await screen.findByTestId('last-pulled-chip')
+    expect(chip.textContent).toBe('Gmail not connected')
+    expect(chip.textContent).not.toContain('error')
+  })
+
+  it('does not double-count pending Outbox proposals under MyBox when MyBox has 0 open items', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const plainMail = {
+      ...sample,
+      id: '0190f200-0000-7000-8000-000000000001',
+      current: {
+        ...sample.current,
+        fields: {
+          title: 'Plain Synthetic Mail',
+          sender: 'sender@example.test',
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    }
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail')) return { rows: [plainMail], next_cursor: null }
+      return { rows: [], next_cursor: null }
+    }
+    api.listProposals = async () => [
+      {
+        id: 'prop-1',
+        state: 'pending',
+        origin: 'agent',
+        on_behalf_of: null,
+        rationale: 'Synthetic pending proposal',
+        expires_at: '2026-12-30T00:00:00Z',
+        created_at: '2026-12-24T09:00:00Z',
+        decided_at: null,
+        items: [],
+        owner_note: null,
+      },
+    ]
+    api.listActionProposals = async () => []
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    const outboxBadge = await screen.findByTestId('nav-badge-outbox')
+    expect(outboxBadge.textContent).toBe('1')
+    expect(screen.queryByTestId('nav-badge-mybox')).toBeNull()
+  })
+
+  it('shows Checking sync while loading, Gmail not connected when unconfigured, and real sync errors with tooltip', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    let resolveSync!: (v: { lastPulledAt: string | null; syncing: boolean; lastError: string | null }) => void
+    const syncPromise = new Promise<{ lastPulledAt: string | null; syncing: boolean; lastError: string | null }>((r) => {
+      resolveSync = r
+    })
+
+    const { unmount } = render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: () => syncPromise,
+            listLabels: async () => [],
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    // While sync status is still loading, must show "Checking sync…" instead of flashing "Gmail not connected".
+    expect(screen.getByTestId('last-pulled-chip').textContent).toBe('Checking sync…')
+
+    await act(async () => {
+      resolveSync({ lastPulledAt: null, syncing: false, lastError: null })
+    })
+    expect(await screen.findByText('Gmail not connected')).toBeTruthy()
+    unmount()
+
+    // Real sync error (e.g. auth failure) must surface error state + tooltip even when lastPulledAt is null.
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({
+              lastPulledAt: null,
+              syncing: false,
+              lastError: 'IMAP authentication failed',
+            }),
+            listLabels: async () => [],
+          }}
+        />
+      </ApiProvider>,
+    )
+    const errChip = await screen.findByTestId('last-pulled-chip')
+    await vi.waitFor(() => {
+      expect(errChip.textContent).toContain('· error')
+      expect(errChip.getAttribute('title')).toBe('IMAP authentication failed')
+    })
+  })
+
+  it('renders human-readable Audit labels and local 12-hour AM/PM timestamps (zero raw codes or UTC)', async () => {
+    window.history.replaceState({}, '', '/audit')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    api.getAudit = async () => [
+      {
+        id: 'ev-1',
+        at: '2026-12-24T10:30:00Z',
+        actor: 'owner',
+        action: 'action.approve',
+        proposal_id: null,
+        action_proposal_id: 'ap-1',
+        record_ids: [],
+        outcome: 'committed',
+        content_hash: null,
+        reason: null,
+        receipt: null,
+      },
+      {
+        id: 'ev-2',
+        at: '2026-12-24T11:15:00Z',
+        actor: 'owner',
+        action: 'zoho.deal_stage_vendor_purchase',
+        proposal_id: null,
+        action_proposal_id: null,
+        record_ids: [],
+        outcome: 'committed',
+        content_hash: null,
+        reason: 'kill_switch',
+        receipt: null,
+      },
+      {
+        id: 'ev-3',
+        at: '2026-12-24T11:45:00Z',
+        actor: 'owner',
+        action: 'capture.create',
+        proposal_id: null,
+        action_proposal_id: null,
+        record_ids: [],
+        outcome: 'committed',
+        content_hash: null,
+        reason: null,
+        receipt: null,
+      },
+    ]
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    const list = await screen.findByTestId('audit-event-list')
+    expect(list.textContent).toContain('Approved action')
+    expect(list.textContent).toContain('Moved Zoho deal to Vendor Purchase')
+    expect(list.textContent).toContain('Paused by Kill Switch')
+    expect(list.textContent).toContain('Quick capture saved')
+    expect(list.textContent).not.toContain('action.approve')
+    expect(list.textContent).not.toContain('zoho.deal_stage_vendor_purchase')
+    expect(list.textContent).not.toContain('kill_switch')
+    expect(list.textContent).not.toContain('capture.create')
+    expect(list.textContent).not.toContain('UTC')
+    expect(list.textContent).toMatch(/\b(AM|PM)\b/i)
+  })
+})
+
 

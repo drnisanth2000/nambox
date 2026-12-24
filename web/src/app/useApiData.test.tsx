@@ -2,8 +2,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
+import type { NamBoxApi } from '../api/contract'
 import { StandInApi } from '../api/standin/StandInApi'
-import { ApiProvider, useSwrCache } from './ApiContext'
+import { ApiProvider, useApi, useSwrCache } from './ApiContext'
 import { useApiData } from './useApiData'
 
 afterEach(cleanup)
@@ -472,5 +473,136 @@ describe('useApiData', () => {
     expect(call).toBe(3)
     await act(async () => d3.resolve('fresh-3'))
     expect(screen.getByTestId('cap').textContent).toBe('ready:fresh-3')
+  })
+
+  it('keeps cached data visible with zero loading flash during background revalidation after writes', async () => {
+    const api = await setup()
+    const second = deferred<string>()
+    let call = 0
+    const loader = vi.fn(() => {
+      call += 1
+      return call === 1 ? Promise.resolve('initial-view') : second.promise
+    })
+    let ctxApiRef!: ReturnType<typeof useApi>
+    const observedStatuses: string[] = []
+    function SwrProbe() {
+      ctxApiRef = useApi()
+      const r = useApiData(() => loader(), [], { cacheKey: 'route:inbox' })
+      observedStatuses.push(`${r.status}:${r.data ?? ''}`)
+      return <p data-testid="swr">{r.status}:{r.data ?? ''}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <SwrProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('swr').textContent).toBe('ready:initial-view')
+
+    // Trigger a write through ApiProvider: cache.markStale() keeps previous data visible (no loading flash) while revalidating.
+    observedStatuses.length = 0
+    await act(async () => {
+      await ctxApiRef.setKillSwitch(true, 'swr-no-flash-1')
+    })
+    expect(screen.getByTestId('swr').textContent).toBe('ready:initial-view')
+    expect(observedStatuses.some((s) => s.startsWith('loading:'))).toBe(false)
+
+    await act(async () => second.resolve('revalidated-view'))
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('swr').textContent).toBe('ready:revalidated-view')
+  })
+
+  it('hydrates unkeyed pure API readers instantly across route unmount/remount', async () => {
+    const api = await setup()
+    const spy = vi.spyOn(api, 'getRegistry')
+
+    function RouteA() {
+      const reg = useApiData((a) => a.getRegistry(), [])
+      return <p data-testid="reg">{reg.status}:{reg.data ? reg.data.kinds.length : 0}</p>
+    }
+    function Host({ show }: { show: boolean }) {
+      return show ? <RouteA /> : <p data-testid="other">other</p>
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <Host show={true} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('reg').textContent).toMatch(/^ready:[1-9]/)
+    expect(spy).toHaveBeenCalledTimes(1)
+
+    // Switch route away and back: renders ready immediately from SWR cache without loading flash.
+    rerender(
+      <ApiProvider api={api}>
+        <Host show={false} />
+      </ApiProvider>,
+    )
+    rerender(
+      <ApiProvider api={api}>
+        <Host show={true} />
+      </ApiProvider>,
+    )
+    expect(screen.getByTestId('reg').textContent).toMatch(/^ready:[1-9]/)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not refetch in a loop when passed a render-scoped named function with empty deps', async () => {
+    const api = await setup()
+    const querySpy = vi.spyOn(api, 'queryRecords')
+
+    function RenderScopedProbe({ count }: { count: number }) {
+      const loadItems = (a: NamBoxApi) => a.queryRecords({ kinds: ['mail'], limit: 10, cursor: null })
+      const res = useApiData(loadItems, [])
+      return <p data-testid="scoped">{count}:{res.status}:{res.data?.rows.length ?? 0}</p>
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <RenderScopedProbe count={1} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('scoped').textContent).toMatch(/^1:ready:/)
+    expect(querySpy).toHaveBeenCalledTimes(1)
+
+    // Re-render with unrelated state changes: loadItems is a new function reference each time,
+    // but must NOT mint new cache keys or trigger extra fetches.
+    rerender(
+      <ApiProvider api={api}>
+        <RenderScopedProbe count={2} />
+      </ApiProvider>,
+    )
+    rerender(
+      <ApiProvider api={api}>
+        <RenderScopedProbe count={3} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('scoped').textContent).toMatch(/^3:ready:/)
+    expect(querySpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears React state for auto-keyed SwrCache readers on nambox:device-revoked', async () => {
+    const api = await setup()
+    function AutoKeyedProbe() {
+      const reg = useApiData((a) => a.getRegistry(), [])
+      return <p data-testid="autokey">{reg.status}:{reg.data ? reg.data.kinds.length : 0}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AutoKeyedProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('autokey').textContent).toMatch(/^ready:[1-9]/)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:device-revoked'))
+    })
+    expect(screen.getByTestId('autokey').textContent).toBe('loading:0')
   })
 })

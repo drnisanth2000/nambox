@@ -24,6 +24,12 @@
   border: 1px solid var(--hairline);
   max-width: 100%;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.tablist::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -40,6 +46,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .tabActive {
@@ -62,6 +69,8 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .labelsTitle {
@@ -70,6 +79,7 @@
   color: var(--text-3);
   text-transform: uppercase;
   letter-spacing: 0.05em;
+  flex: 0 0 auto;
 }
 
 .pill {
@@ -86,6 +96,7 @@
   cursor: pointer;
   white-space: nowrap;
   max-width: 100%;
+  flex: 0 0 auto;
 }
 
 .pill > span {
@@ -115,4 +126,45 @@
 
 .readOnlyBanner strong {
   color: var(--text);
+}
+
+@media (max-width: 767px) {
+  .row {
+    gap: 6px;
+  }
+
+  .tablist {
+    width: 100%;
+    gap: 2px;
+    padding: 2px;
+  }
+
+  .tab {
+    padding: 5px 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .lockBadge {
+    font-size: 9.5px;
+    padding: 1px 4px;
+  }
+
+  .labels {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 5px;
+  }
+
+  .labels::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pill {
+    padding: 3px 8px;
+    font-size: 11.5px;
+  }
 }

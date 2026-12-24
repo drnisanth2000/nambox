@@ -13,9 +13,32 @@ export interface UseApiDataOptions {
   cacheKey?: string
   /** When true, skips automatic refetches on unrelated context write/SSE bumps. */
   ignoreWrites?: boolean
+  /**
+   * When true (default), keeps previous/cached data visible while revalidating in the background
+   * so route switches and refreshes never flash a loading placeholder over valid data.
+   */
+  keepPreviousData?: boolean
 }
 
 type State<T> = { status: 'loading' | 'ready' | 'error'; data?: T; error?: unknown }
+
+const SIMPLE_API_CALL = /^\(?\s*([a-zA-Z_$][\w$]*)\s*\)?\s*=>\s*\1\.([a-zA-Z_$][\w$]*)\(\s*\)$/
+// `listDevices` stays mounted on Settings across `revokeDevice()` (which dispatches `nambox:device-revoked`),
+// so it must not be auto-keyed into SwrCache where a device-revoked wipe would unmount the active list item.
+const AUTO_CACHE_EXCLUDED_METHODS = new Set(['listDevices'])
+
+/**
+ * Derives a safe SWR cache key for unkeyed callers that pass a pure zero-closure
+ * arrow like `(a) => a.getRegistry()` with empty deps.
+ * Render-scoped closures/functions are intentionally left unkeyed so distinct
+ * closures never collide or mint new cache keys across re-renders.
+ */
+function deriveAutoCacheKey<T>(load: (api: NamBoxApi) => Promise<T>, deps: unknown[]): string | undefined {
+  if (deps.length > 0) return undefined
+  const match = SIMPLE_API_CALL.exec(load.toString().trim())
+  if (match && !AUTO_CACHE_EXCLUDED_METHODS.has(match[2]!)) return `auto:api:${match[2]}`
+  return undefined
+}
 
 export function useApiData<T>(
   load: (api: NamBoxApi) => Promise<T>,
@@ -25,8 +48,9 @@ export function useApiData<T>(
   const api = useApi()
   const writes = useWriteCount()
   const cache = useSwrCache()
-  const cacheKey = options?.cacheKey
+  const cacheKey = options?.cacheKey ?? deriveAutoCacheKey(load, deps)
   const ignoreWrites = Boolean(options?.ignoreWrites)
+  const keepPreviousData = options?.keepPreviousData ?? true
   const effectiveWrites = ignoreWrites ? 0 : writes
   const wipedRef = useRef(false)
   const epochRetryCountRef = useRef(0)
@@ -84,7 +108,12 @@ export function useApiData<T>(
           }
         }
       } else {
-        setState((s) => (s.status === 'loading' ? s : { status: 'loading', data: s.data }))
+        setState((s) => {
+          if (keepPreviousData && s.data !== undefined) {
+            return s.status === 'ready' ? s : { status: 'ready', data: s.data }
+          }
+          return s.status === 'loading' ? s : { status: 'loading', data: s.data }
+        })
       }
       cache
         .fetchWithMeta<T>(cacheKey, () => load(api), {
@@ -120,7 +149,12 @@ export function useApiData<T>(
           },
         )
     } else {
-      setState((s) => (s.status === 'loading' ? s : { status: 'loading', data: s.data }))
+      setState((s) => {
+        if (keepPreviousData && s.data !== undefined) {
+          return s.status === 'ready' ? s : { status: 'ready', data: s.data }
+        }
+        return s.status === 'loading' ? s : { status: 'loading', data: s.data }
+      })
       load(api).then(
         (data) => {
           if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data })

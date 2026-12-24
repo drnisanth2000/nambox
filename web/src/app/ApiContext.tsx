@@ -63,12 +63,12 @@ export function ApiProvider({
     return subscribeLiveEvents(
       (ev) => {
         if (ev.type === 'record.erased') return
-        cache.invalidate()
+        cache.markStale()
         setWrites((n) => n + 1)
       },
       {
         onReconnect: () => {
-          cache.invalidate()
+          cache.markStale()
           setWrites((n) => n + 1)
         },
       },
@@ -81,7 +81,7 @@ export function ApiProvider({
         if (method === 'revokeDevice' && typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent !== 'undefined') {
           globalThis.dispatchEvent(new CustomEvent('nambox:device-revoked'))
         } else {
-          cache.invalidate()
+          cache.markStale()
         }
         setWrites((n) => n + 1)
       }),

@@ -14,6 +14,7 @@ interface CacheEntry<T> {
   value: T
   storedAtMs: number
   versionId: number
+  stale?: boolean
 }
 
 interface InflightEntry<T> {
@@ -79,7 +80,7 @@ export class SwrCache {
     // Lightweight LRU touch.
     this.entries.delete(key)
     this.entries.set(key, entry)
-    return { value: entry.value as T, stale: ageMs >= this.staleMs }
+    return { value: entry.value as T, stale: Boolean(entry.stale) || ageMs >= this.staleMs }
   }
 
   set<T>(key: string, value: T): number {
@@ -91,7 +92,7 @@ export class SwrCache {
       this.entries.delete(oldest)
     }
     const versionId = ++this.nextVersionId
-    this.entries.set(key, { value, storedAtMs: this.now(), versionId })
+    this.entries.set(key, { value, storedAtMs: this.now(), versionId, stale: false })
     return versionId
   }
 
@@ -149,6 +150,31 @@ export class SwrCache {
     return this.startInflight(key, fetcher)
       .then(() => undefined)
       .catch(() => undefined)
+  }
+
+  /**
+   * Marks matching entries stale and clears in-flight requests so subsequent reads serve
+   * cached data immediately (zero flicker) while revalidating silently in the background.
+   */
+  markStale(keyOrPrefix?: string): void {
+    if (keyOrPrefix === undefined) {
+      this.wipeEpoch += 1
+      this.inflight.clear()
+      for (const entry of this.entries.values()) {
+        entry.stale = true
+      }
+      return
+    }
+    for (const [key, entry] of this.entries) {
+      if (key === keyOrPrefix || key.startsWith(keyOrPrefix)) {
+        entry.stale = true
+      }
+    }
+    for (const key of this.inflight.keys()) {
+      if (key === keyOrPrefix || key.startsWith(keyOrPrefix)) {
+        this.inflight.delete(key)
+      }
+    }
   }
 
   /** Invalidates matching entries AND in-flight requests so reloads never reuse pre-write promises. */

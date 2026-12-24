@@ -17,12 +17,21 @@ const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'record.erase': 'Erased record',
   'record.tag': 'Updated tags',
   'zoho.file_deal': 'Filed Zoho deal',
+  'zoho.deal_create': 'Created Zoho deal',
+  'zoho.deal_propose_filing': 'Proposed Zoho filing',
+  'zoho.deal_stage_vendor_purchase': 'Moved Zoho deal to Vendor Purchase',
+  'zoho.deal_stage_cost_receipt': 'Moved Zoho deal to Cost Receipt',
+  'zoho.deal_stage_approved_zoho_filing': 'Filed Zoho deal',
   'capture.create': 'Quick capture saved',
   'auth.login': 'Signed in',
   'auth.logout': 'Signed out',
   'auth.passkey_register': 'Registered passkey',
+  'auth.device_revoke': 'Revoked helper device',
   'device.pair': 'Paired device',
+  'device.paired': 'Paired helper device',
   'device.revoke': 'Revoked device',
+  'device.revoked': 'Revoked helper device',
+  'device.pair_code_created': 'Created pairing code',
   'kill_switch.on': 'Turned on kill switch',
   'kill_switch.off': 'Turned off kill switch',
   'kill_switch.toggle': 'Updated kill switch',
@@ -57,6 +66,16 @@ const AUDIT_OUTCOME_LABELS: Readonly<Record<string, string>> = {
   refused: 'Declined',
   conflicted: 'Conflict',
   expired: 'Expired',
+}
+
+const AUDIT_REASON_LABELS: Readonly<Record<string, string>> = {
+  kill_switch: 'Paused by Kill Switch',
+  hash_mismatch: 'Action changed before approval',
+  send_as_unverified: 'Send-As address not verified',
+  proposal_expired: 'Proposal expired',
+  proposal_not_pending: 'Already decided',
+  record_moved: 'Record changed since last viewed',
+  leak_check_hit: 'Blocked sensitive data',
 }
 
 export interface FormatLocalTimeOptions {
@@ -142,4 +161,13 @@ export function formatAuditOutcome(outcome: string): string {
   const known = AUDIT_OUTCOME_LABELS[key]
   if (known) return known
   return `${key.charAt(0).toUpperCase()}${key.slice(1)}`
+}
+
+/** Converts a raw machine audit reason code (e.g. "kill_switch", "record_moved") into plain text. */
+export function formatAuditReason(reason: string): string {
+  const trimmed = reason.trim()
+  if (!trimmed) return ''
+  const known = AUDIT_REASON_LABELS[trimmed.toLowerCase()]
+  if (known) return known
+  return trimmed.replace(/_/g, ' ')
 }

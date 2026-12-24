@@ -20,7 +20,7 @@ import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
-import { formatAuditAction, formatAuditOutcome, formatLocalTime } from '../ui/formatTime'
+import { formatAuditAction, formatAuditOutcome, formatAuditReason, formatLocalTime } from '../ui/formatTime'
 import { ScreenHeader } from '../ui/ScreenHeader'
 import { useApi, useLiveEventsSync, useSwrCache, useWriteCount } from './ApiContext'
 import { CommandPalette } from './CommandPalette'
@@ -28,7 +28,7 @@ import { Icon } from './icons'
 import { MailTabsBar } from './MailTabsBar'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
 import { Link, matchWorkspaceRoute, navigate, replaceRoute, useLocationSearch, useRoute } from './router'
-import { MobileBottomNav, Sidebar, type SidebarCounts } from './Sidebar'
+import { matchTagRoute, MobileBottomNav, Sidebar, type SidebarCounts } from './Sidebar'
 import { useApiData } from './useApiData'
 import css from './AppFrame.module.css'
 
@@ -53,17 +53,6 @@ function useCompact(): boolean {
   return compact
 }
 
-function matchTagRoute(route: string): string | null {
-  if (!route.startsWith('/tags/')) return null
-  const raw = route.slice('/tags/'.length)
-  if (!raw) return null
-  try {
-    return decodeURIComponent(raw)
-  } catch {
-    return raw
-  }
-}
-
 function WorkspaceView({
   tag,
   displayLabel,
@@ -82,11 +71,16 @@ function WorkspaceView({
   )
   const target = tag.toLowerCase()
   const matching = (mail.data ?? []).filter((row) => {
+    if (eyebrow === 'TAG') {
+      const itemTags = row.current.fields.tags
+      return Array.isArray(itemTags) && itemTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
+    }
     const wsTags = row.current.fields.workspace_tags
-    const itemTags = row.current.fields.tags
+    const workspacesList = row.current.fields.workspaces
     const hasWs = Array.isArray(wsTags) && wsTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
-    const hasTag = Array.isArray(itemTags) && itemTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
-    return hasWs || hasTag
+    const hasWorkspaces =
+      Array.isArray(workspacesList) && workspacesList.some((t) => typeof t === 'string' && t.toLowerCase() === target)
+    return hasWs || hasWorkspaces
   })
   return (
     <div>
@@ -164,7 +158,7 @@ function AuditShellView() {
               <li key={ev.id} className={css.recordRow}>
                 <div className={css.auditMain}>
                   <span className={css.auditAction}>{formatAuditAction(ev.action)}</span>
-                  {ev.reason ? <span className={css.auditReason}>{ev.reason}</span> : null}
+                  {ev.reason ? <span className={css.auditReason}>{formatAuditReason(ev.reason)}</span> : null}
                 </div>
                 <div className={css.auditRight}>
                   <span className={css.auditBadge}>{formatAuditOutcome(ev.outcome)}</span>
@@ -433,6 +427,7 @@ function AuthenticatedShell({
         : undefined
     const items = bootstrapState.data?.initial_records?.items ?? []
     const myboxOpen = items.filter((item) => {
+      if (item.trashed) return false
       const f = item.fields
       if (!f || typeof f !== 'object') return false
       if (typeof f.completed_at === 'string' && f.completed_at.length > 0) return false

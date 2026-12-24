@@ -125,6 +125,17 @@ export interface SidebarProps {
   onCloseMobile?: () => void
 }
 
+export function matchTagRoute(route: string): string | null {
+  if (!route.startsWith('/tags/')) return null
+  const raw = route.slice('/tags/'.length)
+  if (!raw) return null
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
 export function Sidebar({
   collapsed,
   preferences,
@@ -140,16 +151,7 @@ export function Sidebar({
   const search = useLocationSearch()
   const activeWorkspace = matchWorkspaceRoute(route, search)
   const searchParams = new URLSearchParams(search)
-  const activeTag = (() => {
-    if (!route.startsWith('/tags/')) return null
-    const raw = route.slice('/tags/'.length)
-    if (!raw) return null
-    try {
-      return decodeURIComponent(raw)
-    } catch {
-      return raw
-    }
-  })()
+  const activeTag = matchTagRoute(route)
   const activeLabel = route === '/inbox' ? (searchParams.get('label') || null) : null
   const [workspacesOpen, setWorkspacesOpen] = useState(true)
   const [tagsOpen, setTagsOpen] = useState(true)

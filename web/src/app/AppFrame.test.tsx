@@ -936,13 +936,13 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
         id: 'ev-2',
         at: '2026-12-24T11:15:00Z',
         actor: 'owner',
-        action: 'zoho.file_deal',
+        action: 'zoho.deal_stage_vendor_purchase',
         proposal_id: null,
         action_proposal_id: null,
         record_ids: [],
         outcome: 'committed',
         content_hash: null,
-        reason: 'Synthetic deal logged',
+        reason: 'kill_switch',
         receipt: null,
       },
       {
@@ -968,10 +968,12 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
 
     const list = await screen.findByTestId('audit-event-list')
     expect(list.textContent).toContain('Approved action')
-    expect(list.textContent).toContain('Filed Zoho deal')
+    expect(list.textContent).toContain('Moved Zoho deal to Vendor Purchase')
+    expect(list.textContent).toContain('Paused by Kill Switch')
     expect(list.textContent).toContain('Quick capture saved')
     expect(list.textContent).not.toContain('action.approve')
-    expect(list.textContent).not.toContain('zoho.file_deal')
+    expect(list.textContent).not.toContain('zoho.deal_stage_vendor_purchase')
+    expect(list.textContent).not.toContain('kill_switch')
     expect(list.textContent).not.toContain('capture.create')
     expect(list.textContent).not.toContain('UTC')
     expect(list.textContent).toMatch(/\b(AM|PM)\b/i)

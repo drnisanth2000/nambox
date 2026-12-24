@@ -213,4 +213,212 @@ describe('RecordActionPanel (PR E unified panel)', () => {
     window.dispatchEvent(new CustomEvent('nambox:logout'))
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it('skips api.createRule on untagged email with Learn checked instead of failing 422 (Major #1)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const prop = await api.createProposal(
+      {
+        origin: 'rule',
+        rationale: 'Seed untagged synthetic mail',
+        items: [
+          {
+            record_id: null,
+            kind: 'mail',
+            base_version_id: null,
+            set: {
+              title: 'Untagged Synthetic Notice',
+              sender: 'alerts@synthetic-untagged.test',
+              workspace_tags: [],
+            },
+          },
+        ],
+      },
+      'urp-untagged-seed-1',
+    )
+    const [ver] = await api.approveProposal(prop.id, [prop.items[0]!.content_hash], 'urp-untagged-approve-1')
+    const untaggedMail = await api.getRecord(ver!.record_id)
+
+    const createRuleSpy = vi.spyOn(api, 'createRule')
+    const createActionSpy = vi.spyOn(api, 'createActionProposal')
+
+    render(
+      <ApiProvider api={api}>
+        <RecordActionPanel record={untaggedMail} onClose={vi.fn()} />
+      </ApiProvider>,
+    )
+
+    const panel = await screen.findByTestId('unified-action-panel')
+    fireEvent.click(within(panel).getByRole('button', { name: /Do it!/i }))
+
+    await waitFor(() => {
+      expect(createActionSpy).toHaveBeenCalledWith(
+        'mail.archive',
+        { mail_id: untaggedMail.id },
+        expect.any(String),
+        untaggedMail.id,
+        expect.any(String),
+      )
+    })
+    const status = await within(panel).findByTestId('unified-panel-status')
+    expect(status.textContent).toContain('Approved and queued in Outbox')
+    expect(createRuleSpy).not.toHaveBeenCalled()
+  })
+
+  it('notifies onMutated on partial failure and fetches fresh record version on Retry so Step 4 does not 409 (Major #2)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const prop = await api.createProposal(
+      {
+        origin: 'rule',
+        rationale: 'Seed mail for partial retry test',
+        items: [
+          {
+            record_id: null,
+            kind: 'mail',
+            base_version_id: null,
+            set: {
+              title: 'Partial Retry Synthetic Mail',
+              sender: 'retry@synthetic.test',
+              workspace_tags: [],
+            },
+          },
+        ],
+      },
+      'urp-retry-seed-1',
+    )
+    const [ver] = await api.approveProposal(prop.id, [prop.items[0]!.content_hash], 'urp-retry-approve-1')
+    const mailV1 = await api.getRecord(ver!.record_id)
+
+    // Fail the first editRecord (Step 4 remark) transiently after tagMail (Step 3A) bumped the record to v2.
+    const origEditRecord = api.editRecord.bind(api)
+    let failOnce = true
+    const editSpy = vi.spyOn(api, 'editRecord').mockImplementation(async (...args) => {
+      if (failOnce) {
+        failOnce = false
+        throw new Error('transient network blip')
+      }
+      return origEditRecord(...args)
+    })
+    const getRecordSpy = vi.spyOn(api, 'getRecord')
+    const onMutated = vi.fn()
+
+    render(
+      <ApiProvider api={api}>
+        <RecordActionPanel record={mailV1} onClose={vi.fn()} onMutated={onMutated} />
+      </ApiProvider>,
+    )
+
+    const panel = await screen.findByTestId('unified-action-panel')
+    // Toggle a workspace tag so Step 3A (tagMail) bumps record from v1 -> v2
+    const wsButtons = within(panel).getAllByRole('button')
+    const clinicChip = wsButtons.find((b) => b.textContent?.trim() === 'Clinic' || b.textContent?.includes('Clinic'))
+    if (clinicChip) fireEvent.click(clinicChip)
+
+    // Add internal remark so Step 4 runs and hits our transient failure
+    const remarkInput = within(panel).getByPlaceholderText(/remark|note/i)
+    fireEvent.change(remarkInput, { target: { value: 'Follow up after retry' } })
+
+    fireEvent.click(within(panel).getByRole('button', { name: /Do it!/i }))
+
+    // Partial failure triggers onMutated (because tagMail wrote) and renders Retry button
+    const retryBtn = await within(panel).findByRole('button', { name: /Retry/i })
+    expect(onMutated).toHaveBeenCalledTimes(1)
+
+    // Clicking Retry fetches fresh v2 record via api.getRecord and succeeds without 409
+    fireEvent.click(retryBtn)
+
+    await waitFor(() => {
+      expect(getRecordSpy).toHaveBeenCalledWith(mailV1.id)
+      expect(editSpy).toHaveBeenCalledTimes(2)
+    })
+    const status = await within(panel).findByTestId('unified-panel-status')
+    expect(status.textContent).toContain('Approved and queued in Outbox')
+  })
+
+  it('prevents duplicate Outbox proposals when Do it! is double-clicked concurrently (Major #3)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const mails = (await api.queryRecords({ kinds: ['mail'], limit: 5 })).rows
+    const targetMail = mails.find((m) => !m.current.fields.held && m.current.fields.sensitivity !== 'phi')!
+
+    let releaseFirst!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const origCreate = api.createActionProposal.bind(api)
+    const createSpy = vi.spyOn(api, 'createActionProposal').mockImplementation(async (...args) => {
+      await gate
+      return origCreate(...(args as Parameters<typeof origCreate>))
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <RecordActionPanel record={targetMail} onClose={vi.fn()} />
+      </ApiProvider>,
+    )
+
+    const panel = await screen.findByTestId('unified-action-panel')
+    const commitBtn = within(panel).getByRole('button', { name: /Do it!/i })
+    fireEvent.click(commitBtn)
+    fireEvent.click(commitBtn)
+
+    releaseFirst()
+    await within(panel).findByTestId('unified-panel-status')
+    expect(createSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips editRecord on no-op non-mail submit and persists clearing workspaces on non-mail records (Major #4)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const noteRecord = makeRecord({
+      id: 'note-synthetic-1',
+      kind: 'note',
+      fields: {
+        title: 'Synthetic Clinic Note',
+        workspace_tags: ['Clinic'],
+        workspaces: ['Clinic'],
+      },
+      body: 'Original note body',
+    })
+    const editSpy = vi.spyOn(api, 'editRecord').mockResolvedValue({
+      ...noteRecord.current,
+      id: 'note-synthetic-1-v2',
+      seq: 2,
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <RecordActionPanel record={noteRecord} onClose={vi.fn()} />
+      </ApiProvider>,
+    )
+
+    const panel = await screen.findByTestId('unified-action-panel')
+    // Switch disposition to Keep (default is Archive, non-mail only bins on bin/ignore) and submit with zero changes
+    fireEvent.click(within(panel).getByRole('button', { name: /Do it!/i }))
+
+    const status = await within(panel).findByTestId('unified-panel-status')
+    expect(status.textContent).toBe('No changes to apply.')
+    expect(editSpy).not.toHaveBeenCalled()
+
+    // Now clear the existing 'Clinic' workspace tag -> editRecord MUST be called with empty arrays
+    const clinicChip = within(panel)
+      .getAllByRole('button')
+      .find((b) => b.getAttribute('aria-pressed') === 'true' && b.textContent?.includes('Clinic'))
+    expect(clinicChip).toBeTruthy()
+    fireEvent.click(clinicChip!)
+    fireEvent.click(within(panel).getByRole('button', { name: /Do it!/i }))
+
+    await waitFor(() => {
+      expect(editSpy).toHaveBeenCalledWith(
+        noteRecord.id,
+        noteRecord.current.id,
+        noteRecord.current.content_hash,
+        expect.objectContaining({
+          set: expect.objectContaining({
+            workspace_tags: [],
+            workspaces: [],
+          }),
+        }),
+        expect.any(String),
+      )
+    })
+  })
 })
+

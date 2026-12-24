@@ -522,15 +522,15 @@ export function MyBox({
   }, [])
 
   const handlePanelMutated = useCallback(async () => {
+    const startReqId = panelReqRef.current
+    const targetId = selectedRecord?.id ?? null
     cache.invalidate('mybox:everything')
     await Promise.all([loadLifeMap(), loadHistory()])
     allRecords.reload()
-    if (selectedRecord) {
-      const targetId = selectedRecord.id
-      const reqId = ++panelReqRef.current
+    if (targetId && panelReqRef.current === startReqId) {
       try {
         const refreshed = await api.getRecord(targetId)
-        if (reqId !== panelReqRef.current) return
+        if (panelReqRef.current !== startReqId) return
         if (refreshed.current.trashed) {
           setSelectedRecord(null)
         } else {
@@ -567,11 +567,23 @@ export function MyBox({
                 key={item.id}
                 className={`${css.itemRow} ${css.itemRowClickable} ${isSelected ? css.itemRowSelected : ''}`}
                 data-testid={`lifemap-item-${item.id}`}
-                onClick={(e) => void openRecordById(item.id, e.currentTarget)}
+                onClick={(e) => {
+                  const titleBtn = e.currentTarget.querySelector<HTMLElement>(`.${css.itemTitleBtn}`)
+                  void openRecordById(item.id, titleBtn ?? e.currentTarget)
+                }}
               >
                 <div className={css.itemTop}>
                   <div className={css.itemTitleGroup}>
-                    <div className={css.itemTitle}>{item.title}</div>
+                    <button
+                      type="button"
+                      className={`${css.itemTitleBtn} ${css.itemTitle}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void openRecordById(item.id, e.currentTarget)
+                      }}
+                    >
+                      {item.title}
+                    </button>
                     <div className={css.itemMeta}>
                       {item.workspaces.length > 0 ? (
                         item.workspaces.map((ws) => (
@@ -984,11 +996,23 @@ export function MyBox({
                     key={row.id}
                     className={`${css.itemRow} ${css.itemRowClickable} ${isSelected ? css.itemRowSelected : ''}`}
                     data-testid={`mybox-record-${row.id}`}
-                    onClick={(e) => openRecordPanel(row, e.currentTarget)}
+                    onClick={(e) => {
+                      const titleBtn = e.currentTarget.querySelector<HTMLElement>(`.${css.itemTitleBtn}`)
+                      openRecordPanel(row, titleBtn ?? e.currentTarget)
+                    }}
                   >
                     <div className={css.itemTop}>
                       <div className={css.itemTitleGroup}>
-                        <div className={css.itemTitle}>{title}</div>
+                        <button
+                          type="button"
+                          className={`${css.itemTitleBtn} ${css.itemTitle}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            openRecordPanel(row, e.currentTarget)
+                          }}
+                        >
+                          {title}
+                        </button>
                         <div className={css.itemMeta}>
                           <span className={css.metaPill} style={kindPillStyle}>
                             {humanizeKind(effectiveKind)}

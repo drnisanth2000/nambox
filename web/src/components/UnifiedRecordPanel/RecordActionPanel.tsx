@@ -66,6 +66,7 @@ export function RecordActionPanel({
   const drawerRef = useRef<HTMLDivElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const submitNonceRef = useRef(0)
+  const busyRef = useRef(false)
   const mountedRef = useRef(true)
 
   const open = Boolean(record || loading || loadError)
@@ -182,7 +183,7 @@ export function RecordActionPanel({
     nonce: number,
   ) => {
     const trimmed = senderAddr.trim()
-    if (!trimmed) return
+    if (!trimmed || workspaces.length === 0) return
     const existing = await api.listRules()
     const match = existing.find((r) =>
       r.when.sender?.trim().toLowerCase() === trimmed.toLowerCase()
@@ -209,6 +210,8 @@ export function RecordActionPanel({
     draft: ProposalDraftState,
     opts?: { retryStep?: PartialFailureStep },
   ) => {
+    if (busyRef.current) return
+    busyRef.current = true
     setFailedStep(null)
     setError(null)
     setNotice(null)
@@ -216,480 +219,513 @@ export function RecordActionPanel({
     const nonce = submitNonceRef.current
     const targetSafe = resolveSafeRecordDisplay(target)
 
-    // Non-mail records (Quick Capture, Note, Deal, etc.) update via canonical editRecord.
-    if (target.kind !== 'mail') {
-      if (targetSafe.masked) {
-        setError('Protected or encrypted record cannot be edited in plaintext.')
-        return
-      }
-      const movingToBin = draft.retention === 'ignore' || draft.disposition === 'bin'
-      try {
+    try {
+      // Non-mail records (Quick Capture, Note, Deal, etc.) update via canonical editRecord.
+      if (target.kind !== 'mail') {
+        if (targetSafe.masked) {
+          setError('Protected or encrypted record cannot be edited in plaintext.')
+          return
+        }
+        const movingToBin = draft.retention === 'ignore' || draft.disposition === 'bin'
+        const existingWorkspaces = workspacesOfRecord(target)
+        const workspacesChanged =
+          draft.workspaces.length !== existingWorkspaces.length
+          || draft.workspaces.some((w) => !existingWorkspaces.includes(w))
         const nextFields: Record<string, unknown> = {}
-        if (draft.workspaces.length > 0) {
+        if (workspacesChanged) {
           nextFields.workspace_tags = draft.workspaces
           nextFields.workspaces = draft.workspaces
         }
-        if (targetSafe.isCapture) {
+        if (targetSafe.isCapture && target.current.fields.inbox_state !== 'triaged') {
           nextFields.inbox_state = 'triaged'
         }
         const remark = draft.internalRemark.trim()
-        const bodyPatch = remark
-          ? { body: { op: 'replace' as const, text: target.current.body ? `${target.current.body}\n\n[Remark] ${remark}` : `[Remark] ${remark}` } }
-          : {}
-        await api.editRecord(
-          target.id,
-          target.current.id,
-          target.current.content_hash,
-          {
-            ...(Object.keys(nextFields).length > 0 ? { set: nextFields } : {}),
-            ...bodyPatch,
-            ...(movingToBin ? { trashed: true } : {}),
-          },
-          boundedKey('urp-rec-edit', [target.id, target.current.id, movingToBin ? 'bin' : 'save'], nonce),
-        )
-        if (!mountedRef.current) return
-        setNotice(movingToBin ? 'Moved record to Bin.' : 'Saved record updates.')
-        await onMutated?.()
-      } catch (err) {
-        if (!mountedRef.current) return
-        setError(err instanceof Error && err.message ? err.message : 'Could not update record.')
-      }
-      return
-    }
-
-    const retryStep = opts?.retryStep ?? null
-    const startFrom = retryStep?.stepKey ?? null
-    let skipping = startFrom !== null
-    let queuedOutbox = false
-    let wroteServer = false
-
-    const shouldRun = (stepKey: string): boolean => {
-      if (!skipping) return true
-      if (stepKey === startFrom) {
-        skipping = false
-        return true
-      }
-      return false
-    }
-
-    const keyForStep = (stepKey: string, prefix: string, parts: string[]): string => {
-      if (retryStep && retryStep.stepKey === stepKey && retryStep.retryableWithSameKey) {
-        return retryStep.idempotencyKey
-      }
-      return boundedKey(prefix, parts, nonce)
-    }
-
-    // Step 2: PDF Filing (never on held or un-decrypted PHI)
-    if (draft.retention !== 'ignore' && !targetSafe.masked) {
-      const atts = extractAttachments(target)
-      const savedPdfs = atts.filter((att) => {
-        if (att.quarantined || !att.isPdf) return false
-        const act = draft.attachmentActions[att.id]
-        return act === 'save' || act === 'rename'
-      })
-      if (savedPdfs.length > 0 && draft.filingValid === false) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'pdf-validation',
-          label: 'Filing destination',
-          error: draft.filingError || 'Invalid filing destination — fix Step 2 before approving.',
-          idempotencyKey: keyForStep('pdf-validation', 'urp-pdf-val', [target.id, draft.filingFolder]),
-          draft,
-          retryableWithSameKey: false,
-        })
+        if (Object.keys(nextFields).length === 0 && !remark && !movingToBin) {
+          setNotice('No changes to apply.')
+          return
+        }
+        try {
+          const bodyPatch = remark
+            ? { body: { op: 'replace' as const, text: target.current.body ? `${target.current.body}\n\n[Remark] ${remark}` : `[Remark] ${remark}` } }
+            : {}
+          await api.editRecord(
+            target.id,
+            target.current.id,
+            target.current.content_hash,
+            {
+              ...(Object.keys(nextFields).length > 0 ? { set: nextFields } : {}),
+              ...bodyPatch,
+              ...(movingToBin ? { trashed: true } : {}),
+            },
+            boundedKey('urp-rec-edit', [target.id, target.current.id, movingToBin ? 'bin' : 'save'], nonce),
+          )
+          if (!mountedRef.current) return
+          setNotice(movingToBin ? 'Moved record to Bin.' : 'Saved record updates.')
+          await onMutated?.()
+        } catch (err) {
+          if (!mountedRef.current) return
+          setError(err instanceof Error && err.message ? err.message : 'Could not update record.')
+        }
         return
       }
-      const useSharedFilingName = savedPdfs.length === 1
-      for (const att of savedPdfs) {
-        const action = draft.attachmentActions[att.id]
-        const stepKey = `pdf-${att.id}`
-        if (!shouldRun(stepKey)) continue
-        if (!att.sha256) {
-          setFailedStep({
+
+      const retryStep = opts?.retryStep ?? null
+      const startFrom = retryStep?.stepKey ?? null
+      let skipping = startFrom !== null
+      let queuedOutbox = false
+      let wroteServer = false
+
+      const shouldRun = (stepKey: string): boolean => {
+        if (!skipping) return true
+        if (stepKey === startFrom) {
+          skipping = false
+          return true
+        }
+        return false
+      }
+
+      const keyForStep = (stepKey: string, prefix: string, parts: string[]): string => {
+        if (retryStep && retryStep.stepKey === stepKey && retryStep.retryableWithSameKey) {
+          return retryStep.idempotencyKey
+        }
+        return boundedKey(prefix, parts, nonce)
+      }
+
+      const failStep = async (step: PartialFailureStep) => {
+        setFailedStep(step)
+        if (wroteServer) {
+          rulesData.reload()
+          await onMutated?.()
+        }
+      }
+
+      // Step 2: PDF Filing (never on held or un-decrypted PHI)
+      if (draft.retention !== 'ignore' && !targetSafe.masked) {
+        const atts = extractAttachments(target)
+        const savedPdfs = atts.filter((att) => {
+          if (att.quarantined || !att.isPdf) return false
+          const act = draft.attachmentActions[att.id]
+          return act === 'save' || act === 'rename'
+        })
+        if (savedPdfs.length > 0 && draft.filingValid === false) {
+          await failStep({
             mailId: target.id,
-            stepKey,
-            label: `File ${att.name}`,
-            error: 'Attachment SHA-256 hash is not available yet — sync this mail before filing.',
-            idempotencyKey: keyForStep(stepKey, 'urp-pdf', [target.id, att.id, draft.filingFolder]),
+            stepKey: 'pdf-validation',
+            label: 'Filing destination',
+            error: draft.filingError || 'Invalid filing destination — fix Step 2 before approving.',
+            idempotencyKey: keyForStep('pdf-validation', 'urp-pdf-val', [target.id, draft.filingFolder]),
             draft,
             retryableWithSameKey: false,
           })
           return
         }
-        const passwordProtected = Boolean(att.passwordProtected || (useSharedFilingName && draft.filingPasswordProtected))
-        const resolvedName = passwordProtected
-          ? null
-          : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '')
-            || (useSharedFilingName ? (draft.filingFileName?.trim() || '') : '')
-            || att.name
-        const fileKey = keyForStep(stepKey, 'urp-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'])
+        const useSharedFilingName = savedPdfs.length === 1
+        for (const att of savedPdfs) {
+          const action = draft.attachmentActions[att.id]
+          const stepKey = `pdf-${att.id}`
+          if (!shouldRun(stepKey)) continue
+          if (!att.sha256) {
+            await failStep({
+              mailId: target.id,
+              stepKey,
+              label: `File ${att.name}`,
+              error: 'Attachment SHA-256 hash is not available yet — sync this mail before filing.',
+              idempotencyKey: keyForStep(stepKey, 'urp-pdf', [target.id, att.id, draft.filingFolder]),
+              draft,
+              retryableWithSameKey: false,
+            })
+            return
+          }
+          const passwordProtected = Boolean(att.passwordProtected || (useSharedFilingName && draft.filingPasswordProtected))
+          const resolvedName = passwordProtected
+            ? null
+            : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '')
+              || (useSharedFilingName ? (draft.filingFileName?.trim() || '') : '')
+              || att.name
+          const fileKey = keyForStep(stepKey, 'urp-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'])
+          try {
+            const created = await api.createActionProposal(
+              'pdf.file',
+              {
+                mail_id: target.id,
+                attachment_name: att.name,
+                attachment_hash: att.sha256,
+                folder: draft.filingFolder,
+                naming: 'iso_date_content',
+                file_name: resolvedName,
+                password_protected: passwordProtected,
+                target: draft.filingTarget,
+                workspace: draft.filingWorkspace || draft.workspaces[0] || tagOptions[0]?.key || 'Personal',
+                ...(draft.filingFyFolder ? { fy_folder: draft.filingFyFolder } : {}),
+                ...(draft.filingCategory ? { category: draft.filingCategory } : {}),
+                ...(draft.filingPermanent !== undefined ? { permanent: draft.filingPermanent } : {}),
+              },
+              `File attachment ${att.name} to ${draft.filingFolder}`,
+              target.id,
+              fileKey,
+            )
+            await api.approveAction(created.id, created.action_hash, `${fileKey}-ok`)
+            queuedOutbox = true
+            wroteServer = true
+          } catch (err) {
+            await failStep({
+              mailId: target.id,
+              stepKey,
+              label: `File ${att.name}`,
+              error: err instanceof Error ? err.message : 'Failed to file attachment',
+              idempotencyKey: fileKey,
+              draft,
+              retryableWithSameKey: !(err instanceof ApiError),
+            })
+            return
+          }
+        }
+      }
+
+      let activeVersionId = target.current.id
+      let activeContentHash = target.current.content_hash
+
+      // Step 3A: Workspace tags
+      const existingTags = Array.isArray(target.current.fields.workspace_tags)
+        ? (target.current.fields.workspace_tags as string[])
+        : []
+      const tagsChanged = draft.retention !== 'ignore'
+        && (draft.workspaces.length !== existingTags.length
+          || draft.workspaces.some((w) => !existingTags.includes(w)))
+
+      if (shouldRun('tags') && tagsChanged) {
+        const tagKey = keyForStep('tags', 'urp-tags', [target.id, activeContentHash, draft.workspaces.join(',')])
+        if (targetSafe.masked) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'tags',
+            label: 'Update Workspaces',
+            error: 'Protected / encrypted mail cannot accept plaintext workspace edits.',
+            idempotencyKey: tagKey,
+            draft,
+            retryableWithSameKey: false,
+          })
+          return
+        }
         try {
-          const created = await api.createActionProposal(
-            'pdf.file',
+          const res = await api.tagMail(target.id, activeVersionId, activeContentHash, draft.workspaces, tagKey)
+          activeVersionId = res.version.id
+          activeContentHash = res.version.content_hash
+          wroteServer = true
+        } catch (err) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'tags',
+            label: 'Update Workspaces',
+            error: err instanceof Error ? err.message : 'Failed to update workspaces',
+            idempotencyKey: tagKey,
+            draft,
+            retryableWithSameKey: !(err instanceof ApiError),
+          })
+          return
+        }
+      }
+
+      // Step 3B: Gmail labels
+      if (draft.retention !== 'ignore') {
+        const existingLabels = labelsOfMailRecord(target)
+        for (const lbl of draft.gmailLabels) {
+          const stepKey = `label-add-${shortKeyHash(lbl)}`
+          if (!shouldRun(stepKey) || existingLabels.includes(lbl)) continue
+          const lblKey = keyForStep(stepKey, 'urp-ladd', [target.id, lbl])
+          try {
+            const created = await api.createActionProposal(
+              'mail.label_add',
+              { mail_id: target.id, label: lbl },
+              `Add Gmail label "${lbl}"`,
+              target.id,
+              lblKey,
+            )
+            await api.approveAction(created.id, created.action_hash, `${lblKey}-ok`)
+            queuedOutbox = true
+            wroteServer = true
+          } catch (err) {
+            await failStep({
+              mailId: target.id,
+              stepKey,
+              label: `Add Gmail label ${lbl}`,
+              error: err instanceof Error ? err.message : 'Failed to add Gmail label',
+              idempotencyKey: lblKey,
+              draft,
+              retryableWithSameKey: !(err instanceof ApiError),
+            })
+            return
+          }
+        }
+        for (const lbl of existingLabels) {
+          const stepKey = `label-rem-${shortKeyHash(lbl)}`
+          if (!shouldRun(stepKey) || draft.gmailLabels.includes(lbl)) continue
+          const lblKey = keyForStep(stepKey, 'urp-lrem', [target.id, lbl])
+          try {
+            const created = await api.createActionProposal(
+              'mail.label_remove',
+              { mail_id: target.id, label: lbl },
+              `Remove Gmail label "${lbl}"`,
+              target.id,
+              lblKey,
+            )
+            await api.approveAction(created.id, created.action_hash, `${lblKey}-ok`)
+            queuedOutbox = true
+            wroteServer = true
+          } catch (err) {
+            await failStep({
+              mailId: target.id,
+              stepKey,
+              label: `Remove Gmail label ${lbl}`,
+              error: err instanceof Error ? err.message : 'Failed to remove Gmail label',
+              idempotencyKey: lblKey,
+              draft,
+              retryableWithSameKey: !(err instanceof ApiError),
+            })
+            return
+          }
+        }
+      }
+
+      // Step 4: Internal Remark
+      if (shouldRun('remark') && draft.retention !== 'ignore' && draft.internalRemark.trim()) {
+        const remarkKey = keyForStep('remark', 'urp-remark', [target.id, activeContentHash, draft.internalRemark.trim()])
+        if (targetSafe.masked) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'remark',
+            label: 'Save Internal Remark',
+            error: 'Protected / encrypted mail cannot accept plaintext remarks.',
+            idempotencyKey: remarkKey,
+            draft,
+            retryableWithSameKey: false,
+          })
+          return
+        }
+        const updatedBody = target.current.body
+          ? `${target.current.body}\n\n[Remark] ${draft.internalRemark.trim()}`
+          : `[Remark] ${draft.internalRemark.trim()}`
+        try {
+          const nextVer = await api.editRecord(
+            target.id,
+            activeVersionId,
+            activeContentHash,
+            { body: { op: 'replace', text: updatedBody } },
+            remarkKey,
+          )
+          activeVersionId = nextVer.id
+          activeContentHash = nextVer.content_hash
+          wroteServer = true
+        } catch (err) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'remark',
+            label: 'Save Internal Remark',
+            error: err instanceof Error ? err.message : 'Failed to save internal remark',
+            idempotencyKey: remarkKey,
+            draft,
+            retryableWithSameKey: !(err instanceof ApiError),
+          })
+          return
+        }
+      }
+
+      // Step 5B: Reply / Draft follow-up
+      if (
+        shouldRun('reply-draft')
+        && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
+        && draft.replyText.trim()
+      ) {
+        const draftKey = keyForStep('reply-draft', 'urp-draft', [target.id, draft.replyText.trim()])
+        if (targetSafe.masked) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'reply-draft',
+            label: 'Save Reply Draft',
+            error: 'Protected / encrypted mail cannot create plaintext reply drafts.',
+            idempotencyKey: draftKey,
+            draft,
+            retryableWithSameKey: false,
+          })
+          return
+        }
+        const rawSender = targetSafe.sender
+        const recipientEmail = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
+        try {
+          const identities = await fetchVerifiedSendAs()
+          const primaryWs = (draft.workspaces[0] ?? '').toLowerCase()
+          const matched = identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
+            ?? identities.find((id) => id.verified)
+          const fromAddress = matched?.address?.trim() ?? ''
+          if (!fromAddress) {
+            await failStep({
+              mailId: target.id,
+              stepKey: 'reply-draft',
+              label: 'Save Reply Draft',
+              error: 'No verified send-as address is configured for this workspace.',
+              idempotencyKey: draftKey,
+              draft,
+              retryableWithSameKey: false,
+            })
+            return
+          }
+          if (!recipientEmail || !recipientEmail.includes('@')) {
+            await failStep({
+              mailId: target.id,
+              stepKey: 'reply-draft',
+              label: 'Save Reply Draft',
+              error: 'Cannot save reply draft: a valid recipient address is required.',
+              idempotencyKey: draftKey,
+              draft,
+              retryableWithSameKey: false,
+            })
+            return
+          }
+          await api.createActionProposal(
+            'mail.save_draft',
             {
               mail_id: target.id,
-              attachment_name: att.name,
-              attachment_hash: att.sha256,
-              folder: draft.filingFolder,
-              naming: 'iso_date_content',
-              file_name: resolvedName,
-              password_protected: passwordProtected,
-              target: draft.filingTarget,
-              workspace: draft.filingWorkspace || draft.workspaces[0] || tagOptions[0]?.key || 'Personal',
-              ...(draft.filingFyFolder ? { fy_folder: draft.filingFyFolder } : {}),
-              ...(draft.filingCategory ? { category: draft.filingCategory } : {}),
-              ...(draft.filingPermanent !== undefined ? { permanent: draft.filingPermanent } : {}),
+              from_address: fromAddress,
+              to: [recipientEmail],
+              subject: `Re: ${targetSafe.title}`,
+              body: draft.replyText.trim(),
             },
-            `File attachment ${att.name} to ${draft.filingFolder}`,
+            'Save approval-gated reply draft from Record Action Panel.',
             target.id,
-            fileKey,
+            draftKey,
           )
-          await api.approveAction(created.id, created.action_hash, `${fileKey}-ok`)
           queuedOutbox = true
           wroteServer = true
         } catch (err) {
-          setFailedStep({
-            mailId: target.id,
-            stepKey,
-            label: `File ${att.name}`,
-            error: err instanceof Error ? err.message : 'Failed to file attachment',
-            idempotencyKey: fileKey,
-            draft,
-            retryableWithSameKey: !(err instanceof ApiError),
-          })
-          return
-        }
-      }
-    }
-
-    let activeVersionId = target.current.id
-    let activeContentHash = target.current.content_hash
-
-    // Step 3A: Workspace tags
-    const existingTags = Array.isArray(target.current.fields.workspace_tags)
-      ? (target.current.fields.workspace_tags as string[])
-      : []
-    const tagsChanged = draft.retention !== 'ignore'
-      && (draft.workspaces.length !== existingTags.length
-        || draft.workspaces.some((w) => !existingTags.includes(w)))
-
-    if (shouldRun('tags') && tagsChanged) {
-      const tagKey = keyForStep('tags', 'urp-tags', [target.id, activeContentHash, draft.workspaces.join(',')])
-      if (targetSafe.masked) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'tags',
-          label: 'Update Workspaces',
-          error: 'Protected / encrypted mail cannot accept plaintext workspace edits.',
-          idempotencyKey: tagKey,
-          draft,
-          retryableWithSameKey: false,
-        })
-        return
-      }
-      try {
-        const res = await api.tagMail(target.id, activeVersionId, activeContentHash, draft.workspaces, tagKey)
-        activeVersionId = res.version.id
-        activeContentHash = res.version.content_hash
-        wroteServer = true
-      } catch (err) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'tags',
-          label: 'Update Workspaces',
-          error: err instanceof Error ? err.message : 'Failed to update workspaces',
-          idempotencyKey: tagKey,
-          draft,
-          retryableWithSameKey: !(err instanceof ApiError),
-        })
-        return
-      }
-    }
-
-    // Step 3B: Gmail labels
-    if (draft.retention !== 'ignore') {
-      const existingLabels = labelsOfMailRecord(target)
-      for (const lbl of draft.gmailLabels) {
-        const stepKey = `label-add-${shortKeyHash(lbl)}`
-        if (!shouldRun(stepKey) || existingLabels.includes(lbl)) continue
-        const lblKey = keyForStep(stepKey, 'urp-ladd', [target.id, lbl])
-        try {
-          const created = await api.createActionProposal(
-            'mail.label_add',
-            { mail_id: target.id, label: lbl },
-            `Add Gmail label "${lbl}"`,
-            target.id,
-            lblKey,
-          )
-          await api.approveAction(created.id, created.action_hash, `${lblKey}-ok`)
-          queuedOutbox = true
-          wroteServer = true
-        } catch (err) {
-          setFailedStep({
-            mailId: target.id,
-            stepKey,
-            label: `Add Gmail label ${lbl}`,
-            error: err instanceof Error ? err.message : 'Failed to add Gmail label',
-            idempotencyKey: lblKey,
-            draft,
-            retryableWithSameKey: !(err instanceof ApiError),
-          })
-          return
-        }
-      }
-      for (const lbl of existingLabels) {
-        const stepKey = `label-rem-${shortKeyHash(lbl)}`
-        if (!shouldRun(stepKey) || draft.gmailLabels.includes(lbl)) continue
-        const lblKey = keyForStep(stepKey, 'urp-lrem', [target.id, lbl])
-        try {
-          const created = await api.createActionProposal(
-            'mail.label_remove',
-            { mail_id: target.id, label: lbl },
-            `Remove Gmail label "${lbl}"`,
-            target.id,
-            lblKey,
-          )
-          await api.approveAction(created.id, created.action_hash, `${lblKey}-ok`)
-          queuedOutbox = true
-          wroteServer = true
-        } catch (err) {
-          setFailedStep({
-            mailId: target.id,
-            stepKey,
-            label: `Remove Gmail label ${lbl}`,
-            error: err instanceof Error ? err.message : 'Failed to remove Gmail label',
-            idempotencyKey: lblKey,
-            draft,
-            retryableWithSameKey: !(err instanceof ApiError),
-          })
-          return
-        }
-      }
-    }
-
-    // Step 4: Internal Remark
-    if (shouldRun('remark') && draft.retention !== 'ignore' && draft.internalRemark.trim()) {
-      const remarkKey = keyForStep('remark', 'urp-remark', [target.id, activeContentHash, draft.internalRemark.trim()])
-      if (targetSafe.masked) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'remark',
-          label: 'Save Internal Remark',
-          error: 'Protected / encrypted mail cannot accept plaintext remarks.',
-          idempotencyKey: remarkKey,
-          draft,
-          retryableWithSameKey: false,
-        })
-        return
-      }
-      const updatedBody = target.current.body
-        ? `${target.current.body}\n\n[Remark] ${draft.internalRemark.trim()}`
-        : `[Remark] ${draft.internalRemark.trim()}`
-      try {
-        const nextVer = await api.editRecord(
-          target.id,
-          activeVersionId,
-          activeContentHash,
-          { body: { op: 'replace', text: updatedBody } },
-          remarkKey,
-        )
-        activeVersionId = nextVer.id
-        activeContentHash = nextVer.content_hash
-        wroteServer = true
-      } catch (err) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'remark',
-          label: 'Save Internal Remark',
-          error: err instanceof Error ? err.message : 'Failed to save internal remark',
-          idempotencyKey: remarkKey,
-          draft,
-          retryableWithSameKey: !(err instanceof ApiError),
-        })
-        return
-      }
-    }
-
-    // Step 5B: Reply / Draft follow-up
-    if (
-      shouldRun('reply-draft')
-      && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
-      && draft.replyText.trim()
-    ) {
-      const draftKey = keyForStep('reply-draft', 'urp-draft', [target.id, draft.replyText.trim()])
-      if (targetSafe.masked) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'reply-draft',
-          label: 'Save Reply Draft',
-          error: 'Protected / encrypted mail cannot create plaintext reply drafts.',
-          idempotencyKey: draftKey,
-          draft,
-          retryableWithSameKey: false,
-        })
-        return
-      }
-      const rawSender = targetSafe.sender
-      const recipientEmail = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
-      try {
-        const identities = await fetchVerifiedSendAs()
-        const primaryWs = (draft.workspaces[0] ?? '').toLowerCase()
-        const matched = identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
-          ?? identities.find((id) => id.verified)
-        const fromAddress = matched?.address?.trim() ?? ''
-        if (!fromAddress) {
-          setFailedStep({
+          await failStep({
             mailId: target.id,
             stepKey: 'reply-draft',
             label: 'Save Reply Draft',
-            error: 'No verified send-as address is configured for this workspace.',
+            error: err instanceof Error ? err.message : 'Failed to create reply draft proposal',
             idempotencyKey: draftKey,
             draft,
-            retryableWithSameKey: false,
+            retryableWithSameKey: !(err instanceof ApiError),
           })
           return
         }
-        if (!recipientEmail || !recipientEmail.includes('@')) {
-          setFailedStep({
+      }
+
+      // Step 5A: Disposition
+      const effectiveDisposition = draft.retention === 'ignore'
+        ? 'bin'
+        : (draft.disposition === 'keep' && draft.removeInbox ? 'archive' : draft.disposition)
+
+      if (effectiveDisposition === 'spam') {
+        setError('Report Spam is not available yet — use Bin (30d) instead.')
+        if (wroteServer) {
+          rulesData.reload()
+          await onMutated?.()
+        }
+        return
+      }
+
+      if (shouldRun('disposition') && effectiveDisposition === 'bin') {
+        const binKey = keyForStep('disposition', 'urp-bin', [target.id, activeContentHash])
+        const eraseContent = draft.retention === 'ignore'
+        try {
+          const created = await api.createActionProposal(
+            'mail.trash',
+            eraseContent ? { mail_id: target.id, erase_content: true } : { mail_id: target.id },
+            eraseContent ? 'Ignore & Bin (zero body retained).' : 'Move mail to Bin (30d).',
+            target.id,
+            binKey,
+          )
+          await api.approveAction(created.id, created.action_hash, `${binKey}-ok`)
+          queuedOutbox = true
+          wroteServer = true
+        } catch (err) {
+          await failStep({
             mailId: target.id,
-            stepKey: 'reply-draft',
-            label: 'Save Reply Draft',
-            error: 'Cannot save reply draft: a valid recipient address is required.',
-            idempotencyKey: draftKey,
+            stepKey: 'disposition',
+            label: 'Move to Bin',
+            error: err instanceof Error ? err.message : 'Failed to approve move to Bin',
+            idempotencyKey: binKey,
             draft,
-            retryableWithSameKey: false,
+            retryableWithSameKey: !(err instanceof ApiError),
           })
           return
         }
-        await api.createActionProposal(
-          'mail.save_draft',
-          {
-            mail_id: target.id,
-            from_address: fromAddress,
-            to: [recipientEmail],
-            subject: `Re: ${targetSafe.title}`,
-            body: draft.replyText.trim(),
-          },
-          'Save approval-gated reply draft from Record Action Panel.',
-          target.id,
-          draftKey,
-        )
-        queuedOutbox = true
-        wroteServer = true
-      } catch (err) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'reply-draft',
-          label: 'Save Reply Draft',
-          error: err instanceof Error ? err.message : 'Failed to create reply draft proposal',
-          idempotencyKey: draftKey,
-          draft,
-          retryableWithSameKey: !(err instanceof ApiError),
-        })
-        return
+      } else if (shouldRun('disposition') && effectiveDisposition === 'archive') {
+        const archKey = keyForStep('disposition', 'urp-arch', [target.id, activeContentHash])
+        try {
+          const created = await api.createActionProposal(
+            'mail.archive',
+            { mail_id: target.id },
+            'Archive email from Record Action Panel.',
+            target.id,
+            archKey,
+          )
+          await api.approveAction(created.id, created.action_hash, `${archKey}-ok`)
+          queuedOutbox = true
+          wroteServer = true
+        } catch (err) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'disposition',
+            label: 'Archive Email',
+            error: err instanceof Error ? err.message : 'Failed to approve archive',
+            idempotencyKey: archKey,
+            draft,
+            retryableWithSameKey: !(err instanceof ApiError),
+          })
+          return
+        }
       }
-    }
 
-    // Step 5A: Disposition
-    const effectiveDisposition = draft.retention === 'ignore'
-      ? 'bin'
-      : (draft.disposition === 'keep' && draft.removeInbox ? 'archive' : draft.disposition)
-
-    if (effectiveDisposition === 'spam') {
-      setError('Report Spam is not available yet — use Bin (30d) instead.')
-      return
-    }
-
-    if (shouldRun('disposition') && effectiveDisposition === 'bin') {
-      const binKey = keyForStep('disposition', 'urp-bin', [target.id, activeContentHash])
-      const eraseContent = draft.retention === 'ignore'
-      try {
-        const created = await api.createActionProposal(
-          'mail.trash',
-          eraseContent ? { mail_id: target.id, erase_content: true } : { mail_id: target.id },
-          eraseContent ? 'Ignore & Bin (zero body retained).' : 'Move mail to Bin (30d).',
-          target.id,
-          binKey,
-        )
-        await api.approveAction(created.id, created.action_hash, `${binKey}-ok`)
-        queuedOutbox = true
-        wroteServer = true
-      } catch (err) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'disposition',
-          label: 'Move to Bin',
-          error: err instanceof Error ? err.message : 'Failed to approve move to Bin',
-          idempotencyKey: binKey,
-          draft,
-          retryableWithSameKey: !(err instanceof ApiError),
-        })
-        return
+      // Save as Rule (Learning) — requires at least one workspace tag (server rejects empty add_tags with 422)
+      const ruleActionMap: Record<'keep' | 'archive' | 'bin', 'keep' | 'archive' | 'trash'> = {
+        keep: 'keep',
+        archive: 'archive',
+        bin: 'trash',
       }
-    } else if (shouldRun('disposition') && effectiveDisposition === 'archive') {
-      const archKey = keyForStep('disposition', 'urp-arch', [target.id, activeContentHash])
-      try {
-        const created = await api.createActionProposal(
-          'mail.archive',
-          { mail_id: target.id },
-          'Archive email from Record Action Panel.',
-          target.id,
-          archKey,
-        )
-        await api.approveAction(created.id, created.action_hash, `${archKey}-ok`)
-        queuedOutbox = true
-        wroteServer = true
-      } catch (err) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'disposition',
-          label: 'Archive Email',
-          error: err instanceof Error ? err.message : 'Failed to approve archive',
-          idempotencyKey: archKey,
-          draft,
-          retryableWithSameKey: !(err instanceof ApiError),
-        })
-        return
+      if (
+        shouldRun('learn-rule')
+        && draft.learnRule
+        && draft.workspaces.length > 0
+        && !targetSafe.masked
+        && targetSafe.sender
+        && targetSafe.sender !== 'Unknown sender'
+      ) {
+        try {
+          await upsertLearnedRule(targetSafe.sender, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
+          wroteServer = true
+        } catch (err) {
+          await failStep({
+            mailId: target.id,
+            stepKey: 'learn-rule',
+            label: 'Save Learned Rule',
+            error: err instanceof Error ? err.message : 'Failed to save learned rule',
+            idempotencyKey: keyForStep('learn-rule', 'urp-rule', [target.id, targetSafe.sender]),
+            draft,
+            retryableWithSameKey: !(err instanceof ApiError),
+          })
+          return
+        }
       }
-    }
 
-    // Save as Rule (Learning)
-    const ruleActionMap: Record<'keep' | 'archive' | 'bin', 'keep' | 'archive' | 'trash'> = {
-      keep: 'keep',
-      archive: 'archive',
-      bin: 'trash',
+      if (!mountedRef.current) return
+      setNotice(
+        queuedOutbox
+          ? 'Approved and queued in Outbox.'
+          : wroteServer
+            ? 'Saved changes.'
+            : 'No changes to apply.',
+      )
+      rulesData.reload()
+      await onMutated?.()
+    } finally {
+      busyRef.current = false
     }
-    if (shouldRun('learn-rule') && draft.learnRule && !targetSafe.masked && targetSafe.sender && targetSafe.sender !== 'Unknown sender') {
-      try {
-        await upsertLearnedRule(targetSafe.sender, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
-        wroteServer = true
-      } catch (err) {
-        setFailedStep({
-          mailId: target.id,
-          stepKey: 'learn-rule',
-          label: 'Save Learned Rule',
-          error: err instanceof Error ? err.message : 'Failed to save learned rule',
-          idempotencyKey: keyForStep('learn-rule', 'urp-rule', [target.id, targetSafe.sender]),
-          draft,
-          retryableWithSameKey: !(err instanceof ApiError),
-        })
-        return
-      }
-    }
-
-    if (!mountedRef.current) return
-    setNotice(
-      queuedOutbox
-        ? 'Approved and queued in Outbox.'
-        : wroteServer
-          ? 'Saved changes.'
-          : 'No changes to apply.',
-    )
-    rulesData.reload()
-    await onMutated?.()
   }, [api, onMutated, rulesData, tagOptions, upsertLearnedRule])
 
   const handleIgnoreAndBin = useCallback(async (target: RecordView) => {
+    if (busyRef.current) return
+    busyRef.current = true
     setError(null)
     setNotice(null)
     submitNonceRef.current += 1
@@ -723,10 +759,14 @@ export function RecordActionPanel({
     } catch (err) {
       if (!mountedRef.current) return
       setError(err instanceof Error && err.message ? err.message : 'Could not move item to Bin.')
+    } finally {
+      busyRef.current = false
     }
   }, [api, onMutated])
 
   const handleDeleteForever = useCallback(async (target: RecordView) => {
+    if (busyRef.current) return
+    busyRef.current = true
     setError(null)
     setNotice(null)
     submitNonceRef.current += 1
@@ -760,6 +800,8 @@ export function RecordActionPanel({
     } catch (err) {
       if (!mountedRef.current) return
       setError(err instanceof Error && err.message ? err.message : 'Could not delete item permanently.')
+    } finally {
+      busyRef.current = false
     }
   }, [api, onMutated])
 
@@ -768,8 +810,15 @@ export function RecordActionPanel({
       setFailedStep(null)
       return
     }
-    await runCommit(record, step.draft, { retryStep: step })
-  }, [record, runCommit])
+    if (busyRef.current) return
+    let fresh = record
+    try {
+      fresh = await api.getRecord(record.id)
+    } catch {
+      // Fall back to current record prop if lookup is unavailable
+    }
+    await runCommit(fresh, step.draft, { retryStep: step })
+  }, [api, record, runCommit])
 
   if (!open) return null
 

@@ -711,13 +711,13 @@ export function Outbox({
   }, [])
 
   const handlePanelMutated = useCallback(async () => {
+    const startReqId = panelReqRef.current
+    const targetId = selectedRecord?.id ?? null
     await refreshAll()
-    if (selectedRecord) {
-      const targetId = selectedRecord.id
-      const reqId = ++panelReqRef.current
+    if (targetId && panelReqRef.current === startReqId) {
       try {
         const refreshed = await api.getRecord(targetId)
-        if (reqId !== panelReqRef.current) return
+        if (panelReqRef.current !== startReqId) return
         setSelectedRecord(refreshed)
       } catch {
         // Ignore if record was erased

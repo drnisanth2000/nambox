@@ -140,7 +140,16 @@ export function Sidebar({
   const search = useLocationSearch()
   const activeWorkspace = matchWorkspaceRoute(route, search)
   const searchParams = new URLSearchParams(search)
-  const activeTag = route === '/inbox' ? (searchParams.get('tag') || null) : null
+  const activeTag = (() => {
+    if (!route.startsWith('/tags/')) return null
+    const raw = route.slice('/tags/'.length)
+    if (!raw) return null
+    try {
+      return decodeURIComponent(raw)
+    } catch {
+      return raw
+    }
+  })()
   const activeLabel = route === '/inbox' ? (searchParams.get('label') || null) : null
   const [workspacesOpen, setWorkspacesOpen] = useState(true)
   const [tagsOpen, setTagsOpen] = useState(true)
@@ -269,7 +278,7 @@ export function Sidebar({
           {tagsOpen ? (
             <nav aria-label="Tag links" className={css.places}>
               {DEFAULT_SIDEBAR_TAGS.map((tag) => {
-                const to = `/inbox?tag=${encodeURIComponent(tag)}`
+                const to = `/tags/${encodeURIComponent(tag)}`
                 const active = activeTag?.toLowerCase() === tag.toLowerCase()
                 return (
                   <Link

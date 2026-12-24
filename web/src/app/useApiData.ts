@@ -23,31 +23,20 @@ export interface UseApiDataOptions {
 type State<T> = { status: 'loading' | 'ready' | 'error'; data?: T; error?: unknown }
 
 const SIMPLE_API_CALL = /^\(?\s*([a-zA-Z_$][\w$]*)\s*\)?\s*=>\s*\1\.([a-zA-Z_$][\w$]*)\(\s*\)$/
-const fnIds = new WeakMap<(...args: never[]) => unknown, number>()
-let nextFnId = 0
-
-function getStableFnId(fn: (...args: never[]) => unknown): number {
-  let id = fnIds.get(fn)
-  if (id === undefined) {
-    id = ++nextFnId
-    fnIds.set(fn, id)
-  }
-  return id
-}
+// `listDevices` stays mounted on Settings across `revokeDevice()` (which dispatches `nambox:device-revoked`),
+// so it must not be auto-keyed into SwrCache where a device-revoked wipe would unmount the active list item.
+const AUTO_CACHE_EXCLUDED_METHODS = new Set(['listDevices'])
 
 /**
- * Derives a safe SWR cache key for unkeyed callers that pass either:
- *  - a pure zero-closure arrow like `(a) => a.getRegistry()`, or
- *  - a stable module-level named loader function (e.g. `loadMail`) with empty deps.
- * Inline closures like `() => loader()` are intentionally left unkeyed so distinct closures never collide.
+ * Derives a safe SWR cache key for unkeyed callers that pass a pure zero-closure
+ * arrow like `(a) => a.getRegistry()` with empty deps.
+ * Render-scoped closures/functions are intentionally left unkeyed so distinct
+ * closures never collide or mint new cache keys across re-renders.
  */
 function deriveAutoCacheKey<T>(load: (api: NamBoxApi) => Promise<T>, deps: unknown[]): string | undefined {
   if (deps.length > 0) return undefined
   const match = SIMPLE_API_CALL.exec(load.toString().trim())
-  if (match) return `auto:api:${match[2]}`
-  if (load.name && load.length >= 1) {
-    return `auto:fn:${getStableFnId(load as (...args: never[]) => unknown)}:${load.name}`
-  }
+  if (match && !AUTO_CACHE_EXCLUDED_METHODS.has(match[2]!)) return `auto:api:${match[2]}`
   return undefined
 }
 
@@ -59,8 +48,7 @@ export function useApiData<T>(
   const api = useApi()
   const writes = useWriteCount()
   const cache = useSwrCache()
-  const explicitCacheKey = options?.cacheKey
-  const cacheKey = explicitCacheKey ?? deriveAutoCacheKey(load, deps)
+  const cacheKey = options?.cacheKey ?? deriveAutoCacheKey(load, deps)
   const ignoreWrites = Boolean(options?.ignoreWrites)
   const keepPreviousData = options?.keepPreviousData ?? true
   const effectiveWrites = ignoreWrites ? 0 : writes
@@ -84,7 +72,7 @@ export function useApiData<T>(
 
   useEffect(() => {
     return cache.subscribeClear((reason) => {
-      if (reason === 'device-revoked' && !explicitCacheKey) return
+      if (reason === 'device-revoked' && !cacheKey) return
       wipedRef.current = reason !== 'erased'
       setState({ status: 'loading' })
       if (reason === 'erased') {
@@ -92,7 +80,7 @@ export function useApiData<T>(
         setTick((n) => n + 1)
       }
     })
-  }, [cache, explicitCacheKey])
+  }, [cache, cacheKey])
 
   useEffect(() => {
     const prevDeps = prevDepsRef.current

@@ -734,9 +734,46 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('Clinic workspace')
   })
 
-  it('renders pending count badges, TAGS links, and LABELS section even when Gmail labels are empty', async () => {
+  it('renders pending count badges, filters mail on TAGS click, and renders LABELS placeholders when empty', async () => {
     window.history.replaceState({}, '', '/inbox')
     const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const invoiceMail = {
+      ...sample,
+      id: '0190f100-0000-7000-8000-000000000001',
+      current: {
+        ...sample.current,
+        fields: {
+          title: 'Synthetic November Invoice #101',
+          sender: 'billing@vendor.example.test',
+          tags: ['Invoices'],
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    }
+    const untaggedMail = {
+      ...sample,
+      id: '0190f100-0000-7000-8000-000000000002',
+      current: {
+        ...sample.current,
+        fields: {
+          title: 'Untagged General Notice',
+          sender: 'info@general.example.test',
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    }
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail')) {
+        return { rows: [invoiceMail, untaggedMail], next_cursor: null }
+      }
+      return origQuery(q)
+    }
 
     render(
       <ApiProvider api={api}>
@@ -751,16 +788,19 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
 
     // Pending count badge appears on Inbox from bootstrap counts.
     const inboxBadge = await screen.findByTestId('nav-badge-inbox')
-    expect(Number(inboxBadge.textContent)).toBeGreaterThan(0)
+    expect(Number(inboxBadge.textContent)).toBe(2)
 
-    // TAGS section lists Invoices, Memorandums, Finance and navigates to /inbox?tag=<tag>.
+    // TAGS section lists Invoices, Memorandums, Finance and clicking Invoices filters to only Invoices-tagged mail.
     const tagsNav = screen.getByRole('navigation', { name: 'Tag links' })
     for (const tag of ['Invoices', 'Memorandums', 'Finance']) {
       expect(within(tagsNav).getByRole('link', { name: tag })).toBeTruthy()
     }
     fireEvent.click(within(tagsNav).getByRole('link', { name: 'Invoices' }))
-    expect(window.location.pathname).toBe('/inbox')
-    expect(window.location.search).toBe('?tag=Invoices')
+    expect(window.location.pathname).toBe('/tags/Invoices')
+    expect(await screen.findByRole('heading', { name: 'Invoices' })).toBeTruthy()
+    const filteredList = await screen.findByTestId('workspace-mail-list')
+    expect(filteredList.textContent).toContain('Synthetic November Invoice #101')
+    expect(filteredList.textContent).not.toContain('Untagged General Notice')
 
     // LABELS section renders placeholder labels + sync hint when Gmail labels are empty.
     const placeholder = screen.getByTestId('sidebar-labels-placeholder')
@@ -769,10 +809,110 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(placeholder.textContent).toContain('Follow-up')
     expect(placeholder.textContent).toContain('Sync Gmail to populate')
 
-    // Calm neutral "Gmail not connected" pill when lastPulledAt is null (never scary red error).
-    const chip = screen.getByTestId('last-pulled-chip')
+    // Calm neutral "Gmail not connected" pill when lastPulledAt is null and server reports not configured.
+    const chip = await screen.findByTestId('last-pulled-chip')
     expect(chip.textContent).toBe('Gmail not connected')
     expect(chip.textContent).not.toContain('error')
+  })
+
+  it('does not double-count pending Outbox proposals under MyBox when MyBox has 0 open items', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+    const plainMail = {
+      ...sample,
+      id: '0190f200-0000-7000-8000-000000000001',
+      current: {
+        ...sample.current,
+        fields: {
+          title: 'Plain Synthetic Mail',
+          sender: 'sender@example.test',
+          gmail: { folder_kind: 'inbox', category: 'primary' },
+          gmail_state: { location: 'in_folder', read: false, starred: false },
+        },
+        trashed: false,
+      },
+    }
+    api.queryRecords = async (q) => {
+      if (q.kinds?.includes('mail')) return { rows: [plainMail], next_cursor: null }
+      return { rows: [], next_cursor: null }
+    }
+    api.listProposals = async () => [
+      {
+        id: 'prop-1',
+        state: 'pending',
+        origin: 'agent',
+        on_behalf_of: null,
+        rationale: 'Synthetic pending proposal',
+        expires_at: '2026-12-30T00:00:00Z',
+        created_at: '2026-12-24T09:00:00Z',
+        decided_at: null,
+        items: [],
+        owner_note: null,
+      },
+    ]
+    api.listActionProposals = async () => []
+
+    render(
+      <ApiProvider api={api}>
+        <AppFrame />
+      </ApiProvider>,
+    )
+
+    const outboxBadge = await screen.findByTestId('nav-badge-outbox')
+    expect(outboxBadge.textContent).toBe('1')
+    expect(screen.queryByTestId('nav-badge-mybox')).toBeNull()
+  })
+
+  it('shows Checking sync while loading, Gmail not connected when unconfigured, and real sync errors with tooltip', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    let resolveSync!: (v: { lastPulledAt: string | null; syncing: boolean; lastError: string | null }) => void
+    const syncPromise = new Promise<{ lastPulledAt: string | null; syncing: boolean; lastError: string | null }>((r) => {
+      resolveSync = r
+    })
+
+    const { unmount } = render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: () => syncPromise,
+            listLabels: async () => [],
+          }}
+        />
+      </ApiProvider>,
+    )
+
+    // While sync status is still loading, must show "Checking sync…" instead of flashing "Gmail not connected".
+    expect(screen.getByTestId('last-pulled-chip').textContent).toBe('Checking sync…')
+
+    await act(async () => {
+      resolveSync({ lastPulledAt: null, syncing: false, lastError: null })
+    })
+    expect(await screen.findByText('Gmail not connected')).toBeTruthy()
+    unmount()
+
+    // Real sync error (e.g. auth failure) must surface error state + tooltip even when lastPulledAt is null.
+    render(
+      <ApiProvider api={api}>
+        <AppFrame
+          mailV2Api={{
+            getSyncStatus: async () => ({
+              lastPulledAt: null,
+              syncing: false,
+              lastError: 'IMAP authentication failed',
+            }),
+            listLabels: async () => [],
+          }}
+        />
+      </ApiProvider>,
+    )
+    const errChip = await screen.findByTestId('last-pulled-chip')
+    await vi.waitFor(() => {
+      expect(errChip.textContent).toContain('· error')
+      expect(errChip.getAttribute('title')).toBe('IMAP authentication failed')
+    })
   })
 
   it('renders human-readable Audit labels and local 12-hour AM/PM timestamps (zero raw codes or UTC)', async () => {

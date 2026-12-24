@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
+import type { NamBoxApi } from '../api/contract'
 import { StandInApi } from '../api/standin/StandInApi'
 import { ApiProvider, useApi, useSwrCache } from './ApiContext'
 import { useApiData } from './useApiData'
@@ -546,5 +547,62 @@ describe('useApiData', () => {
     )
     expect(screen.getByTestId('reg').textContent).toMatch(/^ready:[1-9]/)
     expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not refetch in a loop when passed a render-scoped named function with empty deps', async () => {
+    const api = await setup()
+    const querySpy = vi.spyOn(api, 'queryRecords')
+
+    function RenderScopedProbe({ count }: { count: number }) {
+      const loadItems = (a: NamBoxApi) => a.queryRecords({ kinds: ['mail'], limit: 10, cursor: null })
+      const res = useApiData(loadItems, [])
+      return <p data-testid="scoped">{count}:{res.status}:{res.data?.rows.length ?? 0}</p>
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <RenderScopedProbe count={1} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('scoped').textContent).toMatch(/^1:ready:/)
+    expect(querySpy).toHaveBeenCalledTimes(1)
+
+    // Re-render with unrelated state changes: loadItems is a new function reference each time,
+    // but must NOT mint new cache keys or trigger extra fetches.
+    rerender(
+      <ApiProvider api={api}>
+        <RenderScopedProbe count={2} />
+      </ApiProvider>,
+    )
+    rerender(
+      <ApiProvider api={api}>
+        <RenderScopedProbe count={3} />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('scoped').textContent).toMatch(/^3:ready:/)
+    expect(querySpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears React state for auto-keyed SwrCache readers on nambox:device-revoked', async () => {
+    const api = await setup()
+    function AutoKeyedProbe() {
+      const reg = useApiData((a) => a.getRegistry(), [])
+      return <p data-testid="autokey">{reg.status}:{reg.data ? reg.data.kinds.length : 0}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <AutoKeyedProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('autokey').textContent).toMatch(/^ready:[1-9]/)
+
+    await act(async () => {
+      window.dispatchEvent(new Event('nambox:device-revoked'))
+    })
+    expect(screen.getByTestId('autokey').textContent).toBe('loading:0')
   })
 })

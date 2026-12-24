@@ -53,19 +53,44 @@ function useCompact(): boolean {
   return compact
 }
 
-function WorkspaceView({ tag, displayLabel, refreshTick = 0 }: { tag: string; displayLabel: string; refreshTick?: number }) {
+function matchTagRoute(route: string): string | null {
+  if (!route.startsWith('/tags/')) return null
+  const raw = route.slice('/tags/'.length)
+  if (!raw) return null
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function WorkspaceView({
+  tag,
+  displayLabel,
+  eyebrow = 'WORKSPACE',
+  refreshTick = 0,
+}: {
+  tag: string
+  displayLabel: string
+  eyebrow?: string
+  refreshTick?: number
+}) {
   const mail = useApiData(
     (api) => loadAllKindRecords(api, 'mail'),
     [refreshTick],
     { cacheKey: 'shell:mail:all' },
   )
+  const target = tag.toLowerCase()
   const matching = (mail.data ?? []).filter((row) => {
-    const tags = row.current.fields.workspace_tags
-    return Array.isArray(tags) && tags.some((t) => typeof t === 'string' && t.toLowerCase() === tag.toLowerCase())
+    const wsTags = row.current.fields.workspace_tags
+    const itemTags = row.current.fields.tags
+    const hasWs = Array.isArray(wsTags) && wsTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
+    const hasTag = Array.isArray(itemTags) && itemTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
+    return hasWs || hasTag
   })
   return (
     <div>
-      <ScreenHeader eyebrow="WORKSPACE" title={displayLabel} />
+      <ScreenHeader eyebrow={eyebrow} title={displayLabel} />
       <p className={css.recordMeta}>
         Showing mail tagged with <strong>{displayLabel}</strong>. Changes still go through your approval queue.
       </p>
@@ -82,7 +107,7 @@ function WorkspaceView({ tag, displayLabel, refreshTick = 0 }: { tag: string; di
           </p>
         </div>
       ) : (
-        <ul className={css.recordList}>
+        <ul className={css.recordList} data-testid="workspace-mail-list">
           {matching.map((row) => {
             const held = typeof row.current.fields.held === 'string'
             const title = held
@@ -191,6 +216,11 @@ function Screen({
   if (workspaceTag) {
     const matched = workspaces.find((w) => w.key.toLowerCase() === workspaceTag.toLowerCase())
     return <WorkspaceView tag={matched?.key ?? workspaceTag} displayLabel={matched?.label ?? workspaceTag} refreshTick={refreshTick} />
+  }
+
+  const sidebarTag = matchTagRoute(route)
+  if (sidebarTag) {
+    return <WorkspaceView tag={sidebarTag} displayLabel={sidebarTag} eyebrow="TAG" refreshTick={refreshTick} />
   }
 
   switch (route) {
@@ -416,7 +446,7 @@ function AuthenticatedShell({
         || f.record_kind === 'deal',
       )
     }).length
-    const mybox = myboxOpen > 0 ? myboxOpen : (typeof c.pending_proposals === 'number' ? c.pending_proposals : undefined)
+    const mybox = myboxOpen > 0 ? myboxOpen : undefined
     return {
       ...(inbox !== undefined ? { inbox } : {}),
       ...(outbox !== undefined ? { outbox } : {}),
@@ -614,16 +644,29 @@ function AuthenticatedShell({
     : (syncStatusState.data?.lastPulledAt ?? null)
   const effectiveSyncing = syncingManual || Boolean(syncStatusState.data?.syncing)
   const effectiveSyncError = syncError ?? syncStatusState.data?.lastError ?? null
-  const gmailNotConnected = !effectiveSyncing && effectiveLastPulled === null && !syncError
-  const showSyncError = !gmailNotConnected && Boolean(effectiveSyncError)
+  const syncStatusLoaded = syncStatusState.data !== undefined
+  const syncStatusLoading = syncStatusState.status === 'loading' && !syncStatusLoaded
+  const rawLastError = syncStatusState.data?.lastError ?? null
+  const isNotConfiguredError = rawLastError !== null && /not configured/i.test(rawLastError)
+  const gmailNotConnected =
+    syncStatusLoaded
+    && !effectiveSyncing
+    && effectiveLastPulled === null
+    && !syncError
+    && (!rawLastError || isNotConfiguredError)
+  const showSyncError = !syncStatusLoading && !gmailNotConnected && Boolean(effectiveSyncError)
   const lastPulledText = effectiveSyncing
     ? 'Syncing…'
     : `Last pulled: ${formatLastPulled(effectiveLastPulled, clockTick)}`
-  const syncChipText = gmailNotConnected
-    ? 'Gmail not connected'
-    : showSyncError
-      ? `${lastPulledText} · error`
-      : lastPulledText
+  const syncChipText = effectiveSyncing
+    ? 'Syncing…'
+    : syncStatusLoading
+      ? 'Checking sync…'
+      : gmailNotConnected
+        ? 'Gmail not connected'
+        : showSyncError
+          ? `${lastPulledText} · error`
+          : lastPulledText
 
   return (
     <div className={css.frame}>
@@ -677,7 +720,7 @@ function AuthenticatedShell({
               role="status"
               aria-live="polite"
               data-testid="last-pulled-chip"
-              className={`${css.syncChip} ${showSyncError ? css.syncError : ''} ${gmailNotConnected ? css.syncNeutral : ''}`}
+              className={`${css.syncChip} ${showSyncError ? css.syncError : ''} ${syncStatusLoading || gmailNotConnected ? css.syncNeutral : ''}`}
               title={showSyncError ? (effectiveSyncError ?? undefined) : undefined}
             >
               <span>{syncChipText}</span>

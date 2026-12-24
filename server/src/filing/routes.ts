@@ -41,7 +41,6 @@ export interface FilingRouteDeps {
   actor?: Actor;
 }
 
-const DEFAULT_ACTOR: Actor = { id: null, kind: 'owner' };
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const SENSITIVE_PASSWORD_KEY_RE = /(?:pass(?:word|phrase)|pdf_?pw)/i;
 
@@ -89,7 +88,7 @@ async function readJson(c: Context): Promise<{ ok: true; value: Record<string, u
  */
 export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
   const rootFolderName = deps.rootFolderName ?? deps.gdrive?.getStatus().rootFolderName ?? DEFAULT_FILING_ROOT;
-  const actor = deps.actor ?? DEFAULT_ACTOR;
+  const actor: Actor = deps.actor ?? (deps.tenantId ? { id: deps.tenantId, kind: 'owner' } : { id: null, kind: 'system' });
 
   api.get('/filing/status', async (c) => {
     let connected = false;

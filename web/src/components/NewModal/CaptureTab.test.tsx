@@ -103,4 +103,24 @@ describe('GB10 CaptureTab inside NewModal', () => {
 
     window.removeEventListener('nambox:unauthorized', unauthorizedListener)
   })
+
+  it('uses plain user copy with a Settings link for iPhone Shortcut and zero developer/API jargon (#11)', () => {
+    render(
+      <NewModal
+        open
+        initialTab="capture"
+        emailProps={{ sendAsIdentities: [] }}
+      />,
+    )
+
+    const form = screen.getByTestId('capture-tab-form')
+    expect(form.textContent).toContain('Capture a quick note, link, or follow-up straight to your Inbox.')
+    expect(form.textContent).not.toMatch(/\/api\/v1\/capture/i)
+    expect(form.textContent).not.toMatch(/Bearer token/i)
+    expect(form.textContent).not.toMatch(/Zero-field default/i)
+
+    const settingsLink = screen.getByTestId('capture-shortcut-settings-link') as HTMLAnchorElement
+    expect(settingsLink.textContent).toContain('Set up iPhone Shortcut in Settings')
+    expect(settingsLink.getAttribute('href')).toBe('/settings')
+  })
 })

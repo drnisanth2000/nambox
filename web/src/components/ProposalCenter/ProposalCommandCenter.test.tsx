@@ -308,4 +308,127 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(draftBtn.disabled).toBe(true)
     expect(screen.queryByTestId('microform-reply')).toBeNull()
   })
+
+  it('embeds unified FilingPicker in Step 2, reads record.current.attachments and fields.attachments (PDF/DOCX/XLSX), and shows password-protected PDF badge (#8)', () => {
+    const base = makeSyntheticMail({
+      attachments: [
+        { name: '2026-11-01 CoastalBank Statement.pdf', mime: 'application/pdf', size_bytes: 48200, password_protected: true },
+      ],
+    })
+    const withTopLevel = {
+      ...base,
+      current: {
+        ...base.current,
+        attachments: [
+          { name: 'Q3-Report.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size_bytes: 21500 },
+          { name: 'GST-Ledger.xlsx', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', size_bytes: 16400 },
+        ],
+      },
+    } as unknown as RecordView
+
+    render(
+      <ProposalCommandCenter
+        mail={withTopLevel}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByTestId('pipeline-att-Q3-Report.docx')).toBeTruthy()
+    expect(screen.getByTestId('pipeline-att-GST-Ledger.xlsx')).toBeTruthy()
+    expect(screen.getByTestId('att-password-2026-11-01 CoastalBank Statement.pdf').textContent).toContain('Password-protected')
+
+    const filingBox = screen.getByTestId('filing-target-box')
+    expect(within(filingBox).getByRole('button', { name: 'Google Drive' })).toBeTruthy()
+    expect(within(filingBox).getByRole('button', { name: 'Mac Folder' })).toBeTruthy()
+    expect(within(filingBox).getByRole('button', { name: 'Both' })).toBeTruthy()
+    expect(within(filingBox).getByTestId('filing-fy-badge').textContent).toBe('FY2026-27')
+    expect(within(filingBox).getByTestId('filing-path-preview').textContent).toContain('FY2026-27')
+  })
+
+  it('surfaces all 3 engines (Generative AI, Decision Model / Local ML, Plain Code / Rules) and populates draft on click without auto-executing (#9)', () => {
+    const onCommit = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'Generative AI',
+            status: 'ready',
+            workspaces: ['Clinic'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+          },
+          {
+            engine: 'ml',
+            label: 'Decision Model / Local ML',
+            status: 'not_run',
+            workspaces: [],
+            tags: [],
+            disposition: null,
+          },
+          {
+            engine: 'rules',
+            label: 'Plain Code / Rules',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Receipts'],
+            disposition: 'archive',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const strip = screen.getByTestId('three-engine-selector')
+    const aiCard = within(strip).getByTestId('engine-proposal-ai') as HTMLButtonElement
+    const mlCard = within(strip).getByTestId('engine-proposal-ml') as HTMLButtonElement
+    const rulesCard = within(strip).getByTestId('engine-proposal-rules') as HTMLButtonElement
+
+    expect(mlCard.disabled).toBe(true)
+    expect(mlCard.textContent).toContain('Not run yet')
+    expect(aiCard.disabled).toBe(false)
+    expect(rulesCard.disabled).toBe(false)
+
+    fireEvent.click(aiCard)
+    expect(onCommit).not.toHaveBeenCalled()
+    expect(aiCard.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('engine-applied-notice').textContent).toContain('Generative AI')
+    expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('true')
+    const namboxZone = screen.getByTestId('step-3-nambox')
+    expect(within(namboxZone).getByRole('button', { name: 'Clinic' }).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('shows a direct Configure Send-As in Settings link inside the Send-As error banner (#3)', () => {
+    const mail = makeSyntheticMail()
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        failedStep={{
+          mailId: mail.id,
+          stepKey: 'reply-draft',
+          label: 'Save Reply Draft',
+          error: 'No verified send-as address is configured for this workspace.',
+          idempotencyKey: 'key-1',
+          draft: {} as never,
+          retryableWithSameKey: false,
+        }}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const banner = screen.getByTestId('partial-failure-retry')
+    const link = within(banner).getByTestId('configure-send-as-link') as HTMLAnchorElement
+    expect(link.textContent).toContain('Configure Send-As in Settings')
+    expect(link.getAttribute('href')).toBe('/settings')
+  })
 })

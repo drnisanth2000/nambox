@@ -11,6 +11,7 @@ import {
   type EmailRetentionChoice,
   type VerifiedSendAsIdentity,
 } from '../../api/workflows'
+import { Link } from '../../app/router'
 import './NewModal.css'
 
 export interface EmailTabProps {
@@ -230,7 +231,12 @@ export function EmailTab({
 
       {noVerifiedSendAs && (
         <div role="alert" className="nb-alert-error" data-testid="send-as-unconfigured">
-          No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses in Settings before proposing outgoing mail.
+          <span>
+            No verified Gmail send-as addresses are configured yet. Configure verified workspace addresses before proposing outgoing mail.{' '}
+          </span>
+          <Link to="/settings" data-testid="email-tab-configure-send-as">
+            Configure Send-As in Settings →
+          </Link>
         </div>
       )}
 
@@ -382,7 +388,15 @@ export function EmailTab({
 
       {error && (
         <div role="alert" className="nb-alert-error" data-testid="compose-email-error">
-          {error}
+          <span>{error}</span>
+          {/send-as/i.test(error) ? (
+            <>
+              {' '}
+              <Link to="/settings" data-testid="email-tab-error-configure-send-as">
+                Configure Send-As in Settings →
+              </Link>
+            </>
+          ) : null}
         </div>
       )}
 

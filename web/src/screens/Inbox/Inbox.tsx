@@ -3,15 +3,15 @@
 // right panel (preserving draft across collapse), 5-step Proposal Command Center, 1-click red
 // Patient / Classified toggle wired to /api/v1/patient/*, keyboard triage, batch bar (zero
 // batched Delete forever), race-safe 5s Undo toast (flushed on unmount), and quiet banners.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type {
   Budgets,
   DecodeMismatch,
   FacetOption,
-  MailSyncResult,
   NamBoxApi,
   Proposal,
   RecordView,
+  Rule,
 } from '../../api/contract'
 import {
   isGmailTabKey,
@@ -29,14 +29,19 @@ import {
   extractAttachments,
   formatBytes,
   ProposalCommandCenter,
+  type EngineProposalOption,
+  type GmailDisposition,
   type PartialFailureStep,
   type ProposalDraftState,
   type SimilarMailRef,
 } from '../../components/ProposalCenter'
+import { formatLocalTime } from '../../ui/formatTime'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import { proposalSource } from './describe'
 import { StudyPanel } from './StudyPanel'
 import css from './Inbox.module.css'
+
+export const INBOX_PAGE_SIZE = 100
 
 /** Every page of mail, until the cursor runs out. A cursor seen twice stops the loop rather than spin. */
 export async function loadMail(api: NamBoxApi): Promise<RecordView[]> {
@@ -61,7 +66,7 @@ export async function loadCapturedNotes(api: NamBoxApi): Promise<RecordView[]> {
       (r) =>
         !r.current.trashed
         && r.current.fields.record_kind === 'capture'
-        && r.current.fields.inbox_state !== 'triaged',
+        && !isActionedRecord(r),
     )
   } catch (err) {
     // Legacy stand-in fixtures without a registered 'note' kind fail safely to [];
@@ -80,16 +85,183 @@ export const tagsOf = (m: RecordView): string[] =>
   Array.isArray(m.current.fields.workspace_tags) ? (m.current.fields.workspace_tags as string[]) : []
 const text = (v: unknown): string => (typeof v === 'string' ? v : '')
 
-function formatSyncSummary(res: MailSyncResult): string {
-  const parts: string[] = []
-  if (res.imported > 0) parts.push(`${res.imported} new`)
-  if (res.changed > 0) parts.push(`${res.changed} updated`)
-  if (res.held > 0) parts.push(`${res.held} held for review`)
-  if (res.failed > 0) parts.push(`${res.failed} failed`)
-  if ((res.conflicts ?? 0) > 0) parts.push(`${res.conflicts} deferred`)
-  if ((res.triage_failed ?? 0) > 0) parts.push(`${res.triage_failed} triage incomplete`)
-  if (parts.length === 0) return 'Inbox is up to date.'
-  return `Synced: ${parts.join(', ')}.`
+const ACTIONED_INBOX_STATES = new Set(['triaged', 'archived', 'done'])
+
+function isCaptureRecord(r: RecordView): boolean {
+  return r.kind === 'note' && r.current.fields.record_kind === 'capture'
+}
+
+function isActionedRecord(r: RecordView): boolean {
+  if (r.current.trashed) return true
+  const state = text(r.current.fields.inbox_state).trim().toLowerCase()
+  return ACTIONED_INBOX_STATES.has(state)
+}
+
+function recordTimestampIso(r: RecordView): string {
+  return text(r.current.fields.sent_at) || text(r.current.fields.received_at) || r.current.created_at
+}
+
+function bodySnippetOf(body: string): string {
+  const clean = body.replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  return clean.length > 120 ? `${clean.slice(0, 120)}…` : clean
+}
+
+const WORKSPACE_PILL_FALLBACKS: Readonly<Record<string, { bg: string; fg: string }>> = {
+  personal: { bg: '#ede9fe', fg: '#5b21b6' },
+  company: { bg: '#dcfce7', fg: '#166534' },
+  clinic: { bg: '#fce7f3', fg: '#9d174d' },
+  college: { bg: '#ffedd5', fg: '#9a3412' },
+  practice: { bg: '#e0e7ff', fg: '#3730a3' },
+  family: { bg: '#ccfbf1', fg: '#115e59' },
+}
+
+function workspacePillStyle(key: string): CSSProperties {
+  const slug = key.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'default'
+  const fallback = WORKSPACE_PILL_FALLBACKS[slug] ?? { bg: '#f1f5f9', fg: '#334155' }
+  return {
+    background: `var(--pill-ws-${slug}-bg, ${fallback.bg})`,
+    color: `var(--pill-ws-${slug}-fg, ${fallback.fg})`,
+  }
+}
+
+function mapRuleActionToDisposition(action: Rule['then']['action']): GmailDisposition | null {
+  if (action === 'archive') return 'archive'
+  if (action === 'trash') return 'bin'
+  if (action === 'keep' || action === 'reply') return 'keep'
+  return null
+}
+
+function parseFieldEngineSuggestion(
+  raw: unknown,
+  engine: EngineProposalOption['engine'],
+  label: string,
+): EngineProposalOption | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  const workspaces = Array.isArray(obj.workspaces)
+    ? obj.workspaces.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : typeof obj.workspace === 'string' && obj.workspace.trim()
+      ? [obj.workspace.trim()]
+      : []
+  const tags = Array.isArray(obj.tags)
+    ? obj.tags.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : []
+  const rawDisp = typeof obj.disposition === 'string' ? obj.disposition.toLowerCase() : ''
+  const disposition: GmailDisposition | null = rawDisp === 'keep' || rawDisp === 'archive' || rawDisp === 'bin'
+    ? rawDisp
+    : rawDisp === 'trash'
+      ? 'bin'
+      : null
+  const rationale = typeof obj.rationale === 'string' ? obj.rationale : undefined
+  if (workspaces.length === 0 && tags.length === 0 && !disposition && !rationale) return null
+  return {
+    engine,
+    label,
+    status: 'ready',
+    workspaces,
+    tags,
+    disposition,
+    ...(rationale ? { rationale } : {}),
+  }
+}
+
+function buildEngineProposalsForRecord(
+  record: RecordView,
+  suggestions: readonly Proposal[],
+  rules: readonly Rule[],
+): EngineProposalOption[] {
+  const fields = record.current.fields
+
+  // 1. Generative AI
+  const aiFromField = parseFieldEngineSuggestion(fields.ai_suggestion, 'ai', 'Generative AI')
+  const aiProposal = suggestions.find((p) => p.origin === 'agent')
+  let aiOption: EngineProposalOption = aiFromField ?? {
+    engine: 'ai',
+    label: 'Generative AI',
+    status: 'not_run',
+    workspaces: [],
+    tags: [],
+    disposition: null,
+  }
+  if (!aiFromField && aiProposal) {
+    const item = aiProposal.items.find((i) => i.record_id === record.id)
+    const ws = Array.isArray(item?.fields.workspace_tags)
+      ? (item.fields.workspace_tags as string[])
+      : []
+    aiOption = {
+      engine: 'ai',
+      label: 'Generative AI',
+      status: 'ready',
+      workspaces: ws,
+      tags: [],
+      disposition: null,
+      rationale: aiProposal.rationale,
+    }
+  }
+
+  // 2. Decision Model / Local ML
+  const mlFromField = parseFieldEngineSuggestion(
+    fields.ml_suggestion ?? fields.decision_model,
+    'ml',
+    'Decision Model / Local ML',
+  )
+  const mlOption: EngineProposalOption = mlFromField ?? {
+    engine: 'ml',
+    label: 'Decision Model / Local ML',
+    status: 'not_run',
+    workspaces: [],
+    tags: [],
+    disposition: null,
+  }
+
+  // 3. Plain Code / Rules
+  const ruleFromField = parseFieldEngineSuggestion(fields.rule_suggestion, 'rules', 'Plain Code / Rules')
+  const ruleProposal = suggestions.find((p) => p.origin === 'rule')
+  const senderLower = text(fields.sender).toLowerCase()
+  const titleLower = text(fields.title).toLowerCase()
+  const matchedRule = rules.find((r) => {
+    if (!r.enabled) return false
+    const senderMatch = r.when.sender ? senderLower.includes(r.when.sender.toLowerCase()) : true
+    const subjectMatch = r.when.subject_has ? titleLower.includes(r.when.subject_has.toLowerCase()) : true
+    return Boolean(r.when.sender || r.when.subject_has) && senderMatch && subjectMatch
+  })
+
+  let rulesOption: EngineProposalOption = ruleFromField ?? {
+    engine: 'rules',
+    label: 'Plain Code / Rules',
+    status: 'not_run',
+    workspaces: [],
+    tags: [],
+    disposition: null,
+  }
+  if (!ruleFromField && ruleProposal) {
+    const item = ruleProposal.items.find((i) => i.record_id === record.id)
+    const ws = Array.isArray(item?.fields.workspace_tags)
+      ? (item.fields.workspace_tags as string[])
+      : []
+    rulesOption = {
+      engine: 'rules',
+      label: 'Plain Code / Rules',
+      status: 'ready',
+      workspaces: ws,
+      tags: [],
+      disposition: null,
+      rationale: ruleProposal.rationale,
+    }
+  } else if (!ruleFromField && matchedRule) {
+    rulesOption = {
+      engine: 'rules',
+      label: 'Plain Code / Rules',
+      status: 'ready',
+      workspaces: matchedRule.then.add_tags,
+      tags: [],
+      disposition: mapRuleActionToDisposition(matchedRule.then.action),
+      rationale: matchedRule.name,
+    }
+  }
+
+  return [aiOption, mlOption, rulesOption]
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -157,6 +329,11 @@ const MIN_PANEL_WIDTH = 320
 const MAX_PANEL_WIDTH = 680
 const DEFAULT_PANEL_WIDTH = 440
 
+function checkCompactViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+  return window.matchMedia('(max-width: 1023px)').matches
+}
+
 export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps = {}) {
   const api = useApi()
   const search = useLocationSearch()
@@ -170,8 +347,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const mail = useApiData(loadMail, [])
   const captures = useApiData(loadCapturedNotes, [])
   const proposals = useApiData((a) => a.listProposals(), [])
+  const rulesData = useApiData((a) => a.listRules(), [])
   const [triagedCaptureIds, setTriagedCaptureIds] = useState<Set<string>>(() => new Set())
-  const [expandedCaptureIds, setExpandedCaptureIds] = useState<Set<string>>(() => new Set())
+  const [actionedIds, setActionedIds] = useState<Set<string>>(() => new Set())
+  const [page, setPage] = useState(1)
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(checkCompactViewport)
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false)
 
   const [view, setView] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
@@ -186,9 +367,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [commitTrigger, setCommitTrigger] = useState(0)
   const [failedStep, setFailedStep] = useState<PartialFailureStep | null>(null)
 
-  const [syncing, setSyncing] = useState(false)
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [syncError, setSyncError] = useState<string | null>(null)
+  const mobileDrawerCloseRef = useRef<HTMLButtonElement | null>(null)
+  const lastRowTriggerRef = useRef<HTMLElement | null>(null)
 
   // Quiet dismissible banners (Decode Mismatch & Budget prompts)
   const [decodeMismatches, setDecodeMismatches] = useState<DecodeMismatch[]>([])
@@ -240,6 +422,46 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
   }, [])
 
+  // Responsive viewport detection for <=1023px mobile bottom-sheet drawer
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 1023px)')
+    const sync = () => {
+      setIsCompactViewport(mq.matches)
+      if (!mq.matches) setMobileDrawerOpen(false)
+    }
+    sync()
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync)
+      return () => mq.removeEventListener('change', sync)
+    }
+    return undefined
+  }, [])
+
+  // Reset pagination to page 1 when switching tabs, labels, workspace filter, or search
+  useEffect(() => {
+    setPage(1)
+  }, [activeTab, activeLabel, view, search])
+
+  const closeMobileDrawer = useCallback(() => {
+    setMobileDrawerOpen(false)
+    lastRowTriggerRef.current?.focus?.()
+  }, [])
+
+  // Manage focus and Escape key for mobile bottom-sheet Action drawer
+  useEffect(() => {
+    if (!mobileDrawerOpen) return
+    mobileDrawerCloseRef.current?.focus()
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        closeMobileDrawer()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [mobileDrawerOpen, closeMobileDrawer])
+
   const tagOptions: FacetOption[] = useMemo(
     () => [...(registry.data?.facets.find((f) => f.key === 'workspace_tags')?.options ?? [])]
       .sort((a, b) => a.position - b.position),
@@ -254,30 +476,59 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     () => (mail.data ?? []).filter((m) => !m.current.trashed),
     [mail.data],
   )
+  const visibleCaptures = useMemo(
+    () => (captures.data ?? []).filter(
+      (cap) => !triagedCaptureIds.has(cap.id)
+        && !actionedIds.has(cap.id)
+        && !hiddenMailIds.has(cap.id)
+        && !isActionedRecord(cap),
+    ),
+    [captures.data, triagedCaptureIds, actionedIds, hiddenMailIds],
+  )
   const byTabAndLabel = useMemo(
-    () => all.filter((m) => {
-      // CR #31: Hide pending/in-flight mails only on actionable tabs, never hiding them permanently in Bin/Spam.
-      if (!readOnlyTab && hiddenMailIds.has(m.id)) return false
-      if (tabOfMailRecord(m) !== activeTab) return false
-      if (activeLabel) {
+    () => {
+      const mailRows = all.filter((m) => {
+        // CR #31: Hide pending/in-flight/actioned mails only on actionable tabs, never hiding them in Bin/Spam.
+        if (!readOnlyTab && (hiddenMailIds.has(m.id) || actionedIds.has(m.id) || isActionedRecord(m))) {
+          return false
+        }
+        if (tabOfMailRecord(m) !== activeTab) return false
+        if (activeLabel) {
+          const needle = activeLabel.toLowerCase()
+          const matchesLabel = labelsOfMailRecord(m).some((l) => l.toLowerCase() === needle)
+            || tagsOf(m).some((t) => t.toLowerCase() === needle)
+          if (!matchesLabel) return false
+        }
+        return true
+      })
+      if (activeTab !== 'primary' || readOnlyTab) return mailRows
+      const captureRows = visibleCaptures.filter((cap) => {
+        if (!activeLabel) return true
         const needle = activeLabel.toLowerCase()
-        const matchesLabel = labelsOfMailRecord(m).some((l) => l.toLowerCase() === needle)
-          || tagsOf(m).some((t) => t.toLowerCase() === needle)
-        if (!matchesLabel) return false
-      }
-      return true
-    }),
-    [all, activeTab, activeLabel, hiddenMailIds, readOnlyTab],
+        return tagsOf(cap).some((t) => t.toLowerCase() === needle)
+      })
+      if (captureRows.length === 0) return mailRows
+      // Place untriaged Quick Captures cleanly inside Inbox alongside emails
+      return [...captureRows, ...mailRows]
+    },
+    [all, visibleCaptures, activeTab, activeLabel, hiddenMailIds, actionedIds, readOnlyTab],
   )
   const shown = useMemo(
     () => (view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))),
     [byTabAndLabel, view],
   )
+  const totalPages = Math.max(1, Math.ceil(shown.length / INBOX_PAGE_SIZE))
+  const safePage = Math.min(page, totalPages)
+  const pageStart = (safePage - 1) * INBOX_PAGE_SIZE
+  const pageItems = useMemo(
+    () => shown.slice(pageStart, pageStart + INBOX_PAGE_SIZE),
+    [shown, pageStart],
+  )
   const current = shown.find((m) => m.id === selected) ?? null
 
   // CR #41: Count only selected mails that are visible in the current filter.
   const visibleCheckedMails = useMemo(
-    () => shown.filter((m) => checkedIds.has(m.id)),
+    () => shown.filter((m) => checkedIds.has(m.id) && !isCaptureRecord(m)),
     [shown, checkedIds],
   )
 
@@ -520,10 +771,69 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     setSyncError(null)
     submitNonceRef.current += 1
     const nonce = submitNonceRef.current
+
+    const advanceAfterAction = () => {
+      if (isCompactViewport) {
+        setMobileDrawerOpen(false)
+        setExpandedId(null)
+      }
+      const idx = shown.findIndex((m) => m.id === target.id)
+      const next = shown[idx + 1] ?? shown[idx - 1] ?? null
+      setSelected(next?.id ?? null)
+      if (!isCompactViewport) {
+        setExpandedId(next?.id ?? null)
+      }
+    }
+
+    // Quick Capture records live in Inbox alongside emails and triage via canonical editRecord.
+    if (isCaptureRecord(target)) {
+      const movingToBin = draft.retention === 'ignore' || draft.disposition === 'bin'
+      setActionedIds((prev) => new Set(prev).add(target.id))
+      setTriagedCaptureIds((prev) => new Set(prev).add(target.id))
+      advanceAfterAction()
+      try {
+        const nextFields: Record<string, unknown> = { inbox_state: 'triaged' }
+        if (draft.workspaces.length > 0) {
+          nextFields.workspace_tags = draft.workspaces
+        }
+        const remark = draft.internalRemark.trim()
+        const bodyPatch = remark
+          ? { body: { op: 'replace' as const, text: target.current.body ? `${target.current.body}\n\n[Remark] ${remark}` : `[Remark] ${remark}` } }
+          : {}
+        await api.editRecord(
+          target.id,
+          target.current.id,
+          target.current.content_hash,
+          {
+            set: nextFields,
+            ...bodyPatch,
+            ...(movingToBin ? { trashed: true } : {}),
+          },
+          boundedKey('cap-commit', [target.id, target.current.id, movingToBin ? 'bin' : 'mybox'], nonce),
+        )
+        setSyncNotice(movingToBin ? 'Moved to Bin' : 'Saved to MyBox')
+        captures.reload()
+      } catch (err) {
+        setActionedIds((prev) => {
+          const next = new Set(prev)
+          next.delete(target.id)
+          return next
+        })
+        setTriagedCaptureIds((prev) => {
+          const next = new Set(prev)
+          next.delete(target.id)
+          return next
+        })
+        setSyncError(err instanceof Error && err.message ? err.message : 'Could not save Quick Capture.')
+      }
+      return
+    }
+
     const isPhi = isMailPatientClassified(target, patientOverrides)
     const retryStep = opts?.retryStep ?? null
     const startFrom = retryStep?.stepKey ?? null
     let skipping = startFrom !== null
+    let queuedOutbox = false
 
     const shouldRun = (stepKey: string): boolean => {
       if (!skipping) return true
@@ -814,6 +1124,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           target.id,
           draftKey,
         )
+        queuedOutbox = true
       } catch (err) {
         setFailedStep({
           mailId: target.id,
@@ -849,28 +1160,41 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       ? () => upsertLearnedRule(senderAddr, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
       : undefined
 
+    const hadPdfStep = draft.retention !== 'ignore' && extractAttachments(target).some(
+      (att) => !att.quarantined && (draft.attachmentActions[att.id] === 'save' || draft.attachmentActions[att.id] === 'rename'),
+    )
+
     if (effectiveDisposition === 'bin') {
       handleIgnoreAndBin(target, {
         ...(learnAfter ? { afterCommit: learnAfter } : {}),
         eraseContent: draft.retention === 'ignore',
       })
+      setSyncNotice('Moved to Bin')
+      advanceAfterAction()
     } else if (effectiveDisposition === 'archive') {
       handleQuickArchive(target, learnAfter)
-    } else if (learnAfter) {
-      try {
-        await learnAfter()
-      } catch (err) {
-        setSyncError(err instanceof Error ? err.message : 'Failed to save learned rule.')
+      setSyncNotice('Moved to Archive')
+      advanceAfterAction()
+    } else {
+      // Optimistically remove actioned email from Inbox; revert if learned rule save fails.
+      setActionedIds((prev) => new Set(prev).add(target.id))
+      advanceAfterAction()
+      if (learnAfter) {
+        try {
+          await learnAfter()
+        } catch (err) {
+          setActionedIds((prev) => {
+            const next = new Set(prev)
+            next.delete(target.id)
+            return next
+          })
+          setSyncError(err instanceof Error ? err.message : 'Failed to save learned rule.')
+          return
+        }
       }
+      setSyncNotice(queuedOutbox || hadPdfStep ? 'Queued in Outbox' : 'Saved to MyBox')
     }
-
-    if (opts?.advanceNext) {
-      const idx = shown.findIndex((m) => m.id === target.id)
-      const next = shown[idx + 1] ?? shown[idx - 1] ?? null
-      setSelected(next?.id ?? null)
-      setExpandedId(next?.id ?? null)
-    }
-  }, [api, handleIgnoreAndBin, handleQuickArchive, ownerDecryptedViews, patientOverrides, shown, upsertLearnedRule])
+  }, [api, captures, handleIgnoreAndBin, handleQuickArchive, isCompactViewport, ownerDecryptedViews, patientOverrides, shown, upsertLearnedRule])
 
   const handleCommitPipeline = useCallback(
     (target: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) =>
@@ -1149,26 +1473,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     window.addEventListener('mouseup', cleanupDrag)
   }
 
-  async function handleRefresh() {
-    if (syncing) return
-    setSyncing(true)
-    setSyncError(null)
-    setSyncNotice(null)
-    try {
-      const result = await api.syncMail()
-      setSyncNotice(formatSyncSummary(result))
-    } catch (err) {
-      setSyncError(err instanceof Error && err.message ? err.message : 'Could not refresh mail right now.')
-    } finally {
-      mail.reload()
-      proposals.reload()
-      setSyncing(false)
-    }
-  }
-
   // CR #40 + Qodo #20: Strict single-workspace match for Apply to N similar.
   const similarForCurrent: SimilarMailRef[] = useMemo(() => {
-    if (!current) return []
+    if (!current || isCaptureRecord(current)) return []
     const currentSender = text(current.current.fields.sender).toLowerCase()
     if (!currentSender) return []
     const currentTags = tagsOf(current)
@@ -1176,7 +1483,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     const currentWs = currentTags[0] ?? ''
     return shown
       .filter((m) => {
-        if (m.id === current.id) return false
+        if (m.id === current.id || isCaptureRecord(m)) return false
         if (text(m.current.fields.sender).toLowerCase() !== currentSender) return false
         const mTags = tagsOf(m)
         if (currentWs === '') return mTags.length === 0
@@ -1191,26 +1498,27 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       }))
   }, [current, shown])
 
+  const currentSuggestions = useMemo(
+    () => (current ? (proposals.data ?? []).filter((p) => p.items.some((i) => i.record_id === current.id)) : []),
+    [current, proposals.data],
+  )
+
+  const currentEngineProposals = useMemo(
+    () => (current ? buildEngineProposalsForRecord(current, currentSuggestions, rulesData.data ?? []) : []),
+    [current, currentSuggestions, rulesData.data],
+  )
+
   const openBudgetQuestions = budgets?.questions ?? []
+  const pageEnd = Math.min(pageStart + INBOX_PAGE_SIZE, shown.length)
 
   return (
     <div role="tabpanel" id="nambox-inbox-tabpanel" aria-labelledby={`nambox-mail-tab-${activeTab}`}>
       <ScreenHeader
         eyebrow="INBOX"
         title="Inbox"
-        right={(
-          <button
-            type="button"
-            className={css.button}
-            disabled={syncing}
-            onClick={() => void handleRefresh()}
-          >
-            {syncing ? 'Refreshing…' : 'Refresh'}
-          </button>
-        )}
       />
 
-      {syncNotice ? <p role="status" className={css.note}>{syncNotice}</p> : null}
+      {syncNotice ? <p role="status" className={css.note} data-testid="inbox-action-status">{syncNotice}</p> : null}
       {syncError ? <p role="alert" className={css.error}>{syncError}</p> : null}
 
       {/* Quiet dismissible Inbox banners (Decode Mismatch & Budget prompts) */}
@@ -1249,104 +1557,24 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         </div>
       ) : null}
 
-      {(() => {
-        const visibleCaptures = (captures.data ?? []).filter((cap) => !triagedCaptureIds.has(cap.id))
-        if (!captures.error && visibleCaptures.length === 0) return null
-        return (
-          <section
-            className={css.banners}
-            aria-label="Quick Captures"
-            data-testid="inbox-captures-section"
-          >
-            {captures.error ? (
-              <div className={css.banner} role="alert" data-testid="inbox-captures-error">
-                <span>
-                  Could not load Quick Captures:{' '}
-                  {captures.error instanceof Error ? captures.error.message : 'Unexpected error'}
-                </span>
-                <button
-                  type="button"
-                  className={css.button}
-                  onClick={() => captures.reload()}
-                >
-                  Retry
-                </button>
-              </div>
-            ) : null}
-            {visibleCaptures.map((cap) => {
-              const capTitle = text(cap.current.fields.title) || 'Quick Capture'
-              const capSource = text(cap.current.fields.source_channel) === 'iphone_shortcut'
-                ? 'iPhone Shortcut'
-                : 'Quick Capture'
-              const capUrl = text(cap.current.fields.url)
-              const hasDistinctBody = Boolean(cap.current.body && cap.current.body !== capTitle)
-              const isLongBody = hasDistinctBody && cap.current.body.length > 120
-              const isExpanded = expandedCaptureIds.has(cap.id)
-              return (
-                <div key={cap.id} className={css.banner} data-testid={`inbox-capture-${cap.id}`}>
-                  <span>
-                    <strong>{capTitle}</strong> ({capSource})
-                    {hasDistinctBody
-                      ? ` — ${isLongBody && !isExpanded ? `${cap.current.body.slice(0, 120)}…` : cap.current.body}`
-                      : ''}
-                    {isLongBody ? (
-                      <>
-                        {' '}
-                        <button
-                          type="button"
-                          className={css.button}
-                          aria-expanded={isExpanded}
-                          onClick={() => {
-                            setExpandedCaptureIds((prev) => {
-                              const next = new Set(prev)
-                              if (next.has(cap.id)) next.delete(cap.id)
-                              else next.add(cap.id)
-                              return next
-                            })
-                          }}
-                        >
-                          {isExpanded ? 'Collapse' : 'Show full note'}
-                        </button>
-                      </>
-                    ) : null}
-                    {capUrl && /^https?:\/\//i.test(capUrl) ? (
-                      <>
-                        {' · '}
-                        <a href={capUrl} target="_blank" rel="noreferrer noopener">
-                          Link ↗
-                        </a>
-                      </>
-                    ) : null}
-                  </span>
-                  <button
-                    type="button"
-                    className={css.button}
-                    onClick={() => {
-                      void api
-                        .editRecord(
-                          cap.id,
-                          cap.current.id,
-                          cap.current.content_hash,
-                          { set: { inbox_state: 'triaged' } },
-                          boundedKey('cap-triage', [cap.id, cap.current.id], 1),
-                        )
-                        .then(() => {
-                          setTriagedCaptureIds((prev) => new Set(prev).add(cap.id))
-                          captures.reload()
-                        })
-                        .catch(() => {
-                          setSyncError('Could not mark capture as triaged.')
-                        })
-                    }}
-                  >
-                    Mark Triaged
-                  </button>
-                </div>
-              )
-            })}
-          </section>
-        )
-      })()}
+      {captures.error ? (
+        <div className={css.banners}>
+          <div className={css.banner} role="alert" data-testid="inbox-captures-error">
+            <span>
+              Could not load Quick Captures:{' '}
+              {captures.error instanceof Error ? captures.error.message : 'Unexpected error'}
+            </span>
+            <button
+              type="button"
+              className={css.button}
+              style={{ marginTop: 0 }}
+              onClick={() => captures.reload()}
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className={css.views} role="group" aria-label="Views">
         <button type="button" className={css.view} aria-pressed={view === null} onClick={() => setView(null)}>
@@ -1399,21 +1627,31 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       <div className={css.layout}>
         <div className={css.listCol}>
           <ul className={css.list} aria-label="Mail">
-            {shown.map((m) => {
+            {pageItems.map((m) => {
+              const isCapture = isCaptureRecord(m)
               const decrypted = ownerDecryptedViews[m.id]
-              const title = decrypted?.subject || text(m.current.fields.title) || '(no subject)'
-              const senderDisplay = decrypted?.sender || text(m.current.fields.sender)
+              const title = decrypted?.subject || text(m.current.fields.title) || (isCapture ? 'Quick Capture' : '(no subject)')
+              const capSource = text(m.current.fields.source_channel) === 'iphone_shortcut'
+                ? 'iPhone Shortcut'
+                : 'Quick Capture'
+              const senderDisplay = isCapture
+                ? capSource
+                : (decrypted?.sender || text(m.current.fields.sender) || 'Unknown sender')
               const bodyText = decrypted?.body ?? m.current.body
+              const snippet = bodyText && bodyText.trim() !== title.trim() ? bodySnippetOf(bodyText) : ''
+              const capUrl = isCapture ? text(m.current.fields.url) : ''
               const isSelected = m.id === current?.id
-              const isExpanded = expandedId === m.id
+              const isExpanded = !isCompactViewport && expandedId === m.id
               const isPhi = isMailPatientClassified(m, patientOverrides)
               const attachments = extractAttachments(m)
+              const hasAttachments = attachments.length > 0 || m.current.fields.has_pdf === true
               const hasQuarantined = attachments.some((a) => a.quarantined)
+              const rowTime = formatLocalTime(recordTimestampIso(m))
 
               return (
-                <li key={m.id} className={css.listItem}>
+                <li key={m.id} className={css.listItem} data-testid={`inbox-row-${m.id}`}>
                   <div className={`${css.rowWrap} ${isSelected ? css.rowWrapActive : ''}`}>
-                    {!readOnlyTab ? (
+                    {!readOnlyTab && !isCapture ? (
                       <input
                         type="checkbox"
                         className={css.rowCheckbox}
@@ -1434,20 +1672,60 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                       type="button"
                       className={css.row}
                       aria-current={isSelected}
-                      aria-expanded={isExpanded}
-                      onClick={() => {
+                      aria-expanded={isCompactViewport ? (isSelected && mobileDrawerOpen) : isExpanded}
+                      onClick={(e) => {
+                        lastRowTriggerRef.current = e.currentTarget
                         setSelected(m.id)
-                        setExpandedId((prev) => (prev === m.id ? null : m.id))
+                        if (isCompactViewport) {
+                          setMobileDrawerOpen(true)
+                        } else {
+                          setExpandedId((prev) => (prev === m.id ? null : m.id))
+                        }
                       }}
                     >
-                      <div className={css.title}>{title}</div>
-                      <div className={css.meta}>
-                        {senderDisplay}
-                        {attachments.length > 0 ? ` · 📎 ${attachments.length}` : ''}
-                        {hasQuarantined ? ' · 🔒 Quarantined' : ''}
-                      </div>
-                      {tagsOf(m).map((t) => <span key={t} className={css.tag}>{labelOf(t)}</span>)}
-                      {isPhi ? <span className={css.phiTag}>Patient / Classified</span> : null}
+                      <span className={css.rowMain}>
+                        <span className={css.rowSender} data-testid={`row-sender-${m.id}`}>{senderDisplay}</span>
+                        <span className={css.rowContent}>
+                          <div className={css.title}>{title}</div>
+                          {snippet ? (
+                            <span className={css.rowSnippet} data-testid={`row-snippet-${m.id}`}>
+                              — {snippet}
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className={css.rowRight}>
+                          <span className={css.rowPills}>
+                            <span
+                              className={isCapture ? css.pillCapture : css.pillEmail}
+                              data-testid={`source-pill-${m.id}`}
+                            >
+                              {isCapture ? 'Quick Capture' : 'Email'}
+                            </span>
+                            {tagsOf(m).map((t) => (
+                              <span
+                                key={t}
+                                className={css.workspacePill}
+                                style={workspacePillStyle(t)}
+                              >
+                                {labelOf(t)}
+                              </span>
+                            ))}
+                            {isPhi ? <span className={css.phiTag}>Patient / Classified</span> : null}
+                          </span>
+                          {hasAttachments ? (
+                            <span
+                              className={css.attachIcon}
+                              title={`${attachments.length || 1} attachment(s)`}
+                              aria-label="Has attachment"
+                              data-testid={`row-attachment-${m.id}`}
+                            >
+                              📎
+                            </span>
+                          ) : null}
+                          {hasQuarantined ? <span title="Quarantined attachment">🔒</span> : null}
+                          <span className={css.rowTime} data-testid={`row-time-${m.id}`}>{rowTime}</span>
+                        </span>
+                      </span>
                     </button>
                   </div>
 
@@ -1459,6 +1737,13 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                         </div>
                       ) : null}
                       <div>{bodyText || 'No preview text available for this message.'}</div>
+                      {capUrl && /^https?:\/\//i.test(capUrl) ? (
+                        <div style={{ marginTop: 6 }}>
+                          <a href={capUrl} target="_blank" rel="noreferrer noopener">
+                            Open link ↗
+                          </a>
+                        </div>
+                      ) : null}
                       {attachments.length > 0 ? (
                         <div className={css.thumbStrip} data-testid={`attachment-thumbnails-${m.id}`}>
                           {attachments.map((att) => (
@@ -1487,10 +1772,38 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               )
             })}
           </ul>
+
+          {shown.length > 0 ? (
+            <nav className={css.paginationBar} aria-label="Inbox pagination" data-testid="inbox-pagination">
+              <span data-testid="inbox-pagination-range">
+                {(pageStart + 1).toLocaleString()}–{pageEnd.toLocaleString()} of {shown.length.toLocaleString()}
+              </span>
+              <div className={css.paginationControls}>
+                <button
+                  type="button"
+                  className={css.paginationBtn}
+                  disabled={safePage <= 1}
+                  data-testid="inbox-page-prev"
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  className={css.paginationBtn}
+                  disabled={safePage >= totalPages}
+                  data-testid="inbox-page-next"
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  Next
+                </button>
+              </div>
+            </nav>
+          ) : null}
         </div>
 
         {/* Sticky drag-resizable collapsible right panel (V2-02) — stays mounted when collapsed to preserve draft (CR #43) */}
-        {current ? (
+        {current && !isCompactViewport ? (
           <>
             {panelCollapsed ? (
               <div className={css.panelCollapsedCol}>
@@ -1515,7 +1828,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             )}
             <div
               className={css.panelCol}
-              style={{ width: `${panelWidth}px`, display: panelCollapsed ? 'none' : undefined }}
+              style={{ width: `${Math.max(MIN_PANEL_WIDTH, panelWidth)}px`, display: panelCollapsed ? 'none' : undefined }}
               hidden={panelCollapsed}
               data-testid="inbox-right-panel"
             >
@@ -1534,24 +1847,87 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 onApplySimilar={handleApplySimilar}
                 onDeleteForever={handleDeleteForever}
                 similarMails={similarForCurrent}
+                engineProposals={currentEngineProposals}
                 failedStep={failedStep}
                 onRetryFailedStep={handleRetryFailedStep}
                 commitTrigger={commitTrigger}
-                suggestions={(proposals.data ?? []).filter((p) => p.items.some((i) => i.record_id === current.id))}
+                suggestions={currentSuggestions}
               />
             </div>
           </>
-        ) : shown.length ? (
+        ) : !isCompactViewport && shown.length ? (
           <p className={css.note} style={{ marginLeft: 16 }}>Pick a mail to see its suggestions.</p>
         ) : null}
       </div>
+
+      {/* Mobile / narrow viewport (<=1023px) slide-up bottom sheet Action Panel drawer */}
+      {isCompactViewport && mobileDrawerOpen && current ? (
+        <div
+          className={css.mobileDrawerBackdrop}
+          data-testid="mobile-action-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeMobileDrawer()
+          }}
+        >
+          <div
+            className={css.mobileDrawerSheet}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Action panel"
+            data-testid="mobile-action-drawer"
+          >
+            <div className={css.mobileDrawerHeader}>
+              <span className={css.mobileDrawerTitle}>
+                {ownerDecryptedViews[current.id]?.subject || text(current.current.fields.title) || 'Action Panel'}
+              </span>
+              <button
+                ref={mobileDrawerCloseRef}
+                type="button"
+                className={css.mobileDrawerCloseBtn}
+                aria-label="Close action panel"
+                data-testid="mobile-drawer-close"
+                onClick={closeMobileDrawer}
+              >
+                Close
+              </button>
+            </div>
+            <div className={css.mobileDrawerBody}>
+              <div className={css.mobilePreviewBox}>
+                {ownerDecryptedViews[current.id]?.body || current.current.body || 'No preview text available for this message.'}
+              </div>
+              <MailPanel
+                mail={current}
+                ownerDecrypted={ownerDecryptedViews[current.id]}
+                labelOf={labelOf}
+                tagOptions={tagOptions}
+                readOnlyTab={readOnlyTab}
+                activeTab={activeTab}
+                isPatientClassified={isMailPatientClassified(current, patientOverrides)}
+                onTogglePatient={(next) => handleTogglePatient(current, next)}
+                onCollapse={closeMobileDrawer}
+                hideCollapseButton
+                onIgnoreAndBin={handleIgnoreAndBin}
+                onCommit={handleCommitPipeline}
+                onApplySimilar={handleApplySimilar}
+                onDeleteForever={handleDeleteForever}
+                similarMails={similarForCurrent}
+                engineProposals={currentEngineProposals}
+                failedStep={failedStep}
+                onRetryFailedStep={handleRetryFailedStep}
+                commitTrigger={commitTrigger}
+                suggestions={currentSuggestions}
+              />
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Explicit confirmation modal before declassifying Patient / Classified mail (Critical #3) */}
       {declassifyTarget ? (
         <div
           style={{
             position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 60, padding: 16,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 80, padding: 16,
           }}
           role="dialog"
           aria-modal="true"
@@ -1619,11 +1995,13 @@ function MailPanel({
   isPatientClassified,
   onTogglePatient,
   onCollapse,
+  hideCollapseButton = false,
   onIgnoreAndBin,
   onCommit,
   onApplySimilar,
   onDeleteForever,
   similarMails,
+  engineProposals,
   failedStep,
   onRetryFailedStep,
   commitTrigger,
@@ -1638,20 +2016,25 @@ function MailPanel({
   isPatientClassified: boolean
   onTogglePatient: (next: boolean) => void
   onCollapse: () => void
+  hideCollapseButton?: boolean
   onIgnoreAndBin: (m: RecordView) => void | Promise<void>
   onCommit: (m: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) => void | Promise<void>
   onApplySimilar: (refs: SimilarMailRef[], draft: ProposalDraftState) => void | Promise<void>
   onDeleteForever: (m: RecordView) => void | Promise<void>
   similarMails: SimilarMailRef[]
+  engineProposals: readonly EngineProposalOption[]
   failedStep: PartialFailureStep | null
   onRetryFailedStep: (step: PartialFailureStep) => void | Promise<void>
   commitTrigger: number
   suggestions: Proposal[]
 }) {
   const tags = tagsOf(mail)
+  const isCapture = isCaptureRecord(mail)
   const restoreLabel = activeTab === 'bin' ? 'Restore to Inbox' : 'Not Spam'
-  const panelTitle = ownerDecrypted?.subject || text(mail.current.fields.title) || '(no subject)'
-  const panelSender = ownerDecrypted?.sender || text(mail.current.fields.sender)
+  const panelTitle = ownerDecrypted?.subject || text(mail.current.fields.title) || (isCapture ? 'Quick Capture' : '(no subject)')
+  const panelSender = isCapture
+    ? (text(mail.current.fields.source_channel) === 'iphone_shortcut' ? 'iPhone Shortcut' : 'Quick Capture')
+    : (ownerDecrypted?.sender || text(mail.current.fields.sender))
 
   return (
     <section className={css.panel} aria-label="Selected mail">
@@ -1661,15 +2044,17 @@ function MailPanel({
           <div className={css.meta}>{panelSender}</div>
           <div className={css.meta}>In: {tags.length ? tags.map(labelOf).join(', ') : 'All workspaces only'}</div>
         </div>
-        <button
-          type="button"
-          className={css.button}
-          style={{ marginTop: 0 }}
-          data-testid="inbox-panel-toggle"
-          onClick={onCollapse}
-        >
-          Collapse
-        </button>
+        {!hideCollapseButton ? (
+          <button
+            type="button"
+            className={css.button}
+            style={{ marginTop: 0 }}
+            data-testid="inbox-panel-toggle"
+            onClick={onCollapse}
+          >
+            Collapse
+          </button>
+        ) : null}
       </div>
 
       {readOnlyTab ? (
@@ -1678,15 +2063,17 @@ function MailPanel({
         </p>
       ) : (
         <>
-          <button
-            type="button"
-            className={css.patientToggleBtn}
-            aria-pressed={isPatientClassified}
-            data-testid="patient-classified-toggle"
-            onClick={() => onTogglePatient(!isPatientClassified)}
-          >
-            {isPatientClassified ? '🔒 Patient / Classified (Active)' : 'Mark Patient / Classified'}
-          </button>
+          {!isCapture ? (
+            <button
+              type="button"
+              className={css.patientToggleBtn}
+              aria-pressed={isPatientClassified}
+              data-testid="patient-classified-toggle"
+              onClick={() => onTogglePatient(!isPatientClassified)}
+            >
+              {isPatientClassified ? '🔒 Patient / Classified (Active)' : 'Mark Patient / Classified'}
+            </button>
+          ) : null}
 
           {suggestions.map((p) => (
             <div key={p.id} className={css.card} style={{ marginTop: 12 }} data-testid="suggestion">
@@ -1697,14 +2084,17 @@ function MailPanel({
             </div>
           ))}
 
-          <div style={{ marginTop: 14 }}>
-            <StudyPanel key={mail.id} mailId={mail.id} tagOptions={tagOptions} />
-          </div>
+          {!isCapture ? (
+            <div style={{ marginTop: 14 }}>
+              <StudyPanel key={mail.id} mailId={mail.id} tagOptions={tagOptions} />
+            </div>
+          ) : null}
 
           <ProposalCommandCenter
             mail={mail}
             tagOptions={tagOptions}
             similarMails={similarMails}
+            engineProposals={engineProposals}
             isPatientClassified={isPatientClassified}
             onTogglePatient={onTogglePatient}
             onIgnoreAndBin={onIgnoreAndBin}

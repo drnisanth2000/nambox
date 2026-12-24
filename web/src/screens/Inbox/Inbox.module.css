@@ -116,7 +116,7 @@
   top: 12px;
   max-height: calc(100vh - 24px);
   overflow-y: auto;
-  min-width: 0;
+  min-width: 320px;
 }
 
 .panelCollapsedCol {
@@ -126,26 +126,16 @@
   top: 12px;
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1023px) {
   .layout {
     flex-direction: column;
     gap: 12px;
   }
 
-  .splitter {
-    display: none;
-  }
-
-  .panelCol {
-    position: static;
-    width: 100% !important;
-    max-height: none;
-    overflow-y: visible;
-  }
-
+  .splitter,
+  .panelCol,
   .panelCollapsedCol {
-    margin-left: 0;
-    position: static;
+    display: none !important;
   }
 }
 
@@ -171,6 +161,7 @@
   align-items: center;
   gap: 6px;
   padding-left: 8px;
+  min-width: 0;
 }
 
 .rowWrapActive {
@@ -191,28 +182,138 @@
   border: 0;
   background: transparent;
   color: var(--text);
-  padding: 8px 10px 8px 4px;
+  padding: 9px 10px 9px 4px;
   font: inherit;
   cursor: pointer;
   min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .row[aria-current='true'] {
   font-weight: 600;
 }
 
+.rowMain {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.rowSender {
+  flex: 0 0 148px;
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rowContent {
+  flex: 1 1 200px;
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .title {
+  flex: 0 1 auto;
+  max-width: 68%;
   font-weight: 600;
   font-size: 13.5px;
   line-height: 1.3;
+  color: var(--text);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.rowSnippet {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 400;
+  font-size: 12.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rowRight {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.rowPills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.pillEmail {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--pill-email-bg, #e0f2fe);
+  color: var(--pill-email-fg, #075985);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.pillCapture {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--pill-capture-bg, #fef3c7);
+  color: var(--pill-capture-fg, #92400e);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.workspacePill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.attachIcon {
+  font-size: 12px;
+  color: var(--text-2);
+  flex: 0 0 auto;
+}
+
+.rowTime {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
 }
 
 .meta {
   color: var(--text-3);
   font-size: 12px;
   margin-top: 2px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tag {
@@ -234,7 +335,7 @@
   background: rgba(198, 40, 40, 0.1);
   border-radius: 999px;
   padding: 1px 7px;
-  margin: 3px 4px 0 0;
+  white-space: nowrap;
 }
 
 .accordionBody {
@@ -244,6 +345,53 @@
   font-size: 13px;
   line-height: 1.5;
   color: var(--text);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 767px) {
+  .rowMain {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    column-gap: 6px;
+  }
+
+  .rowSender {
+    flex: 1 1 auto;
+    max-width: 65%;
+  }
+
+  .rowRight {
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+
+  .rowContent {
+    flex: 1 0 100%;
+    order: 3;
+    flex-wrap: wrap;
+  }
+
+  .title {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .rowSnippet {
+    flex: 1 1 100%;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .accordionBody {
+    padding: 10px 12px;
+  }
 }
 
 .phiOwnerBanner {
@@ -426,4 +574,119 @@
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.paginationBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding: 6px 2px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.paginationControls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.paginationBtn {
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.paginationBtn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mobileDrawerBackdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.48);
+  z-index: 70;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.mobileDrawerSheet {
+  width: 100%;
+  max-width: 100vw;
+  max-height: 92dvh;
+  background: var(--bg, #fff);
+  border-top-left-radius: 16px;
+  border-top-right-radius: 16px;
+  box-shadow: 0 -10px 32px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.mobileDrawerHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg, #fff);
+  flex: 0 0 auto;
+}
+
+.mobileDrawerTitle {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.mobileDrawerCloseBtn {
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text);
+  border-radius: 8px;
+  padding: 6px 12px;
+  min-height: 36px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.mobileDrawerBody {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px 14px 20px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mobilePreviewBox {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--surface, transparent);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }

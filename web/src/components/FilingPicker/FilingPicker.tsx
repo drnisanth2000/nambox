@@ -25,6 +25,11 @@ export interface FilingProposalDraft {
   password_protected: boolean
 }
 
+export interface FilingPickerChangeState extends FilingProposalDraft {
+  valid: boolean
+  error: string | null
+}
+
 export interface FilingPickerProps {
   initialTarget?: FilingTarget
   initialWorkspace?: string
@@ -36,8 +41,8 @@ export interface FilingPickerProps {
   initialPasswordProtected?: boolean
   /** Optional list of valid workspace options (defaults to DEFAULT_WORKSPACES). */
   workspaces?: readonly string[]
-  /** Live draft sync callback (never includes local PDF password). */
-  onChange?: (draft: FilingProposalDraft) => void
+  /** Live draft sync callback including validity/error state (never includes local PDF password). */
+  onChange?: (draft: FilingPickerChangeState) => void
   /** Optional handler invoked with the validated proposal draft (never includes PDF password!). */
   onPropose?: (draft: FilingProposalDraft) => void | Promise<void>
   /** Optional custom submit button label (e.g. "Apply to filing draft" when embedded in ProposalCommandCenter). */
@@ -167,11 +172,15 @@ export function FilingPicker({
     [target, workspace, category, permanent, documentDate, entity, docType, shortRef, preview.folderPath, preview.fileName, preview.fyLabel, passwordProtected],
   )
 
-  // Live sync valid filing state into parent draft (never includes localPassword).
+  // Live sync filing state AND validity into parent draft (never includes localPassword).
   useEffect(() => {
-    if (!onChange || !preview.ok) return
-    onChange(currentDraft)
-  }, [onChange, preview.ok, currentDraft])
+    if (!onChange) return
+    onChange({
+      ...currentDraft,
+      valid: preview.ok,
+      error: preview.ok ? null : (preview.error ?? 'Invalid filing destination.'),
+    })
+  }, [onChange, preview.ok, preview.error, currentDraft])
 
   const targetSummary = target === 'both'
     ? 'Google Drive + Mac'

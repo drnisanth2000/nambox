@@ -414,6 +414,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
 
   const [view, setView] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
+  const selectedIdRef = useRef<string | null>(selected)
+  selectedIdRef.current = selected
   const [expandedId, setExpandedId] = useState<string | null>(null)
   const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set())
   const [hiddenMailIds, setHiddenMailIds] = useState<Set<string>>(() => new Set())
@@ -604,6 +606,15 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     [shown, pageStart],
   )
   const current = shown.find((m) => m.id === selected) ?? null
+
+  // CodeRabbit Minor #9: Keep pagination synced when keyboard navigation moves selection onto another page.
+  useEffect(() => {
+    if (!selected) return
+    const idx = shown.findIndex((m) => m.id === selected)
+    if (idx < 0) return
+    const targetPage = Math.floor(idx / INBOX_PAGE_SIZE) + 1
+    setPage((prev) => (prev === targetPage ? prev : targetPage))
+  }, [selected, shown])
 
   // CR #41: Count only selected mails that are visible in the current filter.
   const visibleCheckedMails = useMemo(
@@ -896,6 +907,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     const nonce = submitNonceRef.current
 
     const advanceAfterAction = () => {
+      // CodeRabbit Major #2: Never clobber selection or close drawer if user already switched to another email.
+      if (selectedIdRef.current !== target.id) return
       if (isCompactViewport) {
         setMobileDrawerOpen(false)
         setExpandedId(null)
@@ -932,6 +945,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         const nextFields: Record<string, unknown> = { inbox_state: 'triaged' }
         if (draft.workspaces.length > 0) {
           nextFields.workspace_tags = draft.workspaces
+          // CodeRabbit Minor #7: Also write canonical `workspaces` field matching server/src/capture/service.ts.
+          nextFields.workspaces = draft.workspaces
         }
         const remark = draft.internalRemark.trim()
         const bodyPatch = remark
@@ -1000,6 +1015,18 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         const act = draft.attachmentActions[att.id]
         return act === 'save' || act === 'rename'
       })
+      if (savedPdfs.length > 0 && draft.filingValid === false) {
+        setFailedStep({
+          mailId: target.id,
+          stepKey: 'pdf-validation',
+          label: 'Filing destination',
+          error: draft.filingError || 'Invalid filing destination — fix Step 2 before approving.',
+          idempotencyKey: keyForStep('pdf-validation', 'gb4-pdf-val', [target.id, draft.filingFolder]),
+          draft,
+          retryableWithSameKey: false,
+        })
+        return
+      }
       const useSharedFilingName = savedPdfs.length === 1
       for (const att of savedPdfs) {
         const action = draft.attachmentActions[att.id]
@@ -1018,8 +1045,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           })
           return
         }
-        // CR #50 + Major #2 + Qodo #3: password_protected=true MUST send null; multi-PDF uses per-attachment name.
-        const passwordProtected = Boolean(att.passwordProtected || draft.filingPasswordProtected)
+        // CR #50 + Major #2 + Qodo #3 + CodeRabbit Minor #8:
+        // password_protected=true MUST send null; for multi-PDF, keep password_protected per-attachment.
+        const passwordProtected = Boolean(att.passwordProtected || (useSharedFilingName && draft.filingPasswordProtected))
         const resolvedName = passwordProtected
           ? null
           : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '')
@@ -2028,11 +2056,13 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         ) : null}
       </div>
 
-      {/* Mobile / narrow viewport (<=1023px) slide-up bottom sheet Action Panel drawer */}
-      {isCompactViewport && mobileDrawerOpen && current ? (
+      {/* Mobile / narrow viewport (<=1023px) slide-up bottom sheet Action Panel drawer — stays mounted while hidden to preserve draft (CodeRabbit Major #3) */}
+      {isCompactViewport && current ? (
         <div
           className={css.mobileDrawerBackdrop}
-          data-testid="mobile-action-backdrop"
+          style={mobileDrawerOpen ? undefined : { display: 'none' }}
+          hidden={!mobileDrawerOpen}
+          data-testid={mobileDrawerOpen ? 'mobile-action-backdrop' : 'mobile-action-backdrop-hidden'}
           onClick={(e) => {
             if (e.target === e.currentTarget) closeMobileDrawer()
           }}
@@ -2040,10 +2070,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           <div
             ref={mobileDrawerRef}
             className={css.mobileDrawerSheet}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Action panel"
-            data-testid="mobile-action-drawer"
+            role={mobileDrawerOpen ? 'dialog' : undefined}
+            aria-modal={mobileDrawerOpen ? 'true' : undefined}
+            aria-label={mobileDrawerOpen ? 'Action panel' : undefined}
+            data-testid={mobileDrawerOpen ? 'mobile-action-drawer' : 'mobile-action-drawer-hidden'}
           >
             <div className={css.mobileDrawerHeader}>
               <span className={css.mobileDrawerTitle}>

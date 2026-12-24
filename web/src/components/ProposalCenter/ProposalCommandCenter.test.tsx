@@ -533,4 +533,60 @@ describe('ProposalCommandCenter (V2-36)', () => {
     const namboxZone = screen.getByTestId('step-3-nambox')
     expect(within(namboxZone).getByRole('button', { name: 'Personal' }).getAttribute('aria-pressed')).toBe('false')
   })
+
+  it('disables Do it! when FilingPicker preview becomes invalid and preserves manual tags across engine switches (CodeRabbit Major #1, Minor #5)', () => {
+    const onCommit = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail({
+          attachments: [
+            { name: 'invoice.pdf', mime: 'application/pdf', size_bytes: 24000, sha256: 'a'.repeat(64) },
+          ],
+        })}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'Generative AI',
+            status: 'ready',
+            workspaces: ['Clinic'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+          },
+          {
+            engine: 'rules',
+            label: 'Plain Code / Rules',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Receipts'],
+            disposition: 'archive',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // CodeRabbit Minor #5: User manually selects 'Invoices' BEFORE clicking AI engine (which also proposes 'Invoices')
+    const tagsGroup = screen.getByRole('group', { name: 'Tags' })
+    fireEvent.click(within(tagsGroup).getByRole('button', { name: 'Invoices' }))
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+
+    const strip = screen.getByTestId('three-engine-selector')
+    fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
+    fireEvent.click(within(strip).getByTestId('engine-proposal-rules'))
+    // Manually selected 'Invoices' must NOT be stripped when switching engines
+    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('true')
+
+    // CodeRabbit Major #1: Clearing Document date makes FilingPicker invalid -> disables Do it!
+    const filingBox = screen.getByTestId('filing-target-box')
+    fireEvent.change(within(filingBox).getByLabelText('Document date'), { target: { value: '' } })
+    const doItBtn = screen.getByTestId('do-it-btn') as HTMLButtonElement
+    expect(doItBtn.disabled).toBe(true)
+    expect(screen.getByTestId('filing-invalid-notice')).toBeTruthy()
+    fireEvent.click(doItBtn)
+    expect(onCommit).not.toHaveBeenCalled()
+  })
 })

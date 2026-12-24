@@ -239,7 +239,11 @@ export function EmailTab({
           <Link
             to="/settings"
             data-testid="email-tab-configure-send-as"
-            onClick={() => onNavigateSettings?.()}
+            onClick={(e) => {
+              if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                onNavigateSettings?.()
+              }
+            }}
           >
             Configure Send-As in Settings →
           </Link>
@@ -401,7 +405,11 @@ export function EmailTab({
               <Link
                 to="/settings"
                 data-testid="email-tab-error-configure-send-as"
-                onClick={() => onNavigateSettings?.()}
+                onClick={(e) => {
+                  if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                    onNavigateSettings?.()
+                  }
+                }}
               >
                 Configure Send-As in Settings →
               </Link>

@@ -248,9 +248,10 @@
 }
 
 .rowRight {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-left: auto;
   min-width: 0;

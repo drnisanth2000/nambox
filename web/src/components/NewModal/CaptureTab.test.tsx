@@ -124,6 +124,8 @@ describe('GB10 CaptureTab inside NewModal', () => {
     const settingsLink = screen.getByTestId('capture-shortcut-settings-link') as HTMLAnchorElement
     expect(settingsLink.textContent).toContain('Set up iPhone Shortcut in Settings')
     expect(settingsLink.getAttribute('href')).toBe('/settings')
+    fireEvent.click(settingsLink, { ctrlKey: true })
+    expect(onClose).toHaveBeenCalledTimes(0)
     fireEvent.click(settingsLink)
     expect(onClose).toHaveBeenCalledTimes(1)
   })

@@ -270,12 +270,14 @@ export function ProposalCommandCenter({
 
   function applyEngineProposal(opt: EngineProposalOption) {
     if (opt.status !== 'ready') return
-    const prevEngineTags = lastEngineTagsRef.current
-    lastEngineTagsRef.current = [...opt.tags]
     setSelectedEngine(opt.engine)
     setDraft((prev) => {
+      const prevEngineTags = lastEngineTagsRef.current
       const manualTags = prev.tags.filter((t) => !prevEngineTags.includes(t))
-      const nextTags = Array.from(new Set([...manualTags, ...opt.tags]))
+      // CodeRabbit Minor #5: Track only tags actually added by this engine so switching engines never strips manual tags.
+      const addedByEngine = opt.tags.filter((t) => !manualTags.includes(t))
+      lastEngineTagsRef.current = addedByEngine
+      const nextTags = Array.from(new Set([...manualTags, ...addedByEngine]))
       if (opt.disposition && prev.retention === 'ignore') {
         // CWE-212: Preserve Ignore mode's Bin lock; store engine disposition for when leaving Ignore.
         preIgnoreDispositionRef.current = opt.disposition
@@ -293,7 +295,9 @@ export function ProposalCommandCenter({
     setEngineNotice(`Loaded ${opt.label} proposal into draft — review and click Do it! to approve.`)
   }
 
-  const handleFilingPickerChange = useCallback((filingDraft: FilingProposalDraft) => {
+  const handleFilingPickerChange = useCallback((filingDraft: FilingProposalDraft & { valid?: boolean; error?: string | null }) => {
+    const valid = filingDraft.valid ?? true
+    const error = filingDraft.error ?? null
     setDraft((prev) => {
       if (
         prev.filingTarget === filingDraft.target
@@ -304,6 +308,8 @@ export function ProposalCommandCenter({
         && prev.filingCategory === filingDraft.category
         && prev.filingPermanent === filingDraft.permanent
         && prev.filingWorkspace === filingDraft.workspace
+        && prev.filingValid === valid
+        && prev.filingError === error
       ) {
         return prev
       }
@@ -317,6 +323,8 @@ export function ProposalCommandCenter({
         filingCategory: filingDraft.category,
         filingPermanent: filingDraft.permanent,
         filingWorkspace: filingDraft.workspace,
+        filingValid: valid,
+        filingError: error,
       }
     })
   }, [])
@@ -337,13 +345,6 @@ export function ProposalCommandCenter({
     })
   }, [isPatientClassified])
 
-  useEffect(() => {
-    if (commitTrigger > lastHandledTrigger.current) {
-      lastHandledTrigger.current = commitTrigger
-      void onCommit(mail, draft)
-    }
-  }, [commitTrigger])
-
   const sender = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
   const title = masked
     ? (isPatientClassified ? 'Patient / Classified (encrypted)' : 'Held: possible patient mail')
@@ -353,6 +354,16 @@ export function ProposalCommandCenter({
   const hasSavedAttachment = !masked && attachments.some(
     (a) => !a.quarantined && a.isPdf && (draft.attachmentActions[a.id] === 'save' || draft.attachmentActions[a.id] === 'rename'),
   )
+  const filingInvalid = draft.retention !== 'ignore' && hasSavedAttachment && draft.filingValid === false
+
+  useEffect(() => {
+    if (commitTrigger > lastHandledTrigger.current) {
+      lastHandledTrigger.current = commitTrigger
+      if (!filingInvalid) {
+        void onCommit(mail, draft)
+      }
+    }
+  }, [commitTrigger, filingInvalid])
   const hasPasswordPdf = !masked && attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
   const showTrustedWarning = trustedSender && (draft.disposition === 'bin' || draft.disposition === 'spam')
@@ -994,14 +1005,23 @@ export function ProposalCommandCenter({
           ) : null}
         </div>
 
+        {filingInvalid ? (
+          <div className={css.retryBanner} role="alert" data-testid="filing-invalid-notice">
+            <span>{draft.filingError || 'Fix the filing destination in Step 2 before approving.'}</span>
+          </div>
+        ) : null}
+
         <div className={css.footerActions}>
           <span className={css.attMeta}>Zero AI calls on approval</span>
           <div className={css.splitBtnWrap}>
             <button
               type="button"
               className={css.doItBtn}
+              disabled={filingInvalid}
               data-testid="do-it-btn"
-              onClick={() => void onCommit(mail, draft)}
+              onClick={() => {
+                if (!filingInvalid) void onCommit(mail, draft)
+              }}
             >
               Do it! ⌘↵
             </button>
@@ -1022,7 +1042,9 @@ export function ProposalCommandCenter({
                   type="button"
                   role="menuitem"
                   className={css.dropdownItem}
+                  disabled={filingInvalid}
                   onClick={() => {
+                    if (filingInvalid) return
                     setMenuOpen(false)
                     void onCommit(mail, draft, { advanceNext: true })
                   }}

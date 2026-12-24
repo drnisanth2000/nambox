@@ -768,13 +768,17 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
       const drawer = await screen.findByTestId('mobile-action-drawer')
       expect(within(drawer).getByTestId('proposal-command-center')).toBeTruthy()
 
+      // CodeRabbit Major #3: Type a draft remark, close drawer, reopen same row -> draft is preserved!
+      fireEvent.change(within(drawer).getByLabelText('Internal Remark'), { target: { value: 'Mobile draft note' } })
+
       // Close button closes drawer
       fireEvent.click(screen.getByTestId('mobile-drawer-close'))
       expect(screen.queryByTestId('mobile-action-drawer')).toBeNull()
 
-      // Reopen and close with Escape
+      // Reopen and verify draft preserved, then close with Escape
       open('Invoice for November')
-      expect(await screen.findByTestId('mobile-action-drawer')).toBeTruthy()
+      const reopenedDrawer = await screen.findByTestId('mobile-action-drawer')
+      expect((within(reopenedDrawer).getByLabelText('Internal Remark') as HTMLTextAreaElement).value).toBe('Mobile draft note')
       fireEvent.keyDown(window, { key: 'Escape' })
       expect(screen.queryByTestId('mobile-action-drawer')).toBeNull()
 

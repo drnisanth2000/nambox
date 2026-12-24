@@ -235,7 +235,11 @@ export function CaptureTab({
           to="/settings"
           className="nb-capture-settings-link"
           data-testid="capture-shortcut-settings-link"
-          onClick={() => onNavigateSettings?.()}
+          onClick={(e) => {
+            if (e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+              onNavigateSettings?.()
+            }
+          }}
         >
           Set up iPhone Shortcut in Settings
         </Link>

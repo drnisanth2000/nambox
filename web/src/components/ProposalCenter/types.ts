@@ -54,6 +54,8 @@ export interface ProposalDraftState {
   filingCategory?: string
   filingPermanent?: boolean
   filingWorkspace?: string
+  filingValid?: boolean
+  filingError?: string | null
   workspaces: string[]
   department: string
   gmailLabels: string[]

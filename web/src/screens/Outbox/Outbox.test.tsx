@@ -830,11 +830,13 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(getOutboxMock.mock.calls.length).toBeGreaterThan(initialFetches)
 
     // Close and reopen edit form after partial failure, then retry:
+    // inputs are locked and button shows "Retry removing old proposal" (CodeRabbit #8);
     // must STILL NOT re-invoke createActionProposal (Qodo #2); only retries refuseAction.
     fireEvent.click(within(form).getByRole('button', { name: 'Cancel' }))
     fireEvent.click(within(card).getByTestId('outbox-edit-action-action-1'))
     const reopenedForm = await within(card).findByTestId('outbox-edit-form-action-1')
-    fireEvent.click(within(reopenedForm).getByRole('button', { name: 'Save Changes' }))
+    expect((within(reopenedForm).getByRole('textbox', { name: 'Edit proposal rationale' }) as HTMLInputElement).disabled).toBe(true)
+    fireEvent.click(within(reopenedForm).getByRole('button', { name: 'Retry removing old proposal' }))
     await waitFor(() => {
       expect(refuseSpy).toHaveBeenCalledTimes(2)
     })
@@ -1118,6 +1120,129 @@ describe('Outbox (GB9 Action History Ledger)', () => {
         expect.any(String),
       )
     })
+  })
+
+  it('includes attachment_name with email subject for pdf.file (#6), validates empty mail.new subject/body (#7), and hides Edit on chained prerequisite actions (#9)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const createSpy = vi.spyOn(api, 'createActionProposal')
+
+    const viewsApi: NonNullable<OutboxProps['viewsApi']> = {
+      getLifeMap: vi.fn(),
+      getLifeMapHistory: vi.fn(),
+      getOutbox: vi.fn().mockResolvedValue({
+        tab: 'scheduled',
+        counts: { scheduled: 3, queue: 0, done: 0, total: 3 },
+        items: [
+          {
+            id: 'pdf-prereq-1',
+            action_type: 'pdf.file',
+            params: {
+              mail_id: 'm-pdf-1',
+              subject: 'Quarterly Lab Results',
+              attachment_name: 'Lab_Invoice.pdf',
+              folder: 'Clinic/FY26-27',
+              file_name: '2026-12-14_Lab_Invoice.pdf',
+              naming: 'iso_date_content',
+              password_protected: false,
+            },
+            action_hash: 'h-pdf-prereq',
+            state: 'pending',
+            origin: 'rule',
+            on_behalf_of: null,
+            rationale: 'File lab invoice before cleanup',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: null,
+            outcome: null,
+            receipt: null,
+            owner_note: null,
+            tab: 'scheduled',
+            failure_reason: null,
+            linked_record: null,
+          },
+          {
+            id: 'trash-dependent-1',
+            action_type: 'mail.trash',
+            params: { mail_id: 'm-pdf-1', after_action_id: 'pdf-prereq-1', subject: 'Quarterly Lab Results' },
+            action_hash: 'h-trash-dep',
+            state: 'pending',
+            origin: 'rule',
+            on_behalf_of: null,
+            rationale: 'Move email to Bin after PDF is filed',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: null,
+            outcome: null,
+            receipt: null,
+            owner_note: null,
+            tab: 'scheduled',
+            failure_reason: null,
+            linked_record: null,
+          },
+          {
+            id: 'mail-validate-1',
+            action_type: 'mail.new',
+            params: {
+              from_address: 'desk@clinic.example',
+              to: ['vendor@example.test'],
+              subject: 'Initial Subject',
+              body: 'Initial Body',
+            },
+            action_hash: 'h-mail-val',
+            state: 'pending',
+            origin: 'owner',
+            on_behalf_of: null,
+            rationale: 'Send vendor update',
+            expires_at: FIXED_NOW,
+            about_record_id: null,
+            created_at: FIXED_NOW,
+            decided_at: null,
+            outcome: null,
+            receipt: null,
+            owner_note: null,
+            tab: 'scheduled',
+            failure_reason: null,
+            linked_record: null,
+          },
+        ],
+        next_cursor: null,
+      }),
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <Outbox viewsApi={viewsApi} initialTab="scheduled" />
+      </ApiProvider>,
+    )
+
+    // #6: pdf.file shows attachment_name alongside resolved email subject
+    const pdfCard = await screen.findByTestId('outbox-item-pdf-prereq-1')
+    expect(pdfCard.textContent).toContain('Lab_Invoice.pdf — Quarterly Lab Results')
+
+    // #9: pdf-prereq-1 is referenced by trash-dependent-1's after_action_id -> Edit button is hidden
+    expect(within(pdfCard).queryByTestId('outbox-edit-action-pdf-prereq-1')).toBeNull()
+    const depCard = screen.getByTestId('outbox-item-trash-dependent-1')
+    expect(within(depCard).getByTestId('outbox-edit-action-trash-dependent-1')).toBeTruthy()
+
+    // #7: Clearing subject or body on mail.new triggers inline validation error instead of silently saving old text
+    const mailCard = screen.getByTestId('outbox-item-mail-validate-1')
+    fireEvent.click(within(mailCard).getByTestId('outbox-edit-action-mail-validate-1'))
+    const form = await within(mailCard).findByTestId('outbox-edit-form-mail-validate-1')
+    const subjectInput = within(form).getByRole('textbox', { name: 'Edit draft subject' })
+    const bodyInput = within(form).getByRole('textbox', { name: 'Edit draft message' })
+
+    fireEvent.change(subjectInput, { target: { value: '   ' } })
+    fireEvent.click(within(form).getByRole('button', { name: 'Save Changes' }))
+    expect(mailCard.textContent).toContain('Subject cannot be empty.')
+    expect(createSpy).not.toHaveBeenCalled()
+
+    fireEvent.change(subjectInput, { target: { value: 'Valid Subject' } })
+    fireEvent.change(bodyInput, { target: { value: '   ' } })
+    fireEvent.click(within(form).getByRole('button', { name: 'Save Changes' }))
+    expect(mailCard.textContent).toContain('Message body cannot be empty.')
+    expect(createSpy).not.toHaveBeenCalled()
   })
 })
 

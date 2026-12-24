@@ -191,18 +191,24 @@ function resolveEmailContext(
 
   let extraTag: string | null = null
 
+  if (action.action_type === 'pdf.file') {
+    const attachName = str(p.attachment_name).trim() || str(p.file_name).trim()
+    const folder = str(p.folder).trim()
+    if (attachName && subject && !subject.includes(attachName)) {
+      subject = `${attachName} — ${subject}`
+    } else if (!subject) {
+      const name = str(p.file_name).trim() || attachName
+      subject = folder && name ? `${folder}/${name}` : name || folder || 'PDF attachment'
+    }
+    if (folder && !subject.includes(folder)) extraTag = `Folder: ${folder}`
+  }
+
   if (!subject) {
     switch (action.action_type) {
       case 'mail.trash_batch':
       case 'mail.untrash_batch':
         subject = `${mailIds.length} ${mailIds.length === 1 ? 'email' : 'emails'}`
         break
-      case 'pdf.file': {
-        const name = str(p.file_name).trim() || str(p.attachment_name).trim()
-        const folder = str(p.folder).trim()
-        subject = folder && name ? `${folder}/${name}` : name || folder || 'PDF attachment'
-        break
-      }
       case 'file.cleanup': {
         const folder = str(p.folder).trim()
         const count = Array.isArray(p.files) ? p.files.length : 0
@@ -227,9 +233,6 @@ function resolveEmailContext(
   if (action.action_type === 'mail.label_add' || action.action_type === 'mail.label_remove') {
     const label = str(p.label).trim()
     if (label) extraTag = `Label: ${label}`
-  } else if (action.action_type === 'pdf.file') {
-    const folder = str(p.folder).trim()
-    if (folder && !subject.includes(folder)) extraTag = `Folder: ${folder}`
   }
 
   let partyLabel: EmailContext['partyLabel'] = null
@@ -253,9 +256,11 @@ function formatLocalTime(iso: string | null): string {
   if (!iso) return 'Not yet'
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return '—'
+  const includeYear = date.getFullYear() !== new Date().getFullYear()
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
+    ...(includeYear ? { year: 'numeric' } : {}),
     hour: 'numeric',
     minute: '2-digit',
     hour12: true,
@@ -657,6 +662,16 @@ export function Outbox({
 
   const rules = rulesState.data ?? []
 
+  // CodeRabbit #9: Protect prerequisite proposals referenced by another action's params.after_action_id.
+  const dependentPrerequisiteIds = useMemo(() => {
+    const deps = new Set<string>()
+    for (const item of rawItems) {
+      const afterId = str(item.params.after_action_id).trim()
+      if (afterId) deps.add(afterId)
+    }
+    return deps
+  }, [rawItems])
+
   return (
     <div className={css.page}>
       <ScreenHeader
@@ -776,6 +791,7 @@ export function Outbox({
             key={action.id}
             action={action}
             killSwitchOn={killSwitchOn}
+            hasDependentAction={dependentPrerequisiteIds.has(action.id)}
             expanded={Boolean(expandedIds[action.id])}
             onToggle={() => toggleExpanded(action.id)}
             onExpand={() => expandRow(action.id)}
@@ -1114,6 +1130,7 @@ function PendingRecordProposalCard({
 function OutboxRowCard({
   action,
   killSwitchOn,
+  hasDependentAction,
   expanded,
   onToggle,
   onExpand,
@@ -1123,6 +1140,7 @@ function OutboxRowCard({
 }: {
   action: OutboxLedgerItem
   killSwitchOn: boolean
+  hasDependentAction: boolean
   expanded: boolean
   onToggle: () => void
   onExpand: () => void
@@ -1145,6 +1163,7 @@ function OutboxRowCard({
   const [subjectDraft, setSubjectDraft] = useState(str(action.params.subject))
   const [bodyDraft, setBodyDraft] = useState(str(action.params.body))
   const [busy, setBusy] = useState(false)
+  const [pendingRetryOldRefusal, setPendingRetryOldRefusal] = useState(false)
   const [rowNotice, setRowNotice] = useState<string | null>(null)
   const [rowError, setRowError] = useState<string | null>(null)
   const revisionStateRef = useRef<{
@@ -1178,7 +1197,10 @@ function OutboxRowCard({
 
   const undoSpec = useMemo(() => buildUndoSpec(action), [action])
   const isOutgoing = OUTGOING_ACTION_TYPES.has(action.action_type)
-  const canEditProposal = action.state === 'pending' && EDITABLE_ACTION_TYPES.has(action.action_type)
+  const canEditProposal =
+    action.state === 'pending' &&
+    EDITABLE_ACTION_TYPES.has(action.action_type) &&
+    !hasDependentAction
 
   const cardClass =
     status.kind === 'committed'
@@ -1255,6 +1277,20 @@ function OutboxRowCard({
   const handleSaveRevisedProposal = async (e: FormEvent) => {
     e.preventDefault()
     if (!canEditProposal) return
+
+    const alreadyCreated = Boolean(revisionStateRef.current?.createdId)
+    const requiresSubjectAndBody = action.action_type === 'mail.new' || action.action_type === 'mail.reply'
+    if (!alreadyCreated && requiresSubjectAndBody) {
+      if (!subjectDraft.trim()) {
+        setRowError('Subject cannot be empty.')
+        return
+      }
+      if (!bodyDraft.trim()) {
+        setRowError('Message body cannot be empty.')
+        return
+      }
+    }
+
     const nextRationale = rationaleDraft.trim() || action.rationale
     const nextParams: Record<string, unknown> = { ...action.params }
     if (isOutgoing) {
@@ -1293,14 +1329,16 @@ function OutboxRowCard({
         rev.refuseKey,
       )
       revisionStateRef.current = null
+      setPendingRetryOldRefusal(false)
       setEditingProposal(false)
       setRowNotice('Saved updated proposal — awaiting your approval.')
       await onMutated()
     } catch (err) {
       if (rev.createdId) {
+        setPendingRetryOldRefusal(true)
         const reason = err instanceof Error ? err.message : 'network error'
         setRowError(
-          `Updated proposal was created, but retiring the previous proposal failed (${reason}). Click Save Changes again to finish retiring the previous proposal.`,
+          `Updated proposal was created, but retiring the previous proposal failed (${reason}). Click "Retry removing old proposal" to finish.`,
         )
         if (createdInThisAttempt) {
           await onMutated()
@@ -1572,6 +1610,7 @@ function OutboxRowCard({
                 className={css.input}
                 aria-label="Edit proposal rationale"
                 value={rationaleDraft}
+                disabled={busy || pendingRetryOldRefusal}
                 onChange={(e) => {
                   resetRevisionIfNotCreated()
                   setRationaleDraft(e.target.value)
@@ -1588,6 +1627,7 @@ function OutboxRowCard({
                     className={css.input}
                     aria-label="Edit draft subject"
                     value={subjectDraft}
+                    disabled={busy || pendingRetryOldRefusal}
                     onChange={(e) => {
                       resetRevisionIfNotCreated()
                       setSubjectDraft(e.target.value)
@@ -1601,6 +1641,7 @@ function OutboxRowCard({
                     aria-label="Edit draft message"
                     rows={3}
                     value={bodyDraft}
+                    disabled={busy || pendingRetryOldRefusal}
                     onChange={(e) => {
                       resetRevisionIfNotCreated()
                       setBodyDraft(e.target.value)
@@ -1611,7 +1652,11 @@ function OutboxRowCard({
             ) : null}
             <div className={css.headActions}>
               <button type="submit" className={`${css.btn} ${css.btnPrimary}`} disabled={busy}>
-                {busy ? 'Saving…' : 'Save Changes'}
+                {busy
+                  ? 'Saving…'
+                  : pendingRetryOldRefusal
+                    ? 'Retry removing old proposal'
+                    : 'Save Changes'}
               </button>
               <button type="button" className={css.btn} onClick={handleCloseEditProposal}>
                 Cancel
@@ -1711,7 +1756,7 @@ function OutboxRowCard({
                 <div>
                   <button
                     type="button"
-                    className={css.btn}
+                    className={`${css.btn} ${css.undoBtn}`}
                     disabled={busy}
                     data-testid={`outbox-undo-btn-${action.id}`}
                     onClick={() => void handleProposeUndo()}

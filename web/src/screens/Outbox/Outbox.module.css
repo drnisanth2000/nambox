@@ -395,6 +395,12 @@
   color: var(--on-accent, #fff);
 }
 
+.undoBtn {
+  white-space: normal;
+  text-align: left;
+  max-width: 100%;
+}
+
 .ruleRow {
   display: flex;
   align-items: center;

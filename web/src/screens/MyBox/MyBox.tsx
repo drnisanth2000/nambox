@@ -61,13 +61,15 @@ function formatInr(amount: number): string {
   return `₹${Math.round(amount).toLocaleString('en-IN')}`
 }
 
-function formatLocalDateTime(iso: string | null): string {
+function formatLocalDateTime(iso: string | null, referenceNow: Date = new Date()): string {
   if (!iso) return ''
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
+  const includeYear = d.getFullYear() !== referenceNow.getFullYear()
   return new Intl.DateTimeFormat(undefined, {
     month: 'short',
     day: 'numeric',
+    ...(includeYear ? { year: 'numeric' } : {}),
     hour: 'numeric',
     minute: '2-digit',
     hour12: true,
@@ -475,7 +477,7 @@ export function MyBox({
       ) : (
         <ul className={css.list}>
           {items.map((item) => {
-            const dueFormatted = formatLocalDateTime(item.due_at)
+            const dueFormatted = formatLocalDateTime(item.due_at, now())
             return (
               <li key={item.id} className={css.itemRow} data-testid={`lifemap-item-${item.id}`}>
                 <div className={css.itemTop}>
@@ -799,7 +801,7 @@ export function MyBox({
               <>
                 <ul className={css.list}>
                   {history!.items.map((item) => {
-                    const completedFormatted = formatLocalDateTime(item.completed_at)
+                    const completedFormatted = formatLocalDateTime(item.completed_at, now())
                     return (
                       <li key={item.id} className={css.itemRow} data-testid={`history-item-${item.id}`}>
                         <div className={css.itemTop}>
@@ -864,7 +866,7 @@ export function MyBox({
                 const title = recordDisplayTitle(row)
                 const summary = recordDisplaySummary(row)
                 const held = isHeldRecord(row)
-                const updatedAt = formatLocalDateTime(row.current.created_at)
+                const updatedAt = formatLocalDateTime(row.current.created_at, now())
                 const effectiveKind =
                   typeof row.current.fields.record_kind === 'string' && row.current.fields.record_kind.trim()
                     ? row.current.fields.record_kind.trim()

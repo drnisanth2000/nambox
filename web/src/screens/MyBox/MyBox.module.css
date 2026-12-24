@@ -119,7 +119,21 @@
   font-weight: 600;
 }
 
-/* Minimal, soothing category accents */
+.section {
+  background: var(--window);
+  border: 1px solid var(--hairline);
+  border-left-width: 3px;
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+/* Minimal, soothing category accents (placed after .kpiCard and .section so cascade applies cleanly) */
 .accentMoney {
   border-left-color: color-mix(in srgb, var(--tone-money) 70%, var(--hairline));
   background: color-mix(in srgb, var(--tone-money) 4%, var(--window));
@@ -150,20 +164,6 @@
   background: var(--window);
 }
 
-.section {
-  background: var(--window);
-  border: 1px solid var(--hairline);
-  border-left-width: 3px;
-  border-radius: 12px;
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-  max-width: 100%;
-  box-sizing: border-box;
-}
-
 .sectionHead {
   display: flex;
   align-items: center;
@@ -191,32 +191,32 @@
 }
 
 .badgeMoney {
-  color: color-mix(in srgb, var(--tone-money) 82%, var(--text));
-  border-color: color-mix(in srgb, var(--tone-money) 35%, var(--hairline));
+  color: color-mix(in srgb, #047857 74%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-money) 38%, var(--hairline));
   background: color-mix(in srgb, var(--tone-money) 12%, var(--window));
 }
 
 .badgeSubscriptions {
-  color: color-mix(in srgb, var(--tone-subscriptions) 82%, var(--text));
-  border-color: color-mix(in srgb, var(--tone-subscriptions) 35%, var(--hairline));
+  color: color-mix(in srgb, #4338ca 74%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-subscriptions) 38%, var(--hairline));
   background: color-mix(in srgb, var(--tone-subscriptions) 12%, var(--window));
 }
 
 .badgeOpenLoops {
-  color: color-mix(in srgb, var(--tone-open-loops) 85%, var(--text));
-  border-color: color-mix(in srgb, var(--tone-open-loops) 35%, var(--hairline));
+  color: color-mix(in srgb, #92400e 78%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-open-loops) 38%, var(--hairline));
   background: color-mix(in srgb, var(--tone-open-loops) 12%, var(--window));
 }
 
 .badgeDeals {
-  color: color-mix(in srgb, var(--tone-deals) 85%, var(--text));
-  border-color: color-mix(in srgb, var(--tone-deals) 35%, var(--hairline));
+  color: color-mix(in srgb, #0f766e 74%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-deals) 38%, var(--hairline));
   background: color-mix(in srgb, var(--tone-deals) 12%, var(--window));
 }
 
 .badgeNeedsNote {
-  color: color-mix(in srgb, var(--tone-needs-note) 82%, var(--text));
-  border-color: color-mix(in srgb, var(--tone-needs-note) 35%, var(--hairline));
+  color: color-mix(in srgb, #be123c 76%, var(--text));
+  border-color: color-mix(in srgb, var(--tone-needs-note) 38%, var(--hairline));
   background: color-mix(in srgb, var(--tone-needs-note) 11%, var(--window));
 }
 

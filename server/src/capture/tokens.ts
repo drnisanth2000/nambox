@@ -122,7 +122,7 @@ export class SecretStoreCaptureTokenStore implements CaptureTokenStore {
       this.tenantId,
       CAPTURE_SECRET_NAME,
       JSON.stringify(tokens),
-      { id: null, kind: 'owner' },
+      { id: this.tenantId, kind: 'owner' },
     );
   }
 
@@ -144,7 +144,7 @@ export class SecretStoreCaptureTokenStore implements CaptureTokenStore {
           this.tenantId,
           CAPTURE_SECRET_NAME,
           JSON.stringify(next),
-          { id: null, kind: 'owner' },
+          { id: this.tenantId, kind: 'owner' },
           tx,
         );
       }

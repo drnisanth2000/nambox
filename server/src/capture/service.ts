@@ -229,7 +229,7 @@ export function createDbCapturePersistence(sql: Sql, tenantId: string): CaptureP
         const created = await createRecord(tx, tenantId, {
           kind: 'note',
           content,
-          actor: { id: null, kind: actorKind },
+          actor: { id: actorKind === 'owner' ? tenantId : null, kind: actorKind },
           source: 'create',
           action: 'capture.create',
           audit: {

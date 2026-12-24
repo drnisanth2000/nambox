@@ -470,7 +470,7 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
         createRecord(tx, tenantId, {
           kind: 'deal',
           content,
-          actor: { id: null, kind: 'owner' },
+          actor: { id: tenantId, kind: 'owner' },
           source: 'create',
           action: 'zoho.deal_create',
         }),
@@ -532,7 +532,7 @@ export function createDbZohoDealStore(sql: Sql, tenantId: string): ZohoDealStore
             recordId,
             baseVersionId: expectedVersionId,
             content,
-            actor: { id: null, kind: 'owner' },
+            actor: { id: tenantId, kind: 'owner' },
             source: 'owner_edit',
             action: next.action,
             ...(next.auditDetail ? { audit: { detail: next.auditDetail } } : {}),

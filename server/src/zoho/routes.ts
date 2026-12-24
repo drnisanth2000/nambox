@@ -105,13 +105,27 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
   api.get('/zoho/deals', async (c) => {
     const rawLimit = c.req.query('limit');
     const rawOffset = c.req.query('offset');
-    const limit = rawLimit !== undefined ? Number(rawLimit) : undefined;
-    const offset = rawOffset !== undefined ? Number(rawOffset) : undefined;
-    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) {
-      throw new ApiError(422, 'invalid_params', 'limit must be an integer between 1 and 100');
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new ApiError(422, 'invalid_params', 'limit must be an integer between 1 and 100');
+      }
+      const parsed = Number(rawLimit);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 100) {
+        throw new ApiError(422, 'invalid_params', 'limit must be an integer between 1 and 100');
+      }
+      limit = parsed;
     }
-    if (offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
-      throw new ApiError(422, 'invalid_params', 'offset must be a non-negative integer');
+    let offset: number | undefined;
+    if (rawOffset !== undefined && rawOffset !== '') {
+      if (!/^\d+$/.test(rawOffset)) {
+        throw new ApiError(422, 'invalid_params', 'offset must be a non-negative integer up to 1000000');
+      }
+      const parsed = Number(rawOffset);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 1_000_000) {
+        throw new ApiError(422, 'invalid_params', 'offset must be a non-negative integer up to 1000000');
+      }
+      offset = parsed;
     }
     const page = await store.listDeals({
       ...(limit !== undefined ? { limit } : {}),
@@ -262,7 +276,7 @@ export function mountZohoRoutes(api: Hono, deps: ZohoRouteDeps = {}): { store: Z
         zoho_filing_receipt: filingReceipt,
         completed_at: completedAt,
         notes: nextNotes,
-        action: `zoho.deal_stage.${targetStage}`,
+        action: `zoho.deal_stage_${targetStage}`,
         ...(approvedProposalId
           ? {
               auditDetail: {

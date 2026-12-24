@@ -69,6 +69,26 @@ function eventHash(row: ChainRow): string {
   }, { nfc: false });
 }
 
+export const AUDIT_ACTION_RE = /^[a-z_]+\.[a-z_]+$/;
+
+/** Validates `action` against Postgres `audit_events_action_check` (`^[a-z_]+\.[a-z_]+$`). */
+export function assertValidAuditAction(action: string): void {
+  if (!AUDIT_ACTION_RE.test(action)) {
+    throw new Error(
+      `Invalid audit action "${action}": must match Postgres audit_events_action_check (^[a-z_]+\\.[a-z_]+$)`,
+    );
+  }
+}
+
+/** Validates `(actorKind, actorId)` against Postgres `audit_events_check` (`actor_kind = 'system' OR actor_id IS NOT NULL`). */
+export function assertValidAuditActor(actorKind: ActorKind, actorId: string | null): void {
+  if (actorKind !== 'system' && actorId === null) {
+    throw new Error(
+      `Invalid audit actor (${actorKind}, null): Postgres audit_events_check requires non-null actor_id when actor_kind != 'system'`,
+    );
+  }
+}
+
 /**
  * Appends one event to the current tenant's chain. Call it last in the
  * transaction, after the record work: it takes the tenant's audit head with a
@@ -79,6 +99,9 @@ export async function appendAuditEvent(
   tenantId: string,
   input: AuditEventInput,
 ): Promise<string> {
+  assertValidAuditAction(input.action);
+  assertValidAuditActor(input.actorKind, input.actorId);
+
   const [head] = await tx<{ last_seq: string; last_hash: string | null; at_us: string }[]>`
     SELECT last_seq::text, last_hash,
            (extract(epoch FROM now()) * 1000000)::bigint::text AS at_us

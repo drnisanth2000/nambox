@@ -362,12 +362,27 @@
   white-space: nowrap;
 }
 
-/* Collapsed rail (Desktop toggled or Tablet 768–1023px default). */
+/* Collapsed rail (Desktop toggled, Laptop <=1280px, or Tablet 768–1023px default). */
 .collapsed {
-  width: 64px;
-  flex: 0 0 64px;
+  width: 60px;
+  flex: 0 0 60px;
   padding: 16px 8px;
   align-items: center;
+}
+
+.resizeHandle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 5;
+  touch-action: none;
+}
+
+.resizeHandle:hover {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .collapsed .brand,
@@ -399,6 +414,7 @@
 }
 
 .collapsed .footer {
+  margin-top: auto;
   flex-direction: column;
   width: 100%;
 }

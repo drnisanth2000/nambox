@@ -5,7 +5,10 @@ export type IconName =
   | 'collapse' | 'bldg' | 'updown' | 'sun' | 'inbox' | 'out' | 'map' | 'search' | 'star'
   | 'action' | 'knowledge' | 'people' | 'memory' | 'more' | 'gear' | 'moon' | 'power'
   | 'chev' | 'home' | 'half' | 'trash' | 'plus' | 'refresh' | 'box' | 'shield' | 'tag'
-  | 'close' | 'menu' | 'audit' | 'device';
+  | 'close' | 'menu' | 'audit' | 'device'
+  | 'paperclip' | 'lock' | 'file' | 'mail' | 'clock' | 'calendar' | 'alert' | 'sparkle'
+  | 'eye' | 'eyeOff' | 'download' | 'share' | 'printer' | 'edit' | 'check'
+  | 'chevronRight' | 'chevronLeft';
 
 const PATHS: Record<IconName, ReactNode> = {
   collapse: (
@@ -179,6 +182,105 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <rect x="4" y="5" width="16" height="11" rx="2" />
       <path d="M8 19h8M12 16v3" />
+    </>
+  ),
+  paperclip: (
+    <>
+      <path d="m21.44 11.05-8.49 8.49a5 5 0 0 1-7.07-7.07l8.49-8.49a3.5 3.5 0 0 1 4.95 4.95l-8.49 8.49a2 2 0 0 1-2.83-2.83l7.78-7.78" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="5" y="11" width="14" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </>
+  ),
+  file: (
+    <>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5M9 13h6M9 17h4" />
+    </>
+  ),
+  mail: (
+    <>
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="m4 7 8 6 8-6" />
+    </>
+  ),
+  clock: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 7.5V12l3 2" />
+    </>
+  ),
+  calendar: (
+    <>
+      <rect x="4" y="5" width="16" height="15" rx="2" />
+      <path d="M8 3v4M16 3v4M4 10h16" />
+    </>
+  ),
+  alert: (
+    <>
+      <path d="M12 3 2.8 19a1.2 1.2 0 0 0 1 1.8h16.4a1.2 1.2 0 0 0 1-1.8z" />
+      <path d="M12 9.5v4.5M12 17h.01" />
+    </>
+  ),
+  sparkle: (
+    <>
+      <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
+    </>
+  ),
+  eye: (
+    <>
+      <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </>
+  ),
+  eyeOff: (
+    <>
+      <path d="M3 3l18 18" />
+      <path d="M10.6 10.6a2.8 2.8 0 0 0 3.8 3.8" />
+      <path d="M9.4 5.5A10.2 10.2 0 0 1 12 5c6 0 9.5 7 9.5 7a16.8 16.8 0 0 1-3.1 4.2M6.2 7.2A16.5 16.5 0 0 0 2.5 12s3.5 7 9.5 7a10.4 10.4 0 0 0 4-.8" />
+    </>
+  ),
+  download: (
+    <>
+      <path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16" />
+    </>
+  ),
+  share: (
+    <>
+      <circle cx="18" cy="5.5" r="2.5" />
+      <circle cx="6" cy="12" r="2.5" />
+      <circle cx="18" cy="18.5" r="2.5" />
+      <path d="m8.3 10.9 7.4-4.3M8.3 13.1l7.4 4.3" />
+    </>
+  ),
+  printer: (
+    <>
+      <path d="M7 8V4h10v4" />
+      <rect x="4" y="8" width="16" height="8" rx="2" />
+      <path d="M7 14h10v6H7z" />
+    </>
+  ),
+  edit: (
+    <>
+      <path d="M15.5 4.5 19.5 8.5 8.5 19.5H4.5v-4z" />
+    </>
+  ),
+  check: (
+    <>
+      <path d="m5 12.5 4.5 4.5L19 7.5" />
+    </>
+  ),
+  chevronRight: (
+    <>
+      <path d="m9 6 6 6-6 6" />
+    </>
+  ),
+  chevronLeft: (
+    <>
+      <path d="m15 6-6 6 6 6" />
     </>
   ),
 }

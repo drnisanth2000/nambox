@@ -43,25 +43,41 @@ import { matchTagRoute, MobileBottomNav, Sidebar, type SidebarCounts } from './S
 import { useApiData } from './useApiData'
 import css from './AppFrame.module.css'
 
-// Compact rail below 1024px (covers Tablet 768–1023px and Phone <768px) without mutating stored preference.
+// Compact rail below 1024px (Tablet 768–1023px and Phone <768px) and auto-collapsed rail on Laptop 1024–1280px.
 const COMPACT = '(max-width: 1023px)'
+const LAPTOP_COMPACT = '(min-width: 1024px) and (max-width: 1280px)'
 const DARK = '(prefers-color-scheme: dark)'
 const SYNC_POLL_MS = 30_000
+const MIN_SIDEBAR_WIDTH = 200
+const MAX_SIDEBAR_WIDTH = 320
+const DEFAULT_SIDEBAR_WIDTH = 248
+const SIDEBAR_WIDTH_KEY = 'nambox.ui.sidebarWidth'
+
+function loadPersistedSidebarWidth(): number {
+  try {
+    const raw = browserStorage()?.getItem(SIDEBAR_WIDTH_KEY)
+    const n = raw ? Number(raw) : NaN
+    if (Number.isFinite(n)) return Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(n)))
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_SIDEBAR_WIDTH
+}
 
 function matches(query: string): boolean {
   return window.matchMedia?.(query).matches ?? false
 }
 
-function useCompact(): boolean {
-  const [compact, setCompact] = useState(() => matches(COMPACT))
+function useMediaMatch(query: string): boolean {
+  const [matched, setMatched] = useState(() => matches(query))
   useEffect(() => {
-    const mq = window.matchMedia?.(COMPACT)
+    const mq = window.matchMedia?.(query)
     if (!mq) return
-    const on = () => setCompact(mq.matches)
+    const on = () => setMatched(mq.matches)
     mq.addEventListener('change', on)
     return () => mq.removeEventListener('change', on)
-  }, [])
-  return compact
+  }, [query])
+  return matched
 }
 
 function slimToView(item: SlimRecordItem): RecordView {
@@ -206,7 +222,7 @@ function WorkspaceView({
                           title={`${atts.length} attachment${atts.length === 1 ? '' : 's'}`}
                           data-testid={`workspace-attach-${row.id}`}
                         >
-                          📎 {atts.length}
+                          <Icon name="paperclip" size={12} /> {atts.length}
                         </span>
                       ) : null}
                       <time className={css.recordMeta} dateTime={ts}>
@@ -586,9 +602,23 @@ function AuthenticatedShell({
   const route = useRoute()
   const search = useLocationSearch()
   const [preferences, setPreferences] = useState<UiPreferences>(() => loadPreferences(browserStorage()))
-  const compact = useCompact()
-  // Session only: below 1024px the stored choice is never touched.
+  const compact = useMediaMatch(COMPACT)
+  const laptopCompact = useMediaMatch(LAPTOP_COMPACT)
+  // Session only: below 1280px the stored desktop preference is never mutated.
   const [expandedWhileCompact, setExpandedWhileCompact] = useState(false)
+  useEffect(() => {
+    setExpandedWhileCompact(false)
+  }, [compact, laptopCompact])
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadPersistedSidebarWidth())
+  const sidebarWidthRef = useRef(sidebarWidth)
+  sidebarWidthRef.current = sidebarWidth
+  const sidebarSplitterCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    return () => {
+      sidebarSplitterCleanupRef.current?.()
+      sidebarSplitterCleanupRef.current = null
+    }
+  }, [])
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [newDialogOpen, setNewDialogOpen] = useState(false)
   const [syncingManual, setSyncingManual] = useState(false)
@@ -779,7 +809,7 @@ function AuthenticatedShell({
         if (newDialogOpen) {
           e.preventDefault()
           closeNewDialog()
-        } else if (expandedWhileCompact && compact) {
+        } else if (expandedWhileCompact && (compact || laptopCompact)) {
           e.preventDefault()
           setExpandedWhileCompact(false)
         }
@@ -787,7 +817,7 @@ function AuthenticatedShell({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [closeNewDialog, compact, expandedWhileCompact, newDialogOpen])
+  }, [closeNewDialog, compact, expandedWhileCompact, laptopCompact, newDialogOpen])
 
   const latest = useRef(preferences)
 
@@ -814,11 +844,53 @@ function AuthenticatedShell({
     applyPreferences(next, document.documentElement, matches(DARK))
   }
 
-  const collapsed = compact ? !expandedWhileCompact : preferences.sidebarCollapsed
+  const collapsed = (compact || laptopCompact) ? !expandedWhileCompact : preferences.sidebarCollapsed
 
   function toggleCollapsed() {
-    if (compact) setExpandedWhileCompact((v) => !v)
+    if (compact || laptopCompact) setExpandedWhileCompact((v) => !v)
     else change((p) => ({ ...p, sidebarCollapsed: !p.sidebarCollapsed }))
+  }
+
+  const adjustSidebarWidth = useCallback((delta: number) => {
+    const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(sidebarWidthRef.current + delta)))
+    setSidebarWidth(next)
+    sidebarWidthRef.current = next
+    try {
+      browserStorage()?.setItem(SIDEBAR_WIDTH_KEY, String(next))
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  function startSidebarResize(startEvent: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) {
+    startEvent.preventDefault()
+    sidebarSplitterCleanupRef.current?.()
+    const startX = startEvent.clientX
+    const startWidth = sidebarWidthRef.current
+    function onMove(moveEvent: MouseEvent | PointerEvent) {
+      const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(startWidth + (moveEvent.clientX - startX))))
+      setSidebarWidth(next)
+      sidebarWidthRef.current = next
+    }
+    function cleanupDrag() {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', cleanupDrag)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', cleanupDrag)
+      try {
+        browserStorage()?.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidthRef.current))
+      } catch {
+        // ignore storage errors
+      }
+      if (sidebarSplitterCleanupRef.current === cleanupDrag) {
+        sidebarSplitterCleanupRef.current = null
+      }
+    }
+    sidebarSplitterCleanupRef.current = cleanupDrag
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', cleanupDrag)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', cleanupDrag)
   }
 
   const handleManualRefresh = useCallback(async () => {
@@ -913,12 +985,14 @@ function AuthenticatedShell({
     <div className={css.frame}>
       <Sidebar
         collapsed={collapsed}
+        {...(!compact ? { width: sidebarWidth } : {})}
         preferences={preferences}
         workspaces={workspaces}
         labels={labels}
         {...(navCounts ? { counts: navCounts } : {})}
         onPreferences={change}
         onToggleCollapsed={toggleCollapsed}
+        {...(!compact ? { onStartResize: startSidebarResize, onAdjustWidth: adjustSidebarWidth } : {})}
         onOpenNew={() => openNewDialog()}
         {...(compact ? { onCloseMobile: () => setExpandedWhileCompact(false) } : {})}
       />
@@ -943,7 +1017,7 @@ function AuthenticatedShell({
             >
               <Icon name="search" size={14} />
               <span className={css.searchChipText}>Search NamBox…</span>
-              <span className={css.kbd} aria-hidden="true">⌘K</span>
+              <span className={`${css.kbd} nb-kbd-hint`} aria-hidden="true">⌘K</span>
             </button>
 
             <button

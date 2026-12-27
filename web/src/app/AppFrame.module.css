@@ -10,6 +10,8 @@
 .contentColumn {
   flex: 1 1 0;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
   display: flex;
   flex-direction: column;
 }
@@ -478,11 +480,13 @@
 
 @media (max-width: 1023px) {
   .topbar {
-    padding: 10px 16px;
+    padding: 10px 14px;
   }
 
   .main {
-    padding: 20px;
+    padding: 14px 16px;
+    max-width: 100%;
+    overflow-x: clip;
   }
 }
 

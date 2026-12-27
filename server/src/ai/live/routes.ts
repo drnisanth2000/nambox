@@ -427,6 +427,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     const candidateIds: string[] = [];
     const seenIds = new Set<string>();
+    let skippedPhi = 0;
     const pushCandidateId = (rawId: string) => {
       const trimmed = rawId.trim();
       if (!trimmed || seenIds.has(trimmed)) return;
@@ -450,6 +451,15 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           cursor?: string | null;
         }) => Promise<{ items: Array<{ id: string; trashed: boolean; fields: Record<string, unknown> }>; next_cursor: string | null }>;
       };
+      const isProtectedFields = (fields: Record<string, unknown>, sensitivity?: string) => {
+        const s = typeof sensitivity === 'string' ? sensitivity.trim().toLowerCase() : ''
+        const fs = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''
+        return s === 'phi' || s === 'vault' || fs === 'phi' || fs === 'vault'
+          || fields.patient_classified === true
+          || fields.telemetry_excluded === true
+          || fields.held === true
+          || (typeof fields.held === 'string' && fields.held.trim().length > 0)
+      };
       if (typeof slimCapable.queryRecordsSlim === 'function') {
         let cursor: string | null = null;
         for (let page = 0; page < 10 && candidateIds.length < limit; page += 1) {
@@ -462,6 +472,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           for (const item of queried.items) {
             if (candidateIds.length >= limit) break;
             if (item.trashed) continue;
+            if (isProtectedFields(item.fields)) {
+              skippedPhi += 1;
+              continue;
+            }
             const disp = item.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
             if (!force && item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion) {
@@ -483,6 +497,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           for (const r of queried.rows) {
             if (candidateIds.length >= limit) break;
             if (r.current.trashed) continue;
+            if (isPhiOrProtectedRecord(r)) {
+              skippedPhi += 1;
+              continue;
+            }
             const disp = r.current.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
             // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
@@ -503,7 +521,6 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       : null;
 
     let processed = 0;
-    let skippedPhi = 0;
     const failedIds: string[] = [];
     const results: Array<{
       record_id: string;

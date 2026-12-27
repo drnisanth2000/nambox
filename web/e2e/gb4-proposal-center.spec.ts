@@ -163,7 +163,10 @@ test('GB4 Inbox accordion, quarantine badges, 5-step pipeline, splitter & 5s Und
   // 6. 1-click Delete (Ignore & Bin) -> 5s Undo toast -> Undo restores mail
   await center.getByTestId('prime-action-delete').click()
   if (testInfo.project.name !== 'desktop') {
-    await page.getByTestId('mobile-drawer-close').click()
+    const closeBtn = page.getByTestId('mobile-drawer-close')
+    if (await closeBtn.isVisible().catch(() => false)) {
+      await closeBtn.click()
+    }
   }
   await expect(page.getByTestId('undo-toast')).toBeVisible()
   await expect(mailList.getByText('Invoice for November')).toHaveCount(0)

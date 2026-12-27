@@ -160,6 +160,7 @@ export function deriveFilingDocType(mail: RecordView, attachments: readonly Mail
     typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '',
   ]
     .join(' ')
+    .replace(/[_-]+/g, ' ')
     .toLowerCase()
   if (/\b(?:gst\s*)?inv(?:oice)?\b/.test(haystack)) return 'Invoice'
   if (/\breceipt\b/.test(haystack)) return 'Receipt'
@@ -167,7 +168,7 @@ export function deriveFilingDocType(mail: RecordView, attachments: readonly Mail
   if (/\b(?:lab|diagnostic|pathology|test)\s*report\b|\breport\b/.test(haystack)) return 'Report'
   if (/\bstatement\b/.test(haystack)) return 'Statement'
   if (/\bpolicy\b|\binsurance\b/.test(haystack)) return 'Policy'
-  return attachments.some((a) => !a.quarantined && a.isPdf) ? 'Document' : 'Document'
+  return 'Document'
 }
 
 /**

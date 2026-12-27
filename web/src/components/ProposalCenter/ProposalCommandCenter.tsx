@@ -407,6 +407,15 @@ export function ProposalCommandCenter({
     setRedrafting(false)
   }, [mail.id])
 
+  // CR #5067388395: Keep draft.replyFrom in sync when sendAsAddresses finishes loading asynchronously.
+  useEffect(() => {
+    if (!sendAsAddresses || sendAsAddresses.length === 0) return
+    setDraft((prev) => {
+      if (prev.replyFrom && sendAsAddresses.includes(prev.replyFrom)) return prev
+      return { ...prev, replyFrom: sendAsAddresses[0] ?? prev.replyFrom }
+    })
+  }, [sendAsAddresses])
+
   // When fresh live engine proposals arrive (e.g. after "Run AI proposals"), highlight the first ready tab automatically.
   useEffect(() => {
     if (selectedEngine !== null) return
@@ -587,15 +596,15 @@ export function ProposalCommandCenter({
     ? (isHighConfidence ? `High · ${confidencePct}%` : `Review · ${confidencePct}%`)
     : (isHighConfidence ? 'Ready' : 'Review')
 
-  const suggestedPlanSentence = useMemo(() => {
-    if (draft.retention === 'ignore') {
-      return buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture)
-    }
-    if (activeEngineOption?.status === 'ready' && activeEngineOption.rationale?.trim()) {
-      return activeEngineOption.rationale.trim()
-    }
-    return buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture)
-  }, [draft, attachments.length, tagOptions, isCapture, activeEngineOption])
+  const suggestedPlanSentence = useMemo(
+    () => buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture),
+    [draft, attachments.length, tagOptions, isCapture],
+  )
+  const engineRationaleNote = useMemo(() => {
+    const raw = activeEngineOption?.status === 'ready' ? activeEngineOption.rationale?.trim() : ''
+    if (!raw || raw === suggestedPlanSentence) return null
+    return raw
+  }, [activeEngineOption, suggestedPlanSentence])
 
   const redactedPromptText = activeEngineOption?.redactedPrompt
     || (masked || isPatientClassified
@@ -1177,6 +1186,11 @@ export function ProposalCommandCenter({
               <p className={css.spotlightSentence} data-testid="suggested-plan-sentence">
                 {suggestedPlanSentence}
               </p>
+              {engineRationaleNote ? (
+                <p className={css.muted} data-testid="suggested-plan-engine-note" style={{ marginTop: 4, fontSize: 12 }}>
+                  Engine note: {engineRationaleNote}
+                </p>
+              ) : null}
 
               {reviseOpen && !isPatientClassified && !masked ? (
                 <div className={css.inlineReviseBox} data-testid="inline-ai-revise-box">

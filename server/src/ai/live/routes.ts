@@ -433,18 +433,25 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       for (const id of ids) {
         try {
           const rec = await deps.records.getRecord(id.trim());
-          if (!rec.current.trashed) candidates.push(rec);
+          // Qodo #9: Only score non-trashed mail records (suggestion facets are mail-scoped).
+          if (rec.kind === 'mail' && !rec.current.trashed) candidates.push(rec);
         } catch {
           // Skip missing IDs gracefully in batch runner
         }
       }
     } else {
-      const queried = await deps.records.queryRecords({ kinds: ['mail'], limit });
-      candidates = queried.rows.filter((r) => {
-        if (r.current.trashed) return false;
-        const disp = r.current.fields.disposition;
-        return disp !== 'archive' && disp !== 'bin' && disp !== 'archived';
-      });
+      const force = body.force === true;
+      const queried = await deps.records.queryRecords({ kinds: ['mail'], limit: Math.min(100, limit * 3) });
+      candidates = queried.rows
+        .filter((r) => {
+          if (r.current.trashed) return false;
+          const disp = r.current.fields.disposition;
+          if (disp === 'archive' || disp === 'bin' || disp === 'archived') return false;
+          // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
+          if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) return false;
+          return true;
+        })
+        .slice(0, limit);
     }
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
@@ -481,20 +488,20 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         `Body: ${ctx.redactedBody}`,
       ].join('\n');
 
-      const aiRes = await callOpenAiCompatibleChat({
-        provider: primaryProvider,
-        systemPrompt: 'Propose a 1-sentence triage plan (workspace, tags, keep/archive/bin) for this redacted email.',
-        redactedUserPrompt,
-        fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
-        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-        ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
-      });
-
-      const aiConfidence = aiRes.used_external ? Math.min(0.95, Number((local.confidence + 0.04).toFixed(2))) : local.confidence;
-      const mlConfidence = Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
-      const ruleConfidence = local.confidence;
-
       try {
+        const aiRes = await callOpenAiCompatibleChat({
+          provider: primaryProvider,
+          systemPrompt: 'Propose a 1-sentence triage plan (workspace, tags, keep/archive/bin) for this redacted email.',
+          redactedUserPrompt,
+          fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
+          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+          ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+        });
+
+        const aiConfidence = aiRes.used_external ? Math.min(0.95, Number((local.confidence + 0.04).toFixed(2))) : local.confidence;
+        const mlConfidence = Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
+        const ruleConfidence = local.confidence;
+
         await deps.records.editRecord(
           rec.id,
           rec.current.id,
@@ -541,7 +548,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           used_external: aiRes.used_external,
         });
       } catch {
-        // Major #6: Isolate per-record edit conflicts/errors so remaining batch items still commit.
+        // Major #6 & Qodo #7: Isolate per-record provider/edit errors so remaining batch items still commit.
         failedIds.push(rec.id);
       }
     }

@@ -486,10 +486,12 @@ export class SettingsConfigService {
           }),
           this.ownerActor,
         );
-        if (body.clear_api_key === true || originChanged) {
+        if (body.clear_api_key === true) {
           await this.secrets.remove(this.tenantId, this.providerKeyName(activeId), this.ownerActor);
         } else if (trimmedKey.length > 0) {
           await this.secrets.put(this.tenantId, this.providerKeyName(activeId), trimmedKey, this.ownerActor);
+        } else if (originChanged) {
+          await this.secrets.remove(this.tenantId, this.providerKeyName(activeId), this.ownerActor);
         }
       }
     }
@@ -644,6 +646,7 @@ export class SettingsConfigService {
     active_id: string | null;
     paraphraser_provider_id: string | null;
     providers: Array<{ id: string; nickname: string; preset: AiProviderPreset; base_url: string; model: string }>;
+    fromLegacy: boolean;
   }> {
     const raw = await this.secrets.get(this.tenantId, AI_PROVIDERS_LIST_SECRET_KEY);
     if (raw) {
@@ -670,7 +673,7 @@ export class SettingsConfigService {
         const paraphraserId = typeof parsed.paraphraser_provider_id === 'string' && list.some((p) => p.id === parsed.paraphraser_provider_id)
           ? parsed.paraphraser_provider_id
           : null;
-        return { active_id: activeId, paraphraser_provider_id: paraphraserId, providers: list.slice(0, MAX_AI_PROVIDERS) };
+        return { active_id: activeId, paraphraser_provider_id: paraphraserId, providers: list.slice(0, MAX_AI_PROVIDERS), fromLegacy: false };
       } catch {
         // Fall through to legacy migration
       }
@@ -687,15 +690,21 @@ export class SettingsConfigService {
           base_url: legacy.base_url,
           model: legacy.model,
         }],
+        fromLegacy: true,
       };
     }
-    return { active_id: null, paraphraser_provider_id: null, providers: [] };
+    return { active_id: null, paraphraser_provider_id: null, providers: [], fromLegacy: false };
   }
 
-  private async resolveProviderKey(p: { id: string; preset: AiProviderPreset }): Promise<string | null> {
+  private async resolveProviderKey(
+    p: { id: string; preset: AiProviderPreset },
+    allowLegacyFallback: boolean,
+  ): Promise<string | null> {
     const perKey = await this.secrets.get(this.tenantId, this.providerKeyName(p.id));
     if (perKey?.trim()) return perKey.trim();
-    if (p.id === 'default') {
+    // Qodo #1: Only fall back to legacy global keys before AI_PROVIDERS_LIST_SECRET_KEY exists.
+    // Once the multi-provider list is persisted, each provider reads strictly from its own key slot.
+    if (allowLegacyFallback && p.id === 'default') {
       const legacy = await this.secrets.get(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY);
       if (legacy?.trim()) return legacy.trim();
       if (p.preset === 'openrouter') {
@@ -740,7 +749,7 @@ export class SettingsConfigService {
     const state = await this.readStoredProvidersState();
     const providers: SavedAiProviderPublic[] = [];
     for (const p of state.providers) {
-      const key = await this.resolveProviderKey(p);
+      const key = await this.resolveProviderKey(p, state.fromLegacy);
       providers.push({
         id: p.id,
         nickname: p.nickname,
@@ -801,8 +810,19 @@ export class SettingsConfigService {
       }
     }
 
+    // If migrating from legacy single-provider config, copy default's key into its dedicated slot before writing list
+    if (state.fromLegacy) {
+      const legacyDefault = state.providers.find((p) => p.id === 'default');
+      if (legacyDefault && id !== 'default') {
+        const defaultKey = await this.resolveProviderKey(legacyDefault, true);
+        if (defaultKey) {
+          await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+        }
+      }
+    }
+
     const existingEffectiveKey = prevProvider && body.clear_api_key !== true && !originChanged
-      ? await this.resolveProviderKey(prevProvider)
+      ? await this.resolveProviderKey(prevProvider, state.fromLegacy)
       : null;
 
     const nextEntry = { id, nickname, preset, base_url, model };
@@ -864,7 +884,7 @@ export class SettingsConfigService {
       ? (state.paraphraser_provider_id === id ? null : id)
       : state.paraphraser_provider_id;
 
-    const targetKey = role === 'primary' ? await this.resolveProviderKey(target) : null;
+    const targetKey = role === 'primary' ? await this.resolveProviderKey(target, state.fromLegacy) : null;
 
     await this.secrets.put(
       this.tenantId,
@@ -900,7 +920,7 @@ export class SettingsConfigService {
 
     const nextActive = nextActiveId ? (nextProviders.find((p) => p.id === nextActiveId) ?? null) : null;
     const nextActiveKey = state.active_id === id && nextActive
-      ? await this.resolveProviderKey(nextActive)
+      ? await this.resolveProviderKey(nextActive, state.fromLegacy)
       : null;
 
     await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
@@ -930,7 +950,7 @@ export class SettingsConfigService {
     if (!target) {
       throw new ApiError(404, 'not_found', 'AI provider not found');
     }
-    const savedKey = await this.resolveProviderKey(target);
+    const savedKey = await this.resolveProviderKey(target, state.fromLegacy);
     return this.probeModelsEndpoint(target.base_url, target.preset, savedKey);
   }
 
@@ -945,7 +965,7 @@ export class SettingsConfigService {
     if (!targetId) return null;
     const target = state.providers.find((p) => p.id === targetId);
     if (!target) return null;
-    const apiKey = await this.resolveProviderKey(target);
+    const apiKey = await this.resolveProviderKey(target, state.fromLegacy);
     return {
       ...target,
       api_key: apiKey,

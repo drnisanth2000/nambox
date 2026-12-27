@@ -2057,13 +2057,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Could not save Codebook term.'
-      if (/not configured|not_built|501|404/i.test(msg)) {
-        // Stand-in / test mode without backend Codebook store
-        if (mountedRef.current) {
-          setCustomCodebookTerms((prev) => [...prev.filter((t) => t.term.toLowerCase() !== entry.term.toLowerCase()), entry])
-        }
-      } else if (mountedRef.current) {
-        setSyncError(msg)
+      if (mountedRef.current) {
+        setSyncError(`Could not save Codebook redaction on server: ${msg}`)
       }
     }
   }

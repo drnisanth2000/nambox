@@ -174,6 +174,12 @@ export class CustomCodebookStore {
     const entry = validateCustomCodebookTerm(raw);
     const existing = await this.list();
     const idx = existing.findIndex((t) => t.term.toLowerCase() === entry.term.toLowerCase());
+    const tokenCollision = existing.some(
+      (t, i) => i !== idx && t.token.toLowerCase() === entry.token.toLowerCase(),
+    );
+    if (tokenCollision) {
+      throw new ApiError(422, 'invalid_params', `Token ${entry.token} is already assigned to another term`);
+    }
     if (idx === -1 && existing.length >= MAX_CUSTOM_TERMS) {
       throw new ApiError(422, 'invalid_params', `At most ${MAX_CUSTOM_TERMS} custom Codebook terms are allowed`);
     }

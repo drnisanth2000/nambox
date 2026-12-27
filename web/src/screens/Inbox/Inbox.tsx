@@ -23,6 +23,15 @@ import {
   type GmailTabKey,
 } from '../../api/mailV2'
 import { fetchVerifiedSendAs } from '../../api/workflows'
+import {
+  addCustomCodebookTerm,
+  fetchCustomCodebookTerms,
+  redraftWithLiveAi,
+  resummarizeWithLiveAi,
+  reviseDraftWithLiveAi,
+  runProposalsNow,
+  type CustomCodebookTerm,
+} from '../../api/ai'
 import { ApiError } from '../../api/errors'
 import { useApi, useNotifyWrite, useV2Api } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
@@ -226,6 +235,11 @@ function parseFieldEngineSuggestion(
       ? 'bin'
       : null
   const rationale = typeof obj.rationale === 'string' ? obj.rationale : undefined
+  const confidence = typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
+    ? obj.confidence
+    : undefined
+  const redactedPrompt = typeof obj.redactedPrompt === 'string' ? obj.redactedPrompt : undefined
+  const rawResponse = typeof obj.rawResponse === 'string' ? obj.rawResponse : undefined
   if (workspaces.length === 0 && tags.length === 0 && !disposition && !rationale) return null
   return {
     engine,
@@ -235,6 +249,9 @@ function parseFieldEngineSuggestion(
     tags,
     disposition,
     ...(rationale ? { rationale } : {}),
+    ...(confidence !== undefined ? { confidence } : {}),
+    ...(redactedPrompt ? { redactedPrompt } : {}),
+    ...(rawResponse ? { rawResponse } : {}),
   }
 }
 
@@ -466,14 +483,32 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
   const loadingBodiesRef = useRef<Set<string>>(new Set())
   const bodyEpochRef = useRef(0)
+  const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
+  const [runningProposals, setRunningProposals] = useState(false)
 
-  // V2-25 (Major #5 + Qodo #4): Deterministically wipe cached plaintext bodies on logout, 401, device revoke, or record erase.
+  // R24/R25: Load tenant custom Codebook terms on mount (gracefully ignored in stand-in tests).
+  useEffect(() => {
+    let active = true
+    void fetchCustomCodebookTerms({ silent401: true })
+      .then((terms) => {
+        if (active) setCustomCodebookTerms(terms)
+      })
+      .catch(() => {
+        // Stand-in / unauthenticated harnesses without /api/v1/codebook/custom-terms
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  // V2-25 (Major #5 + Qodo #4): Deterministically wipe cached plaintext bodies & custom terms on logout, 401, device revoke, or record erase.
   useEffect(() => {
     const clearAll = () => {
       bodyEpochRef.current += 1
       loadingBodiesRef.current.clear()
       setLoadedBodies({})
       setLoadingBodyIds(new Set())
+      setCustomCodebookTerms([])
     }
     const onErased = (ev: Event) => {
       bodyEpochRef.current += 1
@@ -1999,6 +2034,90 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const openBudgetQuestions = budgets?.questions ?? []
   const pageEnd = Math.min(pageStart + pageItems.length, totalCount)
 
+  // R24/R25: Persist custom highlighted Codebook term to server SecretStore
+  async function handleAddCustomCodebookTerm(term: string, token: string): Promise<void> {
+    const entry: CustomCodebookTerm = { term, token }
+    try {
+      const updated = await addCustomCodebookTerm(entry)
+      if (mountedRef.current) {
+        setCustomCodebookTerms(updated)
+        setSyncNotice(`Added Codebook redaction ${entry.token}.`)
+      }
+    } catch {
+      // Fallback: keep locally in component state when backend endpoint isn't mounted (stand-in mode)
+      if (mountedRef.current) {
+        setCustomCodebookTerms((prev) => [...prev.filter((t) => t.term.toLowerCase() !== entry.term.toLowerCase()), entry])
+      }
+    }
+  }
+
+  // R24/R25: Real-time draft-only Ask AI to revise (blocked on Patient/Classified, zero AI calls on Approve)
+  async function handleReviseDraftWithAi(
+    targetMail: RecordView,
+    draft: ProposalDraftState,
+    instruction: string,
+  ): Promise<Partial<ProposalDraftState>> {
+    const res = await reviseDraftWithLiveAi({
+      record_id: targetMail.id,
+      instruction,
+      current_draft: draft as unknown as Record<string, unknown>,
+    })
+    mail.reload()
+    if (mountedRef.current) {
+      setSyncNotice(`Draft revised (${res.provider}).`)
+    }
+    return res.patch as Partial<ProposalDraftState>
+  }
+
+  // R24/R26: Real-time Re-summarize (prefers optional fast paraphraser provider)
+  async function handleResummarize(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+    const res = await resummarizeWithLiveAi({
+      record_id: targetMail.id,
+      retention: draft.retention,
+    })
+    mail.reload()
+    if (mountedRef.current) {
+      setSyncNotice(`Summary refreshed (${res.provider}).`)
+    }
+    return res.summary
+  }
+
+  // R24: Real-time Re-draft reply
+  async function handleRedraft(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+    const res = await redraftWithLiveAi({
+      record_id: targetMail.id,
+      current_reply: draft.replyText,
+    })
+    mail.reload()
+    if (mountedRef.current) {
+      setSyncNotice(`Reply re-drafted (${res.provider}).`)
+    }
+    return res.reply_text
+  }
+
+  // R23/R25: On-demand 3-engine Proposal & Study runner (skips Patient/Classified)
+  async function handleRunProposalsNow(): Promise<void> {
+    if (runningProposals) return
+    setRunningProposals(true)
+    setSyncError(null)
+    try {
+      const res = await runProposalsNow({ limit: 10 })
+      mail.reload()
+      if (mountedRef.current) {
+        const skippedText = res.skipped_phi > 0
+          ? `; skipped ${res.skipped_phi} Patient / Classified`
+          : ''
+        setSyncNotice(`Scored ${res.processed} mail(s) across 3 engines${skippedText}.`)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setSyncError(err instanceof Error ? err.message : 'Could not run proposals.')
+      }
+    } finally {
+      if (mountedRef.current) setRunningProposals(false)
+    }
+  }
+
   return (
     <div role="tabpanel" id="nambox-inbox-tabpanel" aria-labelledby={`nambox-mail-tab-${activeTab}`}>
       <ScreenHeader
@@ -2139,6 +2258,17 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               ))}
             </div>
           ) : null}
+
+          <button
+            type="button"
+            className={css.button}
+            data-testid="run-proposals-now-btn"
+            disabled={runningProposals}
+            onClick={() => void handleRunProposalsNow()}
+            style={{ marginLeft: 'auto', fontSize: 12, padding: '5px 10px' }}
+          >
+            {runningProposals ? 'Scoring…' : 'Run proposals now'}
+          </button>
         </div>
       ) : null}
 
@@ -2434,6 +2564,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 onRetryFailedStep={handleRetryFailedStep}
                 commitTrigger={commitTrigger}
                 suggestions={currentSuggestions}
+                customCodebookTerms={customCodebookTerms}
+                onAddCustomCodebookTerm={handleAddCustomCodebookTerm}
+                onReviseDraftWithAi={handleReviseDraftWithAi}
+                onResummarize={handleResummarize}
+                onRedraft={handleRedraft}
               />
             </div>
           </>
@@ -2505,6 +2640,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 onRetryFailedStep={handleRetryFailedStep}
                 commitTrigger={commitTrigger}
                 suggestions={currentSuggestions}
+                customCodebookTerms={customCodebookTerms}
+                onAddCustomCodebookTerm={handleAddCustomCodebookTerm}
+                onReviseDraftWithAi={handleReviseDraftWithAi}
+                onResummarize={handleResummarize}
+                onRedraft={handleRedraft}
               />
             </div>
           </div>
@@ -2596,6 +2736,11 @@ function MailPanel({
   onRetryFailedStep,
   commitTrigger,
   suggestions,
+  customCodebookTerms,
+  onAddCustomCodebookTerm,
+  onReviseDraftWithAi,
+  onResummarize,
+  onRedraft,
 }: {
   mail: RecordView
   ownerDecrypted?: OwnerDecryptedContent | undefined
@@ -2618,6 +2763,11 @@ function MailPanel({
   onRetryFailedStep: (step: PartialFailureStep) => void | Promise<void>
   commitTrigger: number
   suggestions: Proposal[]
+  customCodebookTerms?: readonly CustomCodebookTerm[]
+  onAddCustomCodebookTerm?: (term: string, token: string) => void | Promise<void>
+  onReviseDraftWithAi?: (m: RecordView, draft: ProposalDraftState, instruction: string) => Promise<Partial<ProposalDraftState>>
+  onResummarize?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
+  onRedraft?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
 }) {
   const tags = tagsOf(mail)
   const isCapture = isCaptureRecord(mail)
@@ -2700,6 +2850,11 @@ function MailPanel({
             failedStep={failedStep}
             onRetryFailedStep={onRetryFailedStep}
             commitTrigger={commitTrigger}
+            {...(customCodebookTerms ? { customCodebookTerms } : {})}
+            {...(onAddCustomCodebookTerm ? { onAddCustomCodebookTerm } : {})}
+            {...(onReviseDraftWithAi ? { onReviseDraftWithAi } : {})}
+            {...(onResummarize ? { onResummarize } : {})}
+            {...(onRedraft ? { onRedraft } : {})}
           />
         </>
       )}

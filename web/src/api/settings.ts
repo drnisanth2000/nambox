@@ -45,14 +45,14 @@ function notifyUnauthorizedIf401(status: number): void {
 }
 
 async function requestSettingsJson<T>(
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
   body?: unknown,
 ): Promise<T> {
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
-    headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
+    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
     ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
   })
   notifyUnauthorizedIf401(res.status)
@@ -100,6 +100,72 @@ export async function testAiProviderSettings(
   input: AiProviderTestInput = {},
 ): Promise<AiProviderTestResult> {
   return requestSettingsJson<AiProviderTestResult>('POST', '/api/v1/settings/ai-provider/test', input)
+}
+
+export interface SavedAiProviderPublic {
+  id: string
+  nickname: string
+  preset: AiProviderPreset
+  base_url: string
+  model: string
+  has_api_key: boolean
+  is_active: boolean
+  is_paraphraser: boolean
+}
+
+export interface AiProvidersListResponse {
+  providers: SavedAiProviderPublic[]
+  active_id: string | null
+  paraphraser_provider_id: string | null
+  max_providers: number
+}
+
+export interface SaveSavedAiProviderInput {
+  id?: string
+  nickname: string
+  preset: AiProviderPreset
+  base_url: string
+  model: string
+  api_key?: string
+  clear_api_key?: boolean
+  set_active?: boolean
+  set_paraphraser?: boolean
+}
+
+export async function fetchAiProvidersList(): Promise<AiProvidersListResponse> {
+  return requestSettingsJson<AiProvidersListResponse>('GET', '/api/v1/settings/ai-providers')
+}
+
+export async function saveSavedAiProvider(
+  input: SaveSavedAiProviderInput,
+): Promise<AiProvidersListResponse> {
+  return requestSettingsJson<AiProvidersListResponse>('POST', '/api/v1/settings/ai-providers', input)
+}
+
+export async function activateSavedAiProvider(
+  id: string,
+  role: 'primary' | 'paraphraser' = 'primary',
+): Promise<AiProvidersListResponse> {
+  return requestSettingsJson<AiProvidersListResponse>(
+    'POST',
+    `/api/v1/settings/ai-providers/${encodeURIComponent(id)}/activate`,
+    { role },
+  )
+}
+
+export async function testSavedAiProviderById(id: string): Promise<AiProviderTestResult> {
+  return requestSettingsJson<AiProviderTestResult>(
+    'POST',
+    `/api/v1/settings/ai-providers/${encodeURIComponent(id)}/test`,
+    {},
+  )
+}
+
+export async function deleteSavedAiProvider(id: string): Promise<AiProvidersListResponse> {
+  return requestSettingsJson<AiProvidersListResponse>(
+    'DELETE',
+    `/api/v1/settings/ai-providers/${encodeURIComponent(id)}`,
+  )
 }
 
 export interface TaxonomyItem {

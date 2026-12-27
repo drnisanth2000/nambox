@@ -151,6 +151,26 @@ export function isInlineSignatureAttachment(name: string, sizeBytes: number, inl
 }
 
 /**
+ * Derives an accurate human-readable document type (Invoice vs Receipt vs Bill vs Report vs Statement)
+ * from attachment filenames and email subject so invoices are never mislabelled as "Statement".
+ */
+export function deriveFilingDocType(mail: RecordView, attachments: readonly MailAttachmentItem[]): string {
+  const haystack = [
+    ...attachments.filter((a) => !a.quarantined).map((a) => a.name),
+    typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '',
+  ]
+    .join(' ')
+    .toLowerCase()
+  if (/\b(?:gst\s*)?inv(?:oice)?\b/.test(haystack)) return 'Invoice'
+  if (/\breceipt\b/.test(haystack)) return 'Receipt'
+  if (/\bbill\b/.test(haystack)) return 'Bill'
+  if (/\b(?:lab|diagnostic|pathology|test)\s*report\b|\breport\b/.test(haystack)) return 'Report'
+  if (/\bstatement\b/.test(haystack)) return 'Statement'
+  if (/\bpolicy\b|\binsurance\b/.test(haystack)) return 'Policy'
+  return attachments.some((a) => !a.quarantined && a.isPdf) ? 'Document' : 'Document'
+}
+
+/**
  * Extracts a YYYY-MM-DD document date from a mail's sent_at / received_at / created_at.
  */
 export function extractDocumentDateIso(mail: RecordView): string {

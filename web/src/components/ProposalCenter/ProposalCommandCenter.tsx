@@ -1,21 +1,27 @@
-// R15-R21 & GB4 (V2-36): Redesigned Right Action Panel with Proposal + Attachments sub-tabs,
-// 5 pastel-tile Prime Action icons, AI|ML|Plain Code tabs, warm cream Suggested Plan spotlight,
-// LLM Transparency Accordion + Interactive Highlight-to-Codebook, 4 crisp #FFFFFF 15px cards
-// with left checkboxes, and sticky white footer.
-// Strictly zero AI calls in the approval/commit path.
-// Zero Gmail "delete attachment" actions (per-attachment "Don't save" pill only).
-// Single-item explicit confirmation modal for "Delete forever…"; never batched or default.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FacetOption, RecordView } from '../../api/contract'
+// Round-2 UI Cleanup & GB4 (V2-36): Clean Right Action Panel matching frozen production mockups 1:1.
+// Architecture:
+//   1. Pinned White Header: Pastel icon tile + Subject/Sender/Time + compact Patient lock pill + 5 colorful Prime Actions + Collapse
+//   2. Pinned White Tabs Bar: Left = horizontal AI | ML | Plain Code tabs; Right = Proposal | Attachments segmented toggle
+//   3. Scrollable #EEF3FA Body:
+//      - Proposal tab: Warm cream Suggested Plan spotlight (with inline Ask AI to revise + TransparencyAccordion),
+//        Card 1 (File in NB), Card 2 (Attachment with Edit path collapsed by default & Local Drive),
+//        Card 3 (Follow-Up Reply/All + compact Gmail Disposition), Card 4 (Categorisation compact 1-line bar by default)
+//      - Attachments tab: 2-col Key Points & Quick Actions + Attachment Filing & Transparency card
+//   4. Pinned White Footer (flex-shrink: 0, zero overlap): Learn rule preview + Zero AI calls on approval + Do this for all N | Approve | Approve & Next
+// Strictly zero AI calls in the approval/commit path. Zero Gmail "delete attachment" actions.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
+import { formatLocalTime } from '../../ui/formatTime'
 import { FilingPicker, type FilingProposalDraft } from '../FilingPicker'
 import { TagChipInput } from '../TagChipInput/TagChipInput'
 import { AttachmentsSubTab } from './AttachmentsSubTab'
 import { TransparencyAccordion } from './TransparencyAccordion'
 import {
   buildHazelRulePreview,
+  deriveFilingDocType,
   deriveIndiaFy,
   extractAttachments,
   extractDocumentDateIso,
@@ -65,19 +71,27 @@ export interface ProposalCommandCenterProps {
   onRetryFailedStep?: (step: PartialFailureStep) => void | Promise<void>
   /** Incrementing counter to trigger Approve via Cmd+Enter from Inbox keyboard handler. */
   commitTrigger?: number
+  /** Optional unified panel header metadata (rendered seamlessly inside the panel frame). */
+  panelTitle?: string
+  panelSender?: string
+  panelTimeIso?: string
+  onCollapsePanel?: () => void
+  hideCollapseButton?: boolean
+  /** Optional study/suggestion slot rendered inside the scrollable body when applicable. */
+  topBodySlot?: ReactNode
 }
 
 const RETENTION_OPTIONS: Array<{ key: RetentionMode; label: string }> = [
   { key: 'ignore', label: 'Ignore' },
-  { key: 'one_liner', label: 'One-liner' },
-  { key: 'summary_points', label: 'Summary + Key points' },
+  { key: 'one_liner', label: 'Expand' },
+  { key: 'summary_points', label: 'Summary' },
   { key: 'full_mail', label: 'Full mail' },
 ]
 
 const ATTACHMENT_ACTIONS: Array<{ key: AttachmentAction; label: string; colorClass: string; comingSoon?: boolean }> = [
-  { key: 'save', label: 'Save', colorClass: 'pillGreen' },
-  { key: 'save_summary', label: 'Save + Summary', colorClass: 'pillBlue' },
-  { key: 'digest', label: 'Digest', colorClass: 'pillPurple', comingSoon: true },
+  { key: 'save', label: 'Save', colorClass: 'pillSolidBlue' },
+  { key: 'save_summary', label: 'Save + Summary', colorClass: 'pillSolidTeal' },
+  { key: 'digest', label: 'Digest', colorClass: 'pillNeutral', comingSoon: true },
   { key: 'dont_save', label: "Don't save", colorClass: 'pillNeutral' },
   { key: 'rename', label: 'Rename', colorClass: 'pillAmber' },
 ]
@@ -94,6 +108,12 @@ const REPLY_SEND_MODES: ReadonlyArray<{ key: ReplySendMode; label: string }> = [
   { key: 'leave_it', label: 'Leave it' },
 ]
 
+const COMPACT_FOLLOW_UPS: ReadonlyArray<{ key: FollowUpAction; label: string; comingSoon?: boolean }> = [
+  { key: 'reply_all', label: 'Reply/All' },
+  { key: 'forward', label: 'Forward', comingSoon: true },
+  { key: 'draft', label: 'Draft' },
+]
+
 function resolveEngineProposals(
   provided: readonly EngineProposalOption[] | undefined,
 ): EngineProposalOption[] {
@@ -103,7 +123,12 @@ function resolveEngineProposals(
   }
   return DEFAULT_ENGINE_SLOTS.map((slot) => {
     const existing = byKey.get(slot.engine)
-    if (existing) return existing
+    if (existing) {
+      return {
+        ...existing,
+        label: slot.label,
+      }
+    }
     return {
       engine: slot.engine,
       label: slot.label,
@@ -113,23 +138,6 @@ function resolveEngineProposals(
       disposition: null,
     }
   })
-}
-
-function summarizeEngineOption(opt: EngineProposalOption): string {
-  if (opt.status !== 'ready') return 'Not run yet'
-  const parts: string[] = []
-  if (opt.workspaces.length > 0) parts.push(opt.workspaces.join(', '))
-  if (opt.tags.length > 0) parts.push(opt.tags.map((t) => `#${t}`).join(' '))
-  if (opt.disposition) {
-    const dispText: Record<GmailDisposition, string> = {
-      keep: 'Keep in Inbox',
-      archive: 'Archive',
-      bin: 'Bin',
-      spam: 'Spam',
-    }
-    parts.push(dispText[opt.disposition])
-  }
-  return parts.length > 0 ? parts.join(' · ') : (opt.rationale || 'Suggestion ready')
 }
 
 function deriveFilingEntity(mail: RecordView): string {
@@ -151,26 +159,10 @@ const PRIORITIES: Array<{ key: PriorityLevel; label: string }> = [
   { key: 'urgent', label: 'Urgent' },
 ]
 
-const DISPOSITIONS: Array<{ key: GmailDisposition; label: string; comingSoon?: boolean }> = [
-  { key: 'keep', label: 'Keep' },
+const DISPOSITIONS: Array<{ key: GmailDisposition; label: string }> = [
   { key: 'archive', label: 'Archive' },
+  { key: 'keep', label: 'Keep' },
   { key: 'bin', label: 'Bin' },
-  { key: 'spam', label: 'Spam', comingSoon: true },
-]
-
-const FOLLOW_UPS: Array<{ key: FollowUpAction; label: string; danger?: boolean; comingSoon?: boolean }> = [
-  { key: 'reply_all', label: 'Reply/All' },
-  { key: 'forward', label: 'Forward', comingSoon: true },
-  { key: 'draft', label: 'Draft' },
-  { key: 'task', label: 'Task', comingSoon: true },
-  { key: 'event', label: 'Event', comingSoon: true },
-  { key: 'open_link', label: 'Open Link', comingSoon: true },
-  { key: 'zoho_ledger', label: 'Zoho/Ledger', comingSoon: true },
-  { key: 'snooze', label: 'Snooze', comingSoon: true },
-  { key: 'download', label: 'Download', comingSoon: true },
-  { key: 'patient_classified', label: 'Patient / Classified', danger: true },
-  { key: 'pin', label: 'Pin', comingSoon: true },
-  { key: 'mark_duplicate', label: 'Mark Duplicate', comingSoon: true },
 ]
 
 const DEFAULT_DEPARTMENTS = ['General', 'Finance & Tax', 'Clinic Care', 'Operations', 'Family']
@@ -215,7 +207,6 @@ function initialDraftFor(
   if (isPatientClassified) initialFollowUps.push('patient_classified')
   if (initialReply.trim().length > 0 && !isPatientClassified) initialFollowUps.push('reply_all')
   const senderAddr = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
-
   const hasInitialPasswordPdf = attachments.some((a) => a.passwordProtected)
 
   return {
@@ -299,7 +290,7 @@ function buildSuggestedPlanSentence(
   if (wsNames) {
     parts.push(`File in ${wsNames}`)
   } else {
-    parts.push(isCapture ? 'Triage Quick Capture note' : 'Save summary in NamBox')
+    parts.push(isCapture ? 'Triage Quick Capture note' : 'Keep an editable summary in NamBox')
   }
   if (attachmentsCount > 0 && draft.includeAttachment !== false) {
     const dest = draft.filingTarget === 'both'
@@ -310,13 +301,13 @@ function buildSuggestedPlanSentence(
     parts.push(`save ${attachmentsCount} attachment${attachmentsCount === 1 ? '' : 's'} to ${dest}`)
   }
   if (!isCapture && draft.replyText.trim()) {
-    parts.push(draft.replySendMode === 'send' ? 'queue reply for approval' : 'save Gmail reply draft')
+    parts.push(draft.replySendMode === 'send' ? 'queue reply for approval' : 'save a reply draft')
   }
   const dispText: Record<GmailDisposition, string> = {
     keep: 'keep in Inbox',
-    archive: 'archive in Gmail',
-    bin: 'move to Bin (30d)',
-    spam: 'report spam',
+    archive: 'then archive',
+    bin: 'then move to Bin (30d)',
+    spam: 'then report spam',
   }
   parts.push(dispText[draft.disposition])
   return `${parts.join(', ')}.`
@@ -346,6 +337,12 @@ export function ProposalCommandCenter({
   failedStep = null,
   onRetryFailedStep,
   commitTrigger = 0,
+  panelTitle,
+  panelSender,
+  panelTimeIso,
+  onCollapsePanel,
+  hideCollapseButton = false,
+  topBodySlot,
 }: ProposalCommandCenterProps) {
   const isCapture = mail.kind === 'note' && mail.current.fields.record_kind === 'capture'
   const attachments = useMemo(() => (masked ? [] : extractAttachments(mail)), [mail, masked])
@@ -353,35 +350,35 @@ export function ProposalCommandCenter({
   const [draft, setDraft] = useState<ProposalDraftState>(
     () => initialDraftFor(mail, isPatientClassified, masked, sendAsAddresses),
   )
-  const [selectedEngine, setSelectedEngine] = useState<ProposalEngineKey | null>(null)
+  const [selectedEngine, setSelectedEngine] = useState<ProposalEngineKey | null>(() => {
+    const firstReady = resolveEngineProposals(engineProposals).find((e) => e.status === 'ready')
+    return firstReady?.engine ?? null
+  })
   const [activeSubTab, setActiveSubTab] = useState<'proposal' | 'attachments'>('proposal')
   const [engineNotice, setEngineNotice] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
   const [primePopover, setPrimePopover] = useState<'snooze' | 'calendar' | null>(null)
   const [primeNotice, setPrimeNotice] = useState<string | null>(null)
-  const [editPathOpen, setEditPathOpen] = useState(true)
-  const [categorisationExpanded, setCategorisationExpanded] = useState(true)
+  // Frozen mockup defaults: Edit path & Categorisation start COLLAPSED for clean progressive disclosure!
+  const [editPathOpen, setEditPathOpen] = useState(false)
+  const [categorisationExpanded, setCategorisationExpanded] = useState(false)
+  const [reviseOpen, setReviseOpen] = useState(false)
   // Local-only PDF unlock password — NEVER persisted to draft, localStorage, or server (V2-25)
   const [localPdfPassword, setLocalPdfPassword] = useState('')
   const [showPdfPassword, setShowPdfPassword] = useState(false)
   const [localCodebookTerms, setLocalCodebookTerms] = useState<CustomCodebookRule[]>([])
   const [newGmailLabel, setNewGmailLabel] = useState('')
-  const [newTag, setNewTag] = useState('')
   const [aiDraftStatus, setAiDraftStatus] = useState<string | null>(null)
   const [revisingAi, setRevisingAi] = useState(false)
   const [resummarizing, setResummarizing] = useState(false)
   const [redrafting, setRedrafting] = useState(false)
-  const aiInstructionRef = useRef<HTMLTextAreaElement | null>(null)
+  const aiInstructionRef = useRef<HTMLInputElement | null>(null)
   const prevMaskedRef = useRef(masked)
 
-  // CR #26: remember pre-Ignore disposition so leaving Ignore restores it cleanly.
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
-  // Major #5: track engine-applied tags so switching engines replaces cleanly without accumulating stale tags.
   const lastEngineTagsRef = useRef<string[]>([])
-  // Critical #4: track last handled trigger so remounting with commitTrigger > 0 never auto-approves.
   const lastHandledTrigger = useRef(commitTrigger)
-  // Major #7: track active mail ID so stale async AI revisions never overwrite another mail's draft.
   const activeMailIdRef = useRef(mail.id)
   activeMailIdRef.current = mail.id
 
@@ -391,15 +388,17 @@ export function ProposalCommandCenter({
     preIgnoreDispositionRef.current = nextDraft.disposition
     lastEngineTagsRef.current = []
     prevMaskedRef.current = masked
-    setSelectedEngine(null)
+    const firstReady = resolveEngineProposals(engineProposals).find((e) => e.status === 'ready')
+    setSelectedEngine(firstReady?.engine ?? null)
     setActiveSubTab('proposal')
     setEngineNotice(null)
     setMenuOpen(false)
     setDeleteModalOpen(false)
     setPrimePopover(null)
     setPrimeNotice(null)
-    setEditPathOpen(true)
-    setCategorisationExpanded(true)
+    setEditPathOpen(false)
+    setCategorisationExpanded(false)
+    setReviseOpen(false)
     setLocalPdfPassword('')
     setShowPdfPassword(false)
     setAiDraftStatus(null)
@@ -408,7 +407,15 @@ export function ProposalCommandCenter({
     setRedrafting(false)
   }, [mail.id])
 
-  // MINOR-1: Re-initialize attachment actions & summary when masked flips true -> false on the same mail.id.
+  // When fresh live engine proposals arrive (e.g. after "Run AI proposals"), highlight the first ready tab automatically.
+  useEffect(() => {
+    if (selectedEngine !== null) return
+    const firstReady = resolvedEngines.find((e) => e.status === 'ready')
+    if (firstReady) {
+      setSelectedEngine(firstReady.engine)
+    }
+  }, [resolvedEngines, selectedEngine])
+
   useEffect(() => {
     if (prevMaskedRef.current && !masked) {
       const fresh = initialDraftFor(mail, isPatientClassified, false, sendAsAddresses)
@@ -423,7 +430,7 @@ export function ProposalCommandCenter({
     prevMaskedRef.current = masked
   }, [masked, mail, isPatientClassified, sendAsAddresses])
 
-  // V2-25 (MAJOR-3): Deterministically wipe in-memory PDF password AND custom Codebook terms on logout/401/unmount.
+  // V2-25: Deterministically wipe in-memory PDF password AND custom Codebook terms on logout/401/unmount.
   useEffect(() => {
     const wipeSensitive = () => {
       setLocalPdfPassword('')
@@ -519,10 +526,17 @@ export function ProposalCommandCenter({
     })
   }, [isPatientClassified])
 
-  const sender = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
+  const sender = masked ? '' : (panelSender ?? (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : ''))
   const title = masked
     ? (isPatientClassified ? 'Patient / Classified (encrypted)' : 'Held: possible patient mail')
-    : (typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)')
+    : (panelTitle ?? (typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '(no subject)'))
+  const timeDisplay = panelTimeIso ? formatLocalTime(panelTimeIso) : formatLocalTime(
+    typeof mail.current.fields.sent_at === 'string'
+      ? mail.current.fields.sent_at
+      : typeof mail.current.fields.received_at === 'string'
+        ? mail.current.fields.received_at
+        : mail.current.created_at,
+  )
   const hasQuarantined = attachments.some((a) => a.quarantined)
   const hasSavedAttachment = !masked && draft.includeAttachment !== false && attachments.some(
     (a) => !a.quarantined && a.isPdf && (
@@ -569,10 +583,19 @@ export function ProposalCommandCenter({
     ? Math.round(activeEngineOption.confidence * 100)
     : null
   const isHighConfidence = confidencePct !== null ? confidencePct >= 80 : activeEngineOption?.status === 'ready'
-  const suggestedPlanSentence = useMemo(
-    () => buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture),
-    [draft, attachments.length, tagOptions, isCapture],
-  )
+  const confidenceLabel = confidencePct !== null
+    ? (isHighConfidence ? `High · ${confidencePct}%` : `Review · ${confidencePct}%`)
+    : (isHighConfidence ? 'Ready' : 'Review')
+
+  const suggestedPlanSentence = useMemo(() => {
+    if (draft.retention === 'ignore') {
+      return buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture)
+    }
+    if (activeEngineOption?.status === 'ready' && activeEngineOption.rationale?.trim()) {
+      return activeEngineOption.rationale.trim()
+    }
+    return buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture)
+  }, [draft, attachments.length, tagOptions, isCapture, activeEngineOption])
 
   const redactedPromptText = activeEngineOption?.redactedPrompt
     || (masked || isPatientClassified
@@ -591,15 +614,20 @@ export function ProposalCommandCenter({
 
   const attachmentKeyPoints = useMemo(() => {
     const pts: string[] = []
+    const fy = deriveIndiaFy(mail)
+    const docDate = extractDocumentDateIso(mail)
     if (draft.editableSummary?.trim()) {
       pts.push(draft.editableSummary.trim())
     }
-    for (const att of attachments) {
-      pts.push(`${att.name} (${formatBytes(att.sizeBytes)})${att.passwordProtected ? ' — password-protected PDF' : ''}`)
+    for (const att of attachments.slice(0, 3)) {
+      pts.push(`${att.name} (${formatBytes(att.sizeBytes)})`)
     }
-    if (pts.length === 0) pts.push('No extracted key points yet.')
+    pts.push(`Document date: ${docDate} → ${fy}`)
+    if (hasPasswordPdf) {
+      pts.push('Password-protected (unlocks locally on your device only)')
+    }
     return pts
-  }, [draft.editableSummary, attachments])
+  }, [draft.editableSummary, attachments, mail, hasPasswordPdf])
 
   const replyAutoExpanded = !isPatientClassified && (
     draft.replyText.trim().length > 0
@@ -647,22 +675,6 @@ export function ProposalCommandCenter({
     setNewGmailLabel('')
   }
 
-  function toggleTag(tag: string) {
-    setDraft((prev) => ({
-      ...prev,
-      tags: prev.tags.includes(tag) ? prev.tags.filter((t) => t !== tag) : [...prev.tags, tag],
-    }))
-  }
-
-  function addCustomTag() {
-    const trimmed = newTag.trim()
-    if (!trimmed) return
-    if (!draft.tags.includes(trimmed)) {
-      setDraft((prev) => ({ ...prev, tags: [...prev.tags, trimmed] }))
-    }
-    setNewTag('')
-  }
-
   function toggleFollowUp(action: FollowUpAction) {
     if (action === 'patient_classified' && onTogglePatient) {
       void onTogglePatient(!isPatientClassified)
@@ -696,10 +708,15 @@ export function ProposalCommandCenter({
       if (hasPasswordPdf && nextGdrive && !nextMac) {
         nextGdrive = false
       }
-      const nextTarget: ProposalDraftState['filingTarget'] =
+      const nextTarget: FilingTarget =
         nextGdrive && nextMac ? 'both' : nextGdrive ? 'gdrive' : 'mac'
       return { ...prev, filingTarget: nextTarget, includeAttachment: true }
     })
+  }
+
+  function setFilingTargetDirect(target: FilingTarget) {
+    const safeTarget: FilingTarget = hasPasswordPdf && target === 'gdrive' ? 'mac' : target
+    setDraft((prev) => ({ ...prev, filingTarget: safeTarget, includeAttachment: true }))
   }
 
   async function handleAiInstruction(overrideInstruction?: string) {
@@ -806,120 +823,171 @@ export function ProposalCommandCenter({
   }
 
   const allGmailLabels = Array.from(new Set([...gmailLabelsAvailable, ...draft.gmailLabels]))
-  const allTagChips = Array.from(new Set([...DEFAULT_TAG_SUGGESTIONS, ...draft.tags]))
   const filingTargetLabel = draft.filingTarget === 'both'
-    ? 'Google Drive + Local Drive'
+    ? 'Drive + Local'
     : draft.filingTarget === 'gdrive'
       ? 'Google Drive'
       : 'Local Drive'
 
-  const categorisationSummary = [
-    draft.workspaces.length ? draft.workspaces.map((k) => tagOptions.find((o) => o.key === k)?.label ?? k).join(', ') : 'No workspace',
-    draft.gmailLabels.length ? `${draft.gmailLabels.length} Gmail label${draft.gmailLabels.length === 1 ? '' : 's'}` : null,
-    (draft.nbLabels?.length ?? 0) > 0 ? `${draft.nbLabels!.length} NB label${draft.nbLabels!.length === 1 ? '' : 's'}` : null,
-    draft.tags.length ? `${draft.tags.length} tag${draft.tags.length === 1 ? '' : 's'}` : null,
-  ].filter(Boolean).join(' · ')
+  const categorisationParts: string[] = []
+  categorisationParts.push(
+    `Workspace: ${draft.workspaces.length ? draft.workspaces.map((k) => tagOptions.find((o) => o.key === k)?.label ?? k).join(', ') : 'None'}`,
+  )
+  if (draft.gmailLabels.length > 0) categorisationParts.push(`Gmail: ${draft.gmailLabels.join(', ')}`)
+  if ((draft.nbLabels?.length ?? 0) > 0) categorisationParts.push(`NB: ${draft.nbLabels!.join(', ')}`)
+  if (draft.tags.length > 0) categorisationParts.push(`Tags: ${draft.tags.join(', ')}`)
+  if (draft.priority !== 'normal') categorisationParts.push(`Priority: ${draft.priority}`)
+  const categorisationSummary = categorisationParts.join(' · ')
+
+  const primaryAttachment = attachments.find((a) => !a.quarantined) ?? attachments[0] ?? null
+  const primaryDocType = useMemo(() => deriveFilingDocType(mail, attachments), [mail, attachments])
+
+  const filingPickerNode = hasSavedAttachment ? (
+    <div className={css.filingPickerHost}>
+      <FilingPicker
+        key={mail.id}
+        workspaces={tagOptions.map((t) => t.key)}
+        initialTarget={draft.filingTarget}
+        initialWorkspace={draft.workspaces[0] || tagOptions[0]?.key || 'Personal'}
+        initialCategory="Invoices & Receipts"
+        initialDocumentDate={extractDocumentDateIso(mail)}
+        initialEntity={deriveFilingEntity(mail)}
+        initialDocType={primaryDocType}
+        initialPasswordProtected={hasPasswordPdf}
+        submitLabel="Apply to filing draft"
+        submitStatusMessage="Filing destination applied to draft — click Approve to propose & commit."
+        onChange={handleFilingPickerChange}
+        onPropose={handleFilingPickerChange}
+      />
+    </div>
+  ) : null
+
+  const transparencyNode = (
+    <TransparencyAccordion
+      mailId={mail.id}
+      isPatientClassified={isPatientClassified}
+      masked={masked}
+      redactedPrompt={redactedPromptText}
+      rawResponse={rawResponseText}
+      customTerms={effectiveCodebookTerms}
+      onAddCustomTerm={handleAddCodebookTerm}
+      onRerunWithRedaction={() => handleAiInstruction('Re-run proposal with updated Codebook redaction')}
+      rerunning={revisingAi}
+    />
+  )
 
   return (
     <section className={css.center} aria-label="Proposal Command Center" data-testid="proposal-command-center">
-      {/* Header: eyebrow + content badges + 1-click Ignore & Bin */}
-      <div className={css.header}>
-        <div className={css.headerLeft}>
-          <span className={css.eyebrow}>Proposal Pipeline</span>
-          <div className={css.badgeStrip} aria-label="Content badges">
-            {attachments.filter((a) => !a.quarantined).length > 0 ? (
-              <button
-                type="button"
-                className={css.contentBadge}
-                title="Attachments"
-                aria-label="Attachments badge"
-                onClick={() => setActiveSubTab('attachments')}
-              >
-                <Icon name="paperclip" size={12} /> {attachments.filter((a) => !a.quarantined).length}
-              </button>
-            ) : null}
-            {hasQuarantined ? (
-              <span className={css.quarantineBadge} data-testid="pipeline-quarantine-badge">
-                <Icon name="lock" size={12} /> Quarantined file blocked
+      {/* 1. Pinned White Panel Header matching frozen mockup 1:1 */}
+      <div className={css.panelTopHeader}>
+        <div className={css.panelIdentity}>
+          <div className={css.panelIconTile} aria-hidden="true">
+            <Icon name={attachments.length > 0 ? 'file' : 'mail'} size={18} strokeWidth={1.9} />
+          </div>
+          <div className={css.panelTitleWrap}>
+            <h2 className={css.panelSubject}>{title}</h2>
+            <div className={css.panelMetaRow}>
+              <span className={css.panelMetaText}>
+                {sender ? `${sender} · ${timeDisplay}` : timeDisplay}
               </span>
-            ) : null}
-            {isPatientClassified ? (
-              <span className={css.quarantineBadge} data-testid="pipeline-patient-badge">
-                Patient / Classified
-              </span>
-            ) : null}
+              {!isCapture && onTogglePatient ? (
+                <button
+                  type="button"
+                  className={`${css.patientChip} ${isPatientClassified ? css.patientChipActive : ''}`}
+                  aria-pressed={isPatientClassified}
+                  data-testid="patient-classified-toggle"
+                  onClick={() => void onTogglePatient(!isPatientClassified)}
+                >
+                  <Icon name="lock" size={11} />
+                  <span>{isPatientClassified ? 'Patient / Classified' : 'Patient'}</span>
+                </button>
+              ) : null}
+              {hasQuarantined ? (
+                <span className={css.quarantineBadge} data-testid="pipeline-quarantine-badge">
+                  <Icon name="lock" size={11} /> Quarantined
+                </span>
+              ) : null}
+            </div>
           </div>
         </div>
-        <button
-          type="button"
-          className={css.ignoreBinBtn}
-          data-testid="ignore-and-bin-btn"
-          onClick={() => void onIgnoreAndBin(mail)}
-        >
-          Ignore &amp; Bin
-        </button>
+
+        <div className={css.panelHeaderRight}>
+          {/* R15: 5 Colorful Pastel-Tile Prime Action Icons matching mockup */}
+          <div className={css.primeBar} role="toolbar" aria-label="Prime actions" data-testid="prime-actions-bar">
+            <button
+              type="button"
+              className={css.primeIconBtn}
+              aria-pressed={Boolean(draft.markUnread)}
+              data-testid="prime-action-unread"
+              onClick={() => {
+                setDraft((prev) => ({ ...prev, markUnread: !prev.markUnread }))
+                setPrimeNotice(draft.markUnread ? 'Cleared Unread flag.' : 'Marked to keep Unread on approval.')
+              }}
+            >
+              <span className={`${css.primeTile} ${css.tileBlue}`}><Icon name="mail" size={14} /></span>
+              <span className={`${css.primeLabel} ${css.primeLabelBlue}`}>Unread</span>
+            </button>
+            <button
+              type="button"
+              className={css.primeIconBtn}
+              data-testid="prime-action-delete"
+              onClick={() => void onIgnoreAndBin(mail)}
+            >
+              <span className={`${css.primeTile} ${css.tileRed}`}><Icon name="trash" size={14} /></span>
+              <span className={`${css.primeLabel} ${css.primeLabelRed}`}>Delete</span>
+            </button>
+            <button
+              type="button"
+              className={css.primeIconBtn}
+              aria-pressed={draft.disposition === 'spam'}
+              data-testid="prime-action-spam"
+              onClick={() => {
+                setPrimeNotice('Report Spam requires approval via Bin (30d) safety net — nothing executed automatically.')
+              }}
+            >
+              <span className={`${css.primeTile} ${css.tileAmber}`}><Icon name="alert" size={14} /></span>
+              <span className={`${css.primeLabel} ${css.primeLabelAmber}`}>Spam</span>
+            </button>
+            <button
+              type="button"
+              className={css.primeIconBtn}
+              aria-pressed={primePopover === 'snooze'}
+              data-testid="prime-action-snooze"
+              onClick={() => setPrimePopover((p) => (p === 'snooze' ? null : 'snooze'))}
+            >
+              <span className={`${css.primeTile} ${css.tilePurple}`}><Icon name="clock" size={14} /></span>
+              <span className={`${css.primeLabel} ${css.primeLabelPurple}`}>Snooze</span>
+            </button>
+            <button
+              type="button"
+              className={css.primeIconBtn}
+              aria-pressed={primePopover === 'calendar'}
+              data-testid="prime-action-calendar"
+              onClick={() => setPrimePopover((p) => (p === 'calendar' ? null : 'calendar'))}
+            >
+              <span className={`${css.primeTile} ${css.tileGreen}`}><Icon name="calendar" size={14} /></span>
+              <span className={`${css.primeLabel} ${css.primeLabelGreen}`}>Calendar</span>
+            </button>
+          </div>
+
+          {!hideCollapseButton && onCollapsePanel ? (
+            <button
+              type="button"
+              className={css.collapseIconBtn}
+              aria-label="Collapse panel"
+              title="Collapse panel"
+              data-testid="inbox-panel-toggle"
+              onClick={onCollapsePanel}
+            >
+              <Icon name="chevronRight" size={16} />
+            </button>
+          ) : null}
+        </div>
       </div>
 
-      {/* R15: 5 Colorful Pastel-Tile Prime Action Icons */}
-      <div className={css.primeBar} role="toolbar" aria-label="Prime actions" data-testid="prime-actions-bar">
-        <button
-          type="button"
-          className={css.primeBtn}
-          aria-pressed={Boolean(draft.markUnread)}
-          data-testid="prime-action-unread"
-          onClick={() => {
-            setDraft((prev) => ({ ...prev, markUnread: !prev.markUnread }))
-            setPrimeNotice(draft.markUnread ? 'Cleared Unread flag.' : 'Marked to keep Unread on approval.')
-          }}
-        >
-          <span className={`${css.primeTile} ${css.tileBlue}`}><Icon name="mail" size={13} /></span>
-          <span>Unread</span>
-        </button>
-        <button
-          type="button"
-          className={css.primeBtn}
-          data-testid="prime-action-delete"
-          onClick={() => void onIgnoreAndBin(mail)}
-        >
-          <span className={`${css.primeTile} ${css.tileRed}`}><Icon name="trash" size={13} /></span>
-          <span>Delete</span>
-        </button>
-        <button
-          type="button"
-          className={css.primeBtn}
-          aria-pressed={draft.disposition === 'spam'}
-          data-testid="prime-action-spam"
-          onClick={() => {
-            setPrimeNotice('Report Spam requires approval via Bin (30d) safety net — nothing executed automatically.')
-          }}
-        >
-          <span className={`${css.primeTile} ${css.tileAmber}`}><Icon name="alert" size={13} /></span>
-          <span>Spam</span>
-        </button>
-        <button
-          type="button"
-          className={css.primeBtn}
-          aria-pressed={primePopover === 'snooze'}
-          data-testid="prime-action-snooze"
-          onClick={() => setPrimePopover((p) => (p === 'snooze' ? null : 'snooze'))}
-        >
-          <span className={`${css.primeTile} ${css.tilePurple}`}><Icon name="clock" size={13} /></span>
-          <span>Snooze</span>
-        </button>
-        <button
-          type="button"
-          className={css.primeBtn}
-          aria-pressed={primePopover === 'calendar'}
-          data-testid="prime-action-calendar"
-          onClick={() => setPrimePopover((p) => (p === 'calendar' ? null : 'calendar'))}
-        >
-          <span className={`${css.primeTile} ${css.tileGreen}`}><Icon name="calendar" size={13} /></span>
-          <span>Calendar</span>
-        </button>
-      </div>
-
+      {/* Snooze / Calendar popovers */}
       {primePopover === 'snooze' ? (
-        <div className={css.primePopover} data-testid="prime-snooze-popover">
+        <div className={css.primePopoverBar} data-testid="prime-snooze-popover">
           <div className={css.zoneLabel}>Snooze until (approval-gated)</div>
           <div className={css.inlineRow}>
             <input
@@ -944,33 +1012,31 @@ export function ProposalCommandCenter({
                 snoozeUntil: prev.snoozeDate ? `${prev.snoozeDate}T${e.target.value}` : '',
               }))}
             />
-          </div>
-          <input
-            type="text"
-            className={css.input}
-            aria-label="Snooze remark"
-            placeholder="Remark / note for when this resurfaces…"
-            value={draft.snoozeNote ?? ''}
-            onChange={(e) => setDraft((prev) => ({ ...prev, snoozeNote: e.target.value }))}
-          />
-          <div className={css.inlineRow} style={{ justifyContent: 'flex-end' }}>
+            <input
+              type="text"
+              className={css.input}
+              aria-label="Snooze remark"
+              placeholder="Remark / note…"
+              value={draft.snoozeNote ?? ''}
+              onChange={(e) => setDraft((prev) => ({ ...prev, snoozeNote: e.target.value }))}
+            />
             <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>Done</button>
           </div>
         </div>
       ) : null}
 
       {primePopover === 'calendar' ? (
-        <div className={css.primePopover} data-testid="prime-calendar-popover">
+        <div className={css.primePopoverBar} data-testid="prime-calendar-popover">
           <div className={css.zoneLabel}>Calendar event draft (approval-gated)</div>
-          <input
-            type="text"
-            className={css.input}
-            aria-label="Calendar short summary"
-            placeholder="Short summary…"
-            value={draft.calendarSummary || title}
-            onChange={(e) => setDraft((prev) => ({ ...prev, calendarSummary: e.target.value }))}
-          />
           <div className={css.inlineRow}>
+            <input
+              type="text"
+              className={css.input}
+              aria-label="Calendar short summary"
+              placeholder="Short summary…"
+              value={draft.calendarSummary || title}
+              onChange={(e) => setDraft((prev) => ({ ...prev, calendarSummary: e.target.value }))}
+            />
             <input
               type="date"
               className={css.input}
@@ -985,150 +1051,202 @@ export function ProposalCommandCenter({
               value={draft.calendarTime ?? '10:00'}
               onChange={(e) => setDraft((prev) => ({ ...prev, calendarTime: e.target.value }))}
             />
-          </div>
-          <div className={css.inlineRow} style={{ justifyContent: 'flex-end' }}>
             <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>Done</button>
           </div>
         </div>
       ) : null}
 
-      {primeNotice ? (
-        <div className={css.aiDraftNotice} role="status" style={{ marginTop: 8 }}>{primeNotice}</div>
-      ) : null}
-
-      {/* R16: AI | ML | Plain Code Engine Tabs */}
-      <div className={css.engineStrip} data-testid="three-engine-selector">
-        <div className={css.zoneLabel}>Engine Proposals</div>
-        <div className={css.engineGrid} role="group" aria-label="Compare 3 engine proposals">
+      {/* 2. Pinned Unified Tabs Bar: Left = AI | ML | Plain Code; Right = Proposal | Attachments */}
+      <div className={css.unifiedTabsBar}>
+        <div className={css.engineTabsRow} role="group" aria-label="Compare 3 engine proposals" data-testid="three-engine-selector">
           {resolvedEngines.map((eng) => {
             const ready = eng.status === 'ready'
+            const isSelected = selectedEngine === eng.engine || (selectedEngine === null && eng.engine === 'ai')
             return (
               <button
                 key={eng.engine}
                 type="button"
-                className={`${css.engineCard} ${ready ? '' : css.engineCardIdle}`}
+                className={`${css.engineTab} ${isSelected ? css.engineTabActive : ''} ${ready ? '' : css.engineTabIdle}`}
                 aria-pressed={selectedEngine === eng.engine}
                 disabled={!ready}
+                title={ready ? `Load ${eng.label} suggestion` : `${eng.label}: Not run yet — click Run AI proposals`}
                 data-testid={`engine-proposal-${eng.engine}`}
                 onClick={() => applyEngineProposal(eng)}
               >
-                <span className={css.engineTitle}>{eng.label}</span>
-                <span className={css.engineMeta}>{summarizeEngineOption(eng)}</span>
+                <span>{eng.label}</span>
+                {ready ? <span className={css.engineReadyDot} aria-hidden="true" /> : null}
               </button>
             )
           })}
         </div>
-        {engineNotice ? (
-          <div className={css.aiDraftNotice} data-testid="engine-applied-notice">
-            {engineNotice}
-          </div>
+
+        <div className={css.subTabsPillGroup} role="tablist" aria-label="Panel sections" data-testid="panel-subtabs">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'proposal'}
+            className={`${css.subTabPill} ${activeSubTab === 'proposal' ? css.subTabPillActive : ''}`}
+            data-testid="panel-subtab-proposal"
+            onClick={() => setActiveSubTab('proposal')}
+          >
+            Proposal
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeSubTab === 'attachments'}
+            className={`${css.subTabPill} ${activeSubTab === 'attachments' ? css.subTabPillActive : ''}`}
+            data-testid="panel-subtab-attachments"
+            onClick={() => setActiveSubTab('attachments')}
+          >
+            <span>Attachments{attachments.length > 0 ? ` (${attachments.length})` : ''}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 3. Scrollable #EEF3FA Body */}
+      <div className={css.scrollBody}>
+        {primeNotice ? (
+          <div className={css.statusBanner} role="status">{primeNotice}</div>
         ) : null}
-      </div>
+        {engineNotice ? (
+          <div className={css.statusBanner} role="status" data-testid="engine-applied-notice">{engineNotice}</div>
+        ) : null}
+        {topBodySlot}
 
-      {/* R16: Proposal | Attachments Sub-tabs */}
-      <div className={css.subTabsBar} role="tablist" aria-label="Panel sections" data-testid="panel-subtabs">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeSubTab === 'proposal'}
-          className={`${css.subTabBtn} ${activeSubTab === 'proposal' ? css.subTabBtnActive : ''}`}
-          data-testid="panel-subtab-proposal"
-          onClick={() => setActiveSubTab('proposal')}
-        >
-          Proposal
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeSubTab === 'attachments'}
-          className={`${css.subTabBtn} ${activeSubTab === 'attachments' ? css.subTabBtnActive : ''}`}
-          data-testid="panel-subtab-attachments"
-          onClick={() => setActiveSubTab('attachments')}
-        >
-          <Icon name="paperclip" size={13} />
-          <span>Attachments{attachments.length > 0 ? ` (${attachments.length})` : ''}</span>
-        </button>
-      </div>
-
-      {activeSubTab === 'attachments' ? (
-        /* R20: Attachments Sub-tab */
-        <AttachmentsSubTab
-          attachments={attachments}
-          masked={masked}
-          filingFolder={draft.filingFolder}
-          filingTargetLabel={filingTargetLabel}
-          keyPoints={attachmentKeyPoints}
-          attachmentActions={draft.attachmentActions}
-          onSetAttachmentAction={(attId, action) => setDraft((prev) => ({
-            ...prev,
-            attachmentActions: { ...prev.attachmentActions, [attId]: action },
-          }))}
-        />
-      ) : (
-        <>
-          {/* R17: Warm Cream Spotlight Suggested Plan Card (#FEF8EC / #F3E2C2) */}
-          <div className={css.spotlightCard} data-testid="suggested-plan-card">
-            <div className={css.spotlightTop}>
-              <span className={css.spotlightTitle}>
-                <Icon name="sparkle" size={13} /> Suggested Plan
-              </span>
-              <div className={css.inlineRow}>
-                <span
-                  className={`${css.confidenceBadge} ${isHighConfidence ? '' : css.confidenceReview}`}
-                  data-testid="suggested-plan-confidence"
-                >
-                  {confidencePct !== null
-                    ? (isHighConfidence ? `High · ${confidencePct}%` : `Review · ${confidencePct}%`)
-                    : (isHighConfidence ? 'Ready' : 'Review')}
-                </span>
+        {activeSubTab === 'attachments' ? (
+          <AttachmentsSubTab
+            attachments={attachments}
+            masked={masked}
+            filingFolder={draft.filingFolder}
+            filingTarget={draft.filingTarget}
+            filingTargetLabel={filingTargetLabel}
+            confidenceLabel={confidenceLabel}
+            isHighConfidence={isHighConfidence}
+            keyPoints={attachmentKeyPoints}
+            attachmentActions={draft.attachmentActions}
+            attachmentRenames={draft.attachmentRenames}
+            hasPasswordPdf={hasPasswordPdf}
+            localPdfPassword={localPdfPassword}
+            showPdfPassword={showPdfPassword}
+            editPathOpen={editPathOpen}
+            onToggleEditPath={() => setEditPathOpen((v) => !v)}
+            onChangeLocalPdfPassword={setLocalPdfPassword}
+            onToggleShowPdfPassword={() => setShowPdfPassword((v) => !v)}
+            onSetFilingTarget={setFilingTargetDirect}
+            onSetAttachmentAction={(attId, action) => setDraft((prev) => ({
+              ...prev,
+              attachmentActions: { ...prev.attachmentActions, [attId]: action },
+            }))}
+            onSetAttachmentRename={(attId, nextName) => setDraft((prev) => ({
+              ...prev,
+              attachmentRenames: { ...prev.attachmentRenames, [attId]: nextName },
+            }))}
+            filingPickerNode={filingPickerNode}
+            transparencyNode={transparencyNode}
+          />
+        ) : (
+          <>
+            {/* Warm Cream Spotlight Suggested Plan Card (#FEF8EC / #F3E2C2) */}
+            <div className={css.spotlightCard} data-testid="suggested-plan-card">
+              <div className={css.spotlightTop}>
+                <div className={css.spotlightTitleGroup}>
+                  <span className={css.spotlightTitle}>Suggested Plan</span>
+                  <span
+                    className={`${css.confidenceBadge} ${isHighConfidence ? '' : css.confidenceReview}`}
+                    data-testid="suggested-plan-confidence"
+                  >
+                    {confidenceLabel}
+                  </span>
+                </div>
                 <button
                   type="button"
-                  className={css.secondaryBtn}
+                  className={css.askAiBtn}
                   disabled={isPatientClassified || masked}
+                  aria-expanded={reviseOpen}
                   data-testid="ask-ai-revise-btn"
-                  onClick={() => aiInstructionRef.current?.focus()}
+                  onClick={() => {
+                    setReviseOpen((v) => !v)
+                    setTimeout(() => aiInstructionRef.current?.focus(), 0)
+                  }}
                 >
                   Ask AI to revise
                 </button>
               </div>
+
+              <p className={css.spotlightSentence} data-testid="suggested-plan-sentence">
+                {suggestedPlanSentence}
+              </p>
+
+              {reviseOpen && !isPatientClassified && !masked ? (
+                <div className={css.inlineReviseBox} data-testid="inline-ai-revise-box">
+                  <input
+                    ref={aiInstructionRef}
+                    type="text"
+                    className={css.input}
+                    aria-label="AI Instruction"
+                    placeholder="Tell AI how to adjust this plan (draft only — never executes)…"
+                    value={draft.aiInstruction}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, aiInstruction: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        void handleAiInstruction()
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={css.approveBtn}
+                    disabled={revisingAi || !draft.aiInstruction.trim()}
+                    onClick={() => void handleAiInstruction()}
+                  >
+                    {revisingAi ? 'Revising…' : 'Revise draft'}
+                  </button>
+                </div>
+              ) : null}
+
+              {aiDraftStatus ? (
+                <div className={css.aiDraftNotice} data-testid="ai-draft-notice">{aiDraftStatus}</div>
+              ) : null}
+
+              {isDuplicate ? (
+                <div className={css.duplicateBanner} role="note" data-testid="duplicate-mail-banner">
+                  <Icon name="alert" size={13} />
+                  <span>Possible duplicate of an earlier message — verify before filing or replying.</span>
+                </div>
+              ) : null}
+
+              {transparencyNode}
             </div>
-            <p className={css.spotlightSentence} data-testid="suggested-plan-sentence">
-              {suggestedPlanSentence}
-            </p>
-            {isDuplicate ? (
-              <div className={css.duplicateBanner} role="note" data-testid="duplicate-mail-banner">
-                <Icon name="alert" size={13} />
-                <span>Possible duplicate of an earlier message — verify before filing or replying.</span>
-              </div>
-            ) : null}
 
-            {/* R17 + R18: Collapsible LLM Transparency Accordion + Highlight-to-Codebook */}
-            <TransparencyAccordion
-              mailId={mail.id}
-              isPatientClassified={isPatientClassified}
-              masked={masked}
-              redactedPrompt={redactedPromptText}
-              rawResponse={rawResponseText}
-              customTerms={effectiveCodebookTerms}
-              onAddCustomTerm={handleAddCodebookTerm}
-              onRerunWithRedaction={() => handleAiInstruction('Re-run proposal with updated Codebook redaction')}
-              rerunning={revisingAi}
-            />
-          </div>
-
-          {/* R19: 4 Crisp #FFFFFF 15px Floating Cards with Left Checkboxes */}
-          <div className={css.cardsStack}>
             {/* Card 1 · ☑ File in NB */}
             <div className={css.whiteCard} data-testid="pipeline-step-1">
               <div className={css.cardHeaderRow}>
-                <label className={css.cardCheckLabel}>
-                  <input
-                    type="checkbox"
-                    checked={draft.includeFileInNb !== false}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, includeFileInNb: e.target.checked }))}
-                  />
-                  <span>File in NB</span>
-                </label>
+                <div className={css.cardTitleLeft}>
+                  <label className={css.cardCheckLabel}>
+                    <input
+                      type="checkbox"
+                      checked={draft.includeFileInNb !== false}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, includeFileInNb: e.target.checked }))}
+                    />
+                    <span>File in NB</span>
+                  </label>
+                  <div className={css.segmented} role="radiogroup" aria-label="Retention mode">
+                    {RETENTION_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        role="radio"
+                        aria-checked={draft.retention === opt.key}
+                        className={`${css.pill} ${css.pillSolidBlueRadio}`}
+                        onClick={() => handleSelectRetention(opt.key)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 {!isIgnoreMode && !masked && !isPatientClassified ? (
                   <button
                     type="button"
@@ -1141,26 +1259,13 @@ export function ProposalCommandCenter({
                   </button>
                 ) : null}
               </div>
-              <div className={css.segmented} role="radiogroup" aria-label="Retention mode">
-                {RETENTION_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    role="radio"
-                    aria-checked={draft.retention === opt.key}
-                    className={css.pill}
-                    onClick={() => handleSelectRetention(opt.key)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
               {!isIgnoreMode && !masked ? (
                 <textarea
-                  className={css.textarea}
+                  className={css.summaryTextarea}
+                  rows={2}
                   aria-label="Editable summary"
                   data-testid="editable-summary-input"
-                  placeholder="Summary saved to NamBox…"
+                  placeholder="Editable summary saved to NamBox…"
                   value={draft.editableSummary ?? ''}
                   onChange={(e) => setDraft((prev) => ({ ...prev, editableSummary: e.target.value }))}
                 />
@@ -1169,40 +1274,56 @@ export function ProposalCommandCenter({
 
             {isIgnoreMode ? (
               <div className={css.collapsedNotice} data-testid="steps-2-4-collapsed">
-                Steps 2–4 collapsed — Ignore keeps zero body, digest, or PDF (content-free tombstone + audit link only).
+                Attachment &amp; Categorisation skipped — Ignore retains zero body or PDF and moves mail to Bin (30d).
               </div>
             ) : (
               <>
                 {/* Card 2 · ☑ Attachment */}
                 <div className={css.whiteCard} data-testid="pipeline-step-2">
                   <div className={css.cardHeaderRow}>
-                    <label className={css.cardCheckLabel}>
-                      <input
-                        type="checkbox"
-                        checked={draft.includeAttachment !== false}
-                        onChange={(e) => setDraft((prev) => ({ ...prev, includeAttachment: e.target.checked }))}
-                      />
-                      <span>Attachment</span>
-                    </label>
-                    {!masked && attachments.length > 0 ? (
-                      <div className={css.inlineRow}>
-                        <label className={css.inlineRow} style={{ fontSize: 12 }}>
+                    <div className={css.cardTitleLeft}>
+                      <label className={css.cardCheckLabel}>
+                        <input
+                          type="checkbox"
+                          checked={draft.includeAttachment !== false}
+                          onChange={(e) => setDraft((prev) => ({ ...prev, includeAttachment: e.target.checked }))}
+                        />
+                        <span>Attachment</span>
+                      </label>
+                      {!masked && primaryAttachment ? (
+                        <div className={css.attFileIdentity}>
+                          <span className={`${css.fileTypeBadge} ${primaryAttachment.quarantined ? css.fileTypeQuarantine : primaryAttachment.isPdf ? css.fileTypePdf : css.fileTypeDoc}`}>
+                            {primaryAttachment.quarantined ? 'LOCK' : primaryAttachment.isPdf ? 'PDF' : 'DOC'}
+                          </span>
+                          <span className={css.attName}>{primaryAttachment.name}</span>
+                          <span className={css.attMeta}>· {formatBytes(primaryAttachment.sizeBytes)}</span>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {hasPasswordPdf ? (
+                      <div className={css.inlinePasswordGroup} data-testid="pdf-password-box">
+                        <span className={css.attMeta}>Password</span>
+                        <div className={css.inlinePasswordInputWrap}>
                           <input
-                            type="checkbox"
-                            checked={draft.filingTarget === 'gdrive' || draft.filingTarget === 'both'}
-                            disabled={hasPasswordPdf && draft.filingTarget === 'mac'}
-                            onChange={(e) => toggleFilingDestination('gdrive', e.target.checked)}
+                            type={showPdfPassword ? 'text' : 'password'}
+                            className={css.inlinePasswordInput}
+                            aria-label="Local PDF password"
+                            data-testid="local-pdf-password-input"
+                            placeholder="••••••••"
+                            autoComplete="off"
+                            value={localPdfPassword}
+                            onChange={(e) => setLocalPdfPassword(e.target.value)}
                           />
-                          <span>Google Drive</span>
-                        </label>
-                        <label className={css.inlineRow} style={{ fontSize: 12 }}>
-                          <input
-                            type="checkbox"
-                            checked={draft.filingTarget === 'mac' || draft.filingTarget === 'both'}
-                            onChange={(e) => toggleFilingDestination('mac', e.target.checked)}
-                          />
-                          <span>Local Drive</span>
-                        </label>
+                          <button
+                            type="button"
+                            className={css.iconGhostBtn}
+                            aria-label={showPdfPassword ? 'Hide password' : 'Show password'}
+                            onClick={() => setShowPdfPassword((v) => !v)}
+                          >
+                            <Icon name={showPdfPassword ? 'eyeOff' : 'eye'} size={13} />
+                          </button>
+                        </div>
                       </div>
                     ) : null}
                   </div>
@@ -1212,385 +1333,231 @@ export function ProposalCommandCenter({
                       Attachments hidden until decrypted or released.
                     </div>
                   ) : attachments.length === 0 ? (
-                    <div className={css.attMeta}>No attachments detected.</div>
+                    <div className={css.attMeta}>No attachments detected on this email.</div>
                   ) : (
                     <>
-                      {/* Shared relative India FY path with [Edit path] button RIGHT BESIDE it */}
+                      {/* Path strip with [Edit path] RIGHT BESIDE IT */}
                       <div className={css.pathPreviewLine} data-testid="shared-filing-path-row">
-                        <span className={css.pathCode}>{draft.filingFolder}</span>
+                        <span className={css.pathCode}>
+                          {filingTargetLabel} · {draft.filingFolder}
+                        </span>
                         <button
                           type="button"
-                          className={css.secondaryBtn}
+                          className={css.editPathBtn}
                           data-testid="edit-filing-path-btn"
                           onClick={() => setEditPathOpen((v) => !v)}
                         >
-                          <Icon name="edit" size={12} /> {editPathOpen ? 'Hide editor' : 'Edit path'}
+                          {editPathOpen ? 'Hide editor' : 'Edit path'}
                         </button>
                       </div>
 
-                      <label className={css.inlineRow} style={{ fontSize: 12 }}>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(draft.separateLocalPath)}
-                          data-testid="separate-local-path-toggle"
-                          onChange={(e) => setDraft((prev) => ({
-                            ...prev,
-                            separateLocalPath: e.target.checked,
-                            localFilingFolder: e.target.checked ? (prev.localFilingFolder || prev.filingFolder) : '',
-                          }))}
-                        />
-                        <span>Use separate local path</span>
-                      </label>
+                      {/* Destination pills (Google Drive | Local Drive) + Primary attachment colored action pills */}
+                      {primaryAttachment ? (
+                        <div className={css.attControlsBar} data-testid={`pipeline-att-${primaryAttachment.name}`}>
+                          <div className={css.destPillsGroup} role="group" aria-label="Filing destinations">
+                            <button
+                              type="button"
+                              className={`${css.destPill} ${css.destPillGreen} ${(draft.filingTarget === 'gdrive' || draft.filingTarget === 'both') ? css.destPillSelected : ''}`}
+                              disabled={hasPasswordPdf && draft.filingTarget === 'mac'}
+                              aria-pressed={draft.filingTarget === 'gdrive' || draft.filingTarget === 'both'}
+                              onClick={() => toggleFilingDestination('gdrive', !(draft.filingTarget === 'gdrive' || draft.filingTarget === 'both'))}
+                            >
+                              <Icon name="check" size={12} strokeWidth={2.5} />
+                              <span>Google Drive</span>
+                            </button>
+                            <button
+                              type="button"
+                              className={`${css.destPill} ${css.destPillBlue} ${(draft.filingTarget === 'mac' || draft.filingTarget === 'both') ? css.destPillSelected : ''}`}
+                              aria-pressed={draft.filingTarget === 'mac' || draft.filingTarget === 'both'}
+                              onClick={() => toggleFilingDestination('mac', !(draft.filingTarget === 'mac' || draft.filingTarget === 'both'))}
+                            >
+                              <Icon name="check" size={12} strokeWidth={2.5} />
+                              <span>Local Drive</span>
+                            </button>
+                          </div>
 
-                      {draft.separateLocalPath ? (
+                          <div className={css.segmented} role="group" aria-label={`Action for ${primaryAttachment.name}`}>
+                            {ATTACHMENT_ACTIONS.map((act) => {
+                              const currentAction = draft.attachmentActions[primaryAttachment.id] ?? 'dont_save'
+                              const disabled = Boolean(act.comingSoon)
+                                || (primaryAttachment.quarantined && act.key !== 'dont_save')
+                                || (!primaryAttachment.isPdf && (act.key === 'save' || act.key === 'save_summary' || act.key === 'rename'))
+                              return (
+                                <button
+                                  key={act.key}
+                                  type="button"
+                                  className={`${css.pill} ${css[act.colorClass] ?? ''}`}
+                                  disabled={disabled}
+                                  title={act.comingSoon ? `${act.label} (Coming soon)` : act.label}
+                                  aria-pressed={currentAction === act.key}
+                                  onClick={() => setDraft((prev) => ({
+                                    ...prev,
+                                    attachmentActions: { ...prev.attachmentActions, [primaryAttachment.id]: act.key },
+                                  }))}
+                                >
+                                  {act.label}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {primaryAttachment && (draft.attachmentActions[primaryAttachment.id] === 'rename') ? (
                         <input
                           type="text"
                           className={css.input}
-                          aria-label="Separate Local Drive path"
-                          data-testid="separate-local-path-input"
-                          placeholder="Local Drive relative path…"
-                          value={draft.localFilingFolder ?? ''}
-                          onChange={(e) => setDraft((prev) => ({ ...prev, localFilingFolder: e.target.value }))}
+                          aria-label={`Rename ${primaryAttachment.name}`}
+                          placeholder="YYYY-MM-DD Entity DocType.pdf"
+                          value={draft.attachmentRenames[primaryAttachment.id] ?? primaryAttachment.name}
+                          onChange={(e) => setDraft((prev) => ({
+                            ...prev,
+                            attachmentRenames: { ...prev.attachmentRenames, [primaryAttachment.id]: e.target.value },
+                          }))}
                         />
                       ) : null}
 
-                      <div className={css.attList}>
-                        {attachments.map((att) => {
-                          const currentAction = draft.attachmentActions[att.id] ?? 'dont_save'
-                          return (
-                            <div
-                              key={att.id}
-                              className={`${css.attRow} ${att.quarantined ? css.attRowQuarantined : ''}`}
-                              data-testid={`pipeline-att-${att.name}`}
-                            >
-                              <div className={css.attTop}>
-                                <span className={css.attName}>{att.name}</span>
-                                <span className={css.attMeta}>{formatBytes(att.sizeBytes)}</span>
-                                {att.quarantined ? (
-                                  <span className={css.quarantineBadge} data-testid={`att-quarantine-${att.name}`}>
-                                    <Icon name="lock" size={12} /> Quarantined
-                                  </span>
-                                ) : att.passwordProtected ? (
-                                  <span className={css.passwordBadge} data-testid={`att-password-${att.name}`}>
-                                    <Icon name="lock" size={12} /> Password-protected PDF
-                                  </span>
-                                ) : att.autoSkippedSignature ? (
-                                  <span className={css.attMeta}>Auto-skipped signature</span>
-                                ) : !att.isPdf ? (
-                                  <span className={css.attMeta}>
-                                    Non-PDF ({att.mime.includes('word') ? 'DOCX' : att.mime.includes('sheet') || att.mime.includes('excel') ? 'XLSX' : 'Document'})
-                                  </span>
-                                ) : null}
-                              </div>
-                              <div className={css.segmented} role="group" aria-label={`Action for ${att.name}`}>
-                                {ATTACHMENT_ACTIONS.map((act) => {
-                                  const disabled = Boolean(act.comingSoon)
-                                    || (att.quarantined && act.key !== 'dont_save')
-                                    || (!att.isPdf && (act.key === 'save' || act.key === 'save_summary' || act.key === 'rename'))
-                                  return (
-                                    <button
-                                      key={act.key}
-                                      type="button"
-                                      className={`${css.pill} ${css[act.colorClass] ?? ''}`}
-                                      disabled={disabled}
-                                      title={act.comingSoon ? `${act.label} (Coming soon)` : act.label}
-                                      aria-pressed={currentAction === act.key}
-                                      onClick={() => setDraft((prev) => ({
-                                        ...prev,
-                                        attachmentActions: { ...prev.attachmentActions, [att.id]: act.key },
-                                      }))}
-                                    >
-                                      {act.label}
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                              {currentAction === 'rename' ? (
-                                <input
-                                  type="text"
-                                  className={css.input}
-                                  aria-label={`Rename ${att.name}`}
-                                  placeholder="YYYY-MM-DD Entity DocType.pdf"
-                                  value={draft.attachmentRenames[att.id] ?? att.name}
-                                  onChange={(e) => setDraft((prev) => ({
-                                    ...prev,
-                                    attachmentRenames: { ...prev.attachmentRenames, [att.id]: e.target.value },
-                                  }))}
-                                />
-                              ) : null}
-                            </div>
-                          )
-                        })}
-                      </div>
-                    </>
-                  )}
-
-                  {hasSavedAttachment ? (
-                    <div
-                      className={css.subBox}
-                      data-testid="filing-target-box"
-                      hidden={!editPathOpen}
-                      style={editPathOpen ? undefined : { display: 'none' }}
-                    >
-                      <div className={css.filingPickerHost}>
-                        <FilingPicker
-                          key={mail.id}
-                          workspaces={tagOptions.map((t) => t.key)}
-                          initialTarget={draft.filingTarget}
-                          initialWorkspace={draft.workspaces[0] || tagOptions[0]?.key || 'Personal'}
-                          initialCategory="Invoices & Receipts"
-                          initialDocumentDate={extractDocumentDateIso(mail)}
-                          initialEntity={deriveFilingEntity(mail)}
-                          initialDocType={attachments.some((a) => !a.quarantined && a.isPdf) ? 'Statement' : 'Document'}
-                          initialPasswordProtected={hasPasswordPdf}
-                          submitLabel="Apply to filing draft"
-                          submitStatusMessage="Filing destination applied to draft — click Approve to propose & commit."
-                          onChange={handleFilingPickerChange}
-                          onPropose={handleFilingPickerChange}
-                        />
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {hasPasswordPdf ? (
-                    <div className={css.subBox} data-testid="pdf-password-box">
-                      <div className={css.attMeta}>
-                        Local-only PDF unlock password (never sent to server or saved to disk).
-                      </div>
-                      <div className={css.passwordFieldRow}>
-                        <input
-                          type={showPdfPassword ? 'text' : 'password'}
-                          className={css.input}
-                          aria-label="Local PDF password"
-                          data-testid="local-pdf-password-input"
-                          placeholder="Enter PDF password (local only)…"
-                          autoComplete="off"
-                          value={localPdfPassword}
-                          onChange={(e) => setLocalPdfPassword(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className={css.secondaryBtn}
-                          aria-label={showPdfPassword ? 'Hide password' : 'Show password'}
-                          onClick={() => setShowPdfPassword((v) => !v)}
-                        >
-                          <Icon name={showPdfPassword ? 'eyeOff' : 'eye'} size={13} />
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-
-                {/* Card 4 · ☑ Categorisation (Workspace, Gmail labels, NB labels, NB Tags + Triage) */}
-                <div className={css.whiteCard} data-testid="pipeline-step-3">
-                  <div className={css.cardHeaderRow}>
-                    <label className={css.cardCheckLabel}>
-                      <input
-                        type="checkbox"
-                        checked={draft.includeCategorisation !== false}
-                        onChange={(e) => setDraft((prev) => ({ ...prev, includeCategorisation: e.target.checked }))}
-                      />
-                      <span>Categorisation</span>
-                    </label>
-                    <button
-                      type="button"
-                      className={css.secondaryBtn}
-                      data-testid="categorisation-toggle"
-                      aria-expanded={categorisationExpanded}
-                      onClick={() => setCategorisationExpanded((v) => !v)}
-                    >
-                      {categorisationExpanded ? 'Compact' : 'Expand'}
-                    </button>
-                  </div>
-
-                  {!categorisationExpanded ? (
-                    <div className={css.compactSummaryLine} data-testid="categorisation-compact-summary">
-                      <span>{categorisationSummary}</span>
-                    </div>
-                  ) : (
-                    <>
-                      <div className={css.splitGrid}>
-                        <div className={css.zone} data-testid="step-3-nambox">
-                          <div className={css.zoneLabel}>Workspace</div>
-                          <div className={css.segmented} role="group" aria-label="NamBox workspaces">
-                            {tagOptions.map((opt) => (
-                              <button
-                                key={opt.key}
-                                type="button"
-                                className={css.pill}
-                                aria-pressed={draft.workspaces.includes(opt.key)}
-                                onClick={() => toggleWorkspace(opt.key)}
+                      {/* Additional attachments (e.g. quarantined .exe/.xlsm, DOCX/XLSX, 2nd PDF) */}
+                      {attachments.length > 1 ? (
+                        <div className={css.attList}>
+                          {attachments.filter((a) => a.id !== primaryAttachment?.id).map((att) => {
+                            const currentAction = draft.attachmentActions[att.id] ?? 'dont_save'
+                            return (
+                              <div
+                                key={att.id}
+                                className={`${css.attRow} ${att.quarantined ? css.attRowQuarantined : ''}`}
+                                data-testid={`pipeline-att-${att.name}`}
                               >
-                                {opt.label}
-                              </button>
-                            ))}
-                          </div>
-                          <label className={css.inlineRow}>
-                            <span className={css.attMeta}>Department</span>
-                            <select
-                              className={css.select}
-                              aria-label="Department"
-                              value={draft.department}
-                              onChange={(e) => setDraft((prev) => ({ ...prev, department: e.target.value }))}
-                            >
-                              {DEFAULT_DEPARTMENTS.map((dept) => (
-                                <option key={dept} value={dept}>{dept}</option>
-                              ))}
-                            </select>
-                          </label>
+                                <div className={css.attTop}>
+                                  <span className={css.attName}>{att.name}</span>
+                                  <span className={css.attMeta}>{formatBytes(att.sizeBytes)}</span>
+                                  {att.quarantined ? (
+                                    <span className={css.quarantineBadge} data-testid={`att-quarantine-${att.name}`}>
+                                      <Icon name="lock" size={11} /> Quarantined
+                                    </span>
+                                  ) : att.passwordProtected ? (
+                                    <span className={css.passwordBadge} data-testid={`att-password-${att.name}`}>
+                                      <Icon name="lock" size={11} /> Password-protected PDF
+                                    </span>
+                                  ) : att.autoSkippedSignature ? (
+                                    <span className={css.attMeta}>Auto-skipped signature</span>
+                                  ) : !att.isPdf ? (
+                                    <span className={css.attMeta}>Non-PDF</span>
+                                  ) : null}
+                                </div>
+                                <div className={css.segmented} role="group" aria-label={`Action for ${att.name}`}>
+                                  {ATTACHMENT_ACTIONS.map((act) => {
+                                    const disabled = Boolean(act.comingSoon)
+                                      || (att.quarantined && act.key !== 'dont_save')
+                                      || (!att.isPdf && (act.key === 'save' || act.key === 'save_summary' || act.key === 'rename'))
+                                    return (
+                                      <button
+                                        key={act.key}
+                                        type="button"
+                                        className={`${css.pill} ${css[act.colorClass] ?? ''}`}
+                                        disabled={disabled}
+                                        title={act.comingSoon ? `${act.label} (Coming soon)` : act.label}
+                                        aria-pressed={currentAction === act.key}
+                                        onClick={() => setDraft((prev) => ({
+                                          ...prev,
+                                          attachmentActions: { ...prev.attachmentActions, [att.id]: act.key },
+                                        }))}
+                                      >
+                                        {act.label}
+                                      </button>
+                                    )
+                                  })}
+                                </div>
+                              </div>
+                            )
+                          })}
                         </div>
+                      ) : null}
 
-                        <div className={css.zone} data-testid="step-3-gmail">
-                          <div className={css.zoneLabel}>Gmail labels</div>
-                          <div className={css.segmented} role="group" aria-label="Gmail labels">
-                            {allGmailLabels.map((lbl) => (
-                              <button
-                                key={lbl}
-                                type="button"
-                                className={css.pill}
-                                aria-pressed={draft.gmailLabels.includes(lbl)}
-                                onClick={() => toggleGmailLabel(lbl)}
-                              >
-                                {lbl}
-                              </button>
-                            ))}
-                          </div>
-                          <div className={css.inlineRow}>
+                      {/* Collapsible FilingPicker + optional separate local path (hidden until [Edit path] clicked) */}
+                      {hasSavedAttachment ? (
+                        <div
+                          className={css.subBox}
+                          data-testid="filing-target-box"
+                          hidden={!editPathOpen}
+                          style={editPathOpen ? undefined : { display: 'none' }}
+                        >
+                          <label className={css.inlineRow} style={{ fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(draft.separateLocalPath)}
+                              data-testid="separate-local-path-toggle"
+                              onChange={(e) => setDraft((prev) => ({
+                                ...prev,
+                                separateLocalPath: e.target.checked,
+                                localFilingFolder: e.target.checked ? (prev.localFilingFolder || prev.filingFolder) : '',
+                              }))}
+                            />
+                            <span>Use separate local path</span>
+                          </label>
+                          {draft.separateLocalPath ? (
                             <input
                               type="text"
                               className={css.input}
-                              aria-label="Add Gmail label"
-                              placeholder="+ Label"
-                              value={newGmailLabel}
-                              onChange={(e) => setNewGmailLabel(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' || e.key === ',') {
-                                  e.preventDefault()
-                                  addCustomGmailLabel()
-                                }
-                              }}
+                              aria-label="Separate Local Drive path"
+                              data-testid="separate-local-path-input"
+                              placeholder="Local Drive relative path…"
+                              value={draft.localFilingFolder ?? ''}
+                              onChange={(e) => setDraft((prev) => ({ ...prev, localFilingFolder: e.target.value }))}
                             />
-                            <button type="button" className={css.secondaryBtn} onClick={addCustomGmailLabel}>Add</button>
-                          </div>
-                          <label className={css.inlineRow}>
-                            <input
-                              type="checkbox"
-                              checked={draft.removeInbox}
-                              onChange={(e) => setDraft((prev) => ({ ...prev, removeInbox: e.target.checked }))}
-                            />
-                            <span>Remove Inbox</span>
-                          </label>
+                          ) : null}
+                          {filingPickerNode}
                         </div>
-                      </div>
-
-                      <div className={css.splitGrid} style={{ marginTop: 6 }}>
-                        <div className={css.zone} data-testid="categorisation-nb-labels">
-                          <div className={css.zoneLabel}>NB labels</div>
-                          <TagChipInput
-                            values={draft.nbLabels ?? []}
-                            onChange={(next) => setDraft((prev) => ({ ...prev, nbLabels: next }))}
-                            suggestions={DEFAULT_NB_LABELS}
-                            placeholder="Type NB label + Enter or ,"
-                            ariaLabel="NB labels"
-                          />
-                        </div>
-                        <div className={css.zone} data-testid="categorisation-nb-tags">
-                          <div className={css.zoneLabel}>NB Tags</div>
-                          <TagChipInput
-                            values={draft.tags}
-                            onChange={(next) => setDraft((prev) => ({ ...prev, tags: next }))}
-                            suggestions={DEFAULT_TAG_SUGGESTIONS}
-                            placeholder="Type NB tag + Enter or ,"
-                            ariaLabel="NB Tags"
-                          />
-                        </div>
-                      </div>
+                      ) : null}
                     </>
                   )}
-                </div>
-
-                {/* Triage Priority / Stage (kept with pipeline-step-4 testid for full compatibility) */}
-                <div className={css.whiteCard} data-testid="pipeline-step-4">
-                  <div className={css.zoneLabel}>Triage &amp; Priority</div>
-                  <div className={css.inlineRow}>
-                    <div className={css.segmented} role="radiogroup" aria-label="Priority">
-                      {PRIORITIES.map((p) => (
-                        <button
-                          key={p.key}
-                          type="button"
-                          role="radio"
-                          aria-checked={draft.priority === p.key}
-                          className={css.pill}
-                          onClick={() => setDraft((prev) => ({ ...prev, priority: p.key }))}
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
-                    <select
-                      className={css.select}
-                      aria-label="Stage"
-                      value={draft.stage}
-                      onChange={(e) => setDraft((prev) => ({ ...prev, stage: e.target.value as TriageStage }))}
-                    >
-                      <option value="inbox">Inbox</option>
-                      <option value="needs_action">Needs Action</option>
-                      <option value="waiting">Waiting</option>
-                      <option value="scheduled">Scheduled</option>
-                      <option value="done">Done</option>
-                    </select>
-                    {draft.stage === 'waiting' ? (
-                      <input
-                        type="text"
-                        className={css.input}
-                        aria-label="Waiting on"
-                        placeholder="Waiting on…"
-                        value={draft.waitingOn}
-                        onChange={(e) => setDraft((prev) => ({ ...prev, waitingOn: e.target.value }))}
-                      />
-                    ) : null}
-                  </div>
-                  <div className={css.inlineRow}>
-                    <div className={css.segmented} role="group" aria-label="Tags">
-                      {allTagChips.map((tag) => (
-                        <button
-                          key={tag}
-                          type="button"
-                          className={css.pill}
-                          aria-pressed={draft.tags.includes(tag)}
-                          onClick={() => toggleTag(tag)}
-                        >
-                          {tag}
-                        </button>
-                      ))}
-                    </div>
-                    <input
-                      type="text"
-                      className={css.input}
-                      aria-label="Add tag"
-                      placeholder="+ Add tag"
-                      value={newTag}
-                      onChange={(e) => setNewTag(e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomTag() } }}
-                    />
-                    <button type="button" className={css.secondaryBtn} onClick={addCustomTag}>+ Add</button>
-                  </div>
                 </div>
               </>
             )}
 
-            {/* Card 3 · ☑ Follow-Up · Reply/All & Gmail Disposition (Reply hidden on Quick Capture) */}
+            {/* Card 3 · ☑ Follow-Up · Reply/All (Reply hidden on Quick Capture) */}
             <div className={css.whiteCard} data-testid="pipeline-step-5">
               <div className={css.cardHeaderRow}>
-                <label className={css.cardCheckLabel}>
-                  <input
-                    type="checkbox"
-                    checked={Boolean(draft.includeFollowUp)}
-                    data-testid="include-followup-checkbox"
-                    onChange={(e) => setDraft((prev) => ({ ...prev, includeFollowUp: e.target.checked }))}
-                  />
-                  <span>{isCapture ? 'Disposition' : 'Follow-Up · Reply/All'}</span>
-                </label>
+                <div className={css.cardTitleLeft}>
+                  <label className={css.cardCheckLabel}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.includeFollowUp)}
+                      data-testid="include-followup-checkbox"
+                      onChange={(e) => setDraft((prev) => ({ ...prev, includeFollowUp: e.target.checked }))}
+                    />
+                    <span>{isCapture ? 'Disposition' : 'Follow-Up · Reply/All'}</span>
+                  </label>
+                  {!isCapture ? (
+                    <div className={css.segmented} role="group" aria-label="Follow-up actions" data-testid="step-5b-followups">
+                      {COMPACT_FOLLOW_UPS.map((f) => {
+                        const active = draft.followUps.includes(f.key)
+                        const blockedByPhi = isPatientClassified && (f.key === 'reply_all' || f.key === 'draft')
+                        return (
+                          <button
+                            key={f.key}
+                            type="button"
+                            className={`${css.pill} ${css.pillSolidBlue}`}
+                            aria-pressed={active}
+                            disabled={Boolean(f.comingSoon) || blockedByPhi}
+                            title={
+                              f.comingSoon
+                                ? `${f.label} (Coming soon)`
+                                : blockedByPhi
+                                  ? 'Disabled on Patient / Classified mail'
+                                  : f.label
+                            }
+                            data-testid={`followup-${f.key}`}
+                            onClick={() => toggleFollowUp(f.key)}
+                          >
+                            {f.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+
                 {!isCapture && !isPatientClassified && !masked ? (
                   <button
                     type="button"
@@ -1604,34 +1571,92 @@ export function ProposalCommandCenter({
                 ) : null}
               </div>
 
-              <div className={css.zoneLabel}>5A · Gmail Disposition</div>
-              <div className={css.segmented} role="radiogroup" aria-label="Gmail disposition" data-testid="step-5a-disposition">
-                {DISPOSITIONS.map((d) => {
-                  const lockedByIgnore = isIgnoreMode && d.key !== 'bin'
-                  return (
-                    <button
-                      key={d.key}
-                      type="button"
-                      role="radio"
-                      disabled={Boolean(d.comingSoon) || lockedByIgnore}
-                      title={
-                        d.comingSoon
-                          ? `${d.label} (Coming soon)`
-                          : lockedByIgnore
-                            ? 'Ignore mode locks Gmail disposition to Bin (zero body retained)'
-                            : d.label
-                      }
-                      aria-checked={draft.disposition === d.key}
-                      className={css.pill}
-                      onClick={() => {
-                        preIgnoreDispositionRef.current = d.key
-                        setDraft((prev) => ({ ...prev, disposition: d.key }))
-                      }}
-                    >
-                      {d.label}
-                    </button>
-                  )
-                })}
+              {!isCapture && replyAutoExpanded ? (
+                <div className={css.replyBoxStack} data-testid="microform-reply">
+                  <div className={css.replyAddressBar}>
+                    <label className={css.replyAddrField}>
+                      <span className={css.attMeta}>From:</span>
+                      <select
+                        className={css.inlineSelect}
+                        aria-label="Reply From"
+                        value={draft.replyFrom ?? ''}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, replyFrom: e.target.value }))}
+                      >
+                        {sendAsAddresses.length === 0 ? (
+                          <option value="">Workspace verified send-as</option>
+                        ) : (
+                          sendAsAddresses.map((addr) => (
+                            <option key={addr} value={addr}>{addr}</option>
+                          ))
+                        )}
+                      </select>
+                    </label>
+                    <label className={css.replyAddrField}>
+                      <span className={css.attMeta}>To:</span>
+                      <input
+                        type="text"
+                        className={css.inlineInputBare}
+                        aria-label="Reply To"
+                        value={draft.replyTo ?? sender}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, replyTo: e.target.value }))}
+                      />
+                    </label>
+                  </div>
+                  <textarea
+                    className={css.summaryTextarea}
+                    rows={2}
+                    aria-label="Reply draft"
+                    placeholder="Draft reply (saved as approval-gated proposal)…"
+                    value={draft.replyText}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, replyText: e.target.value }))}
+                  />
+                </div>
+              ) : null}
+
+              {/* Clean single-row Reply mode + Gmail Disposition bar */}
+              <div className={css.cardFooterSplit}>
+                {!isCapture && !isPatientClassified ? (
+                  <div className={css.segmented} role="radiogroup" aria-label="Reply send mode">
+                    {REPLY_SEND_MODES.map((m) => (
+                      <button
+                        key={m.key}
+                        type="button"
+                        role="radio"
+                        aria-checked={(draft.replySendMode ?? 'save_draft') === m.key}
+                        className={`${css.pill} ${css.pillSolidBlueRadio}`}
+                        onClick={() => setDraft((prev) => ({ ...prev, replySendMode: m.key }))}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : <span />}
+
+                <div className={css.dispositionGroup}>
+                  <span className={css.attMeta}>Gmail:</span>
+                  <div className={css.segmented} role="radiogroup" aria-label="Gmail disposition" data-testid="step-5a-disposition">
+                    {DISPOSITIONS.map((d) => {
+                      const lockedByIgnore = isIgnoreMode && d.key !== 'bin'
+                      return (
+                        <button
+                          key={d.key}
+                          type="button"
+                          role="radio"
+                          disabled={lockedByIgnore}
+                          title={lockedByIgnore ? 'Ignore mode locks Gmail disposition to Bin' : d.label}
+                          aria-checked={draft.disposition === d.key}
+                          className={css.pill}
+                          onClick={() => {
+                            preIgnoreDispositionRef.current = d.key
+                            setDraft((prev) => ({ ...prev, disposition: d.key }))
+                          }}
+                        >
+                          {d.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
               </div>
 
               {showTrustedWarning ? (
@@ -1639,300 +1664,344 @@ export function ProposalCommandCenter({
                   Trusted sender guard: verify this message has no transactional anchor before moving to {draft.disposition === 'spam' ? 'Spam' : 'Bin'}.
                 </div>
               ) : null}
+            </div>
 
-              {!isCapture ? (
-                <>
-                  <div className={css.zoneLabel} style={{ marginTop: 4 }}>5B · Follow-Up Actions</div>
-                  <div className={css.segmented} role="group" aria-label="Follow-up actions" data-testid="step-5b-followups">
-                    {FOLLOW_UPS.map((f) => {
-                      const active = f.key === 'patient_classified'
-                        ? isPatientClassified
-                        : draft.followUps.includes(f.key)
-                      const blockedByPhi = isPatientClassified && (f.key === 'reply_all' || f.key === 'draft')
-                      return (
-                        <button
-                          key={f.key}
-                          type="button"
-                          className={`${css.pill} ${f.danger ? css.pillDanger : ''}`}
-                          aria-pressed={active}
-                          disabled={Boolean(f.comingSoon) || blockedByPhi}
-                          title={
-                            f.comingSoon
-                              ? `${f.label} (Coming soon)`
-                              : blockedByPhi
-                                ? 'Disabled on Patient / Classified mail to prevent plaintext draft storage'
-                                : f.label
-                          }
-                          data-testid={`followup-${f.key}`}
-                          onClick={() => toggleFollowUp(f.key)}
-                        >
-                          {f.label}
-                        </button>
-                      )
-                    })}
-                  </div>
+            {/* Card 4 · ☑ Categorisation (compact 1-line bar by default, expands on + Edit) */}
+            {!isIgnoreMode ? (
+              <div className={css.whiteCard} data-testid="pipeline-step-3">
+                <div className={css.categorisationHeader}>
+                  <label className={css.cardCheckLabel}>
+                    <input
+                      type="checkbox"
+                      checked={draft.includeCategorisation !== false}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, includeCategorisation: e.target.checked }))}
+                    />
+                    <span>Categorisation</span>
+                  </label>
+                  {!categorisationExpanded ? (
+                    <span className={css.compactSummaryInline} data-testid="categorisation-compact-summary">
+                      {categorisationSummary}
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={css.linkActionBtn}
+                    data-testid="categorisation-toggle"
+                    aria-expanded={categorisationExpanded}
+                    onClick={() => setCategorisationExpanded((v) => !v)}
+                  >
+                    {categorisationExpanded ? 'Done' : '+ Edit'}
+                  </button>
+                </div>
 
-                  {/* Auto-expanded whenever a reply is drafted or Reply/All / Draft is active */}
-                  {replyAutoExpanded ? (
-                    <div className={css.subBox} data-testid="microform-reply">
-                      <div className={css.splitGrid}>
-                        <label className={css.commentBox}>
-                          <span className={css.zoneLabel}>From</span>
+                {categorisationExpanded ? (
+                  <div className={css.categorisationEditor} data-testid="categorisation-editor">
+                    <div className={css.splitGrid}>
+                      <div className={css.zone} data-testid="step-3-nambox">
+                        <div className={css.zoneLabel}>Workspace</div>
+                        <div className={css.segmented} role="group" aria-label="NamBox workspaces">
+                          {tagOptions.map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              className={css.pill}
+                              aria-pressed={draft.workspaces.includes(opt.key)}
+                              onClick={() => toggleWorkspace(opt.key)}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <label className={css.inlineRow}>
+                          <span className={css.attMeta}>Department</span>
                           <select
                             className={css.select}
-                            aria-label="Reply From"
-                            value={draft.replyFrom ?? ''}
-                            onChange={(e) => setDraft((prev) => ({ ...prev, replyFrom: e.target.value }))}
+                            aria-label="Department"
+                            value={draft.department}
+                            onChange={(e) => setDraft((prev) => ({ ...prev, department: e.target.value }))}
                           >
-                            {sendAsAddresses.length === 0 ? (
-                              <option value="">Workspace verified send-as</option>
-                            ) : (
-                              sendAsAddresses.map((addr) => (
-                                <option key={addr} value={addr}>{addr}</option>
-                              ))
-                            )}
+                            {DEFAULT_DEPARTMENTS.map((dept) => (
+                              <option key={dept} value={dept}>{dept}</option>
+                            ))}
                           </select>
                         </label>
-                        <label className={css.commentBox}>
-                          <span className={css.zoneLabel}>To</span>
+                      </div>
+
+                      <div className={css.zone} data-testid="step-3-gmail">
+                        <div className={css.zoneLabel}>Gmail labels</div>
+                        <div className={css.segmented} role="group" aria-label="Gmail labels">
+                          {allGmailLabels.map((lbl) => (
+                            <button
+                              key={lbl}
+                              type="button"
+                              className={css.pill}
+                              aria-pressed={draft.gmailLabels.includes(lbl)}
+                              onClick={() => toggleGmailLabel(lbl)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                        <div className={css.inlineRow}>
                           <input
                             type="text"
                             className={css.input}
-                            aria-label="Reply To"
-                            value={draft.replyTo ?? sender}
-                            onChange={(e) => setDraft((prev) => ({ ...prev, replyTo: e.target.value }))}
+                            aria-label="Add Gmail label"
+                            placeholder="+ Label"
+                            value={newGmailLabel}
+                            onChange={(e) => setNewGmailLabel(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ',') {
+                                e.preventDefault()
+                                addCustomGmailLabel()
+                              }
+                            }}
                           />
+                          <button type="button" className={css.secondaryBtn} onClick={addCustomGmailLabel}>Add</button>
+                        </div>
+                        <label className={css.inlineRow}>
+                          <input
+                            type="checkbox"
+                            checked={draft.removeInbox}
+                            onChange={(e) => setDraft((prev) => ({ ...prev, removeInbox: e.target.checked }))}
+                          />
+                          <span>Remove Inbox</span>
                         </label>
                       </div>
-                      <textarea
-                        className={css.textarea}
-                        aria-label="Reply draft"
-                        placeholder="Draft reply (saved as approval-gated proposal)…"
-                        value={draft.replyText}
-                        onChange={(e) => setDraft((prev) => ({ ...prev, replyText: e.target.value }))}
-                      />
-                      <div className={css.segmented} role="radiogroup" aria-label="Reply send mode">
-                        {REPLY_SEND_MODES.map((m) => (
-                          <button
-                            key={m.key}
-                            type="button"
-                            role="radio"
-                            aria-checked={(draft.replySendMode ?? 'save_draft') === m.key}
-                            className={css.pill}
-                            onClick={() => setDraft((prev) => ({ ...prev, replySendMode: m.key }))}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
+                    </div>
+
+                    <div className={css.splitGrid}>
+                      <div className={css.zone} data-testid="categorisation-nb-labels">
+                        <div className={css.zoneLabel}>NB labels</div>
+                        <TagChipInput
+                          values={draft.nbLabels ?? []}
+                          onChange={(next) => setDraft((prev) => ({ ...prev, nbLabels: next }))}
+                          suggestions={DEFAULT_NB_LABELS}
+                          placeholder="Type NB label + Enter or ,"
+                          ariaLabel="NB labels"
+                        />
+                      </div>
+                      <div className={css.zone} data-testid="categorisation-nb-tags">
+                        <div className={css.zoneLabel}>NB Tags</div>
+                        <TagChipInput
+                          values={draft.tags}
+                          onChange={(next) => setDraft((prev) => ({ ...prev, tags: next }))}
+                          suggestions={DEFAULT_TAG_SUGGESTIONS}
+                          placeholder="Type NB tag + Enter or ,"
+                          ariaLabel="NB Tags"
+                        />
                       </div>
                     </div>
-                  ) : null}
-                </>
-              ) : null}
-            </div>
-          </div>
 
-          {/* Dual comment boxes: Internal Remark vs AI Instruction (draft only) */}
-          <div className={css.commentGrid}>
-            <label className={css.commentBox}>
-              <span className={css.zoneLabel}>Internal Remark (saved to record)</span>
-              <textarea
-                className={css.textarea}
-                aria-label="Internal Remark"
-                placeholder="Private note stored on this canonical record…"
-                value={draft.internalRemark}
-                onChange={(e) => setDraft((prev) => ({ ...prev, internalRemark: e.target.value }))}
-              />
-            </label>
-            <div className={css.commentBox}>
-              <span className={css.zoneLabel}>AI Instruction (draft only · never auto-executes)</span>
-              <textarea
-                ref={aiInstructionRef}
-                className={css.textarea}
-                aria-label="AI Instruction"
-                placeholder="Ask AI to revise this draft proposal…"
-                disabled={isPatientClassified || masked}
-                value={draft.aiInstruction}
-                onChange={(e) => setDraft((prev) => ({ ...prev, aiInstruction: e.target.value }))}
-              />
-              <div className={css.inlineRow}>
+                    <div className={css.zone}>
+                      <div className={css.inlineRow} style={{ justifyContent: 'space-between' }}>
+                        <div className={css.inlineRow}>
+                          <span className={css.zoneLabel}>Priority</span>
+                          <div className={css.segmented} role="radiogroup" aria-label="Priority">
+                            {PRIORITIES.map((p) => (
+                              <button
+                                key={p.key}
+                                type="button"
+                                role="radio"
+                                aria-checked={draft.priority === p.key}
+                                className={css.pill}
+                                onClick={() => setDraft((prev) => ({ ...prev, priority: p.key }))}
+                              >
+                                {p.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <select
+                          className={css.select}
+                          aria-label="Stage"
+                          value={draft.stage}
+                          onChange={(e) => setDraft((prev) => ({ ...prev, stage: e.target.value as TriageStage }))}
+                        >
+                          <option value="inbox">Inbox</option>
+                          <option value="needs_action">Needs Action</option>
+                          <option value="waiting">Waiting</option>
+                          <option value="scheduled">Scheduled</option>
+                          <option value="done">Done</option>
+                        </select>
+                      </div>
+                      <textarea
+                        className={css.summaryTextarea}
+                        rows={2}
+                        aria-label="Internal Remark"
+                        placeholder="Private internal remark saved to this record…"
+                        value={draft.internalRemark}
+                        onChange={(e) => setDraft((prev) => ({ ...prev, internalRemark: e.target.value }))}
+                      />
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </>
+        )}
+
+        {/* Partial-failure idempotent retry banner — bound strictly to this mailId */}
+        {visibleFailedStep ? (
+          <div className={css.retryBanner} role="alert" data-testid="partial-failure-retry">
+            <span>
+              Step failed ({visibleFailedStep.label}): {visibleFailedStep.error}
+            </span>
+            <div className={css.inlineRow}>
+              {/send-as/i.test(visibleFailedStep.error) ? (
+                <Link
+                  to="/settings"
+                  className={css.settingsLink}
+                  data-testid="configure-send-as-link"
+                >
+                  Configure Send-As in Settings →
+                </Link>
+              ) : null}
+              {onRetryFailedStep ? (
                 <button
                   type="button"
                   className={css.secondaryBtn}
-                  disabled={revisingAi || isPatientClassified || masked || !draft.aiInstruction.trim()}
-                  onClick={() => void handleAiInstruction()}
+                  onClick={() => void onRetryFailedStep(visibleFailedStep)}
                 >
-                  {revisingAi ? 'Revising…' : 'Revise draft'}
+                  Retry failed step
                 </button>
-              </div>
-              {aiDraftStatus ? (
-                <div className={css.aiDraftNotice} data-testid="ai-draft-notice">{aiDraftStatus}</div>
               ) : null}
             </div>
           </div>
-        </>
-      )}
-
-      {/* Partial-failure idempotent retry banner — bound strictly to this mailId (CR #53) */}
-      {visibleFailedStep ? (
-        <div className={css.retryBanner} role="alert" data-testid="partial-failure-retry">
-          <span>
-            Step failed ({visibleFailedStep.label}): {visibleFailedStep.error}
-          </span>
-          <div className={css.inlineRow}>
-            {/send-as/i.test(visibleFailedStep.error) ? (
-              <Link
-                to="/settings"
-                className={css.settingsLink}
-                data-testid="configure-send-as-link"
-              >
-                Configure Send-As in Settings →
-              </Link>
-            ) : null}
-            {onRetryFailedStep ? (
-              <button
-                type="button"
-                className={css.secondaryBtn}
-                onClick={() => void onRetryFailedStep(visibleFailedStep)}
-              >
-                Retry failed step
-              </button>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-
-      {/* R21: Sticky White Footer */}
-      <div className={css.stickyFooter} data-testid="proposal-sticky-footer">
-        <div className={css.hazelRow}>
-          <label className={css.inlineRow}>
-            <input
-              type="checkbox"
-              checked={draft.learnRule}
-              onChange={(e) => setDraft((prev) => ({ ...prev, learnRule: e.target.checked }))}
-            />
-            <span>Learn</span>
-          </label>
-          {draft.learnRule ? (
-            <div className={css.hazelPreview} data-testid="hazel-rule-preview">
-              {hazelPreview}
-            </div>
-          ) : null}
-        </div>
+        ) : null}
 
         {filingInvalid ? (
           <div className={css.retryBanner} role="alert" data-testid="filing-invalid-notice">
-            <span>{draft.filingError || 'Fix the filing destination in Step 2 before approving.'}</span>
+            <span>{draft.filingError || 'Fix the filing destination in Attachment before approving.'}</span>
           </div>
         ) : null}
+      </div>
 
-        <div className={css.footerActions}>
-          <span className={css.attMeta}>Zero AI calls on approval</span>
-          <div className={css.inlineRow}>
-            {eligibleSimilar.length > 0 && onApplySimilar ? (
-              <button
-                type="button"
-                className={css.secondaryBtn}
-                data-testid="do-this-for-all-btn"
-                onClick={() => void onApplySimilar(eligibleSimilar, draft)}
-              >
-                Do this for all {eligibleSimilar.length}
-              </button>
+      {/* 4. Pinned Bottom White Footer (flex-shrink: 0 — NEVER overlaps middle content!) */}
+      <div className={css.pinnedFooter} data-testid="proposal-sticky-footer">
+        <div className={css.footerLearnBlock}>
+          <div className={css.footerLearnLabel}>
+            <label className={css.inlineRow} style={{ cursor: 'pointer', flex: '0 0 auto' }}>
+              <input
+                type="checkbox"
+                checked={draft.learnRule}
+                onChange={(e) => setDraft((prev) => ({ ...prev, learnRule: e.target.checked }))}
+              />
+              <strong>Learn</strong>
+            </label>
+            {draft.learnRule ? (
+              <span className={css.hazelInlineText} data-testid="hazel-rule-preview">
+                — {hazelPreview}
+              </span>
             ) : null}
+          </div>
+          <span className={css.zeroAiNote}>Zero AI calls on approval</span>
+        </div>
 
+        <div className={css.footerBtnGroup}>
+          {eligibleSimilar.length > 0 && onApplySimilar ? (
             <button
               type="button"
-              className={css.approveBtn}
+              className={css.secondaryBtn}
+              data-testid="do-this-for-all-btn"
+              onClick={() => void onApplySimilar(eligibleSimilar, draft)}
+            >
+              Do this for all {eligibleSimilar.length}
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className={css.approveBtn}
+            disabled={filingInvalid}
+            aria-label="Approve (Do it!)"
+            data-testid="do-it-btn"
+            onClick={() => {
+              if (!filingInvalid) void onCommit(mail, draft)
+            }}
+          >
+            Approve
+          </button>
+
+          <div className={css.splitBtnWrap}>
+            <button
+              type="button"
+              className={css.approveNextBtn}
               disabled={filingInvalid}
-              aria-label="Approve (Do it!)"
-              data-testid="do-it-btn"
+              data-testid="approve-and-next-btn"
               onClick={() => {
-                if (!filingInvalid) void onCommit(mail, draft)
+                if (!filingInvalid) void onCommit(mail, draft, { advanceNext: true })
               }}
             >
-              Approve
+              Approve &amp; Next <span className="nb-kbd-hint">⌘↵</span>
+            </button>
+            <button
+              type="button"
+              className={css.doItMenuBtn}
+              aria-label="More commit actions"
+              aria-expanded={menuOpen}
+              data-testid="do-it-menu-btn"
+              onClick={() => setMenuOpen((o) => !o)}
+            >
+              <Icon name="chev" size={12} />
             </button>
 
-            <div className={css.splitBtnWrap}>
-              <button
-                type="button"
-                className={css.approveNextBtn}
-                disabled={filingInvalid}
-                data-testid="approve-and-next-btn"
-                onClick={() => {
-                  if (!filingInvalid) void onCommit(mail, draft, { advanceNext: true })
-                }}
-              >
-                Approve &amp; Next <span className="nb-kbd-hint">⌘↵</span>
-              </button>
-              <button
-                type="button"
-                className={css.doItMenuBtn}
-                aria-label="More commit actions"
-                aria-expanded={menuOpen}
-                data-testid="do-it-menu-btn"
-                onClick={() => setMenuOpen((o) => !o)}
-              >
-                <Icon name="chev" size={12} />
-              </button>
-
-              {menuOpen ? (
-                <div className={css.dropdown} role="menu" data-testid="do-it-dropdown">
+            {menuOpen ? (
+              <div className={css.dropdown} role="menu" data-testid="do-it-dropdown">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={css.dropdownItem}
+                  disabled={filingInvalid}
+                  onClick={() => {
+                    if (filingInvalid) return
+                    setMenuOpen(false)
+                    void onCommit(mail, draft, { advanceNext: true })
+                  }}
+                >
+                  Approve &amp; Next
+                </button>
+                {eligibleSimilar.length > 0 && onApplySimilar ? (
                   <button
                     type="button"
                     role="menuitem"
                     className={css.dropdownItem}
-                    disabled={filingInvalid}
+                    data-testid="apply-similar-btn"
                     onClick={() => {
-                      if (filingInvalid) return
                       setMenuOpen(false)
-                      void onCommit(mail, draft, { advanceNext: true })
+                      void onApplySimilar(eligibleSimilar, draft)
                     }}
                   >
-                    Approve &amp; Next
+                    Apply to {eligibleSimilar.length} similar ({activePrimaryWorkspace || 'no workspace'})
                   </button>
-                  {eligibleSimilar.length > 0 && onApplySimilar ? (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className={css.dropdownItem}
-                      data-testid="apply-similar-btn"
-                      onClick={() => {
-                        setMenuOpen(false)
-                        void onApplySimilar(eligibleSimilar, draft)
-                      }}
-                    >
-                      Apply to {eligibleSimilar.length} similar ({activePrimaryWorkspace || 'no workspace'})
-                    </button>
-                  ) : null}
-                  {onSaveDraft ? (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className={css.dropdownItem}
-                      onClick={() => {
-                        setMenuOpen(false)
-                        void onSaveDraft(mail, draft)
-                      }}
-                    >
-                      Save draft
-                    </button>
-                  ) : null}
+                ) : null}
+                {onSaveDraft ? (
                   <button
                     type="button"
                     role="menuitem"
-                    className={`${css.dropdownItem} ${css.dropdownDanger}`}
-                    data-testid="delete-forever-menu-item"
+                    className={css.dropdownItem}
                     onClick={() => {
                       setMenuOpen(false)
-                      setDeleteModalOpen(true)
+                      void onSaveDraft(mail, draft)
                     }}
                   >
-                    Delete forever…
+                    Save draft
                   </button>
-                </div>
-              ) : null}
-            </div>
+                ) : null}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`${css.dropdownItem} ${css.dropdownDanger}`}
+                  data-testid="delete-forever-menu-item"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    setDeleteModalOpen(true)
+                  }}
+                >
+                  Delete forever…
+                </button>
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

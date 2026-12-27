@@ -308,6 +308,7 @@ describe('RecordActionPanel (PR E unified panel)', () => {
     )
 
     const panel = await screen.findByTestId('unified-action-panel')
+    fireEvent.click(within(panel).getByTestId('categorisation-toggle'))
     // Toggle a workspace tag so Step 3A (tagMail) bumps record from v1 -> v2
     const wsButtons = within(panel).getAllByRole('button')
     const clinicChip = wsButtons.find((b) => b.textContent?.trim() === 'Clinic' || b.textContent?.includes('Clinic'))
@@ -398,6 +399,7 @@ describe('RecordActionPanel (PR E unified panel)', () => {
     expect(editSpy).not.toHaveBeenCalled()
 
     // Now clear the existing 'Clinic' workspace tag -> editRecord MUST be called with empty arrays
+    fireEvent.click(within(panel).getByTestId('categorisation-toggle'))
     const clinicChip = within(panel)
       .getAllByRole('button')
       .find((b) => b.getAttribute('aria-pressed') === 'true' && b.textContent?.includes('Clinic'))

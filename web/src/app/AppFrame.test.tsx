@@ -38,7 +38,7 @@ describe('AppFrame', () => {
   it('/ redirects to /inbox and retired V1 routes redirect cleanly', async () => {
     await renderAt('/')
     expect(window.location.pathname).toBe('/inbox')
-    expect(await screen.findByRole('heading', { name: 'Inbox' })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: /Inbox/ })).toBeTruthy()
   })
 
   it('sidebar lists the V2-33 primary places in order', async () => {
@@ -63,13 +63,14 @@ describe('AppFrame', () => {
     expect(screen.getByRole('navigation', { name: 'Places' }).querySelector('a[href="/inbox"]')).toBeTruthy()
   })
 
-  it('workspaces group lists V2-07 defaults and navigates to /workspaces/:tag', async () => {
+  it('workspaces dropdown lists V2-07 defaults and navigates to /workspaces/:tag', async () => {
     await renderAt('/inbox')
-    const wsNav = screen.getByRole('navigation', { name: 'Workspace links' })
-    for (const ws of ['Clinic', 'Home & Bills', 'Education', 'Personal']) {
-      expect(within(wsNav).getByRole('link', { name: ws })).toBeTruthy()
+    const wsSelect = screen.getByTestId('sidebar-workspace-select') as HTMLSelectElement
+    const optionTexts = Array.from(wsSelect.options).map((o) => o.text)
+    for (const ws of ['All', 'Clinic', 'Home & Bills', 'Education', 'Personal']) {
+      expect(optionTexts).toContain(ws)
     }
-    fireEvent.click(within(wsNav).getByRole('link', { name: 'Home & Bills' }))
+    fireEvent.change(wsSelect, { target: { value: 'Home & Bills' } })
     expect(window.location.pathname).toBe('/workspaces/Home%20%26%20Bills')
     expect(await screen.findByRole('heading', { name: 'Home & Bills' })).toBeTruthy()
   })
@@ -158,14 +159,14 @@ describe('AppFrame', () => {
   })
 
   it.each([
-    ['/inbox', 'Inbox', '/inbox'],
-    ['/mybox', 'MyBox', '/mybox'],
-    ['/outbox', 'Outbox', '/outbox'],
-    ['/today', 'MyBox', '/mybox'],
-    ['/approvals', 'Outbox', '/outbox'],
-    ['/cleanup', 'Inbox', '/inbox'],
-    ['/rules', 'Outbox', '/outbox'],
-    ['/setup', 'First-run setup', '/setup'],
+    ['/inbox', /^Inbox/, '/inbox'],
+    ['/mybox', /^MyBox$/, '/mybox'],
+    ['/outbox', /^Outbox$/, '/outbox'],
+    ['/today', /^MyBox$/, '/mybox'],
+    ['/approvals', /^Outbox$/, '/outbox'],
+    ['/cleanup', /^Inbox/, '/inbox'],
+    ['/rules', /^Outbox$/, '/outbox'],
+    ['/setup', /^First-run setup$/, '/setup'],
   ])('%s renders %s at %s', async (path, title, expectedPath) => {
     await renderAt(path)
     expect(await screen.findByRole('heading', { name: title })).toBeTruthy()
@@ -324,28 +325,27 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     expect(screen.queryByRole('dialog', { name: 'Search NamBox' })).toBeNull()
   })
 
-  it('renders Primary | Promotions | Bin | Spam tabs with read-only banners and label pills on /inbox', async () => {
+  it('renders single unified Inbox tab bar (Needs you | Ready to approve | Promotions / Updates | Bin | Spam) with read-only banners and sidebar label dropdown', async () => {
     await renderAt('/inbox')
     const tablist = await screen.findByRole('tablist', { name: 'Mail tabs' })
-    expect(within(tablist).getAllByRole('tab').map((t) => t.textContent)).toEqual([
-      'Primary',
-      'Promotions',
-      'BinRead-only',
-      'SpamRead-only',
-    ])
+    expect(within(tablist).getByRole('tab', { name: /Needs you/i })).toBeTruthy()
+    expect(within(tablist).getByRole('tab', { name: /Ready to approve/i })).toBeTruthy()
+    expect(within(tablist).getByRole('tab', { name: /Promotions \/ Updates/i })).toBeTruthy()
+    expect(within(tablist).getByRole('tab', { name: 'Bin' })).toBeTruthy()
+    expect(within(tablist).getByRole('tab', { name: 'Spam' })).toBeTruthy()
 
-    fireEvent.click(within(tablist).getByRole('tab', { name: /Bin/i }))
+    fireEvent.click(within(tablist).getByRole('tab', { name: 'Bin' }))
     expect(await screen.findByTestId('mail-readonly-banner')).toBeTruthy()
     expect(screen.getByTestId('mail-readonly-banner').textContent).toContain('Restore to Inbox')
 
-    fireEvent.click(within(tablist).getByRole('tab', { name: /Spam/i }))
+    fireEvent.click(within(tablist).getByRole('tab', { name: 'Spam' }))
     expect(screen.getByTestId('mail-readonly-banner').textContent).toContain('Not Spam')
 
-    fireEvent.click(within(tablist).getByRole('tab', { name: /Primary/i }))
+    fireEvent.click(within(tablist).getByRole('tab', { name: /Needs you/i }))
     expect(screen.queryByTestId('mail-readonly-banner')).toBeNull()
 
-    const labelsGroup = await screen.findByRole('group', { name: 'Gmail labels' })
-    fireEvent.click(within(labelsGroup).getByRole('button', { name: 'Company' }))
+    const labelSelect = await screen.findByTestId('sidebar-label-select')
+    fireEvent.change(labelSelect, { target: { value: 'Company' } })
     expect(window.location.search).toContain('label=Company')
   })
 
@@ -533,10 +533,10 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
         <AppFrame />
       </ApiProvider>,
     )
-    const wsNav = await screen.findByRole('navigation', { name: 'Workspace links' })
-    const renamedLink = await within(wsNav).findByRole('link', { name: 'Acme Corp' })
-    expect(renamedLink.getAttribute('href')).toBe('/workspaces/Company')
-    fireEvent.click(renamedLink)
+    const wsSelect = (await screen.findByTestId('sidebar-workspace-select')) as HTMLSelectElement
+    const opt = Array.from(wsSelect.options).find((o) => o.text === 'Acme Corp')
+    expect(opt?.value).toBe('Company')
+    fireEvent.change(wsSelect, { target: { value: 'Company' } })
     expect(window.location.pathname).toBe('/workspaces/Company')
     expect(await screen.findByRole('heading', { name: 'Acme Corp' })).toBeTruthy()
     expect(await screen.findByText('Invoice for November')).toBeTruthy()
@@ -651,22 +651,18 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     })
   })
 
-  it('supports arrow/Home/End keyboard navigation in MailTabsBar linked to Inbox tabpanel', async () => {
+  it('supports arrow/Home/End keyboard navigation in unified Inbox tab bar linked to Inbox tabpanel', async () => {
     await renderAt('/inbox')
-    const primaryTab = await screen.findByRole('tab', { name: 'Primary' })
-    expect(primaryTab.getAttribute('aria-controls')).toBe('nambox-inbox-tabpanel')
+    const needsYouTab = await screen.findByRole('tab', { name: /Needs you/i })
+    expect(needsYouTab.getAttribute('aria-controls')).toBe('nambox-inbox-tabpanel')
     const panel = await screen.findByRole('tabpanel')
     expect(panel.getAttribute('id')).toBe('nambox-inbox-tabpanel')
 
-    primaryTab.focus()
-    fireEvent.keyDown(primaryTab, { key: 'ArrowRight' })
-    expect(new URLSearchParams(window.location.search).get('tab')).toBe('promotions')
-
-    const endTab = await screen.findByRole('tab', { name: 'Promotions' })
-    fireEvent.keyDown(endTab, { key: 'End' })
+    needsYouTab.focus()
+    fireEvent.keyDown(needsYouTab, { key: 'End' })
     expect(new URLSearchParams(window.location.search).get('tab')).toBe('spam')
 
-    const spamTab = await screen.findByRole('tab', { name: /Spam/i })
+    const spamTab = await screen.findByRole('tab', { name: 'Spam' })
     fireEvent.keyDown(spamTab, { key: 'Home' })
     expect(new URLSearchParams(window.location.search).get('tab')).toBeNull()
   })
@@ -742,7 +738,7 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
 
     // Global pages show "One inbox, one outbox"; workspace pages show "<Workspace> workspace".
     expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('One inbox, one outbox')
-    fireEvent.click(within(screen.getByRole('navigation', { name: 'Workspace links' })).getByRole('link', { name: 'Clinic' }))
+    fireEvent.change(screen.getByTestId('sidebar-workspace-select'), { target: { value: 'Clinic' } })
     expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('Clinic workspace')
   })
 
@@ -802,12 +798,13 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     const inboxBadge = await screen.findByTestId('nav-badge-inbox')
     expect(Number(inboxBadge.textContent)).toBe(2)
 
-    // TAGS section lists Invoices, Memorandums, Finance and clicking Invoices filters to only Invoices-tagged mail.
-    const tagsNav = screen.getByRole('navigation', { name: 'Tag links' })
-    for (const tag of ['Invoices', 'Memorandums', 'Finance']) {
-      expect(within(tagsNav).getByRole('link', { name: tag })).toBeTruthy()
+    // FILTER BY TAGS dropdown lists Invoices, Memorandums, Finance and selecting Invoices filters to only Invoices-tagged mail.
+    const tagSelect = screen.getByTestId('sidebar-tag-select') as HTMLSelectElement
+    const tagOptions = Array.from(tagSelect.options).map((o) => o.text)
+    for (const tag of ['Any', 'Invoices', 'Memorandums', 'Finance']) {
+      expect(tagOptions).toContain(tag)
     }
-    fireEvent.click(within(tagsNav).getByRole('link', { name: 'Invoices' }))
+    fireEvent.change(tagSelect, { target: { value: 'Invoices' } })
     expect(window.location.pathname).toBe('/tags/Invoices')
     expect(await screen.findByRole('heading', { name: 'Invoices' })).toBeTruthy()
     const filteredList = await screen.findByTestId('workspace-mail-list')
@@ -1069,10 +1066,10 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(within(panel).getByRole('button', { name: /Do it!/i })).toBeTruthy()
   })
 
-  it('R12/R14: persists resized sidebar width, shows single Settings gear when collapsed, and auto-collapses on 1280px laptop', async () => {
+  it('R12/R14: persists resized sidebar width, shows single Settings gear when collapsed, and auto-collapses on narrow laptop (1024-1200px)', async () => {
     await renderAt('/inbox')
     const splitter = screen.getByTestId('sidebar-splitter')
-    fireEvent.mouseDown(splitter, { clientX: 248 })
+    fireEvent.mouseDown(splitter, { clientX: 224 })
     fireEvent.mouseMove(window, { clientX: 290 })
     fireEvent.mouseUp(window)
     expect(window.localStorage.getItem('nambox.ui.sidebarWidth')).toBe('290')
@@ -1084,7 +1081,7 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(settingsLinks).toHaveLength(1)
     cleanup()
 
-    // MAJOR-1 & MAJOR-2 & MAJOR-6: 1024px laptop auto-collapses, expanding then transitioning to compact (<1024px) resets expandedWhileCompact, and compact mode omits inline width
+    // MAJOR-1 & MAJOR-2 & MAJOR-6: 1024-1200px narrow laptop auto-collapses, expanding then transitioning to compact (<1024px) resets expandedWhileCompact, and compact mode omits inline width
     window.localStorage.clear()
     window.localStorage.setItem('nambox.ui.sidebarWidth', '310')
     let mode: 'laptop' | 'compact' = 'laptop'
@@ -1092,7 +1089,7 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     vi.stubGlobal('matchMedia', (query: string) => ({
       get matches() {
         if (query.includes('1023px')) return mode === 'compact'
-        if (query.includes('1024px') && query.includes('1280px')) return mode === 'laptop'
+        if (query.includes('1024px') && query.includes('1200px')) return mode === 'laptop'
         return false
       },
       media: query,

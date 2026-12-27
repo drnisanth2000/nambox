@@ -36,21 +36,20 @@ import { ScreenHeader } from '../ui/ScreenHeader'
 import { useApi, useLiveEventsSync, useSwrCache, useV2Api, useWriteCount } from './ApiContext'
 import { CommandPalette } from './CommandPalette'
 import { Icon } from './icons'
-import { MailTabsBar } from './MailTabsBar'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
 import { Link, matchWorkspaceRoute, navigate, replaceRoute, useLocationSearch, useRoute } from './router'
 import { matchTagRoute, MobileBottomNav, Sidebar, type SidebarCounts } from './Sidebar'
 import { useApiData } from './useApiData'
 import css from './AppFrame.module.css'
 
-// Compact rail below 1024px (Tablet 768–1023px and Phone <768px) and auto-collapsed rail on Laptop 1024–1280px.
+// Compact rail below 1024px (Tablet 768–1023px and Phone <768px) and auto-collapsed rail on narrow Laptop 1024–1200px.
 const COMPACT = '(max-width: 1023px)'
-const LAPTOP_COMPACT = '(min-width: 1024px) and (max-width: 1280px)'
+const LAPTOP_COMPACT = '(min-width: 1024px) and (max-width: 1200px)'
 const DARK = '(prefers-color-scheme: dark)'
 const SYNC_POLL_MS = 30_000
 const MIN_SIDEBAR_WIDTH = 200
 const MAX_SIDEBAR_WIDTH = 320
-const DEFAULT_SIDEBAR_WIDTH = 248
+const DEFAULT_SIDEBAR_WIDTH = 224
 const SIDEBAR_WIDTH_KEY = 'nambox.ui.sidebarWidth'
 
 function loadPersistedSidebarWidth(): number {
@@ -513,14 +512,14 @@ function Screen({
       return (
         <>
           <InboxGuardBannerHost refreshTick={refreshTick} />
-          <MailTabsBar
+          <Inbox
             activeTab={activeTab}
             activeLabel={activeLabel}
-            labels={labels}
+            availableLabels={labels}
             onSelectTab={setTab}
             onSelectLabel={setLabel}
+            hideWorkspaceChips
           />
-          <Inbox activeTab={activeTab} activeLabel={activeLabel} />
         </>
       )
     }
@@ -1016,7 +1015,7 @@ function AuthenticatedShell({
               onClick={() => setPaletteOpen(true)}
             >
               <Icon name="search" size={14} />
-              <span className={css.searchChipText}>Search NamBox…</span>
+              <span className={css.searchChipText}>Search reports, files, or tags…</span>
               <span className={`${css.kbd} nb-kbd-hint`} aria-hidden="true">⌘K</span>
             </button>
 

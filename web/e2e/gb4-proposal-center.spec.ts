@@ -112,19 +112,23 @@ test('GB4 Inbox accordion, quarantine badges, 5-step pipeline, splitter & 5s Und
   const mailList = page.getByRole('list', { name: 'Mail' })
   await expect(mailList.getByText('Invoice for November')).toBeVisible()
 
-  // 1. Expand inline accordion & verify visual attachment thumbnails + .xlsm/.exe red quarantine lock
+  // 1. Expand inline accordion (desktop) or mobile bottom-sheet drawer (tablet/phone)
   await mailList.getByText('Invoice for November').click()
-  await expect(page.getByTestId('accordion-body-mail-1')).toBeVisible()
-  await expect(page.getByTestId('thumb-quarantine-suspicious_macro.xlsm')).toBeVisible()
-  await expect(page.getByTestId('thumb-quarantine-runner.exe')).toBeVisible()
+  if (testInfo.project.name === 'desktop') {
+    await expect(page.getByTestId('accordion-body-mail-1')).toBeVisible()
+    await expect(page.getByTestId('thumb-quarantine-suspicious_macro.xlsm')).toBeVisible()
+    await expect(page.getByTestId('thumb-quarantine-runner.exe')).toBeVisible()
+  } else {
+    await expect(page.getByTestId('mobile-action-drawer')).toBeVisible()
+  }
 
-  // 2. Verify 5-step Proposal Command Center is rendered
+  // 2. Verify clean 4-card Proposal Command Center is rendered (duplicate standalone Step 4 removed)
   const center = page.getByTestId('proposal-command-center')
   await expect(center).toBeVisible()
   await expect(center.getByTestId('pipeline-step-1')).toBeVisible()
   await expect(center.getByTestId('pipeline-step-2')).toBeVisible()
   await expect(center.getByTestId('pipeline-step-3')).toBeVisible()
-  await expect(center.getByTestId('pipeline-step-4')).toBeVisible()
+  await expect(center.getByTestId('pipeline-step-4')).toHaveCount(0)
   await expect(center.getByTestId('pipeline-step-5')).toBeVisible()
   await expect(center.getByTestId('hazel-rule-preview')).toBeVisible()
 
@@ -145,17 +149,22 @@ test('GB4 Inbox accordion, quarantine badges, 5-step pipeline, splitter & 5s Und
   }
 
   // 4. 1-click red Patient / Classified toggle
-  const patientToggle = page.getByTestId('patient-classified-toggle')
+  const patientToggle = center.getByTestId('patient-classified-toggle')
   await patientToggle.click()
   await expect(patientToggle).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.getByTestId('phi-owner-banner-mail-1')).toBeVisible()
+  if (testInfo.project.name === 'desktop') {
+    await expect(page.getByTestId('phi-owner-banner-mail-1')).toBeVisible()
+  }
 
-  // 5. Step 1 Ignore auto-collapses Steps 2-4
+  // 5. Step 1 Ignore auto-collapses Attachment & Categorisation
   await center.getByRole('radio', { name: 'Ignore' }).click()
   await expect(center.getByTestId('steps-2-4-collapsed')).toBeVisible()
 
-  // 6. 1-click Ignore & Bin -> 5s Undo toast -> Undo restores mail
-  await center.getByTestId('ignore-and-bin-btn').click()
+  // 6. 1-click Delete (Ignore & Bin) -> 5s Undo toast -> Undo restores mail
+  await center.getByTestId('prime-action-delete').click()
+  if (testInfo.project.name !== 'desktop') {
+    await page.getByTestId('mobile-drawer-close').click()
+  }
   await expect(page.getByTestId('undo-toast')).toBeVisible()
   await expect(mailList.getByText('Invoice for November')).toHaveCount(0)
   await page.getByTestId('undo-toast-btn').click()

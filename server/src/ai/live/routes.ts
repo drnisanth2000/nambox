@@ -441,26 +441,64 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       }
     } else {
       const force = body.force === true;
-      let cursor: string | undefined;
-      for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
-        const queried = await deps.records.queryRecords({
-          kinds: ['mail'],
-          limit: Math.min(100, limit * 3),
-          ...(cursor ? { cursor } : {}),
-        });
-        for (const r of queried.rows) {
-          if (candidates.length >= limit) break;
-          if (r.current.trashed) continue;
-          const disp = r.current.fields.disposition;
-          if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-          // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
-          if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
-            continue;
+      // Score newest-first (matching Inbox page 1 order) using queryRecordsSlim when available.
+      const slimCapable = deps.records as {
+        queryRecordsSlim?: (q: {
+          kinds?: string[];
+          inbox_only?: boolean;
+          limit?: number;
+          cursor?: string | null;
+        }) => Promise<{ items: Array<{ id: string; trashed: boolean; fields: Record<string, unknown> }>; next_cursor: string | null }>;
+      };
+      if (typeof slimCapable.queryRecordsSlim === 'function') {
+        let cursor: string | null = null;
+        for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
+          const queried = await slimCapable.queryRecordsSlim({
+            kinds: ['mail'],
+            inbox_only: true,
+            limit: Math.min(100, limit * 3),
+            cursor,
+          });
+          for (const item of queried.items) {
+            if (candidates.length >= limit) break;
+            if (item.trashed) continue;
+            const disp = item.fields.disposition;
+            if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
+            if (!force && item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion) {
+              continue;
+            }
+            try {
+              const full = await deps.records.getRecord(item.id);
+              if (full.kind === 'mail' && !full.current.trashed) candidates.push(full);
+            } catch {
+              // Skip disappeared records gracefully
+            }
           }
-          candidates.push(r);
+          if (!queried.next_cursor || queried.items.length === 0) break;
+          cursor = queried.next_cursor;
         }
-        if (!queried.next_cursor || queried.rows.length === 0) break;
-        cursor = queried.next_cursor;
+      } else {
+        let cursor: string | undefined;
+        for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
+          const queried = await deps.records.queryRecords({
+            kinds: ['mail'],
+            limit: Math.min(100, limit * 3),
+            ...(cursor ? { cursor } : {}),
+          });
+          for (const r of queried.rows) {
+            if (candidates.length >= limit) break;
+            if (r.current.trashed) continue;
+            const disp = r.current.fields.disposition;
+            if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
+            // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
+            if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
+              continue;
+            }
+            candidates.push(r);
+          }
+          if (!queried.next_cursor || queried.rows.length === 0) break;
+          cursor = queried.next_cursor;
+        }
       }
     }
 

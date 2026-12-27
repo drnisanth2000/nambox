@@ -7,6 +7,7 @@ import {
   type PublicKeyCredentialRequestOptionsJSON,
   type RegistrationResponseJSON,
 } from '@simplewebauthn/browser'
+import { renderQrSvgDataUri } from '../../ui/qrSvg'
 import css from './Login.module.css'
 
 export interface PasskeyBrowserAdapter {
@@ -309,9 +310,43 @@ export function Login({ onSignedIn, fetchImpl = fetch, webauthn = DEFAULT_WEBAUT
           setupChallenge ? (
             <form onSubmit={(e) => { e.preventDefault(); void handlePasswordSetupFinish() }}>
               <div className={css.secretBox}>
-                <p className={css.label}>Add this key to your authenticator app</p>
-                <code className={css.secretCode}>{setupChallenge.totpSecret}</code>
-                <p className={css.hint}>Copy this key into your phone&apos;s authenticator app (6 digits, 30-second rotation), then enter the current code below.</p>
+                <p className={css.label}>Scan with your authenticator app</p>
+                {(() => {
+                  try {
+                    const qr = renderQrSvgDataUri(setupChallenge.otpauthUri)
+                    return (
+                      <div style={{ display: 'flex', justifyContent: 'center', margin: '10px 0' }}>
+                        <svg
+                          role="img"
+                          aria-label="Authenticator QR code"
+                          viewBox={qr.viewBox}
+                          width={180}
+                          height={180}
+                          style={{ background: '#FFFFFF', borderRadius: 10, border: '1px solid #DCE5F2', padding: 4 }}
+                        >
+                          <rect width={qr.size} height={qr.size} fill="#FFFFFF" />
+                          <path d={qr.path} fill="#111827" />
+                        </svg>
+                      </div>
+                    )
+                  } catch {
+                    return null
+                  }
+                })()}
+                <p className={css.label}>Or enter this manual key (no spaces)</p>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <code className={css.secretCode}>{setupChallenge.totpSecret.replace(/\s+/g, '')}</code>
+                  <button
+                    type="button"
+                    className={css.linkButton}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(setupChallenge.totpSecret.replace(/\s+/g, ''))
+                    }}
+                  >
+                    Copy key
+                  </button>
+                </div>
+                <p className={css.hint}>Scan the QR code or paste the key into your authenticator app (6 digits, 30-second rotation), then enter the current code below.</p>
               </div>
               <label className={css.field}>
                 <span className={css.label}>6-digit authenticator code</span>

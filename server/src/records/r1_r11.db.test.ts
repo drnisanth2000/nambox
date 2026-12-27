@@ -1,0 +1,173 @@
+// PR 1 (R1–R11) real Postgres 17 HTTP integration test:
+// Exercises slim-query (inbox_only, q search, case-insensitive workspace/tag, total_count, snippet),
+// POST /api/v1/actions/:id/cancel (pending & approved-queued), calm /mail/sync, /settings/taxonomy,
+// and hash-chained audit verification.
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
+import { verifyAuditChain } from '../db/audit.js';
+import { uuidv7 } from '../db/canonical.js';
+import { createRecord } from '../db/records.js';
+import { createTenant, withTenant } from '../db/tenant.js';
+import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
+import { Keyring } from '../secrets/keyring.js';
+import { SecretStore } from '../secrets/store.js';
+import { SettingsConfigService } from '../setup/SettingsConfigService.js';
+import { ServerApi } from './ServerApi.js';
+import { fixedClock } from '../../../web/src/api/clock.js';
+
+function postJson(path: string, body: unknown, extraHeaders: Record<string, string> = {}): Request {
+  return new Request(`http://localhost${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'sec-fetch-site': 'same-origin',
+      ...extraHeaders,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
+  let db: TestDatabase;
+  let tenantId: string;
+
+  beforeAll(async () => {
+    db = await startTestDatabase();
+    const migrateSql = db.as('nambox_migrate');
+    tenantId = uuidv7();
+    await createTenant(migrateSql, tenantId, 'Synthetic R1-R11 Tenant');
+  }, 60_000);
+
+  afterAll(async () => {
+    if (db) await db.stop();
+  });
+
+  it('supports slim-query inbox_only/q/total_count/snippet, cancelAction, calm /mail/sync, and /settings/taxonomy with valid audit chain', async () => {
+    const appSql = db.as('nambox_app');
+    const clock = fixedClock('2026-12-27T10:00:00Z');
+    const records = new ServerApi({ sql: appSql, tenantId, clock });
+    const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    const secrets = new SecretStore(appSql, keyring);
+    const settingsConfig = new SettingsConfigService({ secrets, tenantId });
+    const app = createApp({ records, settingsConfig, tenantId });
+
+    // Seed 2 synthetic emails directly into Postgres (one Clinic with Ref 4000, one Personal)
+    const mail1Id = uuidv7();
+    const mail2Id = uuidv7();
+    await withTenant(appSql, tenantId, async (tx) => {
+      await createRecord(tx, tenantId, {
+        recordId: mail1Id,
+        kind: 'mail',
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Monthly Equipment Invoice — Ref 4000',
+            sender: 'billing@vendor.example.test',
+            workspace: 'Clinic',
+            tags: ['Invoices', 'money'],
+          },
+          body: 'Synthetic equipment invoice body for Ref 4000.',
+          attachments: [],
+          trashed: false,
+        },
+      });
+      await createRecord(tx, tenantId, {
+        recordId: mail2Id,
+        kind: 'mail',
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Personal Renewal — Ref 4001',
+            sender: 'renewals@club.example.test',
+            workspaces: ['Personal'],
+            tags: ['subscription'],
+          },
+          body: 'Synthetic personal renewal body.',
+          attachments: [],
+          trashed: false,
+        },
+      });
+    });
+
+    // R1 & R4: slim-query returns total_count, snippet, and case-insensitive workspace/tag matches
+    const wsRes = await app.request(postJson('/api/v1/records/slim-query', { workspace: 'clinic', limit: 10 }));
+    expect(wsRes.status).toBe(200);
+    const wsPage = (await wsRes.json()) as { items: Array<{ id: string; snippet?: string }>; total_count: number };
+    expect(wsPage.total_count).toBe(1);
+    expect(wsPage.items[0]?.id).toBe(mail1Id);
+    expect(wsPage.items[0]?.snippet).toContain('Ref 4000');
+
+    // R5: server-side q search finds Ref 4000
+    const qRes = await app.request(postJson('/api/v1/records/slim-query', { q: 'Ref 4000', limit: 10 }));
+    expect(qRes.status).toBe(200);
+    const qPage = (await qRes.json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(qPage.total_count).toBe(1);
+    expect(qPage.items[0]?.id).toBe(mail1Id);
+
+    // R2 & R6: approve mail.archive removes mail1Id from inbox_only & bootstrap count;
+    // then cancelAction restores it cleanly without Kill Switch!
+    const createdAction = await records.createActionProposal(
+      'mail.archive',
+      { mail_id: mail1Id },
+      'Archive Ref 4000',
+      mail1Id,
+      'r1-r11-create-archive-1',
+    );
+    await records.approveAction(createdAction.id, createdAction.action_hash, 'r1-r11-approve-archive-1');
+
+    const inboxAfterArchive = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { kinds: ['mail'], inbox_only: true, limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(inboxAfterArchive.total_count).toBe(1);
+    expect(inboxAfterArchive.items.some((r) => r.id === mail1Id)).toBe(false);
+
+    const cancelRes = await app.request(
+      postJson(`/api/v1/actions/${createdAction.id}/cancel`, { note: 'Keep in inbox' }, {
+        'Idempotency-Key': 'r1-r11-cancel-archive-1',
+      }),
+    );
+    expect(cancelRes.status).toBe(200);
+    const cancelled = (await cancelRes.json()) as { state: string; outcome: string; receipt: { cancelled_by_owner?: boolean; reason?: string } };
+    expect(cancelled.state).toBe('approved');
+    expect(cancelled.outcome).toBe('failed');
+    expect(cancelled.receipt?.cancelled_by_owner).toBe(true);
+    expect(cancelled.receipt?.reason).toBe('Keep in inbox');
+
+    const inboxAfterCancel = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { kinds: ['mail'], inbox_only: true, limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(inboxAfterCancel.total_count).toBe(2);
+
+    // R7: /mail/sync when unconfigured returns calm 200 { ok: false, configured: false }
+    const syncRes = await app.request(postJson('/api/v1/mail/sync', {}));
+    expect(syncRes.status).toBe(200);
+    const syncBody = (await syncRes.json()) as { ok: boolean; configured: boolean; message: string };
+    expect(syncBody.ok).toBe(false);
+    expect(syncBody.configured).toBe(false);
+    expect(syncBody.message).toContain('Gmail');
+
+    // R9: /settings/taxonomy persists workspaces, tags, and nb_labels
+    const taxSaveRes = await app.request(postJson('/api/v1/settings/taxonomy', {
+      workspaces: [{ id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false }],
+      tags: [{ id: 'tag-inv', name: 'Invoices', color: '#FDEFD0', archived: false }],
+      nb_labels: [{ id: 'lbl-reply', name: 'Needs reply', color: '#DFF3E9', archived: false }],
+    }));
+    expect(taxSaveRes.status).toBe(200);
+    const taxGet = (await (await app.request('/api/v1/settings/taxonomy')).json()) as {
+      workspaces: Array<{ name: string }>;
+      tags: Array<{ name: string }>;
+    };
+    expect(taxGet.workspaces.map((w) => w.name)).toEqual(['Clinic']);
+    expect(taxGet.tags.map((t) => t.name)).toEqual(['Invoices']);
+
+    // Verify hash-chained audit integrity on real Postgres 17
+    const verifySql = db.as('nambox_verify');
+    const chain = await withTenant(verifySql, tenantId, (tx) => verifyAuditChain(tx));
+    expect(chain.ok).toBe(true);
+  }, 30_000);
+});

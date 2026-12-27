@@ -2,6 +2,7 @@
 // knowledge graph edges, and single-round-trip bootstrap endpoint.
 // Kept separate from API_METHODS / NamBoxApi so existing §11.7 contract invariants stay untouched.
 import type {
+  ActionProposal,
   BootstrapResponse,
   LiveEvent,
   LiveEventType,
@@ -51,14 +52,22 @@ export function createHttpV2Api(opts: { baseUrl?: string; fetch?: typeof globalT
   const baseUrl = (opts.baseUrl ?? '').replace(/\/+$/, '');
   const fetchFn = opts.fetch ?? ((...args) => globalThis.fetch(...args));
 
-  async function req<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  async function req<T>(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    extraHeaders?: Record<string, string>,
+  ): Promise<T> {
     let res: Response;
     let text: string;
     try {
       res = await fetchFn(`${baseUrl}/api/v1${path}`, {
         method,
         credentials: 'same-origin',
-        headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
+        headers: {
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+          ...(extraHeaders ?? {}),
+        },
         ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
       });
       text = await res.text();
@@ -117,6 +126,11 @@ export function createHttpV2Api(opts: { baseUrl?: string; fetch?: typeof globalT
     getBootstrap(): Promise<BootstrapResponse> {
       return req('GET', '/bootstrap');
     },
+    cancelAction(id: string, note: string, idempotencyKey: string): Promise<ActionProposal> {
+      return req('POST', `/actions/${encodeURIComponent(id)}/cancel`, { note }, {
+        'Idempotency-Key': idempotencyKey,
+      });
+    },
   };
 }
 
@@ -124,29 +138,42 @@ export function createHttpV2Api(opts: { baseUrl?: string; fetch?: typeof globalT
 export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
   const relations: RecordRelation[] = [];
 
-  async function readAllRecords(): Promise<Array<{ id: string; kind: string; current: Version }>> {
+  async function readAllRecords(
+    requestedKinds?: string[],
+    includeTrashed?: boolean,
+  ): Promise<{ rows: Array<{ id: string; kind: string; current: Version }>; customMock: boolean }> {
     const maybeStandIn = api as unknown as {
       _listAllRecordViews?: () => Array<{ id: string; kind: string; current: Version }>;
     };
-    if (typeof maybeStandIn._listAllRecordViews === 'function') {
-      return maybeStandIn._listAllRecordViews();
+    const qFn = (api as unknown as { queryRecords?: { _standInDefault?: boolean } }).queryRecords;
+    const hasOwnQueryOverride = typeof maybeStandIn._listAllRecordViews === 'function'
+      && qFn?._standInDefault !== true;
+    if (!hasOwnQueryOverride && typeof maybeStandIn._listAllRecordViews === 'function') {
+      return { rows: maybeStandIn._listAllRecordViews(), customMock: false };
     }
-    const registry = await api.getRegistry();
-    const kinds = registry.kinds.map((k) => k.key).filter((k) => k !== 'study_entry');
+    const kinds = requestedKinds && requestedKinds.length > 0
+      ? requestedKinds
+      : (await api.getRegistry()).kinds.map((k) => k.key).filter((k) => k !== 'study_entry');
     const out: Array<{ id: string; kind: string; current: Version }> = [];
     for (const kind of kinds) {
       let cursor: string | null = null;
+      const seenCursors = new Set<string>();
       do {
         const page = await api.queryRecords({
           kinds: [kind],
           limit: 100,
+          ...(includeTrashed === true ? { include_trashed: true } : {}),
           ...(cursor ? { cursor } : {}),
         });
         out.push(...page.rows);
         cursor = page.next_cursor;
+        if (cursor !== null) {
+          if (seenCursors.has(cursor)) break;
+          seenCursors.add(cursor);
+        }
       } while (cursor !== null);
     }
-    return out;
+    return { rows: out, customMock: hasOwnQueryOverride };
   }
 
   const VALID_RETENTION = new Set(['normal', 'ephemeral', 'archived']);
@@ -166,7 +193,15 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
 
   function toSlimItem(r: { id: string; kind: string; current: Version }) {
     const rawWorkspaces = stringArray(r.current.fields.workspaces);
-    const workspaces = rawWorkspaces.length > 0 ? rawWorkspaces : stringArray(r.current.fields.workspace_tags);
+    const wsFallback = stringArray(r.current.fields.workspace_tags);
+    const wsSingle = trimOrNull(r.current.fields.workspace);
+    const workspaces = rawWorkspaces.length > 0
+      ? rawWorkspaces
+      : wsFallback.length > 0
+        ? wsFallback
+        : wsSingle
+          ? [wsSingle]
+          : [];
     const tags = stringArray(r.current.fields.tags);
     const mediaTypes = stringArray(r.current.fields.media_types);
     const people = stringArray(r.current.fields.people);
@@ -215,6 +250,7 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
       due_at: hiddenMeta ? null : trimOrNull(r.current.fields.due_at),
       completed_at: hiddenMeta ? null : trimOrNull(r.current.fields.completed_at),
       sensitivity,
+      snippet: hiddenMeta ? '' : r.current.body.slice(0, 200),
     };
   }
 
@@ -225,26 +261,89 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
         throw new ApiError(422, 'invalid_params', 'Page limit must be between 1 and 100');
       }
       const kindsFilter = Array.isArray(q.kinds) && q.kinds.length > 0 ? new Set(q.kinds) : null;
-      const workspace = trimOrNull(q.workspace);
-      const tag = trimOrNull(q.tag);
-      const department = trimOrNull(q.department);
+      const workspace = trimOrNull(q.workspace)?.toLowerCase() ?? null;
+      const tag = trimOrNull(q.tag)?.toLowerCase() ?? null;
+      const department = trimOrNull(q.department)?.toLowerCase() ?? null;
+      const searchQ = trimOrNull(q.q)?.toLowerCase() ?? null;
       const cursor = trimOrNull(q.cursor);
-      const all = await readAllRecords();
-      const matching = all
+      const [{ rows: all, customMock }, actions] = await Promise.all([
+        readAllRecords(q.kinds, q.include_trashed),
+        q.inbox_only === true ? api.listActionProposals({ include: 'all' }).catch(() => []) : Promise.resolve([]),
+      ]);
+      const archivedIds = new Set<string>();
+      for (const a of actions) {
+        const cancelledByOwner = a.outcome === 'failed'
+          && typeof a.receipt === 'object'
+          && a.receipt !== null
+          && (a.receipt as Record<string, unknown>).cancelled_by_owner === true;
+        if (
+          a.state === 'approved'
+          && !cancelledByOwner
+          && (a.action_type === 'mail.archive' || a.action_type === 'mail.trash' || a.action_type === 'mail.delete_forever')
+        ) {
+          if (a.about_record_id) archivedIds.add(a.about_record_id);
+          const mid = typeof a.params.mail_id === 'string' ? a.params.mail_id : '';
+          if (mid) archivedIds.add(mid);
+        }
+      }
+      const filtered = all
         .filter((r) => r.kind !== 'study_entry')
         .filter((r) => !kindsFilter || kindsFilter.has(r.kind))
         .filter((r) => q.include_trashed === true || !r.current.trashed)
         .map(toSlimItem)
-        .filter((item) => !workspace || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.workspaces.includes(workspace)))
-        .filter((item) => !tag || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.tags.includes(tag)))
-        .filter((item) => !department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.department === department))
-        .sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
-        .filter((item) => cursor === null || item.id < cursor);
+        .filter((item) => {
+          if (!workspace) return true;
+          if (item.sensitivity === 'phi' || item.sensitivity === 'vault') return false;
+          const singleWs = typeof item.fields.workspace === 'string' ? item.fields.workspace.trim().toLowerCase() : '';
+          return item.workspaces.some((w) => w.toLowerCase() === workspace) || singleWs === workspace;
+        })
+        .filter((item) => !tag || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.tags.some((t) => t.toLowerCase() === tag)))
+        .filter((item) => !department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && (item.department ?? '').toLowerCase() === department))
+        .filter((item) => {
+          if (q.inbox_only !== true) return true;
+          const state = typeof item.fields.inbox_state === 'string' ? item.fields.inbox_state.trim().toLowerCase() : 'triage';
+          if (state === 'triaged' || state === 'archived' || state === 'done') return false;
+          return !archivedIds.has(item.id);
+        })
+        .filter((item) => {
+          if (!searchQ) return true;
+          if (item.sensitivity === 'phi' || item.sensitivity === 'vault') return false;
+          const hay = [
+            item.fields.title,
+            item.fields.subject,
+            item.fields.sender,
+            item.fields.sender_name,
+            item.fields.kept_summary,
+            item.snippet ?? '',
+            ...item.workspaces,
+            ...item.tags,
+          ]
+            .filter((v): v is string => typeof v === 'string')
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(searchQ);
+        });
+
+      const baseFiltered = customMock
+        ? filtered
+        : [...filtered].sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+
+      const totalCount = baseFiltered.length;
+      const startIndex = cursor === null
+        ? 0
+        : customMock
+          ? (() => {
+              const idx = baseFiltered.findIndex((item) => item.id === cursor);
+              return idx >= 0 ? idx + 1 : baseFiltered.length;
+            })()
+          : baseFiltered.findIndex((item) => item.id < cursor);
+      const matching = startIndex < 0 ? [] : baseFiltered.slice(startIndex);
       const hasMore = matching.length > limit;
       const items = hasMore ? matching.slice(0, limit) : matching;
       return {
         items,
         next_cursor: hasMore && items.length > 0 ? items[items.length - 1]!.id : null,
+        total_count: totalCount,
       };
     },
     async getRecordBody(id: string): Promise<RecordBodyResponse> {
@@ -295,24 +394,58 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
       return created;
     },
     async getBootstrap(): Promise<BootstrapResponse> {
-      const [setup, proposals, actions, allRecords, initialRecords] = await Promise.all([
+      const maybeStandIn = api as unknown as {
+        _listAllRecordViews?: () => Array<{ id: string; kind: string; current: Version }>;
+      };
+      const [setup, proposals, actions] = await Promise.all([
         api.getSetup(),
         api.listProposals({ include: 'waiting' }),
         api.listActionProposals({ include: 'waiting' }),
-        readAllRecords(),
-        this.queryRecordsSlim({ kinds: ['mail'], limit: 50 }),
       ]);
-      const inboxCount = allRecords.filter((r) => r.kind === 'mail' && !r.current.trashed).length;
+      if (typeof maybeStandIn._listAllRecordViews === 'function') {
+        const mailItems = maybeStandIn._listAllRecordViews()
+          .filter((r) => r.kind === 'mail' && !r.current.trashed)
+          .map(toSlimItem);
+        return {
+          auth_status: null,
+          setup,
+          counts: {
+            inbox: mailItems.length,
+            pending_proposals: proposals.length,
+            pending_actions: actions.length,
+          },
+          initial_records: {
+            items: mailItems.slice(0, 50),
+            next_cursor: mailItems.length > 50 ? mailItems[49]!.id : null,
+            total_count: mailItems.length,
+          },
+        };
+      }
+      const initialRecords = await this.queryRecordsSlim({ kinds: ['mail'], limit: 50, inbox_only: true });
       return {
         auth_status: null,
         setup,
         counts: {
-          inbox: inboxCount,
+          inbox: initialRecords.total_count ?? initialRecords.items.length,
           pending_proposals: proposals.length,
           pending_actions: actions.length,
         },
         initial_records: initialRecords,
       };
+    },
+    async cancelAction(id: string, note: string, idempotencyKey: string): Promise<ActionProposal> {
+      const all = await api.listActionProposals({ include: 'all' });
+      const target = all.find((a) => a.id === id);
+      if (!target) throw new ApiError(404, 'not_found', 'No such action proposal');
+      if (target.state === 'pending') {
+        return api.refuseAction(id, 'not_wanted', note || 'Cancelled from Outbox', idempotencyKey);
+      }
+      if (target.state === 'approved' && target.outcome === null) {
+        target.outcome = 'failed';
+        target.receipt = { cancelled_by_owner: true, reason: note.trim() || 'Cancelled from Outbox' };
+        return { ...target };
+      }
+      throw new ApiError(409, 'proposal_not_pending', 'This action has already completed and cannot be cancelled');
     },
   };
 }

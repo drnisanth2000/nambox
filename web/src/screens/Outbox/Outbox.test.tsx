@@ -667,9 +667,9 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(sendCard.textContent).toContain('accounts@vendor.example')
     expect(sendCard.textContent).not.toContain('mail.new')
 
-    // Major #1: Queued row renders honest Kill Switch/Undo guidance + Edit Linked Note (NO Cancel calling refuseAction)
-    expect(within(trashCard).queryByTestId('outbox-cancel-queued-q-trash-1')).toBeNull()
-    expect(within(trashCard).getByTestId('outbox-queued-guidance-q-trash-1').textContent).toContain('Kill Switch')
+    // R6: Queued row renders per-item Cancel / Delete + Edit Linked Note (never telling users to flip global Kill Switch)
+    expect(within(trashCard).getByTestId('outbox-cancel-queued-q-trash-1').textContent).toContain('Cancel / Delete')
+    expect(within(trashCard).queryByText(/Kill Switch/i)).toBeNull()
     fireEvent.click(within(trashCard).getByTestId('outbox-edit-note-q-trash-1'))
     expect(await within(trashCard).findByTestId('outbox-drawer-q-trash-1')).toBeTruthy()
     expect(within(trashCard).getByRole('textbox', { name: 'Edit kept summary' })).toBeTruthy()
@@ -750,8 +750,8 @@ describe('Outbox (GB9 Action History Ledger)', () => {
     expect(within(queuedCard).getByTestId('outbox-queued-summary-q-dispatched-1').textContent).toContain(
       'Will archive "Monthly Statement"',
     )
-    expect(within(queuedCard).getByTestId('outbox-queued-guidance-q-dispatched-1').textContent).toContain(
-      'Approved and queued for execution',
+    expect(within(queuedCard).getByTestId('outbox-cancel-queued-q-dispatched-1').textContent).toContain(
+      'Cancel / Delete',
     )
     for (const btn of within(queuedCard).getAllByRole('button')) {
       fireEvent.click(btn)

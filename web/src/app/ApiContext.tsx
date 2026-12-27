@@ -1,12 +1,16 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { API_METHODS, WRITE_METHODS, type NamBoxApi } from '../api/contract'
-import { subscribeLiveEvents } from '../api/v2'
+import { API_METHODS, WRITE_METHODS, type NamBoxApi, type V2ExtendedApi } from '../api/contract'
+import { HttpApi } from '../api/http/HttpApi'
+import { createHttpV2Api, createStandInV2Api, subscribeLiveEvents } from '../api/v2'
 import { SwrCache } from './cache/swrCache'
 
 interface ApiContextValue {
   api: NamBoxApi
-  /** Counts successful writes through `api`. Reads that depend on it load again after any write. */
+  v2Api: V2ExtendedApi
+  /** Counts successful writes through `api` or `v2Api`. Reads that depend on it load again after any write. */
   writes: number
+  /** Manually bump write counter & mark SWR stale after V2/Settings mutations. */
+  notifyWrite: () => void
   /** Bounded SWR RAM cache wiped deterministically on logout/401/revoke/record.erase (V2-25). */
   cache: SwrCache
   /** Internal demand counter toggled by authenticated AppFrame via useLiveEventsSync. */
@@ -48,6 +52,11 @@ export function ApiProvider({
     setDemandCount((n) => Math.max(0, n + delta))
   }, [])
 
+  const notifyWrite = useCallback(() => {
+    cache.markStale()
+    setWrites((n) => n + 1)
+  }, [cache])
+
   useEffect(() => {
     const detach = cache.attachWipeListeners()
     return () => {
@@ -87,9 +96,13 @@ export function ApiProvider({
       }),
     [api, cache],
   )
+  const v2Api = useMemo<V2ExtendedApi>(
+    () => (api instanceof HttpApi ? createHttpV2Api() : createStandInV2Api(api)),
+    [api],
+  )
   const value = useMemo(
-    () => ({ api: wrapped, writes, cache, setLiveEventsDemand }),
-    [wrapped, writes, cache, setLiveEventsDemand],
+    () => ({ api: wrapped, v2Api, writes, notifyWrite, cache, setLiveEventsDemand }),
+    [wrapped, v2Api, writes, notifyWrite, cache, setLiveEventsDemand],
   )
   return <ApiContext.Provider value={value}>{children}</ApiContext.Provider>
 }
@@ -102,6 +115,14 @@ function useApiContext(): ApiContextValue {
 
 export function useApi(): NamBoxApi {
   return useApiContext().api
+}
+
+export function useV2Api(): V2ExtendedApi {
+  return useApiContext().v2Api
+}
+
+export function useNotifyWrite(): () => void {
+  return useApiContext().notifyWrite
 }
 
 /** How many writes have succeeded through the provider's api so far. */

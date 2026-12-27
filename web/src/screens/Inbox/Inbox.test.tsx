@@ -932,13 +932,14 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     expect((screen.getByTestId('inbox-page-next') as HTMLButtonElement).disabled).toBe(false)
 
     fireEvent.click(screen.getByTestId('inbox-page-next'))
+    expect(await screen.findByText('Synthetic Mail #101')).toBeTruthy()
     expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('101–125 of 125')
-    expect(screen.getByText('Synthetic Mail #101')).toBeTruthy()
     expect(screen.queryByText('Synthetic Mail #1')).toBeNull()
     expect((screen.getByTestId('inbox-page-next') as HTMLButtonElement).disabled).toBe(true)
 
     // Switching workspace view resets pagination to page 1
     view('Company')
+    expect(await screen.findByText('Synthetic Mail #1')).toBeTruthy()
     expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('1–10 of 10')
   })
 

@@ -27,7 +27,7 @@ import {
   type OutboxViewResponse,
   type ViewsApi,
 } from '../../api/views'
-import { useApi, useSwrCache, useWriteCount } from '../../app/ApiContext'
+import { useApi, useNotifyWrite, useSwrCache, useV2Api, useWriteCount } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import { ActionParams, facetLabel, formatValue, itemTitle, kindLabel } from '../Approvals/Approvals'
 import {
@@ -466,7 +466,7 @@ function resolveLinkedRecordId(action: OutboxLedgerItem): string | null {
 }
 
 export function Outbox({
-  initialTab = 'done',
+  initialTab,
   viewsApi: viewsApiProp,
   useHttpViews = false,
   refreshTick = 0,
@@ -480,7 +480,8 @@ export function Outbox({
     [api, useHttpViews, viewsApiProp],
   )
 
-  const [activeTab, setActiveTab] = useState<OutboxTab>(initialTab)
+  const [activeTab, setActiveTab] = useState<OutboxTab>(initialTab ?? 'done')
+  const userPickedTabRef = useRef<boolean>(Boolean(initialTab))
   const [doneFilter, setDoneFilter] = useState<DoneSubFilter>('all')
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
   const [erasedTick, setErasedTick] = useState(0)
@@ -490,6 +491,14 @@ export function Outbox({
   const [ledgerError, setLedgerError] = useState<string | null>(null)
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
+
+  // R6: Default to Running / Queue when active queued items exist and no explicit tab was requested.
+  useEffect(() => {
+    if (!userPickedTabRef.current && !initialTab && ledger && ledger.counts.queue > 0 && activeTab !== 'queue') {
+      userPickedTabRef.current = true
+      setActiveTab('queue')
+    }
+  }, [activeTab, initialTab, ledger])
 
   const [pendingProposals, setPendingProposals] = useState<Proposal[]>([])
   const [proposalsError, setProposalsError] = useState<string | null>(null)
@@ -562,7 +571,10 @@ export function Outbox({
   }, [api, referencedMailKey, refreshTick, writes, erasedTick])
 
   useEffect(() => {
-    setActiveTab(initialTab)
+    if (initialTab) {
+      userPickedTabRef.current = true
+      setActiveTab(initialTab)
+    }
   }, [initialTab])
 
   // #19 (CWE-459): Immediately clear mounted React state on record erasure or session invalidation.
@@ -1357,6 +1369,37 @@ function OutboxRowCard({
     }
   }
 
+  const v2Api = useV2Api()
+  const notifyWrite = useNotifyWrite()
+  const handleCancelQueuedAction = async () => {
+    setBusy(true)
+    setRowError(null)
+    setRowNotice(null)
+    try {
+      if (typeof v2Api.cancelAction === 'function') {
+        await v2Api.cancelAction(
+          action.id,
+          'Cancelled from Outbox',
+          createIntentIdempotencyKey(`outbox-cancel-action-${action.id}`),
+        )
+        notifyWrite()
+      } else {
+        await api.refuseAction(
+          action.id,
+          'not_wanted',
+          'Cancelled from Outbox',
+          createIntentIdempotencyKey(`outbox-cancel-action-${action.id}`),
+        )
+      }
+      setRowNotice('Cancelled and removed from queue.')
+      await onMutated()
+    } catch (err) {
+      setRowError(err instanceof Error ? err.message : 'Could not cancel queued action.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const resetRevisionIfNotCreated = () => {
     if (revisionStateRef.current && !revisionStateRef.current.createdId) {
       revisionStateRef.current = null
@@ -1712,9 +1755,15 @@ function OutboxRowCard({
 
         {status.kind === 'queued' ? (
           <div className={css.headActions} data-testid={`outbox-queue-actions-${action.id}`}>
-            <p className={css.footerNote} data-testid={`outbox-queued-guidance-${action.id}`}>
-              Approved and queued for execution. Turn on the Kill Switch in Settings to pause remaining actions, or use Undo after completion.
-            </p>
+            <button
+              type="button"
+              className={css.btn}
+              disabled={busy}
+              data-testid={`outbox-cancel-queued-${action.id}`}
+              onClick={() => void handleCancelQueuedAction()}
+            >
+              {busy ? 'Cancelling…' : 'Cancel / Delete'}
+            </button>
             {action.linked_record?.can_edit ? (
               <button
                 type="button"

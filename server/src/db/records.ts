@@ -299,7 +299,14 @@ export function extractCanonicalMetadata(content: VersionContent): CanonicalMeta
 
   const wsPrimary = asStringArray(f.workspaces);
   const wsFallback = asStringArray(f.workspace_tags);
-  const workspaces = wsPrimary.length > 0 ? wsPrimary : wsFallback;
+  const wsSingle = asString(f.workspace);
+  const workspaces = wsPrimary.length > 0
+    ? wsPrimary
+    : wsFallback.length > 0
+      ? wsFallback
+      : wsSingle
+        ? [wsSingle]
+        : [];
 
   return {
     occurredAt: asTimestamp(f.occurred_at) ?? asTimestamp(f.received_at),

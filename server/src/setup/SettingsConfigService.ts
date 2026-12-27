@@ -11,10 +11,24 @@ export const SEND_AS_SECRET_KEY = 'send_as_identities';
 export const AI_PROVIDER_CONFIG_SECRET_KEY = 'ai_provider_config';
 export const AI_PROVIDER_API_KEY_SECRET_KEY = 'ai_provider_api_key';
 export const OPENROUTER_API_KEY_SECRET_KEY = 'openrouter_api_key';
+export const TAXONOMY_CONFIG_SECRET_KEY = 'taxonomy_config';
 
 export const OPENROUTER_DEFAULT_BASE_URL = 'https://openrouter.ai/api/v1';
 
 export type AiProviderPreset = 'openrouter' | 'openai_compatible';
+
+export interface TaxonomyItem {
+  id: string;
+  name: string;
+  color: string;
+  archived: boolean;
+}
+
+export interface TaxonomyConfig {
+  workspaces: TaxonomyItem[];
+  tags: TaxonomyItem[];
+  nb_labels: TaxonomyItem[];
+}
 
 export interface AiProviderConfigPublic {
   preset: AiProviderPreset;
@@ -508,4 +522,113 @@ export class SettingsConfigService {
       };
     }
   }
+
+  async getTaxonomyConfig(): Promise<TaxonomyConfig> {
+    const raw = await this.secrets.get(this.tenantId, TAXONOMY_CONFIG_SECRET_KEY);
+    if (!raw) return cloneDefaultTaxonomy();
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return validateTaxonomyConfig(parsed);
+    } catch {
+      return cloneDefaultTaxonomy();
+    }
+  }
+
+  async saveTaxonomyConfig(raw: unknown): Promise<TaxonomyConfig> {
+    const config = validateTaxonomyConfig(raw);
+    await this.secrets.put(
+      this.tenantId,
+      TAXONOMY_CONFIG_SECRET_KEY,
+      JSON.stringify(config),
+      this.ownerActor,
+    );
+    return config;
+  }
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const MAX_TAXONOMY_ITEMS = 60;
+
+const DEFAULT_TAXONOMY: TaxonomyConfig = {
+  workspaces: [
+    { id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false },
+    { id: 'ws-personal', name: 'Personal', color: '#DFF3E9', archived: false },
+    { id: 'ws-home-bills', name: 'Home & Bills', color: '#FDEFD0', archived: false },
+    { id: 'ws-education', name: 'Education', color: '#EDE6FB', archived: false },
+  ],
+  tags: [
+    { id: 'tag-invoices', name: 'Invoices', color: '#FDEFD0', archived: false },
+    { id: 'tag-tax', name: 'Tax', color: '#FAE7E7', archived: false },
+    { id: 'tag-finance', name: 'Finance', color: '#DFF3E9', archived: false },
+    { id: 'tag-credentials', name: 'Credentials', color: '#EDE6FB', archived: false },
+  ],
+  nb_labels: [
+    { id: 'lbl-needs-reply', name: 'Needs reply', color: '#E8F0FE', archived: false },
+    { id: 'lbl-waiting', name: 'Waiting on', color: '#FDEFD0', archived: false },
+    { id: 'lbl-filed', name: 'Filed', color: '#DFF3E9', archived: false },
+  ],
+};
+
+function cloneDefaultTaxonomy(): TaxonomyConfig {
+  return {
+    workspaces: DEFAULT_TAXONOMY.workspaces.map((w) => ({ ...w })),
+    tags: DEFAULT_TAXONOMY.tags.map((t) => ({ ...t })),
+    nb_labels: DEFAULT_TAXONOMY.nb_labels.map((l) => ({ ...l })),
+  };
+}
+
+function validateTaxonomyList(raw: unknown, fieldName: string): TaxonomyItem[] {
+  if (!Array.isArray(raw)) {
+    throw new ApiError(422, 'invalid_params', `${fieldName} must be an array`);
+  }
+  if (raw.length > MAX_TAXONOMY_ITEMS) {
+    throw new ApiError(422, 'invalid_params', `At most ${MAX_TAXONOMY_ITEMS} items are allowed in ${fieldName}`);
+  }
+  const out: TaxonomyItem[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ApiError(422, 'invalid_params', `Each item in ${fieldName} must be an object`);
+    }
+    const obj = entry as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!name || name.length > 50 || CONTROL_RE.test(name)) {
+      throw new ApiError(422, 'invalid_params', `Each item in ${fieldName} needs a name (1-50 chars)`);
+    }
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const rawId = typeof obj.id === 'string' && obj.id.trim() && !CONTROL_RE.test(obj.id)
+      ? obj.id.trim().slice(0, 64)
+      : `${fieldName}-${key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || String(i + 1)}`;
+    const color = typeof obj.color === 'string' && HEX_COLOR_RE.test(obj.color.trim())
+      ? obj.color.trim().toUpperCase()
+      : '#E8F0FE';
+    out.push({
+      id: rawId,
+      name,
+      color,
+      archived: obj.archived === true,
+    });
+  }
+  return out;
+}
+
+export function validateTaxonomyConfig(raw: unknown): TaxonomyConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new ApiError(422, 'invalid_params', 'Taxonomy configuration must be an object');
+  }
+  const obj = raw as Record<string, unknown>;
+  return {
+    workspaces: obj.workspaces === undefined
+      ? DEFAULT_TAXONOMY.workspaces.map((w) => ({ ...w }))
+      : validateTaxonomyList(obj.workspaces, 'workspaces'),
+    tags: obj.tags === undefined
+      ? DEFAULT_TAXONOMY.tags.map((t) => ({ ...t }))
+      : validateTaxonomyList(obj.tags, 'tags'),
+    nb_labels: obj.nb_labels === undefined
+      ? DEFAULT_TAXONOMY.nb_labels.map((l) => ({ ...l }))
+      : validateTaxonomyList(obj.nb_labels, 'nb_labels'),
+  };
 }

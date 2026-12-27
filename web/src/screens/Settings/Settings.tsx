@@ -18,6 +18,7 @@ import { FilingStatusCard } from './FilingStatusCard'
 import { PillColorsCard } from './PillColorsCard'
 import { SendAsCard } from './SendAsCard'
 import { ShortcutCard } from './ShortcutCard'
+import { TaxonomyCard } from './TaxonomyCard'
 import css from './Settings.module.css'
 
 export interface SettingsProps {
@@ -233,7 +234,7 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
   const currentAccent = ACCENTS.find((a) => a.key === activePrefs.accent) ?? ACCENTS[0]!
   const workspaceNames = setup.data?.workspaces.map((w) => w.name).filter((n) => n.trim().length > 0)
-  const hasActiveMacDevice = devices.data?.some((d) => d.revoked_at === null) ?? false
+  const hasActiveMacDevice = devices.data?.some((d) => d.device_kind === 'helper' && d.revoked_at === null) ?? false
 
   return (
     <div>
@@ -524,6 +525,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
         <div className={css.column}>
           <FilingStatusCard hasActiveMacDevice={hasActiveMacDevice} />
+
+          <TaxonomyCard />
 
           <ShortcutCard />
 

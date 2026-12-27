@@ -48,7 +48,6 @@ import {
   type SimilarMailRef,
 } from '../../components/ProposalCenter'
 import { formatLocalTime } from '../../ui/formatTime'
-import { ScreenHeader } from '../../ui/ScreenHeader'
 import { proposalSource } from './describe'
 import { StudyPanel } from './StudyPanel'
 import css from './Inbox.module.css'
@@ -431,11 +430,15 @@ interface OwnerDecryptedContent {
 export interface InboxProps {
   activeTab?: GmailTabKey
   activeLabel?: string | null
+  availableLabels?: readonly string[]
+  onSelectTab?: (tab: GmailTabKey) => void
+  onSelectLabel?: (label: string | null) => void
+  hideWorkspaceChips?: boolean
 }
 
 const MIN_PANEL_WIDTH = 380
-const MAX_PANEL_WIDTH = 680
-const DEFAULT_PANEL_WIDTH = 440
+const MAX_PANEL_WIDTH = 760
+const DEFAULT_PANEL_WIDTH = 560
 const RIGHT_PANEL_WIDTH_KEY = 'nambox.ui.rightPanelWidth'
 const RIGHT_PANEL_COLLAPSED_KEY = 'nambox.ui.rightPanelCollapsed'
 
@@ -476,7 +479,13 @@ function checkCompactViewport(): boolean {
   return window.matchMedia('(max-width: 1023px)').matches
 }
 
-export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps = {}) {
+export function Inbox({
+  activeTab: propTab,
+  activeLabel: propLabel,
+  onSelectTab,
+  onSelectLabel,
+  hideWorkspaceChips = false,
+}: InboxProps = {}) {
   const api = useApi()
   const v2Api = useV2Api()
   const notifyWrite = useNotifyWrite()
@@ -494,9 +503,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const loadingBodiesRef = useRef<Set<string>>(new Set())
   const bodyEpochRef = useRef(0)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
+  const [sendAsAddresses, setSendAsAddresses] = useState<string[]>([])
   const [runningProposals, setRunningProposals] = useState(false)
 
-  // R24/R25: Load tenant custom Codebook terms on mount (epoch-guarded for V2-25 logout wipe).
+  // R24/R25: Load tenant custom Codebook terms & verified Send-As addresses on mount (epoch-guarded for V2-25 logout wipe).
   useEffect(() => {
     let active = true
     const epoch = bodyEpochRef.current
@@ -506,6 +516,21 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       })
       .catch(() => {
         // Stand-in / unauthenticated harnesses without /api/v1/codebook/custom-terms
+      })
+    void fetch('/api/v1/workflows/send-as', { method: 'GET', credentials: 'same-origin' })
+      .then(async (res) => {
+        if (!res.ok) return
+        const data = (await res.json()) as { identities?: Array<{ address?: string }> }
+        if (active && bodyEpochRef.current === epoch && Array.isArray(data.identities)) {
+          setSendAsAddresses(
+            data.identities
+              .map((i) => (typeof i?.address === 'string' ? i.address.trim() : ''))
+              .filter(Boolean),
+          )
+        }
+      })
+      .catch(() => {
+        // Stand-in / unauthenticated harnesses
       })
     return () => {
       active = false
@@ -520,6 +545,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       setLoadedBodies({})
       setLoadingBodyIds(new Set())
       setCustomCodebookTerms([])
+      setSendAsAddresses([])
     }
     const onErased = (ev: Event) => {
       bodyEpochRef.current += 1
@@ -1960,13 +1986,24 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [current, handleIgnoreAndBin, handleQuickArchive, readOnlyTab, selected, shown])
 
-  // Drag-resizable splitter handler with unmount cleanup & localStorage persistence (R12, V2-02)
-  function startSplitterDrag(startEvent: React.MouseEvent<HTMLDivElement>) {
+  // Drag-resizable splitter handler with mouse + pointer + keyboard support & localStorage persistence (R12, V2-02)
+  const adjustPanelWidth = useCallback((delta: number) => {
+    const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(panelWidthRef.current + delta)))
+    setPanelWidth(next)
+    panelWidthRef.current = next
+    try {
+      window.localStorage?.setItem(RIGHT_PANEL_WIDTH_KEY, String(next))
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  function startSplitterDrag(startEvent: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) {
     startEvent.preventDefault()
     splitterCleanupRef.current?.()
     const startX = startEvent.clientX
     const startWidth = panelWidthRef.current
-    function onMove(moveEvent: MouseEvent) {
+    function onMove(moveEvent: MouseEvent | PointerEvent) {
       const delta = startX - moveEvent.clientX
       const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(startWidth + delta)))
       setPanelWidth(next)
@@ -1975,6 +2012,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     function cleanupDrag() {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', cleanupDrag)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', cleanupDrag)
+      window.removeEventListener('pointercancel', cleanupDrag)
       try {
         window.localStorage?.setItem(RIGHT_PANEL_WIDTH_KEY, String(panelWidthRef.current))
       } catch {
@@ -1987,6 +2027,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     splitterCleanupRef.current = cleanupDrag
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', cleanupDrag)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', cleanupDrag)
+    window.addEventListener('pointercancel', cleanupDrag)
   }
 
   // CR #40 + Qodo #20: Strict single-workspace match for Apply to N similar.
@@ -2109,14 +2152,36 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return res.reply_text
   }
 
-  // R23/R25: On-demand 3-engine Proposal & Study runner (skips Patient/Classified)
+  // R23/R25: On-demand 3-engine Proposal & Study runner prioritizing currently selected + visible page-1 mail (skips Patient/Classified)
   async function handleRunProposalsNow(): Promise<void> {
     if (runningProposals) return
     setRunningProposals(true)
     setSyncError(null)
     try {
-      const res = await runProposalsNow({ limit: 10 })
-      mail.reload()
+      const isAlreadyScored = (rec: RecordView) => {
+        const f = rec.current.fields ?? {}
+        return Boolean(f.ai_suggestion && f.ml_suggestion && f.rule_suggestion)
+      }
+      const visibleMailIds: string[] = []
+      if (
+        current
+        && !isCaptureRecord(current)
+        && !isMailPatientClassified(current, patientOverrides)
+        && !isAlreadyScored(current)
+      ) {
+        visibleMailIds.push(current.id)
+      }
+      for (const m of pageItems) {
+        if (visibleMailIds.length >= 10) break
+        if (isCaptureRecord(m) || isMailPatientClassified(m, patientOverrides) || isAlreadyScored(m)) continue
+        if (!visibleMailIds.includes(m.id)) visibleMailIds.push(m.id)
+      }
+      const res = await runProposalsNow(
+        visibleMailIds.length > 0
+          ? { record_ids: visibleMailIds, limit: visibleMailIds.length }
+          : { limit: 10 },
+      )
+      await Promise.resolve(mail.reload())
       if (mountedRef.current) {
         const skippedText = res.skipped_phi > 0
           ? `; skipped ${res.skipped_phi} Patient / Classified`
@@ -2136,13 +2201,36 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
   }
 
-  return (
-    <div role="tabpanel" id="nambox-inbox-tabpanel" aria-labelledby={`nambox-mail-tab-${activeTab}`}>
-      <ScreenHeader
-        eyebrow="INBOX"
-        title="Inbox"
-      />
+  function switchMailTab(nextTab: GmailTabKey) {
+    if (onSelectTab) {
+      onSelectTab(nextTab)
+      return
+    }
+    const next = new URLSearchParams(search)
+    if (nextTab === 'primary') next.delete('tab')
+    else next.set('tab', nextTab)
+    const qs = next.toString()
+    navigate(qs ? `/inbox?${qs}` : '/inbox')
+  }
 
+  function clearActiveLabel() {
+    if (onSelectLabel) {
+      onSelectLabel(null)
+      return
+    }
+    const next = new URLSearchParams(search)
+    next.delete('label')
+    const qs = next.toString()
+    navigate(qs ? `/inbox?${qs}` : '/inbox')
+  }
+
+  return (
+    <div
+      className={css.inboxRoot}
+      role="tabpanel"
+      id="nambox-inbox-tabpanel"
+      aria-labelledby={`nambox-mail-tab-${activeTab}`}
+    >
       {syncNotice ? <p role="status" className={css.note} data-testid="inbox-action-status">{syncNotice}</p> : null}
       {syncError ? <p role="alert" className={css.error}>{syncError}</p> : null}
 
@@ -2201,220 +2289,324 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         </div>
       ) : null}
 
-      {!readOnlyTab ? (
-        <div className={css.triageBar} data-testid="inbox-triage-tabs">
-          <div className={css.triageTabs} role="tablist" aria-label="Inbox triage views">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={triageTab === 'needs_you'}
-              className={`${css.triageTab} ${triageTab === 'needs_you' ? css.triageTabActive : ''}`}
-              data-testid="triage-tab-needs-you"
-              onClick={() => {
-                setTriageTab('needs_you')
-                if (activeTab === 'promotions') {
-                  const next = new URLSearchParams(search)
-                  next.delete('tab')
-                  const qs = next.toString()
-                  navigate(qs ? `/inbox?${qs}` : '/inbox')
-                }
-              }}
-            >
-              Needs you
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={triageTab === 'ready'}
-              className={`${css.triageTab} ${triageTab === 'ready' ? css.triageTabActive : ''}`}
-              data-testid="triage-tab-ready"
-              onClick={() => {
-                setTriageTab('ready')
-                if (activeTab === 'promotions') {
-                  const next = new URLSearchParams(search)
-                  next.delete('tab')
-                  const qs = next.toString()
-                  navigate(qs ? `/inbox?${qs}` : '/inbox')
-                }
-              }}
-            >
-              Ready to approve
-              {readyVisibleCount > 0 ? (
-                <span className={css.triageCount} data-testid="triage-ready-count">{readyVisibleCount}</span>
+      <div className={css.layout}>
+        <div className={css.listCol}>
+          {/* Clean Mockup-Matched Middle Column Header: Inbox (N) + Single Underline Tab Bar + Priority Filter */}
+          <div className={css.inboxTopHeader}>
+            <div className={css.inboxHeadingRow}>
+              <h1 className={css.inboxHeading}>
+                Inbox{totalCount > 0 ? <span className={css.inboxHeadingCount}> ({totalCount.toLocaleString()})</span> : null}
+              </h1>
+              {!readOnlyTab ? (
+                <button
+                  type="button"
+                  className={css.runAiBtn}
+                  data-testid="run-proposals-now-btn"
+                  disabled={runningProposals}
+                  onClick={() => void handleRunProposalsNow()}
+                >
+                  <Icon name="sparkle" size={13} />
+                  <span>{runningProposals ? 'Scoring…' : 'Run AI proposals'}</span>
+                </button>
               ) : null}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={triageTab === 'promotions'}
-              className={`${css.triageTab} ${triageTab === 'promotions' ? css.triageTabActive : ''}`}
-              data-testid="triage-tab-promotions"
-              onClick={() => {
-                setTriageTab('promotions')
-                const next = new URLSearchParams(search)
-                next.set('tab', 'promotions')
-                navigate(`/inbox?${next.toString()}`)
+            </div>
+
+            <div
+              className={css.underlineTabBar}
+              role="tablist"
+              aria-label="Mail tabs"
+              data-testid="inbox-triage-tabs"
+              onKeyDown={(e) => {
+                const order: Array<{ key: string; run: () => void }> = [
+                  { key: 'needs_you', run: () => { setTriageTab('needs_you'); if (activeTab !== 'primary') switchMailTab('primary') } },
+                  { key: 'ready', run: () => { setTriageTab('ready'); if (activeTab !== 'primary') switchMailTab('primary') } },
+                  { key: 'promotions', run: () => { setTriageTab('promotions'); switchMailTab('promotions') } },
+                  { key: 'bin', run: () => switchMailTab('bin') },
+                  { key: 'spam', run: () => switchMailTab('spam') },
+                ]
+                const activeKey = activeTab === 'bin' || activeTab === 'spam' || activeTab === 'promotions'
+                  ? activeTab
+                  : triageTab
+                const idx = order.findIndex((o) => o.key === activeKey)
+                if (idx < 0) return
+                let nextIdx = -1
+                if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length
+                else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length
+                else if (e.key === 'Home') nextIdx = 0
+                else if (e.key === 'End') nextIdx = order.length - 1
+                if (nextIdx >= 0) {
+                  e.preventDefault()
+                  order[nextIdx]!.run()
+                }
               }}
             >
-              Promotions / Updates
-            </button>
+              <button
+                id="nambox-mail-tab-primary"
+                type="button"
+                role="tab"
+                aria-controls="nambox-inbox-tabpanel"
+                aria-selected={!readOnlyTab && triageTab === 'needs_you'}
+                className={`${css.underlineTab} ${!readOnlyTab && triageTab === 'needs_you' ? css.underlineTabActive : ''}`}
+                data-testid="triage-tab-needs-you"
+                onClick={() => {
+                  setTriageTab('needs_you')
+                  if (activeTab !== 'primary') switchMailTab('primary')
+                }}
+              >
+                <span>Needs you</span>
+                {totalCount > 0 && !readOnlyTab ? (
+                  <span className={css.triageCount}>({totalCount})</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-controls="nambox-inbox-tabpanel"
+                aria-selected={!readOnlyTab && triageTab === 'ready'}
+                className={`${css.underlineTab} ${!readOnlyTab && triageTab === 'ready' ? css.underlineTabActive : ''}`}
+                data-testid="triage-tab-ready"
+                onClick={() => {
+                  setTriageTab('ready')
+                  if (activeTab !== 'primary') switchMailTab('primary')
+                }}
+              >
+                <span>Ready to approve</span>
+                {readyVisibleCount > 0 ? (
+                  <span className={css.triageCount} data-testid="triage-ready-count">{readyVisibleCount}</span>
+                ) : null}
+              </button>
+              <button
+                id="nambox-mail-tab-promotions"
+                type="button"
+                role="tab"
+                aria-controls="nambox-inbox-tabpanel"
+                aria-selected={activeTab === 'promotions'}
+                className={`${css.underlineTab} ${activeTab === 'promotions' ? css.underlineTabActive : ''}`}
+                data-testid="triage-tab-promotions"
+                onClick={() => {
+                  setTriageTab('promotions')
+                  switchMailTab('promotions')
+                }}
+              >
+                <span>Promotions / Updates</span>
+              </button>
+
+              <span className={css.tabSpacer} />
+
+              <button
+                id="nambox-mail-tab-bin"
+                type="button"
+                role="tab"
+                aria-controls="nambox-inbox-tabpanel"
+                aria-selected={activeTab === 'bin'}
+                className={`${css.underlineTabMuted} ${activeTab === 'bin' ? css.underlineTabActive : ''}`}
+                onClick={() => switchMailTab('bin')}
+              >
+                Bin
+              </button>
+              <button
+                id="nambox-mail-tab-spam"
+                type="button"
+                role="tab"
+                aria-controls="nambox-inbox-tabpanel"
+                aria-selected={activeTab === 'spam'}
+                className={`${css.underlineTabMuted} ${activeTab === 'spam' ? css.underlineTabActive : ''}`}
+                onClick={() => switchMailTab('spam')}
+              >
+                Spam
+              </button>
+            </div>
+
+            {readOnlyTab ? (
+              <div className={css.readOnlyBanner} role="status" data-testid="mail-readonly-banner">
+                <span>
+                  {activeTab === 'bin'
+                    ? 'Read-only Bin view. Choose a mail and approve Restore to Inbox to move it back.'
+                    : 'Read-only Spam view. Choose a mail and approve Not Spam to move it to Inbox.'}
+                </span>
+              </div>
+            ) : triageTab === 'needs_you' ? (
+              <div className={css.priorityRow}>
+                <span className={css.priorityLabel}>Priority:</span>
+                <div className={css.priorityPills} role="group" aria-label="Priority filter" data-testid="priority-filter-pills">
+                  {(['all', 'high', 'medium', 'low'] as const).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      aria-pressed={priorityFilter === p}
+                      className={`${css.priorityPill} ${priorityFilter === p ? css.priorityPillActive : ''}`}
+                      data-testid={`priority-pill-${p}`}
+                      onClick={() => setPriorityFilter(p)}
+                    >
+                      {p === 'all' ? 'All' : p[0]!.toUpperCase() + p.slice(1)}
+                    </button>
+                  ))}
+                </div>
+                {activeLabel ? (
+                  <button
+                    type="button"
+                    className={css.activeLabelChip}
+                    onClick={clearActiveLabel}
+                    title="Clear label filter"
+                  >
+                    <span>Label: {activeLabel}</span>
+                    <span aria-hidden="true">×</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {!hideWorkspaceChips ? (
+              <div className={css.views} role="group" aria-label="Views">
+                <button type="button" className={css.view} aria-pressed={view === null} onClick={() => setView(null)}>
+                  All workspaces
+                </button>
+                {tagOptions.map((o) => (
+                  <button
+                    key={`workspace-${o.key}`}
+                    type="button"
+                    className={css.view}
+                    aria-pressed={view === o.key}
+                    onClick={() => setView(o.key)}
+                  >
+                    {o.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
 
-          {triageTab === 'needs_you' ? (
-            <div className={css.priorityPills} role="group" aria-label="Priority filter" data-testid="priority-filter-pills">
-              {(['all', 'high', 'medium', 'low'] as const).map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  aria-pressed={priorityFilter === p}
-                  className={`${css.priorityPill} ${priorityFilter === p ? css.priorityPillActive : ''}`}
-                  data-testid={`priority-pill-${p}`}
-                  onClick={() => setPriorityFilter(p)}
-                >
-                  {p === 'all' ? 'All' : p[0]!.toUpperCase() + p.slice(1)}
+          {/* Batch bar: visible count only (CR #41), Archive & Bin (30d) only — ZERO batched Delete forever */}
+          {visibleCheckedMails.length > 0 && !readOnlyTab ? (
+            <div className={css.batchBar} data-testid="inbox-batch-bar">
+              <span><strong>{visibleCheckedMails.length}</strong> selected</span>
+              <div className={css.batchActions}>
+                <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchArchive}>
+                  Archive selected
                 </button>
-              ))}
+                <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchBin}>
+                  Bin selected (30d)
+                </button>
+                <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={() => setCheckedIds(new Set())}>
+                  Clear
+                </button>
+              </div>
             </div>
           ) : null}
 
-          <button
-            type="button"
-            className={css.button}
-            data-testid="run-proposals-now-btn"
-            disabled={runningProposals}
-            onClick={() => void handleRunProposalsNow()}
-            style={{ marginLeft: 'auto', fontSize: 12, padding: '5px 10px' }}
-          >
-            {runningProposals ? 'Scoring…' : 'Run proposals now'}
-          </button>
-        </div>
-      ) : null}
+          {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
+          {mail.status === 'ready' && shown.length === 0 ? (
+            <p className={css.note}>
+              {triageTab === 'ready'
+                ? 'No proposals ready to approve yet.'
+                : priorityFilter !== 'all'
+                  ? `No ${priorityFilter} priority mail.`
+                  : view !== null
+                    ? `No mail in ${labelOf(view)}.`
+                    : activeLabel
+                      ? `No mail labeled ${activeLabel}.`
+                      : activeTab !== 'primary'
+                        ? `No mail in ${activeTab}.`
+                        : 'No mail yet.'}
+            </p>
+          ) : null}
 
-      <div className={css.views} role="group" aria-label="Views">
-        <button type="button" className={css.view} aria-pressed={view === null} onClick={() => setView(null)}>
-          All workspaces
-        </button>
-        {tagOptions.map((o) => (
-          <button
-            key={`workspace-${o.key}`}
-            type="button"
-            className={css.view}
-            aria-pressed={view === o.key}
-            onClick={() => setView(o.key)}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
+          <div className={css.listScrollArea}>
+            <ul className={css.list} aria-label="Mail">
+              {pageItems.map((m) => {
+                const isCapture = isCaptureRecord(m)
+                const isPhi = isMailPatientClassified(m, patientOverrides)
+                const decrypted = ownerDecryptedViews[m.id]
+                const safe = resolveSafeDisplay(m, isPhi, decrypted)
+                const title = safe.title
+                const senderDisplay = safe.sender
+                const bodyText = safe.body
+                const snippet = !safe.masked && bodyText && bodyText.trim() !== title.trim() ? bodySnippetOf(bodyText) : ''
+                const capUrl = !safe.masked && isCapture ? text(m.current.fields.url) : ''
+                const isSelected = m.id === current?.id
+                const isExpanded = !isCompactViewport && expandedId === m.id
+                const attachments = safe.masked ? [] : extractAttachments(m)
+                const hasAttachments = !safe.masked && (attachments.length > 0 || m.current.fields.has_pdf === true)
+                const hasQuarantined = !safe.masked && attachments.some((a) => a.quarantined)
+                const rowTime = formatLocalTime(recordTimestampIso(m))
 
-      {/* Batch bar: visible count only (CR #41), Archive & Bin (30d) only — ZERO batched Delete forever */}
-      {visibleCheckedMails.length > 0 && !readOnlyTab ? (
-        <div className={css.batchBar} data-testid="inbox-batch-bar">
-          <span><strong>{visibleCheckedMails.length}</strong> selected</span>
-          <div className={css.batchActions}>
-            <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchArchive}>
-              Archive selected
-            </button>
-            <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchBin}>
-              Bin selected (30d)
-            </button>
-            <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={() => setCheckedIds(new Set())}>
-              Clear
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
-      {mail.status === 'ready' && shown.length === 0 ? (
-        <p className={css.note}>
-          {triageTab === 'ready'
-            ? 'No proposals ready to approve yet.'
-            : priorityFilter !== 'all'
-              ? `No ${priorityFilter} priority mail.`
-              : view !== null
-                ? `No mail in ${labelOf(view)}.`
-                : activeLabel
-                  ? `No mail labeled ${activeLabel}.`
-                  : activeTab !== 'primary'
-                    ? `No mail in ${activeTab}.`
-                    : 'No mail yet.'}
-        </p>
-      ) : null}
-
-      <div className={css.layout}>
-        <div className={css.listCol}>
-          <ul className={css.list} aria-label="Mail">
-            {pageItems.map((m) => {
-              const isCapture = isCaptureRecord(m)
-              const isPhi = isMailPatientClassified(m, patientOverrides)
-              const decrypted = ownerDecryptedViews[m.id]
-              const safe = resolveSafeDisplay(m, isPhi, decrypted)
-              const title = safe.title
-              const senderDisplay = safe.sender
-              const bodyText = safe.body
-              const snippet = !safe.masked && bodyText && bodyText.trim() !== title.trim() ? bodySnippetOf(bodyText) : ''
-              const capUrl = !safe.masked && isCapture ? text(m.current.fields.url) : ''
-              const isSelected = m.id === current?.id
-              const isExpanded = !isCompactViewport && expandedId === m.id
-              const attachments = safe.masked ? [] : extractAttachments(m)
-              const hasAttachments = !safe.masked && (attachments.length > 0 || m.current.fields.has_pdf === true)
-              const hasQuarantined = !safe.masked && attachments.some((a) => a.quarantined)
-              const rowTime = formatLocalTime(recordTimestampIso(m))
-
-              return (
-                <li key={m.id} className={css.listItem} data-testid={`inbox-row-${m.id}`}>
-                  <div className={`${css.rowWrap} ${isSelected ? css.rowWrapActive : ''}`}>
-                    {!readOnlyTab && !isCapture ? (
-                      <input
-                        type="checkbox"
-                        className={css.rowCheckbox}
-                        aria-label={`Select ${title}`}
-                        checked={checkedIds.has(m.id)}
-                        onChange={(e) => {
-                          const checked = e.target.checked
-                          setCheckedIds((prev) => {
-                            const next = new Set(prev)
-                            if (checked) next.add(m.id)
-                            else next.delete(m.id)
-                            return next
-                          })
+                return (
+                  <li
+                    key={m.id}
+                    className={`${css.listItem} ${isSelected ? css.listItemActive : ''}`}
+                    data-testid={`inbox-row-${m.id}`}
+                  >
+                    <div className={`${css.rowWrap} ${isSelected ? css.rowWrapActive : ''}`}>
+                      {!readOnlyTab && !isCapture ? (
+                        <input
+                          type="checkbox"
+                          className={css.rowCheckbox}
+                          aria-label={`Select ${title}`}
+                          checked={checkedIds.has(m.id)}
+                          onChange={(e) => {
+                            const checked = e.target.checked
+                            setCheckedIds((prev) => {
+                              const next = new Set(prev)
+                              if (checked) next.add(m.id)
+                              else next.delete(m.id)
+                              return next
+                            })
+                          }}
+                        />
+                      ) : null}
+                      <button
+                        type="button"
+                        className={css.row}
+                        aria-current={isSelected}
+                        aria-expanded={isCompactViewport ? (isSelected && mobileDrawerOpen) : isExpanded}
+                        onClick={(e) => {
+                          lastRowTriggerRef.current = e.currentTarget
+                          setSelected(m.id)
+                          if (isCompactViewport) {
+                            setMobileDrawerOpen(true)
+                          } else {
+                            setExpandedId((prev) => (prev === m.id ? null : m.id))
+                          }
                         }}
-                      />
-                    ) : null}
-                    <button
-                      type="button"
-                      className={css.row}
-                      aria-current={isSelected}
-                      aria-expanded={isCompactViewport ? (isSelected && mobileDrawerOpen) : isExpanded}
-                      onClick={(e) => {
-                        lastRowTriggerRef.current = e.currentTarget
-                        setSelected(m.id)
-                        if (isCompactViewport) {
-                          setMobileDrawerOpen(true)
-                        } else {
-                          setExpandedId((prev) => (prev === m.id ? null : m.id))
-                        }
-                      }}
-                    >
-                      <span className={css.rowMain}>
-                        <span className={css.rowSender} data-testid={`row-sender-${m.id}`}>{senderDisplay}</span>
-                        <span className={css.rowContent}>
-                          <div className={css.title}>{title}</div>
-                          {snippet ? (
-                            <span className={css.rowSnippet} data-testid={`row-snippet-${m.id}`}>
-                              — {snippet}
-                            </span>
-                          ) : null}
+                      >
+                        {/* Clean 2-line card row matching frozen mockup */}
+                        <span className={css.rowLineTop}>
+                          <span className={css.rowSender} data-testid={`row-sender-${m.id}`}>{senderDisplay}</span>
+                          <span className={css.rowTopMeta}>
+                            <span className={css.rowTime} data-testid={`row-time-${m.id}`}>{rowTime}</span>
+                            {hasAttachments ? (
+                              <span
+                                className={css.attachIcon}
+                                title={`${attachments.length || 1} attachment(s)`}
+                                aria-label="Has attachment"
+                                data-testid={`row-attachment-${m.id}`}
+                              >
+                                <Icon name="paperclip" size={13} />
+                              </span>
+                            ) : null}
+                            {hasQuarantined ? (
+                              <span className={css.attachIcon} title="Quarantined attachment" aria-label="Quarantined attachment">
+                                <Icon name="lock" size={13} />
+                              </span>
+                            ) : null}
+                          </span>
                         </span>
-                        <span className={css.rowRight}>
+
+                        <span className={css.rowLineBottom}>
+                          <span className={css.rowSubjectWrap}>
+                            <div className={css.title}>{title}</div>
+                            {snippet && !isExpanded ? (
+                              <span className={css.rowSnippet} data-testid={`row-snippet-${m.id}`}>
+                                {snippet}
+                              </span>
+                            ) : null}
+                          </span>
                           <span className={css.rowPills}>
-                            <span
-                              className={isCapture ? css.pillCapture : css.pillEmail}
-                              data-testid={`source-pill-${m.id}`}
-                            >
-                              {isCapture ? 'Quick Capture' : 'Email'}
-                            </span>
+                            {isCapture ? (
+                              <span className={css.pillCapture} data-testid={`source-pill-${m.id}`}>
+                                Quick Capture
+                              </span>
+                            ) : null}
                             {tagsOf(m).map((t) => (
                               <span
                                 key={t}
@@ -2426,84 +2618,67 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                             ))}
                             {isPhi ? <span className={css.phiTag}>Patient / Classified</span> : null}
                           </span>
-                          {hasAttachments ? (
-                            <span
-                              className={css.attachIcon}
-                              title={`${attachments.length || 1} attachment(s)`}
-                              aria-label="Has attachment"
-                              data-testid={`row-attachment-${m.id}`}
-                            >
-                              <Icon name="paperclip" size={13} />
-                            </span>
-                          ) : null}
-                          {hasQuarantined ? (
-                            <span className={css.attachIcon} title="Quarantined attachment" aria-label="Quarantined attachment">
-                              <Icon name="lock" size={13} />
-                            </span>
-                          ) : null}
-                          <span className={css.rowTime} data-testid={`row-time-${m.id}`}>{rowTime}</span>
                         </span>
-                      </span>
-                    </button>
-                  </div>
-
-                  {isExpanded ? (
-                    <div className={css.accordionBody} data-testid={`accordion-body-${m.id}`}>
-                      {isPhi ? (
-                        <div className={css.phiOwnerBanner} data-testid={`phi-owner-banner-${m.id}`}>
-                          <Icon name="lock" size={13} />
-                          <span>Patient / Classified · Encrypted (owner only · external AI gets anonymous Codebook case question only)</span>
-                        </div>
-                      ) : null}
-                      <div className={css.accordionContent}>
-                        {loadingBodyIds.has(m.id) ? (
-                          <div className={css.meta} style={{ marginBottom: bodyText ? 6 : 0 }}>Loading full message…</div>
-                        ) : null}
-                        {bodyText || (!loadingBodyIds.has(m.id) ? 'No preview text available for this message.' : null)}
-                      </div>
-                      {capUrl && /^https?:\/\//i.test(capUrl) ? (
-                        <div className={css.captureLinkRow}>
-                          <a href={capUrl} target="_blank" rel="noreferrer noopener" className={css.captureLink}>
-                            Open link
-                          </a>
-                        </div>
-                      ) : null}
-                      {attachments.length > 0 ? (
-                        <div className={css.thumbStrip} data-testid={`attachment-thumbnails-${m.id}`}>
-                          {attachments.map((att) => (
-                            <div
-                              key={att.id}
-                              className={`${css.thumbCard} ${att.quarantined ? css.thumbQuarantined : ''}`}
-                              data-testid={`thumb-${att.name}`}
-                            >
-                              <div className={css.thumbName}>
-                                <Icon name={att.quarantined ? 'lock' : att.isPdf ? 'file' : 'paperclip'} size={13} />
-                                <span>{att.name}</span>
-                              </div>
-                              <div className={css.meta}>{formatBytes(att.sizeBytes)}</div>
-                              {att.quarantined ? (
-                                <span className={css.thumbLock} data-testid={`thumb-quarantine-${att.name}`}>
-                                  <Icon name="lock" size={11} />
-                                  <span>Quarantined · Blocked</span>
-                                </span>
-                              ) : null}
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
+                      </button>
                     </div>
-                  ) : null}
-                </li>
-              )
-            })}
-          </ul>
+
+                    {isExpanded ? (
+                      <div className={css.accordionBody} data-testid={`accordion-body-${m.id}`}>
+                        {isPhi ? (
+                          <div className={css.phiOwnerBanner} data-testid={`phi-owner-banner-${m.id}`}>
+                            <Icon name="lock" size={13} />
+                            <span>Patient / Classified · Encrypted (owner only · external AI gets anonymous Codebook case question only)</span>
+                          </div>
+                        ) : null}
+                        <div className={css.accordionContent}>
+                          {loadingBodyIds.has(m.id) ? (
+                            <div className={css.meta} style={{ marginBottom: bodyText ? 6 : 0 }}>Loading full message…</div>
+                          ) : null}
+                          {bodyText || (!loadingBodyIds.has(m.id) ? 'No preview text available for this message.' : null)}
+                        </div>
+                        {capUrl && /^https?:\/\//i.test(capUrl) ? (
+                          <div className={css.captureLinkRow}>
+                            <a href={capUrl} target="_blank" rel="noreferrer noopener" className={css.captureLink}>
+                              Open link
+                            </a>
+                          </div>
+                        ) : null}
+                        {attachments.length > 0 ? (
+                          <div className={css.thumbStrip} data-testid={`attachment-thumbnails-${m.id}`}>
+                            {attachments.map((att) => (
+                              <div
+                                key={att.id}
+                                className={`${css.thumbCard} ${att.quarantined ? css.thumbQuarantined : ''}`}
+                                data-testid={`thumb-${att.name}`}
+                              >
+                                <span className={`${css.thumbBadge} ${att.quarantined ? css.thumbBadgeQuarantine : att.isPdf ? css.thumbBadgePdf : css.thumbBadgeDoc}`}>
+                                  {att.quarantined ? 'LOCK' : att.isPdf ? 'PDF' : 'DOC'}
+                                </span>
+                                <span className={css.thumbName}>{att.name}</span>
+                                <span className={css.thumbSize}>· {formatBytes(att.sizeBytes)}</span>
+                                {att.quarantined ? (
+                                  <span className={css.thumbLock} data-testid={`thumb-quarantine-${att.name}`}>
+                                    Quarantined
+                                  </span>
+                                ) : null}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
 
           {shown.length > 0 || hasNextPage || safePage > 1 ? (
             <nav className={css.paginationBar} aria-label="Inbox pagination" data-testid="inbox-pagination">
               <span data-testid="inbox-pagination-range">
                 {shown.length === 0
                   ? `0 matches on page ${safePage}`
-                  : `${(pageStart + 1).toLocaleString()}–${pageEnd.toLocaleString()} of ${totalCount.toLocaleString()}`}
+                  : `Showing ${(pageStart + 1).toLocaleString()}–${pageEnd.toLocaleString()} of ${totalCount.toLocaleString()}`}
               </span>
               <div className={css.paginationControls}>
                 <button
@@ -2515,6 +2690,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 >
                   Previous
                 </button>
+                <span className={css.pageNumberBadge}>{safePage}</span>
                 <button
                   type="button"
                   className={css.paginationBtn}
@@ -2531,7 +2707,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           ) : null}
         </div>
 
-        {/* Sticky drag-resizable collapsible right panel (V2-02) — stays mounted when collapsed to preserve draft (CR #43) */}
+        {/* Drag-resizable collapsible right panel (V2-02) — stays mounted when collapsed to preserve draft */}
         {current && !isCompactViewport ? (
           <>
             {panelCollapsed ? (
@@ -2548,11 +2724,25 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             ) : (
               <div
                 role="separator"
+                tabIndex={0}
                 aria-orientation="vertical"
                 aria-label="Resize panel"
+                aria-valuemin={MIN_PANEL_WIDTH}
+                aria-valuemax={MAX_PANEL_WIDTH}
+                aria-valuenow={panelWidth}
                 data-testid="inbox-splitter"
                 className={css.splitter}
                 onMouseDown={startSplitterDrag}
+                onPointerDown={startSplitterDrag}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault()
+                    adjustPanelWidth(24)
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault()
+                    adjustPanelWidth(-24)
+                  }
+                }}
               />
             )}
             <div
@@ -2564,8 +2754,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               <MailPanel
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
-                labelOf={labelOf}
                 tagOptions={tagOptions}
+                sendAsAddresses={sendAsAddresses}
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
@@ -2591,11 +2781,16 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             </div>
           </>
         ) : !isCompactViewport && shown.length ? (
-          <p className={css.note} style={{ marginLeft: 16 }}>Pick a mail to see its suggestions.</p>
+          <div className={css.emptyPanelCol}>
+            <div className={css.emptyPanelInner}>
+              <Icon name="inbox" size={24} />
+              <p className={css.note}>Pick a mail to see its plan and actions.</p>
+            </div>
+          </div>
         ) : null}
       </div>
 
-      {/* Mobile / narrow viewport (<=1023px) slide-up bottom sheet Action Panel drawer — stays mounted while hidden to preserve draft (CodeRabbit Major #3) */}
+      {/* Mobile / narrow viewport (<=1023px) slide-up bottom sheet Action Panel drawer */}
       {isCompactViewport && current ? (
         <div
           className={css.mobileDrawerBackdrop}
@@ -2630,7 +2825,6 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               </button>
             </div>
             <div className={css.mobileDrawerBody}>
-              {/* R14: Avoid repeating Quick Capture text 3x when body already equals title */}
               {(!isCaptureRecord(current) || (currentSafeDisplay?.body && currentSafeDisplay.body.trim() !== currentSafeDisplay.title.trim())) ? (
                 <div className={css.mobilePreviewBox}>
                   {currentSafeDisplay?.body || 'No preview text available for this message.'}
@@ -2639,8 +2833,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               <MailPanel
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
-                labelOf={labelOf}
                 tagOptions={tagOptions}
+                sendAsAddresses={sendAsAddresses}
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
@@ -2735,8 +2929,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
 function MailPanel({
   mail,
   ownerDecrypted,
-  labelOf,
   tagOptions,
+  sendAsAddresses,
   readOnlyTab,
   activeTab,
   isPatientClassified,
@@ -2762,8 +2956,8 @@ function MailPanel({
 }: {
   mail: RecordView
   ownerDecrypted?: OwnerDecryptedContent | undefined
-  labelOf: (k: string) => string
   tagOptions: FacetOption[]
+  sendAsAddresses: readonly string[]
   readOnlyTab: boolean
   activeTab: GmailTabKey
   isPatientClassified: boolean
@@ -2787,95 +2981,85 @@ function MailPanel({
   onResummarize?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
   onRedraft?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
 }) {
-  const tags = tagsOf(mail)
   const isCapture = isCaptureRecord(mail)
   const restoreLabel = activeTab === 'bin' ? 'Restore to Inbox' : 'Not Spam'
   const safe = resolveSafeDisplay(mail, isPatientClassified, ownerDecrypted)
   const panelTitle = safe.title
   const panelSender = safe.sender
+  const panelTimeIso = recordTimestampIso(mail)
 
-  return (
-    <section className={css.panel} aria-label="Selected mail">
-      <div className={css.panelHeader}>
-        <div>
-          <h2 style={{ margin: 0, fontSize: 17 }}>{panelTitle}</h2>
-          <div className={css.meta}>{panelSender}</div>
-          <div className={css.meta}>In: {tags.length ? tags.map(labelOf).join(', ') : 'All workspaces only'}</div>
+  if (readOnlyTab) {
+    return (
+      <section className={css.panelReadOnly} aria-label="Selected mail">
+        <div className={css.panelHeader}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: 16 }}>{panelTitle}</h2>
+            <div className={css.meta}>{panelSender}</div>
+          </div>
+          {!hideCollapseButton ? (
+            <button
+              type="button"
+              className={css.button}
+              style={{ marginTop: 0 }}
+              data-testid="inbox-panel-toggle"
+              onClick={onCollapse}
+            >
+              Collapse
+            </button>
+          ) : null}
         </div>
-        {!hideCollapseButton ? (
-          <button
-            type="button"
-            className={css.button}
-            style={{ marginTop: 0 }}
-            data-testid="inbox-panel-toggle"
-            onClick={onCollapse}
-          >
-            Collapse
-          </button>
-        ) : null}
-      </div>
-
-      {readOnlyTab ? (
         <p role="status" className={css.note} data-testid="inbox-panel-readonly" style={{ marginTop: 12 }}>
           Read-only view. Actions stay disabled until you approve {restoreLabel}.
         </p>
-      ) : (
-        <>
-          {!isCapture ? (
-            <button
-              type="button"
-              className={css.patientToggleBtn}
-              aria-pressed={isPatientClassified}
-              data-testid="patient-classified-toggle"
-              onClick={() => onTogglePatient(!isPatientClassified)}
-            >
-              {isPatientClassified ? (
-                <>
-                  <Icon name="lock" size={12} /> Patient / Classified (Active)
-                </>
-              ) : 'Mark Patient / Classified'}
-            </button>
-          ) : null}
+      </section>
+    )
+  }
 
-          {suggestions.map((p) => (
-            <div key={p.id} className={css.card} style={{ marginTop: 12 }} data-testid="suggestion">
-              <div className={css.cardLabel}>SUGGESTION</div>
-              <div>{p.rationale}</div>
-              <div className={css.source}>{proposalSource(p)}</div>
-              <Link to="/approvals" className={css.button}>Decide in Approvals</Link>
-            </div>
-          ))}
+  const topBodySlot = (
+    <>
+      {suggestions.map((p) => (
+        <div key={p.id} className={css.card} data-testid="suggestion">
+          <div className={css.cardLabel}>SUGGESTION</div>
+          <div>{p.rationale}</div>
+          <div className={css.source}>{proposalSource(p)}</div>
+          <Link to="/approvals" className={css.button}>Decide in Approvals</Link>
+        </div>
+      ))}
+      {!isCapture ? <StudyPanel key={mail.id} mailId={mail.id} tagOptions={tagOptions} /> : null}
+    </>
+  )
 
-          {!isCapture ? (
-            <div style={{ marginTop: 14 }}>
-              <StudyPanel key={mail.id} mailId={mail.id} tagOptions={tagOptions} />
-            </div>
-          ) : null}
-
-          <ProposalCommandCenter
-            key={mail.id}
-            mail={mail}
-            tagOptions={tagOptions}
-            similarMails={similarMails}
-            engineProposals={engineProposals}
-            isPatientClassified={isPatientClassified}
-            masked={masked || safe.masked}
-            onTogglePatient={onTogglePatient}
-            onIgnoreAndBin={onIgnoreAndBin}
-            onCommit={onCommit}
-            onApplySimilar={onApplySimilar}
-            onDeleteForever={onDeleteForever}
-            failedStep={failedStep}
-            onRetryFailedStep={onRetryFailedStep}
-            commitTrigger={commitTrigger}
-            {...(customCodebookTerms ? { customCodebookTerms } : {})}
-            {...(onAddCustomCodebookTerm ? { onAddCustomCodebookTerm } : {})}
-            {...(onReviseDraftWithAi ? { onReviseDraftWithAi } : {})}
-            {...(onResummarize ? { onResummarize } : {})}
-            {...(onRedraft ? { onRedraft } : {})}
-          />
-        </>
-      )}
+  return (
+    <section className={css.panelSeamless} aria-label="Selected mail">
+      <ProposalCommandCenter
+        key={mail.id}
+        mail={mail}
+        tagOptions={tagOptions}
+        sendAsAddresses={sendAsAddresses}
+        similarMails={similarMails}
+        engineProposals={engineProposals}
+        isPatientClassified={isPatientClassified}
+        masked={masked || safe.masked}
+        onTogglePatient={onTogglePatient}
+        onIgnoreAndBin={onIgnoreAndBin}
+        onCommit={onCommit}
+        onApplySimilar={onApplySimilar}
+        onDeleteForever={onDeleteForever}
+        failedStep={failedStep}
+        onRetryFailedStep={onRetryFailedStep}
+        commitTrigger={commitTrigger}
+        panelTitle={panelTitle}
+        panelSender={panelSender}
+        panelTimeIso={panelTimeIso}
+        onCollapsePanel={onCollapse}
+        hideCollapseButton={hideCollapseButton}
+        topBodySlot={topBodySlot}
+        {...(customCodebookTerms ? { customCodebookTerms } : {})}
+        {...(onAddCustomCodebookTerm ? { onAddCustomCodebookTerm } : {})}
+        {...(onReviseDraftWithAi ? { onReviseDraftWithAi } : {})}
+        {...(onResummarize ? { onResummarize } : {})}
+        {...(onRedraft ? { onRedraft } : {})}
+      />
     </section>
   )
 }

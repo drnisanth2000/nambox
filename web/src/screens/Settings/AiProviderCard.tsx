@@ -1,5 +1,5 @@
-// Staging QA (#10) & R22/R26: Multi-provider OpenAI-compatible AI configuration
-// (up to 5 saved providers + optional fast paraphraser slot).
+// Staging QA (#10) & R22/R26 & Round-2 UI Cleanup: Single unified Multi-Provider OpenAI-Compatible AI Card
+// (up to 5 saved providers + optional fast paraphraser slot — duplicate legacy top form removed).
 // Sealed API keys are never echoed back by the server; UI only displays has_api_key status.
 import { useCallback, useEffect, useState } from 'react'
 import {
@@ -11,7 +11,6 @@ import {
   saveSavedAiProvider,
   testAiProviderSettings,
   testSavedAiProviderById,
-  type AiProviderConfigPublic,
   type AiProviderPreset,
   type AiProviderTestResult,
   type SavedAiProviderPublic,
@@ -22,22 +21,18 @@ const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 const LOCAL_DEFAULT_BASE_URL = 'http://localhost:11434/v1'
 
 export function AiProviderCard() {
-  const [savedConfig, setSavedConfig] = useState<AiProviderConfigPublic | null>(null)
+  const [providers, setProviders] = useState<SavedAiProviderPublic[]>([])
+  const [maxProviders, setMaxProviders] = useState(5)
+  const [hasActiveKey, setHasActiveKey] = useState(false)
+  const [multiSupported, setMultiSupported] = useState(true)
+
+  // Single unified Add / Configure provider form (auto-open only when 0 providers exist)
+  const [showAddForm, setShowAddForm] = useState(false)
+  const [nickname, setNickname] = useState('')
   const [preset, setPreset] = useState<AiProviderPreset>('openrouter')
   const [baseUrl, setBaseUrl] = useState(OPENROUTER_BASE_URL)
   const [model, setModel] = useState('')
   const [apiKey, setApiKey] = useState('')
-  const [hasApiKey, setHasApiKey] = useState(false)
-
-  // R22 / R26: Up to 5 saved providers + optional paraphraser slot
-  const [providers, setProviders] = useState<SavedAiProviderPublic[]>([])
-  const [maxProviders, setMaxProviders] = useState(5)
-  const [showAddForm, setShowAddForm] = useState(false)
-  const [newNickname, setNewNickname] = useState('')
-  const [newPreset, setNewPreset] = useState<AiProviderPreset>('openrouter')
-  const [newBaseUrl, setNewBaseUrl] = useState(OPENROUTER_BASE_URL)
-  const [newModel, setNewModel] = useState('')
-  const [newApiKey, setNewApiKey] = useState('')
   const [busyProviderId, setBusyProviderId] = useState<string | null>(null)
 
   const [loading, setLoading] = useState(true)
@@ -48,93 +43,69 @@ export function AiProviderCard() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<AiProviderTestResult | null>(null)
 
-  const applyConfig = useCallback((cfg: AiProviderConfigPublic) => {
-    setSavedConfig(cfg)
-    setPreset(cfg.preset)
-    setBaseUrl(cfg.base_url || OPENROUTER_BASE_URL)
-    setModel(cfg.model)
-    setHasApiKey(cfg.has_api_key)
-  }, [])
-
   const applyProvidersList = useCallback(
     (res: { providers: SavedAiProviderPublic[]; max_providers?: number }) => {
       const nextList = res.providers ?? []
       setProviders(nextList)
       if (typeof res.max_providers === 'number') setMaxProviders(res.max_providers)
-      const active = nextList.find((p) => p.is_active)
-      // CR #5066709967: Clear unsaved API key whenever active provider changes so a typed key for A is never sent to B.
+      const active = nextList.find((p) => p.is_active) ?? nextList[0] ?? null
+      setHasActiveKey(Boolean(active?.has_api_key))
       setApiKey('')
-      if (active) {
-        applyConfig({
-          preset: active.preset,
-          base_url: active.base_url,
-          model: active.model,
-          has_api_key: active.has_api_key,
-        })
-      } else if (nextList.length === 0) {
-        applyConfig({
-          preset: 'openrouter',
-          base_url: OPENROUTER_BASE_URL,
-          model: '',
-          has_api_key: false,
-        })
+      if (nextList.length === 0) {
+        setShowAddForm(true)
       }
     },
-    [applyConfig],
+    [],
   )
 
-  const reloadConfig = useCallback(async () => {
+  const loadAll = useCallback(async () => {
     setLoading(true)
     setLoadError(null)
     try {
-      const cfg = await fetchAiProviderSettings()
-      if (cfg && (cfg.preset === 'openrouter' || cfg.preset === 'openai_compatible')) {
-        applyConfig(cfg)
-      }
-      try {
-        const list = await fetchAiProvidersList()
-        if (list && Array.isArray(list.providers)) {
-          setProviders(list.providers)
-          if (typeof list.max_providers === 'number') setMaxProviders(list.max_providers)
+      const [listOutcome, legacyOutcome] = await Promise.allSettled([
+        fetchAiProvidersList(),
+        fetchAiProviderSettings(),
+      ])
+      const listRes = listOutcome.status === 'fulfilled' ? listOutcome.value : null
+      const legacyCfg = legacyOutcome.status === 'fulfilled' ? legacyOutcome.value : null
+
+      if (listRes && Array.isArray(listRes.providers)) {
+        setMultiSupported(true)
+        applyProvidersList(listRes)
+        if (listRes.providers.length === 0 && legacyCfg && legacyCfg.model) {
+          setPreset(legacyCfg.preset)
+          setBaseUrl(legacyCfg.base_url || OPENROUTER_BASE_URL)
+          setModel(legacyCfg.model)
+          setHasActiveKey(legacyCfg.has_api_key)
         }
-      } catch {
-        // Multi-provider list is optional in legacy/stand-in test harnesses
+        return
       }
+      if (legacyCfg && (legacyCfg.preset === 'openrouter' || legacyCfg.preset === 'openai_compatible')) {
+        setMultiSupported(false)
+        setPreset(legacyCfg.preset)
+        setBaseUrl(legacyCfg.base_url || OPENROUTER_BASE_URL)
+        setModel(legacyCfg.model)
+        setHasActiveKey(legacyCfg.has_api_key)
+        setShowAddForm(true)
+        return
+      }
+      const err =
+        listOutcome.status === 'rejected'
+          ? listOutcome.reason
+          : legacyOutcome.status === 'rejected'
+            ? legacyOutcome.reason
+            : new Error('Could not load AI provider settings.')
+      setLoadError(err instanceof Error ? err.message : 'Could not load AI provider settings.')
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Could not load AI provider settings.')
     } finally {
       setLoading(false)
     }
-  }, [applyConfig])
+  }, [applyProvidersList])
 
   useEffect(() => {
-    let active = true
-    setLoading(true)
-    setLoadError(null)
-    void fetchAiProviderSettings()
-      .then((cfg) => {
-        if (!active) return
-        if (cfg && (cfg.preset === 'openrouter' || cfg.preset === 'openai_compatible')) {
-          applyConfig(cfg)
-        }
-        return fetchAiProvidersList().catch(() => null)
-      })
-      .then((list) => {
-        if (!active || !list || !Array.isArray(list.providers)) return
-        setProviders(list.providers)
-        if (typeof list.max_providers === 'number') setMaxProviders(list.max_providers)
-      })
-      .catch((err) => {
-        if (!active) return
-        setLoadError(err instanceof Error ? err.message : 'Could not load AI provider settings.')
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
-    }
-  }, [applyConfig])
+    void loadAll()
+  }, [loadAll])
 
   function handlePresetChange(nextPreset: AiProviderPreset) {
     setPreset(nextPreset)
@@ -148,7 +119,7 @@ export function AiProviderCard() {
     }
   }
 
-  async function handleSave(e: React.FormEvent) {
+  async function handleSaveProvider(e: React.FormEvent) {
     e.preventDefault()
     setError(null)
     setStatusMsg(null)
@@ -159,59 +130,44 @@ export function AiProviderCard() {
     }
     setSaving(true)
     try {
-      const saved = await saveAiProviderSettings({
-        preset,
-        base_url: baseUrl.trim(),
-        model: model.trim(),
-        ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
-      })
-      applyConfig(saved)
-      setApiKey('')
-      const list = await fetchAiProvidersList().catch(() => null)
-      if (list && Array.isArray(list.providers)) {
-        setProviders(list.providers)
+      if (multiSupported) {
+        const label = nickname.trim() || (preset === 'openrouter' ? 'OpenRouter' : model.trim())
+        const res = await saveSavedAiProvider({
+          nickname: label,
+          preset,
+          base_url: baseUrl.trim(),
+          model: model.trim(),
+          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+          set_active: providers.length === 0,
+        })
+        applyProvidersList(res)
+        setNickname('')
+        setModel('')
+        setApiKey('')
+        setShowAddForm(false)
+        setStatusMsg('AI provider saved.')
+      } else {
+        const saved = await saveAiProviderSettings({
+          preset,
+          base_url: baseUrl.trim(),
+          model: model.trim(),
+          ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
+        })
+        setPreset(saved.preset)
+        setBaseUrl(saved.base_url || OPENROUTER_BASE_URL)
+        setModel(saved.model)
+        setHasActiveKey(saved.has_api_key)
+        setApiKey('')
+        setStatusMsg('AI provider settings saved.')
       }
-      setStatusMsg('AI provider settings saved.')
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save AI provider settings.')
+      setError(err instanceof Error ? err.message : 'Could not save AI provider.')
     } finally {
       setSaving(false)
     }
   }
 
-  async function handleClearKey() {
-    setError(null)
-    setStatusMsg(null)
-    const targetPreset = savedConfig?.preset ?? preset
-    const targetBaseUrl = savedConfig?.base_url ?? (baseUrl.trim() || OPENROUTER_BASE_URL)
-    const targetModel = savedConfig?.model || model.trim()
-    if (!targetModel) {
-      setError('Enter a model name before removing the saved key.')
-      return
-    }
-    setSaving(true)
-    try {
-      const saved = await saveAiProviderSettings({
-        preset: targetPreset,
-        base_url: targetBaseUrl,
-        model: targetModel,
-        clear_api_key: true,
-      })
-      applyConfig(saved)
-      setApiKey('')
-      const list = await fetchAiProvidersList().catch(() => null)
-      if (list && Array.isArray(list.providers)) {
-        setProviders(list.providers)
-      }
-      setStatusMsg('Saved API key removed.')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not remove the saved API key.')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  async function handleTestConnection() {
+  async function handleTestFormConnection() {
     setError(null)
     setStatusMsg(null)
     setTestResult(null)
@@ -228,38 +184,6 @@ export function AiProviderCard() {
       setError(err instanceof Error ? err.message : 'Connection test failed.')
     } finally {
       setTesting(false)
-    }
-  }
-
-  async function handleAddProvider(e: React.FormEvent) {
-    e.preventDefault()
-    setError(null)
-    setStatusMsg(null)
-    setTestResult(null)
-    if (!newNickname.trim() || !newModel.trim()) {
-      setError('Enter a nickname and model name before adding a provider.')
-      return
-    }
-    setSaving(true)
-    try {
-      const res = await saveSavedAiProvider({
-        nickname: newNickname.trim(),
-        preset: newPreset,
-        base_url: newBaseUrl.trim(),
-        model: newModel.trim(),
-        ...(newApiKey.trim() ? { api_key: newApiKey.trim() } : {}),
-        set_active: providers.length === 0,
-      })
-      applyProvidersList(res)
-      setNewNickname('')
-      setNewModel('')
-      setNewApiKey('')
-      setShowAddForm(false)
-      setStatusMsg('Provider added.')
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not add AI provider.')
-    } finally {
-      setSaving(false)
     }
   }
 
@@ -314,8 +238,8 @@ export function AiProviderCard() {
         <h2 id="settings-ai-provider" className={css.cardTitle}>
           AI provider
         </h2>
-        <span className={`${css.badge} ${hasApiKey ? css.badgeOk : css.badgeMuted}`}>
-          {hasApiKey ? 'Key sealed' : 'No key saved'}
+        <span className={`${css.badge} ${hasActiveKey ? css.badgeOk : css.badgeMuted}`}>
+          {hasActiveKey ? 'Key sealed' : 'No key saved'}
         </span>
       </div>
       <p className={css.cardLead}>
@@ -329,117 +253,14 @@ export function AiProviderCard() {
           <p role="alert" className={css.error} style={{ margin: 0, flex: 1 }}>
             {loadError}
           </p>
-          <button
-            type="button"
-            className={css.button}
-            onClick={() => void reloadConfig()}
-          >
+          <button type="button" className={css.button} onClick={() => void loadAll()}>
             Retry
           </button>
         </div>
       ) : (
-        <>
-          <form className={css.formStack} onSubmit={(e) => void handleSave(e)}>
-            <div className={css.field}>
-              <label htmlFor="ai-provider-preset" className={css.fieldLabel}>
-                Provider preset
-              </label>
-              <select
-                id="ai-provider-preset"
-                className={css.input}
-                value={preset}
-                disabled={saving || testing}
-                onChange={(e) => handlePresetChange(e.target.value as AiProviderPreset)}
-              >
-                <option value="openrouter">OpenRouter</option>
-                <option value="openai_compatible">OpenAI-Compatible (Local / Cloud)</option>
-              </select>
-            </div>
-
-            {preset === 'openai_compatible' ? (
-              <p className={css.meta} style={{ margin: 0 }}>
-                Your OpenAI-compatible Base URL, Model, and sealed API key are stored and verified here, ready for runtime dispatch once configured.
-              </p>
-            ) : null}
-
-            <div className={css.field}>
-              <label htmlFor="ai-provider-base-url" className={css.fieldLabel}>
-                Base URL
-              </label>
-              <input
-                id="ai-provider-base-url"
-                type="url"
-                className={css.input}
-                placeholder={preset === 'openrouter' ? OPENROUTER_BASE_URL : LOCAL_DEFAULT_BASE_URL}
-                value={baseUrl}
-                disabled={saving || testing}
-                onChange={(e) => setBaseUrl(e.target.value)}
-              />
-            </div>
-
-            <div className={css.field}>
-              <label htmlFor="ai-provider-model" className={css.fieldLabel}>
-                Model name
-              </label>
-              <input
-                id="ai-provider-model"
-                type="text"
-                className={css.input}
-                placeholder={preset === 'openrouter' ? 'openai/gpt-4o-mini' : 'llama3.2:latest'}
-                value={model}
-                disabled={saving || testing}
-                onChange={(e) => setModel(e.target.value)}
-              />
-            </div>
-
-            <div className={css.field}>
-              <label htmlFor="ai-provider-api-key" className={css.fieldLabel}>
-                API key {hasApiKey ? '(sealed on server)' : '(optional for local endpoints)'}
-              </label>
-              <input
-                id="ai-provider-api-key"
-                type="password"
-                autoComplete="off"
-                className={css.input}
-                placeholder={hasApiKey ? 'Saved (sealed) — enter a new key to replace' : 'Paste API key'}
-                value={apiKey}
-                disabled={saving || testing}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-            </div>
-
-            <div className={css.formActions}>
-              <button
-                type="submit"
-                className={`${css.button} ${css.primaryButton}`}
-                disabled={saving || testing}
-              >
-                {saving ? 'Saving…' : 'Save provider'}
-              </button>
-              <button
-                type="button"
-                className={css.button}
-                disabled={saving || testing}
-                onClick={() => void handleTestConnection()}
-              >
-                {testing ? 'Testing…' : 'Test connection'}
-              </button>
-              {hasApiKey ? (
-                <button
-                  type="button"
-                  className={css.ghostButton}
-                  disabled={saving || testing}
-                  onClick={() => void handleClearKey()}
-                >
-                  Remove key
-                </button>
-              ) : null}
-            </div>
-          </form>
-
-          {/* R22 & R26: Saved providers (up to 5) + Paraphraser slot */}
-          <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid #DCE5F2' }} data-testid="saved-ai-providers">
-            <div className={css.rowBetween} style={{ marginBottom: 8 }}>
+        <div data-testid="saved-ai-providers">
+          {multiSupported ? (
+            <div className={css.rowBetween} style={{ marginBottom: 10 }}>
               <strong style={{ fontSize: 13 }}>
                 Saved providers ({providers.length} / {maxProviders})
               </strong>
@@ -453,176 +274,193 @@ export function AiProviderCard() {
                 {showAddForm ? 'Cancel' : '+ Add Provider'}
               </button>
             </div>
+          ) : null}
 
-            {providers.length > 0 ? (
-              <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0', display: 'grid', gap: 8 }}>
-                {providers.map((p) => {
-                  const busy = busyProviderId !== null || saving
-                  return (
-                    <li
-                      key={p.id}
-                      data-testid={`saved-provider-${p.id}`}
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '10px 12px',
-                        border: '1px solid #DCE5F2',
-                        borderRadius: 10,
-                        background: p.is_active ? '#F5F9FF' : '#FFFFFF',
-                      }}
-                    >
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1, minWidth: 180 }}>
-                        <input
-                          type="radio"
-                          name="active-ai-provider"
-                          checked={p.is_active}
-                          disabled={busy}
-                          onChange={() => void handleActivateProvider(p.id, 'primary')}
-                        />
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: 13 }}>
-                            {p.nickname}
-                            {p.is_active ? (
-                              <span className={`${css.badge} ${css.badgeOk}`} style={{ marginLeft: 6 }}>
-                                Active
-                              </span>
-                            ) : null}
-                            {p.is_paraphraser ? (
-                              <span className={`${css.badge} ${css.badgeMuted}`} style={{ marginLeft: 6 }}>
-                                Paraphraser
-                              </span>
-                            ) : null}
-                          </div>
-                          <div className={css.meta} style={{ fontSize: 12 }}>
-                            {p.model} · {p.base_url} {p.has_api_key ? '· Key sealed' : ''}
-                          </div>
+          {providers.length > 0 ? (
+            <ul style={{ listStyle: 'none', padding: 0, margin: '0 0 12px', display: 'grid', gap: 8 }}>
+              {providers.map((p) => {
+                const busy = busyProviderId !== null || saving
+                return (
+                  <li
+                    key={p.id}
+                    data-testid={`saved-provider-${p.id}`}
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '10px 12px',
+                      border: '1px solid #DCE5F2',
+                      borderRadius: 12,
+                      background: p.is_active ? '#F5F9FF' : '#FFFFFF',
+                    }}
+                  >
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', flex: 1, minWidth: 180 }}>
+                      <input
+                        type="radio"
+                        name="active-ai-provider"
+                        checked={p.is_active}
+                        disabled={busy}
+                        onChange={() => void handleActivateProvider(p.id, 'primary')}
+                      />
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 13 }}>
+                          {p.nickname}
+                          {p.is_active ? (
+                            <span className={`${css.badge} ${css.badgeOk}`} style={{ marginLeft: 6 }}>
+                              Active
+                            </span>
+                          ) : null}
+                          {p.is_paraphraser ? (
+                            <span className={`${css.badge} ${css.badgeMuted}`} style={{ marginLeft: 6 }}>
+                              Paraphraser
+                            </span>
+                          ) : null}
                         </div>
-                      </label>
-                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className={css.ghostButton}
-                          disabled={busy}
-                          onClick={() => void handleActivateProvider(p.id, 'paraphraser')}
-                        >
-                          {p.is_paraphraser ? 'Paraphraser (active)' : 'Use as Paraphraser'}
-                        </button>
-                        <button
-                          type="button"
-                          className={css.button}
-                          disabled={busy}
-                          onClick={() => void handleTestSavedProvider(p.id)}
-                        >
-                          Test
-                        </button>
-                        <button
-                          type="button"
-                          className={css.ghostButton}
-                          disabled={busy}
-                          onClick={() => void handleDeleteSavedProvider(p.id)}
-                        >
-                          Delete
-                        </button>
+                        <div className={css.meta} style={{ fontSize: 12 }}>
+                          {p.model} · {p.base_url} {p.has_api_key ? '· Key sealed' : ''}
+                        </div>
                       </div>
-                    </li>
-                  )
-                })}
-              </ul>
-            ) : (
-              <p className={css.meta} style={{ margin: '4px 0 8px' }}>
-                No saved provider profiles yet. Add up to {maxProviders} OpenAI-compatible profiles to switch quickly.
-              </p>
-            )}
+                    </label>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={css.ghostButton}
+                        disabled={busy}
+                        onClick={() => void handleActivateProvider(p.id, 'paraphraser')}
+                      >
+                        {p.is_paraphraser ? 'Paraphraser (active)' : 'Use as Paraphraser'}
+                      </button>
+                      <button
+                        type="button"
+                        className={css.button}
+                        disabled={busy}
+                        onClick={() => void handleTestSavedProvider(p.id)}
+                      >
+                        Test
+                      </button>
+                      <button
+                        type="button"
+                        className={css.ghostButton}
+                        disabled={busy}
+                        onClick={() => void handleDeleteSavedProvider(p.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          ) : null}
 
-            {showAddForm ? (
-              <form
-                className={css.formStack}
-                data-testid="add-ai-provider-form"
-                style={{ marginTop: 10, padding: 12, border: '1px solid #DCE5F2', borderRadius: 10, background: '#FAFBFD' }}
-                onSubmit={(e) => void handleAddProvider(e)}
-              >
+          {showAddForm ? (
+            <form
+              className={css.formStack}
+              data-testid="add-ai-provider-form"
+              style={{ padding: 12, border: '1px solid #DCE5F2', borderRadius: 12, background: '#FAFBFD' }}
+              onSubmit={(e) => void handleSaveProvider(e)}
+            >
+              {multiSupported ? (
                 <div className={css.field}>
-                  <label htmlFor="new-provider-nickname" className={css.fieldLabel}>
+                  <label htmlFor="ai-provider-nickname" className={css.fieldLabel}>
                     Nickname
                   </label>
                   <input
-                    id="new-provider-nickname"
+                    id="ai-provider-nickname"
                     type="text"
                     className={css.input}
-                    placeholder="e.g. Fast Local Llama or OpenRouter Mini"
-                    value={newNickname}
-                    onChange={(e) => setNewNickname(e.target.value)}
+                    placeholder="e.g. OpenRouter Mini or Local Ollama"
+                    value={nickname}
+                    disabled={saving || testing}
+                    onChange={(e) => setNickname(e.target.value)}
                   />
                 </div>
-                <div className={css.field}>
-                  <label htmlFor="new-provider-preset" className={css.fieldLabel}>
-                    Preset
-                  </label>
-                  <select
-                    id="new-provider-preset"
-                    className={css.input}
-                    value={newPreset}
-                    onChange={(e) => {
-                      const next = e.target.value as AiProviderPreset
-                      setNewPreset(next)
-                      setNewBaseUrl(next === 'openrouter' ? OPENROUTER_BASE_URL : LOCAL_DEFAULT_BASE_URL)
-                    }}
-                  >
-                    <option value="openrouter">OpenRouter</option>
-                    <option value="openai_compatible">OpenAI-Compatible (Local / Cloud)</option>
-                  </select>
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="new-provider-url" className={css.fieldLabel}>
-                    Base URL
-                  </label>
-                  <input
-                    id="new-provider-url"
-                    type="url"
-                    className={css.input}
-                    value={newBaseUrl}
-                    onChange={(e) => setNewBaseUrl(e.target.value)}
-                  />
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="new-provider-model" className={css.fieldLabel}>
-                    Model
-                  </label>
-                  <input
-                    id="new-provider-model"
-                    type="text"
-                    className={css.input}
-                    placeholder="openai/gpt-4o-mini"
-                    value={newModel}
-                    onChange={(e) => setNewModel(e.target.value)}
-                  />
-                </div>
-                <div className={css.field}>
-                  <label htmlFor="new-provider-key" className={css.fieldLabel}>
-                    API key (sealed on server)
-                  </label>
-                  <input
-                    id="new-provider-key"
-                    type="password"
-                    autoComplete="off"
-                    className={css.input}
-                    placeholder="Optional for local endpoints"
-                    value={newApiKey}
-                    onChange={(e) => setNewApiKey(e.target.value)}
-                  />
-                </div>
-                <div className={css.formActions}>
-                  <button type="submit" className={`${css.button} ${css.primaryButton}`} disabled={saving}>
-                    {saving ? 'Saving…' : 'Save new provider'}
-                  </button>
-                </div>
-              </form>
-            ) : null}
-          </div>
-        </>
+              ) : null}
+
+              <div className={css.field}>
+                <label htmlFor="ai-provider-preset" className={css.fieldLabel}>
+                  Provider preset
+                </label>
+                <select
+                  id="ai-provider-preset"
+                  className={css.input}
+                  value={preset}
+                  disabled={saving || testing}
+                  onChange={(e) => handlePresetChange(e.target.value as AiProviderPreset)}
+                >
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="openai_compatible">OpenAI-Compatible (Local / Cloud)</option>
+                </select>
+              </div>
+
+              <div className={css.field}>
+                <label htmlFor="ai-provider-base-url" className={css.fieldLabel}>
+                  Base URL
+                </label>
+                <input
+                  id="ai-provider-base-url"
+                  type="url"
+                  className={css.input}
+                  placeholder={preset === 'openrouter' ? OPENROUTER_BASE_URL : LOCAL_DEFAULT_BASE_URL}
+                  value={baseUrl}
+                  disabled={saving || testing}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                />
+              </div>
+
+              <div className={css.field}>
+                <label htmlFor="ai-provider-model" className={css.fieldLabel}>
+                  Model name
+                </label>
+                <input
+                  id="ai-provider-model"
+                  type="text"
+                  className={css.input}
+                  placeholder={preset === 'openrouter' ? 'openai/gpt-4o-mini' : 'llama3.2:latest'}
+                  value={model}
+                  disabled={saving || testing}
+                  onChange={(e) => setModel(e.target.value)}
+                />
+              </div>
+
+              <div className={css.field}>
+                <label htmlFor="ai-provider-api-key" className={css.fieldLabel}>
+                  API key (sealed on server)
+                </label>
+                <input
+                  id="ai-provider-api-key"
+                  type="password"
+                  autoComplete="off"
+                  className={css.input}
+                  placeholder="Optional for local endpoints"
+                  value={apiKey}
+                  disabled={saving || testing}
+                  onChange={(e) => setApiKey(e.target.value)}
+                />
+              </div>
+
+              <div className={css.formActions}>
+                <button
+                  type="submit"
+                  className={`${css.button} ${css.primaryButton}`}
+                  disabled={saving || testing}
+                >
+                  {saving ? 'Saving…' : 'Save provider'}
+                </button>
+                <button
+                  type="button"
+                  className={css.button}
+                  disabled={saving || testing}
+                  onClick={() => void handleTestFormConnection()}
+                >
+                  {testing ? 'Testing…' : 'Test connection'}
+                </button>
+              </div>
+            </form>
+          ) : null}
+        </div>
       )}
 
       {statusMsg ? (

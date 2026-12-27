@@ -425,42 +425,93 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       : 10;
     const limit = Math.max(1, Math.min(25, rawLimit));
 
-    let candidates: RecordView[] = [];
+    const candidateIds: string[] = [];
+    const seenIds = new Set<string>();
+    let skippedPhi = 0;
+    const pushCandidateId = (rawId: string) => {
+      const trimmed = rawId.trim();
+      if (!trimmed || seenIds.has(trimmed)) return;
+      seenIds.add(trimmed);
+      candidateIds.push(trimmed);
+    };
+
     if (Array.isArray(body.record_ids) && body.record_ids.length > 0) {
-      const ids = body.record_ids
-        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-        .slice(0, 25);
-      for (const id of ids) {
-        try {
-          const rec = await deps.records.getRecord(id.trim());
-          // Qodo #9: Only score non-trashed mail records (suggestion facets are mail-scoped).
-          if (rec.kind === 'mail' && !rec.current.trashed) candidates.push(rec);
-        } catch {
-          // Skip missing IDs gracefully in batch runner
-        }
+      for (const x of body.record_ids) {
+        if (candidateIds.length >= limit) break;
+        if (typeof x === 'string') pushCandidateId(x);
       }
     } else {
       const force = body.force === true;
-      let cursor: string | undefined;
-      for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
-        const queried = await deps.records.queryRecords({
-          kinds: ['mail'],
-          limit: Math.min(100, limit * 3),
-          ...(cursor ? { cursor } : {}),
-        });
-        for (const r of queried.rows) {
-          if (candidates.length >= limit) break;
-          if (r.current.trashed) continue;
-          const disp = r.current.fields.disposition;
-          if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-          // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
-          if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
-            continue;
+      // Score newest-first (matching Inbox page 1 order) using queryRecordsSlim when available.
+      const slimCapable = deps.records as {
+        queryRecordsSlim?: (q: {
+          kinds?: string[];
+          inbox_only?: boolean;
+          limit?: number;
+          cursor?: string | null;
+        }) => Promise<{ items: Array<{ id: string; trashed: boolean; fields: Record<string, unknown> }>; next_cursor: string | null }>;
+      };
+      const isProtectedFields = (fields: Record<string, unknown>, sensitivity?: string) => {
+        const s = typeof sensitivity === 'string' ? sensitivity.trim().toLowerCase() : ''
+        const fs = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''
+        return s === 'phi' || s === 'vault' || fs === 'phi' || fs === 'vault'
+          || fields.patient_classified === true
+          || fields.telemetry_excluded === true
+          || fields.held === true
+          || (typeof fields.held === 'string' && fields.held.trim().length > 0)
+      };
+      if (typeof slimCapable.queryRecordsSlim === 'function') {
+        let cursor: string | null = null;
+        for (let page = 0; page < 10 && candidateIds.length < limit; page += 1) {
+          const queried = await slimCapable.queryRecordsSlim({
+            kinds: ['mail'],
+            inbox_only: true,
+            limit: Math.min(100, limit * 3),
+            cursor,
+          });
+          for (const item of queried.items) {
+            if (candidateIds.length >= limit) break;
+            if (item.trashed) continue;
+            if (isProtectedFields(item.fields)) {
+              skippedPhi += 1;
+              continue;
+            }
+            const disp = item.fields.disposition;
+            if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
+            if (!force && item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion) {
+              continue;
+            }
+            pushCandidateId(item.id);
           }
-          candidates.push(r);
+          if (!queried.next_cursor || queried.items.length === 0) break;
+          cursor = queried.next_cursor;
         }
-        if (!queried.next_cursor || queried.rows.length === 0) break;
-        cursor = queried.next_cursor;
+      } else {
+        let cursor: string | undefined;
+        for (let page = 0; page < 10 && candidateIds.length < limit; page += 1) {
+          const queried = await deps.records.queryRecords({
+            kinds: ['mail'],
+            limit: Math.min(100, limit * 3),
+            ...(cursor ? { cursor } : {}),
+          });
+          for (const r of queried.rows) {
+            if (candidateIds.length >= limit) break;
+            if (r.current.trashed) continue;
+            if (isPhiOrProtectedRecord(r)) {
+              skippedPhi += 1;
+              continue;
+            }
+            const disp = r.current.fields.disposition;
+            if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
+            // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
+            if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
+              continue;
+            }
+            pushCandidateId(r.id);
+          }
+          if (!queried.next_cursor || queried.rows.length === 0) break;
+          cursor = queried.next_cursor;
+        }
       }
     }
 
@@ -470,7 +521,6 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       : null;
 
     let processed = 0;
-    let skippedPhi = 0;
     const failedIds: string[] = [];
     const results: Array<{
       record_id: string;
@@ -480,12 +530,12 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       used_external: boolean;
     }> = [];
 
-    for (const candidate of candidates) {
-      // CR #5066709917: Reload the latest record right before preparing/transmitting so any concurrent
+    for (const candidateId of candidateIds) {
+      // CR #5066709917: Fetch the latest record once right before preparing/transmitting so any concurrent
       // Patient/Classified toggle aborts external AI transmission immediately.
       let rec: RecordView;
       try {
-        rec = await deps.records.getRecord(candidate.id);
+        rec = await deps.records.getRecord(candidateId);
       } catch {
         continue;
       }

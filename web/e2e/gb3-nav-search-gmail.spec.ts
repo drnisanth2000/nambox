@@ -16,7 +16,7 @@ test.describe('GB3 Navigation Shell, ⌘K Search, Gmail Tabs & Last pulled', () 
 
     await page.goto('/')
     await expect(page).toHaveURL(/\/inbox/)
-    await expect(page.getByRole('heading', { level: 1, name: 'Inbox' })).toBeVisible()
+    await expect(page.getByRole('heading', { level: 1, name: /^Inbox/ })).toBeVisible()
 
     // Zero horizontal overflow at Desktop (1440x900), Tablet (834x1120), Phone (390x844).
     const overflow = await page.evaluate(() => ({
@@ -49,14 +49,14 @@ test.describe('GB3 Navigation Shell, ⌘K Search, Gmail Tabs & Last pulled', () 
 
       // Collapsible rail on desktop.
       await page.getByRole('button', { name: 'Collapse the sidebar' }).click()
-      await expect(page.getByText('Clinic workspace')).toBeHidden()
+      await expect(page.getByTestId('sidebar-subtitle')).toBeHidden()
       await page.getByRole('button', { name: 'Expand the sidebar' }).click()
-      await expect(page.getByText('Clinic workspace')).toBeVisible()
+      await expect(page.getByTestId('sidebar-subtitle')).toBeVisible()
     } else {
       // Tablet compact rail starts collapsed and can expand.
-      await expect(page.getByText('Clinic workspace')).toBeHidden()
+      await expect(page.getByTestId('sidebar-subtitle')).toBeHidden()
       await page.getByRole('button', { name: 'Expand the sidebar' }).click()
-      await expect(page.getByText('Clinic workspace')).toBeVisible()
+      await expect(page.getByTestId('sidebar-subtitle')).toBeVisible()
       await page.getByRole('button', { name: 'Collapse the sidebar' }).click()
     }
 
@@ -82,7 +82,7 @@ test.describe('GB3 Navigation Shell, ⌘K Search, Gmail Tabs & Last pulled', () 
     await expect(page).toHaveURL(/tab=spam/)
     await expect(page.getByTestId('mail-readonly-banner')).toContainText(/Not Spam/i)
 
-    await tablist.getByRole('tab', { name: /Primary/i }).click()
+    await tablist.getByRole('tab', { name: /Needs you/i }).click()
     await expect(page.getByTestId('mail-readonly-banner')).toBeHidden()
 
     expect(errors).toEqual([])

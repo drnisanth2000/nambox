@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // E2 acceptance: views by tag, one mail in several views, a suggestion card with its source,
 // and the side-by-side display that stays hidden on the blind tenth until the owner decides.
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { fixedClock } from '../../api/clock'
 import { StandInApi } from '../../api/standin/StandInApi'
@@ -342,10 +342,10 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
     expect(within(bar).queryByRole('button', { name: /delete forever/i })).toBeNull()
   })
 
-  it('1-click Ignore & Bin shows 5s Undo toast and Undo restores the mail', async () => {
+  it('1-click Delete (Ignore & Bin) shows 5s Undo toast and Undo restores the mail', async () => {
     await renderInbox()
     open('Invoice for November')
-    const ignoreBinBtn = await screen.findByTestId('ignore-and-bin-btn')
+    const ignoreBinBtn = await screen.findByTestId('prime-action-delete')
     fireEvent.click(ignoreBinBtn)
 
     expect(await screen.findByTestId('undo-toast')).toBeTruthy()
@@ -376,6 +376,7 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
       expect(toggle.getAttribute('aria-pressed')).toBe('true')
 
       // Collapse & expand right panel preserves draft state (CR #43)
+      fireEvent.click(screen.getByTestId('categorisation-toggle'))
       fireEvent.change(screen.getByLabelText('Internal Remark'), { target: { value: 'Keep this note' } })
       fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
       expect(screen.getByTestId('inbox-right-panel').hasAttribute('hidden')).toBe(true)
@@ -468,7 +469,9 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
 
       // Confirming declassification sends confirm_declassify: true
       fireEvent.click(screen.getByTestId('confirm-declassify-btn'))
-      await screen.findByText('Mark Patient / Classified')
+      await vi.waitFor(() => {
+        expect(screen.getByTestId('patient-classified-toggle').getAttribute('aria-pressed')).toBe('false')
+      })
       expect(
         fetchCalls.some((c) => c.url.endsWith('/api/v1/patient/mail-1/toggle')
           && c.body?.includes('"classified":false')
@@ -502,7 +505,7 @@ describe('Inbox GB4 accordion, quarantine, batch bar, keyboard triage & banners'
     })
 
     open('Invoice for November')
-    const ignoreBinBtn = await screen.findByTestId('ignore-and-bin-btn')
+    const ignoreBinBtn = await screen.findByTestId('prime-action-delete')
     vi.useFakeTimers()
     try {
       fireEvent.click(ignoreBinBtn)
@@ -769,6 +772,7 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
       expect(within(drawer).getByTestId('proposal-command-center')).toBeTruthy()
 
       // CodeRabbit Major #3: Type a draft remark, close drawer, reopen same row -> draft is preserved!
+      fireEvent.click(within(drawer).getByTestId('categorisation-toggle'))
       fireEvent.change(within(drawer).getByLabelText('Internal Remark'), { target: { value: 'Mobile draft note' } })
 
       // Close button closes drawer
@@ -870,10 +874,10 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     // No separate Quick Captures banner above Inbox
     expect(screen.queryByTestId('inbox-captures-section')).toBeNull()
 
-    // Quick Capture renders inside Inbox list with Quick Capture pill; mail renders with Email pill, snippet, paperclip, and local AM/PM time
+    // Quick Capture renders inside Inbox list with Quick Capture pill; regular email stays clean without redundant Email pill
     expect(await screen.findByTestId('inbox-row-cap-qa-1')).toBeTruthy()
     expect(screen.getByTestId('source-pill-cap-qa-1').textContent).toBe('Quick Capture')
-    expect(screen.getByTestId('source-pill-mail-1').textContent).toBe('Email')
+    expect(screen.queryByTestId('source-pill-mail-1')).toBeNull()
     expect(screen.getByTestId('row-snippet-mail-1').textContent).toContain('Synthetic monthly invoice details enclosed.')
     expect(screen.getByTestId('row-attachment-mail-1')).toBeTruthy()
     expect(screen.getByTestId('row-time-mail-1').textContent).toMatch(/AM|PM/i)
@@ -926,21 +930,21 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     render(<ApiProvider api={wrapped}><Inbox /></ApiProvider>)
     await screen.findByText('Synthetic Mail #1')
 
-    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('1–100 of 125')
+    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('Showing 1–100 of 125')
     expect(screen.queryByText('Synthetic Mail #101')).toBeNull()
     expect((screen.getByTestId('inbox-page-prev') as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByTestId('inbox-page-next') as HTMLButtonElement).disabled).toBe(false)
 
     fireEvent.click(screen.getByTestId('inbox-page-next'))
     expect(await screen.findByText('Synthetic Mail #101')).toBeTruthy()
-    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('101–125 of 125')
+    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('Showing 101–125 of 125')
     expect(screen.queryByText('Synthetic Mail #1')).toBeNull()
     expect((screen.getByTestId('inbox-page-next') as HTMLButtonElement).disabled).toBe(true)
 
     // Switching workspace view resets pagination to page 1
     view('Company')
     expect(await screen.findByText('Synthetic Mail #1')).toBeTruthy()
-    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('1–10 of 10')
+    expect(screen.getByTestId('inbox-pagination-range').textContent).toBe('Showing 1–10 of 10')
   })
 
   it('masks held and un-decrypted PHI records, suppresses attachments/FilingPicker/pdf.file, and keeps 3-engine proposals not_run (Critical #1)', async () => {
@@ -1079,6 +1083,7 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     })
 
     open('Invoice for November')
+    fireEvent.click(await screen.findByTestId('edit-filing-path-btn'))
     const filingBox = await screen.findByTestId('filing-target-box')
     expect(within(filingBox).getByRole('button', { name: 'Apply to filing draft' })).toBeTruthy()
 
@@ -1269,7 +1274,7 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     })
 
     open('Discardable Note')
-    const ignoreBtn = await screen.findByTestId('ignore-and-bin-btn')
+    const ignoreBtn = await screen.findByTestId('prime-action-delete')
     vi.useFakeTimers()
     try {
       fireEvent.click(ignoreBtn)
@@ -1365,12 +1370,12 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     expect(accordion).toBeTruthy()
     expect(screen.getByTestId('inbox-right-panel')).toBeTruthy()
 
-    // R12: Drag splitter & collapse right panel persist to localStorage
+    // R12: Drag splitter & collapse right panel persist to localStorage (default 560 + 60 = 620)
     const splitter = screen.getByTestId('inbox-splitter')
     fireEvent.mouseDown(splitter, { clientX: 800 })
     fireEvent.mouseMove(window, { clientX: 740 })
     fireEvent.mouseUp(window)
-    expect(window.localStorage.getItem('nambox.ui.rightPanelWidth')).toBe('500')
+    expect(window.localStorage.getItem('nambox.ui.rightPanelWidth')).toBe('620')
 
     fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
     expect(window.localStorage.getItem('nambox.ui.rightPanelCollapsed')).toBe('true')

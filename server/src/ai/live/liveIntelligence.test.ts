@@ -496,4 +496,40 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     expect(delPct.status).toBe(200);
     expect(((await delPct.json()) as { terms: unknown[] }).terms).toHaveLength(0);
   });
+
+  it('Round-2 cleanup: /proposals/run-now prefers newest-first queryRecordsSlim order (matching Inbox Page 1)', async () => {
+    const secrets = makeMemorySecrets();
+    const settingsConfig = new SettingsConfigService({ secrets, tenantId: TENANT_ID });
+    const oldest = makeRecord({ id: 'rec-oldest-001', fields: { title: 'Oldest Page 10 invoice' } });
+    const newest = makeRecord({ id: 'rec-newest-999', fields: { title: 'Newest Page 1 invoice' } });
+    const base = makeMemoryRecords([oldest, newest]);
+    const slimAware = {
+      ...base,
+      async queryRecordsSlim() {
+        return {
+          items: [
+            { id: newest.id, trashed: false, fields: newest.current.fields },
+            { id: oldest.id, trashed: false, fields: oldest.current.fields },
+          ],
+          next_cursor: null,
+        };
+      },
+    };
+    const app = createApiRouter({
+      settingsConfig,
+      tenantId: TENANT_ID,
+      liveAi: { secrets, records: slimAware },
+    });
+
+    const runRes = await postJson(app, '/proposals/run-now', { limit: 1 });
+    expect(runRes.status).toBe(200);
+    const data = (await runRes.json()) as {
+      processed: number;
+      results: Array<{ record_id: string }>;
+    };
+    expect(data.processed).toBe(1);
+    expect(data.results[0]!.record_id).toBe('rec-newest-999');
+    expect(base.store.get('rec-newest-999')!.current.fields.ai_suggestion).toBeTruthy();
+    expect(base.store.get('rec-oldest-001')!.current.fields.ai_suggestion).toBeUndefined();
+  });
 });

@@ -113,8 +113,8 @@ describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
     // Click "+ Add Provider"
     fireEvent.click(screen.getByTestId('add-ai-provider-btn'))
     fireEvent.change(screen.getByLabelText('Nickname'), { target: { value: 'Local Ollama' } })
-    fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'llama3.2:latest' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save new provider' }))
+    fireEvent.change(screen.getByLabelText('Model name'), { target: { value: 'llama3.2:latest' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save provider' }))
 
     expect(await screen.findByText('Saved providers (2 / 5)')).toBeTruthy()
     expect(screen.getByText('Local Ollama')).toBeTruthy()
@@ -128,5 +128,20 @@ describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
       expect(screen.getByRole('button', { name: 'Paraphraser (active)' })).toBeTruthy()
     })
     expect(fetchMock).toHaveBeenCalled()
+  })
+
+  it('surfaces loadError and Retry button when both provider endpoints fail with 500 (Major #2)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ message: 'Database unavailable' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    render(<AiProviderCard />)
+
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+    expect(screen.queryByText(/Saved providers \(0 \/ 5\)/)).toBeNull()
   })
 })

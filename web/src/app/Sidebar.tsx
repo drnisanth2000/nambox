@@ -1,11 +1,11 @@
-// GB3 (V2-07): refactored collapsible navigation shell.
-// Primary nav: Today, Inbox, MyBox, Outbox.
-// Workspace group: Clinic, Home & Bills, Education, Personal (merged with registry tags).
-// Bottom utility Settings groups Devices, Rules, Study, Audit while keeping all legacy routes alive.
-import { useState } from 'react'
+// GB3 (V2-07) & Round-2 UI Cleanup: Clean 224px collapsible navigation shell matching the
+// frozen LifeMap palette mockups (nambox_proposal_tab_ui).
+// Primary nav: Inbox, Outbox, MyBox with live count badges.
+// Compact filter dropdowns: WORKSPACES, FILTER BY LABEL, FILTER BY TAGS.
+// Compact bottom utility row (Devices, Study, Audit) + Owner footer with theme, settings, kill switch.
 import type { WorkspaceOption } from '../api/mailV2'
 import { Icon, type IconName } from './icons'
-import { Link, matchWorkspaceRoute, useLocationSearch, useRoute, workspacePath } from './router'
+import { Link, matchWorkspaceRoute, navigate, useLocationSearch, useRoute, workspacePath } from './router'
 import { useApiData } from './useApiData'
 import type { UiPreferences } from './preferences'
 import css from './Sidebar.module.css'
@@ -102,7 +102,7 @@ function LiveItem({
       className={`${css.item} ${active ? css.active : ''}`}
       {...(onNavigate ? { onClick: onNavigate } : {})}
     >
-      <Icon name={icon} />
+      <Icon name={icon} size={16} strokeWidth={1.85} />
       <span className={css.label}>{label}</span>
       {typeof badge === 'number' && badge > 0 ? (
         <span className={css.badge} data-testid={badgeTestId} aria-hidden="true">
@@ -159,10 +159,6 @@ export function Sidebar({
   const searchParams = new URLSearchParams(search)
   const activeTag = matchTagRoute(route)
   const activeLabel = route === '/inbox' ? (searchParams.get('label') || null) : null
-  const [workspacesOpen, setWorkspacesOpen] = useState(true)
-  const [tagsOpen, setTagsOpen] = useState(true)
-  const [labelsOpen, setLabelsOpen] = useState(true)
-  const [settingsOpen, setSettingsOpen] = useState(true)
 
   const account = useApiData((api) => api.getAccount(), [], { cacheKey: 'shell:account' })
   const kill = useApiData((api) => api.getKillSwitch(), [route], { cacheKey: 'shell:kill-switch' })
@@ -174,10 +170,46 @@ export function Sidebar({
   const activeWsOption = activeWorkspace
     ? workspaces.find((w) => w.key.toLowerCase() === activeWorkspace.toLowerCase())
     : null
+  const selectedWorkspaceValue = activeWsOption?.key ?? (activeWorkspace ?? '')
   const brandSubtitle = activeWorkspace
     ? `${activeWsOption?.label ?? activeWorkspace} workspace`
     : 'One inbox, one outbox'
   const accountDisplay = resolveAccountDisplay(account.data)
+
+  const tagOptions = activeTag && !DEFAULT_SIDEBAR_TAGS.some((t) => t.toLowerCase() === activeTag.toLowerCase())
+    ? [activeTag, ...DEFAULT_SIDEBAR_TAGS]
+    : DEFAULT_SIDEBAR_TAGS
+  const matchedTagOption = activeTag
+    ? tagOptions.find((t) => t.toLowerCase() === activeTag.toLowerCase())
+    : null
+  const selectedTagValue = matchedTagOption ?? (activeTag ?? '')
+
+  function handleWorkspaceChange(nextKey: string) {
+    if (!nextKey) {
+      navigate('/inbox')
+    } else {
+      navigate(workspacePath(nextKey))
+    }
+    onCloseMobile?.()
+  }
+
+  function handleLabelChange(nextLabel: string) {
+    if (!nextLabel) {
+      navigate('/inbox')
+    } else {
+      navigate(`/inbox?label=${encodeURIComponent(nextLabel)}`)
+    }
+    onCloseMobile?.()
+  }
+
+  function handleTagChange(nextTag: string) {
+    if (!nextTag) {
+      navigate('/inbox')
+    } else {
+      navigate(`/tags/${encodeURIComponent(nextTag)}`)
+    }
+    onCloseMobile?.()
+  }
 
   return (
     <>
@@ -197,12 +229,11 @@ export function Sidebar({
       >
         <div className={css.header}>
           <div className={css.logo}>
-            <Icon name="home" size={17} strokeWidth={2} />
+            <Icon name="box" size={18} strokeWidth={2} />
           </div>
           {collapsed ? null : (
             <div className={css.brand}>
-              NamBox
-              <br />
+              <span className={css.brandTitle}>NamBox</span>
               <span className={css.brandSub} data-testid="sidebar-subtitle">{brandSubtitle}</span>
             </div>
           )}
@@ -212,7 +243,7 @@ export function Sidebar({
             className={css.square}
             onClick={onToggleCollapsed}
           >
-            <Icon name="collapse" strokeWidth={1.8} />
+            <Icon name={collapsed ? 'chevronRight' : 'chevronLeft'} size={15} strokeWidth={2} />
           </button>
         </div>
 
@@ -244,145 +275,111 @@ export function Sidebar({
           })}
         </nav>
 
-        <div className={css.groupSection} role="group" aria-label="Workspaces">
-          <button
-            type="button"
-            className={css.groupToggle}
-            aria-expanded={workspacesOpen}
-            onClick={() => setWorkspacesOpen((v) => !v)}
-          >
-            <span>Workspaces</span>
-            <Icon name="chev" size={13} />
-          </button>
-          {workspacesOpen ? (
-            <nav aria-label="Workspace links" className={css.places}>
-              {workspaces.map((ws) => {
-                const to = workspacePath(ws.key)
-                const active = activeWorkspace?.toLowerCase() === ws.key.toLowerCase()
-                return (
-                  <Link
-                    key={ws.key}
-                    to={to}
-                    aria-label={ws.label}
-                    aria-current={active ? 'page' : undefined}
-                    className={`${css.item} ${active ? css.active : ''}`}
-                    {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
-                  >
-                    <span className={css.wsDot} aria-hidden="true" />
-                    <span className={css.label}>{ws.label}</span>
-                  </Link>
-                )
-              })}
-            </nav>
-          ) : null}
-        </div>
-
-        <div className={css.groupSection} role="group" aria-label="Tags">
-          <button
-            type="button"
-            className={css.groupToggle}
-            aria-expanded={tagsOpen}
-            onClick={() => setTagsOpen((v) => !v)}
-          >
-            <span>Tags</span>
-            <Icon name="chev" size={13} />
-          </button>
-          {tagsOpen ? (
-            <nav aria-label="Tag links" className={css.places}>
-              {DEFAULT_SIDEBAR_TAGS.map((tag) => {
-                const to = `/tags/${encodeURIComponent(tag)}`
-                const active = activeTag?.toLowerCase() === tag.toLowerCase()
-                return (
-                  <Link
-                    key={tag}
-                    to={to}
-                    aria-label={tag}
-                    aria-current={active ? 'page' : undefined}
-                    className={`${css.item} ${active ? css.active : ''}`}
-                    {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
-                  >
-                    <Icon name="tag" size={14} />
-                    <span className={css.label}>{tag}</span>
-                  </Link>
-                )
-              })}
-            </nav>
-          ) : null}
-        </div>
-
-        <div className={css.groupSection} role="group" aria-label="Labels">
-          <button
-            type="button"
-            className={css.groupToggle}
-            aria-expanded={labelsOpen}
-            onClick={() => setLabelsOpen((v) => !v)}
-          >
-            <span>Labels</span>
-            <Icon name="chev" size={13} />
-          </button>
-          {labelsOpen ? (
-            labels.length > 0 ? (
-              <nav aria-label="Label links" className={css.places}>
-                {labels.map((label) => {
-                  const to = `/inbox?label=${encodeURIComponent(label)}`
-                  const active = activeLabel?.toLowerCase() === label.toLowerCase()
-                  return (
-                    <Link
-                      key={label}
-                      to={to}
-                      aria-label={label}
-                      aria-current={active ? 'page' : undefined}
-                      className={`${css.item} ${active ? css.active : ''}`}
-                      {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
-                    >
-                      <span className={css.labelDot} aria-hidden="true" />
-                      <span className={css.label}>{label}</span>
-                    </Link>
-                  )
-                })}
-              </nav>
-            ) : (
-              <div className={css.placeholderList} data-testid="sidebar-labels-placeholder">
-                {PLACEHOLDER_GMAIL_LABELS.map((placeholder) => (
-                  <span key={placeholder} className={css.placeholderItem} aria-disabled="true">
-                    <span className={css.labelDotMuted} aria-hidden="true" />
-                    <span className={css.label}>{placeholder}</span>
-                  </span>
+        {!collapsed ? (
+          <div className={css.filtersStack} aria-label="Filters">
+            <div className={css.filterGroup}>
+              <label htmlFor="sidebar-workspace-select" className={css.filterLabel}>
+                WORKSPACES
+              </label>
+              <select
+                id="sidebar-workspace-select"
+                aria-label="Filter by workspace"
+                data-testid="sidebar-workspace-select"
+                className={css.filterSelect}
+                value={selectedWorkspaceValue}
+                onChange={(e) => handleWorkspaceChange(e.target.value)}
+              >
+                <option value="">All</option>
+                {workspaces.map((ws) => (
+                  <option key={ws.key} value={ws.key}>
+                    {ws.label}
+                  </option>
                 ))}
-                <span className={css.placeholderHint}>Sync Gmail to populate</span>
-              </div>
-            )
-          ) : null}
-        </div>
+                {activeWorkspace && !activeWsOption ? (
+                  <option value={activeWorkspace}>{activeWorkspace}</option>
+                ) : null}
+              </select>
+            </div>
+
+            <div className={css.filterGroup}>
+              <label htmlFor="sidebar-label-select" className={css.filterLabel}>
+                FILTER BY LABEL
+              </label>
+              <select
+                id="sidebar-label-select"
+                aria-label="Filter by label"
+                data-testid="sidebar-label-select"
+                className={css.filterSelect}
+                value={activeLabel ?? ''}
+                onChange={(e) => handleLabelChange(e.target.value)}
+              >
+                <option value="">Any</option>
+                {activeLabel && !labels.includes(activeLabel) ? (
+                  <option value={activeLabel}>{activeLabel}</option>
+                ) : null}
+                {labels.length > 0 ? (
+                  labels.map((lbl) => (
+                    <option key={lbl} value={lbl}>
+                      {lbl}
+                    </option>
+                  ))
+                ) : (
+                  <optgroup label="Sync Gmail to populate">
+                    {PLACEHOLDER_GMAIL_LABELS.map((placeholder) => (
+                      <option key={placeholder} value={placeholder} disabled>
+                        {placeholder}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              {labels.length === 0 ? (
+                <span className={css.placeholderHint} data-testid="sidebar-labels-placeholder">
+                  Sync Gmail to populate ({PLACEHOLDER_GMAIL_LABELS.join(', ')})
+                </span>
+              ) : null}
+            </div>
+
+            <div className={css.filterGroup}>
+              <label htmlFor="sidebar-tag-select" className={css.filterLabel}>
+                FILTER BY TAGS
+              </label>
+              <select
+                id="sidebar-tag-select"
+                aria-label="Filter by tags"
+                data-testid="sidebar-tag-select"
+                className={css.filterSelect}
+                value={selectedTagValue}
+                onChange={(e) => handleTagChange(e.target.value)}
+              >
+                <option value="">Any</option>
+                {tagOptions.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        ) : null}
 
         {!collapsed ? (
           <div className={css.settingsUtility}>
-            <button
-              type="button"
-              className={css.groupToggle}
-              aria-expanded={settingsOpen}
-              onClick={() => setSettingsOpen((v) => !v)}
-            >
-              <span>Settings</span>
-              <Icon name="chev" size={13} />
-            </button>
-            {settingsOpen ? (
-              <nav aria-label="Settings links" className={css.subNav}>
-                {SETTINGS_SUBLINKS.map((item) => (
-                  <Link
-                    key={item.to}
-                    to={item.to}
-                    aria-label={item.label}
-                    aria-current={route === item.to ? 'page' : undefined}
-                    className={`${css.subItem} ${route === item.to ? css.active : ''}`}
-                    {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
-                  >
-                    <Icon name={item.icon} size={14} />
-                    <span>{item.label}</span>
-                  </Link>
-                ))}
-              </nav>
-            ) : null}
+            <nav aria-label="Settings links" className={css.utilityStrip}>
+              {SETTINGS_SUBLINKS.map((item) => (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  aria-label={item.label}
+                  aria-current={route === item.to ? 'page' : undefined}
+                  className={`${css.utilityLink} ${route === item.to ? css.active : ''}`}
+                  {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+                >
+                  <Icon name={item.icon} size={13} />
+                  <span>{item.label}</span>
+                </Link>
+              ))}
+            </nav>
           </div>
         ) : null}
 
@@ -396,7 +393,7 @@ export function Sidebar({
             className={css.square}
             onClick={() => onPreferences((p) => ({ ...p, theme: NEXT_THEME[p.theme] }))}
           >
-            <Icon name={THEME_ICON[preferences.theme]} />
+            <Icon name={THEME_ICON[preferences.theme]} size={15} />
           </button>
           <Link
             to="/settings"
@@ -404,7 +401,7 @@ export function Sidebar({
             className={`${css.square} ${settingsActive ? css.active : ''}`}
             {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
           >
-            <Icon name="gear" strokeWidth={1.8} />
+            <Icon name="gear" size={15} strokeWidth={1.8} />
           </Link>
           <Link
             to="/settings"
@@ -412,7 +409,7 @@ export function Sidebar({
             className={`${css.square} ${css.power}`}
             {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
           >
-            <Icon name="power" />
+            <Icon name="power" size={15} />
             {kill.status === 'error' ? <span className={`${css.killDot} ${css.killUnknown}`} data-testid="kill-switch-unknown" /> : null}
             {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}
           </Link>
@@ -426,7 +423,7 @@ export function Sidebar({
             aria-label="Resize sidebar"
             aria-valuemin={200}
             aria-valuemax={320}
-            aria-valuenow={width ?? 248}
+            aria-valuenow={width ?? 224}
             data-testid="sidebar-splitter"
             className={css.resizeHandle}
             onMouseDown={onStartResize}

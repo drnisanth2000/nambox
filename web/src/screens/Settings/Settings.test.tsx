@@ -37,6 +37,9 @@ beforeEach(() => {
     if (url === '/api/v1/settings/send-as') {
       return new Response(JSON.stringify({ identities: [] }), { status: 200 })
     }
+    if (url === '/api/v1/settings/ai-providers') {
+      return new Response(JSON.stringify({ providers: [], active_id: null, paraphraser_provider_id: null, max_providers: 5 }), { status: 200 })
+    }
     if (url === '/api/v1/settings/ai-provider') {
       return new Response(JSON.stringify({
         preset: 'openrouter',
@@ -339,6 +342,9 @@ describe('Settings', () => {
     }
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/v1/settings/ai-providers') {
+        return new Response(JSON.stringify({ code: 'not_found' }), { status: 404 })
+      }
       if (url === '/api/v1/settings/ai-provider' && (!init?.method || init.method === 'GET')) {
         return new Response(JSON.stringify(providerState), { status: 200 })
       }
@@ -494,7 +500,10 @@ describe('Settings', () => {
         }
         return new Response(JSON.stringify({ identities: [] }), { status: 200 })
       }
-      if (url === '/api/v1/settings/ai-provider') {
+      if (url === '/api/v1/settings/ai-providers') {
+      return new Response(JSON.stringify({ providers: [], active_id: null, paraphraser_provider_id: null, max_providers: 5 }), { status: 200 })
+    }
+    if (url === '/api/v1/settings/ai-provider') {
         return new Response(JSON.stringify({
           preset: 'openrouter',
           base_url: 'https://openrouter.ai/api/v1',

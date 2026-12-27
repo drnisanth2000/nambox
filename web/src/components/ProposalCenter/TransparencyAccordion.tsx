@@ -138,10 +138,11 @@ export function TransparencyAccordion({
         onClick={() => setOpen((v) => !v)}
       >
         <span className={css.transparencyToggleLabel}>
-          <Icon name="shield" size={13} />
-          <span>LLM Transparency &amp; Codebook Redaction</span>
+          <Icon name={open ? 'chev' : 'chevronRight'} size={13} />
+          <span>
+            <strong>Transparency:</strong> Exact text sent to AI &amp; response · Highlight text to add to Codebook
+          </span>
         </span>
-        <Icon name="chev" size={13} />
       </button>
 
       {open ? (

@@ -61,11 +61,11 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
 
-    // All 5 steps visible by default
+    // 4 clean floating cards visible by default (redundant standalone Step 4 Triage removed)
     expect(screen.getByTestId('pipeline-step-1')).toBeTruthy()
     expect(screen.getByTestId('pipeline-step-2')).toBeTruthy()
     expect(screen.getByTestId('pipeline-step-3')).toBeTruthy()
-    expect(screen.getByTestId('pipeline-step-4')).toBeTruthy()
+    expect(screen.queryByTestId('pipeline-step-4')).toBeNull()
     expect(screen.getByTestId('pipeline-step-5')).toBeTruthy()
 
     // Quarantine lock badges on .xlsm and .exe; Save/Digest disabled on quarantined files
@@ -79,20 +79,24 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.queryByText(/delete attachment/i)).toBeNull()
     expect(within(exeGroup).getByRole('button', { name: "Don't save" })).toBeTruthy()
 
-    // Conditional filing target & password PDF box visible when PDF is saved + password_protected
-    expect(screen.getByTestId('filing-target-box')).toBeTruthy()
+    // Filing editor starts collapsed until [Edit path] is clicked; password PDF box visible when password_protected
+    const filingBox = screen.getByTestId('filing-target-box')
+    expect(filingBox.hidden).toBe(true)
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
+    expect(filingBox.hidden).toBe(false)
     expect(screen.getByTestId('pdf-password-box')).toBeTruthy()
 
-    // Separated NamBox vs Gmail zones in Step 3
+    // Categorisation starts compact 1-line summary and expands cleanly on + Edit to show separated NamBox vs Gmail zones
+    expect(screen.getByTestId('categorisation-compact-summary')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     expect(screen.getByTestId('step-3-nambox')).toBeTruthy()
     expect(screen.getByTestId('step-3-gmail')).toBeTruthy()
 
-    // Step 1 Ignore auto-collapses Steps 2-4
+    // Step 1 Ignore auto-collapses Attachment & Categorisation
     fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
     expect(screen.getByTestId('steps-2-4-collapsed')).toBeTruthy()
     expect(screen.queryByTestId('pipeline-step-2')).toBeNull()
     expect(screen.queryByTestId('pipeline-step-3')).toBeNull()
-    expect(screen.queryByTestId('pipeline-step-4')).toBeNull()
     // Trusted-sender warning appears when Ignore switches disposition to Bin
     expect(screen.getByTestId('trusted-sender-warning')).toBeTruthy()
   })
@@ -111,6 +115,9 @@ describe('ProposalCommandCenter (V2-36)', () => {
 
     expect(screen.getByTestId('hazel-rule-preview').textContent).toContain('Next time mail from billing@example.test arrives')
 
+    // Expand inline Ask AI to revise inside Suggested Plan & expand Categorisation to observe priority
+    fireEvent.click(screen.getByTestId('ask-ai-revise-btn'))
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Mark urgent and keep in inbox' } })
     fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
 
@@ -219,6 +226,7 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
 
+    fireEvent.click(screen.getByTestId('ask-ai-revise-btn'))
     fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Make urgent' } })
     fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
     expect(screen.getByRole('button', { name: 'Revising…' })).toBeTruthy()
@@ -237,6 +245,8 @@ describe('ProposalCommandCenter (V2-36)', () => {
 
     // Button is no longer stuck on "Revising…" and enables once Mail B has instruction text
     expect(screen.queryByRole('button', { name: 'Revising…' })).toBeNull()
+    fireEvent.click(screen.getByTestId('ask-ai-revise-btn'))
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'Keep normal' } })
     const reviseBtnB = screen.getByRole('button', { name: 'Revise draft' }) as HTMLButtonElement
     expect(reviseBtnB.disabled).toBe(false)
@@ -260,6 +270,8 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
 
+    fireEvent.click(screen.getByTestId('ask-ai-revise-btn'))
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     for (const phrase of ["don't mark urgent", 'do not set urgent', 'not urgent', 'combine these']) {
       fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: phrase } })
       fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
@@ -338,8 +350,9 @@ describe('ProposalCommandCenter (V2-36)', () => {
 
     expect(screen.getByTestId('pipeline-att-Q3-Report.docx')).toBeTruthy()
     expect(screen.getByTestId('pipeline-att-GST-Ledger.xlsx')).toBeTruthy()
-    expect(screen.getByTestId('att-password-2026-11-01 CoastalBank Statement.pdf').textContent).toContain('Password-protected')
+    expect(screen.getByTestId('pdf-password-box')).toBeTruthy()
 
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
     const filingBox = screen.getByTestId('filing-target-box')
     expect(within(filingBox).getByRole('button', { name: 'Google Drive' })).toBeTruthy()
     expect(within(filingBox).getByRole('button', { name: 'Local Drive' })).toBeTruthy()
@@ -392,15 +405,16 @@ describe('ProposalCommandCenter (V2-36)', () => {
     const rulesCard = within(strip).getByTestId('engine-proposal-rules') as HTMLButtonElement
 
     expect(mlCard.disabled).toBe(true)
-    expect(mlCard.textContent).toContain('Not run yet')
+    expect(mlCard.title).toContain('Not run yet')
     expect(aiCard.disabled).toBe(false)
     expect(rulesCard.disabled).toBe(false)
 
     fireEvent.click(aiCard)
     expect(onCommit).not.toHaveBeenCalled()
     expect(aiCard.getAttribute('aria-pressed')).toBe('true')
-    expect(screen.getByTestId('engine-applied-notice').textContent).toContain('Generative AI')
+    expect(screen.getByTestId('engine-applied-notice').textContent).toContain('AI')
     expect(screen.getByRole('radio', { name: 'Keep' }).getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     const namboxZone = screen.getByTestId('step-3-nambox')
     expect(within(namboxZone).getByRole('button', { name: 'Clinic' }).getAttribute('aria-pressed')).toBe('true')
   })
@@ -482,17 +496,18 @@ describe('ProposalCommandCenter (V2-36)', () => {
     )
 
     const strip = screen.getByTestId('three-engine-selector')
-    const tagsGroup = screen.getByRole('group', { name: 'Tags' })
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
+    const nbTagsZone = screen.getByTestId('categorisation-nb-tags')
 
-    // Select Generative AI -> Invoices pressed
+    // Select AI -> Invoices added
     fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
-    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
-    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('false')
+    expect(nbTagsZone.textContent).toContain('Invoices')
+    expect(nbTagsZone.textContent).not.toContain('Receipts ×')
 
-    // Switch to Plain Code / Rules -> Invoices cleared, Receipts pressed (no accumulation)
+    // Switch to Plain Code -> Invoices cleared, Receipts added (no accumulation)
     fireEvent.click(within(strip).getByTestId('engine-proposal-rules'))
-    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('false')
-    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('true')
+    expect(nbTagsZone.textContent).toContain('Receipts')
+    expect(within(nbTagsZone).queryByRole('button', { name: 'Remove Invoices' })).toBeNull()
 
     // Enable Ignore mode -> locks disposition to Bin even when clicking AI engine (disposition: keep)
     fireEvent.click(screen.getByRole('radio', { name: 'Ignore' }))
@@ -529,7 +544,8 @@ describe('ProposalCommandCenter (V2-36)', () => {
     // Qodo #6: Both receipt.pdf files with distinct sha256 hashes are preserved
     expect(screen.getAllByTestId('pipeline-att-receipt.pdf')).toHaveLength(2)
 
-    // Qodo #11: FilingPicker workspace does NOT silently press Personal in Step 3 NamBox chips
+    // Qodo #11: FilingPicker workspace does NOT silently press Personal in Categorisation NamBox chips
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     const namboxZone = screen.getByTestId('step-3-nambox')
     expect(within(namboxZone).getByRole('button', { name: 'Personal' }).getAttribute('aria-pressed')).toBe('false')
   })
@@ -568,20 +584,25 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
 
-    // CodeRabbit Minor #5: User manually selects 'Invoices' BEFORE clicking AI engine (which also proposes 'Invoices')
-    const tagsGroup = screen.getByRole('group', { name: 'Tags' })
-    fireEvent.click(within(tagsGroup).getByRole('button', { name: 'Invoices' }))
-    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
+    // CodeRabbit Minor #5: User manually adds 'Invoices' BEFORE clicking AI engine (which also proposes 'Invoices')
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
+    const nbTagsZone = screen.getByTestId('categorisation-nb-tags')
+    const tagsInput = within(nbTagsZone).getByLabelText('NB Tags')
+    fireEvent.change(tagsInput, { target: { value: 'Invoices' } })
+    fireEvent.keyDown(tagsInput, { key: 'Enter' })
+    expect(within(nbTagsZone).getByRole('button', { name: 'Remove Invoices' })).toBeTruthy()
 
     const strip = screen.getByTestId('three-engine-selector')
     fireEvent.click(within(strip).getByTestId('engine-proposal-ai'))
     fireEvent.click(within(strip).getByTestId('engine-proposal-rules'))
     // Manually selected 'Invoices' must NOT be stripped when switching engines
-    expect(within(tagsGroup).getByRole('button', { name: 'Invoices' }).getAttribute('aria-pressed')).toBe('true')
-    expect(within(tagsGroup).getByRole('button', { name: 'Receipts' }).getAttribute('aria-pressed')).toBe('true')
+    expect(within(nbTagsZone).getByRole('button', { name: 'Remove Invoices' })).toBeTruthy()
+    expect(within(nbTagsZone).getByRole('button', { name: 'Remove Receipts' })).toBeTruthy()
 
-    // CodeRabbit Major #1: Clearing Document date makes FilingPicker invalid -> disables Do it!
+    // CodeRabbit Major #1: Clearing Document date in Edit path makes FilingPicker invalid -> disables Approve!
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
     const filingBox = screen.getByTestId('filing-target-box')
+    expect((within(filingBox).getByLabelText('Document type') as HTMLInputElement).value).toBe('Invoice')
     fireEvent.change(within(filingBox).getByLabelText('Document date'), { target: { value: '' } })
     const doItBtn = screen.getByTestId('do-it-btn') as HTMLButtonElement
     expect(doItBtn.disabled).toBe(true)
@@ -649,15 +670,17 @@ describe('ProposalCommandCenter (V2-36)', () => {
     fireEvent.click(followUpCb)
     expect(followUpCb.checked).toBe(false)
 
+    // R19: Edit path starts collapsed (hidden) and toggles open; Categorisation starts compact and toggles open
     const filingBox = screen.getByTestId('filing-target-box')
-    expect(filingBox.hidden).toBe(false)
-    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
     expect(filingBox.hidden).toBe(true)
     fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
     expect(filingBox.hidden).toBe(false)
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
+    expect(filingBox.hidden).toBe(true)
 
-    fireEvent.click(screen.getByTestId('categorisation-toggle'))
     expect(screen.getByTestId('categorisation-compact-summary')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
+    expect(screen.getByTestId('categorisation-editor')).toBeTruthy()
 
     // MAJOR-3 (V2-25): nambox:logout wipes in-memory custom Codebook terms
     fireEvent(window, new CustomEvent('nambox:logout'))

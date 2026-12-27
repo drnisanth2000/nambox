@@ -4,7 +4,7 @@ import type { FilingTarget, RecordView } from '../../api/contract'
 export type RetentionMode = 'ignore' | 'one_liner' | 'summary_points' | 'full_mail'
 
 /** Per-attachment action. Note: Gmail has NO "delete attachment" action — use "dont_save". */
-export type AttachmentAction = 'save' | 'digest' | 'dont_save' | 'rename'
+export type AttachmentAction = 'save' | 'save_summary' | 'digest' | 'dont_save' | 'rename'
 
 export type PriorityLevel = 'low' | 'normal' | 'high' | 'urgent'
 
@@ -28,6 +28,8 @@ export type FollowUpAction =
   | 'pin'
   | 'mark_duplicate'
 
+export type ReplySendMode = 'save_draft' | 'send' | 'leave_it'
+
 export interface MailAttachmentItem {
   id: string
   name: string
@@ -42,12 +44,22 @@ export interface MailAttachmentItem {
   autoSkippedSignature: boolean
 }
 
+export interface CustomCodebookRule {
+  term: string
+  token: string
+}
+
 export interface ProposalDraftState {
   retention: RetentionMode
+  includeFileInNb?: boolean
+  editableSummary?: string
   attachmentActions: Record<string, AttachmentAction>
   attachmentRenames: Record<string, string>
+  includeAttachment?: boolean
   filingTarget: FilingTarget
   filingFolder: string
+  separateLocalPath?: boolean
+  localFilingFolder?: string
   filingFileName?: string | null
   filingPasswordProtected?: boolean
   filingFyFolder?: string | null
@@ -56,20 +68,33 @@ export interface ProposalDraftState {
   filingWorkspace?: string
   filingValid?: boolean
   filingError?: string | null
+  includeCategorisation?: boolean
   workspaces: string[]
   department: string
   gmailLabels: string[]
+  nbLabels?: string[]
   removeInbox: boolean
   priority: PriorityLevel
   stage: TriageStage
   waitingOn: string
   tags: string[]
   disposition: GmailDisposition
+  includeFollowUp?: boolean
   followUps: FollowUpAction[]
   replyText: string
+  replySendMode?: ReplySendMode
+  replyFrom?: string
+  replyTo?: string
   forwardTo: string
   taskTitle: string
   snoozeUntil: string
+  snoozeDate?: string
+  snoozeTime?: string
+  snoozeNote?: string
+  calendarSummary?: string
+  calendarDate?: string
+  calendarTime?: string
+  markUnread?: boolean
   internalRemark: string
   aiInstruction: string
   learnRule: boolean
@@ -96,6 +121,9 @@ export interface EngineProposalOption {
   tags: string[]
   disposition: GmailDisposition | null
   rationale?: string
+  confidence?: number
+  redactedPrompt?: string
+  rawResponse?: string
 }
 
 export interface SimilarMailRef {

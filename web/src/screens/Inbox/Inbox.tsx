@@ -1263,12 +1263,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     // Step 2: Saved or Renamed non-quarantined PDF attachments -> approval-gated pdf.file proposals
     // Critical #1: Never run pdf.file on held or un-decrypted PHI records.
     // Qodo #2 & #3: Only submit PDFs to pdf.file, and apply shared FilingPicker filename only for single-PDF emails.
-    if (draft.retention !== 'ignore' && !isMaskedTarget) {
+    if (draft.retention !== 'ignore' && draft.includeAttachment !== false && !isMaskedTarget) {
       const attachments = extractAttachments(target)
       const savedPdfs = attachments.filter((att) => {
         if (att.quarantined || !att.isPdf) return false
         const act = draft.attachmentActions[att.id]
-        return act === 'save' || act === 'rename'
+        return act === 'save' || act === 'save_summary' || act === 'rename'
       })
       if (savedPdfs.length > 0 && draft.filingValid === false) {
         setFailedStep({

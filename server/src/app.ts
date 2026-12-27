@@ -60,6 +60,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.capture !== undefined
     || opts.zoho !== undefined
     || opts.settingsConfig !== undefined
+    || opts.liveAi !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -92,6 +93,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.capture !== undefined ? { capture: opts.capture } : {}),
       ...(opts.zoho !== undefined ? { zoho: opts.zoho } : {}),
       ...(opts.settingsConfig !== undefined ? { settingsConfig: opts.settingsConfig } : {}),
+      ...(opts.liveAi !== undefined ? { liveAi: opts.liveAi } : {}),
     }));
   }
 

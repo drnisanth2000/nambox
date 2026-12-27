@@ -15,7 +15,7 @@ export type Fields = Record<string, unknown>;
 export interface Version { id: string; record_id: string; seq: number; parent_version_id: string | null;
   fields: Fields; body: string; trashed: boolean; content_hash: string; created_at: string;
   created_by: string; source: 'create' | 'approval' | 'owner_edit' }
-export interface RecordView { id: string; kind: string; current: Version }
+export interface RecordView { id: string; kind: string; current: Version; sensitivity?: string; has_encrypted_fields?: boolean }
 export type ProposalState = 'pending' | 'approved' | 'refused' | 'superseded' | 'expired';
 export type ProposalOrigin = 'rule' | 'agent' | 'owner_edit' | 'revert';
 // `body` and `trashed` appear in `changes` as pseudo-facets when they change.

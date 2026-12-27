@@ -138,6 +138,10 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     coreMailFacet('expected_amount_inr', 'Expected Amount (INR)', 'number'),
     coreMailFacet('reference_id', 'Reference ID', 'text'),
     coreMailFacet('closed_by_receipt_id', 'Closed By Receipt ID', 'text'),
+    // R23/R24 3-engine proposals & redacted AI transparency payloads (JSON-serialized text)
+    coreMailFacet('ai_suggestion', 'AI Suggestion', 'text'),
+    coreMailFacet('ml_suggestion', 'ML Suggestion', 'text'),
+    coreMailFacet('rule_suggestion', 'Rule Suggestion', 'text'),
   ],
   packs: [],
 };

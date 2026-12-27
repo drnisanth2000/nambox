@@ -235,13 +235,20 @@ export class ServerApi implements NamBoxApi {
 
   private async _views(tx: TransactionSql, id: string | null): Promise<RecordView[]> {
     if (id !== null && !isUuid(id)) return [];
-    const rows = await tx<(VersionRow & { kind: string })[]>`
+    const rows = await tx<(VersionRow & { kind: string; sensitivity: string; has_encrypted_fields: boolean })[]>`
       SELECT r.kind, v.id, v.record_id, v.seq, v.parent_version_id, v.fields, v.body, v.trashed,
-             v.content_hash, v.created_at, v.created_by, v.source
+             v.content_hash, v.created_at, v.created_by, v.source,
+             v.sensitivity, (v.fields_enc IS NOT NULL) AS has_encrypted_fields
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
        WHERE r.kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights') AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
-    return rows.map((r) => ({ id: r.record_id, kind: r.kind, current: toVersion(r) }));
+    return rows.map((r) => ({
+      id: r.record_id,
+      kind: r.kind,
+      current: toVersion(r),
+      ...(r.sensitivity && r.sensitivity !== 'normal' ? { sensitivity: r.sensitivity } : {}),
+      ...(r.has_encrypted_fields ? { has_encrypted_fields: true } : {}),
+    }));
   }
 
   /**

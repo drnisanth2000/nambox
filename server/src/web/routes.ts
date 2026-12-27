@@ -41,6 +41,8 @@ import {
 import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js';
 import { mountViewsRoutes, type ViewsRouteDeps } from '../views/routes.js';
 import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
+import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
+import { PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
 
@@ -221,7 +223,19 @@ export interface ApiRouterDeps {
     | 'getAiProviderConfig'
     | 'saveAiProviderConfig'
     | 'testAiProviderConnection'
-  > & Partial<Pick<SettingsConfigService, 'getTaxonomyConfig' | 'saveTaxonomyConfig'>>;
+  > & Partial<Pick<
+    SettingsConfigService,
+    | 'getTaxonomyConfig'
+    | 'saveTaxonomyConfig'
+    | 'listAiProviders'
+    | 'saveAiProvider'
+    | 'activateAiProvider'
+    | 'deleteAiProvider'
+    | 'testSavedAiProvider'
+    | 'resolveActiveProviderCredentials'
+  >>;
+  /** Optional R22-R26 live contextual AI, multi-provider, custom Codebook & 3-engine runner deps. */
+  liveAi?: LiveAiRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -282,6 +296,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       return c.json({ code: err.code, message: err.message }, err.status);
     }
     if (err instanceof HttpRequestError) {
+      return c.json({ code: err.code, message: err.message }, err.status);
+    }
+    if (err instanceof PhiLocalOnlyError) {
       return c.json({ code: err.code, message: err.message }, err.status);
     }
     if (deps.onError) {
@@ -1217,6 +1234,24 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const saved = await deps.settingsConfig.saveTaxonomyConfig(body);
     eventBus.publish('records.changed', undefined, deps.tenantId);
     return c.json(saved);
+  });
+
+  const liveSettingsConfig =
+    deps.settingsConfig?.listAiProviders
+    && deps.settingsConfig.saveAiProvider
+    && deps.settingsConfig.activateAiProvider
+    && deps.settingsConfig.deleteAiProvider
+    && deps.settingsConfig.testSavedAiProvider
+    && deps.settingsConfig.resolveActiveProviderCredentials
+      ? (deps.settingsConfig as NonNullable<LiveAiRouteDeps['settingsConfig']>)
+      : undefined;
+
+  mountLiveAiRoutes(api, {
+    ...(liveSettingsConfig ? { settingsConfig: liveSettingsConfig } : {}),
+    ...(deps.records ? { records: deps.records } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    ...deps.liveAi,
   });
 
   eventBus.onInternal(

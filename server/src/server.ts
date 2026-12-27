@@ -215,6 +215,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         // Leave env-configured verifiedSendAs active if initial SecretStore load fails.
       }
       appOpts.settingsConfig = settingsConfig;
+      appOpts.liveAi = { secrets };
       appOpts.auth = new AuthService({
         sql,
         tenantId,

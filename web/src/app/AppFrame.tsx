@@ -241,7 +241,7 @@ function WorkspaceView({
 
 function DevicesShellView() {
   const api = useApi()
-  const devices = useApiData((a) => a.listDevices(), [], { cacheKey: 'shell:devices' })
+  const devices = useApiData((a) => a.listDevices(), [])
   const [pairingCode, setPairingCode] = useState<{ code: string; expires_at: string; device_name: string } | null>(null)
   const [newHelperName, setNewHelperName] = useState('Mac Helper')
   const [busy, setBusy] = useState(false)

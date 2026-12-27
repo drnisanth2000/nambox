@@ -186,12 +186,14 @@ function OpenCommandPalette({
             ? row.fields.subject.trim()
             : `Untitled ${row.kind}`)
       const sender = held ? '' : (typeof row.fields.sender === 'string' ? row.fields.sender : '')
+      const senderName = held ? '' : (typeof row.fields.sender_name === 'string' ? row.fields.sender_name : '')
+      const keptSummary = held ? '' : (typeof row.fields.kept_summary === 'string' ? row.fields.kept_summary : '')
       const isMail = row.kind === 'mail'
       all.push({
         id: `rec:${row.id}`,
         label: title,
         group: 'Records',
-        keywords: `${row.kind} ${sender.toLowerCase()} ${title.toLowerCase()} ${row.workspaces.join(' ').toLowerCase()} ${row.tags.join(' ').toLowerCase()}`,
+        keywords: `${row.kind} ${sender.toLowerCase()} ${senderName.toLowerCase()} ${keptSummary.toLowerCase()} ${title.toLowerCase()} ${row.workspaces.join(' ').toLowerCase()} ${row.tags.join(' ').toLowerCase()}`,
         icon: held ? 'shield' : isMail ? 'inbox' : 'box',
         run: () => {
           navigate(isMail ? '/inbox' : '/mybox')

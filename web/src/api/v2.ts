@@ -403,9 +403,31 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
         api.listActionProposals({ include: 'waiting' }),
       ]);
       if (typeof maybeStandIn._listAllRecordViews === 'function') {
+        const allActions = await api.listActionProposals({ include: 'all' }).catch(() => []);
+        const archivedIds = new Set<string>();
+        for (const a of allActions) {
+          const cancelledByOwner = a.outcome === 'failed'
+            && typeof a.receipt === 'object'
+            && a.receipt !== null
+            && (a.receipt as Record<string, unknown>).cancelled_by_owner === true;
+          if (
+            a.state === 'approved'
+            && !cancelledByOwner
+            && (a.action_type === 'mail.archive' || a.action_type === 'mail.trash' || a.action_type === 'mail.delete_forever')
+          ) {
+            if (a.about_record_id) archivedIds.add(a.about_record_id);
+            const mid = typeof a.params.mail_id === 'string' ? a.params.mail_id : '';
+            if (mid) archivedIds.add(mid);
+          }
+        }
         const mailItems = maybeStandIn._listAllRecordViews()
           .filter((r) => r.kind === 'mail' && !r.current.trashed)
-          .map(toSlimItem);
+          .map(toSlimItem)
+          .filter((item) => {
+            const state = typeof item.fields.inbox_state === 'string' ? item.fields.inbox_state.trim().toLowerCase() : 'triage';
+            if (state === 'triaged' || state === 'archived' || state === 'done') return false;
+            return !archivedIds.has(item.id);
+          });
         return {
           auth_status: null,
           setup,

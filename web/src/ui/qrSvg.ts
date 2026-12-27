@@ -223,8 +223,8 @@ function drawFormatBits(modules: Uint8Array, isFunc: Uint8Array, size: number, m
   setModule(modules, isFunc, size, 7, 8, ((bits >>> 6) & 1) === 1)
   for (let i = 9; i < 15; i += 1) setModule(modules, isFunc, size, 14 - i, 8, ((bits >>> (14 - i)) & 1) === 1)
 
-  for (let i = 0; i < 8; i += 1) setModule(modules, isFunc, size, size - 1 - i, 8, ((bits >>> (14 - i)) & 1) === 1)
-  for (let i = 8; i < 15; i += 1) setModule(modules, isFunc, size, 8, size - 15 + i, ((bits >>> (14 - i)) & 1) === 1)
+  for (let i = 0; i < 7; i += 1) setModule(modules, isFunc, size, size - 1 - i, 8, ((bits >>> (14 - i)) & 1) === 1)
+  for (let i = 7; i < 15; i += 1) setModule(modules, isFunc, size, 8, size - 15 + i, ((bits >>> (14 - i)) & 1) === 1)
   // Dark module
   setModule(modules, isFunc, size, size - 8, 8, true)
 }

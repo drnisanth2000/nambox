@@ -1050,6 +1050,12 @@ export class ServerApi implements NamBoxApi {
         const cancelReceipt = { cancelled_by_owner: true, reason: trimmedNote };
         await tx`UPDATE action_proposals SET outcome = 'failed',
                  receipt = ${JSON.stringify(cancelReceipt)}::text::jsonb WHERE id = ${a.id}`;
+        await tx`UPDATE helper_jobs
+                    SET state = 'failed',
+                        error_message = 'cancelled_by_owner',
+                        completed_at = COALESCE(completed_at, ${this.clock.now()})
+                  WHERE action_proposal_id = ${a.id}
+                    AND state IN ('queued', 'claimed')`;
       }
       await this._audit(tx, {
         action: 'action.cancel',

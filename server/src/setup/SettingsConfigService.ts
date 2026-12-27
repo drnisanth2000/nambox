@@ -585,7 +585,8 @@ function validateTaxonomyList(raw: unknown, fieldName: string): TaxonomyItem[] {
     throw new ApiError(422, 'invalid_params', `At most ${MAX_TAXONOMY_ITEMS} items are allowed in ${fieldName}`);
   }
   const out: TaxonomyItem[] = [];
-  const seen = new Set<string>();
+  const seenNames = new Set<string>();
+  const seenIds = new Set<string>();
   for (let i = 0; i < raw.length; i += 1) {
     const entry = raw[i];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
@@ -597,16 +598,23 @@ function validateTaxonomyList(raw: unknown, fieldName: string): TaxonomyItem[] {
       throw new ApiError(422, 'invalid_params', `Each item in ${fieldName} needs a name (1-50 chars)`);
     }
     const key = name.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    const rawId = typeof obj.id === 'string' && obj.id.trim() && !CONTROL_RE.test(obj.id)
-      ? obj.id.trim().slice(0, 64)
+    if (seenNames.has(key)) continue;
+    seenNames.add(key);
+    const rawCandidate = typeof obj.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(obj.id.trim())
+      ? obj.id.trim()
       : `${fieldName}-${key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || String(i + 1)}`;
+    let finalId = rawCandidate.slice(0, 64);
+    let suffix = 2;
+    while (seenIds.has(finalId.toLowerCase())) {
+      const tail = `-${suffix++}`;
+      finalId = `${rawCandidate.slice(0, 64 - tail.length)}${tail}`;
+    }
+    seenIds.add(finalId.toLowerCase());
     const color = typeof obj.color === 'string' && HEX_COLOR_RE.test(obj.color.trim())
       ? obj.color.trim().toUpperCase()
       : '#E8F0FE';
     out.push({
-      id: rawId,
+      id: finalId,
       name,
       color,
       archived: obj.archived === true,

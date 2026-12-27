@@ -151,19 +151,53 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
     expect(syncBody.configured).toBe(false);
     expect(syncBody.message).toContain('Gmail');
 
-    // R9: /settings/taxonomy persists workspaces, tags, and nb_labels
+    // Critical #1 regression: cancelling an approved pdf.file action also cancels its queued helper_jobs row
+    const pdfAction = await records.createActionProposal(
+      'pdf.file',
+      {
+        mail_id: mail1Id,
+        attachment_name: 'invoice.pdf',
+        attachment_hash: 'a'.repeat(64),
+        folder: 'Clinic/FY2026-27/Invoices & Receipts',
+        naming: 'iso_date_content',
+        file_name: '2026-12-27_vendor-invoice.pdf',
+        password_protected: false,
+        target: 'mac',
+      },
+      'File synthetic invoice PDF to Mac',
+      mail1Id,
+      'r1-r11-create-pdf-1',
+    );
+    await records.approveAction(pdfAction.id, pdfAction.action_hash, 'r1-r11-approve-pdf-1');
+    const cancelPdfRes = await app.request(
+      postJson(`/api/v1/actions/${pdfAction.id}/cancel`, { note: 'Cancel local Mac filing' }, {
+        'Idempotency-Key': 'r1-r11-cancel-pdf-1',
+      }),
+    );
+    expect(cancelPdfRes.status).toBe(200);
+    const helperJobs = await withTenant(appSql, tenantId, (tx) => tx<{ state: string; error_message: string | null }[]>`
+      SELECT state, error_message FROM helper_jobs WHERE action_proposal_id = ${pdfAction.id}`);
+    expect(helperJobs).toHaveLength(1);
+    expect(helperJobs[0]?.state).toBe('failed');
+    expect(helperJobs[0]?.error_message).toBe('cancelled_by_owner');
+
+    // R9 + Major #8 regression: /settings/taxonomy persists and disambiguates colliding IDs
     const taxSaveRes = await app.request(postJson('/api/v1/settings/taxonomy', {
       workspaces: [{ id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false }],
-      tags: [{ id: 'tag-inv', name: 'Invoices', color: '#FDEFD0', archived: false }],
+      tags: [
+        { id: 'dup-id', name: 'Invoices', color: '#FDEFD0', archived: false },
+        { id: 'dup-id', name: 'Tax', color: '#FAE7E7', archived: false },
+      ],
       nb_labels: [{ id: 'lbl-reply', name: 'Needs reply', color: '#DFF3E9', archived: false }],
     }));
     expect(taxSaveRes.status).toBe(200);
     const taxGet = (await (await app.request('/api/v1/settings/taxonomy')).json()) as {
-      workspaces: Array<{ name: string }>;
-      tags: Array<{ name: string }>;
+      workspaces: Array<{ id: string; name: string }>;
+      tags: Array<{ id: string; name: string }>;
     };
     expect(taxGet.workspaces.map((w) => w.name)).toEqual(['Clinic']);
-    expect(taxGet.tags.map((t) => t.name)).toEqual(['Invoices']);
+    expect(taxGet.tags.map((t) => t.name)).toEqual(['Invoices', 'Tax']);
+    expect(new Set(taxGet.tags.map((t) => t.id)).size).toBe(2);
 
     // Verify hash-chained audit integrity on real Postgres 17
     const verifySql = db.as('nambox_verify');

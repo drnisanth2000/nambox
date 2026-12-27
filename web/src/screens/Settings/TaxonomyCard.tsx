@@ -43,6 +43,8 @@ const DEFAULT_CONFIG: TaxonomyConfig = {
 export function TaxonomyCard() {
   const notifyWrite = useNotifyWrite()
   const [config, setConfig] = useState<TaxonomyConfig>(DEFAULT_CONFIG)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -50,15 +52,22 @@ export function TaxonomyCard() {
 
   useEffect(() => {
     let active = true
+    setLoadError(null)
     void fetchTaxonomySettings()
       .then((loaded) => {
         if (active && loaded && Array.isArray(loaded.workspaces)) {
           setConfig(loaded)
         }
       })
-      .catch(() => { /* keep defaults in offline/stand-in mode */ })
+      .catch((err) => {
+        if (!active) return
+        const msg = err instanceof Error ? err.message : 'Could not load taxonomy settings.'
+        // Allow silent fallback only in offline/stand-in mode where route is 404/not built
+        if (/\(404\)|not built/i.test(msg)) return
+        setLoadError(msg)
+      })
     return () => { active = false }
-  }, [])
+  }, [loadAttempt])
 
   const updateGroup = (group: TaxonomyGroup, updater: (items: TaxonomyItem[]) => TaxonomyItem[]) => {
     setConfig((prev) => ({ ...prev, [group]: updater(prev[group]) }))
@@ -69,17 +78,26 @@ export function TaxonomyCard() {
   const handleChipChange = (group: TaxonomyGroup, nextNames: string[]) => {
     updateGroup(group, (existing) => {
       const byLower = new Map(existing.map((it) => [it.name.toLowerCase(), it]))
-      const archived = existing.filter((it) => it.archived)
+      const usedIds = new Set(existing.map((it) => it.id.toLowerCase()))
       const active: TaxonomyItem[] = nextNames.map((name, idx) => {
         const hit = byLower.get(name.toLowerCase())
         if (hit) return { ...hit, name, archived: false }
+        const baseId = `${group}-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || String(idx + 1)}`
+        let candidate = baseId
+        let suffix = 2
+        while (usedIds.has(candidate.toLowerCase())) {
+          candidate = `${baseId}-${suffix++}`
+        }
+        usedIds.add(candidate.toLowerCase())
         return {
-          id: `${group}-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-') || idx}`,
+          id: candidate,
           name,
           color: PASTEL_SWATCHES[idx % PASTEL_SWATCHES.length]!,
           archived: false,
         }
       })
+      const activeIds = new Set(active.map((it) => it.id.toLowerCase()))
+      const archived = existing.filter((it) => it.archived && !activeIds.has(it.id.toLowerCase()))
       return [...active, ...archived]
     })
   }
@@ -97,6 +115,7 @@ export function TaxonomyCard() {
   }
 
   const handleSave = async () => {
+    if (loadError) return
     setBusy(true)
     setNotice(null)
     setError(null)
@@ -121,6 +140,16 @@ export function TaxonomyCard() {
         Single source of truth for your workspaces, NB labels, and tags. Type a word and press Enter or comma (,) to add, or rename, recolor, merge, and archive below.
       </p>
 
+      {loadError ? (
+        <div role="alert" style={{ marginBottom: 10 }}>
+          <p className={css.meta} style={{ color: 'var(--danger)', margin: '0 0 6px' }}>
+            Could not load saved taxonomy ({loadError}). Saving is paused to protect your existing settings.
+          </p>
+          <button type="button" className={css.button} onClick={() => setLoadAttempt((n) => n + 1)}>
+            Retry
+          </button>
+        </div>
+      ) : null}
       {notice ? <p role="status" className={css.meta} style={{ color: '#1F7A55' }}>{notice}</p> : null}
       {error ? <p role="alert" className={css.meta} style={{ color: 'var(--danger)' }}>{error}</p> : null}
 
@@ -234,7 +263,7 @@ export function TaxonomyCard() {
         <button
           type="button"
           className={css.button}
-          disabled={busy}
+          disabled={busy || Boolean(loadError)}
           data-testid="save-taxonomy-btn"
           onClick={() => void handleSave()}
         >

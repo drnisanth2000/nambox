@@ -344,6 +344,14 @@ function statusOf(action: OutboxLedgerItem, killSwitchOn: boolean): {
   label: string
 } {
   if (action.outcome === 'committed') return { kind: 'committed', label: 'Done' }
+  if (
+    action.outcome === 'failed'
+    && typeof action.receipt === 'object'
+    && action.receipt !== null
+    && (action.receipt as Record<string, unknown>).cancelled_by_owner === true
+  ) {
+    return { kind: 'refused', label: 'Cancelled' }
+  }
   if (action.outcome === 'failed') return { kind: 'failed', label: 'Failed' }
   if (action.state === 'approved') {
     return {
@@ -492,10 +500,17 @@ export function Outbox({
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null)
   const [loadingMore, setLoadingMore] = useState(false)
 
-  // R6: Default to Running / Queue when active queued items exist and no explicit tab was requested.
+  const selectTab = useCallback((tab: OutboxTab) => {
+    userPickedTabRef.current = true
+    setActiveTab(tab)
+  }, [])
+
+  // R6 + Major #7: Default to Running / Queue only on initial ledger load when active queued items exist
+  // and no explicit tab was requested; never yank the user after they click a tab or after initial load settles.
   useEffect(() => {
-    if (!userPickedTabRef.current && !initialTab && ledger && ledger.counts.queue > 0 && activeTab !== 'queue') {
-      userPickedTabRef.current = true
+    if (userPickedTabRef.current || initialTab || !ledger) return
+    userPickedTabRef.current = true
+    if (ledger.counts.queue > 0 && activeTab !== 'queue') {
       setActiveTab('queue')
     }
   }, [activeTab, initialTab, ledger])
@@ -779,7 +794,7 @@ export function Outbox({
             role="tab"
             aria-selected={activeTab === 'scheduled'}
             className={css.tab}
-            onClick={() => setActiveTab('scheduled')}
+            onClick={() => selectTab('scheduled')}
           >
             Scheduled · {scheduledTotal}
           </button>
@@ -788,7 +803,7 @@ export function Outbox({
             role="tab"
             aria-selected={activeTab === 'queue'}
             className={css.tab}
-            onClick={() => setActiveTab('queue')}
+            onClick={() => selectTab('queue')}
           >
             Running / Queue · {counts.queue}
           </button>
@@ -797,7 +812,7 @@ export function Outbox({
             role="tab"
             aria-selected={activeTab === 'done'}
             className={css.tab}
-            onClick={() => setActiveTab('done')}
+            onClick={() => selectTab('done')}
           >
             Done / History · {counts.done}
           </button>

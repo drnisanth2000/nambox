@@ -431,13 +431,49 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
   const loadingBodiesRef = useRef<Set<string>>(new Set())
 
+  // V2-25 (Major #5): Deterministically wipe cached plaintext bodies on logout, 401, device revoke, or record erase.
+  useEffect(() => {
+    const clearAll = () => {
+      loadingBodiesRef.current.clear()
+      setLoadedBodies({})
+    }
+    const onErased = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ record_id?: string }>).detail
+      const erasedId = detail?.record_id
+      if (erasedId) {
+        loadingBodiesRef.current.delete(erasedId)
+        setLoadedBodies((prev) => {
+          if (!(erasedId in prev)) return prev
+          const next = { ...prev }
+          delete next[erasedId]
+          return next
+        })
+      } else {
+        clearAll()
+      }
+    }
+    window.addEventListener('nambox:logout', clearAll)
+    window.addEventListener('nambox:unauthorized', clearAll)
+    window.addEventListener('nambox:device-revoked', clearAll)
+    window.addEventListener('nambox:record-erased', onErased)
+    return () => {
+      window.removeEventListener('nambox:logout', clearAll)
+      window.removeEventListener('nambox:unauthorized', clearAll)
+      window.removeEventListener('nambox:device-revoked', clearAll)
+      window.removeEventListener('nambox:record-erased', onErased)
+    }
+  }, [])
+
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
   const mail = useApiData(
-    () => v2Api.queryRecordsSlim({
-      kinds: ['mail'],
-      limit: INBOX_PAGE_SIZE,
-      cursor: currentCursor,
-      inbox_only: !readOnlyTab,
+    async () => ({
+      requestedCursor: currentCursor,
+      data: await v2Api.queryRecordsSlim({
+        kinds: ['mail'],
+        limit: INBOX_PAGE_SIZE,
+        cursor: currentCursor,
+        inbox_only: !readOnlyTab,
+      }),
     }),
     [v2Api, currentCursor, readOnlyTab],
     { cacheKey: `inbox:mail:${readOnlyTab ? 'ro' : 'active'}:p${page}:${currentCursor ?? 'first'}` },
@@ -450,17 +486,23 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(checkCompactViewport)
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false)
 
-  // Record next_cursor for the next page whenever a slim page arrives.
-  const nextCursor = mail.data?.next_cursor ?? null
+  // Major #3: Only advance pageCursors when mail.data matches currentCursor (never on stale keepPreviousData).
+  const isCurrentPageResponse = mail.data !== undefined && mail.data.requestedCursor === currentCursor
+  const nextCursor = isCurrentPageResponse ? (mail.data?.data.next_cursor ?? null) : null
   useEffect(() => {
-    if (!nextCursor) return
+    if (!isCurrentPageResponse) return
+    if (!nextCursor) {
+      setPageCursors((prev) => (prev.length <= page ? prev : prev.slice(0, page)))
+      return
+    }
+    if (nextCursor === currentCursor) return
     setPageCursors((prev) => {
       if (prev[page] === nextCursor) return prev
       const copy = prev.slice(0, page)
       copy[page] = nextCursor
       return copy
     })
-  }, [nextCursor, page])
+  }, [isCurrentPageResponse, nextCursor, currentCursor, page])
 
   const [view, setView] = useState<string | null>(null)
   const [selected, setSelected] = useState<string | null>(null)
@@ -604,24 +646,28 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     [tagOptions],
   )
 
+  const slimItems = useMemo(
+    () => (mail.data?.data.items ?? []).filter((m) => !m.trashed),
+    [mail.data],
+  )
   const all = useMemo(
-    () => (mail.data?.items ?? [])
-      .filter((m) => !m.trashed)
-      .map((m) => slimToRecordView(m, loadedBodies[m.id])),
-    [mail.data, loadedBodies],
+    () => slimItems.map((m) => slimToRecordView(m, loadedBodies[m.id])),
+    [slimItems, loadedBodies],
   )
 
-  // R1: Fetch full email body on demand via GET /api/v1/records/:id/body when selected or expanded.
+  // R1 + Major #5: Fetch full email body on demand via GET /api/v1/records/:id/body when selected or expanded.
+  // Bounded to 25 entries and checks canonical SlimRecordItem.sensitivity directly.
   useEffect(() => {
     const ids = [selected, expandedId].filter((id): id is string => Boolean(id))
     for (const id of ids) {
       if (loadedBodies[id] !== undefined || loadingBodiesRef.current.has(id)) continue
+      const slim = slimItems.find((s) => s.id === id)
       const row = all.find((r) => r.id === id)
       const isHeldOrPhi = Boolean(
-        row && (
-          typeof row.current.fields.held === 'string'
-          || row.current.fields.sensitivity === 'phi'
-          || row.current.fields.sensitivity === 'vault'
+        slim && (
+          slim.sensitivity === 'phi'
+          || slim.sensitivity === 'vault'
+          || typeof slim.fields.held === 'string'
         ),
       )
       if (!row || isCaptureRecord(row) || isHeldOrPhi) continue
@@ -630,7 +676,16 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         .getRecordBody(id)
         .then((res) => {
           if (mountedRef.current) {
-            setLoadedBodies((prev) => (prev[id] === res.body ? prev : { ...prev, [id]: res.body }))
+            setLoadedBodies((prev) => {
+              if (prev[id] === res.body) return prev
+              const next: Record<string, string> = { ...prev, [id]: res.body }
+              const keys = Object.keys(next)
+              while (keys.length > 25) {
+                const oldest = keys.shift()
+                if (oldest && oldest !== id) delete next[oldest]
+              }
+              return next
+            })
           }
         })
         .catch(() => { /* fallback to snippet if body fetch fails */ })
@@ -638,7 +693,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           loadingBodiesRef.current.delete(id)
         })
     }
-  }, [selected, expandedId, all, loadedBodies, v2Api])
+  }, [selected, expandedId, slimItems, all, loadedBodies, v2Api])
 
   const visibleCaptures = useMemo(
     () => (captures.data ?? []).filter(
@@ -681,16 +736,18 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     () => (view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))),
     [byTabAndLabel, view],
   )
-  const serverTotal = mail.data?.total_count
+  const serverTotal = mail.data?.data.total_count
   const isUnfilteredPrimary = activeTab === 'primary' && !activeLabel && view === null
+  // Major #4: Subtract ONLY actioned IDs still present in the current server response so we never double-subtract.
+  const pendingActionedOnPage = slimItems.filter((m) => actionedIds.has(m.id)).length
   const totalCount = isUnfilteredPrimary && typeof serverTotal === 'number'
-    ? Math.max(shown.length, serverTotal + visibleCaptures.length - actionedIds.size)
+    ? Math.max(shown.length, serverTotal + visibleCaptures.length - pendingActionedOnPage)
     : shown.length
   const totalPages = Math.max(1, Math.ceil(totalCount / INBOX_PAGE_SIZE))
   const safePage = Math.min(page, totalPages)
   const pageStart = (safePage - 1) * INBOX_PAGE_SIZE
   const pageItems = shown
-  const hasNextPage = Boolean(nextCursor) && safePage < totalPages
+  const hasNextPage = isCurrentPageResponse && Boolean(nextCursor)
   const current = shown.find((m) => m.id === selected) ?? null
 
   // CodeRabbit Minor #9: Keep pagination synced when keyboard navigation moves selection onto another page.

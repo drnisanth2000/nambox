@@ -25,6 +25,34 @@ describe('qrSvg (R10)', () => {
     expect(svg.path).toContain('h1v1h-1z')
   })
 
+  it('writes identical 15-bit Copy 1 and Copy 2 format info and fixed dark module across versions', () => {
+    const samples = [
+      'otpauth://totp/NB:a?secret=JBSWY3DP',
+      'otpauth://totp/NamBox:owner%40example.test?secret=JBSWY3DPEHPK3PXP&issuer=NamBox&digits=6&period=30',
+      `otpauth://totp/NamBox:owner%40example.test?secret=${'A'.repeat(160)}&issuer=NamBox`,
+    ]
+    const expectedBits = 0x77c4 // ECC Level L, Mask 0
+    for (const sample of samples) {
+      const { size, modules } = encodeQrMatrix(sample)
+      // Fixed dark module at (size - 8, 8)
+      expect(modules[(size - 8) * size + 8]).toBe(1)
+      // Copy 1 & Copy 2 format bit 7 ((8,8) and (8, size - 8)) must both match expectedBits bit 7
+      const bit7 = (expectedBits >>> 7) & 1
+      expect(modules[8 * size + 8]).toBe(bit7)
+      expect(modules[8 * size + (size - 8)]).toBe(bit7)
+      // Verify all 7 vertical Copy 2 bits match Copy 1
+      for (let i = 0; i < 7; i += 1) {
+        const expected = (expectedBits >>> (14 - i)) & 1
+        expect(modules[(size - 1 - i) * size + 8]).toBe(expected)
+      }
+      // Verify all 8 horizontal Copy 2 bits match expectedBits
+      for (let i = 7; i < 15; i += 1) {
+        const expected = (expectedBits >>> (14 - i)) & 1
+        expect(modules[8 * size + (size - 15 + i)]).toBe(expected)
+      }
+    }
+  })
+
   it('throws RangeError for oversized payloads', () => {
     expect(() => encodeQrMatrix('x'.repeat(300))).toThrow(RangeError)
   })

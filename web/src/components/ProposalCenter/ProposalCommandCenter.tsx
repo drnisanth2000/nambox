@@ -216,6 +216,8 @@ function initialDraftFor(
   if (initialReply.trim().length > 0 && !isPatientClassified) initialFollowUps.push('reply_all')
   const senderAddr = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
 
+  const hasInitialPasswordPdf = attachments.some((a) => a.passwordProtected)
+
   return {
     retention: 'summary_points',
     includeFileInNb: true,
@@ -223,7 +225,7 @@ function initialDraftFor(
     attachmentActions,
     attachmentRenames: {},
     includeAttachment: attachments.length > 0,
-    filingTarget: 'both',
+    filingTarget: hasInitialPasswordPdf ? 'mac' : 'both',
     filingFolder: `${existingWorkspaces[0] || 'Personal'}/${fy}/Invoices & Receipts`,
     separateLocalPath: false,
     localFilingFolder: '',
@@ -565,8 +567,8 @@ export function ProposalCommandCenter({
   )
   const confidencePct = typeof activeEngineOption?.confidence === 'number'
     ? Math.round(activeEngineOption.confidence * 100)
-    : (activeEngineOption?.status === 'ready' ? 94 : 62)
-  const isHighConfidence = confidencePct >= 80
+    : null
+  const isHighConfidence = confidencePct !== null ? confidencePct >= 80 : activeEngineOption?.status === 'ready'
   const suggestedPlanSentence = useMemo(
     () => buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture),
     [draft, attachments.length, tagOptions, isCapture],
@@ -763,7 +765,14 @@ export function ProposalCommandCenter({
       if (onRedraft) {
         const nextReply = await onRedraft(mail, draft)
         if (activeMailIdRef.current === targetMailId) {
-          setDraft((prev) => ({ ...prev, replyText: nextReply, includeFollowUp: true }))
+          setDraft((prev) => ({
+            ...prev,
+            replyText: nextReply,
+            includeFollowUp: true,
+            followUps: prev.followUps.includes('reply_all') || prev.followUps.includes('draft')
+              ? prev.followUps
+              : [...prev.followUps, 'reply_all'],
+          }))
         }
       } else {
         setDraft((prev) => ({
@@ -772,6 +781,9 @@ export function ProposalCommandCenter({
             ? prev.replyText
             : `Thank you for your message regarding "${title}". I have received it and will follow up shortly.`,
           includeFollowUp: true,
+          followUps: prev.followUps.includes('reply_all') || prev.followUps.includes('draft')
+            ? prev.followUps
+            : [...prev.followUps, 'reply_all'],
         }))
       }
     } catch (err) {
@@ -1065,7 +1077,9 @@ export function ProposalCommandCenter({
                   className={`${css.confidenceBadge} ${isHighConfidence ? '' : css.confidenceReview}`}
                   data-testid="suggested-plan-confidence"
                 >
-                  {isHighConfidence ? `High · ${confidencePct}%` : `Review · ${confidencePct}%`}
+                  {confidencePct !== null
+                    ? (isHighConfidence ? `High · ${confidencePct}%` : `Review · ${confidencePct}%`)
+                    : (isHighConfidence ? 'Ready' : 'Review')}
                 </span>
                 <button
                   type="button"

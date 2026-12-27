@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FacetOption, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
+import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import { FilingPicker, type FilingProposalDraft } from '../FilingPicker'
 import {
@@ -488,12 +489,12 @@ export function ProposalCommandCenter({
           <div className={css.badgeStrip} aria-label="Content badges">
             {attachments.filter((a) => !a.quarantined).length > 0 ? (
               <button type="button" className={css.contentBadge} title="Attachments" aria-label="Attachments badge">
-                📎 {attachments.filter((a) => !a.quarantined).length}
+                <Icon name="paperclip" size={12} /> {attachments.filter((a) => !a.quarantined).length}
               </button>
             ) : null}
             {hasQuarantined ? (
               <span className={css.quarantineBadge} data-testid="pipeline-quarantine-badge">
-                🔒 Quarantined file blocked
+                <Icon name="lock" size={12} /> Quarantined file blocked
               </span>
             ) : null}
             {isPatientClassified ? (
@@ -595,11 +596,11 @@ export function ProposalCommandCenter({
                           <span className={css.attMeta}>{formatBytes(att.sizeBytes)}</span>
                           {att.quarantined ? (
                             <span className={css.quarantineBadge} data-testid={`att-quarantine-${att.name}`}>
-                              🔒 Quarantined
+                              <Icon name="lock" size={12} /> Quarantined
                             </span>
                           ) : att.passwordProtected ? (
                             <span className={css.passwordBadge} data-testid={`att-password-${att.name}`}>
-                              🔒 Password-protected PDF
+                              <Icon name="lock" size={12} /> Password-protected PDF
                             </span>
                           ) : att.autoSkippedSignature ? (
                             <span className={css.attMeta}>Auto-skipped signature</span>

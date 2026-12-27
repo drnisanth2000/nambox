@@ -43,9 +43,9 @@ import { matchTagRoute, MobileBottomNav, Sidebar, type SidebarCounts } from './S
 import { useApiData } from './useApiData'
 import css from './AppFrame.module.css'
 
-// Compact rail below 1024px (Tablet 768–1023px and Phone <768px) and auto-collapsed rail on Laptop 1025–1280px.
+// Compact rail below 1024px (Tablet 768–1023px and Phone <768px) and auto-collapsed rail on Laptop 1024–1280px.
 const COMPACT = '(max-width: 1023px)'
-const LAPTOP_COMPACT = '(min-width: 1025px) and (max-width: 1280px)'
+const LAPTOP_COMPACT = '(min-width: 1024px) and (max-width: 1280px)'
 const DARK = '(prefers-color-scheme: dark)'
 const SYNC_POLL_MS = 30_000
 const MIN_SIDEBAR_WIDTH = 200
@@ -606,6 +606,9 @@ function AuthenticatedShell({
   const laptopCompact = useMediaMatch(LAPTOP_COMPACT)
   // Session only: below 1280px the stored desktop preference is never mutated.
   const [expandedWhileCompact, setExpandedWhileCompact] = useState(false)
+  useEffect(() => {
+    setExpandedWhileCompact(false)
+  }, [compact, laptopCompact])
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => loadPersistedSidebarWidth())
   const sidebarWidthRef = useRef(sidebarWidth)
   sidebarWidthRef.current = sidebarWidth
@@ -967,7 +970,7 @@ function AuthenticatedShell({
     <div className={css.frame}>
       <Sidebar
         collapsed={collapsed}
-        width={sidebarWidth}
+        {...(!compact ? { width: sidebarWidth } : {})}
         preferences={preferences}
         workspaces={workspaces}
         labels={labels}

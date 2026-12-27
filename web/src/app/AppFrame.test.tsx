@@ -19,8 +19,20 @@ async function renderAt(path: string, prepare?: (api: StandInApi) => Promise<voi
   return api
 }
 
-beforeEach(() => window.localStorage.clear())
-afterEach(cleanup)
+beforeEach(() => {
+  window.localStorage.clear()
+  // Default tests assume 1440px Desktop viewport (jsdom defaults to 1024px which is Laptop auto-collapse).
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: false,
+    media: query,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }))
+})
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
 
 describe('AppFrame', () => {
   it('/ redirects to /inbox and retired V1 routes redirect cleanly', async () => {
@@ -1072,22 +1084,45 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(settingsLinks).toHaveLength(1)
     cleanup()
 
-    // Laptop 1280x800 auto-collapses without mutating stored desktop preference
+    // MAJOR-1 & MAJOR-2 & MAJOR-6: 1024px laptop auto-collapses, expanding then transitioning to compact (<1024px) resets expandedWhileCompact, and compact mode omits inline width
     window.localStorage.clear()
+    window.localStorage.setItem('nambox.ui.sidebarWidth', '310')
+    let mode: 'laptop' | 'compact' = 'laptop'
+    const listeners = new Map<string, Set<() => void>>()
     vi.stubGlobal('matchMedia', (query: string) => ({
-      matches: query.includes('1280px'),
+      get matches() {
+        if (query.includes('1023px')) return mode === 'compact'
+        if (query.includes('1024px') && query.includes('1280px')) return mode === 'laptop'
+        return false
+      },
       media: query,
-      addEventListener: () => {},
-      removeEventListener: () => {},
+      addEventListener: (_ev: string, fn: () => void) => {
+        if (!listeners.has(query)) listeners.set(query, new Set())
+        listeners.get(query)!.add(fn)
+      },
+      removeEventListener: (_ev: string, fn: () => void) => {
+        listeners.get(query)?.delete(fn)
+      },
     }))
-    try {
-      await renderAt('/inbox')
-      expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
-      expect(screen.getByRole('button', { name: 'Expand the sidebar' })).toBeTruthy()
-      expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
-    } finally {
-      vi.unstubAllGlobals()
-    }
+    await renderAt('/inbox')
+    expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
+    expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
+
+    // Expand in laptop mode, then transition to compact (<1024px): must reset to collapsed
+    fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
+    expect(screen.getByTestId('sidebar-subtitle')).toBeTruthy()
+    act(() => {
+      mode = 'compact'
+      for (const set of listeners.values()) {
+        for (const fn of set) fn()
+      }
+    })
+    expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
+
+    // Expanding in compact mode must NOT set desktop inline width style on <aside>
+    fireEvent.click(screen.getByRole('button', { name: 'Expand the sidebar' }))
+    const compactAside = screen.getByRole('complementary', { name: 'Primary sidebar' })
+    expect(compactAside.style.width).toBe('')
   })
 })
 

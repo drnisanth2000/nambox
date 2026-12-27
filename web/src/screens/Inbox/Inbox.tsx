@@ -473,6 +473,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       bodyEpochRef.current += 1
       loadingBodiesRef.current.clear()
       setLoadedBodies({})
+      setLoadingBodyIds(new Set())
     }
     const onErased = (ev: Event) => {
       bodyEpochRef.current += 1
@@ -482,6 +483,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         for (const key of Array.from(loadingBodiesRef.current)) {
           if (key.startsWith(`${erasedId}:`)) loadingBodiesRef.current.delete(key)
         }
+        setLoadingBodyIds((prev) => {
+          if (!prev.has(erasedId)) return prev
+          const next = new Set(prev)
+          next.delete(erasedId)
+          return next
+        })
         setLoadedBodies((prev) => {
           let changed = false
           const next = { ...prev }
@@ -575,8 +582,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
   }, [])
   useEffect(() => {
-    if (activeTab === 'promotions') setTriageTab('promotions')
-    else if (triageTab === 'promotions') setTriageTab('needs_you')
+    setTriageTab((prev) => (activeTab === 'promotions' ? 'promotions' : prev === 'promotions' ? 'needs_you' : prev))
   }, [activeTab])
   const [commitTrigger, setCommitTrigger] = useState(0)
   const [failedStep, setFailedStep] = useState<PartialFailureStep | null>(null)
@@ -653,11 +659,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return undefined
   }, [])
 
-  // Reset pagination to page 1 when switching tabs, labels, workspace filter, or search
+  // Reset pagination to page 1 when switching tabs, labels, workspace filter, triage tab, priority, or search
   useEffect(() => {
     setPage(1)
     setPageCursors([null])
-  }, [activeTab, activeLabel, view, search])
+  }, [activeTab, activeLabel, view, triageTab, priorityFilter, search])
 
   const closeMobileDrawer = useCallback(() => {
     setMobileDrawerOpen(false)
@@ -758,7 +764,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         .catch(() => { /* fallback to snippet if body fetch fails */ })
         .finally(() => {
           loadingBodiesRef.current.delete(cacheKey)
-          if (mountedRef.current) {
+          if (mountedRef.current && bodyEpochRef.current === fetchEpoch) {
             setLoadingBodyIds((prev) => {
               if (!prev.has(id)) return prev
               const next = new Set(prev)
@@ -823,8 +829,17 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return ids
   }, [proposals.data, byTabAndLabel])
 
+  const workspaceFiltered = useMemo(
+    () => (view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))),
+    [byTabAndLabel, view],
+  )
+  const readyVisibleCount = useMemo(
+    () => workspaceFiltered.filter((m) => readyRecordIds.has(m.id)).length,
+    [workspaceFiltered, readyRecordIds],
+  )
+
   const shown = useMemo(() => {
-    let list = view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))
+    let list = workspaceFiltered
     if (!readOnlyTab && triageTab === 'ready') {
       list = list.filter((m) => readyRecordIds.has(m.id))
     }
@@ -832,7 +847,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       list = list.filter((m) => priorityOfRecord(m) === priorityFilter)
     }
     return list
-  }, [byTabAndLabel, view, readOnlyTab, triageTab, readyRecordIds, priorityFilter])
+  }, [workspaceFiltered, readOnlyTab, triageTab, readyRecordIds, priorityFilter])
   const serverTotal = mail.data?.data.total_count
   const isUnfilteredPrimary =
     activeTab === 'primary'
@@ -2030,7 +2045,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               data-testid="triage-tab-needs-you"
               onClick={() => {
                 setTriageTab('needs_you')
-                if (activeTab === 'promotions') navigate('/inbox')
+                if (activeTab === 'promotions') {
+                  const next = new URLSearchParams(search)
+                  next.delete('tab')
+                  const qs = next.toString()
+                  navigate(qs ? `/inbox?${qs}` : '/inbox')
+                }
               }}
             >
               Needs you
@@ -2043,12 +2063,17 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               data-testid="triage-tab-ready"
               onClick={() => {
                 setTriageTab('ready')
-                if (activeTab === 'promotions') navigate('/inbox')
+                if (activeTab === 'promotions') {
+                  const next = new URLSearchParams(search)
+                  next.delete('tab')
+                  const qs = next.toString()
+                  navigate(qs ? `/inbox?${qs}` : '/inbox')
+                }
               }}
             >
               Ready to approve
-              {readyRecordIds.size > 0 ? (
-                <span className={css.triageCount}>{readyRecordIds.size}</span>
+              {readyVisibleCount > 0 ? (
+                <span className={css.triageCount} data-testid="triage-ready-count">{readyVisibleCount}</span>
               ) : null}
             </button>
             <button
@@ -2059,7 +2084,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               data-testid="triage-tab-promotions"
               onClick={() => {
                 setTriageTab('promotions')
-                navigate('/inbox?tab=promotions')
+                const next = new URLSearchParams(search)
+                next.set('tab', 'promotions')
+                navigate(`/inbox?${next.toString()}`)
               }}
             >
               Promotions / Updates
@@ -2123,13 +2150,17 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
       {mail.status === 'ready' && shown.length === 0 ? (
         <p className={css.note}>
-          {view !== null
-            ? `No mail in ${labelOf(view)}.`
-            : activeLabel
-              ? `No mail labeled ${activeLabel}.`
-              : activeTab !== 'primary'
-                ? `No mail in ${activeTab}.`
-                : 'No mail yet.'}
+          {triageTab === 'ready'
+            ? 'No proposals ready to approve yet.'
+            : priorityFilter !== 'all'
+              ? `No ${priorityFilter} priority mail.`
+              : view !== null
+                ? `No mail in ${labelOf(view)}.`
+                : activeLabel
+                  ? `No mail labeled ${activeLabel}.`
+                  : activeTab !== 'primary'
+                    ? `No mail in ${activeTab}.`
+                    : 'No mail yet.'}
         </p>
       ) : null}
 

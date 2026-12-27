@@ -37,6 +37,20 @@ aside {
   overflow-wrap: break-word;
 }
 
+/* R14: Scrollable modal body with sticky footer (placed before responsive overrides) */
+.nb-new-modal {
+  display: flex;
+  flex-direction: column;
+  max-height: min(86dvh, 760px);
+  overflow: hidden;
+}
+
+.nb-new-modal__body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  min-height: 0;
+}
+
 /* Tablet breakpoint (768px - 1199px) */
 @media (max-width: 1199px) {
   .nb-new-modal {
@@ -92,20 +106,6 @@ aside {
   kbd {
     display: none !important;
   }
-}
-
-/* R14: Laptop (<=1280px) & Tablet (<=1023px) scrollable modal body with sticky footer */
-.nb-new-modal {
-  display: flex;
-  flex-direction: column;
-  max-height: min(86dvh, 760px);
-  overflow: hidden;
-}
-
-.nb-new-modal__body {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  min-height: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

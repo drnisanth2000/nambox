@@ -1374,6 +1374,19 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
 
     fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
     expect(window.localStorage.getItem('nambox.ui.rightPanelCollapsed')).toBe('true')
+
+    // MAJOR-4: Preserve ?label= query param when switching between Promotions and Needs you
+    const { act } = await import('@testing-library/react')
+    act(() => {
+      window.history.replaceState({}, '', '/inbox?label=Bills')
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    fireEvent.click(screen.getByTestId('triage-tab-promotions'))
+    expect(window.location.search).toContain('label=Bills')
+    expect(window.location.search).toContain('tab=promotions')
+    fireEvent.click(screen.getByTestId('triage-tab-needs-you'))
+    expect(window.location.search).toContain('label=Bills')
+    expect(window.location.search).not.toContain('tab=promotions')
     window.localStorage.clear()
   })
 })

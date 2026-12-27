@@ -183,7 +183,7 @@ export function FilingPicker({
   }, [onChange, preview.ok, preview.error, currentDraft])
 
   const targetSummary = target === 'both'
-    ? 'Google Drive + Mac'
+    ? 'Google Drive + Local Drive'
     : target === 'gdrive'
       ? 'Google Drive'
       : 'Local Drive'

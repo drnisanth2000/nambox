@@ -43,6 +43,7 @@ export interface LiveAiRedraftResponse {
 export interface RunProposalsNowResponse {
   processed: number
   skipped_phi: number
+  failed_ids?: string[]
   results: Array<{
     record_id: string
     workspace: string

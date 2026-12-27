@@ -441,17 +441,27 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       }
     } else {
       const force = body.force === true;
-      const queried = await deps.records.queryRecords({ kinds: ['mail'], limit: Math.min(100, limit * 3) });
-      candidates = queried.rows
-        .filter((r) => {
-          if (r.current.trashed) return false;
+      let cursor: string | undefined;
+      for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
+        const queried = await deps.records.queryRecords({
+          kinds: ['mail'],
+          limit: Math.min(100, limit * 3),
+          ...(cursor ? { cursor } : {}),
+        });
+        for (const r of queried.rows) {
+          if (candidates.length >= limit) break;
+          if (r.current.trashed) continue;
           const disp = r.current.fields.disposition;
-          if (disp === 'archive' || disp === 'bin' || disp === 'archived') return false;
+          if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
           // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
-          if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) return false;
-          return true;
-        })
-        .slice(0, limit);
+          if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
+            continue;
+          }
+          candidates.push(r);
+        }
+        if (!queried.next_cursor || queried.rows.length === 0) break;
+        cursor = queried.next_cursor;
+      }
     }
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
@@ -470,7 +480,18 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       used_external: boolean;
     }> = [];
 
-    for (const rec of candidates) {
+    for (const candidate of candidates) {
+      // CR #5066709917: Reload the latest record right before preparing/transmitting so any concurrent
+      // Patient/Classified toggle aborts external AI transmission immediately.
+      let rec: RecordView;
+      try {
+        rec = await deps.records.getRecord(candidate.id);
+      } catch {
+        continue;
+      }
+      if (rec.kind !== 'mail' || rec.current.trashed) {
+        continue;
+      }
       // R25 Layer 2: Hard local-only block — never transmit PHI to external AI, exclude from Study/telemetry.
       if (isPhiOrProtectedRecord(rec)) {
         skippedPhi += 1;

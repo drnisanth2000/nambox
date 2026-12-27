@@ -85,7 +85,7 @@ describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
 
       if (url.endsWith('/activate') && method === 'POST') {
         const body = JSON.parse(String(init?.body ?? '{}')) as { role?: string }
-        const targetId = url.split('/')[4]
+        const targetId = url.split('/')[5]
         providers = providers.map((p) => ({
           ...p,
           is_active: body.role === 'primary' ? p.id === targetId : p.is_active,
@@ -125,6 +125,7 @@ describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
 
     await waitFor(() => {
       expect(screen.getByText('Fast paraphraser model updated.')).toBeTruthy()
+      expect(screen.getByRole('button', { name: 'Paraphraser (active)' })).toBeTruthy()
     })
     expect(fetchMock).toHaveBeenCalled()
   })

@@ -62,6 +62,8 @@ export function AiProviderCard() {
       setProviders(nextList)
       if (typeof res.max_providers === 'number') setMaxProviders(res.max_providers)
       const active = nextList.find((p) => p.is_active)
+      // CR #5066709967: Clear unsaved API key whenever active provider changes so a typed key for A is never sent to B.
+      setApiKey('')
       if (active) {
         applyConfig({
           preset: active.preset,

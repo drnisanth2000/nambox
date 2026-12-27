@@ -102,6 +102,31 @@ describe('PR 4 (R22–R26) real Postgres 17 HTTP integration', () => {
       });
     });
 
+    // 0. CR #5066709940 regression: save multi-provider profile with sealed key against real SecretStore regex
+    const saveProv = await app.fetch(postJson('/api/v1/settings/ai-providers', {
+      nickname: 'Real SecretStore Provider',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      api_key: 'synthetic-db-sealed-key',
+      set_active: false,
+    }));
+    expect(saveProv.status).toBe(200);
+    const provList = (await saveProv.json()) as { providers: Array<{ id: string; has_api_key: boolean }> };
+    expect(provList.providers).toHaveLength(1);
+    expect(provList.providers[0]!.has_api_key).toBe(true);
+    expect(provList.providers[0]!.id).toMatch(/^[a-z0-9_]+$/);
+
+    // Delete the test provider so subsequent local-fallback AI calls don't attempt external network
+    const delProv = await app.fetch(new Request(`http://localhost/api/v1/settings/ai-providers/${provList.providers[0]!.id}`, {
+      method: 'DELETE',
+      headers: {
+        'content-type': 'application/json',
+        'sec-fetch-site': 'same-origin',
+      },
+    }));
+    expect(delProv.status).toBe(200);
+
     // 1. Add custom Codebook term
     const addTerm = await app.fetch(postJson('/api/v1/codebook/custom-terms', {
       term: 'Project Helios',

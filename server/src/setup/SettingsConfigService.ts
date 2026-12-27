@@ -467,7 +467,7 @@ export class SettingsConfigService {
       await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
     }
 
-    // Major #7: Keep saved providers list synchronized with single-provider form edits.
+    // Major #7 & CR: Keep saved providers list synchronized with single-provider form edits.
     const rawList = await this.secrets.get(this.tenantId, AI_PROVIDERS_LIST_SECRET_KEY);
     if (rawList) {
       const listState = await this.readStoredProvidersState();
@@ -492,6 +492,30 @@ export class SettingsConfigService {
           await this.secrets.put(this.tenantId, this.providerKeyName(activeId), trimmedKey, this.ownerActor);
         } else if (originChanged) {
           await this.secrets.remove(this.tenantId, this.providerKeyName(activeId), this.ownerActor);
+        }
+      } else {
+        const restoredId = 'default';
+        const restoredEntry = {
+          id: restoredId,
+          nickname: preset === 'openrouter' ? 'OpenRouter' : 'Custom OpenAI',
+          preset,
+          base_url,
+          model,
+        };
+        await this.secrets.put(
+          this.tenantId,
+          AI_PROVIDERS_LIST_SECRET_KEY,
+          JSON.stringify({
+            active_id: restoredId,
+            paraphraser_provider_id: null,
+            providers: [restoredEntry],
+          }),
+          this.ownerActor,
+        );
+        if (body.clear_api_key !== true && trimmedKey.length > 0) {
+          await this.secrets.put(this.tenantId, this.providerKeyName(restoredId), trimmedKey, this.ownerActor);
+        } else {
+          await this.secrets.remove(this.tenantId, this.providerKeyName(restoredId), this.ownerActor);
         }
       }
     }
@@ -639,7 +663,9 @@ export class SettingsConfigService {
   }
 
   private providerKeyName(id: string): string {
-    return `ai_provider_key_${id}`;
+    // CR #5066709940: Production SecretStore strictly validates key names against /^[a-z0-9_]+$/.
+    const safe = id.toLowerCase().replace(/[^a-z0-9_]/g, '_');
+    return `ai_provider_key_${safe}`;
   }
 
   private async readStoredProvidersState(): Promise<{
@@ -799,7 +825,7 @@ export class SettingsConfigService {
       throw new ApiError(422, 'invalid_params', `At most ${MAX_AI_PROVIDERS} AI providers can be saved`);
     }
 
-    const id = rawId ?? `prov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const id = rawId ?? `prov_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const prevProvider = existingIdx >= 0 ? state.providers[existingIdx]! : null;
     let originChanged = false;
     if (prevProvider) {
@@ -885,6 +911,18 @@ export class SettingsConfigService {
       : state.paraphraser_provider_id;
 
     const targetKey = role === 'primary' ? await this.resolveProviderKey(target, state.fromLegacy) : null;
+
+    // CR #5066709945: If activating from legacy state (either primary or paraphraser), migrate default's key
+    // into its per-provider slot BEFORE persisting AI_PROVIDERS_LIST_SECRET_KEY (which flips fromLegacy=false).
+    if (state.fromLegacy) {
+      const legacyDefault = state.providers.find((p) => p.id === 'default');
+      if (legacyDefault) {
+        const defaultKey = await this.resolveProviderKey(legacyDefault, true);
+        if (defaultKey) {
+          await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+        }
+      }
+    }
 
     await this.secrets.put(
       this.tenantId,

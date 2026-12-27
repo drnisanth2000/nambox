@@ -2060,6 +2060,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       if (mountedRef.current) {
         setSyncError(`Could not save Codebook redaction on server: ${msg}`)
       }
+      // CR #5066709948: Propagate failure so ProposalCommandCenter never masks preview locally when server rejected it.
+      throw err
     }
   }
 
@@ -2119,6 +2121,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         const skippedText = res.skipped_phi > 0
           ? `; skipped ${res.skipped_phi} Patient / Classified`
           : ''
+        const failedCount = res.failed_ids?.length ?? 0
+        if (failedCount > 0) {
+          setSyncError(`${failedCount} mail(s) could not be scored; check AI provider settings or retry.`)
+        }
         setSyncNotice(`Scored ${res.processed} mail(s) across 3 engines${skippedText}.`)
       }
     } catch (err) {

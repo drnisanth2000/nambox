@@ -9,11 +9,10 @@
 // - Zero AI calls in the approval/commit path: /api/v1/ai/* strictly returns draft suggestions only.
 // - SSRF-guarded outbound OpenAI-compatible calls (`validateAiProviderBaseUrl` + DNS check + redirect: 'manual').
 import { lookup as dnsLookupAll } from 'node:dns/promises';
-import { isIP } from 'node:net';
 import { ApiError } from '../../../../web/src/api/errors.js';
 import type { Actor } from '../../db/records.js';
 import type { ResolvedAiProviderCredentials, SecretStoreLike } from '../../setup/SettingsConfigService.js';
-import { validateAiProviderBaseUrl } from '../../setup/SettingsConfigService.js';
+import { assertSafeOutboundUrl, DnsLookupError } from '../../setup/SettingsConfigService.js';
 
 export const CODEBOOK_CUSTOM_TERMS_SECRET_KEY = 'codebook_custom_terms';
 const MAX_CUSTOM_TERMS = 100;
@@ -29,6 +28,7 @@ export interface RecordLike {
   id: string;
   kind: string;
   sensitivity?: string;
+  has_encrypted_fields?: boolean;
   current: {
     id: string;
     content_hash: string;
@@ -47,14 +47,22 @@ export interface LiveAiCallResult {
   used_external: boolean;
 }
 
-/** Layer 2 Privacy Guard (R25): True if record is PHI, Patient/Classified, Vault, or Held. */
+function normalizeSensitivity(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().toLowerCase();
+}
+
+/** Layer 2 Privacy Guard (R25, Major #4): Fail-closed check for PHI, Patient/Classified, Vault, Encrypted, or Held records. */
 export function isPhiOrProtectedRecord(record: RecordLike): boolean {
-  const topSens = typeof record.sensitivity === 'string' ? record.sensitivity.toLowerCase() : '';
+  if (record.has_encrypted_fields === true) return true;
+  const topSens = normalizeSensitivity(record.sensitivity);
   if (topSens === 'phi' || topSens === 'vault') return true;
   const f = record.current.fields ?? {};
-  const fieldSens = typeof f.sensitivity === 'string' ? f.sensitivity.toLowerCase() : '';
+  const fieldSens = normalizeSensitivity(f.sensitivity);
   if (fieldSens === 'phi' || fieldSens === 'vault') return true;
   if (f.patient_classified === true) return true;
+  if (f.telemetry_excluded === true) return true;
+  if (f.held === true) return true;
   if (typeof f.held === 'string' && f.held.trim().length > 0) return true;
   return false;
 }
@@ -81,20 +89,21 @@ function escapeRegExp(s: string): string {
 }
 
 /**
- * Layer 1 Privacy Redaction (R25): Masks emails, phones, Indian Aadhaar/PAN, long account numbers,
- * and all tenant custom highlighted Codebook terms via single-pass longest-first alternation.
+ * Layer 1 Privacy Redaction (R25, Major #5): Masks emails, Indian phones (compact, spaced, or dashed),
+ * case-insensitive Indian PAN, Aadhaar, long account numbers, and all tenant custom highlighted Codebook
+ * terms via single-pass longest-first alternation.
  */
 export function redactForExternalAi(rawText: string, customTerms: readonly CustomCodebookTerm[]): string {
   if (!rawText) return '';
   let out = rawText
     // Emails
     .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[EMAIL]')
-    // Indian PAN (ABCDE1234F)
-    .replace(/\b[A-Z]{5}\d{4}[A-Z]\b/g, '[PAN]')
+    // Indian PAN (case-insensitive ABCDE1234F / abcde1234f)
+    .replace(/\b[A-Z]{5}\d{4}[A-Z]\b/gi, '[PAN]')
     // Indian Aadhaar (12 digits with optional spaces/dashes)
     .replace(/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g, '[AADHAAR]')
-    // Phone numbers (+91 or 10-digit Indian mobile) — must run before generic 9-18 digit account match
-    .replace(/(?:\+91[\s-]?)?\b[6-9]\d{9}\b/g, '[PHONE]')
+    // Phone numbers (+91 or 10-digit Indian mobile, including 5+5 spaced/dashed) — before generic 9-18 digit account match
+    .replace(/(?:\+91[\s-]?)?\b[6-9]\d{4}[\s-]?\d{5}\b/g, '[PHONE]')
     // Long account / card numbers (9-18 digits)
     .replace(/\b\d{9,18}\b/g, '[ACCOUNT]');
 
@@ -193,30 +202,6 @@ export class CustomCodebookStore {
   }
 }
 
-async function assertSafeOutboundHost(
-  baseUrl: string,
-  dnsLookup: (hostname: string) => Promise<Array<{ address: string; family: number }>>,
-): Promise<void> {
-  const parsed = new URL(baseUrl);
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  const ips = isIP(host) !== 0
-    ? [host]
-    : (await dnsLookup(host)).map((r) => r.address);
-  for (const ip of ips) {
-    const norm = ip.toLowerCase().replace(/^::ffff:/, '');
-    if (
-      norm === '169.254.169.254'
-      || norm.startsWith('169.254.')
-      || norm.startsWith('0.')
-      || norm === '::'
-      || norm === 'fd00:ec2::254'
-      || /^fe[89ab][0-9a-f]:/i.test(norm)
-    ) {
-      throw new ApiError(422, 'invalid_params', 'AI provider host resolves to a blocked address');
-    }
-  }
-}
-
 export async function callOpenAiCompatibleChat(opts: {
   provider: ResolvedAiProviderCredentials | null;
   systemPrompt: string;
@@ -237,9 +222,23 @@ export async function callOpenAiCompatibleChat(opts: {
     };
   }
 
-  const validBaseUrl = validateAiProviderBaseUrl(provider.base_url, provider.preset);
   const dnsLookup = opts.dnsLookup ?? ((h) => dnsLookupAll(h, { all: true }));
-  await assertSafeOutboundHost(validBaseUrl, dnsLookup);
+  let validBaseUrl: string;
+  try {
+    validBaseUrl = await assertSafeOutboundUrl(provider.base_url, provider.preset, dnsLookup);
+  } catch (err) {
+    if (err instanceof DnsLookupError) {
+      return {
+        text: fallbackText,
+        redacted_prompt: redactedUserPrompt,
+        raw_response: JSON.stringify({ mode: 'fallback_after_dns_error', output: fallbackText }, null, 2),
+        provider: provider.nickname,
+        model: provider.model,
+        used_external: false,
+      };
+    }
+    throw err;
+  }
 
   const fetchImpl = opts.fetchImpl ?? fetch;
   try {

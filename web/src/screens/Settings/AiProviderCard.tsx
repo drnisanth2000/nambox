@@ -58,15 +58,23 @@ export function AiProviderCard() {
 
   const applyProvidersList = useCallback(
     (res: { providers: SavedAiProviderPublic[]; max_providers?: number }) => {
-      setProviders(res.providers ?? [])
+      const nextList = res.providers ?? []
+      setProviders(nextList)
       if (typeof res.max_providers === 'number') setMaxProviders(res.max_providers)
-      const active = (res.providers ?? []).find((p) => p.is_active)
+      const active = nextList.find((p) => p.is_active)
       if (active) {
         applyConfig({
           preset: active.preset,
           base_url: active.base_url,
           model: active.model,
           has_api_key: active.has_api_key,
+        })
+      } else if (nextList.length === 0) {
+        applyConfig({
+          preset: 'openrouter',
+          base_url: OPENROUTER_BASE_URL,
+          model: '',
+          has_api_key: false,
         })
       }
     },
@@ -157,6 +165,10 @@ export function AiProviderCard() {
       })
       applyConfig(saved)
       setApiKey('')
+      const list = await fetchAiProvidersList().catch(() => null)
+      if (list && Array.isArray(list.providers)) {
+        setProviders(list.providers)
+      }
       setStatusMsg('AI provider settings saved.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save AI provider settings.')
@@ -185,6 +197,10 @@ export function AiProviderCard() {
       })
       applyConfig(saved)
       setApiKey('')
+      const list = await fetchAiProvidersList().catch(() => null)
+      if (list && Array.isArray(list.providers)) {
+        setProviders(list.providers)
+      }
       setStatusMsg('Saved API key removed.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not remove the saved API key.')
@@ -429,7 +445,7 @@ export function AiProviderCard() {
                 type="button"
                 className={css.button}
                 data-testid="add-ai-provider-btn"
-                disabled={saving || providers.length >= maxProviders}
+                disabled={saving || busyProviderId !== null || providers.length >= maxProviders}
                 onClick={() => setShowAddForm((v) => !v)}
               >
                 {showAddForm ? 'Cancel' : '+ Add Provider'}
@@ -439,7 +455,7 @@ export function AiProviderCard() {
             {providers.length > 0 ? (
               <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0', display: 'grid', gap: 8 }}>
                 {providers.map((p) => {
-                  const busy = busyProviderId === p.id
+                  const busy = busyProviderId !== null || saving
                   return (
                     <li
                       key={p.id}
@@ -490,7 +506,7 @@ export function AiProviderCard() {
                           disabled={busy}
                           onClick={() => void handleActivateProvider(p.id, 'paraphraser')}
                         >
-                          {p.is_paraphraser ? 'Paraphraser ✓' : 'Use as Paraphraser'}
+                          {p.is_paraphraser ? 'Paraphraser (active)' : 'Use as Paraphraser'}
                         </button>
                         <button
                           type="button"

@@ -218,8 +218,18 @@ function parseFieldEngineSuggestion(
   engine: EngineProposalOption['engine'],
   label: string,
 ): EngineProposalOption | null {
-  if (!raw || typeof raw !== 'object') return null
-  const obj = raw as Record<string, unknown>
+  let resolved: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed.startsWith('{')) return null
+    try {
+      resolved = JSON.parse(trimmed)
+    } catch {
+      return null
+    }
+  }
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) return null
+  const obj = resolved as Record<string, unknown>
   const workspaces = Array.isArray(obj.workspaces)
     ? obj.workspaces.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     : typeof obj.workspace === 'string' && obj.workspace.trim()
@@ -486,12 +496,13 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
   const [runningProposals, setRunningProposals] = useState(false)
 
-  // R24/R25: Load tenant custom Codebook terms on mount (gracefully ignored in stand-in tests).
+  // R24/R25: Load tenant custom Codebook terms on mount (epoch-guarded for V2-25 logout wipe).
   useEffect(() => {
     let active = true
+    const epoch = bodyEpochRef.current
     void fetchCustomCodebookTerms({ silent401: true })
       .then((terms) => {
-        if (active) setCustomCodebookTerms(terms)
+        if (active && bodyEpochRef.current === epoch) setCustomCodebookTerms(terms)
       })
       .catch(() => {
         // Stand-in / unauthenticated harnesses without /api/v1/codebook/custom-terms
@@ -2041,12 +2052,18 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       const updated = await addCustomCodebookTerm(entry)
       if (mountedRef.current) {
         setCustomCodebookTerms(updated)
+        setSyncError(null)
         setSyncNotice(`Added Codebook redaction ${entry.token}.`)
       }
-    } catch {
-      // Fallback: keep locally in component state when backend endpoint isn't mounted (stand-in mode)
-      if (mountedRef.current) {
-        setCustomCodebookTerms((prev) => [...prev.filter((t) => t.term.toLowerCase() !== entry.term.toLowerCase()), entry])
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not save Codebook term.'
+      if (/not configured|not_built|501|404/i.test(msg)) {
+        // Stand-in / test mode without backend Codebook store
+        if (mountedRef.current) {
+          setCustomCodebookTerms((prev) => [...prev.filter((t) => t.term.toLowerCase() !== entry.term.toLowerCase()), entry])
+        }
+      } else if (mountedRef.current) {
+        setSyncError(msg)
       }
     }
   }
@@ -2062,7 +2079,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       instruction,
       current_draft: draft as unknown as Record<string, unknown>,
     })
-    mail.reload()
+    await Promise.resolve(mail.reload())
     if (mountedRef.current) {
       setSyncNotice(`Draft revised (${res.provider}).`)
     }
@@ -2075,7 +2092,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       record_id: targetMail.id,
       retention: draft.retention,
     })
-    mail.reload()
+    await Promise.resolve(mail.reload())
     if (mountedRef.current) {
       setSyncNotice(`Summary refreshed (${res.provider}).`)
     }
@@ -2088,7 +2105,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       record_id: targetMail.id,
       current_reply: draft.replyText,
     })
-    mail.reload()
+    await Promise.resolve(mail.reload())
     if (mountedRef.current) {
       setSyncNotice(`Reply re-drafted (${res.provider}).`)
     }

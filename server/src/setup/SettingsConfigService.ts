@@ -34,6 +34,7 @@ export interface AiProvidersListPublic {
   active_id: string | null;
   paraphraser_provider_id: string | null;
   providers: SavedAiProviderPublic[];
+  max_providers: number;
 }
 
 export interface ResolvedAiProviderCredentials {
@@ -268,6 +269,59 @@ function validateModel(raw: unknown): string {
 }
 
 /**
+ * Shared SSRF + DNS rebinding + plaintext-HTTP guard (Critical #3).
+ * Validates URL syntax, resolves DNS, rejects empty results, blocks all metadata/loopback/hex-IPv4-mapped
+ * SSRF targets, and blocks plain http:// endpoints resolving to public IPs.
+ * Throws ApiError(422) for blocked/invalid URLs, or DnsLookupError for transient DNS failures.
+ */
+export class DnsLookupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DnsLookupError';
+  }
+}
+
+export async function assertSafeOutboundUrl(
+  rawBaseUrl: unknown,
+  preset: AiProviderPreset,
+  dnsLookup: (hostname: string) => Promise<Array<{ address: string; family: number }>>,
+): Promise<string> {
+  const baseUrl = validateAiProviderBaseUrl(rawBaseUrl, preset);
+  const parsedTarget = new URL(baseUrl);
+  const targetHost = normalizeHost(parsedTarget.hostname);
+
+  let resolvedIps: string[];
+  if (isIP(targetHost) !== 0) {
+    resolvedIps = [targetHost];
+  } else {
+    try {
+      const records = await dnsLookup(targetHost);
+      resolvedIps = records.map((r) => r.address);
+    } catch {
+      throw new DnsLookupError('Could not reach the endpoint (DNS lookup failed).');
+    }
+    if (resolvedIps.length === 0) {
+      throw new DnsLookupError('Could not reach the endpoint (DNS lookup returned no addresses).');
+    }
+  }
+
+  for (const rawIp of resolvedIps) {
+    const ip = normalizeResolvedIp(rawIp);
+    if (isBlockedSsrfHost(ip)) {
+      throw new ApiError(422, 'invalid_params', 'This endpoint resolves to a blocked address');
+    }
+    if (parsedTarget.protocol === 'http:' && !isLocalOrPrivateIp(ip)) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'Plain http:// endpoints must resolve to localhost or a private network address',
+      );
+    }
+  }
+  return baseUrl;
+}
+
+/**
  * Tenant-scoped settings persistence for Send-As addresses and AI Provider config.
  * Stores all values encrypted via SecretStore under tenant RLS with non-null owner actor_id.
  */
@@ -413,87 +467,58 @@ export class SettingsConfigService {
       await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
     }
 
+    // Major #7: Keep saved providers list synchronized with single-provider form edits.
+    const rawList = await this.secrets.get(this.tenantId, AI_PROVIDERS_LIST_SECRET_KEY);
+    if (rawList) {
+      const listState = await this.readStoredProvidersState();
+      if (listState.active_id) {
+        const activeId = listState.active_id;
+        const updatedProviders = listState.providers.map((p) =>
+          p.id === activeId ? { ...p, preset, base_url, model } : p,
+        );
+        await this.secrets.put(
+          this.tenantId,
+          AI_PROVIDERS_LIST_SECRET_KEY,
+          JSON.stringify({
+            active_id: listState.active_id,
+            paraphraser_provider_id: listState.paraphraser_provider_id,
+            providers: updatedProviders,
+          }),
+          this.ownerActor,
+        );
+        if (body.clear_api_key === true || originChanged) {
+          await this.secrets.remove(this.tenantId, this.providerKeyName(activeId), this.ownerActor);
+        } else if (trimmedKey.length > 0) {
+          await this.secrets.put(this.tenantId, this.providerKeyName(activeId), trimmedKey, this.ownerActor);
+        }
+      }
+    }
+
     return this.getAiProviderConfig();
   }
 
-  /** Tests endpoint reachability cleanly without leaking API keys or upstream bodies. */
-  async testAiProviderConnection(raw: unknown = {}): Promise<AiProviderTestResult> {
-    if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) {
-      throw new ApiError(422, 'invalid_params', 'Test payload must be a JSON object');
-    }
-    const body = (raw ?? {}) as Record<string, unknown>;
-    const current = await this.getAiProviderConfig();
-    const preset = body.preset !== undefined ? validatePreset(body.preset) : current.preset;
-    const baseUrl = validateAiProviderBaseUrl(
-      body.base_url !== undefined ? body.base_url : current.base_url,
-      preset,
-    );
-
-    const parsedTarget = new URL(baseUrl);
-    const targetHost = normalizeHost(parsedTarget.hostname);
-
-    // Resolve DNS before fetching to block DNS rebinding / metadata.local SSRF bypasses.
-    let resolvedIps: string[];
-    if (isIP(targetHost) !== 0) {
-      resolvedIps = [targetHost];
-    } else {
-      try {
-        const records = await this.dnsLookup(targetHost);
-        resolvedIps = records.map((r) => r.address);
-      } catch {
+  /** Probes /models on a validated, SSRF-checked baseUrl with an explicit (possibly null) API key. */
+  private async probeModelsEndpoint(
+    baseUrl: string,
+    preset: AiProviderPreset,
+    apiKey: string | null,
+  ): Promise<AiProviderTestResult> {
+    let safeBaseUrl: string;
+    try {
+      safeBaseUrl = await assertSafeOutboundUrl(baseUrl, preset, this.dnsLookup);
+    } catch (err) {
+      if (err instanceof DnsLookupError) {
         return {
           ok: false,
           status: null,
           latency_ms: 0,
-          message: 'Could not reach the endpoint (DNS lookup failed).',
+          message: err.message,
         };
       }
-      if (resolvedIps.length === 0) {
-        return {
-          ok: false,
-          status: null,
-          latency_ms: 0,
-          message: 'Could not reach the endpoint (DNS lookup returned no addresses).',
-        };
-      }
+      throw err;
     }
 
-    for (const rawIp of resolvedIps) {
-      const ip = normalizeResolvedIp(rawIp);
-      if (isBlockedSsrfHost(ip)) {
-        throw new ApiError(422, 'invalid_params', 'This endpoint resolves to a blocked address');
-      }
-      if (parsedTarget.protocol === 'http:' && !isLocalOrPrivateIp(ip)) {
-        throw new ApiError(
-          422,
-          'invalid_params',
-          'Plain http:// endpoints must resolve to localhost or a private network address',
-        );
-      }
-    }
-
-    // Only attach the saved SecretStore API key when testing the SAME origin as the saved base_url.
-    // Never forward a saved key to a different caller-supplied origin (prevents key exfiltration oracle).
-    let apiKey: string | null = null;
-    if (typeof body.api_key === 'string' && body.api_key.trim().length > 0) {
-      apiKey = body.api_key.trim();
-    } else if (current.base_url) {
-      let savedOrigin: string | null = null;
-      try {
-        savedOrigin = new URL(current.base_url).origin;
-      } catch {
-        savedOrigin = null;
-      }
-      if (savedOrigin && parsedTarget.origin === savedOrigin) {
-        const saved = await this.secrets.get(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY);
-        const fallback = !saved && preset === 'openrouter'
-          ? await this.secrets.get(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY)
-          : null;
-        apiKey = (saved ?? fallback)?.trim() || null;
-      }
-    }
-
-    const targetUrl = `${baseUrl}/models`;
+    const targetUrl = `${safeBaseUrl}/models`;
     const startMs = Date.now();
     try {
       const res = await this.fetchImpl(targetUrl, {
@@ -549,6 +574,44 @@ export class SettingsConfigService {
         message: 'Could not reach the endpoint (network error or timeout).',
       };
     }
+  }
+
+  /** Tests endpoint reachability cleanly without leaking API keys or upstream bodies. */
+  async testAiProviderConnection(raw: unknown = {}): Promise<AiProviderTestResult> {
+    if (raw !== undefined && (raw === null || typeof raw !== 'object' || Array.isArray(raw))) {
+      throw new ApiError(422, 'invalid_params', 'Test payload must be a JSON object');
+    }
+    const body = (raw ?? {}) as Record<string, unknown>;
+    const current = await this.getAiProviderConfig();
+    const preset = body.preset !== undefined ? validatePreset(body.preset) : current.preset;
+    const baseUrl = validateAiProviderBaseUrl(
+      body.base_url !== undefined ? body.base_url : current.base_url,
+      preset,
+    );
+    const parsedTarget = new URL(baseUrl);
+
+    // Only attach the saved SecretStore API key when testing the SAME origin as the saved base_url.
+    // Never forward a saved key to a different caller-supplied origin (prevents key exfiltration oracle).
+    let apiKey: string | null = null;
+    if (typeof body.api_key === 'string' && body.api_key.trim().length > 0) {
+      apiKey = body.api_key.trim();
+    } else if (current.base_url) {
+      let savedOrigin: string | null = null;
+      try {
+        savedOrigin = new URL(current.base_url).origin;
+      } catch {
+        savedOrigin = null;
+      }
+      if (savedOrigin && parsedTarget.origin === savedOrigin) {
+        const saved = await this.secrets.get(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY);
+        const fallback = !saved && preset === 'openrouter'
+          ? await this.secrets.get(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY)
+          : null;
+        apiKey = (saved ?? fallback)?.trim() || null;
+      }
+    }
+
+    return this.probeModelsEndpoint(baseUrl, preset, apiKey);
   }
 
   async getTaxonomyConfig(): Promise<TaxonomyConfig> {
@@ -629,23 +692,62 @@ export class SettingsConfigService {
     return { active_id: null, paraphraser_provider_id: null, providers: [] };
   }
 
+  private async resolveProviderKey(p: { id: string; preset: AiProviderPreset }): Promise<string | null> {
+    const perKey = await this.secrets.get(this.tenantId, this.providerKeyName(p.id));
+    if (perKey?.trim()) return perKey.trim();
+    if (p.id === 'default') {
+      const legacy = await this.secrets.get(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY);
+      if (legacy?.trim()) return legacy.trim();
+      if (p.preset === 'openrouter') {
+        const orKey = await this.secrets.get(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY);
+        if (orKey?.trim()) return orKey.trim();
+      }
+    }
+    return null;
+  }
+
+  private async syncLegacyActiveProvider(
+    active: { id: string; preset: AiProviderPreset; base_url: string; model: string } | null,
+    resolvedKey: string | null,
+  ): Promise<void> {
+    if (!active) {
+      await this.secrets.remove(this.tenantId, AI_PROVIDER_CONFIG_SECRET_KEY, this.ownerActor);
+      await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
+      await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
+      return;
+    }
+    await this.secrets.put(
+      this.tenantId,
+      AI_PROVIDER_CONFIG_SECRET_KEY,
+      JSON.stringify({ preset: active.preset, base_url: active.base_url, model: active.model }),
+      this.ownerActor,
+    );
+    if (resolvedKey) {
+      await this.secrets.put(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, resolvedKey, this.ownerActor);
+      if (active.preset === 'openrouter') {
+        await this.secrets.put(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, resolvedKey, this.ownerActor);
+      } else {
+        await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
+      }
+    } else {
+      await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
+      await this.secrets.remove(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY, this.ownerActor);
+    }
+  }
+
   /** Lists up to 5 saved AI providers (R22 + R26 paraphraser slot) without echoing API keys. */
   async listAiProviders(): Promise<AiProvidersListPublic> {
     const state = await this.readStoredProvidersState();
     const providers: SavedAiProviderPublic[] = [];
     for (const p of state.providers) {
-      const perKey = await this.secrets.get(this.tenantId, this.providerKeyName(p.id));
-      const legacyKey = !perKey && p.id === 'default'
-        ? (await this.secrets.get(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY)
-          ?? (p.preset === 'openrouter' ? await this.secrets.get(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY) : null))
-        : null;
+      const key = await this.resolveProviderKey(p);
       providers.push({
         id: p.id,
         nickname: p.nickname,
         preset: p.preset,
         base_url: p.base_url,
         model: p.model,
-        has_api_key: Boolean((perKey ?? legacyKey)?.trim()),
+        has_api_key: Boolean(key),
         is_active: state.active_id === p.id,
         is_paraphraser: state.paraphraser_provider_id === p.id,
       });
@@ -654,6 +756,7 @@ export class SettingsConfigService {
       active_id: state.active_id,
       paraphraser_provider_id: state.paraphraser_provider_id,
       providers,
+      max_providers: MAX_AI_PROVIDERS,
     };
   }
 
@@ -698,6 +801,10 @@ export class SettingsConfigService {
       }
     }
 
+    const existingEffectiveKey = prevProvider && body.clear_api_key !== true && !originChanged
+      ? await this.resolveProviderKey(prevProvider)
+      : null;
+
     const nextEntry = { id, nickname, preset, base_url, model };
     const nextProviders = existingIdx >= 0
       ? state.providers.map((p, i) => (i === existingIdx ? nextEntry : p))
@@ -720,26 +827,26 @@ export class SettingsConfigService {
       this.ownerActor,
     );
 
+    let effectiveKeyForThisProvider: string | null;
     if (body.clear_api_key === true) {
       await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
+      effectiveKeyForThisProvider = null;
     } else if (trimmedKey.length > 0) {
       await this.secrets.put(this.tenantId, this.providerKeyName(id), trimmedKey, this.ownerActor);
+      effectiveKeyForThisProvider = trimmedKey;
     } else if (originChanged) {
       await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
+      effectiveKeyForThisProvider = null;
+    } else {
+      effectiveKeyForThisProvider = existingEffectiveKey;
+      if (effectiveKeyForThisProvider) {
+        await this.secrets.put(this.tenantId, this.providerKeyName(id), effectiveKeyForThisProvider, this.ownerActor);
+      }
     }
 
+    // Critical #2: Always sync legacy active keys to THIS provider's exact effective key (null clears old keys!)
     if (nextActiveId === id) {
-      await this.secrets.put(
-        this.tenantId,
-        AI_PROVIDER_CONFIG_SECRET_KEY,
-        JSON.stringify({ preset, base_url, model }),
-        this.ownerActor,
-      );
-      if (trimmedKey.length > 0) {
-        await this.secrets.put(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, trimmedKey, this.ownerActor);
-      } else if (body.clear_api_key === true || originChanged) {
-        await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
-      }
+      await this.syncLegacyActiveProvider(nextEntry, effectiveKeyForThisProvider);
     }
 
     return this.listAiProviders();
@@ -757,6 +864,8 @@ export class SettingsConfigService {
       ? (state.paraphraser_provider_id === id ? null : id)
       : state.paraphraser_provider_id;
 
+    const targetKey = role === 'primary' ? await this.resolveProviderKey(target) : null;
+
     await this.secrets.put(
       this.tenantId,
       AI_PROVIDERS_LIST_SECRET_KEY,
@@ -769,18 +878,10 @@ export class SettingsConfigService {
     );
 
     if (role === 'primary') {
-      await this.secrets.put(
-        this.tenantId,
-        AI_PROVIDER_CONFIG_SECRET_KEY,
-        JSON.stringify({ preset: target.preset, base_url: target.base_url, model: target.model }),
-        this.ownerActor,
-      );
-      const savedKey = await this.secrets.get(this.tenantId, this.providerKeyName(target.id));
-      if (savedKey?.trim()) {
-        await this.secrets.put(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, savedKey.trim(), this.ownerActor);
-      } else {
-        await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
+      if (targetKey) {
+        await this.secrets.put(this.tenantId, this.providerKeyName(target.id), targetKey, this.ownerActor);
       }
+      await this.syncLegacyActiveProvider(target, targetKey);
     }
 
     return this.listAiProviders();
@@ -797,6 +898,11 @@ export class SettingsConfigService {
     const nextActiveId = state.active_id === id ? (nextProviders[0]?.id ?? null) : state.active_id;
     const nextParaphraserId = state.paraphraser_provider_id === id ? null : state.paraphraser_provider_id;
 
+    const nextActive = nextActiveId ? (nextProviders.find((p) => p.id === nextActiveId) ?? null) : null;
+    const nextActiveKey = state.active_id === id && nextActive
+      ? await this.resolveProviderKey(nextActive)
+      : null;
+
     await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
     await this.secrets.put(
       this.tenantId,
@@ -809,46 +915,23 @@ export class SettingsConfigService {
       this.ownerActor,
     );
     if (state.active_id === id) {
-      const nextActive = nextProviders.find((p) => p.id === nextActiveId);
-      if (nextActive) {
-        await this.secrets.put(
-          this.tenantId,
-          AI_PROVIDER_CONFIG_SECRET_KEY,
-          JSON.stringify({
-            preset: nextActive.preset,
-            base_url: nextActive.base_url,
-            model: nextActive.model,
-          }),
-          this.ownerActor,
-        );
-        const nextKey = await this.secrets.get(this.tenantId, this.providerKeyName(nextActive.id));
-        if (nextKey?.trim()) {
-          await this.secrets.put(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, nextKey.trim(), this.ownerActor);
-        } else {
-          await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
-        }
-      } else {
-        await this.secrets.remove(this.tenantId, AI_PROVIDER_CONFIG_SECRET_KEY, this.ownerActor);
-        await this.secrets.remove(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY, this.ownerActor);
+      if (nextActive && nextActiveKey) {
+        await this.secrets.put(this.tenantId, this.providerKeyName(nextActive.id), nextActiveKey, this.ownerActor);
       }
+      await this.syncLegacyActiveProvider(nextActive, nextActiveKey);
     }
     return this.listAiProviders();
   }
 
-  /** Tests a saved provider by ID using its own sealed key (SSRF-guarded, same-origin only). */
+  /** Tests a saved provider by ID using ONLY its own sealed key (never falls back to another provider's key). */
   async testSavedAiProvider(id: string): Promise<AiProviderTestResult> {
     const state = await this.readStoredProvidersState();
     const target = state.providers.find((p) => p.id === id);
     if (!target) {
       throw new ApiError(404, 'not_found', 'AI provider not found');
     }
-    const savedKey = await this.secrets.get(this.tenantId, this.providerKeyName(target.id));
-    return this.testAiProviderConnection({
-      preset: target.preset,
-      base_url: target.base_url,
-      model: target.model,
-      ...(savedKey?.trim() ? { api_key: savedKey.trim() } : {}),
-    });
+    const savedKey = await this.resolveProviderKey(target);
+    return this.probeModelsEndpoint(target.base_url, target.preset, savedKey);
   }
 
   /** Internal server-only helper to resolve credentials for the active primary or optional paraphraser provider. */
@@ -862,14 +945,10 @@ export class SettingsConfigService {
     if (!targetId) return null;
     const target = state.providers.find((p) => p.id === targetId);
     if (!target) return null;
-    const perKey = await this.secrets.get(this.tenantId, this.providerKeyName(target.id));
-    const legacyKey = !perKey && target.id === 'default'
-      ? (await this.secrets.get(this.tenantId, AI_PROVIDER_API_KEY_SECRET_KEY)
-        ?? (target.preset === 'openrouter' ? await this.secrets.get(this.tenantId, OPENROUTER_API_KEY_SECRET_KEY) : null))
-      : null;
+    const apiKey = await this.resolveProviderKey(target);
     return {
       ...target,
-      api_key: (perKey ?? legacyKey)?.trim() || null,
+      api_key: apiKey,
     };
   }
 }

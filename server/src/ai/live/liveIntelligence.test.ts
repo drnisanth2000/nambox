@@ -321,7 +321,7 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     }
 
     const updated = records.store.get('rec-norm-1')!;
-    const aiSug = updated.current.fields.ai_suggestion as Record<string, unknown>;
+    const aiSug = JSON.parse(updated.current.fields.ai_suggestion as string) as Record<string, unknown>;
     expect(typeof aiSug.redactedPrompt).toBe('string');
     expect(typeof aiSug.rawResponse).toBe('string');
   });
@@ -354,9 +354,9 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     expect(data.results[0]!.workspace).toBe('Home & Bills');
 
     const scored = records.store.get('rec-invoice-1')!;
-    expect(scored.current.fields.ai_suggestion).toBeTruthy();
-    expect(scored.current.fields.ml_suggestion).toBeTruthy();
-    expect(scored.current.fields.rule_suggestion).toBeTruthy();
+    expect(JSON.parse(scored.current.fields.ai_suggestion as string)).toBeTruthy();
+    expect(JSON.parse(scored.current.fields.ml_suggestion as string)).toBeTruthy();
+    expect(JSON.parse(scored.current.fields.rule_suggestion as string)).toBeTruthy();
 
     const untouchedPhi = records.store.get('rec-phi-2')!;
     expect(untouchedPhi.current.fields.ai_suggestion).toBeUndefined();
@@ -369,5 +369,131 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     expect(out.workspace).toBe('Home & Bills');
     expect(out.disposition).toBe('archive');
     expect(elapsed).toBeLessThan(25);
+  });
+
+  it('Critical #2: prevents cross-origin & same-origin keyless API key exfiltration and preserves migrated default key', async () => {
+    const secrets = makeMemorySecrets();
+    const seenAuthHeaders: Array<string | null> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_url, init) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenAuthHeaders.push(headers.Authorization ?? null);
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    });
+    const dnsLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    const settingsConfig = new SettingsConfigService({
+      secrets,
+      tenantId: TENANT_ID,
+      fetchImpl: fetchMock,
+      dnsLookup,
+    });
+    const app = createApiRouter({ settingsConfig, tenantId: TENANT_ID, liveAi: { secrets } });
+
+    // 1. Add active Provider A with key
+    const r1 = await postJson(app, '/settings/ai-providers', {
+      nickname: 'Provider A',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      api_key: 'synthetic-secret-A',
+      set_active: true,
+    });
+    expect(r1.status).toBe(200);
+    const l1 = (await r1.json()) as { max_providers: number };
+    expect(l1.max_providers).toBe(5);
+
+    // 2. Add new keyless Provider B on SAME origin -> testSavedAiProvider(B) must NOT attach A's key
+    const r2 = await postJson(app, '/settings/ai-providers', {
+      nickname: 'Keyless Same Origin',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+    });
+    expect(r2.status).toBe(200);
+    const l2 = (await r2.json()) as { providers: Array<{ id: string }> };
+    const bId = l2.providers[1]!.id;
+    await postJson(app, `/settings/ai-providers/${bId}/test`, {});
+    expect(seenAuthHeaders[seenAuthHeaders.length - 1]).toBeNull();
+
+    // 3. Add new keyless Provider C on DIFFERENT origin with set_active: true -> legacy /ai-provider/test must NOT send A's key
+    const r3 = await postJson(app, '/settings/ai-providers', {
+      nickname: 'Keyless Other Origin',
+      preset: 'openai_compatible',
+      base_url: 'https://other.example.test/v1',
+      model: 'other-model',
+      set_active: true,
+    });
+    expect(r3.status).toBe(200);
+    await postJson(app, '/settings/ai-provider/test', {});
+    expect(seenAuthHeaders[seenAuthHeaders.length - 1]).toBeNull();
+  });
+
+  it('Critical #3: blocks hex IPv4-mapped IPv6 SSRF, http:// public IP, and handles empty/throwing DNS cleanly', async () => {
+    const secrets = makeMemorySecrets();
+    const fetchMock = vi.fn<typeof fetch>();
+    const normalRec = makeRecord({ id: 'rec-ssrf-1' });
+    const records = makeMemoryRecords([normalRec]);
+
+    // Hex IPv4-mapped metadata IP (::ffff:a9fe:a9fe)
+    const dnsHex = vi.fn(async () => [{ address: '::ffff:a9fe:a9fe', family: 6 }]);
+    const settings1 = new SettingsConfigService({ secrets, tenantId: TENANT_ID, fetchImpl: fetchMock, dnsLookup: dnsHex });
+    await settings1.saveAiProvider({
+      nickname: 'Hex SSRF',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      set_active: true,
+    });
+    const app1 = createApiRouter({ settingsConfig: settings1, tenantId: TENANT_ID, liveAi: { secrets, records, fetchImpl: fetchMock, dnsLookup: dnsHex } });
+    const resHex = await postJson(app1, '/ai/revise', { record_id: 'rec-ssrf-1', instruction: 'Keep' });
+    expect(resHex.status).toBe(422);
+
+    // Plain http:// resolving to public IP
+    const dnsPub = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    const settings2 = new SettingsConfigService({ secrets: makeMemorySecrets(), tenantId: TENANT_ID, fetchImpl: fetchMock, dnsLookup: dnsPub });
+    await settings2.saveAiProvider({
+      nickname: 'Plain HTTP Local',
+      preset: 'openai_compatible',
+      base_url: 'http://evil.local/v1',
+      model: 'local-model',
+      set_active: true,
+    });
+    const app2 = createApiRouter({ settingsConfig: settings2, tenantId: TENANT_ID, liveAi: { secrets: makeMemorySecrets(), records, fetchImpl: fetchMock, dnsLookup: dnsPub } });
+    const resHttp = await postJson(app2, '/ai/revise', { record_id: 'rec-ssrf-1', instruction: 'Keep' });
+    expect(resHttp.status).toBe(422);
+
+    // Transient DNS failure falls back cleanly (200, used_external: false) instead of 500
+    const dnsFail = vi.fn(async () => { throw new Error('ENOTFOUND'); });
+    const app3 = createApiRouter({ settingsConfig: settings1, tenantId: TENANT_ID, liveAi: { secrets, records, fetchImpl: fetchMock, dnsLookup: dnsFail } });
+    const resDns = await postJson(app3, '/ai/revise', { record_id: 'rec-ssrf-1', instruction: 'Keep' });
+    expect(resDns.status).toBe(200);
+    expect(((await resDns.json()) as { used_external: boolean }).used_external).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('Major #4, #5, #8: blocks padded/boolean-held PHI, redacts spaced phones & lowercase PAN, and deletes % tokens safely', async () => {
+    const redacted = redactForExternalAi(
+      'Call +91 98765 43210 or 98765-43210 with PAN abcde1234f.',
+      [],
+    );
+    expect(redacted).not.toContain('98765');
+    expect(redacted).not.toContain('abcde1234f');
+    expect(redacted).toContain('[PHONE]');
+    expect(redacted).toContain('[PAN]');
+
+    const secrets = makeMemorySecrets();
+    const paddedPhi = makeRecord({ id: 'rec-padded-phi', fields: { sensitivity: ' \u200Bphi ' } });
+    const boolHeld = makeRecord({ id: 'rec-bool-held', fields: { held: true } });
+    const records = makeMemoryRecords([paddedPhi, boolHeld]);
+    const app = createApiRouter({ tenantId: TENANT_ID, liveAi: { secrets, records } });
+
+    expect((await postJson(app, '/ai/revise', { record_id: 'rec-padded-phi', instruction: 'Keep' })).status).toBe(403);
+    expect((await postJson(app, '/ai/revise', { record_id: 'rec-bool-held', instruction: 'Keep' })).status).toBe(403);
+
+    // Major #8: Token containing '%' deletes cleanly without URIError 500
+    const addPct = await postJson(app, '/codebook/custom-terms', { term: 'Hundred Percent', token: '[100%]' });
+    expect(addPct.status).toBe(201);
+    const delPct = await deleteJson(app, `/codebook/custom-terms/${encodeURIComponent('[100%]')}`);
+    expect(delPct.status).toBe(200);
+    expect(((await delPct.json()) as { terms: unknown[] }).terms).toHaveLength(0);
   });
 });

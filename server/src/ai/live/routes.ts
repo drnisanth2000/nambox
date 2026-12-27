@@ -86,8 +86,27 @@ function buildRedactedMailContext(
   };
 }
 
+function parseJsonObjectField(raw: unknown): Record<string, unknown> {
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return {};
+}
+
+const ALLOWED_RETENTIONS = new Set(['summary', 'expand', 'full', 'metadata_only', 'ignore']);
+
 async function persistRedactedTransparency(
-  records: Pick<NamBoxApi, 'editRecord'>,
+  records: Pick<NamBoxApi, 'getRecord' | 'editRecord'>,
   record: RecordView,
   transparency: {
     kind: 'revise' | 'resummarize' | 'redraft';
@@ -98,32 +117,42 @@ async function persistRedactedTransparency(
     used_external: boolean;
   },
 ): Promise<{ id: string; content_hash: string }> {
-  const existingAi =
-    record.current.fields.ai_suggestion
-    && typeof record.current.fields.ai_suggestion === 'object'
-    && !Array.isArray(record.current.fields.ai_suggestion)
-      ? (record.current.fields.ai_suggestion as Record<string, unknown>)
-      : {};
-  const updated = await records.editRecord(
-    record.id,
-    record.current.id,
-    record.current.content_hash,
-    {
-      set: {
-        ai_suggestion: {
-          ...existingAi,
-          redactedPrompt: transparency.redacted_prompt,
-          rawResponse: transparency.raw_response,
-          provider: transparency.provider,
-          model: transparency.model,
-          used_external: transparency.used_external,
-          last_action: transparency.kind,
+  const writeOnce = async (target: RecordView) => {
+    const existingAi = parseJsonObjectField(target.current.fields.ai_suggestion);
+    const mergedAi = {
+      ...existingAi,
+      redactedPrompt: transparency.redacted_prompt,
+      rawResponse: transparency.raw_response,
+      provider: transparency.provider,
+      model: transparency.model,
+      used_external: transparency.used_external,
+      last_action: transparency.kind,
+    };
+    const updated = await records.editRecord(
+      target.id,
+      target.current.id,
+      target.current.content_hash,
+      {
+        set: {
+          ai_suggestion: JSON.stringify(mergedAi),
         },
       },
-    },
-    `live-ai-${transparency.kind}-${randomUUID()}`,
-  );
-  return { id: updated.id, content_hash: updated.content_hash };
+      `live-ai-${transparency.kind}-${randomUUID()}`,
+    );
+    return { id: updated.id, content_hash: updated.content_hash };
+  };
+
+  try {
+    return await writeOnce(record);
+  } catch (err) {
+    // Major #6: Retry once on 409 record_moved after re-fetching & re-checking Layer 2 PHI guard.
+    if (err instanceof ApiError && err.status === 409) {
+      const fresh = await records.getRecord(record.id);
+      assertNotPhiForExternalAi(fresh);
+      return writeOnce(fresh);
+    }
+    throw err;
+  }
 }
 
 export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
@@ -195,7 +224,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     if (!codebookStore) {
       return c.json({ code: 'not_built', message: 'Codebook store not configured' }, 501);
     }
-    const token = decodeURIComponent(c.req.param('token'));
+    // Major #8: Hono already URI-decodes route params once; avoid double decodeURIComponent (URIError on '%').
+    const token = c.req.param('token');
     const terms = await codebookStore.removeByToken(token);
     return c.json({ terms });
   });
@@ -269,7 +299,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     }
     const body = await readJsonBody(c);
     const recordId = requireStringField(body, 'record_id', 120);
-    const retention = typeof body.retention === 'string' ? body.retention.trim() : 'summary';
+    const rawRetention = typeof body.retention === 'string' ? body.retention.trim().toLowerCase() : 'summary';
+    const retention = ALLOWED_RETENTIONS.has(rawRetention) ? rawRetention : 'summary';
     const record = await deps.records.getRecord(recordId);
     assertNotPhiForExternalAi(record);
 
@@ -329,19 +360,20 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const body = await readJsonBody(c);
     const recordId = requireStringField(body, 'record_id', 120);
     const currentReply = typeof body.current_reply === 'string' ? body.current_reply.slice(0, 2000) : '';
-    const tone = typeof body.tone === 'string' && body.tone.trim() ? body.tone.trim().slice(0, 60) : 'concise and polite';
+    const rawTone = typeof body.tone === 'string' && body.tone.trim() ? body.tone.trim().slice(0, 60) : 'concise and polite';
     const record = await deps.records.getRecord(recordId);
     assertNotPhiForExternalAi(record);
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
     const ctx = buildRedactedMailContext(record, customTerms);
     const redactedDraft = redactForExternalAi(currentReply, customTerms);
+    const redactedTone = redactForExternalAi(rawTone, customTerms);
     const provider = deps.settingsConfig
       ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
       : null;
 
     const redactedUserPrompt = [
-      `Tone: ${tone}`,
+      `Tone: ${redactedTone}`,
       `Subject: ${ctx.redactedTitle}`,
       `From: ${ctx.redactedSender}`,
       `Body: ${ctx.redactedBody}`,
@@ -400,7 +432,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         .slice(0, 25);
       for (const id of ids) {
         try {
-          candidates.push(await deps.records.getRecord(id.trim()));
+          const rec = await deps.records.getRecord(id.trim());
+          if (!rec.current.trashed) candidates.push(rec);
         } catch {
           // Skip missing IDs gracefully in batch runner
         }
@@ -421,6 +454,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     let processed = 0;
     let skippedPhi = 0;
+    const failedIds: string[] = [];
     const results: Array<{
       record_id: string;
       workspace: string;
@@ -460,51 +494,56 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       const mlConfidence = Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
       const ruleConfidence = local.confidence;
 
-      await deps.records.editRecord(
-        rec.id,
-        rec.current.id,
-        rec.current.content_hash,
-        {
-          set: {
-            ai_suggestion: {
-              workspaces: [local.workspace],
-              tags: local.tags,
-              disposition: local.disposition,
-              rationale: aiRes.text,
-              confidence: aiConfidence,
-              redactedPrompt: aiRes.redacted_prompt,
-              rawResponse: aiRes.raw_response,
-              provider: aiRes.provider,
-              model: aiRes.model,
-              used_external: aiRes.used_external,
-            },
-            ml_suggestion: {
-              workspaces: [local.workspace],
-              tags: local.tags,
-              disposition: local.disposition,
-              rationale: `Local ML (<5ms): ${local.rationale}`,
-              confidence: mlConfidence,
-            },
-            rule_suggestion: {
-              workspaces: [local.workspace],
-              tags: local.tags,
-              disposition: local.disposition,
-              rationale: `Plain Code rules: ${local.rationale}`,
-              confidence: ruleConfidence,
+      try {
+        await deps.records.editRecord(
+          rec.id,
+          rec.current.id,
+          rec.current.content_hash,
+          {
+            set: {
+              ai_suggestion: JSON.stringify({
+                workspaces: [local.workspace],
+                tags: local.tags,
+                disposition: local.disposition,
+                rationale: aiRes.text,
+                confidence: aiConfidence,
+                redactedPrompt: aiRes.redacted_prompt,
+                rawResponse: aiRes.raw_response,
+                provider: aiRes.provider,
+                model: aiRes.model,
+                used_external: aiRes.used_external,
+              }),
+              ml_suggestion: JSON.stringify({
+                workspaces: [local.workspace],
+                tags: local.tags,
+                disposition: local.disposition,
+                rationale: `Local ML (<5ms): ${local.rationale}`,
+                confidence: mlConfidence,
+              }),
+              rule_suggestion: JSON.stringify({
+                workspaces: [local.workspace],
+                tags: local.tags,
+                disposition: local.disposition,
+                rationale: `Plain Code rules: ${local.rationale}`,
+                confidence: ruleConfidence,
+              }),
             },
           },
-        },
-        `run-now-proposals-${rec.id}-${randomUUID()}`,
-      );
+          `run-now-proposals-${rec.id}-${randomUUID()}`,
+        );
 
-      processed += 1;
-      results.push({
-        record_id: rec.id,
-        workspace: local.workspace,
-        disposition: local.disposition,
-        confidence: aiConfidence,
-        used_external: aiRes.used_external,
-      });
+        processed += 1;
+        results.push({
+          record_id: rec.id,
+          workspace: local.workspace,
+          disposition: local.disposition,
+          confidence: aiConfidence,
+          used_external: aiRes.used_external,
+        });
+      } catch {
+        // Major #6: Isolate per-record edit conflicts/errors so remaining batch items still commit.
+        failedIds.push(rec.id);
+      }
     }
 
     if (processed > 0) {
@@ -514,6 +553,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     return c.json({
       processed,
       skipped_phi: skippedPhi,
+      failed_ids: failedIds,
       results,
     });
   });

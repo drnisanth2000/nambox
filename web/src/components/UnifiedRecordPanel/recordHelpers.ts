@@ -177,8 +177,18 @@ function parseFieldEngineSuggestion(
   engine: EngineProposalOption['engine'],
   label: string,
 ): EngineProposalOption | null {
-  if (!raw || typeof raw !== 'object') return null
-  const obj = raw as Record<string, unknown>
+  let resolved: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed.startsWith('{')) return null
+    try {
+      resolved = JSON.parse(trimmed)
+    } catch {
+      return null
+    }
+  }
+  if (!resolved || typeof resolved !== 'object' || Array.isArray(resolved)) return null
+  const obj = resolved as Record<string, unknown>
   const workspaces = Array.isArray(obj.workspaces)
     ? obj.workspaces.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     : typeof obj.workspace === 'string' && obj.workspace.trim()
@@ -194,6 +204,11 @@ function parseFieldEngineSuggestion(
       ? 'bin'
       : null
   const rationale = typeof obj.rationale === 'string' ? obj.rationale : undefined
+  const confidence = typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
+    ? obj.confidence
+    : undefined
+  const redactedPrompt = typeof obj.redactedPrompt === 'string' ? obj.redactedPrompt : undefined
+  const rawResponse = typeof obj.rawResponse === 'string' ? obj.rawResponse : undefined
   if (workspaces.length === 0 && tags.length === 0 && !disposition && !rationale) return null
   return {
     engine,
@@ -203,6 +218,9 @@ function parseFieldEngineSuggestion(
     tags,
     disposition,
     ...(rationale ? { rationale } : {}),
+    ...(confidence !== undefined ? { confidence } : {}),
+    ...(redactedPrompt ? { redactedPrompt } : {}),
+    ...(rawResponse ? { rawResponse } : {}),
   }
 }
 

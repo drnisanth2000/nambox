@@ -1047,6 +1047,12 @@ export class ServerApi implements NamBoxApi {
         await tx`UPDATE action_proposals SET state = 'refused', decided_at = ${this.clock.now()},
                  owner_note = ${trimmedNote} WHERE id = ${a.id}`;
       } else {
+        const claimed = await tx<{ id: string }[]>`
+          SELECT id FROM helper_jobs WHERE action_proposal_id = ${a.id} AND state = 'claimed' LIMIT 1`;
+        if (claimed.length > 0) {
+          await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'action_already_running' });
+          throw new ApiError(409, 'proposal_not_pending', 'This action is already running on your Mac Helper and cannot be cancelled');
+        }
         const cancelReceipt = { cancelled_by_owner: true, reason: trimmedNote };
         await tx`UPDATE action_proposals SET outcome = 'failed',
                  receipt = ${JSON.stringify(cancelReceipt)}::text::jsonb WHERE id = ${a.id}`;
@@ -1055,7 +1061,7 @@ export class ServerApi implements NamBoxApi {
                         error_message = 'cancelled_by_owner',
                         completed_at = COALESCE(completed_at, ${this.clock.now()})
                   WHERE action_proposal_id = ${a.id}
-                    AND state IN ('queued', 'claimed')`;
+                    AND state = 'queued'`;
       }
       await this._audit(tx, {
         action: 'action.cancel',
@@ -1263,7 +1269,7 @@ export class ServerApi implements NamBoxApi {
                AND NOT EXISTS (
                  SELECT 1 FROM action_proposals ap
                   WHERE ap.state = 'approved'
-                    AND NOT (ap.outcome = 'failed' AND coalesce(ap.receipt->>'cancelled_by_owner', 'false') = 'true')
+                    AND ap.outcome IS DISTINCT FROM 'failed'
                     AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever')
                     AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
                )`
@@ -1496,7 +1502,7 @@ export class ServerApi implements NamBoxApi {
               AND NOT EXISTS (
                 SELECT 1 FROM action_proposals ap
                  WHERE ap.state = 'approved'
-                   AND NOT (ap.outcome = 'failed' AND coalesce(ap.receipt->>'cancelled_by_owner', 'false') = 'true')
+                   AND ap.outcome IS DISTINCT FROM 'failed'
                    AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever')
                    AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
               )

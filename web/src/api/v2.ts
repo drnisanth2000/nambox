@@ -272,13 +272,9 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
       ]);
       const archivedIds = new Set<string>();
       for (const a of actions) {
-        const cancelledByOwner = a.outcome === 'failed'
-          && typeof a.receipt === 'object'
-          && a.receipt !== null
-          && (a.receipt as Record<string, unknown>).cancelled_by_owner === true;
         if (
           a.state === 'approved'
-          && !cancelledByOwner
+          && a.outcome !== 'failed'
           && (a.action_type === 'mail.archive' || a.action_type === 'mail.trash' || a.action_type === 'mail.delete_forever')
         ) {
           if (a.about_record_id) archivedIds.add(a.about_record_id);
@@ -406,13 +402,9 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
         const allActions = await api.listActionProposals({ include: 'all' }).catch(() => []);
         const archivedIds = new Set<string>();
         for (const a of allActions) {
-          const cancelledByOwner = a.outcome === 'failed'
-            && typeof a.receipt === 'object'
-            && a.receipt !== null
-            && (a.receipt as Record<string, unknown>).cancelled_by_owner === true;
           if (
             a.state === 'approved'
-            && !cancelledByOwner
+            && a.outcome !== 'failed'
             && (a.action_type === 'mail.archive' || a.action_type === 'mail.trash' || a.action_type === 'mail.delete_forever')
           ) {
             if (a.about_record_id) archivedIds.add(a.about_record_id);

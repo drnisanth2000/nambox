@@ -100,6 +100,7 @@ function WorkspaceView({
   const cacheKey = `shell:ws:${eyebrow.toLowerCase()}:${tag.toLowerCase()}`
   const mail = useApiData(
     () => v2Api.queryRecordsSlim({
+      kinds: ['mail'],
       ...(eyebrow === 'TAG' ? { tag } : { workspace: tag }),
       limit: 100,
     }),

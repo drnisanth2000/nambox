@@ -430,23 +430,33 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const currentCursor = pageCursors[page - 1] ?? null
   const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
   const loadingBodiesRef = useRef<Set<string>>(new Set())
+  const bodyEpochRef = useRef(0)
 
-  // V2-25 (Major #5): Deterministically wipe cached plaintext bodies on logout, 401, device revoke, or record erase.
+  // V2-25 (Major #5 + Qodo #4): Deterministically wipe cached plaintext bodies on logout, 401, device revoke, or record erase.
   useEffect(() => {
     const clearAll = () => {
+      bodyEpochRef.current += 1
       loadingBodiesRef.current.clear()
       setLoadedBodies({})
     }
     const onErased = (ev: Event) => {
+      bodyEpochRef.current += 1
       const detail = (ev as CustomEvent<{ record_id?: string }>).detail
       const erasedId = detail?.record_id
       if (erasedId) {
-        loadingBodiesRef.current.delete(erasedId)
+        for (const key of Array.from(loadingBodiesRef.current)) {
+          if (key.startsWith(`${erasedId}:`)) loadingBodiesRef.current.delete(key)
+        }
         setLoadedBodies((prev) => {
-          if (!(erasedId in prev)) return prev
+          let changed = false
           const next = { ...prev }
-          delete next[erasedId]
-          return next
+          for (const key of Object.keys(next)) {
+            if (key.startsWith(`${erasedId}:`)) {
+              delete next[key]
+              changed = true
+            }
+          }
+          return changed ? next : prev
         })
       } else {
         clearAll()
@@ -651,38 +661,38 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     [mail.data],
   )
   const all = useMemo(
-    () => slimItems.map((m) => slimToRecordView(m, loadedBodies[m.id])),
+    () => slimItems.map((m) => slimToRecordView(m, loadedBodies[`${m.id}:${m.current_version_id}`])),
     [slimItems, loadedBodies],
   )
 
-  // R1 + Major #5: Fetch full email body on demand via GET /api/v1/records/:id/body when selected or expanded.
-  // Bounded to 25 entries and checks canonical SlimRecordItem.sensitivity directly.
+  // R1 + Major #5 + Qodo #4/#7: Fetch full email body on demand via GET /api/v1/records/:id/body when selected or expanded.
+  // Keyed by recordId:versionId, bounded to 25 entries, guarded by bodyEpochRef, and checks canonical SlimRecordItem.sensitivity.
   useEffect(() => {
     const ids = [selected, expandedId].filter((id): id is string => Boolean(id))
     for (const id of ids) {
-      if (loadedBodies[id] !== undefined || loadingBodiesRef.current.has(id)) continue
       const slim = slimItems.find((s) => s.id === id)
       const row = all.find((r) => r.id === id)
-      const isHeldOrPhi = Boolean(
-        slim && (
-          slim.sensitivity === 'phi'
-          || slim.sensitivity === 'vault'
-          || typeof slim.fields.held === 'string'
-        ),
-      )
-      if (!row || isCaptureRecord(row) || isHeldOrPhi) continue
-      loadingBodiesRef.current.add(id)
+      if (!slim || !row) continue
+      const cacheKey = `${id}:${slim.current_version_id}`
+      if (loadedBodies[cacheKey] !== undefined || loadingBodiesRef.current.has(cacheKey)) continue
+      const isHeldOrPhi =
+        slim.sensitivity === 'phi'
+        || slim.sensitivity === 'vault'
+        || typeof slim.fields.held === 'string'
+      if (isCaptureRecord(row) || isHeldOrPhi) continue
+      loadingBodiesRef.current.add(cacheKey)
+      const fetchEpoch = bodyEpochRef.current
       void v2Api
         .getRecordBody(id)
         .then((res) => {
-          if (mountedRef.current) {
+          if (mountedRef.current && bodyEpochRef.current === fetchEpoch && res.version_id === slim.current_version_id) {
             setLoadedBodies((prev) => {
-              if (prev[id] === res.body) return prev
-              const next: Record<string, string> = { ...prev, [id]: res.body }
+              if (prev[cacheKey] === res.body) return prev
+              const next: Record<string, string> = { ...prev, [cacheKey]: res.body }
               const keys = Object.keys(next)
               while (keys.length > 25) {
                 const oldest = keys.shift()
-                if (oldest && oldest !== id) delete next[oldest]
+                if (oldest && oldest !== cacheKey) delete next[oldest]
               }
               return next
             })
@@ -690,7 +700,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         })
         .catch(() => { /* fallback to snippet if body fetch fails */ })
         .finally(() => {
-          loadingBodiesRef.current.delete(id)
+          loadingBodiesRef.current.delete(cacheKey)
         })
     }
   }, [selected, expandedId, slimItems, all, loadedBodies, v2Api])
@@ -744,20 +754,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     ? Math.max(shown.length, serverTotal + visibleCaptures.length - pendingActionedOnPage)
     : shown.length
   const totalPages = Math.max(1, Math.ceil(totalCount / INBOX_PAGE_SIZE))
-  const safePage = Math.min(page, totalPages)
+  const safePage = Math.max(1, page)
   const pageStart = (safePage - 1) * INBOX_PAGE_SIZE
   const pageItems = shown
   const hasNextPage = isCurrentPageResponse && Boolean(nextCursor)
   const current = shown.find((m) => m.id === selected) ?? null
-
-  // CodeRabbit Minor #9: Keep pagination synced when keyboard navigation moves selection onto another page.
-  useEffect(() => {
-    if (!selected) return
-    const idx = shown.findIndex((m) => m.id === selected)
-    if (idx < 0) return
-    const targetPage = Math.floor(idx / INBOX_PAGE_SIZE) + 1
-    setPage((prev) => (prev === targetPage ? prev : targetPage))
-  }, [selected, shown])
 
   // CR #41: Count only selected mails that are visible in the current filter.
   const visibleCheckedMails = useMemo(

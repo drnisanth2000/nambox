@@ -277,7 +277,7 @@ export function MyBox({
             parent_version_id: null,
             trashed: item.trashed,
             fields: item.fields,
-            body: typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : '',
+            body: item.snippet ?? (typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : ''),
             content_hash: item.content_hash,
             created_at: item.version_created_at,
             created_by: 'system',

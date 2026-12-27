@@ -342,7 +342,7 @@ describe('ProposalCommandCenter (V2-36)', () => {
 
     const filingBox = screen.getByTestId('filing-target-box')
     expect(within(filingBox).getByRole('button', { name: 'Google Drive' })).toBeTruthy()
-    expect(within(filingBox).getByRole('button', { name: 'Mac Folder' })).toBeTruthy()
+    expect(within(filingBox).getByRole('button', { name: 'Local Drive' })).toBeTruthy()
     expect(within(filingBox).getByRole('button', { name: 'Both' })).toBeTruthy()
     expect(within(filingBox).getByTestId('filing-fy-badge').textContent).toBe('FY2026-27')
     expect(within(filingBox).getByTestId('filing-path-preview').textContent).toContain('FY2026-27')

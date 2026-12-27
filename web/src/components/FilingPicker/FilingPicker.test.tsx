@@ -35,7 +35,7 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Google Drive' }))
     expect(screen.queryByLabelText('Custom folder path (optional override)')).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Mac Folder' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Local Drive' }))
     expect(screen.getByLabelText('Custom folder path (optional override)')).toBeTruthy()
 
     fireEvent.click(screen.getByLabelText(/Permanent folder/i))
@@ -211,10 +211,10 @@ describe('FilingPicker (GB5, V2-10, V2-26)', () => {
     expect(openBtn.title).toMatch(/Mac app/i)
   })
 
-  it('auto-switches Google Drive to Mac Folder and disables Google Drive when password-protected is checked (Qodo #7)', () => {
+  it('auto-switches Google Drive to Local Drive and disables Google Drive when password-protected is checked (Qodo #7)', () => {
     render(<FilingPicker initialTarget="gdrive" initialDocumentDate="2026-04-01" />)
     const gdriveBtn = screen.getByRole('button', { name: 'Google Drive' }) as HTMLButtonElement
-    const macBtn = screen.getByRole('button', { name: 'Mac Folder' }) as HTMLButtonElement
+    const macBtn = screen.getByRole('button', { name: 'Local Drive' }) as HTMLButtonElement
     expect(gdriveBtn.getAttribute('aria-pressed')).toBe('true')
     expect(gdriveBtn.disabled).toBe(false)
 

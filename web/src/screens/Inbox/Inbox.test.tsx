@@ -1343,5 +1343,38 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     expect((await screen.findByTestId('inbox-action-status')).textContent).toBe('Kept in Inbox')
     expect(screen.getByTestId('inbox-row-mail-2')).toBeTruthy()
   })
+
+  it('R12/R13: persists right panel resize/collapse, filters by triage tabs & priority pills, and expands inline email accordion', async () => {
+    window.localStorage.clear()
+    await renderInbox()
+
+    // R12: 3 unclipped triage tabs + priority pills
+    expect(screen.getByTestId('triage-tab-needs-you')).toBeTruthy()
+    expect(screen.getByTestId('triage-tab-ready')).toBeTruthy()
+    expect(screen.getByTestId('triage-tab-promotions')).toBeTruthy()
+    expect(screen.getByTestId('priority-pill-high')).toBeTruthy()
+
+    // Filter to High priority ("Invoice for November" matches high-priority invoice keyword)
+    fireEvent.click(screen.getByTestId('priority-pill-high'))
+    expect(screen.getByText('Invoice for November')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('priority-pill-all'))
+
+    // R13: Clicking row expands inline vertical accordion alongside right panel
+    open('Invoice for November')
+    const accordion = await screen.findByTestId('accordion-body-mail-1')
+    expect(accordion).toBeTruthy()
+    expect(screen.getByTestId('inbox-right-panel')).toBeTruthy()
+
+    // R12: Drag splitter & collapse right panel persist to localStorage
+    const splitter = screen.getByTestId('inbox-splitter')
+    fireEvent.mouseDown(splitter, { clientX: 800 })
+    fireEvent.mouseMove(window, { clientX: 740 })
+    fireEvent.mouseUp(window)
+    expect(window.localStorage.getItem('nambox.ui.rightPanelWidth')).toBe('500')
+
+    fireEvent.click(screen.getByTestId('inbox-panel-toggle'))
+    expect(window.localStorage.getItem('nambox.ui.rightPanelCollapsed')).toBe('true')
+    window.localStorage.clear()
+  })
 })
 

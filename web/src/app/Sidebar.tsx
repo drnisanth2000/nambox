@@ -115,11 +115,13 @@ function LiveItem({
 
 export interface SidebarProps {
   collapsed: boolean
+  width?: number
   preferences: UiPreferences
   workspaces: readonly WorkspaceOption[]
   labels?: readonly string[]
   counts?: SidebarCounts
   onToggleCollapsed: () => void
+  onStartResize?: (e: React.MouseEvent<HTMLDivElement>) => void
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   onOpenNew: () => void
   onCloseMobile?: () => void
@@ -138,11 +140,13 @@ export function matchTagRoute(route: string): string | null {
 
 export function Sidebar({
   collapsed,
+  width,
   preferences,
   workspaces,
   labels = [],
   counts,
   onToggleCollapsed,
+  onStartResize,
   onPreferences,
   onOpenNew,
   onCloseMobile,
@@ -184,7 +188,11 @@ export function Sidebar({
         />
       ) : null}
 
-      <aside className={`${css.sidebar} ${collapsed ? css.collapsed : ''}`} aria-label="Primary sidebar">
+      <aside
+        className={`${css.sidebar} ${collapsed ? css.collapsed : ''}`}
+        style={!collapsed && typeof width === 'number' ? { width: `${width}px`, flex: `0 0 ${width}px` } : undefined}
+        aria-label="Primary sidebar"
+      >
         <div className={css.header}>
           <div className={css.logo}>
             <Icon name="home" size={17} strokeWidth={2} />
@@ -345,46 +353,36 @@ export function Sidebar({
           ) : null}
         </div>
 
-        <div className={css.settingsUtility}>
-          {collapsed ? (
-            <LiveItem
-              to="/settings"
-              icon="gear"
-              label="Settings utility"
-              active={settingsActive}
-              {...(onCloseMobile ? { onNavigate: onCloseMobile } : {})}
-            />
-          ) : (
-            <>
-              <button
-                type="button"
-                className={css.groupToggle}
-                aria-expanded={settingsOpen}
-                onClick={() => setSettingsOpen((v) => !v)}
-              >
-                <span>Settings</span>
-                <Icon name="chev" size={13} />
-              </button>
-              {settingsOpen ? (
-                <nav aria-label="Settings links" className={css.subNav}>
-                  {SETTINGS_SUBLINKS.map((item) => (
-                    <Link
-                      key={item.to}
-                      to={item.to}
-                      aria-label={item.label}
-                      aria-current={route === item.to ? 'page' : undefined}
-                      className={`${css.subItem} ${route === item.to ? css.active : ''}`}
-                      {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
-                    >
-                      <Icon name={item.icon} size={14} />
-                      <span>{item.label}</span>
-                    </Link>
-                  ))}
-                </nav>
-              ) : null}
-            </>
-          )}
-        </div>
+        {!collapsed ? (
+          <div className={css.settingsUtility}>
+            <button
+              type="button"
+              className={css.groupToggle}
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen((v) => !v)}
+            >
+              <span>Settings</span>
+              <Icon name="chev" size={13} />
+            </button>
+            {settingsOpen ? (
+              <nav aria-label="Settings links" className={css.subNav}>
+                {SETTINGS_SUBLINKS.map((item) => (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    aria-label={item.label}
+                    aria-current={route === item.to ? 'page' : undefined}
+                    className={`${css.subItem} ${route === item.to ? css.active : ''}`}
+                    {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
+                  >
+                    <Icon name={item.icon} size={14} />
+                    <span>{item.label}</span>
+                  </Link>
+                ))}
+              </nav>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className={css.footer}>
           <span className={css.avatar} data-testid="sidebar-avatar">{accountDisplay.initials}</span>
@@ -401,7 +399,7 @@ export function Sidebar({
           <Link
             to="/settings"
             aria-label="Settings"
-            className={`${css.square} ${route === '/settings' ? css.active : ''}`}
+            className={`${css.square} ${settingsActive ? css.active : ''}`}
             {...(onCloseMobile ? { onClick: onCloseMobile } : {})}
           >
             <Icon name="gear" strokeWidth={1.8} />
@@ -417,6 +415,17 @@ export function Sidebar({
             {kill.data?.on ? <span className={css.killDot} data-testid="kill-switch-on" /> : null}
           </Link>
         </div>
+
+        {!collapsed && onStartResize ? (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            data-testid="sidebar-splitter"
+            className={css.resizeHandle}
+            onMouseDown={onStartResize}
+          />
+        ) : null}
       </aside>
     </>
   )

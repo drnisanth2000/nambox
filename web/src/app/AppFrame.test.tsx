@@ -1056,6 +1056,39 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(panel.textContent).toContain('Synthetic Clinic Roster Update')
     expect(within(panel).getByRole('button', { name: /Do it!/i })).toBeTruthy()
   })
+
+  it('R12/R14: persists resized sidebar width, shows single Settings gear when collapsed, and auto-collapses on 1280px laptop', async () => {
+    await renderAt('/inbox')
+    const splitter = screen.getByTestId('sidebar-splitter')
+    fireEvent.mouseDown(splitter, { clientX: 248 })
+    fireEvent.mouseMove(window, { clientX: 290 })
+    fireEvent.mouseUp(window)
+    expect(window.localStorage.getItem('nambox.ui.sidebarWidth')).toBe('290')
+
+    // Collapse sidebar and verify only ONE Settings gear link exists (no duplicate icon)
+    fireEvent.click(screen.getByRole('button', { name: 'Collapse the sidebar' }))
+    const sidebar = screen.getByRole('complementary', { name: 'Primary sidebar' })
+    const settingsLinks = within(sidebar).getAllByRole('link', { name: /Settings/i })
+    expect(settingsLinks).toHaveLength(1)
+    cleanup()
+
+    // Laptop 1280x800 auto-collapses without mutating stored desktop preference
+    window.localStorage.clear()
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('1280px'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }))
+    try {
+      await renderAt('/inbox')
+      expect(screen.queryByTestId('sidebar-subtitle')).toBeNull()
+      expect(screen.getByRole('button', { name: 'Expand the sidebar' })).toBeTruthy()
+      expect(window.localStorage.getItem('nambox.ui-preferences')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 

@@ -25,7 +25,8 @@ import {
 import { fetchVerifiedSendAs } from '../../api/workflows'
 import { ApiError } from '../../api/errors'
 import { useApi, useNotifyWrite, useV2Api } from '../../app/ApiContext'
-import { Link, useLocationSearch } from '../../app/router'
+import { Icon } from '../../app/icons'
+import { Link, navigate, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
 import {
   extractAttachments,
@@ -405,9 +406,43 @@ export interface InboxProps {
   activeLabel?: string | null
 }
 
-const MIN_PANEL_WIDTH = 320
+const MIN_PANEL_WIDTH = 380
 const MAX_PANEL_WIDTH = 680
 const DEFAULT_PANEL_WIDTH = 440
+const RIGHT_PANEL_WIDTH_KEY = 'nambox.ui.rightPanelWidth'
+const RIGHT_PANEL_COLLAPSED_KEY = 'nambox.ui.rightPanelCollapsed'
+
+type InboxTriageTab = 'needs_you' | 'ready' | 'promotions'
+type PriorityFilter = 'all' | 'high' | 'medium' | 'low'
+
+function loadPersistedRightPanelWidth(): number {
+  try {
+    const raw = window.localStorage?.getItem(RIGHT_PANEL_WIDTH_KEY)
+    const n = raw ? Number(raw) : NaN
+    if (Number.isFinite(n)) return Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(n)))
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_PANEL_WIDTH
+}
+
+function loadPersistedRightPanelCollapsed(): boolean {
+  try {
+    return window.localStorage?.getItem(RIGHT_PANEL_COLLAPSED_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function priorityOfRecord(r: RecordView): 'high' | 'medium' | 'low' {
+  const raw = text(r.current.fields.priority).toLowerCase()
+  if (raw === 'high' || raw === 'medium' || raw === 'low') return raw
+  if (r.current.fields.sensitivity === 'phi' || r.current.fields.patient_classified === true) return 'high'
+  const title = text(r.current.fields.title).toLowerCase()
+  if (/\b(urgent|asap|overdue|invoice|payment|billing|deadline|tax)\b/.test(title)) return 'high'
+  if (/\b(newsletter|digest|unsubscribe|offer|promo|sale)\b/.test(title)) return 'low'
+  return 'medium'
+}
 
 function checkCompactViewport(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
@@ -515,6 +550,9 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   }, [isCurrentPageResponse, nextCursor, currentCursor, page])
 
   const [view, setView] = useState<string | null>(null)
+  const [triageTab, setTriageTab] = useState<InboxTriageTab>(() => (activeTab === 'promotions' ? 'promotions' : 'needs_you'))
+  const [priorityFilter, setPriorityFilter] = useState<PriorityFilter>('all')
+  const [loadingBodyIds, setLoadingBodyIds] = useState<Set<string>>(() => new Set())
   const [selected, setSelected] = useState<string | null>(null)
   const selectedIdRef = useRef<string | null>(selected)
   selectedIdRef.current = selected
@@ -524,8 +562,22 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
   const [patientOverrides, setPatientOverrides] = useState<Record<string, boolean>>({})
   const [ownerDecryptedViews, setOwnerDecryptedViews] = useState<Record<string, OwnerDecryptedContent>>({})
   const [declassifyTarget, setDeclassifyTarget] = useState<RecordView | null>(null)
-  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH)
-  const [panelCollapsed, setPanelCollapsed] = useState(false)
+  const [panelWidth, setPanelWidth] = useState<number>(() => loadPersistedRightPanelWidth())
+  const panelWidthRef = useRef(panelWidth)
+  panelWidthRef.current = panelWidth
+  const [panelCollapsed, setPanelCollapsed] = useState<boolean>(() => loadPersistedRightPanelCollapsed())
+  const setPersistedPanelCollapsed = useCallback((next: boolean) => {
+    setPanelCollapsed(next)
+    try {
+      window.localStorage?.setItem(RIGHT_PANEL_COLLAPSED_KEY, String(next))
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+  useEffect(() => {
+    if (activeTab === 'promotions') setTriageTab('promotions')
+    else if (triageTab === 'promotions') setTriageTab('needs_you')
+  }, [activeTab])
   const [commitTrigger, setCommitTrigger] = useState(0)
   const [failedStep, setFailedStep] = useState<PartialFailureStep | null>(null)
 
@@ -681,6 +733,11 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         || typeof slim.fields.held === 'string'
       if (isCaptureRecord(row) || isHeldOrPhi) continue
       loadingBodiesRef.current.add(cacheKey)
+      setLoadingBodyIds((prev) => {
+        const next = new Set(prev)
+        next.add(id)
+        return next
+      })
       const fetchEpoch = bodyEpochRef.current
       void v2Api
         .getRecordBody(id)
@@ -701,6 +758,14 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         .catch(() => { /* fallback to snippet if body fetch fails */ })
         .finally(() => {
           loadingBodiesRef.current.delete(cacheKey)
+          if (mountedRef.current) {
+            setLoadingBodyIds((prev) => {
+              if (!prev.has(id)) return prev
+              const next = new Set(prev)
+              next.delete(id)
+              return next
+            })
+          }
         })
     }
   }, [selected, expandedId, slimItems, all, loadedBodies, v2Api])
@@ -742,12 +807,39 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     },
     [all, visibleCaptures, activeTab, activeLabel, hiddenMailIds, actionedIds, readOnlyTab, page],
   )
-  const shown = useMemo(
-    () => (view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))),
-    [byTabAndLabel, view],
-  )
+  const readyRecordIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const p of proposals.data ?? []) {
+      if (p.state === 'pending') {
+        for (const item of p.items) ids.add(item.record_id)
+      }
+    }
+    for (const r of byTabAndLabel) {
+      const f = r.current.fields
+      if (f.ai_suggestion || f.ml_suggestion || f.decision_model || f.rule_suggestion) {
+        ids.add(r.id)
+      }
+    }
+    return ids
+  }, [proposals.data, byTabAndLabel])
+
+  const shown = useMemo(() => {
+    let list = view === null ? byTabAndLabel : byTabAndLabel.filter((m) => tagsOf(m).includes(view))
+    if (!readOnlyTab && triageTab === 'ready') {
+      list = list.filter((m) => readyRecordIds.has(m.id))
+    }
+    if (!readOnlyTab && triageTab === 'needs_you' && priorityFilter !== 'all') {
+      list = list.filter((m) => priorityOfRecord(m) === priorityFilter)
+    }
+    return list
+  }, [byTabAndLabel, view, readOnlyTab, triageTab, readyRecordIds, priorityFilter])
   const serverTotal = mail.data?.data.total_count
-  const isUnfilteredPrimary = activeTab === 'primary' && !activeLabel && view === null
+  const isUnfilteredPrimary =
+    activeTab === 'primary'
+    && !activeLabel
+    && view === null
+    && triageTab === 'needs_you'
+    && priorityFilter === 'all'
   // Major #4: Subtract ONLY actioned IDs still present in the current server response so we never double-subtract.
   const pendingActionedOnPage = slimItems.filter((m) => actionedIds.has(m.id)).length
   const totalCount = isUnfilteredPrimary && typeof serverTotal === 'number'
@@ -1777,19 +1869,26 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [current, handleIgnoreAndBin, handleQuickArchive, readOnlyTab, selected, shown])
 
-  // Drag-resizable splitter handler with unmount cleanup (V2-02, Minor #8)
+  // Drag-resizable splitter handler with unmount cleanup & localStorage persistence (R12, V2-02)
   function startSplitterDrag(startEvent: React.MouseEvent<HTMLDivElement>) {
     startEvent.preventDefault()
     splitterCleanupRef.current?.()
     const startX = startEvent.clientX
-    const startWidth = panelWidth
+    const startWidth = panelWidthRef.current
     function onMove(moveEvent: MouseEvent) {
       const delta = startX - moveEvent.clientX
-      setPanelWidth(Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, startWidth + delta)))
+      const next = Math.max(MIN_PANEL_WIDTH, Math.min(MAX_PANEL_WIDTH, Math.round(startWidth + delta)))
+      setPanelWidth(next)
+      panelWidthRef.current = next
     }
     function cleanupDrag() {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', cleanupDrag)
+      try {
+        window.localStorage?.setItem(RIGHT_PANEL_WIDTH_KEY, String(panelWidthRef.current))
+      } catch {
+        // ignore storage errors
+      }
       if (splitterCleanupRef.current === cleanupDrag) {
         splitterCleanupRef.current = null
       }
@@ -1917,6 +2016,72 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               Retry
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {!readOnlyTab ? (
+        <div className={css.triageBar} data-testid="inbox-triage-tabs">
+          <div className={css.triageTabs} role="tablist" aria-label="Inbox triage views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={triageTab === 'needs_you'}
+              className={`${css.triageTab} ${triageTab === 'needs_you' ? css.triageTabActive : ''}`}
+              data-testid="triage-tab-needs-you"
+              onClick={() => {
+                setTriageTab('needs_you')
+                if (activeTab === 'promotions') navigate('/inbox')
+              }}
+            >
+              Needs you
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={triageTab === 'ready'}
+              className={`${css.triageTab} ${triageTab === 'ready' ? css.triageTabActive : ''}`}
+              data-testid="triage-tab-ready"
+              onClick={() => {
+                setTriageTab('ready')
+                if (activeTab === 'promotions') navigate('/inbox')
+              }}
+            >
+              Ready to approve
+              {readyRecordIds.size > 0 ? (
+                <span className={css.triageCount}>{readyRecordIds.size}</span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={triageTab === 'promotions'}
+              className={`${css.triageTab} ${triageTab === 'promotions' ? css.triageTabActive : ''}`}
+              data-testid="triage-tab-promotions"
+              onClick={() => {
+                setTriageTab('promotions')
+                navigate('/inbox?tab=promotions')
+              }}
+            >
+              Promotions / Updates
+            </button>
+          </div>
+
+          {triageTab === 'needs_you' ? (
+            <div className={css.priorityPills} role="group" aria-label="Priority filter" data-testid="priority-filter-pills">
+              {(['all', 'high', 'medium', 'low'] as const).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  aria-pressed={priorityFilter === p}
+                  className={`${css.priorityPill} ${priorityFilter === p ? css.priorityPillActive : ''}`}
+                  data-testid={`priority-pill-${p}`}
+                  onClick={() => setPriorityFilter(p)}
+                >
+                  {p === 'all' ? 'All' : p[0]!.toUpperCase() + p.slice(1)}
+                </button>
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -2059,10 +2224,14 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                               aria-label="Has attachment"
                               data-testid={`row-attachment-${m.id}`}
                             >
-                              📎
+                              <Icon name="paperclip" size={13} />
                             </span>
                           ) : null}
-                          {hasQuarantined ? <span title="Quarantined attachment">🔒</span> : null}
+                          {hasQuarantined ? (
+                            <span className={css.attachIcon} title="Quarantined attachment" aria-label="Quarantined attachment">
+                              <Icon name="lock" size={13} />
+                            </span>
+                          ) : null}
                           <span className={css.rowTime} data-testid={`row-time-${m.id}`}>{rowTime}</span>
                         </span>
                       </span>
@@ -2073,14 +2242,19 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                     <div className={css.accordionBody} data-testid={`accordion-body-${m.id}`}>
                       {isPhi ? (
                         <div className={css.phiOwnerBanner} data-testid={`phi-owner-banner-${m.id}`}>
-                          🔒 Patient / Classified · Encrypted (owner only · external AI gets anonymous Codebook case question only)
+                          <Icon name="lock" size={13} />
+                          <span>Patient / Classified · Encrypted (owner only · external AI gets anonymous Codebook case question only)</span>
                         </div>
                       ) : null}
-                      <div>{bodyText || 'No preview text available for this message.'}</div>
+                      <div className={css.accordionContent}>
+                        {loadingBodyIds.has(m.id) && !bodyText
+                          ? 'Loading full message…'
+                          : (bodyText || 'No preview text available for this message.')}
+                      </div>
                       {capUrl && /^https?:\/\//i.test(capUrl) ? (
-                        <div style={{ marginTop: 6 }}>
-                          <a href={capUrl} target="_blank" rel="noreferrer noopener">
-                            Open link ↗
+                        <div className={css.captureLinkRow}>
+                          <a href={capUrl} target="_blank" rel="noreferrer noopener" className={css.captureLink}>
+                            Open link
                           </a>
                         </div>
                       ) : null}
@@ -2092,14 +2266,15 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                               className={`${css.thumbCard} ${att.quarantined ? css.thumbQuarantined : ''}`}
                               data-testid={`thumb-${att.name}`}
                             >
-                              <div style={{ fontWeight: 600, wordBreak: 'break-word' }}>
-                                {att.quarantined ? '🔒 ' : att.isPdf ? '📄 ' : '📎 '}
-                                {att.name}
+                              <div className={css.thumbName}>
+                                <Icon name={att.quarantined ? 'lock' : att.isPdf ? 'file' : 'paperclip'} size={13} />
+                                <span>{att.name}</span>
                               </div>
                               <div className={css.meta}>{formatBytes(att.sizeBytes)}</div>
                               {att.quarantined ? (
                                 <span className={css.thumbLock} data-testid={`thumb-quarantine-${att.name}`}>
-                                  🔒 Quarantined · Blocked
+                                  <Icon name="lock" size={11} />
+                                  <span>Quarantined · Blocked</span>
                                 </span>
                               ) : null}
                             </div>
@@ -2153,7 +2328,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                   type="button"
                   className={css.button}
                   data-testid="inbox-panel-toggle"
-                  onClick={() => setPanelCollapsed(false)}
+                  onClick={() => setPersistedPanelCollapsed(false)}
                 >
                   Expand panel
                 </button>
@@ -2184,7 +2359,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
                 masked={Boolean(currentSafeDisplay?.masked)}
                 onTogglePatient={(next) => handleTogglePatient(current, next)}
-                onCollapse={() => setPanelCollapsed(true)}
+                onCollapse={() => setPersistedPanelCollapsed(true)}
                 onIgnoreAndBin={handleIgnoreAndBin}
                 onCommit={handleCommitPipeline}
                 onApplySimilar={handleApplySimilar}
@@ -2238,9 +2413,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               </button>
             </div>
             <div className={css.mobileDrawerBody}>
-              <div className={css.mobilePreviewBox}>
-                {currentSafeDisplay?.body || 'No preview text available for this message.'}
-              </div>
+              {/* R14: Avoid repeating Quick Capture text 3x when body already equals title */}
+              {(!isCaptureRecord(current) || (currentSafeDisplay?.body && currentSafeDisplay.body.trim() !== currentSafeDisplay.title.trim())) ? (
+                <div className={css.mobilePreviewBox}>
+                  {currentSafeDisplay?.body || 'No preview text available for this message.'}
+                </div>
+              ) : null}
               <MailPanel
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
@@ -2419,7 +2597,11 @@ function MailPanel({
               data-testid="patient-classified-toggle"
               onClick={() => onTogglePatient(!isPatientClassified)}
             >
-              {isPatientClassified ? '🔒 Patient / Classified (Active)' : 'Mark Patient / Classified'}
+              {isPatientClassified ? (
+                <>
+                  <Icon name="lock" size={12} /> Patient / Classified (Active)
+                </>
+              ) : 'Mark Patient / Classified'}
             </button>
           ) : null}
 

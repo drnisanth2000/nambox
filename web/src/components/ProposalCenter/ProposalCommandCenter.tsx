@@ -1023,7 +1023,7 @@ export function ProposalCommandCenter({
                 if (!filingInvalid) void onCommit(mail, draft)
               }}
             >
-              Do it! ⌘↵
+              Do it! <span className="nb-kbd-hint">⌘↵</span>
             </button>
             <button
               type="button"

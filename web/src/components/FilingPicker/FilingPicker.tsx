@@ -72,7 +72,7 @@ function getDesktopBridge(): NamBoxDesktopBridge | undefined {
 
 const TARGET_OPTIONS: { key: FilingTarget; label: string }[] = [
   { key: 'gdrive', label: 'Google Drive' },
-  { key: 'mac', label: 'Mac Folder' },
+  { key: 'mac', label: 'Local Drive' },
   { key: 'both', label: 'Both' },
 ]
 
@@ -186,7 +186,7 @@ export function FilingPicker({
     ? 'Google Drive + Mac'
     : target === 'gdrive'
       ? 'Google Drive'
-      : 'Mac Folder'
+      : 'Local Drive'
 
   const badgeLabel = permanent
     ? 'Permanent'

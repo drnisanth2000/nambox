@@ -589,4 +589,91 @@ describe('ProposalCommandCenter (V2-36)', () => {
     fireEvent.click(doItBtn)
     expect(onCommit).not.toHaveBeenCalled()
   })
+
+  it('R15-R21: renders pastel Prime Actions with Snooze/Calendar popovers, Suggested Plan spotlight, Highlight-to-Codebook, Attachments sub-tab, auto-expanded Reply, and sticky footer', async () => {
+    const onAddTerm = vi.fn()
+    const onCommit = vi.fn()
+    const mailWithDraftAndDup = makeSyntheticMail({
+      is_duplicate: true,
+      draft_reply: 'Thanks for sending the November invoice.',
+    })
+
+    render(
+      <ProposalCommandCenter
+        mail={mailWithDraftAndDup}
+        tagOptions={TAG_OPTIONS}
+        sendAsAddresses={['clinic@example.test']}
+        similarMails={[{ id: 'mail-2', versionId: 'v2', contentHash: 'b'.repeat(64), workspace: 'Company', title: 'Oct invoice' }]}
+        onAddCustomCodebookTerm={onAddTerm}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onApplySimilar={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // R15: 5 Prime Actions + Snooze & Calendar popovers
+    expect(screen.getByTestId('prime-actions-bar')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('prime-action-snooze'))
+    expect(screen.getByTestId('prime-snooze-popover')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('prime-action-calendar'))
+    expect(screen.getByTestId('prime-calendar-popover')).toBeTruthy()
+
+    // R17: Spotlight Suggested Plan + conditional Duplicate banner
+    expect(screen.getByTestId('suggested-plan-card')).toBeTruthy()
+    expect(screen.getByTestId('duplicate-mail-banner')).toBeTruthy()
+
+    // R18: Transparency accordion + Highlight-to-Codebook
+    fireEvent.click(screen.getByTestId('llm-transparency-toggle'))
+    const promptEl = screen.getByTestId('transparency-redacted-prompt')
+    const origGetSelection = window.getSelection
+    window.getSelection = (() => ({
+      toString: () => 'November',
+      anchorNode: promptEl.firstChild,
+    })) as unknown as typeof window.getSelection
+    try {
+      fireEvent.mouseUp(promptEl)
+      const addBtn = await screen.findByTestId('highlight-to-codebook-btn')
+      expect((screen.getByTestId('codebook-token-input') as HTMLInputElement).value).toBe('[CUSTOM-01]')
+      fireEvent.click(addBtn)
+      expect(onAddTerm).toHaveBeenCalledWith('November', '[CUSTOM-01]')
+      expect(await screen.findByTestId('rerun-ai-redaction-btn')).toBeTruthy()
+    } finally {
+      window.getSelection = origGetSelection
+    }
+
+    // R19 + MAJOR-1 + MAJOR-5: Auto-expanded Follow-Up Reply when reply is drafted, checkbox unchecks cleanly, Edit path toggles filing-target-box, Categorisation compact toggle
+    expect(screen.getByTestId('microform-reply')).toBeTruthy()
+    const followUpCb = screen.getByTestId('include-followup-checkbox') as HTMLInputElement
+    expect(followUpCb.checked).toBe(true)
+    fireEvent.click(followUpCb)
+    expect(followUpCb.checked).toBe(false)
+
+    const filingBox = screen.getByTestId('filing-target-box')
+    expect(filingBox.hidden).toBe(false)
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
+    expect(filingBox.hidden).toBe(true)
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
+    expect(filingBox.hidden).toBe(false)
+
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
+    expect(screen.getByTestId('categorisation-compact-summary')).toBeTruthy()
+
+    // MAJOR-3 (V2-25): nambox:logout wipes in-memory custom Codebook terms
+    fireEvent(window, new CustomEvent('nambox:logout'))
+    expect(screen.queryByTestId('custom-codebook-terms')).toBeNull()
+
+    // R20: Attachments sub-tab (Key Points, Quick Actions, Filing & Transparency)
+    fireEvent.click(screen.getByTestId('panel-subtab-attachments'))
+    expect(screen.getByTestId('attachments-subtab')).toBeTruthy()
+    expect(screen.getByTestId('attachments-key-points')).toBeTruthy()
+    expect(screen.getByTestId('attachments-quick-actions')).toBeTruthy()
+    expect(screen.getByTestId('attachments-filing-transparency')).toBeTruthy()
+
+    // R21: Sticky white footer with Do this for all N, Approve, Approve & Next
+    expect(screen.getByTestId('proposal-sticky-footer')).toBeTruthy()
+    expect(screen.getByTestId('do-this-for-all-btn')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('approve-and-next-btn'))
+    expect(onCommit).toHaveBeenCalledWith(mailWithDraftAndDup, expect.any(Object), { advanceNext: true })
+  })
 })

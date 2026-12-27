@@ -1263,12 +1263,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     // Step 2: Saved or Renamed non-quarantined PDF attachments -> approval-gated pdf.file proposals
     // Critical #1: Never run pdf.file on held or un-decrypted PHI records.
     // Qodo #2 & #3: Only submit PDFs to pdf.file, and apply shared FilingPicker filename only for single-PDF emails.
-    if (draft.retention !== 'ignore' && !isMaskedTarget) {
+    if (draft.retention !== 'ignore' && draft.includeAttachment !== false && !isMaskedTarget) {
       const attachments = extractAttachments(target)
       const savedPdfs = attachments.filter((att) => {
         if (att.quarantined || !att.isPdf) return false
         const act = draft.attachmentActions[att.id]
-        return act === 'save' || act === 'rename'
+        return act === 'save' || act === 'save_summary' || act === 'rename'
       })
       if (savedPdfs.length > 0 && draft.filingValid === false) {
         setFailedStep({
@@ -1308,7 +1308,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           : (action === 'rename' ? draft.attachmentRenames[att.id]?.trim() : '')
             || (useSharedFilingName ? (draft.filingFileName?.trim() || '') : '')
             || att.name
-        const fileKey = keyForStep(stepKey, 'gb4-pdf', [target.id, att.sha256, draft.filingFolder, draft.filingTarget, resolvedName ?? 'enc'])
+        const effectiveFolder = draft.separateLocalPath && draft.filingTarget === 'mac' && draft.localFilingFolder?.trim()
+          ? draft.localFilingFolder.trim()
+          : draft.filingFolder
+        const fileKey = keyForStep(stepKey, 'gb4-pdf', [target.id, att.sha256, effectiveFolder, draft.filingTarget, resolvedName ?? 'enc'])
         try {
           const created = await api.createActionProposal(
             'pdf.file',
@@ -1316,7 +1319,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
               mail_id: target.id,
               attachment_name: att.name,
               attachment_hash: att.sha256,
-              folder: draft.filingFolder,
+              folder: effectiveFolder,
               naming: 'iso_date_content',
               file_name: resolvedName,
               password_protected: passwordProtected,
@@ -1355,6 +1358,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     // Step 3A: NamBox Workspace tags (refuse plaintext writes on Patient / Classified mail — CR #34, Qodo #17)
     const existingTags = tagsOf(target)
     const tagsChanged = draft.retention !== 'ignore'
+      && draft.includeCategorisation !== false
       && (draft.workspaces.length !== existingTags.length
         || draft.workspaces.some((w) => !existingTags.includes(w)))
     const runTags = shouldRun('tags')
@@ -1392,7 +1396,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
 
     // Step 3B: Gmail labels — add newly selected labels AND remove deselected labels (Qodo #07, CR #35, CR #51)
-    if (draft.retention !== 'ignore') {
+    if (draft.retention !== 'ignore' && draft.includeCategorisation !== false) {
       const existingGmailLabels = labelsOfMailRecord(target)
       for (const lbl of draft.gmailLabels) {
         const stepKey = `label-add-${shortKeyHash(lbl)}`
@@ -1497,6 +1501,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     const runReplyDraft = shouldRun('reply-draft')
     if (
       runReplyDraft
+      && draft.includeFollowUp !== false
+      && draft.replySendMode !== 'leave_it'
       && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
       && draft.replyText.trim()
     ) {
@@ -1515,12 +1521,17 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
       }
       const decrypted = ownerDecryptedViews[target.id]
       const rawSender = decrypted?.sender || text(target.current.fields.sender)
-      const recipientEmail = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
+      const fallbackRecipient = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
+      const recipientEmail = (draft.replyTo?.trim() || fallbackRecipient)
       const subjectTitle = decrypted?.subject || text(target.current.fields.title) || '(no subject)'
       try {
         const identities = await fetchVerifiedSendAs()
         const primaryWs = (draft.workspaces[0] ?? '').toLowerCase()
-        const matched = identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
+        const requestedFrom = draft.replyFrom?.trim().toLowerCase()
+        const matched = (requestedFrom
+          ? identities.find((id) => id.verified && id.address.toLowerCase() === requestedFrom)
+          : undefined)
+          ?? identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
           ?? identities.find((id) => id.verified)
         const fromAddress = matched?.address?.trim() ?? ''
         if (!fromAddress) {
@@ -1547,19 +1558,35 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
           })
           return
         }
-        await api.createActionProposal(
-          'mail.save_draft',
-          {
-            mail_id: target.id,
-            from_address: fromAddress,
-            to: [recipientEmail],
-            subject: `Re: ${subjectTitle}`,
-            body: draft.replyText.trim(),
-          },
-          'Save approval-gated reply draft from Proposal Command Center.',
-          target.id,
-          draftKey,
-        )
+        if (draft.replySendMode === 'send') {
+          await api.createActionProposal(
+            'mail.reply',
+            {
+              mail_id: target.id,
+              from_address: fromAddress,
+              to: [recipientEmail],
+              subject: `Re: ${subjectTitle}`,
+              body: draft.replyText.trim(),
+            },
+            'Send approval-gated reply from Proposal Command Center (queued for Outbox approval).',
+            target.id,
+            draftKey,
+          )
+        } else {
+          await api.createActionProposal(
+            'mail.save_draft',
+            {
+              mail_id: target.id,
+              from_address: fromAddress,
+              to: [recipientEmail],
+              subject: `Re: ${subjectTitle}`,
+              body: draft.replyText.trim(),
+            },
+            'Save approval-gated reply draft from Proposal Command Center.',
+            target.id,
+            draftKey,
+          )
+        }
         queuedOutbox = true
         wroteServer = true
       } catch (err) {

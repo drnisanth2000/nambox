@@ -300,12 +300,12 @@ export function RecordActionPanel({
       }
 
       // Step 2: PDF Filing (never on held or un-decrypted PHI)
-      if (draft.retention !== 'ignore' && !targetSafe.masked) {
+      if (draft.retention !== 'ignore' && draft.includeAttachment !== false && !targetSafe.masked) {
         const atts = extractAttachments(target)
         const savedPdfs = atts.filter((att) => {
           if (att.quarantined || !att.isPdf) return false
           const act = draft.attachmentActions[att.id]
-          return act === 'save' || act === 'rename'
+          return act === 'save' || act === 'save_summary' || act === 'rename'
         })
         if (savedPdfs.length > 0 && draft.filingValid === false) {
           await failStep({
@@ -390,6 +390,7 @@ export function RecordActionPanel({
         ? (target.current.fields.workspace_tags as string[])
         : []
       const tagsChanged = draft.retention !== 'ignore'
+        && draft.includeCategorisation !== false
         && (draft.workspaces.length !== existingTags.length
           || draft.workspaces.some((w) => !existingTags.includes(w)))
 
@@ -427,7 +428,7 @@ export function RecordActionPanel({
       }
 
       // Step 3B: Gmail labels
-      if (draft.retention !== 'ignore') {
+      if (draft.retention !== 'ignore' && draft.includeCategorisation !== false) {
         const existingLabels = labelsOfMailRecord(target)
         for (const lbl of draft.gmailLabels) {
           const stepKey = `label-add-${shortKeyHash(lbl)}`
@@ -533,6 +534,8 @@ export function RecordActionPanel({
       // Step 5B: Reply / Draft follow-up
       if (
         shouldRun('reply-draft')
+        && draft.includeFollowUp !== false
+        && draft.replySendMode !== 'leave_it'
         && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
         && draft.replyText.trim()
       ) {

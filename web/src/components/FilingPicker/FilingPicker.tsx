@@ -121,6 +121,12 @@ export function FilingPicker({
   const desktopBridge = getDesktopBridge()
   const hasMacFolderPicker = typeof desktopBridge?.pickFilingFolder === 'function'
 
+  // Sync controlled initialTarget changes from parent Card 2 checkboxes (respecting password-PDF local-only guard).
+  useEffect(() => {
+    const safeTarget: FilingTarget = passwordProtected && initialTarget === 'gdrive' ? 'mac' : initialTarget
+    setTarget((prev) => (prev === safeTarget ? prev : safeTarget))
+  }, [initialTarget, passwordProtected])
+
   // Clear transient password whenever unchecked or unmounted; switch gdrive -> mac while locked (Qodo #7).
   useEffect(() => {
     if (!passwordProtected) {

@@ -4,8 +4,8 @@
 // /api/v1/views/lifemap/history (zero duplicate tables), with GB8 UPI Needs-a-Note queue,
 // vanish-to-History lifecycle, minimal soothing category accents, and local 12-hour AM/PM times.
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import type { RecordView } from '../../api/contract'
-import { loadAllKindRecords, type WorkspaceOption } from '../../api/mailV2'
+import type { RecordView, SlimRecordItem, Version } from '../../api/contract'
+import { type WorkspaceOption } from '../../api/mailV2'
 import {
   createHttpViewsApi,
   createIntentIdempotencyKey,
@@ -16,7 +16,7 @@ import {
   type ViewsApi,
 } from '../../api/views'
 import { savePersonalUpiNote, type UpiNotePayload, type UpiNoteResponse } from '../../api/workflows'
-import { useApi, useSwrCache, useWriteCount } from '../../app/ApiContext'
+import { useApi, useSwrCache, useV2Api, useWriteCount } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import { UpiNotePrompt } from '../../components/NewModal/UpiNotePrompt'
 import {
@@ -256,16 +256,37 @@ export function MyBox({
     void loadHistory()
   }, [loadHistory, refreshTick, writes, erasedTick])
 
-  const registryState = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
+  const v2Api = useV2Api()
   const allRecords = useApiData(
-    async (a) => {
+    async () => {
       if (activeTab === 'lifemap') return []
-      const kinds = registryState.data?.kinds ?? (await a.getRegistry()).kinds
-      const pages = await Promise.all(kinds.map((k) => loadAllKindRecords(a, k.key)))
-      return pages.flat().filter((r) => !r.current.trashed)
+      const page = await v2Api.queryRecordsSlim({
+        ...(activeTab === 'notes' ? { kinds: ['note'] } : {}),
+        ...(selectedWorkspace ? { workspace: selectedWorkspace } : {}),
+        limit: 100,
+      })
+      return page.items
+        .filter((r) => !r.trashed)
+        .map((item: SlimRecordItem): RecordView => ({
+          id: item.id,
+          kind: item.kind,
+          current: {
+            id: item.current_version_id,
+            record_id: item.id,
+            seq: item.seq,
+            parent_version_id: null,
+            trashed: item.trashed,
+            fields: item.fields,
+            body: item.snippet ?? (typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : ''),
+            content_hash: item.content_hash,
+            created_at: item.version_created_at,
+            created_by: 'system',
+            source: item.source as Version['source'],
+          },
+        }))
     },
-    [activeTab, refreshTick, writes, erasedTick, registryState.data],
-    { cacheKey: activeTab === 'lifemap' ? 'mybox:everything:idle' : 'mybox:everything' },
+    [activeTab, selectedWorkspace, refreshTick, writes, erasedTick, v2Api],
+    { cacheKey: activeTab === 'lifemap' ? 'mybox:everything:idle' : `mybox:${activeTab}:${selectedWorkspace || 'all'}` },
   )
 
   const handleLoadMoreSection = useCallback(

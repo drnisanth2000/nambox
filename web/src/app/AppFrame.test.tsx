@@ -388,7 +388,7 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
 
     window.history.replaceState({}, '', '/devices')
     act(() => window.dispatchEvent(new PopStateEvent('popstate')))
-    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: 'Devices & Mac Helper' })).toBeTruthy()
 
     // record-erased wipes cache and reloads fresh data.
     act(() => {
@@ -1042,13 +1042,12 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(normalRow.textContent).toMatch(/\b\d{1,2}:\d{2}\s?(?:AM|PM)/i)
     expect(normalRow.textContent).not.toContain('UTC')
 
-    // Held row masks title, sender, body, and attachments
-    const heldRow = within(list).getByTestId('workspace-row-ws-mail-held-1')
-    expect(heldRow.textContent).toContain('Held: possible patient mail')
-    expect(heldRow.textContent).not.toContain('SECRET-WS-PATIENT-TITLE')
-    expect(heldRow.textContent).not.toContain('secret-ws@example.test')
-    expect(heldRow.textContent).not.toContain('SECRET-WS-BODY')
-    expect(within(heldRow).queryByTestId('workspace-attach-ws-mail-held-1')).toBeNull()
+    // Decision 155: Held/PHI row is excluded from plain workspace index filter and never leaks title, sender, body, or attachments
+    expect(within(list).queryByTestId('workspace-row-ws-mail-held-1')).toBeNull()
+    expect(list.textContent).not.toContain('SECRET-WS-PATIENT-TITLE')
+    expect(list.textContent).not.toContain('secret-ws@example.test')
+    expect(list.textContent).not.toContain('SECRET-WS-BODY')
+    expect(within(list).queryByTestId('workspace-attach-ws-mail-held-1')).toBeNull()
 
     // Clicking normal row expands preview and opens right RecordActionPanel
     fireEvent.click(within(normalRow).getByRole('button'))

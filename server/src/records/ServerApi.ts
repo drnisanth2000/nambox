@@ -1024,6 +1024,57 @@ export class ServerApi implements NamBoxApi {
     });
   }
 
+  /**
+   * R6: Per-item Outbox cancel for pending or approved-but-not-yet-settled queued actions.
+   * Never requires toggling the global Kill Switch.
+   * Respects the Postgres check_action_decision() trigger:
+   * - Pending actions transition to state = 'refused'.
+   * - Approved queued actions (outcome IS NULL) settle with outcome = 'failed' and receipt.cancelled_by_owner = true
+   *   so workers never run them and Inbox restores them cleanly.
+   */
+  async cancelAction(id: string, note: string, key: string): Promise<ActionProposal> {
+    return this._idempotent(key, 'cancelAction', async (tx) => {
+      await this._lockAuditHead(tx);
+      await this._settleExpired(tx);
+      const a = await this._actionOf(tx, id);
+      const cancellable = a.state === 'pending' || (a.state === 'approved' && a.outcome === null);
+      if (!cancellable) {
+        await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'action_already_settled' });
+        throw new ApiError(409, 'proposal_not_pending', 'This action has already completed and cannot be cancelled');
+      }
+      const trimmedNote = note.trim() || 'Cancelled from Outbox';
+      if (a.state === 'pending') {
+        await tx`UPDATE action_proposals SET state = 'refused', decided_at = ${this.clock.now()},
+                 owner_note = ${trimmedNote} WHERE id = ${a.id}`;
+      } else {
+        const claimed = await tx<{ id: string }[]>`
+          SELECT id FROM helper_jobs WHERE action_proposal_id = ${a.id} AND state = 'claimed' LIMIT 1`;
+        if (claimed.length > 0) {
+          await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'action_already_running' });
+          throw new ApiError(409, 'proposal_not_pending', 'This action is already running on your Mac Helper and cannot be cancelled');
+        }
+        const cancelReceipt = { cancelled_by_owner: true, reason: trimmedNote };
+        await tx`UPDATE action_proposals SET outcome = 'failed',
+                 receipt = ${JSON.stringify(cancelReceipt)}::text::jsonb WHERE id = ${a.id}`;
+        await tx`UPDATE helper_jobs
+                    SET state = 'failed',
+                        error_message = 'cancelled_by_owner',
+                        completed_at = COALESCE(completed_at, ${this.clock.now()})
+                  WHERE action_proposal_id = ${a.id}
+                    AND state = 'queued'`;
+      }
+      await this._audit(tx, {
+        action: 'action.cancel',
+        outcome: 'committed',
+        actionProposalId: a.id,
+        recordIds: a.about_record_id ? [a.about_record_id] : [],
+        contentHash: a.action_hash,
+      });
+      await this._runWaiting(tx, a.id);
+      return this._actionOf(tx, a.id);
+    });
+  }
+
   // PROVISIONAL: kill-switch methods (178)
   async setKillSwitch(on: boolean, key: string): Promise<KillSwitchState> {
     return this._idempotent(key, 'setKillSwitch', async (tx) => {
@@ -1129,6 +1180,8 @@ export class ServerApi implements NamBoxApi {
     tag?: string;
     department?: string;
     include_trashed?: boolean;
+    inbox_only?: boolean;
+    q?: string;
     limit?: number;
     cursor?: string | null;
   } = {}): Promise<{
@@ -1160,6 +1213,7 @@ export class ServerApi implements NamBoxApi {
       sensitivity: string;
     }>;
     next_cursor: string | null;
+    total_count: number;
   }> {
     const rawLimit = q.limit ?? 50;
     if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 100) {
@@ -1180,36 +1234,87 @@ export class ServerApi implements NamBoxApi {
     const workspace = typeof q.workspace === 'string' && q.workspace.trim() ? q.workspace.trim() : null;
     const tag = typeof q.tag === 'string' && q.tag.trim() ? q.tag.trim() : null;
     const department = typeof q.department === 'string' && q.department.trim() ? q.department.trim() : null;
-    if ((workspace && workspace.length > 200) || (tag && tag.length > 200) || (department && department.length > 200)) {
+    const searchQ = typeof q.q === 'string' && q.q.trim() ? q.q.trim() : null;
+    if (
+      (workspace && workspace.length > 200)
+      || (tag && tag.length > 200)
+      || (department && department.length > 200)
+      || (searchQ && searchQ.length > 200)
+    ) {
       throw new ApiError(422, 'invalid_params', 'Filter value is too long');
     }
     const includeTrashed = q.include_trashed === true;
+    const inboxOnly = q.inbox_only === true;
+    const searchPattern = searchQ
+      ? `%${searchQ.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`
+      : null;
 
     return this.tx(async (tx) => {
-      const rows = await tx<{
-        id: string; kind: string; current_version_id: string; seq: number; trashed: boolean;
-        fields: Fields; content_hash: string; created_at: Date; version_created_at: Date;
-        source: string; erased_at: Date | null; occurred_at: Date | null; source_date: string | null;
-        record_kind: string | null; source_channel: string | null; retention_mode: string;
-        media_types: string[]; workspaces: string[]; department: string | null; people: string[];
-        tags: string[]; waiting_on: string | null; due_at: Date | null; completed_at: Date | null;
-        sensitivity: string;
-      }[]>`
-        SELECT id, kind, current_version_id, seq, trashed, fields, content_hash,
-               created_at, version_created_at, source, erased_at,
-               occurred_at, source_date, record_kind, source_channel, retention_mode,
-               media_types, workspaces, department, people, tags,
-               waiting_on, due_at, completed_at, sensitivity
-          FROM v_current_records
-         WHERE kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights')
-           AND ${includeTrashed ? tx`true` : tx`NOT trashed AND deleted_at IS NULL`}
-           AND ${kinds ? tx`kind = ANY(${kinds}::text[])` : tx`true`}
-           AND ${workspace ? tx`sensitivity NOT IN ('phi', 'vault') AND ${workspace} = ANY(workspaces)` : tx`true`}
-           AND ${tag ? tx`sensitivity NOT IN ('phi', 'vault') AND ${tag} = ANY(tags)` : tx`true`}
-           AND ${department ? tx`sensitivity NOT IN ('phi', 'vault') AND department = ${department}` : tx`true`}
-           AND ${cursorId ? tx`id < ${cursorId}::uuid` : tx`true`}
-         ORDER BY id DESC
-         LIMIT ${rawLimit + 1}`;
+      const baseWhere = () => tx`
+        kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights')
+        AND ${includeTrashed ? tx`true` : tx`NOT trashed AND deleted_at IS NULL`}
+        AND ${kinds ? tx`kind = ANY(${kinds}::text[])` : tx`true`}
+        AND ${workspace
+          ? tx`sensitivity NOT IN ('phi', 'vault') AND (
+                 EXISTS (SELECT 1 FROM unnest(workspaces) AS w WHERE lower(w) = lower(${workspace}))
+                 OR lower(coalesce(fields->>'workspace', '')) = lower(${workspace})
+               )`
+          : tx`true`}
+        AND ${tag
+          ? tx`sensitivity NOT IN ('phi', 'vault') AND EXISTS (SELECT 1 FROM unnest(tags) AS t WHERE lower(t) = lower(${tag}))`
+          : tx`true`}
+        AND ${department ? tx`sensitivity NOT IN ('phi', 'vault') AND lower(coalesce(department, '')) = lower(${department})` : tx`true`}
+        AND ${inboxOnly
+          ? tx`coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+               AND NOT EXISTS (
+                 SELECT 1 FROM action_proposals ap
+                  WHERE ap.state = 'approved'
+                    AND ap.outcome IS DISTINCT FROM 'failed'
+                    AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever')
+                    AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+               )`
+          : tx`true`}
+        AND ${searchPattern
+          ? tx`sensitivity NOT IN ('phi', 'vault') AND (
+                 coalesce(fields->>'title', '') ILIKE ${searchPattern} ESCAPE '\\'
+                 OR coalesce(fields->>'subject', '') ILIKE ${searchPattern} ESCAPE '\\'
+                 OR coalesce(fields->>'sender', '') ILIKE ${searchPattern} ESCAPE '\\'
+                 OR coalesce(fields->>'sender_name', '') ILIKE ${searchPattern} ESCAPE '\\'
+                 OR coalesce(fields->>'kept_summary', '') ILIKE ${searchPattern} ESCAPE '\\'
+                 OR array_to_string(workspaces, ' ') ILIKE ${searchPattern} ESCAPE '\\'
+                 OR array_to_string(tags, ' ') ILIKE ${searchPattern} ESCAPE '\\'
+               )`
+          : tx`true`}`;
+
+      const [rows, countRows] = await Promise.all([
+        tx<{
+          id: string; kind: string; current_version_id: string; seq: number; trashed: boolean;
+          fields: Fields; content_hash: string; created_at: Date; version_created_at: Date;
+          source: string; erased_at: Date | null; occurred_at: Date | null; source_date: string | null;
+          record_kind: string | null; source_channel: string | null; retention_mode: string;
+          media_types: string[]; workspaces: string[]; department: string | null; people: string[];
+          tags: string[]; waiting_on: string | null; due_at: Date | null; completed_at: Date | null;
+          sensitivity: string; snippet: string;
+        }[]>`
+          SELECT id, kind, current_version_id, seq, trashed, fields, content_hash,
+                 created_at, version_created_at, source, erased_at,
+                 occurred_at, source_date, record_kind, source_channel, retention_mode,
+                 media_types, workspaces, department, people, tags,
+                 waiting_on, due_at, completed_at, sensitivity,
+                 CASE
+                   WHEN sensitivity IN ('phi', 'vault') OR erased_at IS NOT NULL THEN ''
+                   ELSE coalesce((SELECT left(rv.body, 200) FROM record_versions rv WHERE rv.id = v_current_records.current_version_id), '')
+                 END AS snippet
+            FROM v_current_records
+           WHERE ${baseWhere()}
+             AND ${cursorId ? tx`id < ${cursorId}::uuid` : tx`true`}
+           ORDER BY id DESC
+           LIMIT ${rawLimit + 1}`,
+        tx<{ total: number }[]>`
+          SELECT count(*)::int AS total
+            FROM v_current_records
+           WHERE ${baseWhere()}`,
+      ]);
       const hasMore = rows.length > rawLimit;
       const slice = hasMore ? rows.slice(0, rawLimit) : rows;
       return {
@@ -1239,8 +1344,10 @@ export class ServerApi implements NamBoxApi {
           due_at: iso(r.due_at),
           completed_at: iso(r.completed_at),
           sensitivity: r.sensitivity,
+          snippet: r.snippet,
         })),
         next_cursor: hasMore && slice.length > 0 ? slice[slice.length - 1]!.id : null,
+        total_count: countRows[0]?.total ?? slice.length,
       };
     });
   }
@@ -1390,7 +1497,15 @@ export class ServerApi implements NamBoxApi {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
           (SELECT count(*)::int FROM v_current_records
-            WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture' AND coalesce(fields->>'inbox_state', 'triage') <> 'triaged'))
+            WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture'))
+              AND coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+              AND NOT EXISTS (
+                SELECT 1 FROM action_proposals ap
+                 WHERE ap.state = 'approved'
+                   AND ap.outcome IS DISTINCT FROM 'failed'
+                   AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever')
+                   AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+              )
               AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
           (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;

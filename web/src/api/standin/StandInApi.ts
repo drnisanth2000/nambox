@@ -51,7 +51,7 @@ export class StandInApi implements NamBoxApi {
     const self = this as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
     for (const name of API_METHODS) {
       const original = self[name]!.bind(this);
-      self[name] = async (...args: unknown[]) => {
+      const wrapper = async (...args: unknown[]) => {
         if (this.latencyMs > 0) await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
         const result = await original(...args);
         if (writes.has(name) && this.loseResponseAfterWrite(name)) {
@@ -59,6 +59,8 @@ export class StandInApi implements NamBoxApi {
         }
         return result;
       };
+      (wrapper as { _standInDefault?: boolean })._standInDefault = true;
+      self[name] = wrapper;
     }
   }
 

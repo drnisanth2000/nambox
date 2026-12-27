@@ -171,7 +171,7 @@ function initialDraftFor(mail: RecordView, isPatientClassified: boolean): Propos
     attachmentActions,
     attachmentRenames: {},
     filingTarget: 'both',
-    filingFolder: `${existingWorkspaces[0] || 'Personal'}/${fy}/Receipts-and-Bills`,
+    filingFolder: `${existingWorkspaces[0] || 'Personal'}/${fy}/Invoices & Receipts`,
     workspaces: existingWorkspaces,
     department: typeof mail.current.fields.department === 'string' ? mail.current.fields.department : 'General',
     gmailLabels: existingLabels,

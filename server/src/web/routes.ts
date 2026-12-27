@@ -216,8 +216,12 @@ export interface ApiRouterDeps {
   /** Optional tenant-scoped Settings config (per-workspace Send-As + OpenAI-compatible AI provider). */
   settingsConfig?: Pick<
     SettingsConfigService,
-    'getSendAsIdentities' | 'saveSendAsIdentities' | 'getAiProviderConfig' | 'saveAiProviderConfig' | 'testAiProviderConnection'
-  >;
+    | 'getSendAsIdentities'
+    | 'saveSendAsIdentities'
+    | 'getAiProviderConfig'
+    | 'saveAiProviderConfig'
+    | 'testAiProviderConnection'
+  > & Partial<Pick<SettingsConfigService, 'getTaxonomyConfig' | 'saveTaxonomyConfig'>>;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -412,6 +416,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       ...(typeof body.tag === 'string' ? { tag: body.tag } : {}),
       ...(typeof body.department === 'string' ? { department: body.department } : {}),
       ...(typeof body.include_trashed === 'boolean' ? { include_trashed: body.include_trashed } : {}),
+      ...(typeof body.inbox_only === 'boolean' ? { inbox_only: body.inbox_only } : {}),
+      ...(typeof body.q === 'string' ? { q: body.q } : {}),
       ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
       ...(typeof body.cursor === 'string' || body.cursor === null ? { cursor: body.cursor } : {}),
     }));
@@ -468,7 +474,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const [setup, counts, initialRecords] = await Promise.all([
         deps.setup ? deps.setup.getSetup() : Promise.resolve(null),
         typeof rec.getBootstrapCounts === 'function' ? rec.getBootstrapCounts() : Promise.resolve({ inbox: 0, pending_proposals: 0, pending_actions: 0 }),
-        typeof rec.queryRecordsSlim === 'function' ? rec.queryRecordsSlim({ kinds: ['mail'], limit: 50 }) : Promise.resolve({ items: [], next_cursor: null }),
+        typeof rec.queryRecordsSlim === 'function'
+          ? rec.queryRecordsSlim({ kinds: ['mail'], limit: 50, inbox_only: true })
+          : Promise.resolve({ items: [], next_cursor: null, total_count: 0 }),
       ]);
       return c.json({
         auth_status: liveStatus,
@@ -481,7 +489,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       deps.auth ? deps.auth.getStatus(token) : Promise.resolve(null),
       deps.setup ? deps.setup.getSetup() : Promise.resolve(null),
       typeof rec.getBootstrapCounts === 'function' ? rec.getBootstrapCounts() : Promise.resolve({ inbox: 0, pending_proposals: 0, pending_actions: 0 }),
-      typeof rec.queryRecordsSlim === 'function' ? rec.queryRecordsSlim({ kinds: ['mail'], limit: 50 }) : Promise.resolve({ items: [], next_cursor: null }),
+      typeof rec.queryRecordsSlim === 'function'
+        ? rec.queryRecordsSlim({ kinds: ['mail'], limit: 50, inbox_only: true })
+        : Promise.resolve({ items: [], next_cursor: null, total_count: 0 }),
     ]);
     return c.json({
       auth_status: authStatus,
@@ -702,6 +712,21 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json(out);
   });
 
+  api.post('/actions/:id/cancel', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.cancelAction !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const note = typeof body.note === 'string' ? body.note : '';
+    const out = await rec.cancelAction(
+      c.req.param('id'),
+      note,
+      idempotencyKey(c),
+    );
+    eventBus.publish('actions.changed', undefined, deps.tenantId);
+    eventBus.publish('records.changed', out.about_record_id ?? undefined, deps.tenantId);
+    return c.json(out);
+  });
+
   api.get('/audit', async (c) => c.json(await requireRecords().getAudit()));
   api.get('/kill-switch', async (c) => c.json(await requireRecords().getKillSwitch()));
 
@@ -886,7 +911,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       deps.auth.listDevices(),
       deps.devices ? deps.devices.listDevices() : Promise.resolve([]),
     ]);
-    return c.json([...passkeys, ...helpers]);
+    return c.json([
+      ...passkeys.map((d) => ({ ...d, device_kind: 'passkey' as const })),
+      ...helpers.map((d) => ({ ...d, device_kind: 'helper' as const })),
+    ]);
   });
 
   api.post('/devices/pair-code', async (c) => {
@@ -1094,8 +1122,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   api.post('/mail/sync', async (c) => {
     if (!deps.syncMail) {
       return c.json(
-        { code: 'mail_sync_disabled', message: 'Gmail inbound sync is not configured on this server' },
-        503,
+        {
+          ok: false,
+          configured: false,
+          imported: 0,
+          changed: 0,
+          message: 'Gmail is not connected yet',
+        },
+        200,
       );
     }
     try {
@@ -1103,7 +1137,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (result.changed > 0 || result.imported > 0) {
         eventBus.publish('records.changed', undefined, deps.tenantId);
       }
-      return c.json(result, 200);
+      return c.json({ ok: true, configured: true, ...result }, 200);
     } catch (err) {
       if (err instanceof ApiError) throw err;
       deps.onError?.(err, '/mail/sync');
@@ -1140,7 +1174,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...deps.workflows,
   });
 
-  // --- Settings: Per-workspace Send-As & OpenAI-compatible AI provider ---
+  // --- Settings: Per-workspace Send-As, AI provider & Taxonomy (Workspaces, Labels & Tags) ---
 
   api.get('/settings/send-as', async (c) => {
     if (!deps.settingsConfig) return notBuiltResponse(c);
@@ -1170,6 +1204,19 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!deps.settingsConfig) return notBuiltResponse(c);
     const body = await readJsonObject(c);
     return c.json(await deps.settingsConfig.testAiProviderConnection(body));
+  });
+
+  api.get('/settings/taxonomy', async (c) => {
+    if (!deps.settingsConfig?.getTaxonomyConfig) return notBuiltResponse(c);
+    return c.json(await deps.settingsConfig.getTaxonomyConfig());
+  });
+
+  api.post('/settings/taxonomy', async (c) => {
+    if (!deps.settingsConfig?.saveTaxonomyConfig) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const saved = await deps.settingsConfig.saveTaxonomyConfig(body);
+    eventBus.publish('records.changed', undefined, deps.tenantId);
+    return c.json(saved);
   });
 
   eventBus.onInternal(

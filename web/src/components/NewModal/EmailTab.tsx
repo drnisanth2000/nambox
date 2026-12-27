@@ -100,6 +100,9 @@ export function EmailTab({
     for (const id of effectiveIdentities) {
       unique.add(id.workspace)
     }
+    for (const ws of ['Clinic', 'Home & Bills', 'Education', 'Personal']) {
+      unique.add(ws)
+    }
     return [...unique]
   }, [effectiveIdentities])
 
@@ -109,21 +112,16 @@ export function EmailTab({
   // Synchronize workspace & fromAddress whenever verified identities arrive or change asynchronously.
   // Matches initialWorkspace case-insensitively and retains the matched identity's canonical workspace casing.
   useEffect(() => {
-    if (effectiveIdentities.length === 0) {
-      setWorkspace('')
-      setFromAddress('')
-      return
-    }
     const matchedInitial = initialWorkspace
       ? workspaces.find((ws) => ws.toLowerCase() === initialWorkspace.trim().toLowerCase())
       : undefined
     const nextWs = workspaces.includes(workspace)
       ? workspace
-      : (matchedInitial ?? workspaces[0] ?? '')
+      : (matchedInitial ?? workspaces[0] ?? 'Clinic')
     if (nextWs !== workspace) {
       setWorkspace(nextWs)
     }
-    const matchingForWs = effectiveIdentities.filter((id) => id.workspace === nextWs)
+    const matchingForWs = effectiveIdentities.filter((id) => id.workspace.toLowerCase() === nextWs.toLowerCase())
     const stillValid = matchingForWs.some((id) => id.address === fromAddress)
     if (!stillValid) {
       setFromAddress(matchingForWs[0]?.address ?? '')

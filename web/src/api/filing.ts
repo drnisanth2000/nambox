@@ -15,12 +15,8 @@ export const CA_CATEGORIES = [
 
 export type CaCategory = (typeof CA_CATEGORIES)[number]
 
-export const DEFAULT_WORKSPACES = [
-  'Personal',
-  'Clinic',
-  'Practice',
-  'Family',
-] as const
+import { DEFAULT_WORKSPACES } from './mailV2'
+export { DEFAULT_WORKSPACES }
 
 export const PERMANENT_FOLDER = 'Permanent'
 const MAX_FILENAME_UTF8_BYTES = 255

@@ -246,6 +246,40 @@ export function buildSyntheticEmails(count = DEFAULT_SYNTHETIC_COUNT): Synthetic
     const sentAt = new Date(baseMs - i * 36 * 60 * 1000).toISOString();
     const syntheticAttachments = buildSyntheticAttachments(i, ref, tpl.workspace);
     const hasPdf = syntheticAttachments.some((a) => a.mime === MIME_PDF);
+    const tagSet = new Set<string>(tpl.tags);
+    let recordKind: string | undefined;
+    let extraLifeMapFields: Record<string, string | number> = {};
+    if (tpl.tags.includes('Invoices') || tpl.tags.includes('Tax') || tpl.tags.includes('Investments')) {
+      recordKind = 'invoice';
+      tagSet.add('money');
+      extraLifeMapFields = {
+        amount_inr: 1250 + ((i % 15) * 450),
+        merchant: tpl.senderName,
+        source_date: sentAt.slice(0, 10),
+      };
+    } else if (tpl.tags.includes('SaaS')) {
+      recordKind = 'subscription';
+      tagSet.add('subscription');
+      extraLifeMapFields = {
+        subscription_service: tpl.senderName,
+        amount_inr: 999 + ((i % 4) * 500),
+        cadence: 'monthly',
+        status: 'Active',
+      };
+    } else if (tpl.tags.includes('Credentials') || tpl.tags.includes('Suppliers')) {
+      recordKind = 'deal';
+      tagSet.add('deal');
+      extraLifeMapFields = {
+        stage: i % 2 === 0 ? 'vendor_purchase' : 'cost_receipt',
+      };
+    }
+    if (i % 7 === 0) {
+      extraLifeMapFields = {
+        ...extraLifeMapFields,
+        waiting_on: tpl.senderName,
+        due_at: new Date(baseMs + ((i % 10) + 1) * 24 * 60 * 60 * 1000).toISOString(),
+      };
+    }
     const content: VersionContent = {
       fields: {
         title: `${tpl.subjectPrefix} — Ref ${ref}`,
@@ -253,10 +287,14 @@ export function buildSyntheticEmails(count = DEFAULT_SYNTHETIC_COUNT): Synthetic
         sender_name: tpl.senderName,
         to: [tpl.recipient],
         workspace: tpl.workspace,
+        workspaces: [tpl.workspace],
         workspace_tags: [tpl.workspace],
-        tags: [...tpl.tags],
+        tags: [...tagSet],
         received_at: sentAt,
+        occurred_at: sentAt,
         has_pdf: hasPdf,
+        ...(recordKind ? { record_kind: recordKind } : {}),
+        ...extraLifeMapFields,
         ...(syntheticAttachments.length > 0 ? { attachments: syntheticAttachments } : {}),
         gmail: {
           gmail_id: `synth-msg-${String(i + 1).padStart(5, '0')}`,

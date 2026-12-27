@@ -101,3 +101,24 @@ export async function testAiProviderSettings(
 ): Promise<AiProviderTestResult> {
   return requestSettingsJson<AiProviderTestResult>('POST', '/api/v1/settings/ai-provider/test', input)
 }
+
+export interface TaxonomyItem {
+  id: string
+  name: string
+  color: string
+  archived: boolean
+}
+
+export interface TaxonomyConfig {
+  workspaces: TaxonomyItem[]
+  tags: TaxonomyItem[]
+  nb_labels: TaxonomyItem[]
+}
+
+export async function fetchTaxonomySettings(): Promise<TaxonomyConfig> {
+  return requestSettingsJson<TaxonomyConfig>('GET', '/api/v1/settings/taxonomy')
+}
+
+export async function saveTaxonomySettings(config: TaxonomyConfig): Promise<TaxonomyConfig> {
+  return requestSettingsJson<TaxonomyConfig>('POST', '/api/v1/settings/taxonomy', config)
+}

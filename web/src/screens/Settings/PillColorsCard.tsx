@@ -13,7 +13,7 @@ export interface PillColorsCardProps {
   workspaceNames?: readonly string[]
 }
 
-const DEFAULT_WORKSPACES = ['Clinic', 'Company', 'Personal'] as const
+import { DEFAULT_WORKSPACES } from '../../api/mailV2'
 
 interface ColorRowProps {
   label: string

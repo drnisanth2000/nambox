@@ -30,9 +30,10 @@ import {
   workspacePillStyle,
   workspacesOfRecord,
 } from '../components/UnifiedRecordPanel'
+import type { RecordView, SlimRecordItem, Version } from '../api/contract'
 import { formatAuditAction, formatAuditOutcome, formatAuditReason, formatLocalTime } from '../ui/formatTime'
 import { ScreenHeader } from '../ui/ScreenHeader'
-import { useApi, useLiveEventsSync, useSwrCache, useWriteCount } from './ApiContext'
+import { useApi, useLiveEventsSync, useSwrCache, useV2Api, useWriteCount } from './ApiContext'
 import { CommandPalette } from './CommandPalette'
 import { Icon } from './icons'
 import { MailTabsBar } from './MailTabsBar'
@@ -63,6 +64,26 @@ function useCompact(): boolean {
   return compact
 }
 
+function slimToView(item: SlimRecordItem): RecordView {
+  return {
+    id: item.id,
+    kind: item.kind,
+    current: {
+      id: item.current_version_id,
+      record_id: item.id,
+      seq: item.seq,
+      parent_version_id: null,
+      trashed: item.trashed,
+      fields: item.fields,
+      body: item.snippet ?? (typeof item.fields.kept_summary === 'string' ? item.fields.kept_summary : ''),
+      content_hash: item.content_hash,
+      created_at: item.version_created_at,
+      created_by: 'system',
+      source: item.source as Version['source'],
+    },
+  }
+}
+
 function WorkspaceView({
   tag,
   displayLabel,
@@ -74,11 +95,17 @@ function WorkspaceView({
   eyebrow?: string
   refreshTick?: number
 }) {
+  const v2Api = useV2Api()
   const cache = useSwrCache()
+  const cacheKey = `shell:ws:${eyebrow.toLowerCase()}:${tag.toLowerCase()}`
   const mail = useApiData(
-    (api) => loadAllKindRecords(api, 'mail'),
-    [refreshTick],
-    { cacheKey: 'shell:mail:all' },
+    () => v2Api.queryRecordsSlim({
+      kinds: ['mail'],
+      ...(eyebrow === 'TAG' ? { tag } : { workspace: tag }),
+      limit: 100,
+    }),
+    [v2Api, tag, eyebrow, refreshTick],
+    { cacheKey },
   )
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [expandedId, setExpandedId] = useState<string | null>(null)
@@ -89,20 +116,10 @@ function WorkspaceView({
     setExpandedId(null)
   }, [tag, eyebrow])
 
-  const target = tag.toLowerCase()
-  const matching = (mail.data ?? []).filter((row) => {
-    if (row.current.trashed) return false
-    if (eyebrow === 'TAG') {
-      const itemTags = row.current.fields.tags
-      return Array.isArray(itemTags) && itemTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
-    }
-    const wsTags = row.current.fields.workspace_tags
-    const workspacesList = row.current.fields.workspaces
-    const hasWs = Array.isArray(wsTags) && wsTags.some((t) => typeof t === 'string' && t.toLowerCase() === target)
-    const hasWorkspaces =
-      Array.isArray(workspacesList) && workspacesList.some((t) => typeof t === 'string' && t.toLowerCase() === target)
-    return hasWs || hasWorkspaces
-  })
+  const matching = useMemo(
+    () => (mail.data?.items ?? []).filter((r) => !r.trashed).map(slimToView),
+    [mail.data],
+  )
 
   const selectedRecord = matching.find((r) => r.id === selectedId) ?? null
 
@@ -111,9 +128,9 @@ function WorkspaceView({
   }, [])
 
   const handleMutated = useCallback(() => {
-    cache.invalidate('shell:mail:all')
+    cache.invalidate(cacheKey)
     mail.reload()
-  }, [cache, mail])
+  }, [cache, cacheKey, mail])
 
   return (
     <div>
@@ -223,6 +240,127 @@ function WorkspaceView({
   )
 }
 
+function DevicesShellView() {
+  const api = useApi()
+  const devices = useApiData((a) => a.listDevices(), [])
+  const [pairingCode, setPairingCode] = useState<{ code: string; expires_at: string; device_name: string } | null>(null)
+  const [newHelperName, setNewHelperName] = useState('Mac Helper')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<string | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+
+  const list = devices.data ?? []
+  const helpers = list.filter((d) => d.device_kind === 'helper')
+  const passkeys = list.filter((d) => d.device_kind !== 'helper')
+
+  const handlePair = async () => {
+    setBusy(true)
+    setErr(null)
+    setMsg(null)
+    try {
+      const res = await api.createPairingCode(newHelperName.trim() || 'Mac Helper')
+      setPairingCode(res)
+      setMsg('Pairing code generated. Enter it in the Mac Helper app before it expires.')
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Could not create pairing code.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleRevoke = async (id: string, name: string) => {
+    setBusy(true)
+    setErr(null)
+    setMsg(null)
+    try {
+      await api.revokeDevice(id, `revoke-device-${id}-${Date.now()}`)
+      setMsg(`Revoked ${name}.`)
+      devices.reload()
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Could not revoke device.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div data-testid="devices-screen">
+      <ScreenHeader eyebrow="DEVICES" title="Devices & Mac Helper" />
+      <p className={css.recordMeta}>
+        Manage your sign-in passkeys and paired Mac Helper devices for local filing.{' '}
+        <Link to="/settings">Back to Settings</Link>
+      </p>
+      {msg ? <p role="status" className={css.recordMeta}>{msg}</p> : null}
+      {err ? <p role="alert" style={{ color: 'var(--danger)' }}>{err}</p> : null}
+
+      <section className={css.shellCard} style={{ marginBottom: 16 }}>
+        <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>Mac Helper (Local Drive Filing)</h2>
+        <p className={css.recordMeta} style={{ margin: '0 0 12px' }}>
+          {helpers.some((h) => h.revoked_at === null)
+            ? `${helpers.filter((h) => h.revoked_at === null).length} active Mac Helper connected.`
+            : 'No Mac Helper paired yet.'}
+        </p>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          <input
+            type="text"
+            value={newHelperName}
+            onChange={(e) => setNewHelperName(e.target.value)}
+            placeholder="Mac Helper name"
+            aria-label="Mac Helper device name"
+            style={{ padding: '6px 10px', borderRadius: 8, border: '1px solid #DCE5F2' }}
+          />
+          <button type="button" className={css.refreshBtn} disabled={busy} onClick={() => void handlePair()}>
+            {busy ? 'Generating…' : 'Generate pairing code'}
+          </button>
+        </div>
+        {pairingCode ? (
+          <div style={{ padding: 12, borderRadius: 10, background: '#FEF8EC', border: '1px solid #F3E2C2', marginBottom: 12 }}>
+            <strong>Code: {pairingCode.code}</strong> · for {pairingCode.device_name} (expires {formatLocalTime(pairingCode.expires_at)})
+          </div>
+        ) : null}
+        {helpers.length > 0 ? (
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {helpers.map((d) => (
+              <li key={d.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span>
+                  <strong>{d.name}</strong> · {d.revoked_at ? 'Revoked' : 'Active'} · Paired {formatLocalTime(d.paired_at)}
+                </span>
+                {!d.revoked_at ? (
+                  <button type="button" className={css.refreshBtn} disabled={busy} onClick={() => void handleRevoke(d.id, d.name)}>
+                    Revoke
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </section>
+
+      <section className={css.shellCard}>
+        <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>Sign-in Passkeys &amp; Sessions</h2>
+        {passkeys.length === 0 ? (
+          <p className={css.recordMeta} style={{ margin: 0 }}>No sign-in passkeys registered yet.</p>
+        ) : (
+          <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {passkeys.map((d) => (
+              <li key={d.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <span>
+                  <strong>{d.name}</strong> · {d.revoked_at ? 'Revoked' : 'Active'} · Paired {formatLocalTime(d.paired_at)}
+                </span>
+                {!d.revoked_at ? (
+                  <button type="button" className={css.refreshBtn} disabled={busy} onClick={() => void handleRevoke(d.id, d.name)}>
+                    Revoke
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  )
+}
+
 function StudyShellView({ refreshTick = 0 }: { refreshTick?: number }) {
   const mail = useApiData((api) => loadAllKindRecords(api, 'mail'), [refreshTick], { cacheKey: 'shell:mail:all' })
   return (
@@ -324,14 +462,15 @@ function Screen({
     case '/outbox': {
       const params = new URLSearchParams(search)
       const rawTab = params.get('tab')
-      const initialTab: OutboxTab = isOutboxTab(rawTab) ? rawTab : 'done'
-      return <Outbox initialTab={initialTab} useHttpViews={useHttpViews} refreshTick={refreshTick} />
+      const explicitTab: OutboxTab | undefined = isOutboxTab(rawTab) ? rawTab : undefined
+      return <Outbox {...(explicitTab ? { initialTab: explicitTab } : {})} useHttpViews={useHttpViews} refreshTick={refreshTick} />
     }
     case '/mybox':
       return <MyBox workspaces={workspaces} useHttpViews={useHttpViews} refreshTick={refreshTick} />
     case '/settings':
-    case '/devices':
       return <Settings preferences={preferences} onPreferences={onPreferences} />
+    case '/devices':
+      return <DevicesShellView />
     case '/study':
       return <StudyShellView refreshTick={refreshTick} />
     case '/audit':
@@ -690,10 +829,14 @@ function AuthenticatedShell({
     setSyncErrorBaselineAt(undefined)
     setSyncErrorSinceGen(null)
     try {
-      await api.syncMail()
-      const nowIso = new Date().toISOString()
-      setManualPulledAt(nowIso)
-      setClockTick(Date.now())
+      const syncRes = await api.syncMail()
+      if (syncRes && syncRes.configured === false) {
+        setSyncError(null)
+      } else {
+        const nowIso = new Date().toISOString()
+        setManualPulledAt(nowIso)
+        setClockTick(Date.now())
+      }
       cache.invalidate('mail:sync-status')
       cache.invalidate('mail:labels')
       cache.invalidate('shell:mail:all')

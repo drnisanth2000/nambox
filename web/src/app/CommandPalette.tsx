@@ -2,10 +2,11 @@
 // Searches screens, workspaces, Gmail tabs/labels, and cached synthetic/ordinary records.
 // Held possible patient mail is never surfaced beyond its generic held title.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { GMAIL_TABS, loadAllKindRecords, tabOfMailRecord, type WorkspaceOption } from '../api/mailV2'
+import type { SlimRecordItem } from '../api/contract'
+import { GMAIL_TABS, type WorkspaceOption } from '../api/mailV2'
+import { useV2Api } from './ApiContext'
 import { Icon, type IconName } from './icons'
 import { navigate, workspacePath } from './router'
-import { useApiData } from './useApiData'
 import css from './CommandPalette.module.css'
 
 export interface CommandPaletteProps {
@@ -54,23 +55,36 @@ function OpenCommandPalette({
   onClose,
   onOpenNew,
 }: Omit<CommandPaletteProps, 'open'>) {
+  const v2Api = useV2Api()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
+  const [recordHits, setRecordHits] = useState<SlimRecordItem[]>([])
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const handedOffRef = useRef(false)
+  const searchSeqRef = useRef(0)
 
-  const mailRows = useApiData(
-    (api) => loadAllKindRecords(api, 'mail'),
-    [],
-    { cacheKey: 'shell:mail:all' },
-  )
-  const matterRows = useApiData(
-    (api) => loadAllKindRecords(api, 'matter'),
-    [],
-    { cacheKey: 'shell:matter:all' },
-  )
+  // R5: Server-side slim-query search across all 1,000+ records (debounced 120ms, zero full-table scan).
+  useEffect(() => {
+    const trimmed = query.trim()
+    const seq = ++searchSeqRef.current
+    const delay = trimmed ? 120 : 0
+    const timer = setTimeout(() => {
+      void v2Api
+        .queryRecordsSlim({
+          ...(trimmed ? { q: trimmed } : {}),
+          limit: 25,
+        })
+        .then((page) => {
+          if (seq === searchSeqRef.current) setRecordHits(page.items)
+        })
+        .catch(() => {
+          if (seq === searchSeqRef.current) setRecordHits([])
+        })
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [query, v2Api])
 
   useEffect(() => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -161,37 +175,28 @@ function OpenCommandPalette({
         },
       })
     }
-    for (const row of mailRows.data ?? []) {
-      if (row.current.trashed) continue
-      const held = typeof row.current.fields.held === 'string'
+    for (const row of recordHits) {
+      if (row.trashed) continue
+      const held = row.sensitivity === 'phi' || row.sensitivity === 'vault' || typeof row.fields.held === 'string'
       const title = held
         ? 'Held: possible patient mail'
-        : (typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled mail')
-      const sender = held ? '' : (typeof row.current.fields.sender === 'string' ? row.current.fields.sender : '')
-      const tab = tabOfMailRecord(row)
+        : (typeof row.fields.title === 'string' && row.fields.title.trim()
+          ? row.fields.title.trim()
+          : typeof row.fields.subject === 'string' && row.fields.subject.trim()
+            ? row.fields.subject.trim()
+            : `Untitled ${row.kind}`)
+      const sender = held ? '' : (typeof row.fields.sender === 'string' ? row.fields.sender : '')
+      const senderName = held ? '' : (typeof row.fields.sender_name === 'string' ? row.fields.sender_name : '')
+      const keptSummary = held ? '' : (typeof row.fields.kept_summary === 'string' ? row.fields.kept_summary : '')
+      const isMail = row.kind === 'mail'
       all.push({
-        id: `mail:${row.id}`,
+        id: `rec:${row.id}`,
         label: title,
         group: 'Records',
-        keywords: `mail ${sender.toLowerCase()} ${title.toLowerCase()}`,
-        icon: held ? 'shield' : 'inbox',
+        keywords: `${row.kind} ${sender.toLowerCase()} ${senderName.toLowerCase()} ${keptSummary.toLowerCase()} ${title.toLowerCase()} ${row.workspaces.join(' ').toLowerCase()} ${row.tags.join(' ').toLowerCase()}`,
+        icon: held ? 'shield' : isMail ? 'inbox' : 'box',
         run: () => {
-          navigate(tab === 'primary' ? '/inbox' : `/inbox?tab=${encodeURIComponent(tab)}`)
-          onClose()
-        },
-      })
-    }
-    for (const row of matterRows.data ?? []) {
-      if (row.current.trashed) continue
-      const title = typeof row.current.fields.title === 'string' ? row.current.fields.title : 'Untitled matter'
-      all.push({
-        id: `matter:${row.id}`,
-        label: title,
-        group: 'Records',
-        keywords: `matter mybox ${title.toLowerCase()}`,
-        icon: 'box',
-        run: () => {
-          navigate('/mybox')
+          navigate(isMail ? '/inbox' : '/mybox')
           onClose()
         },
       })
@@ -199,7 +204,7 @@ function OpenCommandPalette({
     const q = query.trim().toLowerCase()
     if (!q) return all.slice(0, 20)
     return all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q))
-  }, [labels, mailRows.data, matterRows.data, onClose, onOpenNew, query, workspaces])
+  }, [labels, onClose, onOpenNew, query, recordHits, workspaces])
 
   useEffect(() => {
     setActiveIndex(0)

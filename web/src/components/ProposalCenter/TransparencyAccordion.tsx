@@ -23,13 +23,21 @@ function escapeRegExp(s: string): string {
 
 export function applyCustomCodebookMask(text: string, rules: readonly CustomCodebookRule[]): string {
   if (!text || rules.length === 0) return text
-  let out = text
+  const tokenByLower = new Map<string, string>()
+  const uniqueTerms: string[] = []
   for (const r of rules) {
     const trimmed = r.term.trim()
     if (!trimmed) continue
-    out = out.replace(new RegExp(escapeRegExp(trimmed), 'gi'), r.token)
+    const lower = trimmed.toLowerCase()
+    if (!tokenByLower.has(lower)) {
+      tokenByLower.set(lower, r.token)
+      uniqueTerms.push(trimmed)
+    }
   }
-  return out
+  if (uniqueTerms.length === 0) return text
+  uniqueTerms.sort((a, b) => b.length - a.length)
+  const combined = new RegExp(uniqueTerms.map(escapeRegExp).join('|'), 'gi')
+  return text.replace(combined, (match) => tokenByLower.get(match.toLowerCase()) ?? match)
 }
 
 export function TransparencyAccordion({
@@ -49,11 +57,14 @@ export function TransparencyAccordion({
   const [savingTerm, setSavingTerm] = useState(false)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const promptRef = useRef<HTMLPreElement | null>(null)
+  const activeMailIdRef = useRef(mailId)
+  activeMailIdRef.current = mailId
 
   useEffect(() => {
     setSelectedText('')
     setTokenInput('')
     setStatusMsg(null)
+    setSavingTerm(false)
   }, [mailId])
 
   useEffect(() => {
@@ -100,17 +111,20 @@ export function TransparencyAccordion({
     const term = selectedText.trim()
     const token = (tokenInput.trim() || nextAutoToken).replace(/\s+/g, '-')
     if (!term || savingTerm) return
+    const targetMailId = mailId
     setSavingTerm(true)
     setStatusMsg(null)
     try {
       await onAddCustomTerm(term, token)
+      if (activeMailIdRef.current !== targetMailId) return
       setSelectedText('')
       setTokenInput('')
       setStatusMsg(`Added Codebook rule: "${term}" → ${token}.`)
     } catch (err) {
+      if (activeMailIdRef.current !== targetMailId) return
       setStatusMsg(err instanceof Error ? err.message : 'Could not save Codebook rule.')
     } finally {
-      setSavingTerm(false)
+      if (activeMailIdRef.current === targetMailId) setSavingTerm(false)
     }
   }
 

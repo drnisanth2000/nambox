@@ -358,7 +358,7 @@ export function ProposalCommandCenter({
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
   const [primePopover, setPrimePopover] = useState<'snooze' | 'calendar' | null>(null)
   const [primeNotice, setPrimeNotice] = useState<string | null>(null)
-  const [editPathOpen, setEditPathOpen] = useState(false)
+  const [editPathOpen, setEditPathOpen] = useState(true)
   const [categorisationExpanded, setCategorisationExpanded] = useState(true)
   // Local-only PDF unlock password — NEVER persisted to draft, localStorage, or server (V2-25)
   const [localPdfPassword, setLocalPdfPassword] = useState('')
@@ -371,6 +371,7 @@ export function ProposalCommandCenter({
   const [resummarizing, setResummarizing] = useState(false)
   const [redrafting, setRedrafting] = useState(false)
   const aiInstructionRef = useRef<HTMLTextAreaElement | null>(null)
+  const prevMaskedRef = useRef(masked)
 
   // CR #26: remember pre-Ignore disposition so leaving Ignore restores it cleanly.
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
@@ -387,6 +388,7 @@ export function ProposalCommandCenter({
     setDraft(nextDraft)
     preIgnoreDispositionRef.current = nextDraft.disposition
     lastEngineTagsRef.current = []
+    prevMaskedRef.current = masked
     setSelectedEngine(null)
     setActiveSubTab('proposal')
     setEngineNotice(null)
@@ -394,7 +396,7 @@ export function ProposalCommandCenter({
     setDeleteModalOpen(false)
     setPrimePopover(null)
     setPrimeNotice(null)
-    setEditPathOpen(false)
+    setEditPathOpen(true)
     setCategorisationExpanded(true)
     setLocalPdfPassword('')
     setShowPdfPassword(false)
@@ -404,18 +406,34 @@ export function ProposalCommandCenter({
     setRedrafting(false)
   }, [mail.id])
 
-  // V2-25: Deterministically wipe in-memory local-only PDF password on logout/401/unmount.
+  // MINOR-1: Re-initialize attachment actions & summary when masked flips true -> false on the same mail.id.
   useEffect(() => {
-    const wipePassword = () => {
+    if (prevMaskedRef.current && !masked) {
+      const fresh = initialDraftFor(mail, isPatientClassified, false, sendAsAddresses)
+      setDraft((prev) => ({
+        ...prev,
+        attachmentActions: fresh.attachmentActions,
+        includeAttachment: fresh.includeAttachment,
+        editableSummary: prev.editableSummary || fresh.editableSummary,
+        replyTo: prev.replyTo || fresh.replyTo,
+      }))
+    }
+    prevMaskedRef.current = masked
+  }, [masked, mail, isPatientClassified, sendAsAddresses])
+
+  // V2-25 (MAJOR-3): Deterministically wipe in-memory PDF password AND custom Codebook terms on logout/401/unmount.
+  useEffect(() => {
+    const wipeSensitive = () => {
       setLocalPdfPassword('')
       setShowPdfPassword(false)
+      setLocalCodebookTerms([])
     }
-    window.addEventListener('nambox:logout', wipePassword)
-    window.addEventListener('nambox:unauthorized', wipePassword)
+    window.addEventListener('nambox:logout', wipeSensitive)
+    window.addEventListener('nambox:unauthorized', wipeSensitive)
     return () => {
-      wipePassword()
-      window.removeEventListener('nambox:logout', wipePassword)
-      window.removeEventListener('nambox:unauthorized', wipePassword)
+      wipeSensitive()
+      window.removeEventListener('nambox:logout', wipeSensitive)
+      window.removeEventListener('nambox:unauthorized', wipeSensitive)
     }
   }, [])
 
@@ -557,7 +575,7 @@ export function ProposalCommandCenter({
   const redactedPromptText = activeEngineOption?.redactedPrompt
     || (masked || isPatientClassified
       ? ''
-      : `Subject: ${title}\nFrom: ${sender || '[SENDER]'}\nAttachments: ${attachments.map((a) => a.name).join(', ') || 'none'}\nTask: Suggest workspace, labels, filing folder, and disposition.`)
+      : `Preview of redacted prompt (no AI call sent yet):\nSubject: ${title}\nFrom: ${sender || '[SENDER]'}\nAttachments: ${attachments.map((a) => a.name).join(', ') || 'none'}\nTask: Suggest workspace, labels, filing folder, and disposition.`)
   const rawResponseText = activeEngineOption?.rawResponse
     || (activeEngineOption?.status === 'ready'
       ? JSON.stringify({
@@ -664,13 +682,21 @@ export function ProposalCommandCenter({
     setDraft((prev) => {
       const hasGdrive = prev.filingTarget === 'gdrive' || prev.filingTarget === 'both'
       const hasMac = prev.filingTarget === 'mac' || prev.filingTarget === 'both'
-      const nextGdrive = which === 'gdrive' ? checked : hasGdrive
+      let nextGdrive = which === 'gdrive' ? checked : hasGdrive
       const nextMac = which === 'mac' ? checked : hasMac
-      let nextTarget: ProposalDraftState['filingTarget'] = prev.filingTarget
-      if (nextGdrive && nextMac) nextTarget = 'both'
-      else if (nextGdrive) nextTarget = 'gdrive'
-      else if (nextMac) nextTarget = 'mac'
-      return { ...prev, filingTarget: nextTarget }
+      // MAJOR-2: Password-protected PDFs can never be routed to Google Drive without Local Drive.
+      if (hasPasswordPdf && !nextMac) {
+        return { ...prev, filingTarget: 'mac', includeAttachment: false }
+      }
+      if (!nextGdrive && !nextMac) {
+        return { ...prev, includeAttachment: false }
+      }
+      if (hasPasswordPdf && nextGdrive && !nextMac) {
+        nextGdrive = false
+      }
+      const nextTarget: ProposalDraftState['filingTarget'] =
+        nextGdrive && nextMac ? 'both' : nextGdrive ? 'gdrive' : 'mac'
+      return { ...prev, filingTarget: nextTarget, includeAttachment: true }
     })
   }
 
@@ -695,6 +721,10 @@ export function ProposalCommandCenter({
       }
       setDraft((prev) => ({ ...prev, ...patch }))
       setAiDraftStatus('Draft updated — review and click Approve to commit (nothing executed).')
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId) {
+        setAiDraftStatus(err instanceof Error ? err.message : 'Could not revise draft right now.')
+      }
     } finally {
       if (activeMailIdRef.current === targetMailId) {
         setRevisingAi(false)
@@ -715,6 +745,10 @@ export function ProposalCommandCenter({
       } else {
         const fallback = deriveInitialSummary(mail, masked)
         setDraft((prev) => ({ ...prev, editableSummary: fallback || `Summary for ${title}` }))
+      }
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId) {
+        setAiDraftStatus(err instanceof Error ? err.message : 'Could not re-summarize right now.')
       }
     } finally {
       if (activeMailIdRef.current === targetMailId) setResummarizing(false)
@@ -739,6 +773,10 @@ export function ProposalCommandCenter({
             : `Thank you for your message regarding "${title}". I have received it and will follow up shortly.`,
           includeFollowUp: true,
         }))
+      }
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId) {
+        setAiDraftStatus(err instanceof Error ? err.message : 'Could not re-draft reply right now.')
       }
     } finally {
       if (activeMailIdRef.current === targetMailId) setRedrafting(false)
@@ -1138,7 +1176,7 @@ export function ProposalCommandCenter({
                           <input
                             type="checkbox"
                             checked={draft.filingTarget === 'gdrive' || draft.filingTarget === 'both'}
-                            disabled={hasPasswordPdf}
+                            disabled={hasPasswordPdf && draft.filingTarget === 'mac'}
                             onChange={(e) => toggleFilingDestination('gdrive', e.target.checked)}
                           />
                           <span>Google Drive</span>
@@ -1274,7 +1312,12 @@ export function ProposalCommandCenter({
                   )}
 
                   {hasSavedAttachment ? (
-                    <div className={css.subBox} data-testid="filing-target-box">
+                    <div
+                      className={css.subBox}
+                      data-testid="filing-target-box"
+                      hidden={!editPathOpen}
+                      style={editPathOpen ? undefined : { display: 'none' }}
+                    >
                       <div className={css.filingPickerHost}>
                         <FilingPicker
                           key={mail.id}
@@ -1528,7 +1571,8 @@ export function ProposalCommandCenter({
                 <label className={css.cardCheckLabel}>
                   <input
                     type="checkbox"
-                    checked={Boolean(draft.includeFollowUp || replyAutoExpanded)}
+                    checked={Boolean(draft.includeFollowUp)}
+                    data-testid="include-followup-checkbox"
                     onChange={(e) => setDraft((prev) => ({ ...prev, includeFollowUp: e.target.checked }))}
                   />
                   <span>{isCapture ? 'Disposition' : 'Follow-Up · Reply/All'}</span>

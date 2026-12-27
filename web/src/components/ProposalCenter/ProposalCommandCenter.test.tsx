@@ -642,11 +642,26 @@ describe('ProposalCommandCenter (V2-36)', () => {
       window.getSelection = origGetSelection
     }
 
-    // R19: Auto-expanded Follow-Up Reply when reply is drafted + Edit path beside path + Categorisation compact toggle
+    // R19 + MAJOR-1 + MAJOR-5: Auto-expanded Follow-Up Reply when reply is drafted, checkbox unchecks cleanly, Edit path toggles filing-target-box, Categorisation compact toggle
     expect(screen.getByTestId('microform-reply')).toBeTruthy()
-    expect(screen.getByTestId('edit-filing-path-btn')).toBeTruthy()
+    const followUpCb = screen.getByTestId('include-followup-checkbox') as HTMLInputElement
+    expect(followUpCb.checked).toBe(true)
+    fireEvent.click(followUpCb)
+    expect(followUpCb.checked).toBe(false)
+
+    const filingBox = screen.getByTestId('filing-target-box')
+    expect(filingBox.hidden).toBe(false)
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
+    expect(filingBox.hidden).toBe(true)
+    fireEvent.click(screen.getByTestId('edit-filing-path-btn'))
+    expect(filingBox.hidden).toBe(false)
+
     fireEvent.click(screen.getByTestId('categorisation-toggle'))
     expect(screen.getByTestId('categorisation-compact-summary')).toBeTruthy()
+
+    // MAJOR-3 (V2-25): nambox:logout wipes in-memory custom Codebook terms
+    fireEvent(window, new CustomEvent('nambox:logout'))
+    expect(screen.queryByTestId('custom-codebook-terms')).toBeNull()
 
     // R20: Attachments sub-tab (Key Points, Quick Actions, Filing & Transparency)
     fireEvent.click(screen.getByTestId('panel-subtab-attachments'))

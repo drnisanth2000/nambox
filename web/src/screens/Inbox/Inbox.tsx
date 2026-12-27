@@ -1355,6 +1355,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     // Step 3A: NamBox Workspace tags (refuse plaintext writes on Patient / Classified mail — CR #34, Qodo #17)
     const existingTags = tagsOf(target)
     const tagsChanged = draft.retention !== 'ignore'
+      && draft.includeCategorisation !== false
       && (draft.workspaces.length !== existingTags.length
         || draft.workspaces.some((w) => !existingTags.includes(w)))
     const runTags = shouldRun('tags')
@@ -1392,7 +1393,7 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     }
 
     // Step 3B: Gmail labels — add newly selected labels AND remove deselected labels (Qodo #07, CR #35, CR #51)
-    if (draft.retention !== 'ignore') {
+    if (draft.retention !== 'ignore' && draft.includeCategorisation !== false) {
       const existingGmailLabels = labelsOfMailRecord(target)
       for (const lbl of draft.gmailLabels) {
         const stepKey = `label-add-${shortKeyHash(lbl)}`
@@ -1497,6 +1498,8 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
     const runReplyDraft = shouldRun('reply-draft')
     if (
       runReplyDraft
+      && draft.includeFollowUp !== false
+      && draft.replySendMode !== 'leave_it'
       && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
       && draft.replyText.trim()
     ) {

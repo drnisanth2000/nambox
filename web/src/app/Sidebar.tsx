@@ -121,7 +121,8 @@ export interface SidebarProps {
   labels?: readonly string[]
   counts?: SidebarCounts
   onToggleCollapsed: () => void
-  onStartResize?: (e: React.MouseEvent<HTMLDivElement>) => void
+  onStartResize?: (e: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) => void
+  onAdjustWidth?: (delta: number) => void
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   onOpenNew: () => void
   onCloseMobile?: () => void
@@ -147,6 +148,7 @@ export function Sidebar({
   counts,
   onToggleCollapsed,
   onStartResize,
+  onAdjustWidth,
   onPreferences,
   onOpenNew,
   onCloseMobile,
@@ -419,11 +421,26 @@ export function Sidebar({
         {!collapsed && onStartResize ? (
           <div
             role="separator"
+            tabIndex={0}
             aria-orientation="vertical"
             aria-label="Resize sidebar"
+            aria-valuemin={200}
+            aria-valuemax={320}
+            aria-valuenow={width ?? 248}
             data-testid="sidebar-splitter"
             className={css.resizeHandle}
             onMouseDown={onStartResize}
+            onPointerDown={onStartResize}
+            onKeyDown={(e) => {
+              if (!onAdjustWidth) return
+              if (e.key === 'ArrowRight') {
+                e.preventDefault()
+                onAdjustWidth(16)
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault()
+                onAdjustWidth(-16)
+              }
+            }}
           />
         ) : null}
       </aside>

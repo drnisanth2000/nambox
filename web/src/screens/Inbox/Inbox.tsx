@@ -764,13 +764,16 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
         .catch(() => { /* fallback to snippet if body fetch fails */ })
         .finally(() => {
           loadingBodiesRef.current.delete(cacheKey)
-          if (mountedRef.current && bodyEpochRef.current === fetchEpoch) {
-            setLoadingBodyIds((prev) => {
-              if (!prev.has(id)) return prev
-              const next = new Set(prev)
-              next.delete(id)
-              return next
-            })
+          if (mountedRef.current) {
+            const stillLoadingSameRecord = Array.from(loadingBodiesRef.current).some((k) => k.startsWith(`${id}:`))
+            if (!stillLoadingSameRecord) {
+              setLoadingBodyIds((prev) => {
+                if (!prev.has(id)) return prev
+                const next = new Set(prev)
+                next.delete(id)
+                return next
+              })
+            }
           }
         })
     }
@@ -2278,9 +2281,10 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
                         </div>
                       ) : null}
                       <div className={css.accordionContent}>
-                        {loadingBodyIds.has(m.id) && !bodyText
-                          ? 'Loading full message…'
-                          : (bodyText || 'No preview text available for this message.')}
+                        {loadingBodyIds.has(m.id) ? (
+                          <div className={css.meta} style={{ marginBottom: bodyText ? 6 : 0 }}>Loading full message…</div>
+                        ) : null}
+                        {bodyText || (!loadingBodyIds.has(m.id) ? 'No preview text available for this message.' : null)}
                       </div>
                       {capUrl && /^https?:\/\//i.test(capUrl) ? (
                         <div className={css.captureLinkRow}>
@@ -2319,10 +2323,12 @@ export function Inbox({ activeTab: propTab, activeLabel: propLabel }: InboxProps
             })}
           </ul>
 
-          {shown.length > 0 ? (
+          {shown.length > 0 || hasNextPage || safePage > 1 ? (
             <nav className={css.paginationBar} aria-label="Inbox pagination" data-testid="inbox-pagination">
               <span data-testid="inbox-pagination-range">
-                {(pageStart + 1).toLocaleString()}–{pageEnd.toLocaleString()} of {totalCount.toLocaleString()}
+                {shown.length === 0
+                  ? `0 matches on page ${safePage}`
+                  : `${(pageStart + 1).toLocaleString()}–${pageEnd.toLocaleString()} of ${totalCount.toLocaleString()}`}
               </span>
               <div className={css.paginationControls}>
                 <button

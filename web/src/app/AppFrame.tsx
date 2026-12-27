@@ -809,7 +809,7 @@ function AuthenticatedShell({
         if (newDialogOpen) {
           e.preventDefault()
           closeNewDialog()
-        } else if (expandedWhileCompact && compact) {
+        } else if (expandedWhileCompact && (compact || laptopCompact)) {
           e.preventDefault()
           setExpandedWhileCompact(false)
         }
@@ -817,7 +817,7 @@ function AuthenticatedShell({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [closeNewDialog, compact, expandedWhileCompact, newDialogOpen])
+  }, [closeNewDialog, compact, expandedWhileCompact, laptopCompact, newDialogOpen])
 
   const latest = useRef(preferences)
 
@@ -851,12 +851,23 @@ function AuthenticatedShell({
     else change((p) => ({ ...p, sidebarCollapsed: !p.sidebarCollapsed }))
   }
 
-  function startSidebarResize(startEvent: React.MouseEvent<HTMLDivElement>) {
+  const adjustSidebarWidth = useCallback((delta: number) => {
+    const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(sidebarWidthRef.current + delta)))
+    setSidebarWidth(next)
+    sidebarWidthRef.current = next
+    try {
+      browserStorage()?.setItem(SIDEBAR_WIDTH_KEY, String(next))
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  function startSidebarResize(startEvent: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) {
     startEvent.preventDefault()
     sidebarSplitterCleanupRef.current?.()
     const startX = startEvent.clientX
     const startWidth = sidebarWidthRef.current
-    function onMove(moveEvent: MouseEvent) {
+    function onMove(moveEvent: MouseEvent | PointerEvent) {
       const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, Math.round(startWidth + (moveEvent.clientX - startX))))
       setSidebarWidth(next)
       sidebarWidthRef.current = next
@@ -864,6 +875,8 @@ function AuthenticatedShell({
     function cleanupDrag() {
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', cleanupDrag)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', cleanupDrag)
       try {
         browserStorage()?.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidthRef.current))
       } catch {
@@ -876,6 +889,8 @@ function AuthenticatedShell({
     sidebarSplitterCleanupRef.current = cleanupDrag
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', cleanupDrag)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', cleanupDrag)
   }
 
   const handleManualRefresh = useCallback(async () => {
@@ -977,7 +992,7 @@ function AuthenticatedShell({
         {...(navCounts ? { counts: navCounts } : {})}
         onPreferences={change}
         onToggleCollapsed={toggleCollapsed}
-        {...(!compact ? { onStartResize: startSidebarResize } : {})}
+        {...(!compact ? { onStartResize: startSidebarResize, onAdjustWidth: adjustSidebarWidth } : {})}
         onOpenNew={() => openNewDialog()}
         {...(compact ? { onCloseMobile: () => setExpandedWhileCompact(false) } : {})}
       />

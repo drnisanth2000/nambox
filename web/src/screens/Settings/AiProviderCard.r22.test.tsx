@@ -129,4 +129,19 @@ describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
     })
     expect(fetchMock).toHaveBeenCalled()
   })
+
+  it('surfaces loadError and Retry button when both provider endpoints fail with 500 (Major #2)', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ message: 'Database unavailable' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    )
+
+    render(<AiProviderCard />)
+
+    expect(await screen.findByRole('alert')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+    expect(screen.queryByText(/Saved providers \(0 \/ 5\)/)).toBeNull()
+  })
 })

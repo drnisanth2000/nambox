@@ -425,19 +425,19 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       : 10;
     const limit = Math.max(1, Math.min(25, rawLimit));
 
-    let candidates: RecordView[] = [];
+    const candidateIds: string[] = [];
+    const seenIds = new Set<string>();
+    const pushCandidateId = (rawId: string) => {
+      const trimmed = rawId.trim();
+      if (!trimmed || seenIds.has(trimmed)) return;
+      seenIds.add(trimmed);
+      candidateIds.push(trimmed);
+    };
+
     if (Array.isArray(body.record_ids) && body.record_ids.length > 0) {
-      const ids = body.record_ids
-        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-        .slice(0, 25);
-      for (const id of ids) {
-        try {
-          const rec = await deps.records.getRecord(id.trim());
-          // Qodo #9: Only score non-trashed mail records (suggestion facets are mail-scoped).
-          if (rec.kind === 'mail' && !rec.current.trashed) candidates.push(rec);
-        } catch {
-          // Skip missing IDs gracefully in batch runner
-        }
+      for (const x of body.record_ids) {
+        if (candidateIds.length >= limit) break;
+        if (typeof x === 'string') pushCandidateId(x);
       }
     } else {
       const force = body.force === true;
@@ -452,7 +452,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       };
       if (typeof slimCapable.queryRecordsSlim === 'function') {
         let cursor: string | null = null;
-        for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
+        for (let page = 0; page < 10 && candidateIds.length < limit; page += 1) {
           const queried = await slimCapable.queryRecordsSlim({
             kinds: ['mail'],
             inbox_only: true,
@@ -460,33 +460,28 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             cursor,
           });
           for (const item of queried.items) {
-            if (candidates.length >= limit) break;
+            if (candidateIds.length >= limit) break;
             if (item.trashed) continue;
             const disp = item.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
             if (!force && item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion) {
               continue;
             }
-            try {
-              const full = await deps.records.getRecord(item.id);
-              if (full.kind === 'mail' && !full.current.trashed) candidates.push(full);
-            } catch {
-              // Skip disappeared records gracefully
-            }
+            pushCandidateId(item.id);
           }
           if (!queried.next_cursor || queried.items.length === 0) break;
           cursor = queried.next_cursor;
         }
       } else {
         let cursor: string | undefined;
-        for (let page = 0; page < 10 && candidates.length < limit; page += 1) {
+        for (let page = 0; page < 10 && candidateIds.length < limit; page += 1) {
           const queried = await deps.records.queryRecords({
             kinds: ['mail'],
             limit: Math.min(100, limit * 3),
             ...(cursor ? { cursor } : {}),
           });
           for (const r of queried.rows) {
-            if (candidates.length >= limit) break;
+            if (candidateIds.length >= limit) break;
             if (r.current.trashed) continue;
             const disp = r.current.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
@@ -494,7 +489,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
               continue;
             }
-            candidates.push(r);
+            pushCandidateId(r.id);
           }
           if (!queried.next_cursor || queried.rows.length === 0) break;
           cursor = queried.next_cursor;
@@ -518,12 +513,12 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       used_external: boolean;
     }> = [];
 
-    for (const candidate of candidates) {
-      // CR #5066709917: Reload the latest record right before preparing/transmitting so any concurrent
+    for (const candidateId of candidateIds) {
+      // CR #5066709917: Fetch the latest record once right before preparing/transmitting so any concurrent
       // Patient/Classified toggle aborts external AI transmission immediately.
       let rec: RecordView;
       try {
-        rec = await deps.records.getRecord(candidate.id);
+        rec = await deps.records.getRecord(candidateId);
       } catch {
         continue;
       }

@@ -62,10 +62,13 @@ export function AiProviderCard() {
     setLoading(true)
     setLoadError(null)
     try {
-      const [listRes, legacyCfg] = await Promise.all([
-        fetchAiProvidersList().catch(() => null),
-        fetchAiProviderSettings().catch(() => null),
+      const [listOutcome, legacyOutcome] = await Promise.allSettled([
+        fetchAiProvidersList(),
+        fetchAiProviderSettings(),
       ])
+      const listRes = listOutcome.status === 'fulfilled' ? listOutcome.value : null
+      const legacyCfg = legacyOutcome.status === 'fulfilled' ? legacyOutcome.value : null
+
       if (listRes && Array.isArray(listRes.providers)) {
         setMultiSupported(true)
         applyProvidersList(listRes)
@@ -86,7 +89,13 @@ export function AiProviderCard() {
         setShowAddForm(true)
         return
       }
-      setShowAddForm(true)
+      const err =
+        listOutcome.status === 'rejected'
+          ? listOutcome.reason
+          : legacyOutcome.status === 'rejected'
+            ? legacyOutcome.reason
+            : new Error('Could not load AI provider settings.')
+      setLoadError(err instanceof Error ? err.message : 'Could not load AI provider settings.')
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Could not load AI provider settings.')
     } finally {

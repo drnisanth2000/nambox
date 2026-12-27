@@ -2014,6 +2014,7 @@ export function Inbox({
       window.removeEventListener('mouseup', cleanupDrag)
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', cleanupDrag)
+      window.removeEventListener('pointercancel', cleanupDrag)
       try {
         window.localStorage?.setItem(RIGHT_PANEL_WIDTH_KEY, String(panelWidthRef.current))
       } catch {
@@ -2028,6 +2029,7 @@ export function Inbox({
     window.addEventListener('mouseup', cleanupDrag)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', cleanupDrag)
+    window.addEventListener('pointercancel', cleanupDrag)
   }
 
   // CR #40 + Qodo #20: Strict single-workspace match for Apply to N similar.
@@ -2156,13 +2158,22 @@ export function Inbox({
     setRunningProposals(true)
     setSyncError(null)
     try {
+      const isAlreadyScored = (rec: RecordView) => {
+        const f = rec.current.fields ?? {}
+        return Boolean(f.ai_suggestion && f.ml_suggestion && f.rule_suggestion)
+      }
       const visibleMailIds: string[] = []
-      if (current && !isCaptureRecord(current) && !isMailPatientClassified(current, patientOverrides)) {
+      if (
+        current
+        && !isCaptureRecord(current)
+        && !isMailPatientClassified(current, patientOverrides)
+        && !isAlreadyScored(current)
+      ) {
         visibleMailIds.push(current.id)
       }
       for (const m of pageItems) {
         if (visibleMailIds.length >= 10) break
-        if (isCaptureRecord(m) || isMailPatientClassified(m, patientOverrides)) continue
+        if (isCaptureRecord(m) || isMailPatientClassified(m, patientOverrides) || isAlreadyScored(m)) continue
         if (!visibleMailIds.includes(m.id)) visibleMailIds.push(m.id)
       }
       const res = await runProposalsNow(

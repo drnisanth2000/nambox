@@ -179,6 +179,10 @@ export function Sidebar({
   const tagOptions = activeTag && !DEFAULT_SIDEBAR_TAGS.some((t) => t.toLowerCase() === activeTag.toLowerCase())
     ? [activeTag, ...DEFAULT_SIDEBAR_TAGS]
     : DEFAULT_SIDEBAR_TAGS
+  const matchedTagOption = activeTag
+    ? tagOptions.find((t) => t.toLowerCase() === activeTag.toLowerCase())
+    : null
+  const selectedTagValue = matchedTagOption ?? (activeTag ?? '')
 
   function handleWorkspaceChange(nextKey: string) {
     if (!nextKey) {
@@ -310,6 +314,9 @@ export function Sidebar({
                 onChange={(e) => handleLabelChange(e.target.value)}
               >
                 <option value="">Any</option>
+                {activeLabel && !labels.includes(activeLabel) ? (
+                  <option value={activeLabel}>{activeLabel}</option>
+                ) : null}
                 {labels.length > 0 ? (
                   labels.map((lbl) => (
                     <option key={lbl} value={lbl}>
@@ -342,7 +349,7 @@ export function Sidebar({
                 aria-label="Filter by tags"
                 data-testid="sidebar-tag-select"
                 className={css.filterSelect}
-                value={activeTag ?? ''}
+                value={selectedTagValue}
                 onChange={(e) => handleTagChange(e.target.value)}
               >
                 <option value="">Any</option>

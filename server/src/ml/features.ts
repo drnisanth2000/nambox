@@ -19,6 +19,7 @@ export interface StructuralFeatures {
   has_pdf: boolean;
   dept: string;
   subject_shape: SubjectShape;
+  recipient_profile_id?: string;
 }
 
 export interface FeatureExtractionInput {
@@ -27,6 +28,7 @@ export interface FeatureExtractionInput {
   hasPdf?: boolean | null;
   dept?: string | null;
   phi?: boolean;
+  recipientProfileId?: string | null;
 }
 
 export const PHI_CLINICAL_DOMAIN = 'phi_clinical_domain' as const;
@@ -36,6 +38,7 @@ export const ALLOWED_FEATURE_KEYS = new Set<string>([
   'has_pdf',
   'dept',
   'subject_shape',
+  'recipient_profile_id',
 ]);
 
 export const ALLOWED_SUBJECT_SHAPE_KEYS = new Set<string>([
@@ -57,6 +60,7 @@ export const ALLOWED_TOKEN_PREFIXES = new Set<string>([
   'fwd',
   'cur',
   'invshape',
+  'rcpt',
 ]);
 
 /** Generic public email providers allowed without specialty bucketing. */
@@ -190,14 +194,26 @@ export function sanitizeDept(dept: string | null | undefined): string {
   return ALLOWED_DEPTS.has(normalized) ? normalized : 'other';
 }
 
+const RCPT_ID_RE = /^[a-z0-9_-]{1,32}$/;
+
+/** Sanitizes an optional recipient profile ID to a safe lowercase slug (never raw email/name). */
+export function sanitizeRecipientProfileId(id: string | null | undefined): string | undefined {
+  if (typeof id !== 'string') return undefined;
+  const normalized = id.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return RCPT_ID_RE.test(normalized) ? normalized : 'other';
+}
+
 /** Builds strictly allowlisted structural features from mail metadata. */
 export function extractStructuralFeatures(input: FeatureExtractionInput): StructuralFeatures {
   const isPhi = input.phi === true;
+  const rcptId = sanitizeRecipientProfileId(input.recipientProfileId);
   return {
     sender_domain: extractSenderDomain(input.sender, isPhi),
     has_pdf: Boolean(input.hasPdf),
     dept: sanitizeDept(input.dept),
     subject_shape: extractSubjectShape(input.subject),
+    ...(rcptId !== undefined ? { recipient_profile_id: rcptId } : {}),
   };
 }
 
@@ -220,6 +236,11 @@ export function assertAllowlistedFeatures(features: unknown): asserts features i
   }
   if (typeof obj.dept !== 'string' || !ALLOWED_DEPTS.has(obj.dept)) {
     throw new TypeError('dept must be an allowlisted department slug');
+  }
+  if (obj.recipient_profile_id !== undefined) {
+    if (typeof obj.recipient_profile_id !== 'string' || !RCPT_ID_RE.test(obj.recipient_profile_id)) {
+      throw new TypeError('recipient_profile_id must be a safe lowercase slug');
+    }
   }
   if (obj.subject_shape === null || typeof obj.subject_shape !== 'object' || Array.isArray(obj.subject_shape)) {
     throw new TypeError('subject_shape must be a plain object');
@@ -245,7 +266,7 @@ export function assertAllowlistedFeatures(features: unknown): asserts features i
 export function toFeatureTokens(features: StructuralFeatures): string[] {
   assertAllowlistedFeatures(features);
   const s = features.subject_shape;
-  return [
+  const tokens = [
     `domain:${features.sender_domain.toLowerCase()}`,
     `pdf:${features.has_pdf ? '1' : '0'}`,
     `dept:${features.dept.toLowerCase()}`,
@@ -256,6 +277,10 @@ export function toFeatureTokens(features: StructuralFeatures): string[] {
     `cur:${s.has_currency ? '1' : '0'}`,
     `invshape:${s.has_invoice_token_shape ? '1' : '0'}`,
   ];
+  if (features.recipient_profile_id) {
+    tokens.push(`rcpt:${features.recipient_profile_id.toLowerCase()}`);
+  }
+  return tokens;
 }
 
 /** Checks that a persisted vocabulary token matches the strict structural-only grammar. */
@@ -277,6 +302,9 @@ export function isValidStructuralToken(token: string): boolean {
   }
   if (prefix === 'dept') {
     return DEPT_RE.test(value) && ALLOWED_DEPTS.has(value);
+  }
+  if (prefix === 'rcpt') {
+    return RCPT_ID_RE.test(value);
   }
   if (prefix === 'len') {
     return value === 'empty' || value === 'short' || value === 'medium' || value === 'long';

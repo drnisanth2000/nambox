@@ -10,12 +10,17 @@ import { changeRecord, createRecord, type Actor } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 import {
   TAXONOMY_CONFIG_SECRET_KEY,
+  matchRecipientProfile,
+  validateRecipientProfiles,
+  type MatchedRecipientProfile,
+  type RecipientProfile,
   type SecretStoreLike,
   type TaxonomyConfig,
   type TaxonomyItem,
 } from './SettingsConfigService.js';
 
-export type { TaxonomyConfig, TaxonomyItem };
+export { matchRecipientProfile, validateRecipientProfiles };
+export type { MatchedRecipientProfile, RecipientProfile, TaxonomyConfig, TaxonomyItem };
 
 export const TAXONOMY_CONFIG_KIND = 'taxonomy_config' as const;
 export type TaxonomyGroup = 'workspaces' | 'nb_labels' | 'tags';
@@ -243,6 +248,35 @@ function normalizeTaxonomyConfig(raw: unknown, existing?: TaxonomyConfig): Taxon
   }
   const obj = raw as Record<string, unknown>;
   const fallback = existing ?? cloneDefaultTaxonomy();
+  const nb_labels = obj.nb_labels === undefined
+    ? fallback.nb_labels.map(cloneItem)
+    : normalizeTaxonomyList(obj.nb_labels, 'nb_labels', existing?.nb_labels);
+
+  const recipient_profiles = obj.recipient_profiles === undefined
+    ? existing?.recipient_profiles?.map((p) => ({ ...p, email_addresses: [...p.email_addresses] }))
+    : validateRecipientProfiles(obj.recipient_profiles);
+
+  if (recipient_profiles) {
+    const existingNames = new Set(nb_labels.map((l) => l.name.toLowerCase()));
+    const existingIds = new Set(nb_labels.map((l) => l.id.toLowerCase()));
+    for (const profile of recipient_profiles) {
+      if (profile.archived) continue;
+      const labelName = profile.display_label.slice(0, 50).trim();
+      if (!labelName || existingNames.has(labelName.toLowerCase())) continue;
+      if (nb_labels.length >= MAX_TAXONOMY_ITEMS) {
+        throw new ApiError(422, 'invalid_params', `At most ${MAX_TAXONOMY_ITEMS} items are allowed in nb_labels`);
+      }
+      existingNames.add(labelName.toLowerCase());
+      const finalId = makeUniqueSlugId('lbl-rcpt', profile.ai_alias, existingIds, nb_labels.length + 1);
+      nb_labels.push({
+        id: finalId,
+        name: labelName,
+        color: '#E0F2FE',
+        archived: false,
+      });
+    }
+  }
+
   return {
     workspaces: obj.workspaces === undefined
       ? fallback.workspaces.map(cloneItem)
@@ -250,9 +284,8 @@ function normalizeTaxonomyConfig(raw: unknown, existing?: TaxonomyConfig): Taxon
     tags: obj.tags === undefined
       ? fallback.tags.map(cloneItem)
       : normalizeTaxonomyList(obj.tags, 'tags', existing?.tags),
-    nb_labels: obj.nb_labels === undefined
-      ? fallback.nb_labels.map(cloneItem)
-      : normalizeTaxonomyList(obj.nb_labels, 'nb_labels', existing?.nb_labels),
+    nb_labels,
+    ...(recipient_profiles !== undefined ? { recipient_profiles } : {}),
   };
 }
 
@@ -266,11 +299,27 @@ function serializeTaxonomyItems(items: readonly TaxonomyItem[]): Json[] {
   }));
 }
 
+function serializeRecipientProfiles(profiles: readonly RecipientProfile[]): Json[] {
+  return profiles.map((p) => ({
+    id: p.id,
+    email_addresses: [...p.email_addresses],
+    display_label: p.display_label,
+    ai_alias: p.ai_alias,
+    ai_role: p.ai_role,
+    ...(p.default_workspace !== undefined ? { default_workspace: p.default_workspace } : {}),
+    ...(p.filing_subfolder !== undefined ? { filing_subfolder: p.filing_subfolder } : {}),
+    ...(p.archived ? { archived: true } : {}),
+  }));
+}
+
 function toRecordFields(config: TaxonomyConfig): Record<string, Json> {
   return {
     workspaces: serializeTaxonomyItems(config.workspaces),
     tags: serializeTaxonomyItems(config.tags),
     nb_labels: serializeTaxonomyItems(config.nb_labels),
+    ...(config.recipient_profiles !== undefined
+      ? { recipient_profiles: serializeRecipientProfiles(config.recipient_profiles) }
+      : {}),
   };
 }
 
@@ -571,6 +620,9 @@ export class TaxonomyService {
         workspaces: nextWorkspaces,
         tags: current.tags.map(cloneItem),
         nb_labels: current.nb_labels.map(cloneItem),
+        ...(current.recipient_profiles !== undefined
+          ? { recipient_profiles: current.recipient_profiles.map((p) => ({ ...p, email_addresses: [...p.email_addresses] })) }
+          : {}),
       };
 
       if (existingRow) {
@@ -667,6 +719,9 @@ export class TaxonomyService {
           workspaces: group === 'workspaces' ? updatedList : current.workspaces.map(cloneItem),
           tags: group === 'tags' ? updatedList : current.tags.map(cloneItem),
           nb_labels: group === 'nb_labels' ? updatedList : current.nb_labels.map(cloneItem),
+          ...(current.recipient_profiles !== undefined
+            ? { recipient_profiles: current.recipient_profiles.map((p) => ({ ...p, email_addresses: [...p.email_addresses] })) }
+            : {}),
         };
         if (existingRow) {
           await changeRecord(tx, this.tenantId, {
@@ -723,6 +778,9 @@ export class TaxonomyService {
         workspaces: group === 'workspaces' ? [...current.workspaces.map(cloneItem), newItem] : current.workspaces.map(cloneItem),
         tags: group === 'tags' ? [...current.tags.map(cloneItem), newItem] : current.tags.map(cloneItem),
         nb_labels: group === 'nb_labels' ? [...current.nb_labels.map(cloneItem), newItem] : current.nb_labels.map(cloneItem),
+        ...(current.recipient_profiles !== undefined
+          ? { recipient_profiles: current.recipient_profiles.map((p) => ({ ...p, email_addresses: [...p.email_addresses] })) }
+          : {}),
       };
 
       if (existingRow) {

@@ -379,5 +379,22 @@ describe('GB4 atomic Postgres fields_enc/body_enc persistence & restart survival
     expect(view.isPatientClassified).toBe(true);
     expect(view.ownerVisible.subject).toBe('Synthetic mail 901');
     expect(view.ownerVisible.body).toBe('Body of synthetic mail 901.');
+
+    // R3-06: Prior plaintext versions must be erased immediately when classified
+    const priorVersions = await withTenant(appSql, TENANT_ID, async (tx) => tx<{
+      body: string;
+      erased_at: Date | null;
+    }[]>`
+      SELECT v.body, v.erased_at
+        FROM record_versions v
+        JOIN records r ON r.id = v.record_id AND r.tenant_id = v.tenant_id
+       WHERE v.record_id = ${row!.id}::uuid
+         AND v.id <> r.current_version_id
+    `);
+    expect(priorVersions.length).toBeGreaterThanOrEqual(1);
+    for (const pv of priorVersions) {
+      expect(pv.erased_at).not.toBeNull();
+      expect(pv.body).toBe('');
+    }
   });
 });

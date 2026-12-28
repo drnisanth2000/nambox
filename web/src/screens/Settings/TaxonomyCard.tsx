@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import {
   fetchTaxonomySettings,
   saveTaxonomySettings,
+  type RecipientProfile,
   type TaxonomyConfig,
   type TaxonomyItem,
 } from '../../api/settings'
@@ -10,7 +11,7 @@ import { useNotifyWrite } from '../../app/ApiContext'
 import { TagChipInput } from '../../components/TagChipInput/TagChipInput'
 import css from './Settings.module.css'
 
-type TaxonomyGroup = keyof TaxonomyConfig
+type TaxonomyGroup = 'workspaces' | 'tags' | 'nb_labels'
 
 const PASTEL_SWATCHES = ['#E8F0FE', '#DFF3E9', '#FDEFD0', '#FAE7E7', '#EDE6FB', '#E2F2F8'] as const
 
@@ -38,6 +39,7 @@ const DEFAULT_CONFIG: TaxonomyConfig = {
     { id: 'lbl-waiting', name: 'Waiting on', color: '#FDEFD0', archived: false },
     { id: 'lbl-filed', name: 'Filed', color: '#DFF3E9', archived: false },
   ],
+  recipient_profiles: [],
 }
 
 export function TaxonomyCard() {
@@ -49,6 +51,7 @@ export function TaxonomyCard() {
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [mergeTarget, setMergeTarget] = useState<Record<string, string>>({})
+  const [rawAddressDrafts, setRawAddressDrafts] = useState<Record<string, string>>({})
 
   useEffect(() => {
     let active = true
@@ -57,6 +60,7 @@ export function TaxonomyCard() {
       .then((loaded) => {
         if (active && loaded && Array.isArray(loaded.workspaces)) {
           setConfig(loaded)
+          setRawAddressDrafts({})
         }
       })
       .catch((err) => {
@@ -114,14 +118,31 @@ export function TaxonomyCard() {
     setNotice('Merged into target item. Click Save taxonomy to apply.')
   }
 
+  const parseEmailAddresses = (raw: string): string[] =>
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+
   const handleSave = async () => {
     if (loadError) return
     setBusy(true)
     setNotice(null)
     setError(null)
+    const normalizedProfiles = (config.recipient_profiles ?? []).map((p) => {
+      if (Object.prototype.hasOwnProperty.call(rawAddressDrafts, p.id)) {
+        return { ...p, email_addresses: parseEmailAddresses(rawAddressDrafts[p.id] ?? '') }
+      }
+      return p
+    })
+    const payload: TaxonomyConfig = {
+      ...config,
+      recipient_profiles: normalizedProfiles,
+    }
     try {
-      const saved = await saveTaxonomySettings(config)
+      const saved = await saveTaxonomySettings(payload)
       setConfig(saved)
+      setRawAddressDrafts({})
       notifyWrite()
       setNotice('Saved Workspaces, Labels & Tags.')
     } catch (e) {
@@ -258,6 +279,181 @@ export function TaxonomyCard() {
           </div>
         )
       })}
+
+      {/* R3-21 (D18): Recipient Profiles for multi-person / +alias routing & anonymous AI aliasing */}
+      <div style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid #DCE5F2' }} data-testid="recipient-profiles-section">
+        <div className={css.rowBetween} style={{ marginBottom: 6 }}>
+          <h3 style={{ margin: 0, fontSize: 13.5, fontWeight: 600 }}>Recipient Profiles</h3>
+          <button
+            type="button"
+            className={css.button}
+            data-testid="add-recipient-profile-btn"
+            onClick={() => {
+              const existing = config.recipient_profiles ?? []
+              const idx = existing.length + 1
+              const letter = String.fromCharCode(64 + ((idx - 1) % 26) + 1)
+              const nextProfile: RecipientProfile = {
+                id: `rp-${Date.now()}-${idx}`,
+                email_addresses: [],
+                display_label: '',
+                ai_alias: `MEMBER_${letter}`,
+                ai_role: '',
+                default_workspace: '',
+                filing_subfolder: '',
+              }
+              setConfig((prev) => ({
+                ...prev,
+                recipient_profiles: [...(prev.recipient_profiles ?? []), nextProfile],
+              }))
+              setNotice(null)
+              setError(null)
+            }}
+          >
+            + Add Recipient Profile
+          </button>
+        </div>
+        <p className={css.meta} style={{ margin: '0 0 10px', fontSize: 12 }}>
+          Map incoming recipient email addresses or +aliases to an automatic NB Label, anonymous AI alias (e.g. MEMBER_A), and optional default workspace or filing subfolder.
+        </p>
+
+        {(config.recipient_profiles ?? []).length === 0 ? (
+          <p className={css.meta} style={{ fontSize: 12 }}>No recipient profiles configured yet.</p>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {(config.recipient_profiles ?? []).map((profile, idx) => {
+              const updateProfile = (patch: Partial<RecipientProfile>) => {
+                setConfig((prev) => ({
+                  ...prev,
+                  recipient_profiles: (prev.recipient_profiles ?? []).map((p) =>
+                    p.id === profile.id ? { ...p, ...patch } : p,
+                  ),
+                }))
+                setNotice(null)
+                setError(null)
+              }
+              const addrDraftValue = Object.prototype.hasOwnProperty.call(rawAddressDrafts, profile.id)
+                ? rawAddressDrafts[profile.id]!
+                : (profile.email_addresses ?? []).join(', ')
+              return (
+                <div
+                  key={profile.id}
+                  data-testid={`recipient-profile-row-${idx}`}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+                    gap: 8,
+                    padding: 10,
+                    borderRadius: 10,
+                    border: '1px solid #DCE5F2',
+                    background: '#FAFBFD',
+                  }}
+                >
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
+                    <span>Email addresses / +aliases</span>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Profile ${idx + 1} email addresses`}
+                      placeholder="e.g. member+school@example.test"
+                      value={addrDraftValue}
+                      onChange={(e) => {
+                        setRawAddressDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))
+                        setNotice(null)
+                        setError(null)
+                      }}
+                      onBlur={(e) => {
+                        const parsed = parseEmailAddresses(e.target.value)
+                        updateProfile({ email_addresses: parsed })
+                        setRawAddressDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[profile.id]
+                          return next
+                        })
+                      }}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
+                    <span>Display label (auto-NB Label)</span>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Profile ${idx + 1} display label`}
+                      placeholder="e.g. Alex"
+                      value={profile.display_label}
+                      onChange={(e) => updateProfile({ display_label: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
+                    <span>Anonymous AI alias</span>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Profile ${idx + 1} anonymous AI alias`}
+                      placeholder="e.g. MEMBER_A"
+                      value={profile.ai_alias}
+                      onChange={(e) => updateProfile({ ai_alias: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
+                    <span>Generic AI role</span>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Profile ${idx + 1} generic AI role`}
+                      placeholder="e.g. Family student"
+                      value={profile.ai_role}
+                      onChange={(e) => updateProfile({ ai_role: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
+                    <span>Default workspace (optional)</span>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Profile ${idx + 1} default workspace`}
+                      placeholder="e.g. Education"
+                      value={profile.default_workspace ?? ''}
+                      onChange={(e) => updateProfile({ default_workspace: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
+                    <span>Filing subfolder (optional)</span>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label={`Profile ${idx + 1} filing subfolder`}
+                      placeholder="e.g. Education/MemberA"
+                      value={profile.filing_subfolder ?? ''}
+                      onChange={(e) => updateProfile({ filing_subfolder: e.target.value })}
+                    />
+                  </label>
+                  <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className={css.ghostButton}
+                      data-testid={`remove-recipient-profile-${idx}`}
+                      onClick={() => {
+                        setConfig((prev) => ({
+                          ...prev,
+                          recipient_profiles: (prev.recipient_profiles ?? []).filter((p) => p.id !== profile.id),
+                        }))
+                        setRawAddressDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[profile.id]
+                          return next
+                        })
+                        setNotice(null)
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
 
       <div style={{ marginTop: 14 }}>
         <button

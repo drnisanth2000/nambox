@@ -542,5 +542,96 @@ describe('Settings', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('R3-21 (Critical #2 & Minor #12): loads server email_addresses, preserves trailing comma while typing, saves email_addresses, and removes Recipient Profiles', async () => {
+    let savedPayload: { recipient_profiles?: Array<Record<string, unknown>> } | null = null
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/settings/taxonomy' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            workspaces: [{ id: 'ws-education', name: 'Education', color: '#EDE6FB', archived: false }],
+            tags: [{ id: 'tag-invoices', name: 'Invoices', color: '#FDEFD0', archived: false }],
+            nb_labels: [{ id: 'lbl-needs-reply', name: 'Needs reply', color: '#E8F0FE', archived: false }],
+            recipient_profiles: [
+              {
+                id: 'rp-existing',
+                email_addresses: ['existing+school@example.test'],
+                display_label: 'Existing',
+                ai_alias: 'MEMBER_Z',
+                ai_role: 'Student',
+                default_workspace: 'Education',
+                filing_subfolder: 'Education/Existing',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url === '/api/v1/settings/taxonomy' && method === 'POST') {
+        savedPayload = JSON.parse(String(init?.body ?? '{}')) as { recipient_profiles?: Array<Record<string, unknown>> }
+        return new Response(JSON.stringify(savedPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      await renderSettings()
+      const section = await screen.findByTestId('recipient-profiles-section')
+      // Existing server-shaped email_addresses profile renders cleanly
+      expect((await within(section).findByLabelText('Profile 1 email addresses') as HTMLInputElement).value).toBe('existing+school@example.test')
+
+      fireEvent.click(within(section).getByTestId('add-recipient-profile-btn'))
+
+      const addrInput = within(section).getByLabelText('Profile 2 email addresses') as HTMLInputElement
+      // Minor #12: typing a trailing comma must NOT strip the comma mid-typing
+      fireEvent.change(addrInput, { target: { value: 'member+school@example.test,' } })
+      expect(addrInput.value).toBe('member+school@example.test,')
+
+      fireEvent.change(addrInput, { target: { value: 'member+school@example.test, member@example.test' } })
+      fireEvent.blur(addrInput)
+      expect(addrInput.value).toBe('member+school@example.test, member@example.test')
+
+      fireEvent.change(within(section).getByLabelText('Profile 2 display label'), {
+        target: { value: 'Alex' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 2 anonymous AI alias'), {
+        target: { value: 'MEMBER_A' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 2 generic AI role'), {
+        target: { value: 'Family student' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 2 default workspace'), {
+        target: { value: 'Education' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 2 filing subfolder'), {
+        target: { value: 'Education/MemberA' },
+      })
+
+      fireEvent.click(screen.getByTestId('save-taxonomy-btn'))
+
+      await waitFor(() => {
+        expect(savedPayload).not.toBeNull()
+      })
+      expect(savedPayload!.recipient_profiles).toHaveLength(2)
+      expect(savedPayload!.recipient_profiles![1]).toMatchObject({
+        email_addresses: ['member+school@example.test', 'member@example.test'],
+        display_label: 'Alex',
+        ai_alias: 'MEMBER_A',
+        ai_role: 'Family student',
+        default_workspace: 'Education',
+        filing_subfolder: 'Education/MemberA',
+      })
+
+      // Remove newly added profile cleanly
+      fireEvent.click(within(section).getByTestId('remove-recipient-profile-1'))
+      expect(within(section).queryByTestId('recipient-profile-row-1')).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 

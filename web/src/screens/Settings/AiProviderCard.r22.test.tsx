@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 // R22 & R26 UI tests for multi-provider management (up to 5 saved providers + paraphraser slot) in AiProviderCard.
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AiProviderCard } from './AiProviderCard'
 
 describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
   afterEach(() => {
+    cleanup()
     vi.restoreAllMocks()
   })
 
@@ -143,5 +144,84 @@ describe('AiProviderCard (R22 multi-provider + R26 paraphraser slot)', () => {
     expect(await screen.findByRole('alert')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
     expect(screen.queryByText(/Saved providers \(0 \/ 5\)/)).toBeNull()
+  })
+
+  it('R3-09 & R3-10: sets Decision Model slot and toggles Local-Only AI for Patient mail', async () => {
+    let patientLocalOnly = false
+    let providers = [
+      {
+        id: 'prov-1',
+        nickname: 'OpenRouter Mini',
+        preset: 'openrouter',
+        base_url: 'https://openrouter.ai/api/v1',
+        model: 'openai/gpt-4o-mini',
+        has_api_key: true,
+        is_active: true,
+        is_paraphraser: false,
+        is_decision: false,
+      },
+    ]
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+
+      if (url === '/api/v1/settings/ai-providers' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            providers,
+            active_id: 'prov-1',
+            paraphraser_provider_id: null,
+            decision_provider_id: providers.find((p) => p.is_decision)?.id ?? null,
+            patient_local_only: patientLocalOnly,
+            max_providers: 5,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      if (url === '/api/v1/settings/ai-providers/prov-1/decision' && method === 'POST') {
+        providers = providers.map((p) => ({ ...p, is_decision: p.id === 'prov-1' }))
+        return new Response(
+          JSON.stringify({
+            providers,
+            active_id: 'prov-1',
+            paraphraser_provider_id: null,
+            decision_provider_id: 'prov-1',
+            patient_local_only: patientLocalOnly,
+            max_providers: 5,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      if (url === '/api/v1/settings/ai-providers/patient-policy' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { patient_local_only?: boolean }
+        patientLocalOnly = Boolean(body.patient_local_only)
+        return new Response(
+          JSON.stringify({ patient_local_only: patientLocalOnly }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      return new Response('{}', { status: 200 })
+    })
+
+    render(<AiProviderCard />)
+
+    const decisionBtn = await screen.findByTestId('set-decision-provider-prov-1')
+    fireEvent.click(decisionBtn)
+    await waitFor(() => {
+      expect(screen.getByTestId('decision-badge-prov-1')).toBeTruthy()
+      expect(screen.getByText('Decision model updated.')).toBeTruthy()
+    })
+
+    const policyToggle = screen.getByTestId('patient-local-only-toggle') as HTMLInputElement
+    expect(policyToggle.checked).toBe(false)
+    fireEvent.click(policyToggle)
+    await waitFor(() => {
+      expect(policyToggle.checked).toBe(true)
+      expect(screen.getByText('Local-Only AI for Patient mail enabled.')).toBeTruthy()
+    })
   })
 })

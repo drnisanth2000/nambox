@@ -233,5 +233,18 @@ describe('AI budgets (C8)', () => {
     const drained = await service.drainPausedCalls(async () => {});
     expect(drained.ran).toHaveLength(1);
     expect(await service.listQueuedCalls()).toHaveLength(0);
+
+    // R3-11: queueOnPause: false returns budget_paused without bloating queued_calls
+    await service.changeBudgetLimit('ordinary', 30, 'lim-low-noqueue');
+    const noQueue = await service.trySpend({
+      budget: 'ordinary',
+      costUsd: 1,
+      mailId: 'mail-no-queue',
+      model: 'openai/gpt-4o-mini',
+      queueOnPause: false,
+    });
+    expect(noQueue).toMatchObject({ allowed: false, paused: true, reason: 'budget_paused' });
+    expect(noQueue.queuedCallId).toBeUndefined();
+    expect(await service.listQueuedCalls()).toHaveLength(0);
   });
 });

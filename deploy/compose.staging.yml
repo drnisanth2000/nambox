@@ -48,6 +48,7 @@ services:
       NAMBOX_RP_ID: ${STAGING_NAMBOX_RP_ID:-staging.nambox.example.test}
       NAMBOX_EXPECTED_ORIGIN: ${STAGING_NAMBOX_EXPECTED_ORIGIN:-https://staging.nambox.example.test}
       NAMBOX_BOOTSTRAP_TOKEN: ${STAGING_NAMBOX_BOOTSTRAP_TOKEN:-}
+      PRESIDIO_URL: http://presidio_staging:3000
     healthcheck:
       test:
         [
@@ -65,6 +66,18 @@ services:
       resources:
         limits:
           memory: 384M
+
+  presidio_staging:
+    build:
+      context: ../presidio
+    restart: unless-stopped
+    networks:
+      - nambox_staging_db
+    mem_limit: 512m
+    deploy:
+      resources:
+        limits:
+          memory: 512M
 
   cloudflared_staging:
     image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.11.1}

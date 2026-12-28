@@ -197,7 +197,7 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     expect(((await delRes.json()) as { providers: unknown[] }).providers).toHaveLength(4);
   });
 
-  it('R25 Layer 2: hard-blocks PHI / Patient-Classified records (403) with ZERO external fetch calls', async () => {
+  it('R25 / R3-09 Layer 2: fails closed (503) on Patient/Classified mail without Presidio with ZERO external fetch calls', async () => {
     const secrets = makeMemorySecrets();
     const fetchMock = vi.fn<typeof fetch>();
     const dnsLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
@@ -223,14 +223,14 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     });
 
     const revRes = await postJson(app, '/ai/revise', { record_id: 'rec-phi-1', instruction: 'Mark urgent' });
-    expect(revRes.status).toBe(403);
-    expect(((await revRes.json()) as { code: string }).code).toBe('phi_local_only');
+    expect(revRes.status).toBe(503);
+    expect(((await revRes.json()) as { code: string }).code).toBe('presidio_unavailable');
 
     const sumRes = await postJson(app, '/ai/resummarize', { record_id: 'rec-phi-1', retention: 'summary' });
-    expect(sumRes.status).toBe(403);
+    expect(sumRes.status).toBe(503);
 
     const draftRes = await postJson(app, '/ai/redraft', { record_id: 'rec-phi-1' });
-    expect(draftRes.status).toBe(403);
+    expect(draftRes.status).toBe(503);
 
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -299,7 +299,7 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     };
     expect(revData.patch).toEqual({ priority: 'urgent', disposition: 'keep' });
     expect(revData.used_external).toBe(true);
-    expect(revData.redacted_prompt).toContain('[CUSTOM-01]');
+    expect(revData.redacted_prompt).toMatch(/\[NB_C_[0-9A-F]{4}\]/);
     expect(revData.redacted_prompt).not.toContain('Project Helios');
     expect(revData.redacted_prompt).not.toContain('billing@apex.example.test');
     expect(revData.redacted_prompt).not.toContain('9876543210');
@@ -486,7 +486,7 @@ describe('R22–R26 Live Intelligence, Multi-Provider AI & 2-Layer Privacy', () 
     const records = makeMemoryRecords([paddedPhi, boolHeld]);
     const app = createApiRouter({ tenantId: TENANT_ID, liveAi: { secrets, records } });
 
-    expect((await postJson(app, '/ai/revise', { record_id: 'rec-padded-phi', instruction: 'Keep' })).status).toBe(403);
+    expect((await postJson(app, '/ai/revise', { record_id: 'rec-padded-phi', instruction: 'Keep' })).status).toBe(503);
     expect((await postJson(app, '/ai/revise', { record_id: 'rec-bool-held', instruction: 'Keep' })).status).toBe(403);
 
     // Major #8: Token containing '%' deletes cleanly without URIError 500

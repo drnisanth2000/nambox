@@ -162,6 +162,7 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     coreMailFacet('closed_by_receipt_id', 'Closed By Receipt ID', 'text'),
     // R23/R24 3-engine proposals & redacted AI transparency payloads (JSON-serialized text)
     coreMailFacet('ai_suggestion', 'AI Suggestion', 'text'),
+    coreMailFacet('decision_suggestion', 'Decision Suggestion', 'text'),
     coreMailFacet('ml_suggestion', 'ML Suggestion', 'text'),
     coreMailFacet('rule_suggestion', 'Rule Suggestion', 'text'),
   ],

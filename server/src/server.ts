@@ -197,9 +197,10 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           console.warn('NamBox Decision Model disabled: NAMBOX_DECISION_MODEL must be an explicitly pinned safe model version');
         }
       }
+      const sharedClassifier = new StructuralClassifier();
       const smartRouter = new SmartRouter({
         rules: appOpts.rules as RulesService,
-        classifier: new StructuralClassifier(),
+        classifier: sharedClassifier,
         ...(env.NAMBOX_OPENROUTER_MODEL?.trim() ? { generativeModelId: env.NAMBOX_OPENROUTER_MODEL.trim() } : {}),
         ...(validatedDecisionModel ? { pinnedDecisionModelId: validatedDecisionModel } : {}),
         shadowMode: true,
@@ -224,7 +225,12 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       }
       appOpts.settingsConfig = settingsConfig;
       appOpts.taxonomy = new TaxonomyService({ sql, tenantId, secrets });
-      appOpts.liveAi = { secrets };
+      appOpts.liveAi = {
+        secrets,
+        classifier: sharedClassifier,
+        rules: appOpts.rules as RulesService,
+        shadowMode: true,
+      };
       appOpts.auth = new AuthService({
         sql,
         tenantId,

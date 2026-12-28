@@ -418,4 +418,41 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
       { id: 'ws-clinic', name: 'Medical' },
     ]);
   }, 30_000);
+
+  it('Qodo #1: preserves recipient_profiles across addTaxonomyItem (new + unarchive) and syncSetupWorkspaces', async () => {
+    const tenantId = uuidv7();
+    await createTenant(db.as('nambox_migrate'), tenantId, 'Synthetic Recipient Profile Preservation Tenant');
+    const appSql = db.as('nambox_app');
+    const taxonomyService = new TaxonomyService({ sql: appSql, tenantId });
+
+    const profile = {
+      id: 'rcpt-ops',
+      email_addresses: ['ops@clinic.example.test'],
+      display_label: 'Priya Nair',
+      ai_alias: 'PRIMARY_DESK',
+      ai_role: 'Shared administrative mailbox',
+      default_workspace: 'Clinic',
+    };
+    await taxonomyService.saveTaxonomyConfig({
+      workspaces: [{ id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false }],
+      tags: [{ id: 'tag-archived', name: 'OldTag', color: '#FDEFD0', archived: true }],
+      nb_labels: [{ id: 'lbl-filed', name: 'Filed', color: '#DFF3E9', archived: false }],
+      recipient_profiles: [profile],
+    });
+
+    // 1. addTaxonomyItem (new item)
+    const added = await taxonomyService.addTaxonomyItem('tags', 'FreshTag');
+    expect(added.taxonomy.recipient_profiles).toHaveLength(1);
+    expect(added.taxonomy.recipient_profiles![0]!.ai_alias).toBe('PRIMARY_DESK');
+
+    // 2. addTaxonomyItem (unarchive branch)
+    const unarchived = await taxonomyService.addTaxonomyItem('tags', 'OldTag');
+    expect(unarchived.taxonomy.recipient_profiles).toHaveLength(1);
+    expect(unarchived.taxonomy.recipient_profiles![0]!.ai_alias).toBe('PRIMARY_DESK');
+
+    // 3. syncSetupWorkspaces
+    const synced = await taxonomyService.syncSetupWorkspaces(['Clinic', 'NewSetupWorkspace']);
+    expect(synced.recipient_profiles).toHaveLength(1);
+    expect(synced.recipient_profiles![0]!.ai_alias).toBe('PRIMARY_DESK');
+  }, 30_000);
 });

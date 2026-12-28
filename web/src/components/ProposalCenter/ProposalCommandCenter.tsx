@@ -10,8 +10,16 @@
 //   4. Pinned White Footer (flex-shrink: 0, zero overlap): Learn rule preview + Zero AI calls on approval + Do this for all N | Approve | Approve & Next
 // Strictly zero AI calls in the approval/commit path. Zero Gmail "delete attachment" actions.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  normalizeDisposition,
+  normalizePriority,
+  normalizeRetention,
+  normalizeWinningEngine,
+  type QuickReplyIntent,
+} from '../../api/ai'
 import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
+import { addTaxonomyItem } from '../../api/settings'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import { formatLocalTime } from '../../ui/formatTime'
@@ -35,6 +43,7 @@ import {
   type PriorityLevel,
   type ProposalDraftState,
   type ProposalEngineKey,
+  type ProposedNewTaxonomy,
   type ReplySendMode,
   type RetentionMode,
   type SimilarMailRef,
@@ -52,11 +61,14 @@ export interface ProposalCommandCenterProps {
   similarMails?: SimilarMailRef[]
   engineProposals?: readonly EngineProposalOption[]
   isPatientClassified?: boolean
+  /** True when Settings → Local-Only AI for Patient mail is enabled. */
+  patientLocalOnly?: boolean
   /** True when the record is held or un-decrypted PHI — masks metadata and suppresses attachments/FilingPicker. */
   masked?: boolean
   trustedSender?: boolean
   customCodebookTerms?: readonly CustomCodebookRule[]
   onAddCustomCodebookTerm?: (term: string, token: string) => void | Promise<void>
+  onDeleteCustomCodebookTerm?: (idOrToken: string) => void | Promise<void>
   onTogglePatient?: (classified: boolean) => void | Promise<void>
   onIgnoreAndBin: (mail: RecordView) => void | Promise<void>
   onCommit: (mail: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) => void | Promise<void>
@@ -64,11 +76,22 @@ export interface ProposalCommandCenterProps {
   onSaveDraft?: (mail: RecordView, draft: ProposalDraftState) => void | Promise<void>
   onDeleteForever: (mail: RecordView) => void | Promise<void>
   /** Optional AI Instruction handler — strictly returns a revised draft only, never executes. */
-  onReviseDraftWithAi?: (mail: RecordView, draft: ProposalDraftState, instruction: string) => Promise<Partial<ProposalDraftState>>
+  onReviseDraftWithAi?: (
+    mail: RecordView,
+    draft: ProposalDraftState,
+    instruction: string,
+    opts?: { edited_prompt?: string; force?: boolean },
+  ) => Promise<Partial<ProposalDraftState> & Record<string, unknown>>
   /** Optional Re-summarize handler — strictly returns summary text only, never executes. */
   onResummarize?: (mail: RecordView, draft: ProposalDraftState) => Promise<string>
-  /** Optional Re-draft reply handler — strictly returns reply text only, never executes. */
-  onRedraft?: (mail: RecordView, draft: ProposalDraftState) => Promise<string>
+  /** Optional Re-draft reply handler — strictly returns reply text (or structured object) only, never executes. */
+  onRedraft?: (
+    mail: RecordView,
+    draft: ProposalDraftState,
+    opts?: { intent?: QuickReplyIntent; instruction?: string },
+  ) => Promise<string | { reply_text: string; decode_mismatch?: boolean; assistant_note?: string }>
+  /** Optional override for adding a proposed taxonomy item (defaults to addTaxonomyItem API). */
+  onAddTaxonomyItem?: (group: 'workspaces' | 'nb_labels' | 'tags', label: string) => Promise<unknown>
   failedStep?: PartialFailureStep | null
   onRetryFailedStep?: (step: PartialFailureStep) => void | Promise<void>
   /** Incrementing counter to trigger Approve via Cmd+Enter from Inbox keyboard handler. */
@@ -100,8 +123,16 @@ const ATTACHMENT_ACTIONS: Array<{ key: AttachmentAction; label: string; colorCla
 
 const DEFAULT_ENGINE_SLOTS: ReadonlyArray<{ engine: ProposalEngineKey; label: string }> = [
   { engine: 'ai', label: 'AI' },
+  { engine: 'decision', label: 'Decision' },
   { engine: 'ml', label: 'ML' },
   { engine: 'rules', label: 'Plain Code' },
+]
+
+const QUICK_REPLY_INTENTS: ReadonlyArray<{ key: QuickReplyIntent; label: string; fallbackText: (title: string) => string }> = [
+  { key: 'thanks', label: 'Thanks', fallbackText: () => 'Thank you for sending this over — received and noted.' },
+  { key: 'confirm', label: 'Confirm', fallbackText: (t) => `Confirmed — thank you for the update regarding "${t}".` },
+  { key: 'decline_politely', label: 'Decline politely', fallbackText: () => 'Thank you for reaching out. I will have to pass on this for now, and appreciate you thinking of me.' },
+  { key: 'ask_details', label: 'Ask details', fallbackText: (t) => `Thank you for your message regarding "${t}". Could you please share a few more details so I can review?` },
 ]
 
 const REPLY_SEND_MODES: ReadonlyArray<{ key: ReplySendMode; label: string }> = [
@@ -140,6 +171,30 @@ function resolveEngineProposals(
       disposition: null,
     }
   })
+}
+
+function detectWinningEngine(
+  mail: RecordView,
+  engines: readonly EngineProposalOption[],
+): ProposalEngineKey | null {
+  const fromOption = normalizeWinningEngine(engines.find((e) => e.winning_engine)?.winning_engine)
+  const fromField = normalizeWinningEngine(mail.current.fields.winning_engine)
+  const aiField = mail.current.fields.ai_suggestion as { winning_engine?: unknown } | undefined
+  const fromAiField = normalizeWinningEngine(aiField?.winning_engine)
+  const candidate = fromOption ?? fromField ?? fromAiField
+  if (candidate) {
+    const match = engines.find((e) => e.engine === candidate && e.status === 'ready')
+    if (match) return match.engine
+  }
+  return engines.find((e) => e.status === 'ready')?.engine ?? null
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string')
+}
+
+function hasUnknownBracketToken(text: string): boolean {
+  return /\[NB_[A-Z0-9_]+\]/.test(text)
 }
 
 function deriveFilingEntity(mail: RecordView): string {
@@ -321,10 +376,12 @@ export function ProposalCommandCenter({
   similarMails = [],
   engineProposals,
   isPatientClassified = false,
+  patientLocalOnly = false,
   masked = false,
   trustedSender = false,
   customCodebookTerms,
   onAddCustomCodebookTerm,
+  onDeleteCustomCodebookTerm,
   onTogglePatient,
   onIgnoreAndBin,
   onCommit,
@@ -334,6 +391,7 @@ export function ProposalCommandCenter({
   onReviseDraftWithAi,
   onResummarize,
   onRedraft,
+  onAddTaxonomyItem,
   failedStep = null,
   onRetryFailedStep,
   commitTrigger = 0,
@@ -347,13 +405,13 @@ export function ProposalCommandCenter({
   const isCapture = mail.kind === 'note' && mail.current.fields.record_kind === 'capture'
   const attachments = useMemo(() => (masked ? [] : extractAttachments(mail)), [mail, masked])
   const resolvedEngines = useMemo(() => resolveEngineProposals(engineProposals), [engineProposals])
+  const aiBlockedByPolicy = masked || (isPatientClassified && patientLocalOnly)
   const [draft, setDraft] = useState<ProposalDraftState>(
     () => initialDraftFor(mail, isPatientClassified, masked, sendAsAddresses),
   )
-  const [selectedEngine, setSelectedEngine] = useState<ProposalEngineKey | null>(() => {
-    const firstReady = resolveEngineProposals(engineProposals).find((e) => e.status === 'ready')
-    return firstReady?.engine ?? null
-  })
+  const [selectedEngine, setSelectedEngine] = useState<ProposalEngineKey | null>(() =>
+    detectWinningEngine(mail, resolveEngineProposals(engineProposals)),
+  )
   const [activeSubTab, setActiveSubTab] = useState<'proposal' | 'attachments'>('proposal')
   const [engineNotice, setEngineNotice] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -373,23 +431,146 @@ export function ProposalCommandCenter({
   const [revisingAi, setRevisingAi] = useState(false)
   const [resummarizing, setResummarizing] = useState(false)
   const [redrafting, setRedrafting] = useState(false)
+  const [quickReplyPrompt, setQuickReplyPrompt] = useState('')
+  const [decodeMismatch, setDecodeMismatch] = useState(false)
+  const [unsubscribeRecommended, setUnsubscribeRecommended] = useState(false)
+  const [extraProposedTaxonomy, setExtraProposedTaxonomy] = useState<ProposedNewTaxonomy | null>(null)
+  const [appliedProposedKeys, setAppliedProposedKeys] = useState<Set<string>>(() => new Set())
+  const [creatingTaxonomyKey, setCreatingTaxonomyKey] = useState<string | null>(null)
+  const [aiPlanSentenceOverride, setAiPlanSentenceOverride] = useState<string | null>(null)
   const aiInstructionRef = useRef<HTMLInputElement | null>(null)
   const prevMaskedRef = useRef(masked)
 
+  // R3-08: Track manually edited fields per mail.id so structured AI hydration NEVER overwrites owner edits.
+  const dirtyFieldsRef = useRef<Set<string>>(new Set())
+  const userSelectedEngineRef = useRef(false)
+  const lastHydratedSigRef = useRef<string>('')
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
   const lastEngineTagsRef = useRef<string[]>([])
   const lastHandledTrigger = useRef(commitTrigger)
   const activeMailIdRef = useRef(mail.id)
   activeMailIdRef.current = mail.id
 
+  function markDirty(field: string) {
+    dirtyFieldsRef.current.add(field)
+  }
+
+  const applyStructuredPatchToDraft = useCallback(
+    (
+      prev: ProposalDraftState,
+      rawPatch: Record<string, unknown>,
+      opts: { respectDirty: boolean },
+    ): ProposalDraftState => {
+      const canSet = (field: string) => !opts.respectDirty || !dirtyFieldsRef.current.has(field)
+      const next: ProposalDraftState = { ...prev }
+
+      const summaryVal = typeof rawPatch.summary === 'string'
+        ? rawPatch.summary
+        : typeof rawPatch.editableSummary === 'string'
+          ? rawPatch.editableSummary
+          : undefined
+      if (summaryVal !== undefined && summaryVal.trim() && canSet('editableSummary')) {
+        next.editableSummary = summaryVal
+      }
+
+      const normRet = normalizeRetention(rawPatch.retention)
+      if (normRet && canSet('retention')) {
+        next.retention = normRet
+      }
+
+      const normDisp = normalizeDisposition(rawPatch.disposition)
+      if (normDisp.disposition && canSet('disposition')) {
+        if (next.retention === 'ignore') {
+          preIgnoreDispositionRef.current = normDisp.disposition
+          next.disposition = 'bin'
+        } else {
+          next.disposition = normDisp.disposition
+        }
+      }
+
+      const normPriority = normalizePriority(rawPatch.priority)
+      if (normPriority && canSet('priority')) {
+        next.priority = normPriority
+      }
+
+      if (isStringArray(rawPatch.workspaces) && rawPatch.workspaces.length > 0 && canSet('workspaces')) {
+        next.workspaces = [...rawPatch.workspaces]
+      }
+
+      const emailLabelsVal = isStringArray(rawPatch.email_labels)
+        ? rawPatch.email_labels
+        : isStringArray(rawPatch.gmailLabels)
+          ? rawPatch.gmailLabels
+          : undefined
+      if (emailLabelsVal && emailLabelsVal.length > 0 && canSet('gmailLabels')) {
+        next.gmailLabels = Array.from(new Set(emailLabelsVal))
+      }
+
+      const nbLabelsVal = isStringArray(rawPatch.nb_labels)
+        ? rawPatch.nb_labels
+        : isStringArray(rawPatch.nbLabels)
+          ? rawPatch.nbLabels
+          : undefined
+      if (nbLabelsVal && nbLabelsVal.length > 0 && canSet('nbLabels')) {
+        next.nbLabels = Array.from(new Set(nbLabelsVal))
+      }
+
+      if (isStringArray(rawPatch.tags) && rawPatch.tags.length > 0 && canSet('tags')) {
+        const prevEngineTags = lastEngineTagsRef.current
+        const manualTags = prev.tags.filter((t) => !prevEngineTags.includes(t))
+        const addedByEngine = rawPatch.tags.filter((t) => !manualTags.includes(t))
+        lastEngineTagsRef.current = addedByEngine
+        next.tags = Array.from(new Set([...manualTags, ...addedByEngine]))
+      }
+
+      if (!isPatientClassified && !isCapture) {
+        const replyVal = typeof rawPatch.reply_draft === 'string'
+          ? rawPatch.reply_draft
+          : typeof rawPatch.replyText === 'string'
+            ? rawPatch.replyText
+            : undefined
+        const needsReply = rawPatch.needs_reply === true
+        if (replyVal !== undefined && replyVal.trim() && canSet('replyText')) {
+          next.replyText = replyVal
+          next.includeFollowUp = true
+          if (!next.followUps.includes('reply_all') && !next.followUps.includes('draft')) {
+            next.followUps = [...next.followUps, 'reply_all']
+          }
+        } else if (needsReply && canSet('replyText')) {
+          next.includeFollowUp = true
+          if (!next.followUps.includes('reply_all') && !next.followUps.includes('draft')) {
+            next.followUps = [...next.followUps, 'reply_all']
+          }
+        }
+
+        const rawSendMode = rawPatch.reply_send_mode ?? rawPatch.replySendMode
+        if (
+          (rawSendMode === 'save_draft' || rawSendMode === 'send' || rawSendMode === 'leave_it')
+          && canSet('replySendMode')
+        ) {
+          next.replySendMode = rawSendMode
+        }
+        // Major #8: Never allow replySendMode === 'send' when decode_mismatch is flagged.
+        if (rawPatch.decode_mismatch === true && next.replySendMode === 'send') {
+          next.replySendMode = 'save_draft'
+        }
+      }
+
+      return next
+    },
+    [isCapture, isPatientClassified],
+  )
+
   useEffect(() => {
     const nextDraft = initialDraftFor(mail, isPatientClassified, masked, sendAsAddresses)
+    dirtyFieldsRef.current = new Set()
+    userSelectedEngineRef.current = false
+    lastHydratedSigRef.current = ''
     setDraft(nextDraft)
     preIgnoreDispositionRef.current = nextDraft.disposition
     lastEngineTagsRef.current = []
     prevMaskedRef.current = masked
-    const firstReady = resolveEngineProposals(engineProposals).find((e) => e.status === 'ready')
-    setSelectedEngine(firstReady?.engine ?? null)
+    setSelectedEngine(detectWinningEngine(mail, resolveEngineProposals(engineProposals)))
     setActiveSubTab('proposal')
     setEngineNotice(null)
     setMenuOpen(false)
@@ -405,6 +586,13 @@ export function ProposalCommandCenter({
     setRevisingAi(false)
     setResummarizing(false)
     setRedrafting(false)
+    setQuickReplyPrompt('')
+    setDecodeMismatch(false)
+    setUnsubscribeRecommended(false)
+    setExtraProposedTaxonomy(null)
+    setAppliedProposedKeys(new Set())
+    setCreatingTaxonomyKey(null)
+    setAiPlanSentenceOverride(null)
   }, [mail.id])
 
   // CR #5067388395: Keep draft.replyFrom in sync when sendAsAddresses finishes loading asynchronously.
@@ -416,14 +604,102 @@ export function ProposalCommandCenter({
     })
   }, [sendAsAddresses])
 
-  // When fresh live engine proposals arrive (e.g. after "Run AI proposals"), highlight the first ready tab automatically.
+  // When fresh live engine proposals arrive (e.g. after "Run AI proposals") or winning_engine changes
+  // for the same mail, auto-select the winning engine tab AND hydrate its fields (respecting dirtyFieldsRef)
+  // unless the user manually switched tabs.
   useEffect(() => {
-    if (selectedEngine !== null) return
-    const firstReady = resolvedEngines.find((e) => e.status === 'ready')
-    if (firstReady) {
-      setSelectedEngine(firstReady.engine)
+    if (userSelectedEngineRef.current) return
+    const winner = detectWinningEngine(mail, resolvedEngines)
+    if (winner && winner !== selectedEngine) {
+      setSelectedEngine(winner)
+      const winnerOpt = resolvedEngines.find((e) => e.engine === winner && e.status === 'ready')
+      if (winnerOpt && !masked) {
+        const normDisp = normalizeDisposition(winnerOpt.disposition)
+        if (winnerOpt.decode_mismatch === true) {
+          setDecodeMismatch(true)
+        }
+        if (winnerOpt.unsubscribe_recommended === true || normDisp.unsubscribeRecommended) {
+          setUnsubscribeRecommended(true)
+        }
+        if (winnerOpt.plan_sentence) {
+          setAiPlanSentenceOverride(winnerOpt.plan_sentence)
+        }
+        setDraft((prev) =>
+          applyStructuredPatchToDraft(
+            prev,
+            {
+              ...winnerOpt,
+              workspaces: winnerOpt.workspaces,
+              tags: winnerOpt.tags,
+              disposition: winnerOpt.disposition ?? undefined,
+            } as unknown as Record<string, unknown>,
+            { respectDirty: true },
+          ),
+        )
+      }
     }
-  }, [resolvedEngines, selectedEngine])
+  }, [mail, masked, resolvedEngines, selectedEngine, applyStructuredPatchToDraft])
+
+  // R3-08: Hydrate structured AI proposal fields into Card 1/3/4 while strictly respecting dirtyFieldsRef.
+  useEffect(() => {
+    if (masked) return
+    const targetEngine = resolvedEngines.find((e) => e.engine === selectedEngine && e.status === 'ready')
+      ?? resolvedEngines.find((e) => e.status === 'ready')
+    if (!targetEngine) return
+    const normDisp = normalizeDisposition(targetEngine.disposition)
+    const hasStructured = Boolean(
+      targetEngine.summary
+      || targetEngine.retention
+      || targetEngine.priority
+      || (targetEngine.email_labels && targetEngine.email_labels.length > 0)
+      || (targetEngine.nb_labels && targetEngine.nb_labels.length > 0)
+      || targetEngine.needs_reply
+      || targetEngine.reply_draft
+      || targetEngine.reply_send_mode
+      || targetEngine.proposed_new_taxonomy
+      || targetEngine.decode_mismatch
+      || targetEngine.unsubscribe_recommended
+      || normDisp.unsubscribeRecommended
+      || targetEngine.plan_sentence,
+    )
+    if (!hasStructured) return
+    const sig = JSON.stringify({
+      id: mail.id,
+      engine: targetEngine.engine,
+      summary: targetEngine.summary,
+      retention: targetEngine.retention,
+      disposition: targetEngine.disposition,
+      priority: targetEngine.priority,
+      workspaces: targetEngine.workspaces,
+      email_labels: targetEngine.email_labels,
+      nb_labels: targetEngine.nb_labels,
+      tags: targetEngine.tags,
+      needs_reply: targetEngine.needs_reply,
+      reply_draft: targetEngine.reply_draft,
+      reply_send_mode: targetEngine.reply_send_mode,
+      decode_mismatch: targetEngine.decode_mismatch,
+      unsubscribe_recommended: targetEngine.unsubscribe_recommended,
+      plan_sentence: targetEngine.plan_sentence,
+    })
+    if (lastHydratedSigRef.current === sig) return
+    lastHydratedSigRef.current = sig
+    if (targetEngine.decode_mismatch === true) {
+      setDecodeMismatch(true)
+    }
+    if (targetEngine.unsubscribe_recommended === true || normDisp.unsubscribeRecommended) {
+      setUnsubscribeRecommended(true)
+    }
+    if (targetEngine.plan_sentence) {
+      setAiPlanSentenceOverride(targetEngine.plan_sentence)
+    }
+    setDraft((prev) =>
+      applyStructuredPatchToDraft(
+        prev,
+        targetEngine as unknown as Record<string, unknown>,
+        { respectDirty: true },
+      ),
+    )
+  }, [mail.id, masked, resolvedEngines, selectedEngine, applyStructuredPatchToDraft])
 
   useEffect(() => {
     if (prevMaskedRef.current && !masked) {
@@ -462,26 +738,30 @@ export function ProposalCommandCenter({
 
   function applyEngineProposal(opt: EngineProposalOption) {
     if (opt.status !== 'ready') return
+    userSelectedEngineRef.current = true
     setSelectedEngine(opt.engine)
-    setDraft((prev) => {
-      const prevEngineTags = lastEngineTagsRef.current
-      const manualTags = prev.tags.filter((t) => !prevEngineTags.includes(t))
-      const addedByEngine = opt.tags.filter((t) => !manualTags.includes(t))
-      lastEngineTagsRef.current = addedByEngine
-      const nextTags = Array.from(new Set([...manualTags, ...addedByEngine]))
-      if (opt.disposition && prev.retention === 'ignore') {
-        preIgnoreDispositionRef.current = opt.disposition
-      }
-      const nextDisposition = prev.retention === 'ignore'
-        ? 'bin'
-        : (opt.disposition ?? prev.disposition)
-      return {
-        ...prev,
-        workspaces: opt.workspaces.length > 0 ? [...opt.workspaces] : prev.workspaces,
-        tags: nextTags,
-        disposition: nextDisposition,
-      }
-    })
+    const normDisp = normalizeDisposition(opt.disposition)
+    if (opt.decode_mismatch === true) {
+      setDecodeMismatch(true)
+    }
+    if (opt.unsubscribe_recommended === true || normDisp.unsubscribeRecommended) {
+      setUnsubscribeRecommended(true)
+    }
+    if (opt.plan_sentence) {
+      setAiPlanSentenceOverride(opt.plan_sentence)
+    }
+    setDraft((prev) =>
+      applyStructuredPatchToDraft(
+        prev,
+        {
+          ...opt,
+          workspaces: opt.workspaces,
+          tags: opt.tags,
+          disposition: opt.disposition ?? undefined,
+        } as unknown as Record<string, unknown>,
+        { respectDirty: false },
+      ),
+    )
     setEngineNotice(`Loaded ${opt.label} proposal into draft — review and click Approve to commit.`)
   }
 
@@ -555,15 +835,26 @@ export function ProposalCommandCenter({
     ),
   )
   const filingInvalid = draft.retention !== 'ignore' && hasSavedAttachment && draft.filingValid === false
+  const commitBlockedByDecodeMismatch = decodeMismatch && draft.replySendMode === 'send'
+  const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch
+
+  function handleCommitClick(opts?: { advanceNext?: boolean }) {
+    if (commitBlockedByDecodeMismatch) {
+      setAiDraftStatus('Cannot send reply while an unresolved Codebook placeholder token is present. Edit the reply or switch to Save Draft.')
+      return
+    }
+    if (filingInvalid) return
+    void onCommit(mail, draft, opts)
+  }
 
   useEffect(() => {
     if (commitTrigger > lastHandledTrigger.current) {
       lastHandledTrigger.current = commitTrigger
-      if (!filingInvalid) {
+      if (!commitBlocked) {
         void onCommit(mail, draft)
       }
     }
-  }, [commitTrigger, filingInvalid])
+  }, [commitTrigger, commitBlocked])
 
   const hasPasswordPdf = !masked && attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
@@ -597,17 +888,17 @@ export function ProposalCommandCenter({
     : (isHighConfidence ? 'Ready' : 'Review')
 
   const suggestedPlanSentence = useMemo(
-    () => buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture),
-    [draft, attachments.length, tagOptions, isCapture],
+    () => aiPlanSentenceOverride || activeEngineOption?.plan_sentence || buildSuggestedPlanSentence(draft, attachments.length, tagOptions, isCapture),
+    [aiPlanSentenceOverride, activeEngineOption?.plan_sentence, draft, attachments.length, tagOptions, isCapture],
   )
   const engineRationaleNote = useMemo(() => {
-    const raw = activeEngineOption?.status === 'ready' ? activeEngineOption.rationale?.trim() : ''
+    const raw = activeEngineOption?.status === 'ready' ? (activeEngineOption.assistant_note || activeEngineOption.rationale)?.trim() : ''
     if (!raw || raw === suggestedPlanSentence) return null
     return raw
   }, [activeEngineOption, suggestedPlanSentence])
 
   const redactedPromptText = activeEngineOption?.redactedPrompt
-    || (masked || isPatientClassified
+    || (aiBlockedByPolicy
       ? ''
       : `Preview of redacted prompt (no AI call sent yet):\nSubject: ${title}\nFrom: ${sender || '[SENDER]'}\nAttachments: ${attachments.map((a) => a.name).join(', ') || 'none'}\nTask: Suggest workspace, labels, filing folder, and disposition.`)
   const rawResponseText = activeEngineOption?.rawResponse
@@ -644,7 +935,33 @@ export function ProposalCommandCenter({
     || draft.followUps.includes('draft')
   )
 
+  const proposedTaxonomyChips = useMemo(() => {
+    const tags = new Set<string>()
+    const nbLabels = new Set<string>()
+    const sources = [activeEngineOption?.proposed_new_taxonomy, extraProposedTaxonomy]
+    for (const src of sources) {
+      if (!src) continue
+      for (const t of src.tags ?? []) {
+        const trimmed = t.trim()
+        if (trimmed && !draft.tags.some((x) => x.toLowerCase() === trimmed.toLowerCase()) && !appliedProposedKeys.has(`tags:${trimmed.toLowerCase()}`)) {
+          tags.add(trimmed)
+        }
+      }
+      for (const l of src.nb_labels ?? []) {
+        const trimmed = l.trim()
+        if (trimmed && !(draft.nbLabels ?? []).some((x) => x.toLowerCase() === trimmed.toLowerCase()) && !appliedProposedKeys.has(`nb_labels:${trimmed.toLowerCase()}`)) {
+          nbLabels.add(trimmed)
+        }
+      }
+    }
+    return [
+      ...Array.from(tags).map((label) => ({ group: 'tags' as const, label })),
+      ...Array.from(nbLabels).map((label) => ({ group: 'nb_labels' as const, label })),
+    ]
+  }, [activeEngineOption?.proposed_new_taxonomy, extraProposedTaxonomy, draft.tags, draft.nbLabels, appliedProposedKeys])
+
   function handleSelectRetention(nextRetention: RetentionMode) {
+    markDirty('retention')
     setDraft((prev) => {
       if (nextRetention === 'ignore' && prev.retention !== 'ignore') {
         preIgnoreDispositionRef.current = prev.disposition
@@ -658,6 +975,7 @@ export function ProposalCommandCenter({
   }
 
   function toggleWorkspace(key: string) {
+    markDirty('workspaces')
     setDraft((prev) => ({
       ...prev,
       workspaces: prev.workspaces.includes(key)
@@ -667,6 +985,7 @@ export function ProposalCommandCenter({
   }
 
   function toggleGmailLabel(label: string) {
+    markDirty('gmailLabels')
     setDraft((prev) => ({
       ...prev,
       gmailLabels: prev.gmailLabels.includes(label)
@@ -678,6 +997,7 @@ export function ProposalCommandCenter({
   function addCustomGmailLabel() {
     const trimmed = newGmailLabel.trim()
     if (!trimmed) return
+    markDirty('gmailLabels')
     if (!draft.gmailLabels.includes(trimmed)) {
       setDraft((prev) => ({ ...prev, gmailLabels: [...prev.gmailLabels, trimmed] }))
     }
@@ -728,31 +1048,63 @@ export function ProposalCommandCenter({
     setDraft((prev) => ({ ...prev, filingTarget: safeTarget, includeAttachment: true }))
   }
 
-  async function handleAiInstruction(overrideInstruction?: string) {
+  async function handleAiInstruction(
+    overrideInstruction?: string,
+    opts?: { edited_prompt?: string; force?: boolean; rethrow?: boolean },
+  ) {
     const instruction = (overrideInstruction ?? draft.aiInstruction).trim()
-    if (!instruction || revisingAi || isPatientClassified || masked) return
+    if (!instruction || revisingAi || aiBlockedByPolicy) return
     const targetMailId = mail.id
     setRevisingAi(true)
     setAiDraftStatus(null)
     try {
-      let patch: Partial<ProposalDraftState>
+      let patch: Record<string, unknown>
       if (onReviseDraftWithAi) {
-        patch = await onReviseDraftWithAi(mail, draft, instruction)
+        patch = await onReviseDraftWithAi(
+          mail,
+          draft,
+          instruction,
+          opts?.edited_prompt || opts?.force
+            ? { ...(opts.edited_prompt ? { edited_prompt: opts.edited_prompt } : {}), ...(opts.force ? { force: true } : {}) }
+            : undefined,
+        )
         if (activeMailIdRef.current !== targetMailId) return
       } else {
-        patch = parseLocalDraftInstruction(instruction)
+        patch = parseLocalDraftInstruction(instruction) as Record<string, unknown>
         if (activeMailIdRef.current !== targetMailId) return
       }
       if (Object.keys(patch).length === 0) {
         setAiDraftStatus('No draft changes matched that instruction (nothing executed).')
         return
       }
-      setDraft((prev) => ({ ...prev, ...patch }))
-      setAiDraftStatus('Draft updated — review and click Approve to commit (nothing executed).')
+      if (patch.decode_mismatch === true) {
+        setDecodeMismatch(true)
+      } else if (
+        typeof patch.reply_draft === 'string'
+        && patch.reply_draft.trim()
+        && !hasUnknownBracketToken(patch.reply_draft)
+      ) {
+        setDecodeMismatch(false)
+      }
+      if (normalizeDisposition(patch.disposition).unsubscribeRecommended) {
+        setUnsubscribeRecommended(true)
+      }
+      if (typeof patch.plan_sentence === 'string' && patch.plan_sentence.trim()) {
+        setAiPlanSentenceOverride(patch.plan_sentence.trim())
+      }
+      if (patch.proposed_new_taxonomy && typeof patch.proposed_new_taxonomy === 'object') {
+        setExtraProposedTaxonomy(patch.proposed_new_taxonomy as ProposedNewTaxonomy)
+      }
+      setDraft((prev) => applyStructuredPatchToDraft(prev, patch, { respectDirty: false }))
+      const note = typeof patch.assistant_note === 'string' && patch.assistant_note.trim()
+        ? patch.assistant_note.trim()
+        : 'Draft updated — review and click Approve to commit (nothing executed).'
+      setAiDraftStatus(note)
     } catch (err) {
       if (activeMailIdRef.current === targetMailId) {
         setAiDraftStatus(err instanceof Error ? err.message : 'Could not revise draft right now.')
       }
+      if (opts?.rethrow) throw err
     } finally {
       if (activeMailIdRef.current === targetMailId) {
         setRevisingAi(false)
@@ -760,8 +1112,16 @@ export function ProposalCommandCenter({
     }
   }
 
+  async function handleRerunWithEditedPrompt(editedPrompt: string) {
+    await handleAiInstruction('Re-run proposal with edited prompt', {
+      edited_prompt: editedPrompt,
+      force: true,
+      rethrow: true,
+    })
+  }
+
   async function handleResummarize() {
-    if (resummarizing || isPatientClassified || masked) return
+    if (resummarizing || aiBlockedByPolicy) return
     const targetMailId = mail.id
     setResummarizing(true)
     try {
@@ -783,34 +1143,48 @@ export function ProposalCommandCenter({
     }
   }
 
-  async function handleRedraft() {
+  async function handleRedraft(opts?: { intent?: QuickReplyIntent; instruction?: string }) {
     if (redrafting || isPatientClassified || masked) return
     const targetMailId = mail.id
     setRedrafting(true)
     try {
       if (onRedraft) {
-        const nextReply = await onRedraft(mail, draft)
-        if (activeMailIdRef.current === targetMailId) {
-          setDraft((prev) => ({
-            ...prev,
-            replyText: nextReply,
-            includeFollowUp: true,
-            followUps: prev.followUps.includes('reply_all') || prev.followUps.includes('draft')
-              ? prev.followUps
-              : [...prev.followUps, 'reply_all'],
-          }))
-        }
-      } else {
+        const result = await onRedraft(mail, draft, opts)
+        if (activeMailIdRef.current !== targetMailId) return
+        const nextReply = typeof result === 'string' ? result : result.reply_text
+        const hasMismatch =
+          (typeof result === 'object' && result !== null && result.decode_mismatch === true)
+          || hasUnknownBracketToken(nextReply)
+        setDecodeMismatch(hasMismatch)
         setDraft((prev) => ({
           ...prev,
-          replyText: prev.replyText.trim()
-            ? prev.replyText
-            : `Thank you for your message regarding "${title}". I have received it and will follow up shortly.`,
+          replyText: nextReply,
+          includeFollowUp: true,
+          replySendMode: hasMismatch && prev.replySendMode === 'send' ? 'save_draft' : prev.replySendMode,
+          followUps: prev.followUps.includes('reply_all') || prev.followUps.includes('draft')
+            ? prev.followUps
+            : [...prev.followUps, 'reply_all'],
+        }))
+        if (opts?.instruction) setQuickReplyPrompt('')
+      } else {
+        const intentSpec = opts?.intent ? QUICK_REPLY_INTENTS.find((q) => q.key === opts.intent) : undefined
+        const fallbackText = intentSpec
+          ? intentSpec.fallbackText(title)
+          : opts?.instruction?.trim()
+            ? `Regarding "${title}": ${opts.instruction.trim()}`
+            : `Thank you for your message regarding "${title}". I have received it and will follow up shortly.`
+        if (!hasUnknownBracketToken(fallbackText)) {
+          setDecodeMismatch(false)
+        }
+        setDraft((prev) => ({
+          ...prev,
+          replyText: opts?.intent || opts?.instruction ? fallbackText : (prev.replyText.trim() || fallbackText),
           includeFollowUp: true,
           followUps: prev.followUps.includes('reply_all') || prev.followUps.includes('draft')
             ? prev.followUps
             : [...prev.followUps, 'reply_all'],
         }))
+        if (opts?.instruction) setQuickReplyPrompt('')
       }
     } catch (err) {
       if (activeMailIdRef.current === targetMailId) {
@@ -829,6 +1203,48 @@ export function ProposalCommandCenter({
       if (prev.some((r) => r.term.toLowerCase() === term.toLowerCase())) return prev
       return [...prev, { term, token }]
     })
+  }
+
+  async function handleDeleteCodebookTerm(idOrToken: string) {
+    if (onDeleteCustomCodebookTerm) {
+      await onDeleteCustomCodebookTerm(idOrToken)
+    }
+    setLocalCodebookTerms((prev) => prev.filter((r) => r.id !== idOrToken && r.token !== idOrToken))
+  }
+
+  async function handleApplyProposedTaxonomy(group: 'tags' | 'nb_labels', label: string) {
+    const key = `${group}:${label.toLowerCase()}`
+    if (creatingTaxonomyKey) return
+    const targetMailId = mail.id
+    setCreatingTaxonomyKey(key)
+    try {
+      const addFn = onAddTaxonomyItem ?? addTaxonomyItem
+      await addFn(group, label)
+      if (activeMailIdRef.current !== targetMailId) return
+      if (group === 'tags') {
+        markDirty('tags')
+        setDraft((prev) => ({
+          ...prev,
+          tags: prev.tags.some((t) => t.toLowerCase() === label.toLowerCase()) ? prev.tags : [...prev.tags, label],
+        }))
+      } else {
+        markDirty('nbLabels')
+        setDraft((prev) => ({
+          ...prev,
+          nbLabels: (prev.nbLabels ?? []).some((l) => l.toLowerCase() === label.toLowerCase())
+            ? prev.nbLabels
+            : [...(prev.nbLabels ?? []), label],
+        }))
+      }
+      setAppliedProposedKeys((prev) => new Set(prev).add(key))
+      setAiDraftStatus(`Created and applied ${group === 'tags' ? 'tag' : 'NB label'} "${label}".`)
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId) {
+        setAiDraftStatus(err instanceof Error ? err.message : `Could not create "${label}".`)
+      }
+    } finally {
+      if (activeMailIdRef.current === targetMailId) setCreatingTaxonomyKey(null)
+    }
   }
 
   const allGmailLabels = Array.from(new Set([...gmailLabelsAvailable, ...draft.gmailLabels]))
@@ -875,12 +1291,14 @@ export function ProposalCommandCenter({
     <TransparencyAccordion
       mailId={mail.id}
       isPatientClassified={isPatientClassified}
+      patientLocalOnly={patientLocalOnly}
       masked={masked}
       redactedPrompt={redactedPromptText}
       rawResponse={rawResponseText}
       customTerms={effectiveCodebookTerms}
       onAddCustomTerm={handleAddCodebookTerm}
-      onRerunWithRedaction={() => handleAiInstruction('Re-run proposal with updated Codebook redaction')}
+      onDeleteCustomTerm={handleDeleteCodebookTerm}
+      onRerunWithNewRedaction={handleRerunWithEditedPrompt}
       rerunning={revisingAi}
     />
   )
@@ -1167,11 +1585,22 @@ export function ProposalCommandCenter({
                   >
                     {confidenceLabel}
                   </span>
+                  {isPatientClassified && !masked && !patientLocalOnly ? (
+                    <span className={css.presidioBadge} data-testid="presidio-scrubbed-badge">
+                      <Icon name="shield" size={11} />
+                      <span>V2-01 Presidio scrubbed</span>
+                    </span>
+                  ) : null}
                 </div>
                 <button
                   type="button"
                   className={css.askAiBtn}
-                  disabled={isPatientClassified || masked}
+                  disabled={aiBlockedByPolicy}
+                  title={
+                    aiBlockedByPolicy && isPatientClassified && patientLocalOnly
+                      ? 'Local-Only AI for Patient mail is enabled in Settings'
+                      : 'Ask AI to revise draft (never executes)'
+                  }
                   aria-expanded={reviseOpen}
                   data-testid="ask-ai-revise-btn"
                   onClick={() => {
@@ -1192,7 +1621,7 @@ export function ProposalCommandCenter({
                 </p>
               ) : null}
 
-              {reviseOpen && !isPatientClassified && !masked ? (
+              {reviseOpen && !aiBlockedByPolicy ? (
                 <div className={css.inlineReviseBox} data-testid="inline-ai-revise-box">
                   <input
                     ref={aiInstructionRef}
@@ -1261,7 +1690,7 @@ export function ProposalCommandCenter({
                     ))}
                   </div>
                 </div>
-                {!isIgnoreMode && !masked && !isPatientClassified ? (
+                {!isIgnoreMode && !aiBlockedByPolicy ? (
                   <button
                     type="button"
                     className={css.secondaryBtn}
@@ -1281,7 +1710,10 @@ export function ProposalCommandCenter({
                   data-testid="editable-summary-input"
                   placeholder="Editable summary saved to NamBox…"
                   value={draft.editableSummary ?? ''}
-                  onChange={(e) => setDraft((prev) => ({ ...prev, editableSummary: e.target.value }))}
+                  onChange={(e) => {
+                    markDirty('editableSummary')
+                    setDraft((prev) => ({ ...prev, editableSummary: e.target.value }))
+                  }}
                 />
               ) : null}
             </div>
@@ -1585,6 +2017,61 @@ export function ProposalCommandCenter({
                 ) : null}
               </div>
 
+              {!isCapture && !isPatientClassified && !masked ? (
+                <div className={css.replyBoxStack} data-testid="quick-reply-controls">
+                  <div className={css.quickReplyRow} role="group" aria-label="Quick reply intents">
+                    {QUICK_REPLY_INTENTS.map((q) => (
+                      <button
+                        key={q.key}
+                        type="button"
+                        className={css.quickReplyPill}
+                        disabled={redrafting}
+                        data-testid={`quick-reply-pill-${q.key}`}
+                        onClick={() => void handleRedraft({ intent: q.key })}
+                      >
+                        {q.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className={css.quickReplyPromptRow}>
+                    <input
+                      type="text"
+                      className={css.input}
+                      aria-label="Inline reply prompt"
+                      data-testid="quick-reply-prompt-input"
+                      placeholder="Custom reply prompt (e.g. ask for GST invoice)…"
+                      value={quickReplyPrompt}
+                      disabled={redrafting}
+                      onChange={(e) => setQuickReplyPrompt(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && quickReplyPrompt.trim()) {
+                          e.preventDefault()
+                          void handleRedraft({ instruction: quickReplyPrompt.trim() })
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={css.secondaryBtn}
+                      disabled={redrafting || !quickReplyPrompt.trim()}
+                      data-testid="quick-reply-prompt-btn"
+                      onClick={() => void handleRedraft({ instruction: quickReplyPrompt.trim() })}
+                    >
+                      {redrafting ? 'Drafting…' : 'Draft'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {!isCapture && decodeMismatch ? (
+                <div className={css.decodeMismatchBanner} role="alert" data-testid="decode-mismatch-warning">
+                  <Icon name="alert" size={14} />
+                  <span>
+                    Codebook decode mismatch: an unrecognized placeholder token was found in this draft. Edit the reply to resolve any unknown bracket token before sending.
+                  </span>
+                </div>
+              ) : null}
+
               {!isCapture && replyAutoExpanded ? (
                 <div className={css.replyBoxStack} data-testid="microform-reply">
                   <div className={css.replyAddressBar}>
@@ -1622,7 +2109,14 @@ export function ProposalCommandCenter({
                     aria-label="Reply draft"
                     placeholder="Draft reply (saved as approval-gated proposal)…"
                     value={draft.replyText}
-                    onChange={(e) => setDraft((prev) => ({ ...prev, replyText: e.target.value }))}
+                    onChange={(e) => {
+                      const nextText = e.target.value
+                      markDirty('replyText')
+                      setDraft((prev) => ({ ...prev, replyText: nextText }))
+                      if (decodeMismatch && !hasUnknownBracketToken(nextText)) {
+                        setDecodeMismatch(false)
+                      }
+                    }}
                   />
                 </div>
               ) : null}
@@ -1631,18 +2125,28 @@ export function ProposalCommandCenter({
               <div className={css.cardFooterSplit}>
                 {!isCapture && !isPatientClassified ? (
                   <div className={css.segmented} role="radiogroup" aria-label="Reply send mode">
-                    {REPLY_SEND_MODES.map((m) => (
-                      <button
-                        key={m.key}
-                        type="button"
-                        role="radio"
-                        aria-checked={(draft.replySendMode ?? 'save_draft') === m.key}
-                        className={`${css.pill} ${css.pillSolidBlueRadio}`}
-                        onClick={() => setDraft((prev) => ({ ...prev, replySendMode: m.key }))}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
+                    {REPLY_SEND_MODES.map((m) => {
+                      const sendBlockedByMismatch = decodeMismatch && m.key === 'send'
+                      return (
+                        <button
+                          key={m.key}
+                          type="button"
+                          role="radio"
+                          disabled={sendBlockedByMismatch}
+                          title={sendBlockedByMismatch ? 'Resolve unknown Codebook bracket token before sending' : m.label}
+                          aria-checked={(draft.replySendMode ?? 'save_draft') === m.key}
+                          className={`${css.pill} ${css.pillSolidBlueRadio}`}
+                          data-testid={`reply-send-mode-${m.key}`}
+                          onClick={() => {
+                            if (sendBlockedByMismatch) return
+                            markDirty('replySendMode')
+                            setDraft((prev) => ({ ...prev, replySendMode: m.key }))
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      )
+                    })}
                   </div>
                 ) : <span />}
 
@@ -1661,6 +2165,7 @@ export function ProposalCommandCenter({
                           aria-checked={draft.disposition === d.key}
                           className={css.pill}
                           onClick={() => {
+                            markDirty('disposition')
                             preIgnoreDispositionRef.current = d.key
                             setDraft((prev) => ({ ...prev, disposition: d.key }))
                           }}
@@ -1672,6 +2177,12 @@ export function ProposalCommandCenter({
                   </div>
                 </div>
               </div>
+
+              {unsubscribeRecommended ? (
+                <div className={css.aiDraftNotice} role="note" data-testid="unsubscribe-recommended-note">
+                  AI recommends unsubscribing from this sender — disposition set to Bin (30d).
+                </div>
+              ) : null}
 
               {showTrustedWarning ? (
                 <div className={css.warningBox} role="note" data-testid="trusted-sender-warning">
@@ -1707,6 +2218,32 @@ export function ProposalCommandCenter({
                     {categorisationExpanded ? 'Done' : '+ Edit'}
                   </button>
                 </div>
+
+                {proposedTaxonomyChips.length > 0 ? (
+                  <div className={css.proposedTaxonomyStrip} data-testid="proposed-taxonomy-strip">
+                    <span className={css.attMeta}>Suggested new:</span>
+                    {proposedTaxonomyChips.map((item) => {
+                      const chipKey = `${item.group}:${item.label.toLowerCase()}`
+                      const slug = item.label.toLowerCase().replace(/[^a-z0-9]+/g, '-')
+                      return (
+                        <button
+                          key={chipKey}
+                          type="button"
+                          className={css.proposedTaxonomyChip}
+                          disabled={creatingTaxonomyKey === chipKey}
+                          data-testid={`proposed-taxonomy-chip-${item.group}-${slug}`}
+                          onClick={() => void handleApplyProposedTaxonomy(item.group, item.label)}
+                        >
+                          <span>
+                            {creatingTaxonomyKey === chipKey
+                              ? `Creating ${item.label}…`
+                              : `+ Create & apply ${item.group === 'nb_labels' ? 'label' : 'tag'}: ${item.label}`}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : null}
 
                 {categorisationExpanded ? (
                   <div className={css.categorisationEditor} data-testid="categorisation-editor">
@@ -1776,7 +2313,10 @@ export function ProposalCommandCenter({
                         <div className={css.zoneLabel}>NB labels</div>
                         <TagChipInput
                           values={draft.nbLabels ?? []}
-                          onChange={(next) => setDraft((prev) => ({ ...prev, nbLabels: next }))}
+                          onChange={(next) => {
+                            markDirty('nbLabels')
+                            setDraft((prev) => ({ ...prev, nbLabels: next }))
+                          }}
                           suggestions={nbLabelSuggestions}
                           placeholder="Type NB label + Enter or ,"
                           ariaLabel="NB labels"
@@ -1786,7 +2326,10 @@ export function ProposalCommandCenter({
                         <div className={css.zoneLabel}>NB Tags</div>
                         <TagChipInput
                           values={draft.tags}
-                          onChange={(next) => setDraft((prev) => ({ ...prev, tags: next }))}
+                          onChange={(next) => {
+                            markDirty('tags')
+                            setDraft((prev) => ({ ...prev, tags: next }))
+                          }}
                           suggestions={tagSuggestions}
                           placeholder="Type NB tag + Enter or ,"
                           ariaLabel="NB Tags"
@@ -1806,7 +2349,10 @@ export function ProposalCommandCenter({
                                 role="radio"
                                 aria-checked={draft.priority === p.key}
                                 className={css.pill}
-                                onClick={() => setDraft((prev) => ({ ...prev, priority: p.key }))}
+                                onClick={() => {
+                                  markDirty('priority')
+                                  setDraft((prev) => ({ ...prev, priority: p.key }))
+                                }}
                               >
                                 {p.label}
                               </button>
@@ -1876,6 +2422,12 @@ export function ProposalCommandCenter({
             <span>{draft.filingError || 'Fix the filing destination in Attachment before approving.'}</span>
           </div>
         ) : null}
+
+        {commitBlockedByDecodeMismatch ? (
+          <div className={css.retryBanner} role="alert" data-testid="decode-mismatch-commit-block">
+            <span>Resolve the unknown Codebook bracket token in Reply or switch to Save Draft before approving Send.</span>
+          </div>
+        ) : null}
       </div>
 
       {/* 4. Pinned Bottom White Footer (flex-shrink: 0 — NEVER overlaps middle content!) */}
@@ -1914,12 +2466,10 @@ export function ProposalCommandCenter({
           <button
             type="button"
             className={css.approveBtn}
-            disabled={filingInvalid}
+            disabled={commitBlocked}
             aria-label="Approve (Do it!)"
             data-testid="do-it-btn"
-            onClick={() => {
-              if (!filingInvalid) void onCommit(mail, draft)
-            }}
+            onClick={() => handleCommitClick()}
           >
             Approve
           </button>
@@ -1928,11 +2478,9 @@ export function ProposalCommandCenter({
             <button
               type="button"
               className={css.approveNextBtn}
-              disabled={filingInvalid}
+              disabled={commitBlocked}
               data-testid="approve-and-next-btn"
-              onClick={() => {
-                if (!filingInvalid) void onCommit(mail, draft, { advanceNext: true })
-              }}
+              onClick={() => handleCommitClick({ advanceNext: true })}
             >
               Approve &amp; Next <span className="nb-kbd-hint">⌘↵</span>
             </button>
@@ -1953,11 +2501,11 @@ export function ProposalCommandCenter({
                   type="button"
                   role="menuitem"
                   className={css.dropdownItem}
-                  disabled={filingInvalid}
+                  disabled={commitBlocked}
                   onClick={() => {
-                    if (filingInvalid) return
+                    if (commitBlocked) return
                     setMenuOpen(false)
-                    void onCommit(mail, draft, { advanceNext: true })
+                    handleCommitClick({ advanceNext: true })
                   }}
                 >
                   Approve &amp; Next

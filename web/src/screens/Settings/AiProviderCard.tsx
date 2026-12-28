@@ -9,6 +9,8 @@ import {
   fetchAiProvidersList,
   saveAiProviderSettings,
   saveSavedAiProvider,
+  setDecisionAiProvider,
+  setPatientLocalOnly,
   testAiProviderSettings,
   testSavedAiProviderById,
   type AiProviderPreset,
@@ -25,6 +27,8 @@ export function AiProviderCard() {
   const [maxProviders, setMaxProviders] = useState(5)
   const [hasActiveKey, setHasActiveKey] = useState(false)
   const [multiSupported, setMultiSupported] = useState(true)
+  const [patientLocalOnly, setPatientLocalOnlyState] = useState(false)
+  const [savingPolicy, setSavingPolicy] = useState(false)
 
   // Single unified Add / Configure provider form (auto-open only when 0 providers exist)
   const [showAddForm, setShowAddForm] = useState(false)
@@ -44,10 +48,19 @@ export function AiProviderCard() {
   const [testResult, setTestResult] = useState<AiProviderTestResult | null>(null)
 
   const applyProvidersList = useCallback(
-    (res: { providers: SavedAiProviderPublic[]; max_providers?: number }) => {
-      const nextList = res.providers ?? []
+    (res: {
+      providers: SavedAiProviderPublic[]
+      max_providers?: number
+      decision_provider_id?: string | null
+      patient_local_only?: boolean
+    }) => {
+      const nextList = (res.providers ?? []).map((p) => ({
+        ...p,
+        is_decision: Boolean(p.is_decision || (res.decision_provider_id && p.id === res.decision_provider_id)),
+      }))
       setProviders(nextList)
       if (typeof res.max_providers === 'number') setMaxProviders(res.max_providers)
+      if (typeof res.patient_local_only === 'boolean') setPatientLocalOnlyState(res.patient_local_only)
       const active = nextList.find((p) => p.is_active) ?? nextList[0] ?? null
       setHasActiveKey(Boolean(active?.has_api_key))
       setApiKey('')
@@ -202,6 +215,40 @@ export function AiProviderCard() {
     }
   }
 
+  async function handleSetDecisionProvider(id: string) {
+    setError(null)
+    setStatusMsg(null)
+    setBusyProviderId(id)
+    try {
+      const res = await setDecisionAiProvider(id)
+      applyProvidersList(res)
+      setStatusMsg('Decision model updated.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update decision model.')
+    } finally {
+      setBusyProviderId(null)
+    }
+  }
+
+  async function handleTogglePatientLocalOnly(next: boolean) {
+    setError(null)
+    setStatusMsg(null)
+    setSavingPolicy(true)
+    try {
+      const res = await setPatientLocalOnly(next)
+      setPatientLocalOnlyState(Boolean(res.patient_local_only))
+      setStatusMsg(
+        res.patient_local_only
+          ? 'Local-Only AI for Patient mail enabled.'
+          : 'Patient mail uses V2-01 Presidio + HIPAA-18 scrubbing before AI.',
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update patient AI policy.')
+    } finally {
+      setSavingPolicy(false)
+    }
+  }
+
   async function handleTestSavedProvider(id: string) {
     setError(null)
     setStatusMsg(null)
@@ -243,7 +290,7 @@ export function AiProviderCard() {
         </span>
       </div>
       <p className={css.cardLead}>
-        Connect OpenRouter or any local/cloud OpenAI-compatible endpoint (Ollama, LM Studio, vLLM). Save up to {maxProviders} providers and optionally designate a fast paraphraser model. API keys are sealed with AES-256-GCM and never shown again.
+        Connect OpenRouter or any local/cloud OpenAI-compatible endpoint (Ollama, LM Studio, vLLM). Save up to {maxProviders} providers and optionally designate a Decision Model or fast paraphraser. API keys are sealed with AES-256-GCM and never shown again.
       </p>
 
       {loading ? (
@@ -312,6 +359,11 @@ export function AiProviderCard() {
                               Active
                             </span>
                           ) : null}
+                          {p.is_decision ? (
+                            <span className={`${css.badge} ${css.badgeOk}`} style={{ marginLeft: 6 }} data-testid={`decision-badge-${p.id}`}>
+                              Decision Model
+                            </span>
+                          ) : null}
                           {p.is_paraphraser ? (
                             <span className={`${css.badge} ${css.badgeMuted}`} style={{ marginLeft: 6 }}>
                               Paraphraser
@@ -324,6 +376,15 @@ export function AiProviderCard() {
                       </div>
                     </label>
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className={css.ghostButton}
+                        disabled={busy}
+                        data-testid={`set-decision-provider-${p.id}`}
+                        onClick={() => void handleSetDecisionProvider(p.id)}
+                      >
+                        {p.is_decision ? 'Decision Model (active)' : 'Set Decision Model'}
+                      </button>
                       <button
                         type="button"
                         className={css.ghostButton}
@@ -353,6 +414,39 @@ export function AiProviderCard() {
                 )
               })}
             </ul>
+          ) : null}
+
+          {multiSupported ? (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                padding: '10px 12px',
+                marginBottom: 12,
+                border: '1px solid #DCE5F2',
+                borderRadius: 12,
+                background: '#FAFBFD',
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13 }}>Local-Only AI for Patient mail</div>
+                <div className={css.meta} style={{ fontSize: 12 }}>
+                  When off, Patient / Classified mail is scrubbed via V2-01 Presidio + HIPAA-18 before external AI. Turn on to block all external AI calls on Patient mail.
+                </div>
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', whiteSpace: 'nowrap', fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  data-testid="patient-local-only-toggle"
+                  checked={patientLocalOnly}
+                  disabled={savingPolicy || saving}
+                  onChange={(e) => void handleTogglePatientLocalOnly(e.target.checked)}
+                />
+                <span>{patientLocalOnly ? 'Local only' : 'Presidio scrubbed'}</span>
+              </label>
+            </div>
           ) : null}
 
           {showAddForm ? (

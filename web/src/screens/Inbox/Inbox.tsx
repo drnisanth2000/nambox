@@ -25,16 +25,27 @@ import {
 import { fetchVerifiedSendAs } from '../../api/workflows'
 import {
   addCustomCodebookTerm,
+  AiApiError,
+  deleteCustomCodebookTerm,
   fetchCustomCodebookTerms,
+  getUnscoredCount,
+  normalizeDisposition,
+  normalizePriority,
+  normalizeRetention,
+  normalizeWinningEngine,
   redraftWithLiveAi,
   resummarizeWithLiveAi,
   reviseDraftWithLiveAi,
   runProposalsNow,
+  trainMlApproved,
   type CustomCodebookTerm,
+  type QuickReplyIntent,
 } from '../../api/ai'
+import { fetchAiProvidersList } from '../../api/settings'
+import type { LiveEvent } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { CF_REAUTH_EVENT, namboxFetch } from '../../api/http/transport'
-import { useApi, useNotifyWrite, useSwrCache, useV2Api } from '../../app/ApiContext'
+import { useApi, useNotifyWrite, useSwrCache, useV2Api, useWriteCount } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
 import { Link, navigate, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
@@ -238,19 +249,50 @@ function parseFieldEngineSuggestion(
   const tags = Array.isArray(obj.tags)
     ? obj.tags.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     : []
-  const rawDisp = typeof obj.disposition === 'string' ? obj.disposition.toLowerCase() : ''
-  const disposition: GmailDisposition | null = rawDisp === 'keep' || rawDisp === 'archive' || rawDisp === 'bin'
-    ? rawDisp
-    : rawDisp === 'trash'
-      ? 'bin'
-      : null
+  const emailLabels = Array.isArray(obj.email_labels)
+    ? obj.email_labels.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined
+  const nbLabels = Array.isArray(obj.nb_labels)
+    ? obj.nb_labels.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    : undefined
+  const normDisp = normalizeDisposition(obj.disposition)
+  const disposition: GmailDisposition | null = normDisp.disposition ?? null
+  const unsubscribeRecommended = normDisp.unsubscribeRecommended === true ? true : undefined
   const rationale = typeof obj.rationale === 'string' ? obj.rationale : undefined
   const confidence = typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
     ? obj.confidence
     : undefined
-  const redactedPrompt = typeof obj.redactedPrompt === 'string' ? obj.redactedPrompt : undefined
-  const rawResponse = typeof obj.rawResponse === 'string' ? obj.rawResponse : undefined
-  if (workspaces.length === 0 && tags.length === 0 && !disposition && !rationale) return null
+  const redactedPrompt = typeof obj.redactedPrompt === 'string'
+    ? obj.redactedPrompt
+    : typeof obj.redacted_prompt === 'string'
+      ? obj.redacted_prompt
+      : undefined
+  const rawResponse = typeof obj.rawResponse === 'string'
+    ? obj.rawResponse
+    : typeof obj.raw_response === 'string'
+      ? obj.raw_response
+      : undefined
+  const planSentence = typeof obj.plan_sentence === 'string' ? obj.plan_sentence : undefined
+  const summary = typeof obj.summary === 'string' ? obj.summary : undefined
+  const retention = normalizeRetention(obj.retention)
+  const priority = normalizePriority(obj.priority)
+  const proposedNewTaxonomy = obj.proposed_new_taxonomy && typeof obj.proposed_new_taxonomy === 'object' && !Array.isArray(obj.proposed_new_taxonomy)
+    ? (obj.proposed_new_taxonomy as EngineProposalOption['proposed_new_taxonomy'])
+    : undefined
+  const needsReply = typeof obj.needs_reply === 'boolean' ? obj.needs_reply : undefined
+  const replySendMode = obj.reply_send_mode === 'save_draft' || obj.reply_send_mode === 'send' || obj.reply_send_mode === 'leave_it'
+    ? obj.reply_send_mode
+    : undefined
+  const replyDraft = typeof obj.reply_draft === 'string'
+    ? obj.reply_draft
+    : typeof obj.draft_reply === 'string'
+      ? obj.draft_reply
+      : undefined
+  const winningEngine = normalizeWinningEngine(obj.winning_engine)
+  const decodeMismatch = obj.decode_mismatch === true ? true : undefined
+  const assistantNote = typeof obj.assistant_note === 'string' ? obj.assistant_note : undefined
+
+  if (workspaces.length === 0 && tags.length === 0 && !disposition && !rationale && !summary && !planSentence && !replyDraft) return null
   return {
     engine,
     label,
@@ -262,6 +304,20 @@ function parseFieldEngineSuggestion(
     ...(confidence !== undefined ? { confidence } : {}),
     ...(redactedPrompt ? { redactedPrompt } : {}),
     ...(rawResponse ? { rawResponse } : {}),
+    ...(planSentence ? { plan_sentence: planSentence } : {}),
+    ...(summary ? { summary } : {}),
+    ...(retention ? { retention } : {}),
+    ...(priority ? { priority } : {}),
+    ...(emailLabels ? { email_labels: emailLabels } : {}),
+    ...(nbLabels ? { nb_labels: nbLabels } : {}),
+    ...(proposedNewTaxonomy ? { proposed_new_taxonomy: proposedNewTaxonomy } : {}),
+    ...(needsReply !== undefined ? { needs_reply: needsReply } : {}),
+    ...(replySendMode ? { reply_send_mode: replySendMode } : {}),
+    ...(replyDraft ? { reply_draft: replyDraft } : {}),
+    ...(winningEngine ? { winning_engine: winningEngine } : {}),
+    ...(decodeMismatch ? { decode_mismatch: decodeMismatch } : {}),
+    ...(unsubscribeRecommended ? { unsubscribe_recommended: unsubscribeRecommended } : {}),
+    ...(assistantNote ? { assistant_note: assistantNote } : {}),
   }
 }
 
@@ -274,7 +330,8 @@ function buildEngineProposalsForRecord(
   if (masked) {
     return [
       { engine: 'ai', label: 'Generative AI', status: 'not_run', workspaces: [], tags: [], disposition: null },
-      { engine: 'ml', label: 'Decision Model / Local ML', status: 'not_run', workspaces: [], tags: [], disposition: null },
+      { engine: 'decision', label: 'Decision Model', status: 'not_run', workspaces: [], tags: [], disposition: null },
+      { engine: 'ml', label: 'Local ML', status: 'not_run', workspaces: [], tags: [], disposition: null },
       { engine: 'rules', label: 'Plain Code / Rules', status: 'not_run', workspaces: [], tags: [], disposition: null },
     ]
   }
@@ -308,22 +365,37 @@ function buildEngineProposalsForRecord(
     }
   }
 
-  // 2. Decision Model / Local ML
-  const mlFromField = parseFieldEngineSuggestion(
-    fields.ml_suggestion ?? fields.decision_model,
-    'ml',
-    'Decision Model / Local ML',
+  // 2. Decision Model
+  const decisionFromField = parseFieldEngineSuggestion(
+    fields.decision_suggestion ?? fields.decision_model,
+    'decision',
+    'Decision Model',
   )
-  const mlOption: EngineProposalOption = mlFromField ?? {
-    engine: 'ml',
-    label: 'Decision Model / Local ML',
+  const decisionOption: EngineProposalOption = decisionFromField ?? {
+    engine: 'decision',
+    label: 'Decision Model',
     status: 'not_run',
     workspaces: [],
     tags: [],
     disposition: null,
   }
 
-  // 3. Plain Code / Rules
+  // 3. Local ML
+  const mlFromField = parseFieldEngineSuggestion(
+    fields.ml_suggestion,
+    'ml',
+    'Local ML',
+  )
+  const mlOption: EngineProposalOption = mlFromField ?? {
+    engine: 'ml',
+    label: 'Local ML',
+    status: 'not_run',
+    workspaces: [],
+    tags: [],
+    disposition: null,
+  }
+
+  // 4. Plain Code / Rules
   const ruleFromField = parseFieldEngineSuggestion(fields.rule_suggestion, 'rules', 'Plain Code / Rules')
   const ruleProposal = pendingSuggestions.find((p) => p.origin === 'rule')
   const senderLower = text(fields.sender).toLowerCase()
@@ -369,7 +441,7 @@ function buildEngineProposalsForRecord(
     }
   }
 
-  return [aiOption, mlOption, rulesOption]
+  return [aiOption, decisionOption, mlOption, rulesOption]
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -500,6 +572,7 @@ export function Inbox({
   const v2Api = useV2Api()
   const cache = useSwrCache()
   const notifyWrite = useNotifyWrite()
+  const writes = useWriteCount()
   const search = useLocationSearch()
   const params = new URLSearchParams(search)
   const rawTab = params.get('tab')
@@ -529,9 +602,48 @@ export function Inbox({
   const reauthPendingRef = useRef(false)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
   const [sendAsAddresses, setSendAsAddresses] = useState<string[]>([])
+  const [patientLocalOnly, setPatientLocalOnly] = useState(false)
+  const [unscoredInboxCount, setUnscoredInboxCount] = useState<number | null>(null)
+  const [batchProgress, setBatchProgress] = useState<{ jobId: string; done: number; total: number } | null>(null)
   const [runningProposals, setRunningProposals] = useState(false)
+  const runningProposalsRef = useRef(false)
+  runningProposalsRef.current = runningProposals
+  const mailReloadRef = useRef<(() => void) | null>(null)
 
-  // R24/R25: Load tenant custom Codebook terms & verified Send-As addresses on mount (epoch-guarded for V2-25 logout wipe).
+  const refreshUnscoredCount = useCallback(() => {
+    const epoch = bodyEpochRef.current
+    void getUnscoredCount({ silent401: true })
+      .then((res) => {
+        if (!mountedRef.current || bodyEpochRef.current !== epoch) return
+        if (typeof res.unscored_inbox === 'number') {
+          setUnscoredInboxCount(res.unscored_inbox)
+        }
+        if (res.running === true) {
+          const done = typeof res.processed === 'number' ? res.processed : 0
+          const total = typeof res.total === 'number' && res.total > 0 ? res.total : Math.max(done, 25)
+          setRunningProposals(true)
+          setBatchProgress((prev) => ({ jobId: prev?.jobId ?? 'active', done, total }))
+        } else if (res.running === false && runningProposalsRef.current) {
+          setBatchProgress(null)
+          setRunningProposals(false)
+          mailReloadRef.current?.()
+          if (res.budget_paused === true || res.status === 'budget_paused') {
+            setSyncNotice('AI scoring paused — budget limit reached. Review Budgets in Settings.')
+          } else {
+            const done = typeof res.processed === 'number' ? res.processed : 0
+            const skippedText = typeof res.skipped_phi === 'number' && res.skipped_phi > 0
+              ? `; skipped ${res.skipped_phi} Patient / Classified`
+              : ''
+            setSyncNotice(`Scored ${done} mail(s) across engines${skippedText}.`)
+          }
+        }
+      })
+      .catch(() => {
+        // Stand-in / unauthenticated harnesses without /api/v1/proposals/unscored-count
+      })
+  }, [])
+
+  // R24/R25/R3-10: Load tenant custom Codebook terms, patient AI policy & verified Send-As addresses on mount.
   useEffect(() => {
     let active = true
     const epoch = bodyEpochRef.current
@@ -541,6 +653,15 @@ export function Inbox({
       })
       .catch(() => {
         // Stand-in / unauthenticated harnesses without /api/v1/codebook/custom-terms
+      })
+    void fetchAiProvidersList({ silent401: true })
+      .then((res) => {
+        if (active && bodyEpochRef.current === epoch && typeof res.patient_local_only === 'boolean') {
+          setPatientLocalOnly(res.patient_local_only)
+        }
+      })
+      .catch(() => {
+        // Stand-in / unauthenticated harnesses
       })
     void namboxFetch('/api/v1/workflows/send-as', { method: 'GET' }, { readOnly: true })
       .then(async (res) => {
@@ -562,6 +683,10 @@ export function Inbox({
     }
   }, [])
 
+  useEffect(() => {
+    refreshUnscoredCount()
+  }, [refreshUnscoredCount, writes])
+
   // V2-25 (Major #5 + Qodo #4 + R3-02 + CR Major): Deterministically wipe cached plaintext bodies, decrypted PHI views,
   // declassify modal target, local patches & custom terms on logout, 401, CF re-auth, device revoke, or record erase.
   useEffect(() => {
@@ -576,6 +701,10 @@ export function Inbox({
       setDeclassifyTarget(null)
       setCustomCodebookTerms([])
       setSendAsAddresses([])
+      setPatientLocalOnly(false)
+      setUnscoredInboxCount(null)
+      setBatchProgress(null)
+      setRunningProposals(false)
     }
     const onCfReauth = () => {
       reauthPendingRef.current = true
@@ -1381,6 +1510,9 @@ export function Inbox({
           // CodeRabbit Minor #7: Also write canonical `workspaces` field matching server/src/capture/service.ts.
           nextFields.workspaces = draft.workspaces
         }
+        if (Array.isArray(draft.nbLabels) && draft.nbLabels.length > 0) {
+          nextFields.nb_labels = Array.from(new Set(draft.nbLabels.map((l) => l.trim()).filter(Boolean)))
+        }
         const remark = draft.internalRemark.trim()
         const bodyPatch = remark
           ? { body: { op: 'replace' as const, text: target.current.body ? `${target.current.body}\n\n[Remark] ${remark}` : `[Remark] ${remark}` } }
@@ -1632,7 +1764,50 @@ export function Inbox({
       }
     }
 
-    // Step 4 / Internal Remark: save against current version & report failure; refuse plaintext writes on PHI (CR #34, CR #52)
+    // Step 4 / NB Labels & Internal Remark: save against current version & report failure; refuse plaintext writes on PHI (CR #34, CR #52)
+    const existingNbLabels = Array.isArray(target.current.fields.nb_labels)
+      ? (target.current.fields.nb_labels as unknown[])
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      : []
+    const nextNbLabels = Array.isArray(draft.nbLabels)
+      ? Array.from(new Set(draft.nbLabels.map((l) => l.trim()).filter(Boolean)))
+      : []
+    const nbLabelsChanged =
+      draft.retention !== 'ignore'
+      && draft.includeCategorisation !== false
+      && !isPhi
+      && (existingNbLabels.length !== nextNbLabels.length
+        || existingNbLabels.some((lbl, idx) => lbl !== nextNbLabels[idx]))
+
+    const runNbLabels = shouldRun('nb-labels')
+    if (runNbLabels && nbLabelsChanged) {
+      const nbLblKey = keyForStep('nb-labels', 'gb4-nblbl', [target.id, activeContentHash, nextNbLabels.join(',')])
+      try {
+        const nextVer = await api.editRecord(
+          target.id,
+          activeVersionId,
+          activeContentHash,
+          { set: { nb_labels: nextNbLabels } },
+          nbLblKey,
+        )
+        activeVersionId = nextVer.id
+        activeContentHash = nextVer.content_hash
+        wroteServer = true
+      } catch (err) {
+        setFailedStep({
+          mailId: target.id,
+          stepKey: 'nb-labels',
+          label: 'Save NB Labels',
+          error: err instanceof Error ? err.message : 'Failed to save NB labels',
+          idempotencyKey: nbLblKey,
+          draft,
+          retryableWithSameKey: !(err instanceof ApiError),
+        })
+        return
+      }
+    }
+
     const runRemark = shouldRun('remark')
     if (runRemark && draft.retention !== 'ignore' && draft.internalRemark.trim()) {
       const remarkKey = keyForStep('remark', 'gb4-remark', [target.id, activeContentHash, draft.internalRemark.trim()])
@@ -1661,6 +1836,7 @@ export function Inbox({
         )
         activeVersionId = nextVer.id
         activeContentHash = nextVer.content_hash
+        wroteServer = true
       } catch (err) {
         setFailedStep({
           mailId: target.id,
@@ -1800,14 +1976,31 @@ export function Inbox({
       return
     }
 
-    const learnAfter = draft.learnRule && senderAddr
-      ? () => upsertLearnedRule(senderAddr, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
-      : undefined
+    const isPhiTarget = isMailPatientClassified(target, patientOverrides) || isMaskedTarget
+    const fireMlTrainApproved = () => {
+      if (isPhiTarget || isCaptureRecord(target)) return
+      void trainMlApproved({
+        record_id: target.id,
+        ...(draft.workspaces[0] ? { workspace: draft.workspaces[0] } : {}),
+        workspaces: draft.workspaces,
+        disposition: effectiveDisposition,
+        tags: draft.tags,
+      }).catch(() => {
+        // Non-blocking ML feedback; never disrupts approval UX.
+      })
+    }
+
+    const learnAfter = async () => {
+      if (draft.learnRule && senderAddr) {
+        await upsertLearnedRule(senderAddr, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
+      }
+      fireMlTrainApproved()
+    }
 
     if (effectiveDisposition === 'bin') {
       // Major #3: Do NOT claim "Moved to Bin" before approveAction resolves; Undo toast covers the 5s window.
       handleIgnoreAndBin(target, {
-        ...(learnAfter ? { afterCommit: learnAfter } : {}),
+        afterCommit: learnAfter,
         eraseContent: draft.retention === 'ignore',
       })
       advanceAfterAction()
@@ -1817,15 +2010,16 @@ export function Inbox({
       advanceAfterAction()
     } else {
       // Major #3: Await learnAfter() before advancing selection or claiming success; keep mail selected on failure.
-      if (learnAfter) {
+      if (draft.learnRule && senderAddr) {
         try {
-          await learnAfter()
+          await upsertLearnedRule(senderAddr, draft.workspaces, ruleActionMap[effectiveDisposition], nonce)
           wroteServer = true
         } catch (err) {
           setSyncError(err instanceof Error ? err.message : 'Failed to save learned rule.')
           return
         }
       }
+      fireMlTrainApproved()
       const didTriageAction = queuedOutbox || wroteServer || tagsChanged || Boolean(draft.internalRemark.trim())
       if (didTriageAction) {
         setActionedIds((prev) => new Set(prev).add(target.id))
@@ -2221,6 +2415,23 @@ export function Inbox({
     }
   }
 
+  async function handleDeleteCustomCodebookTerm(idOrToken: string): Promise<void> {
+    try {
+      const updated = await deleteCustomCodebookTerm(idOrToken)
+      if (mountedRef.current) {
+        setCustomCodebookTerms(updated)
+        setSyncError(null)
+        setSyncNotice(`Removed Codebook redaction ${idOrToken}.`)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not remove Codebook term.'
+      if (mountedRef.current) {
+        setSyncError(`Could not remove Codebook redaction: ${msg}`)
+      }
+      throw err
+    }
+  }
+
   // R3-03 + Qodo #4/#5: Patch only fields.ai_suggestion (never committed record fields like kept_summary/draft_reply)
   // and track baseSeq/baseVersionId so newer server versions always supersede local AI patches.
   function patchSingleRecordInCache(
@@ -2284,25 +2495,35 @@ export function Inbox({
     }
   }
 
-  // R24/R25: Real-time draft-only Ask AI to revise (blocked on Patient/Classified, zero AI calls on Approve)
+  // R24/R25/R3-06/R3-08: Real-time draft-only Ask AI to revise (supports edited_prompt & force, zero AI calls on Approve)
   async function handleReviseDraftWithAi(
     targetMail: RecordView,
     draft: ProposalDraftState,
     instruction: string,
-  ): Promise<Partial<ProposalDraftState>> {
+    opts?: { edited_prompt?: string; force?: boolean },
+  ): Promise<Partial<ProposalDraftState> & Record<string, unknown>> {
     const startEpoch = bodyEpochRef.current
     const res = await reviseDraftWithLiveAi({
       record_id: targetMail.id,
       instruction,
       current_draft: draft as unknown as Record<string, unknown>,
+      ...(opts?.edited_prompt ? { edited_prompt: opts.edited_prompt } : {}),
+      ...(opts?.force ? { force: true } : {}),
     })
     if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
       return {}
     }
+    const mergedPatch: Record<string, unknown> = {
+      ...(res.patch ?? {}),
+      ...(res.plan_sentence ? { plan_sentence: res.plan_sentence } : {}),
+      ...(res.proposed_new_taxonomy ? { proposed_new_taxonomy: res.proposed_new_taxonomy } : {}),
+      ...(res.decode_mismatch !== undefined ? { decode_mismatch: res.decode_mismatch } : {}),
+      ...(res.assistant_note ? { assistant_note: res.assistant_note } : {}),
+    }
     patchSingleRecordInCache(
       targetMail,
       {
-        ...(res.patch ?? {}),
+        ...mergedPatch,
         redacted_prompt: res.redacted_prompt,
         raw_response: res.raw_response,
       },
@@ -2312,7 +2533,7 @@ export function Inbox({
       },
     )
     setSyncNotice(`Draft revised (${res.provider}).`)
-    return res.patch as Partial<ProposalDraftState>
+    return mergedPatch as Partial<ProposalDraftState> & Record<string, unknown>
   }
 
   // R24/R26: Real-time Re-summarize (prefers optional fast paraphraser provider)
@@ -2341,20 +2562,28 @@ export function Inbox({
     return res.summary
   }
 
-  // R24: Real-time Re-draft reply
-  async function handleRedraft(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+  // R24/R3-08: Real-time Re-draft reply (supports quick reply intents + inline prompt + decode_mismatch)
+  async function handleRedraft(
+    targetMail: RecordView,
+    draft: ProposalDraftState,
+    opts?: { intent?: QuickReplyIntent; instruction?: string },
+  ): Promise<{ reply_text: string; decode_mismatch?: boolean; assistant_note?: string }> {
     const startEpoch = bodyEpochRef.current
     const res = await redraftWithLiveAi({
       record_id: targetMail.id,
       current_reply: draft.replyText,
+      ...(opts?.intent ? { intent: opts.intent } : {}),
+      ...(opts?.instruction ? { instruction: opts.instruction } : {}),
     })
     if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
-      return ''
+      return { reply_text: '' }
     }
     patchSingleRecordInCache(
       targetMail,
       {
         draft_reply: res.reply_text,
+        reply_draft: res.reply_text,
+        ...(res.decode_mismatch !== undefined ? { decode_mismatch: res.decode_mismatch } : {}),
         redacted_prompt: res.redacted_prompt,
         raw_response: res.raw_response,
       },
@@ -2364,14 +2593,94 @@ export function Inbox({
       },
     )
     setSyncNotice(`Reply re-drafted (${res.provider}).`)
-    return res.reply_text
+    return {
+      reply_text: res.reply_text,
+      ...(res.decode_mismatch !== undefined ? { decode_mismatch: res.decode_mismatch } : {}),
+      ...(res.assistant_note ? { assistant_note: res.assistant_note } : {}),
+    }
   }
 
-  // R23/R25: On-demand 3-engine Proposal & Study runner prioritizing currently selected + visible page-1 mail (skips Patient/Classified)
+  // Keep mailReloadRef bound to the latest mail.reload for async batch completion.
+  mailReloadRef.current = () => {
+    void Promise.resolve(mail.reload())
+  }
+
+  // R3-11 (Critical #3): Listen for strictly content-free proposals.progress SSE events from ApiContext
+  // and fetch live progress from GET /api/v1/proposals/unscored-count (with 3s fallback poll while running).
+  useEffect(() => {
+    const onProgress = (rawEv: Event) => {
+      const detail = (rawEv as CustomEvent<LiveEvent>).detail
+      if (!detail || !mountedRef.current) return
+      const hasInlinePayload =
+        typeof detail.done === 'number'
+        || typeof detail.processed === 'number'
+        || typeof detail.status === 'string'
+        || detail.budget_paused === true
+
+      // Content-free SSE event ({ type: 'proposals.progress', at }): fetch live state from /proposals/unscored-count
+      if (!hasInlinePayload) {
+        refreshUnscoredCount()
+        return
+      }
+
+      const done = typeof detail.done === 'number'
+        ? detail.done
+        : typeof detail.processed === 'number'
+          ? detail.processed
+          : 0
+      const total = typeof detail.total === 'number' ? detail.total : 0
+      const jobId = detail.job_id ?? 'active'
+
+      if (detail.budget_paused === true || detail.status === 'budget_paused') {
+        setBatchProgress(null)
+        setRunningProposals(false)
+        setSyncNotice('AI scoring paused — budget limit reached. Review Budgets in Settings.')
+        refreshUnscoredCount()
+        return
+      }
+      if (detail.status === 'failed') {
+        setBatchProgress(null)
+        setRunningProposals(false)
+        setSyncError('Background proposal scoring stopped with an error.')
+        refreshUnscoredCount()
+        return
+      }
+      if (detail.status === 'done' || detail.status === 'completed' || (total > 0 && done >= total)) {
+        setBatchProgress(null)
+        setRunningProposals(false)
+        void Promise.resolve(mail.reload())
+        refreshUnscoredCount()
+        const skippedText = typeof detail.skipped_phi === 'number' && detail.skipped_phi > 0
+          ? `; skipped ${detail.skipped_phi} Patient / Classified`
+          : ''
+        setSyncNotice(`Scored ${done} mail(s) across engines${skippedText}.`)
+        return
+      }
+      setRunningProposals(true)
+      setBatchProgress({ jobId, done, total: total > 0 ? total : Math.max(done, 25) })
+    }
+    window.addEventListener('nambox:proposals-progress', onProgress)
+    return () => {
+      window.removeEventListener('nambox:proposals-progress', onProgress)
+    }
+  }, [mail, refreshUnscoredCount])
+
+  useEffect(() => {
+    if (!runningProposals) return
+    const timer = window.setInterval(() => {
+      refreshUnscoredCount()
+    }, 3000)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [runningProposals, refreshUnscoredCount])
+
+  // R23/R25/R3-11: On-demand async 10–25 Proposal & Study batch runner prioritizing currently selected + visible page-1 mail
   async function handleRunProposalsNow(): Promise<void> {
     if (runningProposals) return
     setRunningProposals(true)
     setSyncError(null)
+    let keepRunningAsync = false
     try {
       const isAlreadyScored = (rec: RecordView) => {
         const f = rec.current.fields ?? {}
@@ -2387,16 +2696,31 @@ export function Inbox({
         visibleMailIds.push(current.id)
       }
       for (const m of pageItems) {
-        if (visibleMailIds.length >= 10) break
+        if (visibleMailIds.length >= 25) break
         if (isCaptureRecord(m) || isMailPatientClassified(m, patientOverrides) || isAlreadyScored(m)) continue
         if (!visibleMailIds.includes(m.id)) visibleMailIds.push(m.id)
       }
       const res = await runProposalsNow(
         visibleMailIds.length > 0
-          ? { record_ids: visibleMailIds, limit: visibleMailIds.length }
-          : { limit: 10 },
+          ? { record_ids: visibleMailIds, limit: Math.min(25, visibleMailIds.length), async: true }
+          : { limit: 25, async: true },
       )
+      if (!mountedRef.current) return
+      if (res.budget_paused === true || res.status === 'budget_paused') {
+        setBatchProgress(null)
+        setSyncNotice('AI scoring paused — budget limit reached. Review Budgets in Settings.')
+        refreshUnscoredCount()
+        return
+      }
+      if (res.accepted === true) {
+        keepRunningAsync = true
+        const total = res.total ?? res.queued ?? (visibleMailIds.length || 25)
+        setBatchProgress({ jobId: res.job_id ?? 'active', done: 0, total })
+        setSyncNotice(`Scoring ${total} mail(s) in the background…`)
+        return
+      }
       await Promise.resolve(mail.reload())
+      refreshUnscoredCount()
       if (mountedRef.current) {
         const skippedText = res.skipped_phi > 0
           ? `; skipped ${res.skipped_phi} Patient / Classified`
@@ -2408,11 +2732,19 @@ export function Inbox({
         setSyncNotice(`Scored ${res.processed} mail(s) across 3 engines${skippedText}.`)
       }
     } catch (err) {
-      if (mountedRef.current) {
-        setSyncError(err instanceof Error ? err.message : 'Could not run proposals.')
+      if (!mountedRef.current) return
+      if (err instanceof AiApiError && (err.status === 409 || err.code === 'batch_already_running')) {
+        keepRunningAsync = true
+        setSyncNotice('A proposal scoring batch is already running — waiting for progress…')
+        return
       }
+      if (err instanceof AiApiError && err.code === 'budget_paused') {
+        setSyncNotice('AI scoring paused — budget limit reached. Review Budgets in Settings.')
+        return
+      }
+      setSyncError(err instanceof Error ? err.message : 'Could not run proposals.')
     } finally {
-      if (mountedRef.current) setRunningProposals(false)
+      if (mountedRef.current && !keepRunningAsync) setRunningProposals(false)
     }
   }
 
@@ -2531,16 +2863,62 @@ export function Inbox({
                 Inbox{totalCount > 0 ? <span className={css.inboxHeadingCount}> ({totalCount.toLocaleString()})</span> : null}
               </h1>
               {!readOnlyTab ? (
-                <button
-                  type="button"
-                  className={css.runAiBtn}
-                  data-testid="run-proposals-now-btn"
-                  disabled={runningProposals}
-                  onClick={() => void handleRunProposalsNow()}
-                >
-                  <Icon name="sparkle" size={13} />
-                  <span>{runningProposals ? 'Scoring…' : 'Run AI proposals'}</span>
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  {batchProgress ? (
+                    <span
+                      role="status"
+                      data-testid="proposals-progress-indicator"
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 12,
+                        color: '#1E63E9',
+                        fontWeight: 600,
+                      }}
+                    >
+                      <span>Scoring {batchProgress.done} / {batchProgress.total}…</span>
+                      <span
+                        aria-hidden="true"
+                        style={{
+                          width: 56,
+                          height: 5,
+                          borderRadius: 999,
+                          background: '#DCE5F2',
+                          overflow: 'hidden',
+                          display: 'inline-block',
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: 'block',
+                            height: '100%',
+                            width: `${Math.min(100, Math.round((batchProgress.done / Math.max(1, batchProgress.total)) * 100))}%`,
+                            background: '#1E63E9',
+                          }}
+                        />
+                      </span>
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={css.runAiBtn}
+                    data-testid="run-proposals-now-btn"
+                    disabled={runningProposals}
+                    onClick={() => void handleRunProposalsNow()}
+                  >
+                    <Icon name="sparkle" size={13} />
+                    <span>
+                      {batchProgress
+                        ? `Scoring ${batchProgress.done} / ${batchProgress.total}…`
+                        : runningProposals
+                          ? 'Scoring…'
+                          : unscoredInboxCount !== null && unscoredInboxCount > 0
+                            ? `Run AI proposals (${unscoredInboxCount})`
+                            : 'Run AI proposals'}
+                    </span>
+                  </button>
+                </div>
               ) : null}
             </div>
 
@@ -3031,6 +3409,7 @@ export function Inbox({
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
+                patientLocalOnly={patientLocalOnly}
                 masked={Boolean(currentSafeDisplay?.masked)}
                 onTogglePatient={(next) => handleTogglePatient(current, next)}
                 onCollapse={() => setPersistedPanelCollapsed(true)}
@@ -3046,6 +3425,7 @@ export function Inbox({
                 suggestions={currentSuggestions}
                 customCodebookTerms={customCodebookTerms}
                 onAddCustomCodebookTerm={handleAddCustomCodebookTerm}
+                onDeleteCustomCodebookTerm={handleDeleteCustomCodebookTerm}
                 onReviseDraftWithAi={handleReviseDraftWithAi}
                 onResummarize={handleResummarize}
                 onRedraft={handleRedraft}
@@ -3113,6 +3493,7 @@ export function Inbox({
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
                 isPatientClassified={isMailPatientClassified(current, patientOverrides)}
+                patientLocalOnly={patientLocalOnly}
                 masked={Boolean(currentSafeDisplay?.masked)}
                 onTogglePatient={(next) => handleTogglePatient(current, next)}
                 onCollapse={closeMobileDrawer}
@@ -3129,6 +3510,7 @@ export function Inbox({
                 suggestions={currentSuggestions}
                 customCodebookTerms={customCodebookTerms}
                 onAddCustomCodebookTerm={handleAddCustomCodebookTerm}
+                onDeleteCustomCodebookTerm={handleDeleteCustomCodebookTerm}
                 onReviseDraftWithAi={handleReviseDraftWithAi}
                 onResummarize={handleResummarize}
                 onRedraft={handleRedraft}
@@ -3212,6 +3594,7 @@ function MailPanel({
   readOnlyTab,
   activeTab,
   isPatientClassified,
+  patientLocalOnly = false,
   masked = false,
   onTogglePatient,
   onCollapse,
@@ -3228,6 +3611,7 @@ function MailPanel({
   suggestions,
   customCodebookTerms,
   onAddCustomCodebookTerm,
+  onDeleteCustomCodebookTerm,
   onReviseDraftWithAi,
   onResummarize,
   onRedraft,
@@ -3242,6 +3626,7 @@ function MailPanel({
   readOnlyTab: boolean
   activeTab: GmailTabKey
   isPatientClassified: boolean
+  patientLocalOnly?: boolean
   masked?: boolean
   onTogglePatient: (next: boolean) => void
   onCollapse: () => void
@@ -3258,9 +3643,19 @@ function MailPanel({
   suggestions: Proposal[]
   customCodebookTerms?: readonly CustomCodebookTerm[]
   onAddCustomCodebookTerm?: (term: string, token: string) => void | Promise<void>
-  onReviseDraftWithAi?: (m: RecordView, draft: ProposalDraftState, instruction: string) => Promise<Partial<ProposalDraftState>>
+  onDeleteCustomCodebookTerm?: (idOrToken: string) => void | Promise<void>
+  onReviseDraftWithAi?: (
+    m: RecordView,
+    draft: ProposalDraftState,
+    instruction: string,
+    opts?: { edited_prompt?: string; force?: boolean },
+  ) => Promise<Partial<ProposalDraftState> & Record<string, unknown>>
   onResummarize?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
-  onRedraft?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
+  onRedraft?: (
+    m: RecordView,
+    draft: ProposalDraftState,
+    opts?: { intent?: QuickReplyIntent; instruction?: string },
+  ) => Promise<string | { reply_text: string; decode_mismatch?: boolean; assistant_note?: string }>
 }) {
   const isCapture = isCaptureRecord(mail)
   const restoreLabel = activeTab === 'bin' ? 'Restore to Inbox' : 'Not Spam'
@@ -3323,6 +3718,7 @@ function MailPanel({
         similarMails={similarMails}
         engineProposals={engineProposals}
         isPatientClassified={isPatientClassified}
+        patientLocalOnly={patientLocalOnly}
         masked={masked || safe.masked}
         onTogglePatient={onTogglePatient}
         onIgnoreAndBin={onIgnoreAndBin}
@@ -3340,6 +3736,7 @@ function MailPanel({
         topBodySlot={topBodySlot}
         {...(customCodebookTerms ? { customCodebookTerms } : {})}
         {...(onAddCustomCodebookTerm ? { onAddCustomCodebookTerm } : {})}
+        {...(onDeleteCustomCodebookTerm ? { onDeleteCustomCodebookTerm } : {})}
         {...(onReviseDraftWithAi ? { onReviseDraftWithAi } : {})}
         {...(onResummarize ? { onResummarize } : {})}
         {...(onRedraft ? { onRedraft } : {})}

@@ -13,12 +13,14 @@ import { CF_REAUTH_EVENT } from '../api/http/transport'
 import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
+import { listSnoozedMail } from '../api/wave3'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { MyBox } from '../screens/MyBox/MyBox'
 import { Outbox } from '../screens/Outbox/Outbox'
 import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
+import { Snoozed } from '../screens/Snoozed/Snoozed'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
 import { extractAttachments } from '../components/ProposalCenter'
@@ -455,6 +457,8 @@ function Screen({
   onPreferences,
   refreshTick,
   useHttpViews,
+  onSnoozedMutated,
+  authFetchImpl,
 }: {
   route: string
   search: string
@@ -466,6 +470,8 @@ function Screen({
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   refreshTick: number
   useHttpViews: boolean
+  onSnoozedMutated?: () => void
+  authFetchImpl?: typeof fetch
 }) {
   const workspaceTag = matchWorkspaceRoute(route, search)
   if (workspaceTag) {
@@ -493,6 +499,14 @@ function Screen({
     }
     case '/mybox':
       return <MyBox workspaces={workspaces} useHttpViews={useHttpViews} refreshTick={refreshTick} />
+    case '/snoozed':
+      return (
+        <Snoozed
+          refreshTick={refreshTick}
+          {...(onSnoozedMutated ? { onMutated: onSnoozedMutated } : {})}
+          {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        />
+      )
     case '/settings':
       return <Settings preferences={preferences} onPreferences={onPreferences} />
     case '/devices':
@@ -740,20 +754,47 @@ function AuthenticatedShell({
       .map((t) => ({ key: t.id, label: t.name }))
   }, [taxonomyState.data])
 
+  const [snoozedRefreshTick, setSnoozedRefreshTick] = useState(0)
+
+  const handleSnoozedMutated = useCallback(() => {
+    cache.invalidate('shell:snoozed-count')
+    cache.invalidate('shell:bootstrap')
+    setSnoozedRefreshTick((n) => n + 1)
+  }, [cache])
+
   const bootstrapState = useApiData(
     () => v2Api.getBootstrap(),
-    [v2Api, writes, syncRefreshTick],
+    [v2Api, writes, syncRefreshTick, snoozedRefreshTick],
     { cacheKey: 'shell:bootstrap' },
+  )
+
+  const snoozedCountState = useApiData(
+    async () => {
+      try {
+        const res = await listSnoozedMail({
+          ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}),
+          silent401: true,
+        })
+        return res.total_count
+      } catch {
+        return 0
+      }
+    },
+    [writes, syncRefreshTick, snoozedRefreshTick, authFetchImpl],
+    { cacheKey: 'shell:snoozed-count' },
   )
 
   const navCounts = useMemo<SidebarCounts | undefined>(() => {
     const c = bootstrapState.data?.counts
-    if (!c) return undefined
-    const inbox = typeof c.inbox === 'number' ? c.inbox : undefined
-    const pendingActions = typeof c.pending_actions === 'number' ? c.pending_actions : 0
-    const pendingProposals = typeof c.pending_proposals === 'number' ? c.pending_proposals : 0
+    const snoozedCount = typeof snoozedCountState.data === 'number' && snoozedCountState.data > 0
+      ? snoozedCountState.data
+      : undefined
+    if (!c && snoozedCount === undefined) return undefined
+    const inbox = typeof c?.inbox === 'number' ? c.inbox : undefined
+    const pendingActions = typeof c?.pending_actions === 'number' ? c.pending_actions : 0
+    const pendingProposals = typeof c?.pending_proposals === 'number' ? c.pending_proposals : 0
     const outbox =
-      typeof c.pending_actions === 'number' || typeof c.pending_proposals === 'number'
+      typeof c?.pending_actions === 'number' || typeof c?.pending_proposals === 'number'
         ? pendingActions + pendingProposals
         : undefined
     const items = bootstrapState.data?.initial_records?.items ?? []
@@ -777,8 +818,9 @@ function AuthenticatedShell({
       ...(inbox !== undefined ? { inbox } : {}),
       ...(outbox !== undefined ? { outbox } : {}),
       ...(mybox !== undefined ? { mybox } : {}),
+      ...(snoozedCount !== undefined ? { snoozed: snoozedCount } : {}),
     }
-  }, [bootstrapState.data])
+  }, [bootstrapState.data, snoozedCountState.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -845,15 +887,22 @@ function AuthenticatedShell({
       cache.invalidate('shell:taxonomy')
       setTaxonomyRefreshTick((n) => n + 1)
     }
+    const onSnoozedUpdated = () => {
+      cache.invalidate('shell:snoozed-count')
+      cache.invalidate('shell:bootstrap')
+      setSnoozedRefreshTick((n) => n + 1)
+    }
     window.addEventListener('nambox:unauthorized', clearShellState)
     window.addEventListener('nambox:logout', clearShellState)
     window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
     window.addEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
+    window.addEventListener('nambox:snoozed-updated', onSnoozedUpdated)
     return () => {
       window.removeEventListener('nambox:unauthorized', clearShellState)
       window.removeEventListener('nambox:logout', clearShellState)
       window.removeEventListener(CF_REAUTH_EVENT, onCfReauth)
       window.removeEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
+      window.removeEventListener('nambox:snoozed-updated', onSnoozedUpdated)
     }
   }, [cache])
 
@@ -1152,6 +1201,8 @@ function AuthenticatedShell({
               onPreferences={change}
               refreshTick={syncRefreshTick}
               useHttpViews={requireAuth}
+              onSnoozedMutated={handleSnoozedMutated}
+              {...(authFetchImpl ? { authFetchImpl } : {})}
             />
           )}
         </main>

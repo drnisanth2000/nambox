@@ -15,11 +15,20 @@ export interface StoredRule extends Omit<Rule, 'then'> {
   then: RuleThen;
 }
 
+import type { CompositeAttachmentLike, CompositeMailCategory } from '../guards/compositeFingerprint.js';
+
 export interface MailInput {
   mail_id?: string;
   sender: string;
   recipient?: string;
   subject: string;
+  body_text?: string;
+  list_id?: string | null;
+  list_unsubscribe?: boolean;
+  attachments?: ReadonlyArray<CompositeAttachmentLike | string>;
+  has_attachment?: boolean;
+  attachment_exts?: readonly string[];
+  mail_category?: CompositeMailCategory;
 }
 
 export interface ExternalSuggestion {

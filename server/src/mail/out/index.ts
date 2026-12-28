@@ -1,5 +1,5 @@
 export {
-  GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MailActionRunner, type RunReport,
+  GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MAIL_UNSUBSCRIBE_TYPES, MailActionRunner, type RunReport,
 } from './runner.js';
 export {
   MAIL_CLEANUP_TYPES, MailCleanupRunner, proposeUndoBatchTrash,
@@ -11,6 +11,11 @@ export {
   type GmailSenderOptions, type MailSender, type OutgoingMessage, type ProposeReplyOptions,
   type SentCopy, type SwitchReplyFromOptions,
 } from './send.js';
+export {
+  assertPublicHttpsUrl, executeUnsubscribe, parseSanitizedMailto, UnsubscribeSsrfError,
+  type AssertPublicHttpsUrlOptions, type DnsLookupFn, type ExecuteUnsubscribeOptions,
+  type SanitizedMailto, type UnsubscribeExecutionResult, type UnsubscribeMailContext, type UnsubscribeTier,
+} from './unsubscribe.js';
 export {
   connectGmailWriter, DRAFTS, GmailRefused, type DraftMessage, type DraftSaved, type GmailChange,
   type GmailWriter,

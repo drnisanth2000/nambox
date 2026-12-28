@@ -41,12 +41,43 @@ describe('AppFrame', () => {
     expect(await screen.findByRole('heading', { name: /Inbox/ })).toBeTruthy()
   })
 
-  it('sidebar lists the V2-33 primary places in order', async () => {
+  it('sidebar lists the V2-33 primary places in order including Snoozed', async () => {
     await renderAt('/inbox')
     const nav = screen.getByRole('navigation', { name: 'Places' })
     const ordered = Array.from(nav.querySelectorAll('a, button')).map((el) => el.getAttribute('aria-label') ?? el.textContent)
-    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox'])
+    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox', 'Snoozed'])
     expect(within(nav).getByRole('link', { name: 'Inbox' }).getAttribute('aria-current')).toBe('page')
+    expect(screen.getByTestId('nav-snoozed').getAttribute('href')).toBe('/snoozed')
+  })
+
+  it('Snoozed sidebar link navigates to /snoozed and displays live badge count', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/v1/views/snoozed')) {
+        return new Response(JSON.stringify({
+          total_count: 2,
+          items: [
+            {
+              id: 'snz-1',
+              title: 'Follow up with supplier',
+              sender: 'desk@supplier.example',
+              snoozed_until: '2026-12-29T09:00:00Z',
+              snooze_note: 'Morning check',
+            },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      await renderAt('/inbox')
+      expect(await screen.findByTestId('nav-badge-snoozed')).toBeTruthy()
+      expect(screen.getByTestId('nav-badge-snoozed').textContent).toBe('2')
+      fireEvent.click(screen.getByTestId('nav-snoozed'))
+      expect(window.location.pathname).toBe('/snoozed')
+      expect(await screen.findByRole('heading', { name: 'Snoozed' })).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('sidebar groups Devices, Study, and Audit under Settings utility and retires top-level V1 routes', async () => {

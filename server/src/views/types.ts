@@ -116,3 +116,59 @@ export interface OutboxViewResponse {
   items: OutboxLedgerItem[];
   next_cursor: string | null;
 }
+
+export interface BulkCleanupMailItem {
+  id: string;
+  title: string;
+  sender: string;
+  sender_domain: string;
+  sent_at: string | null;
+  proposed_action: 'bin' | 'spam' | 'unsubscribe';
+  confidence: number;
+  has_attachments: boolean;
+  trusted_sender: boolean;
+  proposal_reason: string;
+  can_unsubscribe: boolean;
+  auth_dkim: string | null;
+}
+
+export interface BulkCleanupSenderGroup {
+  sender: string;
+  sender_domain: string;
+  count: number;
+  max_confidence: number;
+  min_confidence: number;
+  has_attachments: boolean;
+  trusted_sender: boolean;
+  warning: string | null;
+  proposal_reason: string;
+  mail_ids: string[];
+  items: BulkCleanupMailItem[];
+}
+
+export interface BulkCleanupViewResponse {
+  generated_at: string;
+  total_mails: number;
+  max_batch_size: 50;
+  groups: BulkCleanupSenderGroup[];
+}
+
+export interface SnoozedMailItem {
+  id: string;
+  current_version_id: string;
+  content_hash: string;
+  title: string;
+  sender: string | null;
+  snoozed_until: string;
+  snooze_note: string | null;
+  workspaces: string[];
+  tags: string[];
+  sensitivity: string;
+  fields: Record<string, unknown>;
+}
+
+export interface SnoozedViewResponse {
+  generated_at: string;
+  total_count: number;
+  items: SnoozedMailItem[];
+}

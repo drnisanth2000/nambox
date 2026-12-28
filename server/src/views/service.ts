@@ -6,8 +6,12 @@ import type { Sql } from 'postgres';
 import type { ActionType, ProposalState } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import { withTenant } from '../db/tenant.js';
+import { isTrustedSender, parseSenderHeader } from '../guards/mixedSender.js';
 import { INTERNAL_RECORD_KINDS_PG } from '../records/internalKinds.js';
 import type {
+  BulkCleanupMailItem,
+  BulkCleanupSenderGroup,
+  BulkCleanupViewResponse,
   LifeMapHistoryResponse,
   LifeMapItem,
   LifeMapResponse,
@@ -16,6 +20,8 @@ import type {
   OutboxLinkedRecord,
   OutboxTab,
   OutboxViewResponse,
+  SnoozedMailItem,
+  SnoozedViewResponse,
 } from './types.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -812,4 +818,224 @@ export class ViewsService {
       };
     });
   }
+
+  /**
+   * R3-15: Read-only canonical view of currently snoozed mail (`snoozed_until > now`).
+   * Expired snoozes automatically drop out of this view and resurface in Inbox at read time.
+   */
+  async getSnoozed(opts: { limit?: number } = {}): Promise<SnoozedViewResponse> {
+    const limit = parseLimit(opts.limit);
+    const now = this.now();
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      const rows = await tx<{
+        id: string;
+        current_version_id: string;
+        content_hash: string;
+        workspaces: string[] | null;
+        tags: string[] | null;
+        sensitivity: string;
+        fields: Record<string, unknown> | null;
+      }[]>`
+        SELECT id, current_version_id, content_hash, workspaces, tags, sensitivity, fields
+          FROM v_current_records
+         WHERE kind = 'mail'
+           AND NOT trashed
+           AND deleted_at IS NULL
+           AND coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
+           AND (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T'
+           AND (fields->>'snoozed_until')::timestamptz > ${now}
+         ORDER BY (fields->>'snoozed_until')::timestamptz ASC, id ASC
+         LIMIT ${limit}`;
+
+      const items: SnoozedMailItem[] = rows.map((row) => {
+        const fields = row.fields && typeof row.fields === 'object' ? row.fields : {};
+        return {
+          id: row.id,
+          current_version_id: row.current_version_id,
+          content_hash: row.content_hash,
+          title: extractTitle(fields, null),
+          sender: asNonEmptyString(fields.sender),
+          snoozed_until: asNonEmptyString(fields.snoozed_until) ?? now.toISOString(),
+          snooze_note: asNonEmptyString(fields.snooze_note),
+          workspaces: Array.isArray(row.workspaces) ? row.workspaces : [],
+          tags: Array.isArray(row.tags) ? row.tags : [],
+          sensitivity: row.sensitivity,
+          fields,
+        };
+      });
+
+      return {
+        generated_at: now.toISOString(),
+        total_count: items.length,
+        items,
+      };
+    });
+  }
+
+  /**
+   * R3-14 (#16, D5, M2): Returns non-PHI, non-vault, non-held inbox mail proposed for
+   * `bin` / `spam` / `unsubscribe`, grouped by normalized sender with `confidence`,
+   * `has_attachments`, `trusted_sender` warning flags, and `proposal_reason`.
+   */
+  async getBulkCleanup(opts: { limit?: number } = {}): Promise<BulkCleanupViewResponse> {
+    const limit = parseLimit(opts.limit ?? MAX_LIMIT);
+    const now = this.now();
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      const rows = await tx<{
+        id: string;
+        fields: Record<string, unknown> | null;
+        occurred_at: Date | string | null;
+        created_at: Date | string;
+      }[]>`
+        SELECT id, fields, occurred_at, created_at
+          FROM v_current_records
+         WHERE kind = 'mail'
+           AND NOT trashed
+           AND deleted_at IS NULL
+           AND sensitivity NOT IN ('phi', 'vault')
+           AND coalesce(fields->>'sensitivity', 'normal') <> 'phi'
+           AND fields->>'held' IS NULL
+           AND coalesce(fields->>'patient_classified', 'false') <> 'true'
+           AND coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+           AND NOT (
+             coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
+             AND (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T'
+             AND (fields->>'snoozed_until')::timestamptz > ${now}
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM action_proposals ap
+              WHERE ap.state = 'approved'
+                AND ap.outcome IS DISTINCT FROM 'failed'
+                AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
+                AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+           )
+         ORDER BY coalesce(occurred_at, created_at) DESC, id DESC
+         LIMIT ${limit * 3}`;
+
+      const bySender = new Map<string, BulkCleanupMailItem[]>();
+      let totalMails = 0;
+
+      for (const row of rows) {
+        if (totalMails >= limit) break;
+        const fields = row.fields && typeof row.fields === 'object' ? row.fields : {};
+        const proposal = extractCleanupProposal(fields);
+        if (!proposal) continue;
+
+        const rawSender = asNonEmptyString(fields.sender) ?? 'unknown@sender.invalid';
+        const parsedSender = parseSenderHeader(rawSender);
+        const sender = parsedSender.email || rawSender.toLowerCase();
+        const senderDomain = parsedSender.domain || (sender.includes('@') ? sender.split('@')[1] ?? '' : '');
+        const hasAttachments =
+          fields.has_pdf_attachment === true
+          || (Array.isArray(fields.attachments) && fields.attachments.length > 0);
+        const trustedSender = isTrustedSender(rawSender);
+        const canUnsubscribe = Boolean(
+          asNonEmptyString(fields.list_unsubscribe_url) || asNonEmptyString(fields.list_unsubscribe_mailto),
+        );
+        const authDkim = asNonEmptyString(fields.auth_dkim);
+
+        const item: BulkCleanupMailItem = {
+          id: row.id,
+          title: extractTitle(fields, null),
+          sender,
+          sender_domain: senderDomain,
+          sent_at: asNonEmptyString(fields.sent_at) ?? iso(row.occurred_at) ?? iso(row.created_at),
+          proposed_action: proposal.action,
+          confidence: proposal.confidence,
+          has_attachments: hasAttachments,
+          trusted_sender: trustedSender,
+          proposal_reason: proposal.reason,
+          can_unsubscribe: canUnsubscribe,
+          auth_dkim: authDkim,
+        };
+        const list = bySender.get(sender) ?? [];
+        list.push(item);
+        bySender.set(sender, list);
+        totalMails += 1;
+      }
+
+      const groups: BulkCleanupSenderGroup[] = [...bySender.entries()]
+        .map(([sender, items]) => {
+          const hasAttachments = items.some((i) => i.has_attachments);
+          const trustedSender = items.some((i) => i.trusted_sender);
+          const confidences = items.map((i) => i.confidence);
+          const warnings: string[] = [];
+          if (trustedSender) warnings.push('Trusted sender — review carefully before binning');
+          if (hasAttachments) warnings.push('Contains attachments');
+          return {
+            sender,
+            sender_domain: items[0]!.sender_domain,
+            count: items.length,
+            max_confidence: Math.max(...confidences),
+            min_confidence: Math.min(...confidences),
+            has_attachments: hasAttachments,
+            trusted_sender: trustedSender,
+            warning: warnings.length > 0 ? warnings.join('; ') : null,
+            proposal_reason: items[0]!.proposal_reason,
+            mail_ids: items.map((i) => i.id),
+            items,
+          };
+        })
+        .sort((a, b) => (b.count - a.count) || a.sender.localeCompare(b.sender));
+
+      return {
+        generated_at: now.toISOString(),
+        total_mails: totalMails,
+        max_batch_size: 50,
+        groups,
+      };
+    });
+  }
+}
+
+function normalizeCleanupAction(raw: unknown): 'bin' | 'spam' | 'unsubscribe' | null {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'bin' || v === 'trash' || v === 'mail.trash' || v === 'ignore_and_bin') return 'bin';
+  if (v === 'spam' || v === 'mark_spam') return 'spam';
+  if (v === 'unsubscribe' || v === 'mail.unsubscribe') return 'unsubscribe';
+  return null;
+}
+
+function extractCleanupProposal(
+  fields: Record<string, unknown>,
+): { action: 'bin' | 'spam' | 'unsubscribe'; confidence: number; reason: string } | null {
+  for (const key of ['ai_suggestion', 'decision_suggestion', 'ml_suggestion', 'rule_suggestion'] as const) {
+    const raw = fields[key];
+    if (!raw) continue;
+    let obj: Record<string, unknown> | null = null;
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        continue;
+      }
+    } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+      obj = raw as Record<string, unknown>;
+    }
+    if (!obj) continue;
+    const action = normalizeCleanupAction(obj.action ?? obj.proposed_action ?? obj.disposition);
+    if (!action) continue;
+    const conf = typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
+      ? Math.max(0, Math.min(1, obj.confidence))
+      : 0.85;
+    const reason = asNonEmptyString(obj.rationale)
+      ?? asNonEmptyString(obj.reason)
+      ?? asNonEmptyString(obj.summary)
+      ?? `Proposed for ${action} by ${key.replace('_suggestion', '')}`;
+    return { action, confidence: conf, reason };
+  }
+
+  const direct = normalizeCleanupAction(fields.proposed_action ?? fields.disposition);
+  if (direct) {
+    const conf = typeof fields.proposal_confidence === 'number' && Number.isFinite(fields.proposal_confidence)
+      ? Math.max(0, Math.min(1, fields.proposal_confidence))
+      : 0.85;
+    const reason = asNonEmptyString(fields.proposal_reason) ?? `Proposed for ${direct}`;
+    return { action: direct, confidence: conf, reason };
+  }
+  return null;
 }

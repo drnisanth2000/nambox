@@ -204,7 +204,10 @@ function RuleItem({
   onConfirmDelete: () => void
   onCancelDelete: () => void
 }) {
-  const conditions = CONDITION_LABELS.filter(({ key }) => Boolean(rule.when[key]?.trim()))
+  const conditions = CONDITION_LABELS.filter(({ key }) => {
+    const val = rule.when[key]
+    return typeof val === 'string' && Boolean(val.trim())
+  })
 
   return (
     <article aria-label={rule.name}>

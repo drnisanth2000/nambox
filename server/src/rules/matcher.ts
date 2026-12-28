@@ -1,4 +1,5 @@
 import type { SetupState } from '../../../web/src/api/contract.js';
+import { isDestructiveRuleAction, matchesCompositeRule } from '../guards/compositeFingerprint.js';
 import type {
   EvaluatedSuggestion, EvaluationResult, ExternalSuggestion, MailAction, MailInput,
   RuleAuthority, StoredRule, SuggestionOverride, SuppressedSuggestion,
@@ -48,8 +49,20 @@ export function extractAddresses(raw: string | undefined): string[] {
 }
 
 /** Returns true when an enabled rule has at least one condition and all set conditions match the mail. */
-export function ruleMatchesMail(rule: Pick<StoredRule, 'enabled' | 'when'>, mail: MailInput): boolean {
+export function ruleMatchesMail(rule: Pick<StoredRule, 'enabled' | 'when'> & Partial<Pick<StoredRule, 'then'>>, mail: MailInput): boolean {
   if (!rule.enabled) return false;
+  const action = rule.then?.action ?? null;
+  // R3-12 (D16): Destructive rules and composite-fingerprinted rules ALWAYS go through matchesCompositeRule
+  // so sender-only destructive rules and protected-document/transactional breakouts are enforced.
+  if (
+    isDestructiveRuleAction(action)
+    || rule.when.list_id !== undefined
+    || rule.when.mail_category !== undefined
+    || rule.when.has_attachment !== undefined
+    || rule.when.subject_pattern !== undefined
+  ) {
+    return matchesCompositeRule(rule, mail);
+  }
   const { sender, recipient, subject_has } = rule.when;
   let checked = 0;
 

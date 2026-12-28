@@ -169,6 +169,11 @@
   color: var(--tile-green-fg, #1F7A55);
 }
 
+.tileTeal {
+  background: var(--tile-teal-bg, #E0F2FE);
+  color: var(--tile-teal-fg, #0369A1);
+}
+
 .primeLabel {
   font-size: 10.5px;
   font-weight: 600;
@@ -180,6 +185,7 @@
 .primeLabelAmber { color: var(--tile-amber-fg, #B45309); }
 .primeLabelPurple { color: var(--tile-purple-fg, #6B4C9A); }
 .primeLabelGreen { color: var(--tile-green-fg, #1F7A55); }
+.primeLabelTeal { color: var(--tile-teal-fg, #0369A1); }
 
 .collapseIconBtn {
   width: 28px;

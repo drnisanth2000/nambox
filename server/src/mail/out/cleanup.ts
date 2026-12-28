@@ -49,6 +49,7 @@ interface MailRow {
   body: string;
   attachments: VersionContent['attachments'];
   trashed: boolean;
+  isProtected?: boolean;
 }
 
 interface PreparedMail {
@@ -165,6 +166,9 @@ export class MailCleanupRunner {
       const targets: PreparedMail[] = [];
       for (const mailId of mailIds) {
         const mail = await this.mail(tx, mailId);
+        if (a.action_type === 'mail.trash_batch' && mail?.isProtected) {
+          return { a, invalidReason: 'protected_record_excluded: protected patient, vault, or held records cannot be bulk trashed' as const };
+        }
         const ref = mail?.fields.gmail as { gmail_id?: string | null } | undefined;
         const prevLoc = (mail?.fields.gmail_state as { prior_location?: string } | undefined)?.prior_location;
         targets.push({
@@ -352,11 +356,29 @@ export class MailCleanupRunner {
 
   private async mail(tx: TransactionSql, mailId: string): Promise<MailRow | undefined> {
     if (!UUID.test(mailId)) return undefined;
-    const [row] = await tx<MailRow[]>`
-      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed
+    const [row] = await tx<(MailRow & { sensitivity: string; has_fields_enc: boolean; has_body_enc: boolean })[]>`
+      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed,
+             v.sensitivity, (v.fields_enc IS NOT NULL) AS has_fields_enc, (v.body_enc IS NOT NULL) AS has_body_enc
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ${mailId} AND r.kind = 'mail'`;
-    return row;
+    if (!row) return undefined;
+    const isProtected = row.sensitivity === 'phi'
+      || row.sensitivity === 'vault'
+      || row.has_fields_enc
+      || row.has_body_enc
+      || row.fields.sensitivity === 'phi'
+      || row.fields.patient_classified === true
+      || (row.fields.held !== undefined && row.fields.held !== null && row.fields.held !== false && row.fields.held !== '');
+    return {
+      record_id: row.record_id,
+      version_id: row.version_id,
+      kind: row.kind,
+      fields: row.fields,
+      body: row.body,
+      attachments: row.attachments,
+      trashed: row.trashed,
+      isProtected,
+    };
   }
 }
 

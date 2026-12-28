@@ -7,7 +7,8 @@
 import type { Sql, TransactionSql } from 'postgres';
 import type { ActionType } from '../../../../web/src/api/contract.js';
 import {
-  GMAIL_CHANGE_TYPES, isGmailChange, isMailSend, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES,
+  GMAIL_CHANGE_TYPES, isGmailChange, isMailSend, isMailUnsubscribe,
+  MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MAIL_UNSUBSCRIBE_TYPES,
 } from '../../../../web/src/api/core/actions.js';
 import { appendAuditEvent } from '../../db/audit.js';
 import { uuidv7, type Json } from '../../db/canonical.js';
@@ -20,11 +21,16 @@ import {
   type MailSender, type OutgoingMessage, type SentCopy,
 } from './send.js';
 import {
+  executeUnsubscribe, type DnsLookupFn, type UnsubscribeExecutionResult, type UnsubscribeMailContext,
+} from './unsubscribe.js';
+import {
   GmailRefused, type DraftMessage, type DraftSaved, type GmailChange, type GmailWriter,
 } from './writer.js';
 
 /** The action types this runner carries out, shared with approval. Batch Trash is B5. */
-export { GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES } from '../../../../web/src/api/core/actions.js';
+export {
+  GMAIL_CHANGE_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MAIL_UNSUBSCRIBE_TYPES,
+} from '../../../../web/src/api/core/actions.js';
 type ChangeType = 'mail.archive' | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
   | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam';
 
@@ -67,6 +73,10 @@ export class MailActionRunner {
       tenantId: string;
       writer: GmailWriter;
       sender?: MailSender;
+      fetchImpl?: typeof fetch;
+      dnsLookup?: DnsLookupFn;
+      blockedHosts?: readonly string[];
+      blockedIps?: readonly string[];
       now?: () => Date;
     },
   ) {}
@@ -76,7 +86,7 @@ export class MailActionRunner {
   }
 
   private supportedTypes(): ActionType[] {
-    const types: ActionType[] = [...GMAIL_CHANGE_TYPES];
+    const types: ActionType[] = [...GMAIL_CHANGE_TYPES, ...MAIL_UNSUBSCRIBE_TYPES];
     if (this.o.sender) types.push(...MAIL_SEND_TYPES);
     if (this.o.writer.saveDraft) types.push(...MAIL_DRAFT_TYPES);
     return types;
@@ -199,15 +209,48 @@ export class MailActionRunner {
         return { a, kind: 'draft' as const, draft: draftOf(a, orig) };
       }
 
+      if (isMailUnsubscribe(a.action_type)) {
+        const mail = await this.mail(tx, a);
+        if (!mail || mail.fields.deleted_for_good === true) {
+          return { a, refusal: 'this record is not a mail NamBox can unsubscribe from' };
+        }
+        const ref = mail.fields.gmail as { gmail_id?: string | null } | undefined;
+        const rawAttachments = Array.isArray(mail.fields.attachments)
+          ? (mail.fields.attachments as Array<{ name?: unknown; type?: unknown }>)
+              .filter((att) => typeof att?.name === 'string')
+              .map((att) => ({
+                name: att.name as string,
+                ...(typeof att.type === 'string' ? { type: att.type } : {}),
+              }))
+          : [];
+        const mailCtx: UnsubscribeMailContext = {
+          recordId: mail.record_id,
+          sender: typeof mail.fields.sender === 'string' ? mail.fields.sender : '',
+          subject: typeof mail.fields.title === 'string' ? mail.fields.title : '',
+          bodyText: mail.body,
+          authDkim: typeof mail.fields.auth_dkim === 'string' ? mail.fields.auth_dkim : null,
+          listUnsubscribeUrl: typeof mail.fields.list_unsubscribe_url === 'string' ? mail.fields.list_unsubscribe_url : null,
+          listUnsubscribeMailto: typeof mail.fields.list_unsubscribe_mailto === 'string' ? mail.fields.list_unsubscribe_mailto : null,
+          listUnsubscribeOneClick: mail.fields.list_unsubscribe_one_click === true,
+          listId: typeof mail.fields.list_id === 'string' ? mail.fields.list_id : null,
+          gmailId: ref?.gmail_id ?? null,
+          attachments: rawAttachments,
+        };
+        const targetDomain = typeof a.params.target_domain === 'string' ? a.params.target_domain : '';
+        const fromAddress = typeof a.params.from_address === 'string' ? a.params.from_address : null;
+        return { a, kind: 'unsubscribe' as const, mailCtx, targetDomain, fromAddress };
+      }
+
       return { skip: true as const };
     });
     if ('skip' in prep) return null;
     if ('held' in prep) return 'heldByKillSwitch';
 
-    // 2. Contact Gmail / SMTP outside any transaction.
+    // 2. Contact Gmail / SMTP / RFC 8058 endpoint outside any transaction.
     let error: string | null = 'refusal' in prep ? prep.refusal : null;
     let sent: { messageId: string; copy: SentCopy | null; rejected?: string[] } | undefined;
     let draftSaved: DraftSaved | undefined;
+    let unsubscribed: UnsubscribeExecutionResult | undefined;
 
     if (error === null) {
       try {
@@ -251,6 +294,23 @@ export class MailActionRunner {
           });
           if (heldNow) return 'heldByKillSwitch';
           draftSaved = await this.o.writer.saveDraft!(prep.draft);
+        } else if (prep.kind === 'unsubscribe') {
+          const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+            const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+            return Boolean(kill?.is_on);
+          });
+          if (heldNow) return 'heldByKillSwitch';
+          unsubscribed = await executeUnsubscribe({
+            mail: prep.mailCtx,
+            targetDomain: prep.targetDomain,
+            fromAddress: prep.fromAddress,
+            writer: this.o.writer,
+            ...(this.o.sender ? { sender: this.o.sender } : {}),
+            ...(this.o.fetchImpl ? { fetchImpl: this.o.fetchImpl } : {}),
+            ...(this.o.dnsLookup ? { dnsLookup: this.o.dnsLookup } : {}),
+            ...(this.o.blockedHosts ? { blockedHosts: this.o.blockedHosts } : {}),
+            ...(this.o.blockedIps ? { blockedIps: this.o.blockedIps } : {}),
+          });
         }
       } catch (e) {
         if (e instanceof GmailRefused && e.code === 'unreachable' && prep.a.action_type === 'mail.delete_forever') {
@@ -260,7 +320,11 @@ export class MailActionRunner {
         if (e instanceof GmailRefused || e instanceof SmtpRefused) {
           error = e.message;
         } else {
-          error = prep.kind === 'send' ? 'Gmail refused to send the mail' : 'Gmail refused the change';
+          error = prep.kind === 'send'
+            ? 'Gmail refused to send the mail'
+            : prep.kind === 'unsubscribe'
+              ? 'Unsubscribe execution failed'
+              : 'Gmail refused the change';
         }
       }
     }
@@ -272,7 +336,7 @@ export class MailActionRunner {
       try {
         return await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
           // Canonical lock order: records -> audit_heads -> action_proposals (matches changeRecord & ServerApi).
-          if (recordId && error === null && isGmailChange(prep.a.action_type)) {
+          if (recordId && error === null && (isGmailChange(prep.a.action_type) || isMailUnsubscribe(prep.a.action_type))) {
             await tx`SELECT 1 FROM records WHERE id = ${recordId} FOR NO KEY UPDATE`;
           }
           await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.o.tenantId} FOR UPDATE`;
@@ -480,6 +544,57 @@ export class MailActionRunner {
               actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
               contentHash: a.action_hash, detail, receipt,
             });
+            await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
+                     WHERE id = ${a.id}`;
+            return 'committed';
+          }
+
+          if (isMailUnsubscribe(a.action_type) && unsubscribed) {
+            const receipt: Record<string, Json> = {
+              provider: 'unsubscribe',
+              at,
+              tier: unsubscribed.tier,
+              target_domain: unsubscribed.target_domain,
+              binned_in_gmail: unsubscribed.binned_in_gmail,
+              mute_fingerprint: unsubscribed.mute_fingerprint.fingerprint_key,
+              ...(unsubscribed.http_status !== undefined ? { http_status: unsubscribed.http_status } : {}),
+              ...(unsubscribed.mailto_address ? { mailto_address: unsubscribed.mailto_address } : {}),
+              ...(unsubscribed.smtp_message_id ? { smtp_message_id: unsubscribed.smtp_message_id } : {}),
+              ...(unsubscribed.fallback_reason ? { fallback_reason: unsubscribed.fallback_reason } : {}),
+            };
+            const mail = await this.mail(tx, a);
+            if (mail && mail.fields.deleted_for_good !== true) {
+              const prevState = (mail.fields.gmail_state as unknown as (GmailState & { prior_location?: string }) | undefined)
+                ?? { read: false, starred: false, location: 'in_folder' };
+              const nextState: Record<string, Json> = { ...(prevState as unknown as Record<string, Json>) };
+              if (unsubscribed.binned_in_gmail) {
+                if (prevState.location !== 'trash') nextState.prior_location = prevState.location;
+                nextState.location = 'trash';
+              }
+              await changeRecord(tx, this.o.tenantId, {
+                recordId: mail.record_id,
+                baseVersionId: mail.version_id,
+                content: {
+                  fields: {
+                    ...mail.fields,
+                    inbox_state: 'archived',
+                    gmail_state: nextState,
+                  },
+                  body: mail.body,
+                  attachments: mail.attachments,
+                  trashed: mail.trashed,
+                },
+                actor: SYSTEM,
+                source: 'approval',
+                action: a.action_type,
+                audit: { detail, receipt },
+              });
+            } else {
+              await appendAuditEvent(tx, this.o.tenantId, {
+                actorId: null, actorKind: 'system', action: a.action_type, outcome: 'committed',
+                contentHash: a.action_hash, detail, receipt,
+              });
+            }
             await tx`UPDATE action_proposals SET outcome = 'committed', receipt = ${JSON.stringify(receipt)}::text::jsonb
                      WHERE id = ${a.id}`;
             return 'committed';

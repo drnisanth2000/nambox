@@ -61,6 +61,7 @@ const ACTION_TITLES: Record<ActionType, string> = {
   'mail.trash': 'Move to Bin',
   'mail.delete_forever': 'Delete Forever',
   'mail.unspam': 'Rescue from Spam',
+  'mail.unsubscribe': 'Unsubscribe',
   'mail.trash_batch': 'Move Batch to Bin',
   'mail.untrash_batch': 'Restore Batch from Bin',
   'pdf.file': 'File Document',

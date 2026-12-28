@@ -21,6 +21,8 @@ export interface ObservedMail {
   uid: number;
   /** Gmail's id for the mail, the same in every folder (X-GM-MSGID); null off Gmail. */
   gmailId: string | null;
+  /** Gmail's thread id (X-GM-THRID); null/undefined off Gmail (R3-15 auto-unsnooze on reply). */
+  threadId?: string | null;
   read: boolean;
   starred: boolean;
   /** The owner's labels; Gmail's system labels (\Inbox, \Important ...) are left out. */
@@ -258,12 +260,13 @@ class ImapFlowClient implements MailClient {
     const client = this.client;
     const uids = async (query: Parameters<ImapFlow['search']>[0]): Promise<number[]> =>
       ((await client.search(query, { uid: true })) || []).sort((a, b) => a - b);
-    const observed = (m: { uid: number; emailId?: string | undefined; flags?: Set<string> | undefined;
-      labels?: Set<string> | undefined }) => {
+    const observed = (m: { uid: number; emailId?: string | undefined; threadId?: string | undefined;
+      flags?: Set<string> | undefined; labels?: Set<string> | undefined }) => {
       const category = detectCategoryFromLabels(m.labels);
       return {
         uid: m.uid,
         gmailId: m.emailId ?? null,
+        ...(m.threadId ? { threadId: m.threadId } : {}),
         read: m.flags?.has('\\Seen') ?? false,
         starred: m.flags?.has('\\Flagged') ?? false,
         labels: ownLabels(m.labels),
@@ -284,7 +287,7 @@ class ImapFlowClient implements MailClient {
       uidsSince: (day) => uids({ since: day }),
       async *fetch(list) {
         if (list.length === 0) return;
-        const query = { uid: true, source: true, flags: true, labels: true, emailId: true } as const;
+        const query = { uid: true, source: true, flags: true, labels: true, emailId: true, threadId: true } as const;
         for await (const m of client.fetch(list.join(','), query, { uid: true })) {
           if (m.source) yield { ...observed(m), source: m.source };
         }
@@ -292,7 +295,7 @@ class ImapFlowClient implements MailClient {
       async observe() {
         if (box.exists === 0) return [];
         const out: ObservedMail[] = [];
-        for await (const m of client.fetch('1:*', { uid: true, flags: true, labels: true, emailId: true })) {
+        for await (const m of client.fetch('1:*', { uid: true, flags: true, labels: true, emailId: true, threadId: true })) {
           out.push(observed(m));
         }
         return out;

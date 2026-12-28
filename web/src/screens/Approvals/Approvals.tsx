@@ -39,6 +39,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'mail.trash': 'Move email to Trash',
   'mail.delete_forever': 'Delete email forever',
   'mail.unspam': 'Rescue email from Spam',
+  'mail.unsubscribe': 'Unsubscribe from sender',
   'mail.trash_batch': 'Move batch to Trash',
   'mail.untrash_batch': 'Restore batch from Trash',
   'pdf.file': 'File PDF',

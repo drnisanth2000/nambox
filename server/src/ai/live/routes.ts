@@ -1259,6 +1259,15 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         for (const r of queried.rows) {
           if (r.current.trashed) continue;
           if (isPhiOrProtectedRecord(r)) continue;
+          const inboxState = r.current.fields.inbox_state;
+          if (inboxState === 'triaged' || inboxState === 'archived' || inboxState === 'done') continue;
+          if (
+            inboxState === 'snoozed'
+            && typeof r.current.fields.snoozed_until === 'string'
+            && Date.parse(r.current.fields.snoozed_until) > Date.now()
+          ) {
+            continue;
+          }
           const disp = r.current.fields.disposition;
           if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
           if (isAlreadyScoredExternally(r.current.fields)) continue;
@@ -1807,6 +1816,15 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             if (r.current.trashed) continue;
             if (isPhiOrProtectedRecord(r)) {
               skippedPhi += 1;
+              continue;
+            }
+            const inboxState = r.current.fields.inbox_state;
+            if (inboxState === 'triaged' || inboxState === 'archived' || inboxState === 'done') continue;
+            if (
+              inboxState === 'snoozed'
+              && typeof r.current.fields.snoozed_until === 'string'
+              && Date.parse(r.current.fields.snoozed_until) > Date.now()
+            ) {
               continue;
             }
             const disp = r.current.fields.disposition;

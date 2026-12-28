@@ -26,6 +26,18 @@ export interface ParsedMail {
   attachments: AttachmentInfo[];
   /** True when the message contains a List-Unsubscribe header (fallback promotions signal). */
   listUnsubscribe?: boolean;
+  /** First https:// URI from List-Unsubscribe header (RFC 2369 / RFC 8058). */
+  listUnsubscribeUrl?: string;
+  /** First mailto: URI from List-Unsubscribe header (RFC 2369). */
+  listUnsubscribeMailto?: string;
+  /** True when List-Unsubscribe-Post contains List-Unsubscribe=One-Click (RFC 8058). */
+  listUnsubscribeOneClick?: boolean;
+  /** Normalized List-Id header value when present. */
+  listId?: string;
+  /** Parsed Authentication-Results tokens (spf, dkim, dmarc). */
+  authSpf?: string;
+  authDkim?: string;
+  authDmarc?: string;
   /** Lowercased addresses from Delivered-To headers (fallback for recipient backfill on BCC mail). */
   deliveredTo?: string[];
 }
@@ -62,6 +74,97 @@ function extractDeliveredTo(headerLines: ReadonlyArray<{ key: string; line: stri
   return [];
 }
 
+function headerValue(line: string, name: string): string {
+  const idx = line.indexOf(':');
+  if (idx < 0) return line.trim();
+  if (line.slice(0, idx).trim().toLowerCase() !== name) return '';
+  return line.slice(idx + 1).replace(/\r?\n[ \t]+/g, ' ').trim();
+}
+
+function extractAuthResults(
+  headerLines: ReadonlyArray<{ key: string; line: string }> | undefined,
+): { authSpf?: string; authDkim?: string; authDmarc?: string } {
+  let authSpf: string | undefined;
+  let authDkim: string | undefined;
+  let authDmarc: string | undefined;
+  for (const h of headerLines ?? []) {
+    if (h.key.toLowerCase() !== 'authentication-results') continue;
+    const val = headerValue(h.line, 'authentication-results');
+    if (!val) continue;
+    if (!authSpf) {
+      const m = /\bspf=([a-z0-9_-]+)/i.exec(val);
+      if (m?.[1]) authSpf = m[1].toLowerCase();
+    }
+    if (!authDkim) {
+      const m = /\bdkim=([a-z0-9_-]+)/i.exec(val);
+      if (m?.[1]) authDkim = m[1].toLowerCase();
+    }
+    if (!authDmarc) {
+      const m = /\bdmarc=([a-z0-9_-]+)/i.exec(val);
+      if (m?.[1]) authDmarc = m[1].toLowerCase();
+    }
+    if (authSpf && authDkim && authDmarc) break;
+  }
+  return {
+    ...(authSpf ? { authSpf } : {}),
+    ...(authDkim ? { authDkim } : {}),
+    ...(authDmarc ? { authDmarc } : {}),
+  };
+}
+
+function extractListHeaders(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): {
+  listUnsubscribe: boolean;
+  listUnsubscribeUrl?: string;
+  listUnsubscribeMailto?: string;
+  listUnsubscribeOneClick: boolean;
+  listId?: string;
+} {
+  let listUnsubscribe = false;
+  let listUnsubscribeUrl: string | undefined;
+  let listUnsubscribeMailto: string | undefined;
+  let listUnsubscribeOneClick = false;
+  let listId: string | undefined;
+
+  for (const h of headerLines ?? []) {
+    const key = h.key.toLowerCase();
+    if (key === 'list-unsubscribe') {
+      const val = headerValue(h.line, 'list-unsubscribe');
+      if (!val) continue;
+      listUnsubscribe = true;
+      const matches = val.matchAll(/<([^<>]+)>/g);
+      for (const m of matches) {
+        const uri = m[1]?.trim();
+        if (!uri) continue;
+        if (!listUnsubscribeUrl && /^https:\/\//i.test(uri)) {
+          listUnsubscribeUrl = uri;
+        } else if (!listUnsubscribeMailto && /^mailto:/i.test(uri)) {
+          listUnsubscribeMailto = uri;
+        }
+      }
+    } else if (key === 'list-unsubscribe-post') {
+      const val = headerValue(h.line, 'list-unsubscribe-post');
+      if (/list-unsubscribe\s*=\s*one-click/i.test(val)) {
+        listUnsubscribeOneClick = true;
+      }
+    } else if (key === 'list-id' && !listId) {
+      const val = headerValue(h.line, 'list-id');
+      if (val) {
+        const angled = /<([^<>]+)>/.exec(val);
+        const normalized = (angled ? angled[1]! : val).trim().toLowerCase();
+        if (normalized) listId = normalized;
+      }
+    }
+  }
+
+  return {
+    listUnsubscribe,
+    ...(listUnsubscribeUrl ? { listUnsubscribeUrl } : {}),
+    ...(listUnsubscribeMailto ? { listUnsubscribeMailto } : {}),
+    listUnsubscribeOneClick,
+    ...(listId ? { listId } : {}),
+  };
+}
+
 /** Resolves Gmail tab category: IMAP X-GM-LABELS first, then List-Unsubscribe header fallback, else primary. */
 export function resolveGmailCategory(
   imapCategory: GmailCategory | null | undefined,
@@ -83,11 +186,8 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
     size: a.size,
     type: a.contentType || 'application/octet-stream',
   }));
-  const hasListUnsubscribe = (mail.headerLines ?? []).some((h) => {
-    if (h.key.toLowerCase() !== 'list-unsubscribe') return false;
-    const value = h.line.replace(/^list-unsubscribe:\s*/i, '').trim();
-    return value.length > 0;
-  });
+  const listHeaders = extractListHeaders(mail.headerLines);
+  const authResults = extractAuthResults(mail.headerLines);
   const deliveredTo = extractDeliveredTo(mail.headerLines);
   // A mail with no Message-ID is recognised by its headers plus a digest of its content.
   const contentDigest = sha256(JSON.stringify({ text, attachments }));
@@ -103,7 +203,12 @@ export async function parseMail(raw: Buffer): Promise<ParsedMail> {
     sentAt,
     text,
     attachments,
-    ...(hasListUnsubscribe ? { listUnsubscribe: true } : {}),
+    ...(listHeaders.listUnsubscribe ? { listUnsubscribe: true } : {}),
+    ...(listHeaders.listUnsubscribeUrl ? { listUnsubscribeUrl: listHeaders.listUnsubscribeUrl } : {}),
+    ...(listHeaders.listUnsubscribeMailto ? { listUnsubscribeMailto: listHeaders.listUnsubscribeMailto } : {}),
+    ...(listHeaders.listUnsubscribeOneClick ? { listUnsubscribeOneClick: true } : {}),
+    ...(listHeaders.listId ? { listId: listHeaders.listId } : {}),
+    ...authResults,
     ...(deliveredTo.length > 0 ? { deliveredTo } : {}),
   };
 }

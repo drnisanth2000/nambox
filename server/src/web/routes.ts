@@ -1209,6 +1209,28 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onError: deps.mailV2?.onError ?? deps.onError ?? (() => {}),
   });
 
+  api.post('/mail/:id/snooze', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.snoozeMail !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const id = c.req.param('id');
+    const updated = await rec.snoozeMail(id, {
+      snoozed_until: typeof body.snoozed_until === 'string' ? body.snoozed_until : '',
+      ...(body.snooze_note !== undefined ? { snooze_note: body.snooze_note as string } : {}),
+    });
+    eventBus.publish('records.changed', id, deps.tenantId);
+    return c.json(updated);
+  });
+
+  api.post('/mail/:id/unsnooze', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.unsnoozeMail !== 'function') return notBuiltResponse(c);
+    const id = c.req.param('id');
+    const updated = await rec.unsnoozeMail(id);
+    eventBus.publish('records.changed', id, deps.tenantId);
+    return c.json(updated);
+  });
+
   mountFilingRoutes(api, {
     ...(deps.records ? { records: deps.records } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),

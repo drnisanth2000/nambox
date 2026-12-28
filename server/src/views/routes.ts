@@ -9,7 +9,8 @@ import type { ViewsService } from './service.js';
 import type { OutboxTab } from './types.js';
 
 export interface ViewsRouteDeps {
-  service?: Pick<ViewsService, 'getLifeMap' | 'getLifeMapHistory' | 'getOutbox'>;
+  service?: Pick<ViewsService, 'getLifeMap' | 'getLifeMapHistory' | 'getOutbox'>
+    & Partial<Pick<ViewsService, 'getSnoozed' | 'getBulkCleanup'>>;
 }
 
 function parseOptionalInt(raw: string | undefined, name: string): number | undefined {
@@ -87,5 +88,23 @@ export function mountViewsRoutes(api: Hono, deps: ViewsRouteDeps = {}): void {
       ...(cursor ? { cursor } : {}),
     });
     return c.json(data);
+  });
+
+  api.get('/views/snoozed', async (c) => {
+    const svc = requireService();
+    if (!svc || typeof svc.getSnoozed !== 'function') {
+      return c.json({ code: 'not_built', message: 'Snoozed view is not configured on this server' }, 501);
+    }
+    const limit = parseOptionalInt(c.req.query('limit'), 'limit');
+    return c.json(await svc.getSnoozed({ ...(limit !== undefined ? { limit } : {}) }));
+  });
+
+  api.get('/views/bulk-cleanup', async (c) => {
+    const svc = requireService();
+    if (!svc || typeof svc.getBulkCleanup !== 'function') {
+      return c.json({ code: 'not_built', message: 'Bulk cleanup view is not configured on this server' }, 501);
+    }
+    const limit = parseOptionalInt(c.req.query('limit'), 'limit');
+    return c.json(await svc.getBulkCleanup({ ...(limit !== undefined ? { limit } : {}) }));
   });
 }

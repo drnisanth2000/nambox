@@ -165,6 +165,15 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     coreMailFacet('decision_suggestion', 'Decision Suggestion', 'text'),
     coreMailFacet('ml_suggestion', 'ML Suggestion', 'text'),
     coreMailFacet('rule_suggestion', 'Rule Suggestion', 'text'),
+    // R3-13 / R3-15 Authentication-Results, List-Unsubscribe, List-Id & Gmail Thread ID
+    coreMailFacet('auth_spf', 'SPF Result', 'text'),
+    coreMailFacet('auth_dkim', 'DKIM Result', 'text'),
+    coreMailFacet('auth_dmarc', 'DMARC Result', 'text'),
+    coreMailFacet('list_unsubscribe_url', 'List-Unsubscribe URL', 'url'),
+    coreMailFacet('list_unsubscribe_mailto', 'List-Unsubscribe Mailto', 'text'),
+    coreMailFacet('list_unsubscribe_one_click', 'List-Unsubscribe One-Click', 'bool'),
+    coreMailFacet('list_id', 'List ID', 'text'),
+    coreMailFacet('thread_id', 'Thread ID', 'text'),
   ],
   packs: [],
 };

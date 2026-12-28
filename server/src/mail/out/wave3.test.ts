@@ -32,6 +32,7 @@ import {
   assertPublicHttpsUrl,
   executeUnsubscribe,
   parseSanitizedMailto,
+  postPinnedHttpsOneClick,
   UnsubscribeSsrfError,
 } from './unsubscribe.js';
 
@@ -1079,5 +1080,47 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     expect(restored.current.fields.inbox_state).toBe('triage');
     expect(restored.current.fields.snoozed_until).toBeUndefined();
     expect(restored.current.fields.snooze_note).toBeUndefined();
+  });
+
+  it('postPinnedHttpsOneClick supports both Node 22 { all: true } and scalar lookup signatures (Adversarial Major #1)', async () => {
+    let capturedOpts: Record<string, unknown> | undefined;
+    const fakeReq = {
+      on: vi.fn(),
+      end: vi.fn(),
+      destroy: vi.fn(),
+    };
+    const fakeRequestImpl = vi.fn((options: Record<string, unknown>, cb: (res: { statusCode: number; resume: () => void }) => void) => {
+      capturedOpts = options;
+      queueMicrotask(() => cb({ statusCode: 202, resume: () => {} }));
+      return fakeReq;
+    });
+
+    const result = await postPinnedHttpsOneClick(
+      {
+        url: new URL('https://unsub.example.test/one-click'),
+        pinnedIp: '93.184.216.34',
+        family: 4,
+      },
+      { requestImpl: fakeRequestImpl as unknown as Parameters<typeof postPinnedHttpsOneClick>[1] extends { requestImpl?: infer R } ? R : never },
+    );
+
+    expect(result.status).toBe(202);
+    expect(capturedOpts?.servername).toBe('unsub.example.test');
+    const lookupFn = capturedOpts?.lookup as (
+      hostname: string,
+      options: { all?: boolean } | number,
+      cb: (...args: unknown[]) => void,
+    ) => void;
+    expect(typeof lookupFn).toBe('function');
+
+    // Node 22 autoSelectFamily: { all: true }
+    const allCb = vi.fn();
+    lookupFn('unsub.example.test', { all: true }, allCb);
+    expect(allCb).toHaveBeenCalledWith(null, [{ address: '93.184.216.34', family: 4 }]);
+
+    // Legacy scalar lookup: { all: false }
+    const scalarCb = vi.fn();
+    lookupFn('unsub.example.test', { all: false }, scalarCb);
+    expect(scalarCb).toHaveBeenCalledWith(null, '93.184.216.34', 4);
   });
 });

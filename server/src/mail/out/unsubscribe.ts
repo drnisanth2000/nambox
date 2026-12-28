@@ -249,14 +249,21 @@ export function postPinnedHttpsOneClick(
         port: url.port ? Number(url.port) : 443,
         path: `${url.pathname}${url.search}`,
         method: 'POST',
-        servername: url.hostname,
+        ...(isIP(url.hostname) === 0 ? { servername: url.hostname } : {}),
         headers: {
           Host: url.host,
           'Content-Type': 'application/x-www-form-urlencoded',
           'Content-Length': Buffer.byteLength(body, 'utf8'),
         },
-        lookup: (_hostname, _options, callback) => {
-          callback(null, pinnedIp, family);
+        lookup: (_hostname, options, callback) => {
+          if (typeof options === 'object' && options !== null && options.all) {
+            (callback as unknown as (err: null, addresses: Array<{ address: string; family: number }>) => void)(
+              null,
+              [{ address: pinnedIp, family }],
+            );
+          } else {
+            callback(null, pinnedIp, family);
+          }
         },
         timeout: timeoutMs,
       },

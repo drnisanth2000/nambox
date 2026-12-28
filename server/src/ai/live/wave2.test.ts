@@ -942,5 +942,45 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
     const batch2 = (await (await postJson(localApp, '/proposals/run-now', { limit: 1 })).json()) as { results: Array<{ record_id: string }> };
     expect(batch1.results[0]!.record_id).toBe('rec-loc-a');
     expect(batch2.results[0]!.record_id).toBe('rec-loc-b');
+
+    // Adversarial follow-up: /ml/train-approved trains ws_/tag_ labels and scoreSingleCandidate emits clean canonical names
+    const mlClf = new StructuralClassifier();
+    const mlSecrets = makeMemorySecrets();
+    const mlTax = validateTaxonomyConfig({});
+    const mlRec1 = makeRecord({ id: 'rec-ml-canon-1', fields: { title: 'Monthly statement', sender: 'billing@utility.example.test' } });
+    const mlRec2 = makeRecord({ id: 'rec-ml-canon-2', fields: { title: 'Next monthly statement', sender: 'billing@utility.example.test' } });
+    const mlRecords = makeMemoryRecords([mlRec1, mlRec2]);
+    const mlApp = createApiRouter({
+      tenantId: TENANT_ID,
+      liveAi: {
+        secrets: mlSecrets,
+        records: mlRecords,
+        classifier: mlClf,
+        taxonomy: { getTaxonomyConfig: async () => mlTax },
+        shadowMode: false,
+      },
+    });
+    for (let i = 0; i < 6; i += 1) {
+      const tr = await postJson(mlApp, '/ml/train-approved', {
+        record_id: 'rec-ml-canon-1',
+        workspace: 'Home & Bills',
+        tags: ['Invoices'],
+        disposition: 'archive',
+      });
+      expect(tr.status).toBe(200);
+    }
+    const mlRun = await postJson(mlApp, '/proposals/run-now', { record_ids: ['rec-ml-canon-2'] });
+    expect(mlRun.status).toBe(200);
+    const mlRunBody = (await mlRun.json()) as { results: Array<{ workspace: string; winning_engine: string }> };
+    expect(mlRunBody.results[0]!.winning_engine).toBe('local_ml');
+    expect(mlRunBody.results[0]!.workspace).toBe('Home & Bills');
+    const savedMl = JSON.parse(mlRecords.store.get('rec-ml-canon-2')!.current.fields.ml_suggestion as string) as {
+      workspaces: string[];
+      tags: string[];
+    };
+    expect(savedMl.workspaces).toEqual(['Home & Bills']);
+    expect(savedMl.tags).toEqual(['Invoices']);
+    expect(JSON.stringify(savedMl)).not.toContain('ws_');
+    expect(JSON.stringify(savedMl)).not.toContain('tag_');
   });
 });

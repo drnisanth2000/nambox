@@ -1495,9 +1495,56 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         return dec.text;
       };
 
+      // Split ws_<slug> and tag_<slug> ML labels back into clean canonical display names (Rule 4).
+      const slugifyMl = (s: string) =>
+        s.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+      const wsCanonicalBySlug = new Map<string, string>();
+      const tagCanonicalBySlug = new Map<string, string>();
+      if (params.taxonomy) {
+        for (const w of params.taxonomy.workspaces) {
+          if (w.archived) continue;
+          const slug = slugifyMl(w.name);
+          if (slug) {
+            wsCanonicalBySlug.set(slug, w.name);
+            wsCanonicalBySlug.set(slug.slice(0, 29), w.name);
+          }
+        }
+        for (const t of params.taxonomy.tags) {
+          if (t.archived) continue;
+          const slug = slugifyMl(t.name);
+          if (slug) {
+            tagCanonicalBySlug.set(slug, t.name);
+            tagCanonicalBySlug.set(slug.slice(0, 28), t.name);
+          }
+        }
+      }
+      const humanizeSlug = (slug: string) =>
+        slug
+          .split(/[_-]+/)
+          .filter(Boolean)
+          .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+          .join(' ');
+
+      const mlWorkspaces: string[] = [];
+      const mlTags: string[] = [];
+      for (const rawLbl of mlPrediction?.choice.tags ?? []) {
+        if (rawLbl.startsWith('ws_')) {
+          const slug = rawLbl.slice(3);
+          const resolved = wsCanonicalBySlug.get(slug) ?? humanizeSlug(slug);
+          if (resolved && !mlWorkspaces.includes(resolved)) mlWorkspaces.push(resolved);
+        } else if (rawLbl.startsWith('tag_')) {
+          const slug = rawLbl.slice(4);
+          const resolved = tagCanonicalBySlug.get(slug) ?? humanizeSlug(slug);
+          if (resolved && !mlTags.includes(resolved)) mlTags.push(resolved);
+        } else {
+          const resolved = wsCanonicalBySlug.get(rawLbl) ?? humanizeSlug(rawLbl);
+          if (resolved && !mlWorkspaces.includes(resolved)) mlWorkspaces.push(resolved);
+        }
+      }
+
       const finalWorkspace =
         activeStructured?.workspaces[0]
-        ?? (winningEngine === 'local_ml' && mlPrediction?.choice.tags[0] ? mlPrediction.choice.tags[0] : undefined)
+        ?? (winningEngine === 'local_ml' && mlWorkspaces[0] ? mlWorkspaces[0] : undefined)
         ?? (rulesMatched ? rulesWorkspace : undefined)
         ?? matchedProfile?.default_workspace
         ?? local.workspace;
@@ -1559,7 +1606,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           set: {
             ai_suggestion: JSON.stringify({
               workspaces: activeStructured?.workspaces.length ? activeStructured.workspaces : [finalWorkspace],
-              tags: activeStructured?.tags ?? local.tags,
+              tags: activeStructured?.tags ?? (winningEngine === 'local_ml' && mlTags.length ? mlTags : local.tags),
               nb_labels: nbLabels,
               email_labels: activeStructured?.email_labels ?? [],
               proposed_new_taxonomy: activeStructured?.proposed_new_taxonomy ?? { tags: [], nb_labels: [] },
@@ -1586,8 +1633,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }),
             ...(decisionSuggestionJson !== undefined ? { decision_suggestion: decisionSuggestionJson } : {}),
             ml_suggestion: JSON.stringify({
-              workspaces: mlPrediction?.choice.tags.length ? mlPrediction.choice.tags : [local.workspace],
-              tags: local.tags,
+              workspaces: mlWorkspaces.length ? mlWorkspaces : [local.workspace],
+              tags: mlTags.length ? mlTags : local.tags,
               disposition: mlPrediction?.choice.action === 'trash'
                 ? 'bin'
                 : (mlPrediction?.choice.action === 'archive' || mlPrediction?.choice.action === 'keep'

@@ -56,6 +56,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null)
   const [topicTitle, setTopicTitle] = useState('')
   const [topicSummary, setTopicSummary] = useState('')
+  const [topicKeywords, setTopicKeywords] = useState('')
 
   const mountedRef = useRef(true)
 
@@ -121,12 +122,14 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
     setEditingTopicId(null)
     setTopicTitle('')
     setTopicSummary('')
+    setTopicKeywords('')
   }
 
   function startEditTopic(card: TopicContextCard) {
     setEditingTopicId(card.id)
     setTopicTitle(card.title)
     setTopicSummary(card.summary)
+    setTopicKeywords((card.keywords ?? []).join(', '))
     setLeakError(null)
     setErrorMsg(null)
     setStatusMsg(null)
@@ -134,6 +137,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
 
   async function handleSavePerson(e: React.FormEvent) {
     e.preventDefault()
+    if (saving) return
     const name = personName.trim()
     const emails = splitCsv(personEmails)
     if (!name) {
@@ -205,12 +209,14 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
 
   async function handleSaveTopic(e: React.FormEvent) {
     e.preventDefault()
+    if (saving) return
     const title = topicTitle.trim()
     const summary = topicSummary.trim()
     if (!title || !summary) {
       setErrorMsg('Enter both a topic title and summary.')
       return
     }
+    const keywords = splitCsv(topicKeywords)
     setSaving(true)
     setErrorMsg(null)
     setLeakError(null)
@@ -221,6 +227,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
           ...(editingTopicId ? { id: editingTopicId } : {}),
           title,
           summary,
+          keywords,
         },
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
@@ -414,6 +421,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                   type="text"
                   aria-label="Person name"
                   placeholder="Name (e.g. Ritu Verma)"
+                  disabled={saving}
                   value={personName}
                   onChange={(e) => setPersonName(e.target.value)}
                   style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
@@ -422,6 +430,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                   type="text"
                   aria-label="Person role"
                   placeholder="Role (e.g. CA / Vendor)"
+                  disabled={saving}
                   value={personRole}
                   onChange={(e) => setPersonRole(e.target.value)}
                   style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
@@ -431,6 +440,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                 type="text"
                 aria-label="Person email IDs"
                 placeholder="Email IDs (comma-separated, e.g. ritu@firm.example, ritu.ca@alt.example)"
+                disabled={saving}
                 value={personEmails}
                 onChange={(e) => setPersonEmails(e.target.value)}
                 style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
@@ -440,6 +450,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                   type="text"
                   aria-label="Person projects"
                   placeholder="Projects (comma-separated)"
+                  disabled={saving}
                   value={personProjects}
                   onChange={(e) => setPersonProjects(e.target.value)}
                   style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
@@ -448,6 +459,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                   type="text"
                   aria-label="Preferred tone"
                   placeholder="Tone (e.g. concise, formal)"
+                  disabled={saving}
                   value={personTone}
                   onChange={(e) => setPersonTone(e.target.value)}
                   style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
@@ -463,7 +475,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                   {editingPersonId ? 'Update person card' : 'Add person card'}
                 </button>
                 {editingPersonId ? (
-                  <button type="button" className={css.button} onClick={resetPersonForm}>
+                  <button type="button" className={css.button} disabled={saving} onClick={resetPersonForm}>
                     Cancel
                   </button>
                 ) : null}
@@ -516,6 +528,11 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                       <div className={css.meta} style={{ marginTop: 2 }}>
                         {card.summary}
                       </div>
+                      {card.keywords && card.keywords.length > 0 ? (
+                        <div className={css.meta} style={{ marginTop: 3 }}>
+                          Keywords: {card.keywords.join(', ')}
+                        </div>
+                      ) : null}
                     </div>
                     <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                       <button
@@ -555,6 +572,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                 type="text"
                 aria-label="Topic title"
                 placeholder="Project or topic title (e.g. FY2026-27 Tax Filing)"
+                disabled={saving}
                 value={topicTitle}
                 onChange={(e) => setTopicTitle(e.target.value)}
                 style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
@@ -563,9 +581,19 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                 rows={2}
                 aria-label="Topic summary"
                 placeholder="Brief non-PHI summary, key milestones, or routing preferences…"
+                disabled={saving}
                 value={topicSummary}
                 onChange={(e) => setTopicSummary(e.target.value)}
                 style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13, fontFamily: 'inherit' }}
+              />
+              <input
+                type="text"
+                aria-label="Topic keywords"
+                placeholder="Keywords (optional, comma-separated, e.g. gst, audit, advance tax)"
+                disabled={saving}
+                value={topicKeywords}
+                onChange={(e) => setTopicKeywords(e.target.value)}
+                style={{ padding: '7px 10px', borderRadius: 8, border: '1px solid var(--hairline, #DCE5F2)', fontSize: 13 }}
               />
               <div style={{ display: 'flex', gap: 8 }}>
                 <button
@@ -577,7 +605,7 @@ export function RollingContextCard({ fetchImpl }: RollingContextCardProps = {}) 
                   {editingTopicId ? 'Update topic card' : 'Add topic card'}
                 </button>
                 {editingTopicId ? (
-                  <button type="button" className={css.button} onClick={resetTopicForm}>
+                  <button type="button" className={css.button} disabled={saving} onClick={resetTopicForm}>
                     Cancel
                   </button>
                 ) : null}

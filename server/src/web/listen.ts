@@ -101,6 +101,19 @@ function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer
   });
 }
 
+function hasSessionCookie(rawCookieHeader: string | string[] | undefined, cookieName = 'nambox_session'): boolean {
+  if (!rawCookieHeader) return false;
+  const combined = Array.isArray(rawCookieHeader) ? rawCookieHeader.join('; ') : rawCookieHeader;
+  for (const part of combined.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (name === cookieName && val.length > 0) return true;
+  }
+  return false;
+}
+
 async function toWebRequest(
   req: IncomingMessage,
   allowedHostnames: ReadonlySet<string>,
@@ -127,10 +140,11 @@ async function toWebRequest(
   const hasBody = method !== 'GET' && method !== 'HEAD';
   const init: RequestInit = { method, headers, signal };
   if (hasBody) {
-    const effectiveLimit =
-      method === 'POST' && url.pathname === STAGED_ATTACHMENT_STAGE_PATH
-        ? attachmentStageMaxBodyBytes
-        : maxBodyBytes;
+    const isAuthenticatedStage =
+      method === 'POST'
+      && url.pathname === STAGED_ATTACHMENT_STAGE_PATH
+      && hasSessionCookie(req.headers.cookie);
+    const effectiveLimit = isAuthenticatedStage ? attachmentStageMaxBodyBytes : maxBodyBytes;
     const body = await readBoundedBody(req, effectiveLimit);
     init.body = new Uint8Array(body);
   }

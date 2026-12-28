@@ -47,11 +47,14 @@ async function safeLogout(client: ImapFlow): Promise<void> {
 export async function fetchGmailAttachment(opts: {
   login: MailLogin;
   gmailId: string;
-  attachmentHash: string;
+  attachmentHash?: string;
+  attachmentName?: string;
 }): Promise<Buffer | null> {
-  const targetHash = opts.attachmentHash.trim().toLowerCase();
+  const rawHash = typeof opts.attachmentHash === 'string' ? opts.attachmentHash.trim().toLowerCase() : '';
+  const targetHash = rawHash ? (SHA256_HEX.test(rawHash) ? rawHash : null) : undefined;
+  const targetName = typeof opts.attachmentName === 'string' ? opts.attachmentName.trim().toLowerCase() : '';
   const gmailId = opts.gmailId.trim();
-  if (!SHA256_HEX.test(targetHash) || !gmailId) {
+  if (!gmailId || targetHash === null || (!targetHash && !targetName)) {
     return null;
   }
 
@@ -119,8 +122,15 @@ export async function fetchGmailAttachment(opts: {
     for (const att of parsed.attachments ?? []) {
       const bytes = Buffer.isBuffer(att.content) ? att.content : Buffer.from(att.content);
       if (bytes.byteLength > MAX_ATTACHMENT_BYTES) continue;
-      if (sha256Hex(bytes) === targetHash) {
-        return bytes;
+      if (targetHash) {
+        if (sha256Hex(bytes) === targetHash) {
+          return bytes;
+        }
+      } else if (targetName) {
+        const attName = (att.filename ?? '').trim().toLowerCase();
+        if (attName && attName === targetName) {
+          return bytes;
+        }
       }
     }
     return null;

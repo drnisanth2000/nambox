@@ -466,6 +466,12 @@ export function ProposalCommandCenter({
   const [stagingReplyAtt, setStagingReplyAtt] = useState(false)
   const [replyAttachError, setReplyAttachError] = useState<string | null>(null)
   const replyFileInputRef = useRef<HTMLInputElement | null>(null)
+  const stagingGenRef = useRef(0)
+  const stagedReplyAttachmentsRef = useRef<StagedReplyAttachment[]>([])
+  stagedReplyAttachmentsRef.current = stagedReplyAttachments
+  const committedAttachmentIdsRef = useRef<Set<string>>(new Set())
+  const onDeleteStagedAttachmentRef = useRef(onDeleteStagedAttachment)
+  onDeleteStagedAttachmentRef.current = onDeleteStagedAttachment
   const unsubscribePlan = useMemo(() => detectUnsubscribePlan(mail), [mail])
   // Frozen mockup defaults: Edit path & Categorisation start COLLAPSED for clean progressive disclosure!
   const [editPathOpen, setEditPathOpen] = useState(false)
@@ -610,7 +616,24 @@ export function ProposalCommandCenter({
     [isCapture, isPatientClassified],
   )
 
+  const cleanupAbandonedStagedAttachments = useCallback(() => {
+    const abandoned = stagedReplyAttachmentsRef.current.filter(
+      (att) => att.id && !committedAttachmentIdsRef.current.has(att.id),
+    )
+    stagedReplyAttachmentsRef.current = []
+    committedAttachmentIdsRef.current.clear()
+    if (abandoned.length === 0) return
+    const deleteFn = onDeleteStagedAttachmentRef.current ?? deleteStagedAttachment
+    for (const att of abandoned) {
+      void Promise.resolve(deleteFn(att.id)).catch(() => {
+        // Best-effort server cleanup of abandoned staged draft attachments.
+      })
+    }
+  }, [])
+
   useEffect(() => {
+    stagingGenRef.current += 1
+    cleanupAbandonedStagedAttachments()
     const nextDraft = initialDraftFor(mail, isPatientClassified, masked, sendAsAddresses)
     dirtyFieldsRef.current = new Set()
     userSelectedEngineRef.current = false
@@ -648,7 +671,7 @@ export function ProposalCommandCenter({
     setAppliedProposedKeys(new Set())
     setCreatingTaxonomyKey(null)
     setAiPlanSentenceOverride(null)
-  }, [mail.id])
+  }, [mail.id, cleanupAbandonedStagedAttachments])
 
   // CR #5067388395: Keep draft.replyFrom in sync when sendAsAddresses finishes loading asynchronously.
   useEffect(() => {
@@ -773,10 +796,14 @@ export function ProposalCommandCenter({
   // V2-25 & R3-18: Deterministically wipe in-memory PDF password, custom Codebook terms, and staged reply attachments on logout/401/cf-reauth/unmount.
   useEffect(() => {
     const wipeSensitive = () => {
+      stagingGenRef.current += 1
+      stagedReplyAttachmentsRef.current = []
+      committedAttachmentIdsRef.current.clear()
       setLocalPdfPassword('')
       setShowPdfPassword(false)
       setLocalCodebookTerms([])
       setStagedReplyAttachments([])
+      setStagingReplyAtt(false)
       setReplyAttachError(null)
       setDraft((prev) => (prev.replyAttachments?.length ? { ...prev, replyAttachments: [] } : prev))
     }
@@ -784,12 +811,14 @@ export function ProposalCommandCenter({
     window.addEventListener('nambox:unauthorized', wipeSensitive)
     window.addEventListener(CF_REAUTH_EVENT, wipeSensitive)
     return () => {
+      stagingGenRef.current += 1
+      cleanupAbandonedStagedAttachments()
       wipeSensitive()
       window.removeEventListener('nambox:logout', wipeSensitive)
       window.removeEventListener('nambox:unauthorized', wipeSensitive)
       window.removeEventListener(CF_REAUTH_EVENT, wipeSensitive)
     }
-  }, [])
+  }, [cleanupAbandonedStagedAttachments])
 
   const effectiveCodebookTerms = useMemo(
     () => [...(customCodebookTerms ?? []), ...localCodebookTerms],
@@ -896,14 +925,17 @@ export function ProposalCommandCenter({
   )
   const filingInvalid = draft.retention !== 'ignore' && hasSavedAttachment && draft.filingValid === false
   const commitBlockedByDecodeMismatch = decodeMismatch && draft.replySendMode === 'send'
-  const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch
+  const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch || stagingReplyAtt
 
   function handleCommitClick(opts?: { advanceNext?: boolean }) {
     if (commitBlockedByDecodeMismatch) {
       setAiDraftStatus('Cannot send reply while an unresolved Codebook placeholder token is present. Edit the reply or switch to Save Draft.')
       return
     }
-    if (filingInvalid) return
+    if (filingInvalid || stagingReplyAtt) return
+    for (const att of stagedReplyAttachments) {
+      if (att.id) committedAttachmentIdsRef.current.add(att.id)
+    }
     const nextDraft: ProposalDraftState = stagedReplyAttachments.length > 0
       ? { ...draft, replyAttachments: stagedReplyAttachments }
       : draft
@@ -914,6 +946,9 @@ export function ProposalCommandCenter({
     if (commitTrigger > lastHandledTrigger.current) {
       lastHandledTrigger.current = commitTrigger
       if (!commitBlocked) {
+        for (const att of stagedReplyAttachments) {
+          if (att.id) committedAttachmentIdsRef.current.add(att.id)
+        }
         const nextDraft: ProposalDraftState = stagedReplyAttachments.length > 0
           ? { ...draft, replyAttachments: stagedReplyAttachments }
           : draft
@@ -1357,11 +1392,11 @@ export function ProposalCommandCenter({
   ) : null
 
   const resolvedRollingContextLayers = useMemo<readonly string[] | undefined>(() => {
-    if (rollingContextLayers && rollingContextLayers.length > 0) return rollingContextLayers
-    if (activeEngineOption?.context_layers_used && activeEngineOption.context_layers_used.length > 0) {
+    if (rollingContextLayers !== undefined) return rollingContextLayers
+    if (activeEngineOption && Array.isArray(activeEngineOption.context_layers_used)) {
       return activeEngineOption.context_layers_used
     }
-    if (activeEngineOption?.rolling_context_layers && activeEngineOption.rolling_context_layers.length > 0) {
+    if (activeEngineOption && Array.isArray(activeEngineOption.rolling_context_layers)) {
       return activeEngineOption.rolling_context_layers
     }
     const aiField = mail.current.fields.ai_suggestion as {
@@ -1374,11 +1409,10 @@ export function ProposalCommandCenter({
         ? aiField.rolling_context_layers
         : undefined
     if (rawLayers) {
-      const cleaned = rawLayers.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-      if (cleaned.length > 0) return cleaned
+      return rawLayers.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
     }
     return undefined
-  }, [activeEngineOption?.context_layers_used, activeEngineOption?.rolling_context_layers, mail.current.fields.ai_suggestion, rollingContextLayers])
+  }, [activeEngineOption, mail.current.fields.ai_suggestion, rollingContextLayers])
 
   async function handleSaveCalendarEvent() {
     if (savingCalendar) return
@@ -1438,6 +1472,7 @@ export function ProposalCommandCenter({
     if (!fileList || fileList.length === 0 || stagingReplyAtt) return
     const files = Array.from(fileList)
     const targetMailId = mail.id
+    const gen = stagingGenRef.current
     setReplyAttachError(null)
 
     if (stagedReplyAttachments.length + files.length > REPLY_ATTACHMENT_MAX_COUNT) {
@@ -1460,33 +1495,44 @@ export function ProposalCommandCenter({
 
     setStagingReplyAtt(true)
     const stageFn = onStageReplyFile ?? stageReplyAttachmentFile
+    const added: StagedReplyAttachment[] = []
     try {
-      const added: StagedReplyAttachment[] = []
       for (const file of files) {
         const staged = await stageFn(file)
-        if (activeMailIdRef.current !== targetMailId) return
+        if (activeMailIdRef.current !== targetMailId || stagingGenRef.current !== gen) {
+          // Stale completion after mail switch / logout / CF re-auth: best-effort clean up if we switched mails.
+          if (staged.id && activeMailIdRef.current !== targetMailId) {
+            const deleteFn = onDeleteStagedAttachmentRef.current ?? deleteStagedAttachment
+            void Promise.resolve(deleteFn(staged.id)).catch(() => {})
+          }
+          return
+        }
         added.push(staged)
       }
-      setStagedReplyAttachments((prev) => {
-        const next = [...prev, ...added]
-        setDraft((d) => ({ ...d, replyAttachments: next }))
-        return next
-      })
     } catch (err) {
-      if (activeMailIdRef.current === targetMailId) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
         setReplyAttachError(err instanceof Error ? err.message : 'Could not stage reply attachment.')
       }
     } finally {
-      if (activeMailIdRef.current === targetMailId) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        // Retain any files that already succeeded before a subsequent file failed so none are orphaned.
+        if (added.length > 0) {
+          setStagedReplyAttachments((prev) => {
+            const next = [...prev, ...added]
+            setDraft((d) => ({ ...d, replyAttachments: next }))
+            return next
+          })
+        }
         setStagingReplyAtt(false)
         if (replyFileInputRef.current) replyFileInputRef.current.value = ''
       }
     }
   }
 
-  async function handleStageOriginalAttachment(attId: string, attSizeBytes: number) {
+  async function handleStageOriginalAttachment(attSourceRef: string, attSizeBytes: number) {
     if (stagingReplyAtt) return
     const targetMailId = mail.id
+    const gen = stagingGenRef.current
     setReplyAttachError(null)
     if (stagedReplyAttachments.length + 1 > REPLY_ATTACHMENT_MAX_COUNT) {
       setReplyAttachError(`You can attach up to ${REPLY_ATTACHMENT_MAX_COUNT} files per reply.`)
@@ -1504,8 +1550,14 @@ export function ProposalCommandCenter({
     setStagingReplyAtt(true)
     const stageFromMailFn = onStageAttachmentFromMail ?? stageAttachmentFromMail
     try {
-      const staged = await stageFromMailFn(mail.id, attId)
-      if (activeMailIdRef.current !== targetMailId) return
+      const staged = await stageFromMailFn(mail.id, attSourceRef)
+      if (activeMailIdRef.current !== targetMailId || stagingGenRef.current !== gen) {
+        if (staged.id && activeMailIdRef.current !== targetMailId) {
+          const deleteFn = onDeleteStagedAttachmentRef.current ?? deleteStagedAttachment
+          void Promise.resolve(deleteFn(staged.id)).catch(() => {})
+        }
+        return
+      }
       setStagedReplyAttachments((prev) => {
         if (prev.some((x) => x.id === staged.id)) return prev
         const next = [...prev, staged]
@@ -1513,11 +1565,11 @@ export function ProposalCommandCenter({
         return next
       })
     } catch (err) {
-      if (activeMailIdRef.current === targetMailId) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
         setReplyAttachError(err instanceof Error ? err.message : 'Could not attach file from original email.')
       }
     } finally {
-      if (activeMailIdRef.current === targetMailId) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
         setStagingReplyAtt(false)
       }
     }
@@ -1526,23 +1578,24 @@ export function ProposalCommandCenter({
   async function handleRemoveStagedReplyAttachment(id: string) {
     if (stagingReplyAtt) return
     const targetMailId = mail.id
+    const gen = stagingGenRef.current
     setReplyAttachError(null)
     setStagingReplyAtt(true)
     const deleteFn = onDeleteStagedAttachment ?? deleteStagedAttachment
     try {
       await deleteFn(id)
-      if (activeMailIdRef.current !== targetMailId) return
+      if (activeMailIdRef.current !== targetMailId || stagingGenRef.current !== gen) return
       setStagedReplyAttachments((prev) => {
         const next = prev.filter((a) => a.id !== id)
         setDraft((d) => ({ ...d, replyAttachments: next }))
         return next
       })
     } catch (err) {
-      if (activeMailIdRef.current === targetMailId) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
         setReplyAttachError(err instanceof Error ? err.message : 'Could not remove staged attachment.')
       }
     } finally {
-      if (activeMailIdRef.current === targetMailId) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
         setStagingReplyAtt(false)
       }
     }
@@ -2563,7 +2616,7 @@ export function ProposalCommandCenter({
                                   className={css.quickReplyPill}
                                   disabled={stagingReplyAtt || alreadyStaged || stagedReplyAttachments.length >= REPLY_ATTACHMENT_MAX_COUNT}
                                   data-testid={`attach-original-${origAtt.id}`}
-                                  onClick={() => void handleStageOriginalAttachment(origAtt.id, origAtt.sizeBytes)}
+                                  onClick={() => void handleStageOriginalAttachment(origAtt.sourceRef, origAtt.sizeBytes)}
                                 >
                                   + {origAtt.name}
                                 </button>

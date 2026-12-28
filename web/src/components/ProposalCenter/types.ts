@@ -33,6 +33,8 @@ export type ReplySendMode = 'save_draft' | 'send' | 'leave_it'
 
 export interface MailAttachmentItem {
   id: string
+  /** Real source attachment identifier (id, sha256, hash, or filename) for server stage-from-mail lookups. */
+  sourceRef: string
   name: string
   mime: string
   sizeBytes: number
@@ -274,6 +276,12 @@ export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
     const dedupKey = sha256 ? `sha:${sha256}` : `ns:${name.toLowerCase()}::${sizeBytes}`
     if (seen.has(dedupKey)) continue
     seen.add(dedupKey)
+    const rawSourceId = typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : sha256
+        ?? (typeof obj.hash === 'string' && obj.hash.trim()
+          ? obj.hash.trim()
+          : name)
     const isPdf = mime.toLowerCase() === 'application/pdf' || /\.pdf$/i.test(name)
     const inline = obj.inline === true
     const passwordProtected = obj.password_protected === true
@@ -281,6 +289,7 @@ export function extractAttachments(mail: RecordView): MailAttachmentItem[] {
     const autoSkippedSignature = isInlineSignatureAttachment(name, sizeBytes, inline)
     items.push({
       id: `${mail.id}-att-${items.length}`,
+      sourceRef: rawSourceId,
       name,
       mime,
       sizeBytes,

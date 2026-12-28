@@ -133,4 +133,26 @@ describe('Calendar screen (R3-17)', () => {
       window.removeEventListener('nambox:calendar-updated', updatedSpy)
     }
   })
+
+  it('separates past events out of Upcoming into Past events section', async () => {
+    const pastEvent: CalendarEventItem = {
+      id: 'cal-past-1',
+      title: 'Last Month Audit',
+      start_at: '2025-01-10T09:00:00Z',
+      is_phi: false,
+    }
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      total_count: 1,
+      items: [NON_PHI_EVENT, pastEvent],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+
+    render(<Calendar fetchImpl={fetchMock as unknown as typeof fetch} />)
+
+    const upcomingList = await screen.findByTestId('calendar-event-list')
+    expect(upcomingList.textContent).toContain('Quarterly CA Tax Review')
+    expect(upcomingList.textContent).not.toContain('Last Month Audit')
+
+    const pastList = screen.getByTestId('calendar-past-list')
+    expect(pastList.textContent).toContain('Last Month Audit')
+  })
 })

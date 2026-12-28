@@ -14,7 +14,7 @@ import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { listSnoozedMail, Wave3ApiError } from '../api/wave3'
-import { listCalendarEvents } from '../api/wave4'
+import { listCalendarEvents, Wave4ApiError } from '../api/wave4'
 import { Calendar } from '../screens/Calendar/Calendar'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
@@ -839,14 +839,41 @@ function AuthenticatedShell({
           ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}),
           silent401: true,
         })
-        return res.total_count
-      } catch {
-        return 0
+        const now = Date.now()
+        let earliestUpcomingMs: number | null = null
+        for (const ev of res.items) {
+          const ms = Date.parse(ev.start_at)
+          if (Number.isFinite(ms) && ms > now && (earliestUpcomingMs === null || ms < earliestUpcomingMs)) {
+            earliestUpcomingMs = ms
+          }
+        }
+        return { totalCount: res.total_count, earliestUpcomingMs }
+      } catch (err) {
+        // Stand-in / unauthenticated harnesses without /calendar/events return 404;
+        // let transient 500s/network errors propagate so useApiData preserves the last known count.
+        if (err instanceof Wave4ApiError && err.status === 404) {
+          return { totalCount: 0, earliestUpcomingMs: null }
+        }
+        throw err
       }
     },
     [writes, syncRefreshTick, calendarRefreshTick, authFetchImpl],
     { cacheKey: 'shell:calendar-count' },
   )
+
+  // Schedule a bounded refresh timer for the next upcoming calendar event's start_at so the badge updates when it starts.
+  const earliestUpcomingEventMs = calendarCountState.data?.earliestUpcomingMs ?? null
+  useEffect(() => {
+    if (earliestUpcomingEventMs === null) return
+    const now = Date.now()
+    if (earliestUpcomingEventMs <= now) return
+    const delayMs = Math.max(1000, Math.min(earliestUpcomingEventMs - now + 1000, 2_147_000_000))
+    const timer = window.setTimeout(() => {
+      cache.invalidate('shell:calendar-count')
+      setCalendarRefreshTick((n) => n + 1)
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [cache, earliestUpcomingEventMs])
 
   const navCounts = useMemo<SidebarCounts | undefined>(() => {
     const c = bootstrapState.data?.counts
@@ -854,8 +881,9 @@ function AuthenticatedShell({
     const snoozedCount = typeof rawSnoozed === 'number' && rawSnoozed > 0
       ? rawSnoozed
       : undefined
-    const calendarCount = typeof calendarCountState.data === 'number' && calendarCountState.data > 0
-      ? calendarCountState.data
+    const rawCalendar = calendarCountState.data?.totalCount
+    const calendarCount = typeof rawCalendar === 'number' && rawCalendar > 0
+      ? rawCalendar
       : undefined
     if (!c && snoozedCount === undefined && calendarCount === undefined) return undefined
     const inbox = typeof c?.inbox === 'number' ? c.inbox : undefined

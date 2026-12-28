@@ -31,6 +31,8 @@ COPY --from=server-build /app/server/dist ./server/dist
 COPY --from=server-build /app/server/drizzle ./server/drizzle
 COPY --from=web-build /app/web/dist ./web/dist
 
+RUN mkdir -p /data/staged_attachments && chown -R node:node /data/staged_attachments
+
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s \

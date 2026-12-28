@@ -301,6 +301,25 @@ function buildDeterministicRedraft(
   };
 }
 
+const HISTORICAL_CONTEXT_BLOCK_RE = /<HISTORICAL_CONTEXT_DATA>[\s\S]*?<\/HISTORICAL_CONTEXT_DATA>\s*/gi;
+
+function stripHistoricalContextBlock(prompt: string): string {
+  return prompt.replace(HISTORICAL_CONTEXT_BLOCK_RE, '').trim();
+}
+
+function detectContextLayersInPrompt(prompt: string): string[] {
+  const match = /<HISTORICAL_CONTEXT_DATA>([\s\S]*?)<\/HISTORICAL_CONTEXT_DATA>/i.exec(prompt);
+  if (!match?.[1]) return [];
+  const inner = match[1];
+  const layers: string[] = [];
+  for (const layer of ['A', 'B', 'C', 'D'] as const) {
+    if (inner.includes(`[Layer ${layer} -`)) {
+      layers.push(layer);
+    }
+  }
+  return layers;
+}
+
 async function persistRedactedTransparency(
   records: Pick<NamBoxApi, 'getRecord' | 'editRecord'>,
   record: RecordView,
@@ -324,9 +343,7 @@ async function persistRedactedTransparency(
       model: transparency.model,
       used_external: transparency.used_external,
       last_action: transparency.kind,
-      ...(transparency.context_layers_used !== undefined
-        ? { context_layers_used: transparency.context_layers_used }
-        : {}),
+      context_layers_used: transparency.context_layers_used ?? [],
     };
     const updated = await records.editRecord(
       target.id,
@@ -902,14 +919,18 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
       let finalRedactedPrompt: string;
       if (editedPrompt !== undefined) {
+        const candidatePrompt = includeRollingContext
+          ? editedPrompt
+          : stripHistoricalContextBlock(editedPrompt);
         try {
-          finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, editedPrompt, mail.sender);
+          finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, candidatePrompt, mail.sender);
         } catch (err) {
           if (err instanceof LeakBlockedError) {
             return c.json({ code: err.code, message: err.message }, 422);
           }
           throw err;
         }
+        contextLayersUsed = includeRollingContext ? detectContextLayersInPrompt(finalRedactedPrompt) : [];
       } else {
         finalRedactedPrompt = defaultPrompt;
       }
@@ -1450,9 +1471,18 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         ...(taxonomyHint ? { taxonomyHint } : {}),
       });
 
-      const finalRedactedPrompt = params.editedPrompt !== undefined
-        ? verifyEditedPromptOrThrow(codebook, params.editedPrompt, mail.sender)
-        : defaultPrompt;
+      let finalRedactedPrompt: string;
+      if (params.editedPrompt !== undefined) {
+        const candidatePrompt = params.includeRollingContext !== false
+          ? params.editedPrompt
+          : stripHistoricalContextBlock(params.editedPrompt);
+        finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, candidatePrompt, mail.sender);
+        contextLayersUsed = params.includeRollingContext !== false
+          ? detectContextLayersInPrompt(finalRedactedPrompt)
+          : [];
+      } else {
+        finalRedactedPrompt = defaultPrompt;
+      }
 
       const checkBudget = async (prov: ResolvedAiProviderCredentials, engine: 'decision_model' | 'generative'): Promise<boolean> => {
         if (!deps.budgets) return true;

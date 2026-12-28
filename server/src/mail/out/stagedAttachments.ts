@@ -91,6 +91,7 @@ export interface StagedAttachmentMeta {
 
 interface StoredAttachmentRecord extends StagedAttachmentMeta {
   tenant_id: string;
+  source_record_id?: string | null;
 }
 
 export interface VerifiedAttachmentPayload {
@@ -314,6 +315,7 @@ export class StagedAttachmentStore {
       filename: string;
       bytes: Buffer | Uint8Array;
       expiresAt?: Date | string;
+      sourceRecordId?: string;
     },
   ): Promise<StagedAttachmentMeta> {
     const buf = Buffer.isBuffer(input.bytes) ? input.bytes : Buffer.from(input.bytes);
@@ -350,6 +352,10 @@ export class StagedAttachmentStore {
     const tDir = this.tenantDir(tenantId);
     await mkdir(tDir, { recursive: true, mode: 0o700 });
 
+    const sourceRecordId = typeof input.sourceRecordId === 'string' && UUID_RE.test(input.sourceRecordId.trim())
+      ? input.sourceRecordId.trim().toLowerCase()
+      : null;
+
     const record: StoredAttachmentRecord = {
       tenant_id: tenantId,
       attachment_id: attachmentId,
@@ -358,6 +364,7 @@ export class StagedAttachmentStore {
       size_bytes: buf.byteLength,
       sha256,
       expires_at: expiresAt,
+      ...(sourceRecordId ? { source_record_id: sourceRecordId } : {}),
     };
     await writeFile(this.encPath(tenantId, attachmentId), sealed, { mode: 0o600 });
     await writeFile(this.metaPath(tenantId, attachmentId), JSON.stringify(record), { mode: 0o600 });
@@ -458,18 +465,104 @@ export class StagedAttachmentStore {
     return wiped;
   }
 
-  /** Deterministically wipes ALL staged attachments for a tenant (logout, 401, revoke, record.erase). */
-  async wipeAllForTenant(tenantId: string): Promise<void> {
-    for (const key of [...this.metaIndex.keys()]) {
-      if (key.startsWith(`${tenantId}:`)) {
-        this.metaIndex.delete(key);
+  /**
+   * Deterministically wipes staged attachments for a tenant, optionally preserving IDs
+   * referenced by already-approved queued Outbox actions.
+   */
+  async wipeAllForTenant(tenantId: string, preserveIds?: ReadonlySet<string>): Promise<void> {
+    const normalizedPreserve = preserveIds && preserveIds.size > 0
+      ? new Set([...preserveIds].map((id) => id.trim().toLowerCase()))
+      : null;
+
+    if (!normalizedPreserve) {
+      for (const key of [...this.metaIndex.keys()]) {
+        if (key.startsWith(`${tenantId}:`)) {
+          this.metaIndex.delete(key);
+        }
+      }
+      try {
+        await rm(this.tenantDir(tenantId), { recursive: true, force: true });
+      } catch {
+        // Ignore if directory does not exist
+      }
+      return;
+    }
+
+    const idsToWipe = new Set<string>();
+    for (const [key, rec] of this.metaIndex.entries()) {
+      if (key.startsWith(`${tenantId}:`) && !normalizedPreserve.has(rec.attachment_id.toLowerCase())) {
+        idsToWipe.add(rec.attachment_id);
       }
     }
     try {
-      await rm(this.tenantDir(tenantId), { recursive: true, force: true });
+      const files = await readdir(this.tenantDir(tenantId));
+      for (const file of files) {
+        const id = file.endsWith('.meta.json')
+          ? file.slice(0, -'.meta.json'.length)
+          : file.endsWith('.enc')
+            ? file.slice(0, -'.enc'.length)
+            : '';
+        if (id && UUID_RE.test(id) && !normalizedPreserve.has(id.toLowerCase())) {
+          idsToWipe.add(id);
+        }
+      }
     } catch {
       // Ignore if directory does not exist
     }
+    if (idsToWipe.size > 0) {
+      await this.wipe(tenantId, [...idsToWipe]);
+    }
+  }
+
+  /**
+   * Deterministically wipes only staged attachments linked to `sourceRecordId`,
+   * preserving any IDs referenced by already-approved queued actions.
+   */
+  async wipeBySourceRecord(
+    tenantId: string,
+    sourceRecordId: string,
+    preserveIds?: ReadonlySet<string>,
+  ): Promise<number> {
+    const target = sourceRecordId.trim().toLowerCase();
+    if (!UUID_RE.test(target)) return 0;
+    const normalizedPreserve = preserveIds && preserveIds.size > 0
+      ? new Set([...preserveIds].map((id) => id.trim().toLowerCase()))
+      : null;
+
+    const matchingIds = new Set<string>();
+    for (const [key, rec] of this.metaIndex.entries()) {
+      if (
+        key.startsWith(`${tenantId}:`)
+        && rec.source_record_id?.toLowerCase() === target
+        && !normalizedPreserve?.has(rec.attachment_id.toLowerCase())
+      ) {
+        matchingIds.add(rec.attachment_id);
+      }
+    }
+    try {
+      const tPath = this.tenantDir(tenantId);
+      const files = await readdir(tPath);
+      for (const file of files) {
+        if (!file.endsWith('.meta.json')) continue;
+        try {
+          const raw = await readFile(join(tPath, file), 'utf8');
+          const rec = JSON.parse(raw) as StoredAttachmentRecord;
+          if (
+            rec.tenant_id === tenantId
+            && rec.source_record_id?.toLowerCase() === target
+            && !normalizedPreserve?.has(rec.attachment_id.toLowerCase())
+          ) {
+            matchingIds.add(rec.attachment_id);
+          }
+        } catch {
+          // Ignore malformed meta
+        }
+      }
+    } catch {
+      // Ignore if directory does not exist
+    }
+    if (matchingIds.size === 0) return 0;
+    return this.wipe(tenantId, [...matchingIds]);
   }
 
   /** Sweeps expired staged attachments across all tenants on disk and in memory. */

@@ -23,7 +23,7 @@ export function formatIcsUtcTimestamp(input: Date | string): string {
   }
   const pad = (n: number) => String(n).padStart(2, '0');
   return (
-    `${date.getUTCFullYear()}`
+    `${String(date.getUTCFullYear()).padStart(4, '0')}`
     + `${pad(date.getUTCMonth() + 1)}`
     + `${pad(date.getUTCDate())}T`
     + `${pad(date.getUTCHours())}`

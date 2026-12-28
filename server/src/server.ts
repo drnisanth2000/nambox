@@ -117,6 +117,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let invalidateLabelsOnShutdown: () => void = () => {};
   let clearSpamCacheOnShutdown: () => void = () => {};
   let clearCaptureLimiterOnShutdown: () => void = () => {};
+  let clearStagedSweepOnShutdown: () => void = () => {};
   let stopSpamWatchdogOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const eventBus = new EventBus();
@@ -196,6 +197,11 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           ? { dir: env.NAMBOX_STAGED_ATTACHMENTS_DIR.trim() }
           : {}),
       });
+      const stagedSweepTimer = setInterval(() => {
+        void stagedAttachments.sweepExpired().catch(() => {});
+      }, 15 * 60 * 1000);
+      stagedSweepTimer.unref();
+      clearStagedSweepOnShutdown = () => clearInterval(stagedSweepTimer);
       appOpts.rollingContext = rollingContext;
       appOpts.calendar = { sql, tenantId };
       appOpts.stagedAttachments = stagedAttachments;
@@ -424,9 +430,14 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           if (!gmailId) return null;
           return fetchGmailAttachment({ login, gmailId, attachmentHash });
         };
-        appOpts.fetchMailAttachment = async ({ gmailId, attachmentHash }) => {
+        appOpts.fetchMailAttachment = async ({ gmailId, attachmentHash, attachmentName }) => {
           if (!gmailId) return null;
-          return fetchGmailAttachment({ login, gmailId, attachmentHash });
+          return fetchGmailAttachment({
+            login,
+            gmailId,
+            ...(attachmentHash ? { attachmentHash } : {}),
+            ...(attachmentName ? { attachmentName } : {}),
+          });
         };
         let lastMailWorkerErr = '';
         mailWorker = new MailWorker({
@@ -717,6 +728,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     invalidateLabelsOnShutdown();
     clearSpamCacheOnShutdown();
     clearCaptureLimiterOnShutdown();
+    clearStagedSweepOnShutdown();
     await stopSpamWatchdogOnShutdown().catch(() => {});
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
@@ -731,6 +743,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     invalidateLabelsOnShutdown();
     clearSpamCacheOnShutdown();
     clearCaptureLimiterOnShutdown();
+    clearStagedSweepOnShutdown();
     try {
       await Promise.allSettled([
         stopSpamWatchdogOnShutdown(),

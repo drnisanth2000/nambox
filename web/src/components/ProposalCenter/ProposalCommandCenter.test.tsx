@@ -1226,11 +1226,11 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(await screen.findByTestId('staged-reply-att-staged-upload-1')).toBeTruthy()
     expect(onStageReplyFile).toHaveBeenCalledTimes(1)
 
-    // Attach from original email
+    // Attach from original email passes real sourceRef (filename when no id/sha256)
     const origBtn = screen.getByTestId('attach-original-mail-att-1-att-0')
     fireEvent.click(origBtn)
     expect(await screen.findByTestId('staged-reply-att-staged-orig-1')).toBeTruthy()
-    expect(onStageAttachmentFromMail).toHaveBeenCalledWith('mail-att-1', 'mail-att-1-att-0')
+    expect(onStageAttachmentFromMail).toHaveBeenCalledWith('mail-att-1', '2026-11-01 CoastalBank Statement.pdf')
 
     // Remove the uploaded chip
     fireEvent.click(screen.getByTestId('remove-staged-att-staged-upload-1'))
@@ -1253,6 +1253,84 @@ describe('ProposalCommandCenter (V2-36)', () => {
     window.dispatchEvent(new CustomEvent('nambox:cf-reauth'))
     await waitFor(() => {
       expect(screen.queryByTestId('staged-reply-attachments')).toBeNull()
+    })
+  })
+
+  it('R3-18 guards: disables Approve while staging, retains file 1 when file 2 fails, cleans up abandoned files on mail switch, and honors explicit empty context_layers_used', async () => {
+    let resolveFirst: ((v: { id: string; filename: string; mime: string; size_bytes: number; source: 'upload' }) => void) | null = null
+    let callCount = 0
+    const onStageReplyFile = vi.fn((file: File) => {
+      callCount += 1
+      if (callCount === 1) {
+        return new Promise<{ id: string; filename: string; mime: string; size_bytes: number; source: 'upload' }>((resolve) => {
+          resolveFirst = resolve
+        })
+      }
+      return Promise.reject(new Error(`Rejected ${file.name}`))
+    })
+    const onDeleteStagedAttachment = vi.fn(async () => {})
+    const sha = 'a'.repeat(64)
+    const mailWithSha = makeSyntheticMail({
+      attachments: [{ name: 'statement.pdf', mime: 'application/pdf', size_bytes: 1024, sha256: sha }],
+      ai_suggestion: { context_layers_used: ['A', 'B'] },
+    })
+
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mailWithSha}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: [],
+            disposition: 'archive',
+            context_layers_used: [],
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onStageReplyFile={onStageReplyFile}
+        onDeleteStagedAttachment={onDeleteStagedAttachment}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Explicit context_layers_used: [] on selected engine is authoritative (never falls back to ai_suggestion ['A', 'B'])
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: None')
+
+    // Expand reply form and start multi-file upload where file 1 succeeds and file 2 fails
+    fireEvent.click(screen.getByTestId('followup-reply_all'))
+    const fileInput = screen.getByTestId('reply-attach-file-input') as HTMLInputElement
+    const file1 = new File(['one'], 'first.pdf', { type: 'application/pdf' })
+    const file2 = new File(['two'], 'second.pdf', { type: 'application/pdf' })
+    fireEvent.change(fileInput, { target: { files: [file1, file2] } })
+
+    // While upload is in flight, Approve button is disabled
+    expect((screen.getByTestId('do-it-btn') as HTMLButtonElement).disabled).toBe(true)
+
+    resolveFirst!({ id: 'staged-first', filename: 'first.pdf', mime: 'application/pdf', size_bytes: 3, source: 'upload' })
+
+    // File 1 is retained in UI state even though file 2 failed
+    expect(await screen.findByTestId('staged-reply-att-staged-first')).toBeTruthy()
+    expect(await screen.findByTestId('reply-attach-error')).toBeTruthy()
+    expect((screen.getByTestId('do-it-btn') as HTMLButtonElement).disabled).toBe(false)
+
+    // Switching mails without approving best-effort deletes the abandoned staged attachment
+    rerender(
+      <ProposalCommandCenter
+        mail={{ ...makeSyntheticMail(), id: 'mail-other-2' }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onDeleteStagedAttachment={onDeleteStagedAttachment}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect(onDeleteStagedAttachment).toHaveBeenCalledWith('staged-first')
     })
   })
 })

@@ -105,6 +105,8 @@ describe('AppFrame', () => {
       fireEvent.click(screen.getByTestId('nav-calendar'))
       expect(window.location.pathname).toBe('/calendar')
       expect(await screen.findByRole('heading', { name: 'Calendar' })).toBeTruthy()
+      const mobileNav = screen.getByRole('navigation', { name: 'Mobile navigation' })
+      expect(within(mobileNav).getAllByRole('link').length).toBeLessThanOrEqual(5)
     } finally {
       fetchSpy.mockRestore()
     }

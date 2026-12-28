@@ -257,7 +257,8 @@ export interface ApiRouterDeps {
   fetchMailAttachment?: (req: {
     mailId: string;
     gmailId: string;
-    attachmentHash: string;
+    attachmentHash?: string;
+    attachmentName?: string;
   }) => Promise<Buffer | Uint8Array | null>;
 }
 
@@ -359,10 +360,43 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await next();
   });
 
-  const wipeStagedForTenant = () => {
-    if (deps.stagedAttachments) {
-      void deps.stagedAttachments.wipeAllForTenant(deps.tenantId ?? 'default-tenant').catch(() => {});
+  const collectApprovedAttachmentIds = async (): Promise<Set<string>> => {
+    const keep = new Set<string>();
+    if (!deps.records?.listActionProposals) return keep;
+    try {
+      const actions = await deps.records.listActionProposals({ include: 'all' });
+      for (const act of actions) {
+        if (act.state !== 'approved' || act.outcome !== null) continue;
+        const atts = act.params?.attachments;
+        if (!Array.isArray(atts)) continue;
+        for (const item of atts) {
+          if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+            keep.add((item as { id: string }).id.trim().toLowerCase());
+          }
+        }
+      }
+    } catch {
+      // Fail open on read error only for preservation list; never block logout/auth paths.
     }
+    return keep;
+  };
+
+  const wipeStagedForTenant = () => {
+    if (!deps.stagedAttachments) return;
+    const store = deps.stagedAttachments;
+    const tid = deps.tenantId ?? 'default-tenant';
+    void collectApprovedAttachmentIds()
+      .then((preserveIds) => store.wipeAllForTenant(tid, preserveIds))
+      .catch(() => {});
+  };
+
+  const wipeStagedForRecord = (recordId: string) => {
+    if (!deps.stagedAttachments) return;
+    const store = deps.stagedAttachments;
+    const tid = deps.tenantId ?? 'default-tenant';
+    void collectApprovedAttachmentIds()
+      .then((preserveIds) => store.wipeBySourceRecord(tid, recordId, preserveIds))
+      .catch(() => {});
   };
 
   // A5: every browser API route except public passkey login/bootstrap endpoints requires an active session.
@@ -382,7 +416,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!token) {
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
-      let session = sessionCache.get(token);
+      const cached = sessionCache.getWithStatus(token);
+      let session = cached.session;
+      const hadExpiredCachedSession = cached.expired;
       if (!session) {
         const gen = sessionCache.captureGeneration();
         session = await auth.verifySession(token);
@@ -403,7 +439,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
               const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
               workflowsDigestCache.flushAll();
               deps.guards?.clearSpamCache?.();
-              if (evicted) wipeStagedForTenant();
+              if (evicted || hadExpiredCachedSession) wipeStagedForTenant();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
@@ -419,7 +455,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!session) {
         const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
         workflowsDigestCache.flushAll();
-        if (evicted) wipeStagedForTenant();
+        if (evicted || hadExpiredCachedSession) wipeStagedForTenant();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -1420,7 +1456,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     (ev) => {
       if (ev.type === 'record.erased' && ev.record_id) {
         workflowsDigestCache.flushRecord(deps.tenantId ?? 'default-tenant', ev.record_id);
-        wipeStagedForTenant();
+        wipeStagedForRecord(ev.record_id);
       }
     },
     ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),
@@ -1447,6 +1483,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       let filename = '';
       let bytes: Buffer;
       let expiresAt: string | undefined;
+      let sourceRecordId: string | undefined;
 
       if (contentType === 'multipart/form-data') {
         let form: FormData;
@@ -1463,6 +1500,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         filename = typeof customName === 'string' && customName.trim() ? customName.trim() : fileEntry.name;
         const exp = form.get('expires_at');
         if (typeof exp === 'string' && exp.trim()) expiresAt = exp.trim();
+        const srcRec = form.get('source_record_id');
+        if (typeof srcRec === 'string' && srcRec.trim()) sourceRecordId = srcRec.trim();
         bytes = Buffer.from(await fileEntry.arrayBuffer());
       } else {
         const body = await readJsonObject(c);
@@ -1474,6 +1513,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         if (typeof body.expires_at === 'string' && body.expires_at.trim()) {
           expiresAt = body.expires_at.trim();
         }
+        if (typeof body.source_record_id === 'string' && body.source_record_id.trim()) {
+          sourceRecordId = body.source_record_id.trim();
+        }
         bytes = Buffer.from(b64, 'base64');
       }
 
@@ -1481,6 +1523,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         filename,
         bytes,
         ...(expiresAt ? { expiresAt } : {}),
+        ...(sourceRecordId ? { sourceRecordId } : {}),
       });
       return c.json(staged, 201);
     } catch (err) {
@@ -1517,7 +1560,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const gmailRef = fields.gmail as { gmail_id?: string | null } | undefined;
     const gmailId = typeof gmailRef?.gmail_id === 'string' ? gmailRef.gmail_id.trim() : '';
     const rawAttachments = Array.isArray(fields.attachments) ? fields.attachments : [];
-    const matched = rawAttachments.find((item) => {
+    const matched = rawAttachments.find((item, idx) => {
       if (!item || typeof item !== 'object') return false;
       const obj = item as Record<string, unknown>;
       return (
@@ -1526,26 +1569,30 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         || obj.hash === attachmentRef
         || obj.name === attachmentRef
         || obj.filename === attachmentRef
+        || String(idx) === attachmentRef
       );
     }) as Record<string, unknown> | undefined;
 
     if (!matched) {
       return c.json({ code: 'attachment_not_found', message: 'Attachment not found on source mail' }, 404);
     }
-    const attachmentHash =
-      (typeof matched.sha256 === 'string' && matched.sha256)
-      || (typeof matched.hash === 'string' && matched.hash)
-      || attachmentRef;
+    const sha256HexRe = /^[0-9a-f]{64}$/i;
+    const candidateHash =
+      (typeof matched.sha256 === 'string' && matched.sha256.trim())
+      || (typeof matched.hash === 'string' && matched.hash.trim())
+      || (sha256HexRe.test(attachmentRef) ? attachmentRef : '');
+    const attachmentHash = sha256HexRe.test(candidateHash) ? candidateHash.toLowerCase() : undefined;
     const filename =
-      (typeof matched.name === 'string' && matched.name)
-      || (typeof matched.filename === 'string' && matched.filename)
+      (typeof matched.name === 'string' && matched.name.trim())
+      || (typeof matched.filename === 'string' && matched.filename.trim())
       || 'attachment.pdf';
 
     try {
       const rawBytes = await deps.fetchMailAttachment({
         mailId: record.id,
         gmailId,
-        attachmentHash,
+        ...(attachmentHash ? { attachmentHash } : {}),
+        attachmentName: filename,
       });
       if (!rawBytes) {
         return c.json({ code: 'attachment_not_found', message: 'Attachment bytes could not be retrieved from mail' }, 404);
@@ -1553,6 +1600,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const staged = await deps.stagedAttachments.stage(tenantId, {
         filename,
         bytes: rawBytes,
+        sourceRecordId: record.id,
       });
       return c.json(staged, 201);
     } catch (err) {

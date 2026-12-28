@@ -131,4 +131,46 @@ describe('RollingContextCard (R3-16)', () => {
     expect(alert.textContent).toContain('Leak check blocked (422)')
     expect(alert.textContent).toContain('strictly non-PHI')
   })
+
+  it('preserves Topic keywords when editing and saving a Topic Context Card', async () => {
+    let lastPostedTopic: Record<string, unknown> | null = null
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.endsWith('/api/v1/context-cards/people') && method === 'GET') {
+        return new Response(JSON.stringify({ people: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith('/api/v1/context-cards/topics') && method === 'GET') {
+        return new Response(JSON.stringify({
+          topics: [
+            {
+              id: 't-kw-1',
+              title: 'FY2026-27 Tax',
+              summary: 'Advance tax prep',
+              keywords: ['gst', 'advance-tax'],
+            },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.endsWith('/api/v1/context-cards/topics') && method === 'POST') {
+        lastPostedTopic = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        return new Response(JSON.stringify({ id: 't-kw-1', ...lastPostedTopic }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    render(<RollingContextCard fetchImpl={fetchMock as unknown as typeof fetch} />)
+    expect(await screen.findByTestId('topic-card-t-kw-1')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('edit-topic-t-kw-1'))
+    fireEvent.change(screen.getByLabelText('Topic summary'), { target: { value: 'Updated advance tax prep' } })
+    fireEvent.click(screen.getByTestId('save-topic-card-btn'))
+
+    await waitFor(() => {
+      expect(lastPostedTopic).not.toBeNull()
+    })
+    expect(lastPostedTopic!.keywords).toEqual(['gst', 'advance-tax'])
+  })
 })

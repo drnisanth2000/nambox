@@ -24,6 +24,7 @@ import {
   executeUnsubscribe, type DnsLookupFn, type UnsubscribeExecutionResult, type UnsubscribeMailContext,
 } from './unsubscribe.js';
 import {
+  MAX_ATTACHMENTS_PER_PROPOSAL,
   MAX_TOTAL_ATTACHMENT_BYTES,
   StagedAttachmentError,
   type StagedAttachmentStore,
@@ -299,6 +300,13 @@ export class MailActionRunner {
 
     const resolveVerifiedAttachments = async () => {
       if (stagedRefs.length === 0) return [];
+      if (stagedRefs.length > MAX_ATTACHMENTS_PER_PROPOSAL) {
+        throw new StagedAttachmentError(
+          422,
+          'invalid_attachment_type',
+          `At most ${MAX_ATTACHMENTS_PER_PROPOSAL} attachments are allowed per email`,
+        );
+      }
       if (!this.o.stagedAttachments) {
         throw new StagedAttachmentError(422, 'attachment_not_found', 'Staged attachment store is not configured');
       }

@@ -135,14 +135,13 @@ export function extractBareEmail(raw: unknown): string {
 
 /**
  * Checks whether an incoming mail has a verified sender:
- * `auth_dmarc === 'pass'` OR aligned `auth_dkim === 'pass'` (i.e. `auth_dkim === 'pass'` and
- * `auth_dkim_aligned !== false`).
+ * `auth_dmarc === 'pass'` OR explicitly aligned `auth_dkim === 'pass'` (`auth_dkim_aligned === true`).
  */
 export function hasVerifiedSenderAuth(fields: Record<string, unknown>): boolean {
   const dmarc = typeof fields.auth_dmarc === 'string' ? fields.auth_dmarc.trim().toLowerCase() : '';
   if (dmarc === 'pass') return true;
   const dkim = typeof fields.auth_dkim === 'string' ? fields.auth_dkim.trim().toLowerCase() : '';
-  if (dkim === 'pass' && fields.auth_dkim_aligned !== false) return true;
+  if (dkim === 'pass' && fields.auth_dkim_aligned === true) return true;
   return false;
 }
 
@@ -643,9 +642,16 @@ export class RollingContextService {
             AND lower(COALESCE(v.fields->>'sensitivity', 'normal')) NOT IN ('phi', 'vault')
             AND COALESCE(v.fields->>'held', '') = ''
             AND COALESCE(v.fields->>'vault', '') = ''
-            AND COALESCE((v.fields->>'patient_classified')::boolean, false) = false
-            AND COALESCE((v.fields->>'telemetry_excluded')::boolean, false) = false
+            AND lower(COALESCE(v.fields->>'patient_classified', '')) <> 'true'
+            AND lower(COALESCE(v.fields->>'telemetry_excluded', '')) <> 'true'
             AND COALESCE(v.fields->>'kept_summary', '') <> ''
+            AND (
+              lower(COALESCE(v.fields->>'auth_dmarc', '')) = 'pass'
+              OR (
+                lower(COALESCE(v.fields->>'auth_dkim', '')) = 'pass'
+                AND lower(COALESCE(v.fields->>'auth_dkim_aligned', '')) = 'true'
+              )
+            )
             AND (
               (${threadId !== null} AND v.fields->>'thread_id' = ${threadId ?? ''})
               OR (
@@ -653,13 +659,6 @@ export class RollingContextService {
                 AND EXISTS (
                   SELECT 1 FROM unnest(${personEmails}::text[]) AS pe
                   WHERE position(pe IN lower(COALESCE(v.fields->>'sender', ''))) > 0
-                )
-                AND (
-                  lower(COALESCE(v.fields->>'auth_dmarc', '')) = 'pass'
-                  OR (
-                    lower(COALESCE(v.fields->>'auth_dkim', '')) = 'pass'
-                    AND COALESCE((v.fields->>'auth_dkim_aligned')::boolean, true) = true
-                  )
                 )
               )
             )
@@ -805,12 +804,12 @@ export class RollingContextService {
     const shouldWipeTempCodebook = !opts.codebook;
     try {
       let rawInner = activeCodebook.escapeBracketLookalikes(sections.join('\n\n'));
-      // If a matched person card has a real display_label, code it via activeCodebook so the real
-      // name NEVER egresses in plaintext AND decode-back restores it cleanly if the LLM echoes the token.
-      if (person && person.display_label.trim().length >= 3) {
-        const label = sanitizePromptLine(person.display_label);
-        const personLabelRe = new RegExp(`(?<![\\p{L}\\p{N}_\\[])(?:${escapeRegExp(label)})(?![\\p{L}\\p{N}_\\]])`, 'giu');
-        const codedLabel = activeCodebook.encodeTerm(label);
+      // If a matched person card has a real display_label (including short 1-2 char names), code it
+      // via activeCodebook so the real name NEVER egresses in plaintext AND decode-back restores it cleanly.
+      const sanitizedLabel = person ? sanitizePromptLine(person.display_label) : '';
+      if (sanitizedLabel.length > 0) {
+        const codedLabel = activeCodebook.encodeTerm(sanitizedLabel);
+        const personLabelRe = new RegExp(`(?<![\\p{L}\\p{N}_\\[])(?:${escapeRegExp(sanitizedLabel)})(?![\\p{L}\\p{N}_\\]])`, 'giu');
         rawInner = rawInner.replace(personLabelRe, codedLabel);
       }
 
@@ -819,11 +818,14 @@ export class RollingContextService {
       const maxInnerChars = ROLLING_CONTEXT_MAX_CHARS - overhead;
       const boundedInner = truncateToChars(encodedInner, maxInnerChars);
 
+      // Recompute layersUsed AFTER final total-budget truncation so truncated layers are never reported.
+      const finalLayersUsed = layersUsed.filter((layer) => boundedInner.includes(`[Layer ${layer} -`));
+
       // Hard fail-closed strict C3 leak check BEFORE returning!
       const tracked = activeCodebook.getTrackedLeakSeed();
       const leakNames = [
         ...tracked.names,
-        ...(person && person.display_label.trim().length >= 3 ? [person.display_label.trim()] : []),
+        ...(sanitizedLabel.length >= 3 ? [sanitizedLabel] : []),
       ];
       const leakAddresses = [
         ...tracked.addresses,
@@ -847,7 +849,7 @@ export class RollingContextService {
       const contextBlock = `${OPEN_TAG}\n${boundedInner}\n${CLOSE_TAG}`;
       return {
         contextBlock,
-        layersUsed,
+        layersUsed: finalLayersUsed,
         charCount: contextBlock.length,
         leakBlocked: false,
       };

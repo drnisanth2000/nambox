@@ -79,9 +79,12 @@ function rowToCalendarEvent(row: StoredEventRow): CalendarEventView {
 }
 
 function isSourceMailPhiOrProtected(row: SourceMailCheckRow): boolean {
-  if (row.sensitivity === 'phi') return true;
+  const rowSens = typeof row.sensitivity === 'string' ? row.sensitivity.trim().toLowerCase() : '';
+  if (rowSens === 'phi' || rowSens === 'vault' || rowSens === 'patient') return true;
   if (row.has_fields_enc || row.has_body_enc) return true;
   const f = row.fields;
+  const fieldSens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : '';
+  if (fieldSens === 'phi' || fieldSens === 'vault' || fieldSens === 'patient') return true;
   if (f.patient_classified === true || f.is_phi === true) return true;
   if (typeof f.held === 'string' && f.held.trim() !== '') return true;
   if (typeof f.vault === 'string' && f.vault.trim() !== '') return true;
@@ -97,9 +100,28 @@ function isSourceMailPhiOrProtected(row: SourceMailCheckRow): boolean {
   return false;
 }
 
+const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/;
+
 function parseIsoTimestamp(raw: unknown): string | null {
-  if (typeof raw !== 'string' || !raw.trim()) return null;
-  const parsed = new Date(raw.trim());
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = ISO_DATE_PREFIX_RE.exec(trimmed);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    if (
+      probe.getUTCFullYear() !== year
+      || probe.getUTCMonth() + 1 !== month
+      || probe.getUTCDate() !== day
+    ) {
+      return null;
+    }
+  }
+  const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) return null;
   return parsed.toISOString();
 }

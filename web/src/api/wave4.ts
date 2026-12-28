@@ -52,6 +52,7 @@ export interface TopicContextCard {
   id: string
   title: string
   summary: string
+  keywords?: string[]
   workspace?: string
   archived?: boolean
   last_active_at?: string
@@ -64,6 +65,7 @@ export interface TopicContextCardInput {
   id?: string
   title: string
   summary: string
+  keywords?: string[]
   workspace?: string
 }
 
@@ -238,10 +240,12 @@ function normalizeTopicCard(raw: unknown): TopicContextCard | null {
   const id = typeof r.id === 'string' ? r.id : ''
   const title = typeof r.title === 'string' ? r.title.trim() : ''
   if (!id && !title) return null
+  const keywords = normalizeStringArray(r.keywords)
   return {
     id: id || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
     title: title || 'Untitled topic',
     summary: typeof r.summary === 'string' ? r.summary : '',
+    ...(keywords.length > 0 ? { keywords } : {}),
     ...(typeof r.workspace === 'string' ? { workspace: r.workspace } : {}),
     ...(typeof r.archived === 'boolean' ? { archived: r.archived } : {}),
     ...(typeof r.last_active_at === 'string' ? { last_active_at: r.last_active_at } : {}),
@@ -443,10 +447,12 @@ export async function saveTopicContextCard(
   input: TopicContextCardInput,
   opts: Wave4RequestOptions = {},
 ): Promise<TopicContextCard> {
+  const cleanKeywords = input.keywords ? input.keywords.map((k) => k.trim()).filter(Boolean) : undefined
   const payload = {
     ...(input.id ? { id: input.id } : {}),
     title: input.title.trim(),
     summary: input.summary.trim(),
+    ...(cleanKeywords !== undefined ? { keywords: cleanKeywords } : {}),
     ...(input.workspace ? { workspace: input.workspace.trim() } : {}),
   }
   const raw = await requestWave4Json<unknown>('POST', '/api/v1/context-cards/topics', payload, opts)
@@ -458,6 +464,7 @@ export async function saveTopicContextCard(
     id: input.id || `topic-${Date.now()}`,
     title: payload.title,
     summary: payload.summary,
+    ...(cleanKeywords && cleanKeywords.length > 0 ? { keywords: cleanKeywords } : {}),
   }
 }
 

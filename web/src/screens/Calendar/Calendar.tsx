@@ -27,7 +27,8 @@ export interface CalendarProps {
 }
 
 function defaultTomorrowDateStr(): string {
-  const d = new Date(Date.now() + 24 * 60 * 60 * 1000)
+  const d = new Date()
+  d.setDate(d.getDate() + 1)
   const y = d.getFullYear()
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
@@ -60,6 +61,7 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
   const [notes, setNotes] = useState('')
 
   const mountedRef = useRef(true)
+  const requestGenRef = useRef(0)
 
   useEffect(() => {
     mountedRef.current = true
@@ -69,23 +71,24 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
   }, [])
 
   const fetchItems = useCallback(async () => {
+    const gen = ++requestGenRef.current
     setLoading(true)
     setError(null)
     try {
       const res = loadEvents
         ? await loadEvents()
         : await listCalendarEvents({ ...(fetchImpl ? { fetchImpl } : {}) })
-      if (!mountedRef.current) return
+      if (!mountedRef.current || requestGenRef.current !== gen) return
       setItems(res.items)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || requestGenRef.current !== gen) return
       if (err instanceof Wave4ApiError && err.status === 404) {
         setItems([])
       } else {
         setError(err instanceof Error ? err.message : 'Could not load calendar events.')
       }
     } finally {
-      if (mountedRef.current) setLoading(false)
+      if (mountedRef.current && requestGenRef.current === gen) setLoading(false)
     }
   }, [fetchImpl, loadEvents])
 
@@ -112,6 +115,7 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
       return
     }
 
+    requestGenRef.current += 1
     setCreating(true)
     setError(null)
     setNotice(null)
@@ -127,6 +131,7 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
       if (!mountedRef.current) return
+      requestGenRef.current += 1
       setItems((prev) => [created, ...prev])
       setTitle('')
       setLocation('')
@@ -145,12 +150,14 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
 
   const handleDelete = useCallback(async (ev: CalendarEventItem) => {
     if (busyId) return
+    requestGenRef.current += 1
     setBusyId(ev.id)
     setError(null)
     setNotice(null)
     try {
       await deleteCalendarEvent(ev.id, { ...(fetchImpl ? { fetchImpl } : {}) })
       if (!mountedRef.current) return
+      requestGenRef.current += 1
       setItems((prev) => prev.filter((item) => item.id !== ev.id))
       setNotice(`Deleted event "${ev.title}".`)
       window.dispatchEvent(new CustomEvent('nambox:calendar-updated'))
@@ -304,85 +311,123 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
             Click <strong>+ New Event</strong> above or use the Calendar button on any email in Inbox.
           </p>
         </div>
-      ) : (
-        <div className={css.card}>
-          <ul className={css.list} data-testid="calendar-event-list">
-            {items.map((ev) => {
-              const isBusy = busyId === ev.id
-              const gcalUrl = buildNonPhiGCalDeepLink(ev)
-              const icsUrl = calendarEventIcsUrl(ev.id)
-              return (
-                <li key={ev.id} className={css.row} data-testid={`calendar-row-${ev.id}`}>
-                  <div className={css.rowTop}>
-                    <div className={css.rowMain}>
-                      <div className={css.titleRow}>
-                        <span className={css.title}>{ev.title}</span>
-                        {ev.is_phi ? (
-                          <span className={css.phiBadge} data-testid={`calendar-phi-badge-${ev.id}`}>
-                            <Icon name="lock" size={11} />
-                            <span>Patient / Classified</span>
-                          </span>
-                        ) : null}
-                      </div>
-                      <span className={css.timeBadge} data-testid={`calendar-time-${ev.id}`}>
-                        <Icon name="calendar" size={12} />
-                        <span>
-                          {formatLocalTime(ev.start_at)}
-                          {ev.end_at ? ` – ${formatLocalTime(ev.end_at)}` : ''}
-                        </span>
+      ) : (() => {
+        const nowMs = Date.now()
+        const upcomingItems = items.filter((ev) => {
+          const ms = Date.parse(ev.start_at)
+          return !Number.isFinite(ms) || ms >= nowMs
+        })
+        const pastItems = items.filter((ev) => {
+          const ms = Date.parse(ev.start_at)
+          return Number.isFinite(ms) && ms < nowMs
+        })
+        const renderRow = (ev: CalendarEventItem) => {
+          const isBusy = busyId === ev.id
+          const gcalUrl = buildNonPhiGCalDeepLink(ev)
+          const icsUrl = calendarEventIcsUrl(ev.id)
+          return (
+            <li key={ev.id} className={css.row} data-testid={`calendar-row-${ev.id}`}>
+              <div className={css.rowTop}>
+                <div className={css.rowMain}>
+                  <div className={css.titleRow}>
+                    <span className={css.title}>{ev.title}</span>
+                    {ev.is_phi ? (
+                      <span className={css.phiBadge} data-testid={`calendar-phi-badge-${ev.id}`}>
+                        <Icon name="lock" size={11} />
+                        <span>Patient / Classified</span>
                       </span>
-                      {ev.location ? (
-                        <p className={css.metaText} data-testid={`calendar-location-${ev.id}`}>
-                          Location: {ev.location}
-                        </p>
-                      ) : null}
-                      {ev.notes ? (
-                        <p className={css.metaText} data-testid={`calendar-notes-${ev.id}`}>
-                          {ev.notes}
-                        </p>
-                      ) : null}
-                    </div>
-
-                    <div className={css.actions}>
-                      <a
-                        href={icsUrl}
-                        download
-                        className={css.secondaryBtn}
-                        data-testid={`calendar-ics-${ev.id}`}
-                      >
-                        <Icon name="download" size={13} />
-                        <span>Download .ics</span>
-                      </a>
-                      {gcalUrl ? (
-                        <a
-                          href={gcalUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className={css.secondaryBtn}
-                          data-testid={`calendar-gcal-${ev.id}`}
-                        >
-                          <Icon name="calendar" size={13} />
-                          <span>Add to Google Calendar</span>
-                        </a>
-                      ) : null}
-                      <button
-                        type="button"
-                        className={css.dangerBtn}
-                        disabled={isBusy}
-                        data-testid={`calendar-delete-${ev.id}`}
-                        onClick={() => void handleDelete(ev)}
-                      >
-                        <Icon name="trash" size={13} />
-                        <span>{isBusy ? 'Deleting…' : 'Delete'}</span>
-                      </button>
-                    </div>
+                    ) : null}
                   </div>
-                </li>
-              )
-            })}
-          </ul>
-        </div>
-      )}
+                  <span className={css.timeBadge} data-testid={`calendar-time-${ev.id}`}>
+                    <Icon name="calendar" size={12} />
+                    <span>
+                      {formatLocalTime(ev.start_at)}
+                      {ev.end_at ? ` – ${formatLocalTime(ev.end_at)}` : ''}
+                    </span>
+                  </span>
+                  {ev.location ? (
+                    <p className={css.metaText} data-testid={`calendar-location-${ev.id}`}>
+                      Location: {ev.location}
+                    </p>
+                  ) : null}
+                  {ev.notes ? (
+                    <p className={css.metaText} data-testid={`calendar-notes-${ev.id}`}>
+                      {ev.notes}
+                    </p>
+                  ) : null}
+                </div>
+
+                <div className={css.actions}>
+                  <a
+                    href={icsUrl}
+                    download
+                    className={css.secondaryBtn}
+                    data-testid={`calendar-ics-${ev.id}`}
+                  >
+                    <Icon name="download" size={13} />
+                    <span>Download .ics</span>
+                  </a>
+                  {gcalUrl ? (
+                    <a
+                      href={gcalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={css.secondaryBtn}
+                      data-testid={`calendar-gcal-${ev.id}`}
+                    >
+                      <Icon name="calendar" size={13} />
+                      <span>Add to Google Calendar</span>
+                    </a>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={css.dangerBtn}
+                    disabled={isBusy}
+                    data-testid={`calendar-delete-${ev.id}`}
+                    onClick={() => void handleDelete(ev)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>{isBusy ? 'Deleting…' : 'Delete'}</span>
+                  </button>
+                </div>
+              </div>
+            </li>
+          )
+        }
+        return (
+          <>
+            <section aria-label="Upcoming events">
+              <h2 style={{ margin: '0 0 8px', fontSize: 13.5, fontWeight: 700, color: 'var(--text-2, #486581)' }}>
+                Upcoming ({upcomingItems.length})
+              </h2>
+              {upcomingItems.length === 0 ? (
+                <div className={css.emptyCard} data-testid="calendar-upcoming-empty">
+                  No upcoming events scheduled.
+                </div>
+              ) : (
+                <div className={css.card}>
+                  <ul className={css.list} data-testid="calendar-event-list">
+                    {upcomingItems.map(renderRow)}
+                  </ul>
+                </div>
+              )}
+            </section>
+
+            {pastItems.length > 0 ? (
+              <section aria-label="Past events" data-testid="calendar-past-section">
+                <h2 style={{ margin: '6px 0 8px', fontSize: 13.5, fontWeight: 700, color: 'var(--text-3, #7488A0)' }}>
+                  Past events ({pastItems.length})
+                </h2>
+                <div className={css.card}>
+                  <ul className={css.list} data-testid="calendar-past-list">
+                    {pastItems.map(renderRow)}
+                  </ul>
+                </div>
+              </section>
+            ) : null}
+          </>
+        )
+      })()}
     </div>
   )
 }

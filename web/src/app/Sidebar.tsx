@@ -474,9 +474,12 @@ export function Sidebar({
   )
 }
 
-/** Compact 4-item bottom tab bar rendered on Phone viewports (<768px) per V2-33. */
+/** Compact 5-item bottom tab bar rendered on Phone viewports (<768px) per V2-33 (max 5 tabs for 390px width). */
 const MOBILE_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
-  ...PRIMARY_NAV,
+  { to: '/inbox', icon: 'inbox', label: 'Inbox' },
+  { to: '/outbox', icon: 'out', label: 'Outbox' },
+  { to: '/mybox', icon: 'box', label: 'MyBox' },
+  { to: '/calendar', icon: 'calendar', label: 'Calendar' },
   { to: '/settings', icon: 'gear', label: 'Settings' },
 ]
 

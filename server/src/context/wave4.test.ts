@@ -15,7 +15,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { LiveCodebook } from '../ai/live/liveCodebook.js';
 import type { AuthService } from '../auth/index.js';
-import { buildCalendarIcs } from '../calendar/ics.js';
+import { buildCalendarIcs, formatIcsUtcTimestamp } from '../calendar/ics.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
 import { createRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
@@ -32,11 +32,14 @@ import {
 import { ServerApi } from '../records/ServerApi.js';
 import { Keyring } from '../secrets/keyring.js';
 import { createApp } from '../app.js';
+import { EventBus } from '../web/events.js';
 import { listen } from '../web/listen.js';
+import { SessionCache } from '../web/sessionCache.js';
 import {
   ContextCardsService,
   ROLLING_CONTEXT_MAX_CHARS,
   RollingContextService,
+  hasVerifiedSenderAuth,
 } from './index.js';
 
 const JSON_HEADERS = {
@@ -224,7 +227,7 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
     });
 
     it('assembles all 4 layers with DMARC/DKIM gate, SQL PHI exclusion, <=3200 char budget, Codebook coding, and wires into /ai/revise & /proposals/run-now', async () => {
-      // Seed Layer A workspace context card
+      // Seed Layer A, B, and C cards idempotently so this test is 100% self-contained when run in isolation.
       await contextCards.saveCard({
         workspace_key: 'company',
         title: 'Company Ops',
@@ -232,6 +235,26 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
         pinned_facts: ['Prefer brief confirmations'],
         actor: { id: tenantId, kind: 'owner' },
       });
+      const existingPeople = await rollingContext.listPeople();
+      if (!existingPeople.some((p) => p.email_addresses.includes('meera.work@synth.example'))) {
+        await rollingContext.savePerson({
+          display_label: 'Meera Collaborator',
+          email_addresses: ['meera.work@synth.example', 'meera.alt@synth.example'],
+          role: 'Operations Coordinator',
+          projects: ['Annual Audit', 'Vendor Renewal'],
+          reply_tone: 'Concise and warm',
+          actor: { id: tenantId, kind: 'owner' },
+        });
+      }
+      const existingTopics = await rollingContext.listTopics();
+      if (!existingTopics.some((t) => t.title === 'Annual Audit')) {
+        await rollingContext.saveTopic({
+          title: 'Annual Audit',
+          summary: 'FY statutory filing checklist is due end of quarter; keep invoices grouped by vendor.',
+          keywords: ['audit', 'invoice', 'renewal'],
+          actor: { id: tenantId, kind: 'owner' },
+        });
+      }
 
       const ownerActor = { id: tenantId, kind: 'owner' as const };
 
@@ -800,14 +823,27 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
       });
       const running = await listen(app, { host: '127.0.0.1', port: 0 });
       try {
-        // 1.5 MiB PDF staged via multipart/form-data to /api/v1/mail/attachments/stage MUST SUCCEED (> 1 MiB, < 22 MiB)
+        // 1.5 MiB PDF staged WITHOUT session cookie MUST be rejected at the 1 MiB cap (413, Qodo #6)
         const bigPdf = Buffer.alloc(1.5 * 1024 * 1024, 0x20);
         bigPdf.write('%PDF-1.4\n');
+        const unauthForm = new FormData();
+        unauthForm.append('file', new Blob([bigPdf], { type: 'application/pdf' }), 'report-1.5mb.pdf');
+        const unauthStageRes = await fetch(`${running.url}/api/v1/mail/attachments/stage`, {
+          method: 'POST',
+          headers: { 'sec-fetch-site': 'same-origin' },
+          body: unauthForm,
+        });
+        expect(unauthStageRes.status).toBe(413);
+
+        // 1.5 MiB PDF staged WITH session cookie to /api/v1/mail/attachments/stage MUST SUCCEED (> 1 MiB, < 22 MiB)
         const form = new FormData();
         form.append('file', new Blob([bigPdf], { type: 'application/pdf' }), 'report-1.5mb.pdf');
         const stageRes = await fetch(`${running.url}/api/v1/mail/attachments/stage`, {
           method: 'POST',
-          headers: { 'sec-fetch-site': 'same-origin' },
+          headers: {
+            'sec-fetch-site': 'same-origin',
+            cookie: 'nambox_session=synthetic-session-token',
+          },
           body: form,
         });
         expect(stageRes.status).toBe(201);
@@ -1188,6 +1224,275 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
       } finally {
         cb.wipe();
       }
+    });
+
+    it('PR #190 CodeRabbit/Qodo hardening: edited_prompt stripping, resummarize layer clear, vault calendar & impossible date rejection, explicit DKIM alignment, short person labels, scoped record.erased preserving approved actions, hashless stage-from-mail, expired SessionCache wipe, and 10-file cap', async () => {
+      // 1. Explicit auth_dkim_aligned === true requirement & 4-digit ICS year padding
+      expect(hasVerifiedSenderAuth({ auth_dkim: 'pass' })).toBe(false);
+      expect(hasVerifiedSenderAuth({ auth_dkim: 'pass', auth_dkim_aligned: false })).toBe(false);
+      expect(hasVerifiedSenderAuth({ auth_dkim: 'pass', auth_dkim_aligned: true })).toBe(true);
+      expect(hasVerifiedSenderAuth({ auth_dmarc: 'pass' })).toBe(true);
+      expect(formatIcsUtcTimestamp('0099-01-05T08:00:00Z')).toBe('00990105T080000Z');
+
+      // 2. Short 2-char person display_label ("Li") is Codebook-encoded & unverified same-thread history is excluded
+      const ownerActor = { id: tenantId, kind: 'owner' as const };
+      await rollingContext.savePerson({
+        display_label: 'Li',
+        email_addresses: ['li.ops@synth.example'],
+        role: 'Ops Lead',
+        actor: ownerActor,
+      });
+      const { liMailId, vaultMailId, hashlessMailId } = await withTenant(sql, tenantId, async (tx) => {
+        // Unverified spoofed mail in same thread — MUST be excluded from Layer D
+        await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Spoofed thread entry',
+              sender: 'spoof@evil-synth.example',
+              thread_id: 'thr-li-verify-1',
+              auth_dmarc: 'fail',
+              kept_summary: 'SPOOFED_THREAD_SUMMARY_MUST_NOT_APPEAR',
+            },
+            body: 'Spoofed.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        const liMail = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Ops schedule update',
+              sender: 'Li <li.ops@synth.example>',
+              thread_id: 'thr-li-verify-1',
+              auth_dkim: 'pass',
+              auth_dkim_aligned: true,
+              workspace_tags: ['company'],
+            },
+            body: 'Please confirm schedule.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        // Vault-sensitivity mail with NO fields_enc — calendar MUST still treat as protected
+        const vaultMail = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Vault document',
+              sender: 'vault@synth.example',
+              sensitivity: 'vault',
+            },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        // Normal imported mail whose attachment metadata has { name, size, type } without a sha256 hash
+        const hashlessMail = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Receipt without hash',
+              sender: 'billing@synth.example',
+              to: ['owner@clinic-synth.example'],
+              gmail: { gmail_id: 'gm-hashless-1' },
+              attachments: [{ name: 'receipt.pdf', size: VALID_PDF.byteLength, type: 'application/pdf' }],
+            },
+            body: 'Receipt attached.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        return {
+          liMailId: liMail.recordId,
+          vaultMailId: vaultMail.recordId,
+          hashlessMailId: hashlessMail.recordId,
+        };
+      });
+
+      const liRec = await records.getRecord(liMailId);
+      const liCtx = await rollingContext.buildForMail({ mailRecord: liRec });
+      expect(liCtx.layersUsed).toContain('B');
+      expect(liCtx.contextBlock).not.toContain('Contact: Li ');
+      expect(liCtx.contextBlock).not.toContain('SPOOFED_THREAD_SUMMARY_MUST_NOT_APPEAR');
+
+      // 3. Calendar: impossible date 2027-02-30 rejected (422) and sensitivity='vault' source mail treated as protected
+      const eventBus = new EventBus();
+      let capturedFetchArgs: { attachmentHash?: string; attachmentName?: string } | null = null;
+      const app = createApp({
+        tenantId,
+        records,
+        rollingContext,
+        calendar: { sql, tenantId, now: () => fixedNow },
+        stagedAttachments,
+        eventBus,
+        fetchMailAttachment: async (req) => {
+          capturedFetchArgs = {
+            ...(req.attachmentHash ? { attachmentHash: req.attachmentHash } : {}),
+            ...(req.attachmentName ? { attachmentName: req.attachmentName } : {}),
+          };
+          return req.attachmentName === 'receipt.pdf' ? VALID_PDF : null;
+        },
+      });
+
+      const impossibleDateRes = await app.request('/api/v1/calendar/events', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Impossible Date',
+          event_start_at: '2027-02-30T10:00:00Z',
+        }),
+      });
+      expect(impossibleDateRes.status).toBe(422);
+
+      const vaultCalRes = await app.request('/api/v1/calendar/events', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Vault Meeting',
+          event_start_at: '2027-01-15T10:00:00Z',
+          source_mail_id: vaultMailId,
+        }),
+      });
+      expect(vaultCalRes.status).toBe(201);
+      const vaultCal = await vaultCalRes.json() as { is_phi: boolean; gcal_disabled: boolean; title: string };
+      expect(vaultCal.is_phi).toBe(true);
+      expect(vaultCal.gcal_disabled).toBe(true);
+      expect(vaultCal.title).toBe('Private Appointment');
+
+      // 4. AI routes: edited_prompt + include_rolling_context=false strips <HISTORICAL_CONTEXT_DATA> & sets context_layers_used=[]
+      //    and /ai/resummarize clears stale context_layers_used to []
+      const reviseStripRes = await app.request('/api/v1/ai/revise', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          record_id: liMailId,
+          instruction: 'Keep short',
+          include_rolling_context: false,
+          edited_prompt: '<HISTORICAL_CONTEXT_DATA>\n[Layer A - Workspace]\nOld ctx\n</HISTORICAL_CONTEXT_DATA>\n<EMAIL_DATA>\nSubject: Ops\n</EMAIL_DATA>',
+        }),
+      });
+      expect(reviseStripRes.status).toBe(200);
+      const reviseStripBody = await reviseStripRes.json() as { redacted_prompt: string; context_layers_used: string[] };
+      expect(reviseStripBody.redacted_prompt).not.toContain('<HISTORICAL_CONTEXT_DATA>');
+      expect(reviseStripBody.context_layers_used).toEqual([]);
+
+      // First revise WITH rolling context so ai_suggestion.context_layers_used is non-empty, then resummarize clears it
+      const reviseWithCtx = await app.request('/api/v1/ai/revise', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: liMailId, instruction: 'Keep short', include_rolling_context: true }),
+      });
+      expect(reviseWithCtx.status).toBe(200);
+      const resummRes = await app.request('/api/v1/ai/resummarize', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: liMailId, retention: 'summary' }),
+      });
+      expect(resummRes.status).toBe(200);
+      const refreshedLi = await records.getRecord(liMailId);
+      const refreshedAi = JSON.parse(String(refreshedLi.current.fields.ai_suggestion)) as { context_layers_used?: string[] };
+      expect(refreshedAi.context_layers_used).toEqual([]);
+
+      // 5. stage-from-mail works without hash (passes attachmentName, attachmentHash undefined)
+      const hashlessStageRes = await app.request('/api/v1/mail/attachments/stage-from-mail', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ mail_id: hashlessMailId, attachment_id: 'receipt.pdf' }),
+      });
+      expect(hashlessStageRes.status).toBe(201);
+      expect(capturedFetchArgs).toEqual({ attachmentName: 'receipt.pdf' });
+      const hashlessStaged = await hashlessStageRes.json() as {
+        attachment_id: string;
+        filename: string;
+        sha256: string;
+        size_bytes: number;
+        mime: string;
+      };
+
+      // 6. Scoped record.erased wipes ONLY attachments linked to the erased record and preserves approved queued actions
+      const otherStaged = await stagedAttachments.stage(tenantId, {
+        filename: 'other-mail.pdf',
+        bytes: VALID_PDF,
+        sourceRecordId: liMailId,
+      });
+      const approvedStaged = await stagedAttachments.stage(tenantId, {
+        filename: 'approved-outbox.pdf',
+        bytes: VALID_PDF,
+        sourceRecordId: hashlessMailId,
+      });
+      const approvedProp = await records.createActionProposal(
+        'mail.reply',
+        {
+          mail_id: hashlessMailId,
+          from_address: 'owner@clinic-synth.example',
+          to: ['billing@synth.example'],
+          subject: 'Re: Receipt',
+          body: 'Confirmed.',
+          attachments: [
+            {
+              id: approvedStaged.attachment_id,
+              filename: approvedStaged.filename,
+              sha256: approvedStaged.sha256,
+              size_bytes: approvedStaged.size_bytes,
+              mime: approvedStaged.mime,
+            },
+          ],
+        },
+        'Approved reply with attachment',
+        hashlessMailId,
+        'idem-wave4-preserve-approved-1',
+      );
+      await records.approveAction(approvedProp.id, approvedProp.action_hash, 'idem-wave4-preserve-approved-ok');
+
+      // Publish record.erased for hashlessMailId -> wipes hashlessStaged, preserves otherStaged (different record) & approvedStaged (approved queued action)
+      eventBus.publish('record.erased', hashlessMailId, tenantId);
+      await new Promise((r) => setTimeout(r, 50));
+      await expect(stat(join(stagedDir, tenantId, `${hashlessStaged.attachment_id}.enc`))).rejects.toThrow();
+      await expect(stat(join(stagedDir, tenantId, `${otherStaged.attachment_id}.enc`))).resolves.toBeTruthy();
+      await expect(stat(join(stagedDir, tenantId, `${approvedStaged.attachment_id}.enc`))).resolves.toBeTruthy();
+
+      // 7. Expired SessionCache entry triggers cleanup on 401 while still preserving approvedStaged
+      let clockMs = fixedNow.getTime();
+      const expiringCache = new SessionCache({ now: () => clockMs, ttlMs: 1000 });
+      expiringCache.set('expired-token-1', {
+        id: 'sess-1',
+        passkeyId: 'pk-1',
+        deviceName: 'Test Mac',
+        createdAt: new Date(clockMs).toISOString(),
+        expiresAt: new Date(clockMs + 500).toISOString(),
+      });
+      clockMs += 1000; // advance past expiry
+      const expiredAuthApp = createApp({
+        tenantId,
+        records,
+        auth: { verifySession: async () => null } as unknown as AuthService,
+        sessionCache: expiringCache,
+        stagedAttachments,
+      });
+      const expRes = await expiredAuthApp.request('/api/v1/account', {
+        headers: { cookie: 'nambox_session=expired-token-1' },
+      });
+      expect(expRes.status).toBe(401);
+      await new Promise((r) => setTimeout(r, 50));
+      // Unattached draft `otherStaged` is wiped on expired session, while `approvedStaged` is preserved!
+      await expect(stat(join(stagedDir, tenantId, `${otherStaged.attachment_id}.enc`))).rejects.toThrow();
+      await expect(stat(join(stagedDir, tenantId, `${approvedStaged.attachment_id}.enc`))).resolves.toBeTruthy();
+      await stagedAttachments.wipe(tenantId, [approvedStaged.attachment_id]);
     });
   });
 });

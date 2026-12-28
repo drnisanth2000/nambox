@@ -301,6 +301,29 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
     expect(byWsName.total_count).toBe(2);
     expect(new Set(byWsName.items.map((r) => r.id))).toEqual(new Set([gmailMailId, emailLabelsMailId]));
 
+    // Qodo #1: After renaming Clinic -> Practice on ws-clinic, filtering by 'ws-clinic' or 'Practice'
+    // still returns existing 'Clinic'-tagged mail (and 'ws-clinic'-tagged mail), excluding PHI!
+    const currentTax = await taxonomy.getTaxonomyConfig();
+    const renameRes = await app.request(postJson('/api/v1/settings/taxonomy', {
+      ...currentTax,
+      workspaces: currentTax.workspaces.map((w) =>
+        w.id === 'ws-clinic' ? { ...w, name: 'Practice' } : w,
+      ),
+    }));
+    expect(renameRes.status).toBe(200);
+
+    const byRenamedId = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { workspace: 'ws-clinic', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byRenamedId.total_count).toBe(2);
+    expect(new Set(byRenamedId.items.map((r) => r.id))).toEqual(new Set([gmailMailId, emailLabelsMailId]));
+
+    const byRenamedName = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { workspace: 'Practice', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byRenamedName.total_count).toBe(2);
+    expect(new Set(byRenamedName.items.map((r) => r.id))).toEqual(new Set([gmailMailId, emailLabelsMailId]));
+
     // email_label matches gmail_state.labels case-insensitively and excludes PHI
     const byEmailLbl = (await (
       await app.request(postJson('/api/v1/records/slim-query', { email_label: 'vendor bills', limit: 10 }))

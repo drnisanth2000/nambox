@@ -668,4 +668,36 @@ describe('useApiData', () => {
     })
     expect(screen.getByTestId('cf-wipe').textContent).toBe('loading:')
   })
+
+  it('transitions to error (does not keep previous filter data) when cacheKey/deps change and the new fetch fails (Qodo #7)', async () => {
+    const api = await setup()
+    function FilterProbe({ filter }: { filter: string }) {
+      const r = useApiData(
+        async () => {
+          if (filter === 'tax') throw new Error('503 tax query failed')
+          return `items-for-${filter}`
+        },
+        [filter],
+        { cacheKey: `inbox:filter:${filter}` },
+      )
+      return <p data-testid="filter-probe">{r.status}:{r.data ?? ''}:{r.refreshError ? 'refreshErr' : 'noRefreshErr'}</p>
+    }
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <FilterProbe filter="all" />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('filter-probe').textContent).toBe('ready:items-for-all:noRefreshErr')
+
+    // Switch to a different filter/cacheKey whose fetch fails -> must show error, NOT previous filter's data
+    rerender(
+      <ApiProvider api={api}>
+        <FilterProbe filter="tax" />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('filter-probe').textContent).toBe('error::noRefreshErr')
+  })
 })

@@ -1170,10 +1170,17 @@ function AuthenticatedShell({
       <NewModal
         open={newDialogOpen}
         onClose={closeNewDialog}
-        emailProps={{
-          ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => w.label) } : {}),
-          ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),
-        }}
+        emailProps={(() => {
+          const activeWs = matchWorkspaceRoute(route, search)
+          const activeWsOpt = activeWs
+            ? workspaces.find((w) => w.key.toLowerCase() === activeWs.toLowerCase() || w.label.toLowerCase() === activeWs.toLowerCase())
+            : null
+          const initialEmailWs = activeWsOpt?.label ?? activeWs
+          return {
+            ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => w.label) } : {}),
+            ...(initialEmailWs ? { initialWorkspace: initialEmailWs } : {}),
+          }
+        })()}
         captureProps={{
           ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => ({ key: w.key, label: w.label })) } : {}),
           ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),

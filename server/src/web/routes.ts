@@ -236,7 +236,8 @@ export interface ApiRouterDeps {
     | 'resolveActiveProviderCredentials'
   >>;
   /** Optional canonical Postgres-backed tenant TaxonomyService (R3-04, D1, D2). */
-  taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig' | 'saveTaxonomyConfig' | 'addTaxonomyItem'>;
+  taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig' | 'saveTaxonomyConfig' | 'addTaxonomyItem'>
+    & Partial<Pick<TaxonomyService, 'syncSetupWorkspaces'>>;
   /** Optional R22-R26 live contextual AI, multi-provider, custom Codebook & 3-engine runner deps. */
   liveAi?: LiveAiRouteDeps;
 }
@@ -776,7 +777,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/setup', async (c) => {
     const body = await readJsonObject(c);
-    return c.json(await requireSetup().submitSetup(body as unknown as SetupInput, idempotencyKey(c)));
+    const state = await requireSetup().submitSetup(body as unknown as SetupInput, idempotencyKey(c));
+    if (deps.taxonomy?.syncSetupWorkspaces && state.workspaces.length > 0) {
+      await deps.taxonomy.syncSetupWorkspaces(state.workspaces.map((w) => w.name));
+      eventBus.publish('taxonomy.updated', undefined, deps.tenantId);
+    }
+    return c.json(state);
   });
 
   api.post('/setup/finish', async (c) => {

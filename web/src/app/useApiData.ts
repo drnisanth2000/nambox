@@ -56,10 +56,14 @@ export function useApiData<T>(
   const wipedRef = useRef(false)
   const epochRetryCountRef = useRef(0)
   const prevDepsRef = useRef<unknown[]>(deps)
+  const dataIdentityRef = useRef<{ cacheKey: string | undefined; deps: unknown[] } | null>(null)
   const [state, setState] = useState<State<T>>(() => {
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
-      if (hit) return { status: 'ready', data: hit.value }
+      if (hit) {
+        dataIdentityRef.current = { cacheKey, deps }
+        return { status: 'ready', data: hit.value }
+      }
     }
     return { status: 'loading' }
   })
@@ -75,6 +79,7 @@ export function useApiData<T>(
     return cache.subscribeClear((reason) => {
       if (reason === 'device-revoked' && !cacheKey) return
       wipedRef.current = reason !== 'erased'
+      dataIdentityRef.current = null
       setState({ status: 'loading' })
       if (reason === 'erased') {
         epochRetryCountRef.current = 0
@@ -89,6 +94,15 @@ export function useApiData<T>(
       epochRetryCountRef.current = 0
       prevDepsRef.current = deps
     }
+    const isSameIdentityAsData = () => {
+      const id = dataIdentityRef.current
+      return (
+        id !== null
+        && id.cacheKey === cacheKey
+        && id.deps.length === deps.length
+        && id.deps.every((d, i) => Object.is(d, deps[i]))
+      )
+    }
     let current = true // false after unmount or when deps change: a stale response is ignored
     const startEpoch = cache.getEpoch()
     const maybeRetryEpochChange = () => {
@@ -102,6 +116,7 @@ export function useApiData<T>(
     if (cacheKey) {
       const hit = cache.get<T>(cacheKey)
       if (hit) {
+        dataIdentityRef.current = { cacheKey, deps }
         setState({ status: 'ready', data: hit.value })
         if (!hit.stale) {
           return () => {
@@ -119,17 +134,24 @@ export function useApiData<T>(
       cache
         .fetchWithMeta<T>(cacheKey, () => load(api), {
           onUpdate: (next) => {
-            if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data: next })
+            if (current && cache.getEpoch() === startEpoch) {
+              dataIdentityRef.current = { cacheKey, deps }
+              setState({ status: 'ready', data: next })
+            }
           },
           onError: (error) => {
             if (current && cache.getEpoch() === startEpoch) {
-              setState((s) =>
-                keepPreviousData && s.data !== undefined
-                  ? { status: 'ready', data: s.data, refreshError: error }
-                  : hit
-                    ? { status: 'ready', data: hit.value, refreshError: error }
-                    : { status: 'error', error },
-              )
+              setState((s) => {
+                if (keepPreviousData && s.data !== undefined && isSameIdentityAsData()) {
+                  return { status: 'ready', data: s.data, refreshError: error }
+                }
+                if (hit) {
+                  dataIdentityRef.current = { cacheKey, deps }
+                  return { status: 'ready', data: hit.value, refreshError: error }
+                }
+                dataIdentityRef.current = null
+                return { status: 'error', error }
+              })
             }
           },
         })
@@ -141,10 +163,12 @@ export function useApiData<T>(
               return
             }
             if (res.committed) {
+              dataIdentityRef.current = { cacheKey, deps }
               setState({ status: 'ready', data: res.value })
             } else {
               const latest = cache.get<T>(cacheKey)
               if (latest) {
+                dataIdentityRef.current = { cacheKey, deps }
                 setState({ status: 'ready', data: latest.value })
               } else {
                 setTick((n) => n + 1)
@@ -158,12 +182,14 @@ export function useApiData<T>(
               return
             }
             setState((s) => {
-              if (keepPreviousData && s.data !== undefined) {
+              if (keepPreviousData && s.data !== undefined && isSameIdentityAsData()) {
                 return { status: 'ready', data: s.data, refreshError: error }
               }
               if (hit) {
+                dataIdentityRef.current = { cacheKey, deps }
                 return { status: 'ready', data: hit.value, refreshError: error }
               }
+              dataIdentityRef.current = null
               return { status: 'error', error }
             })
           },
@@ -177,15 +203,20 @@ export function useApiData<T>(
       })
       load(api).then(
         (data) => {
-          if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data })
+          if (current && cache.getEpoch() === startEpoch) {
+            dataIdentityRef.current = { cacheKey, deps }
+            setState({ status: 'ready', data })
+          }
         },
         (error: unknown) => {
           if (current && cache.getEpoch() === startEpoch) {
-            setState((s) =>
-              keepPreviousData && s.data !== undefined
-                ? { status: 'ready', data: s.data, refreshError: error }
-                : { status: 'error', error },
-            )
+            setState((s) => {
+              if (keepPreviousData && s.data !== undefined && isSameIdentityAsData()) {
+                return { status: 'ready', data: s.data, refreshError: error }
+              }
+              dataIdentityRef.current = null
+              return { status: 'error', error }
+            })
           }
         },
       )

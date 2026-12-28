@@ -147,7 +147,7 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
     expect(migrated.workspaces[0]?.id).toBe('ws-clinic');
     expect(migrated.tags.map((t) => t.name)).toEqual(['Tax']);
 
-    // D2: Renaming a workspace preserves its immutable ID verbatim
+    // D2 + Qodo #1: Renaming a workspace preserves its immutable ID verbatim AND records previous name in aliases
     const renamed = await taxonomyService.saveTaxonomyConfig({
       workspaces: [
         { id: 'ws-clinic', name: 'Clinic & OPD', color: '#E8F0FE', archived: false },
@@ -158,6 +158,7 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
     });
     expect(renamed.workspaces[0]?.id).toBe('ws-clinic');
     expect(renamed.workspaces[0]?.name).toBe('Clinic & OPD');
+    expect(renamed.workspaces[0]?.aliases).toEqual(['Clinic']);
 
     // addTaxonomyItem: appends new item cleanly
     const added = await taxonomyService.addTaxonomyItem('nb_labels', 'Follow Up', '#FDEFD0');
@@ -206,6 +207,80 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
 
     const chain = await withTenant(db.as('nambox_verify'), tenantId, (tx) => verifyAuditChain(tx));
     expect(chain.ok).toBe(true);
+  }, 30_000);
+
+  it('syncs active workspaces to registries.workspace_tags options (Qodo #3) and merges late SetupService workspaces (Qodo #2)', async () => {
+    const tenantId = uuidv7();
+    const migrateSql = db.as('nambox_migrate');
+    await createTenant(migrateSql, tenantId, 'Synthetic Registry Sync Qodo Tenant');
+    const appSql = db.as('nambox_app');
+    const clock = fixedClock('2026-12-28T13:00:00Z');
+
+    // Seed initial registry with workspace_tags facet
+    await withTenant(migrateSql, tenantId, (tx) => tx`
+      INSERT INTO registries (tenant_id, registry)
+      VALUES (${tenantId}, ${JSON.stringify({
+        kinds: [{ key: 'mail', label: 'Mail' }],
+        facets: [{
+          key: 'workspace_tags',
+          label: 'Workspaces',
+          type: 'multi_select',
+          cardinality: 'many',
+          required: false,
+          sensitivity: 'normal',
+          applies_to: ['mail'],
+          origin: 'core',
+          retired_at: null,
+          options: [],
+        }],
+        packs: [],
+      })}::text::jsonb)
+      ON CONFLICT (tenant_id) DO UPDATE SET registry = EXCLUDED.registry
+    `);
+
+    const taxonomyService = new TaxonomyService({ sql: appSql, tenantId });
+    const initial = await taxonomyService.getTaxonomyConfig();
+
+    // Archive Home & Bills, rename Clinic -> Practice, and save
+    await taxonomyService.saveTaxonomyConfig({
+      ...initial,
+      workspaces: initial.workspaces.map((w) => {
+        if (w.id === 'ws-clinic') return { ...w, name: 'Practice' };
+        if (w.id === 'ws-home-bills') return { ...w, archived: true };
+        return w;
+      }),
+    });
+
+    const readWsOptions = async () => {
+      const [row] = await withTenant(appSql, tenantId, (tx) => tx<{ registry: Registry }[]>`
+        SELECT registry FROM registries WHERE tenant_id = ${tenantId}
+      `);
+      return row!.registry.facets.find((f) => f.key === 'workspace_tags')?.options?.map((o) => o.key) ?? [];
+    };
+
+    // Qodo #3: archived Home & Bills must NOT be in registries workspace_tags options
+    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal']);
+
+    // Adding a workspace via addTaxonomyItem also updates registries workspace_tags options
+    await taxonomyService.addTaxonomyItem('workspaces', 'Studio');
+    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal', 'Studio']);
+
+    // Qodo #2: Late SetupService submitSetup merges new setup workspace into TaxonomyService & registry
+    const setupService = new SetupService({ sql: appSql, tenantId, clock });
+    const setupState = await setupService.submitSetup(
+      {
+        workspaces: [
+          { name: 'Practice', addresses: ['practice@example.test'] },
+          { name: 'Diagnostics', addresses: ['diag@example.test'] },
+        ],
+        pdf_folders: [{ path: '/Users/demo/NamBox-PDFs', keep_years: 2 }],
+      },
+      'qodo-2-setup-sync-1',
+    );
+    await taxonomyService.syncSetupWorkspaces(setupState.workspaces.map((w) => w.name));
+    const afterSetup = await taxonomyService.getTaxonomyConfig();
+    expect(afterSetup.workspaces.some((w) => w.name === 'Diagnostics' && !w.archived)).toBe(true);
+    expect(await readWsOptions()).toContain('Diagnostics');
   }, 30_000);
 
   it('ensureRegistryFacets idempotently merges Round-3 kinds & facets into an existing tenant registry', async () => {
@@ -263,5 +338,59 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
     expect(reg.facets.find((f) => f.key === 'reference_no')?.applies_to).toEqual(
       expect.arrayContaining(['mail', 'story']),
     );
+  }, 30_000);
+
+  it('reserves existing IDs regardless of array order and propagates transient SecretStore read errors during migration', async () => {
+    const tenantId = uuidv7();
+    await createTenant(db.as('nambox_migrate'), tenantId, 'Synthetic CR Major Tenant');
+    const appSql = db.as('nambox_app');
+
+    // CR Major #2: transient SecretStore error must propagate without writing defaults
+    let secretCalls = 0;
+    const flakySecrets = {
+      async get(): Promise<string | null> {
+        secretCalls += 1;
+        if (secretCalls === 1) {
+          throw new Error('transient secret store outage');
+        }
+        return JSON.stringify({
+          workspaces: [
+            { id: 'ws-clinic', name: 'Medical', color: '#E8F0FE', archived: false },
+          ],
+          tags: [],
+          nb_labels: [],
+        });
+      },
+    };
+
+    const taxonomyService = new TaxonomyService({ sql: appSql, tenantId, secrets: flakySecrets });
+    await expect(taxonomyService.getTaxonomyConfig()).rejects.toThrow('transient secret store outage');
+
+    // Confirm NO default taxonomy_config record was written on transient failure
+    const rowsAfterErr = await withTenant(appSql, tenantId, (tx) => tx<{ id: string }[]>`
+      SELECT id FROM records WHERE kind = ${TAXONOMY_CONFIG_KIND}
+    `);
+    expect(rowsAfterErr).toHaveLength(0);
+
+    // Retry succeeds and recovers legacy taxonomy from SecretStore
+    const recovered = await taxonomyService.getTaxonomyConfig();
+    expect(recovered.workspaces).toEqual([
+      { id: 'ws-clinic', name: 'Medical', color: '#E8F0FE', archived: false },
+    ]);
+
+    // CR Major #1: placing a new item named 'Clinic' BEFORE existing { id: 'ws-clinic', name: 'Medical' }
+    // must assign 'ws-clinic-2' to the new item while 'Medical' retains its immutable 'ws-clinic' ID.
+    const saved = await taxonomyService.saveTaxonomyConfig({
+      workspaces: [
+        { name: 'Clinic', color: '#DFF3E9', archived: false },
+        { id: 'ws-clinic', name: 'Medical', color: '#E8F0FE', archived: false },
+      ],
+      tags: [],
+      nb_labels: [],
+    });
+    expect(saved.workspaces.map((w) => ({ id: w.id, name: w.name }))).toEqual([
+      { id: 'ws-clinic-2', name: 'Clinic' },
+      { id: 'ws-clinic', name: 'Medical' },
+    ]);
   }, 30_000);
 });

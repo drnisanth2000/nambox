@@ -1688,11 +1688,20 @@ function resolveTaxonomyFilterAliases(rawValue: string | null, groupItems: unkno
     for (const entry of groupItems) {
       if (!entry || typeof entry !== 'object') continue;
       const obj = entry as Record<string, unknown>;
+      const tokens: string[] = [];
       const id = typeof obj.id === 'string' ? obj.id.trim().toLowerCase() : '';
       const name = typeof obj.name === 'string' ? obj.name.trim().toLowerCase() : '';
-      if ((id && id === target) || (name && name === target)) {
-        if (id) aliases.add(id);
-        if (name) aliases.add(name);
+      if (id) tokens.push(id);
+      if (name) tokens.push(name);
+      if (Array.isArray(obj.aliases)) {
+        for (const a of obj.aliases) {
+          if (typeof a === 'string' && a.trim()) {
+            tokens.push(a.trim().toLowerCase());
+          }
+        }
+      }
+      if (tokens.includes(target)) {
+        for (const tok of tokens) aliases.add(tok);
       }
     }
   }

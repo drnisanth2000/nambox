@@ -513,10 +513,20 @@ export function Inbox({
   const currentCursor = pageCursors[page - 1] ?? null
   const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
   const [localRecordPatches, setLocalRecordPatches] = useState<
-    Record<string, { fields: Record<string, unknown>; versionId?: string; contentHash?: string }>
+    Record<
+      string,
+      {
+        baseSeq: number
+        baseVersionId: string
+        aiSuggestionPatch: Record<string, unknown>
+        versionId?: string
+        contentHash?: string
+      }
+    >
   >({})
   const loadingBodiesRef = useRef<Set<string>>(new Set())
   const bodyEpochRef = useRef(0)
+  const reauthPendingRef = useRef(false)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
   const [sendAsAddresses, setSendAsAddresses] = useState<string[]>([])
   const [runningProposals, setRunningProposals] = useState(false)
@@ -552,22 +562,31 @@ export function Inbox({
     }
   }, [])
 
-  // V2-25 (Major #5 + Qodo #4 + R3-02): Deterministically wipe cached plaintext bodies & custom terms on logout, 401, CF re-auth, device revoke, or record erase.
+  // V2-25 (Major #5 + Qodo #4 + R3-02 + CR Major): Deterministically wipe cached plaintext bodies, decrypted PHI views,
+  // declassify modal target, local patches & custom terms on logout, 401, CF re-auth, device revoke, or record erase.
   useEffect(() => {
     const clearAll = () => {
       bodyEpochRef.current += 1
       loadingBodiesRef.current.clear()
+      loadingPhiIdsRef.current.clear()
       setLoadedBodies({})
       setLocalRecordPatches({})
       setLoadingBodyIds(new Set())
+      setOwnerDecryptedViews((prev) => (Object.keys(prev).length === 0 ? prev : {}))
+      setDeclassifyTarget(null)
       setCustomCodebookTerms([])
       setSendAsAddresses([])
+    }
+    const onCfReauth = () => {
+      reauthPendingRef.current = true
+      clearAll()
     }
     const onErased = (ev: Event) => {
       bodyEpochRef.current += 1
       const detail = (ev as CustomEvent<{ record_id?: string }>).detail
       const erasedId = detail?.record_id
       if (erasedId) {
+        loadingPhiIdsRef.current.delete(erasedId)
         for (const key of Array.from(loadingBodiesRef.current)) {
           if (key.startsWith(`${erasedId}:`)) loadingBodiesRef.current.delete(key)
         }
@@ -588,19 +607,32 @@ export function Inbox({
           }
           return changed ? next : prev
         })
+        setLocalRecordPatches((prev) => {
+          if (!(erasedId in prev)) return prev
+          const next = { ...prev }
+          delete next[erasedId]
+          return next
+        })
+        setOwnerDecryptedViews((prev) => {
+          if (!(erasedId in prev)) return prev
+          const next = { ...prev }
+          delete next[erasedId]
+          return next
+        })
+        setDeclassifyTarget((prev) => (prev?.id === erasedId ? null : prev))
       } else {
         clearAll()
       }
     }
     window.addEventListener('nambox:logout', clearAll)
     window.addEventListener('nambox:unauthorized', clearAll)
-    window.addEventListener(CF_REAUTH_EVENT, clearAll)
+    window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
     window.addEventListener('nambox:device-revoked', clearAll)
     window.addEventListener('nambox:record-erased', onErased)
     return () => {
       window.removeEventListener('nambox:logout', clearAll)
       window.removeEventListener('nambox:unauthorized', clearAll)
-      window.removeEventListener(CF_REAUTH_EVENT, clearAll)
+      window.removeEventListener(CF_REAUTH_EVENT, onCfReauth)
       window.removeEventListener('nambox:device-revoked', clearAll)
       window.removeEventListener('nambox:record-erased', onErased)
     }
@@ -814,11 +846,23 @@ export function Inbox({
         .map((m) => {
           const patch = localRecordPatches[m.id]
           if (!patch) return m
+          const matchesKnownVersion =
+            m.seq <= patch.baseSeq
+            && (m.current_version_id === patch.baseVersionId
+              || (patch.versionId !== undefined && m.current_version_id === patch.versionId))
+          if (!matchesKnownVersion) return m
+          const existingAi =
+            m.fields.ai_suggestion && typeof m.fields.ai_suggestion === 'object' && !Array.isArray(m.fields.ai_suggestion)
+              ? (m.fields.ai_suggestion as Record<string, unknown>)
+              : {}
           return {
             ...m,
             ...(patch.versionId ? { current_version_id: patch.versionId } : {}),
             ...(patch.contentHash ? { content_hash: patch.contentHash } : {}),
-            fields: { ...m.fields, ...patch.fields },
+            fields: {
+              ...m.fields,
+              ai_suggestion: { ...existingAi, ...patch.aiSuggestionPatch },
+            },
           }
         }),
     [mail.data, localRecordPatches],
@@ -911,15 +955,27 @@ export function Inbox({
       })
       if (activeTab !== 'primary' || readOnlyTab || page > 1) return mailRows
       const captureRows = visibleCaptures.filter((cap) => {
-        if (!activeLabel) return true
-        const needle = activeLabel.toLowerCase()
-        return tagsOf(cap).some((t) => t.toLowerCase() === needle)
+        if (activeLabel) {
+          const needle = activeLabel.toLowerCase()
+          if (!tagsOf(cap).some((t) => t.toLowerCase() === needle)) return false
+        }
+        if (activeNbLabel) {
+          const needle = activeNbLabel.toLowerCase()
+          const rawNbLabels = Array.isArray(cap.current.fields.nb_labels)
+            ? cap.current.fields.nb_labels.filter((x): x is string => typeof x === 'string')
+            : []
+          const singleNb = typeof cap.current.fields.nb_label === 'string' ? cap.current.fields.nb_label : ''
+          const matchesNb = rawNbLabels.some((l) => l.trim().toLowerCase() === needle)
+            || singleNb.trim().toLowerCase() === needle
+          if (!matchesNb) return false
+        }
+        return true
       })
       if (captureRows.length === 0) return mailRows
       // Place untriaged Quick Captures cleanly inside Inbox page 1 alongside emails
       return [...captureRows, ...mailRows]
     },
-    [all, visibleCaptures, activeTab, activeLabel, hiddenMailIds, actionedIds, readOnlyTab, page],
+    [all, visibleCaptures, activeTab, activeLabel, activeNbLabel, hiddenMailIds, actionedIds, readOnlyTab, page],
   )
   const readyRecordIds = useMemo(() => {
     const ids = new Set<string>()
@@ -994,11 +1050,12 @@ export function Inbox({
   }, [shown, patientOverrides, ownerDecryptedViews])
 
   useEffect(() => {
-    if (phiIdsToLoad.length === 0 || typeof fetch !== 'function') return
+    if (reauthPendingRef.current || phiIdsToLoad.length === 0 || typeof fetch !== 'function') return
     for (const id of phiIdsToLoad) {
       if (loadingPhiIdsRef.current.has(id)) continue
       const target = shown.find((m) => m.id === id)
       if (!target) continue
+      const startEpoch = bodyEpochRef.current
       loadingPhiIdsRef.current.add(id)
       void namboxFetch(`/api/v1/patient/${encodeURIComponent(id)}/view`, {
         method: 'GET',
@@ -1007,11 +1064,11 @@ export function Inbox({
           if (res.status === 401 && typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
           }
-          if (!res.ok || !mountedRef.current) return
+          if (!res.ok || !mountedRef.current || bodyEpochRef.current !== startEpoch || reauthPendingRef.current) return
           const data = (await res.json()) as {
             ownerVisible?: { subject?: string; body?: string; sender?: string }
           }
-          if (mountedRef.current && data.ownerVisible) {
+          if (mountedRef.current && bodyEpochRef.current === startEpoch && !reauthPendingRef.current && data.ownerVisible) {
             setOwnerDecryptedViews((prev) => ({
               ...prev,
               [id]: {
@@ -2140,26 +2197,33 @@ export function Inbox({
     }
   }
 
-  // R3-03: Patch a single mail record in local state + SwrCache instead of wiping/reloading the full 990-row Inbox.
+  // R3-03 + Qodo #4/#5: Patch only fields.ai_suggestion (never committed record fields like kept_summary/draft_reply)
+  // and track baseSeq/baseVersionId so newer server versions always supersede local AI patches.
   function patchSingleRecordInCache(
-    recordId: string,
-    fieldPatch: Record<string, unknown>,
+    targetMail: RecordView,
+    aiSuggestionPatch: Record<string, unknown>,
     versionMeta?: { versionId?: string; contentHash?: string },
   ) {
+    const recordId = targetMail.id
+    const baseSeq = targetMail.current.seq
+    const baseVersionId = targetMail.current.id
     setLocalRecordPatches((prev) => {
       const existing = prev[recordId]
+      const sameBase = existing && existing.baseVersionId === baseVersionId && existing.baseSeq === baseSeq
       return {
         ...prev,
         [recordId]: {
-          fields: { ...(existing?.fields ?? {}), ...fieldPatch },
+          baseSeq,
+          baseVersionId,
+          aiSuggestionPatch: { ...(sameBase ? existing.aiSuggestionPatch : {}), ...aiSuggestionPatch },
           ...(versionMeta?.versionId
             ? { versionId: versionMeta.versionId }
-            : existing?.versionId
+            : sameBase && existing.versionId
               ? { versionId: existing.versionId }
               : {}),
           ...(versionMeta?.contentHash
             ? { contentHash: versionMeta.contentHash }
-            : existing?.contentHash
+            : sameBase && existing.contentHash
               ? { contentHash: existing.contentHash }
               : {}),
         },
@@ -2167,16 +2231,25 @@ export function Inbox({
     })
     const cached = cache.get<{ requestedCursor: string | null; data: { items: SlimRecordItem[]; next_cursor: string | null; total_count?: number } }>(mailCacheKey)
     if (cached) {
-      const updatedItems = cached.value.data.items.map((item) =>
-        item.id === recordId
-          ? {
-            ...item,
-            ...(versionMeta?.versionId ? { current_version_id: versionMeta.versionId } : {}),
-            ...(versionMeta?.contentHash ? { content_hash: versionMeta.contentHash } : {}),
-            fields: { ...item.fields, ...fieldPatch },
-          }
-          : item,
-      )
+      const updatedItems = cached.value.data.items.map((item) => {
+        if (item.id !== recordId) return item
+        if (item.seq > baseSeq || (item.current_version_id !== baseVersionId && item.current_version_id !== versionMeta?.versionId)) {
+          return item
+        }
+        const existingAi =
+          item.fields.ai_suggestion && typeof item.fields.ai_suggestion === 'object' && !Array.isArray(item.fields.ai_suggestion)
+            ? (item.fields.ai_suggestion as Record<string, unknown>)
+            : {}
+        return {
+          ...item,
+          ...(versionMeta?.versionId ? { current_version_id: versionMeta.versionId } : {}),
+          ...(versionMeta?.contentHash ? { content_hash: versionMeta.contentHash } : {}),
+          fields: {
+            ...item.fields,
+            ai_suggestion: { ...existingAi, ...aiSuggestionPatch },
+          },
+        }
+      })
       cache.set(mailCacheKey, {
         ...cached.value,
         data: { ...cached.value.data, items: updatedItems },
@@ -2190,74 +2263,80 @@ export function Inbox({
     draft: ProposalDraftState,
     instruction: string,
   ): Promise<Partial<ProposalDraftState>> {
+    const startEpoch = bodyEpochRef.current
     const res = await reviseDraftWithLiveAi({
       record_id: targetMail.id,
       instruction,
       current_draft: draft as unknown as Record<string, unknown>,
     })
+    if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
+      return {}
+    }
     patchSingleRecordInCache(
-      targetMail.id,
+      targetMail,
       {
         ...(res.patch ?? {}),
-        ai_last_redacted_prompt: res.redacted_prompt,
-        ai_last_raw_response: res.raw_response,
+        redacted_prompt: res.redacted_prompt,
+        raw_response: res.raw_response,
       },
       {
         ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
         ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
       },
     )
-    if (mountedRef.current) {
-      setSyncNotice(`Draft revised (${res.provider}).`)
-    }
+    setSyncNotice(`Draft revised (${res.provider}).`)
     return res.patch as Partial<ProposalDraftState>
   }
 
   // R24/R26: Real-time Re-summarize (prefers optional fast paraphraser provider)
   async function handleResummarize(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+    const startEpoch = bodyEpochRef.current
     const res = await resummarizeWithLiveAi({
       record_id: targetMail.id,
       retention: draft.retention,
     })
+    if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
+      return ''
+    }
     patchSingleRecordInCache(
-      targetMail.id,
+      targetMail,
       {
-        kept_summary: res.summary,
-        ai_last_redacted_prompt: res.redacted_prompt,
-        ai_last_raw_response: res.raw_response,
+        summary: res.summary,
+        redacted_prompt: res.redacted_prompt,
+        raw_response: res.raw_response,
       },
       {
         ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
         ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
       },
     )
-    if (mountedRef.current) {
-      setSyncNotice(`Summary refreshed (${res.provider}).`)
-    }
+    setSyncNotice(`Summary refreshed (${res.provider}).`)
     return res.summary
   }
 
   // R24: Real-time Re-draft reply
   async function handleRedraft(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+    const startEpoch = bodyEpochRef.current
     const res = await redraftWithLiveAi({
       record_id: targetMail.id,
       current_reply: draft.replyText,
     })
+    if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
+      return ''
+    }
     patchSingleRecordInCache(
-      targetMail.id,
+      targetMail,
       {
         draft_reply: res.reply_text,
-        ai_last_redacted_prompt: res.redacted_prompt,
-        ai_last_raw_response: res.raw_response,
+        redacted_prompt: res.redacted_prompt,
+        raw_response: res.raw_response,
       },
       {
         ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
         ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
       },
     )
-    if (mountedRef.current) {
-      setSyncNotice(`Reply re-drafted (${res.provider}).`)
-    }
+    setSyncNotice(`Reply re-drafted (${res.provider}).`)
     return res.reply_text
   }
 

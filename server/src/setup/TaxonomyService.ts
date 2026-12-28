@@ -3,6 +3,7 @@
 // (`kind = 'taxonomy_config'`) with immutable `record_versions` and hash-chained `audit_events`
 // under tenant RLS (§11.5, V2-25). Zero new SQL migrations or tables.
 import type { Sql, TransactionSql } from 'postgres';
+import type { Registry } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { Json } from '../db/canonical.js';
 import { changeRecord, createRecord, type Actor } from '../db/records.js';
@@ -24,6 +25,7 @@ const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const MAX_TAXONOMY_ITEMS = 60;
 const MAX_LABEL_CHARS = 60;
+const MAX_ITEM_ALIASES = 20;
 
 const GROUP_PREFIX: Record<TaxonomyGroup, string> = {
   workspaces: 'ws',
@@ -65,11 +67,21 @@ export function taxonomyAdvisoryLockKey(tenantId: string): string {
   return `${tenantId}:taxonomy_config`;
 }
 
+function cloneItem(item: TaxonomyItem): TaxonomyItem {
+  return {
+    id: item.id,
+    name: item.name,
+    color: item.color,
+    archived: item.archived,
+    ...(item.aliases && item.aliases.length > 0 ? { aliases: [...item.aliases] } : {}),
+  };
+}
+
 function cloneDefaultTaxonomy(): TaxonomyConfig {
   return {
-    workspaces: DEFAULT_TAXONOMY.workspaces.map((w) => ({ ...w })),
-    tags: DEFAULT_TAXONOMY.tags.map((t) => ({ ...t })),
-    nb_labels: DEFAULT_TAXONOMY.nb_labels.map((l) => ({ ...l })),
+    workspaces: DEFAULT_TAXONOMY.workspaces.map(cloneItem),
+    tags: DEFAULT_TAXONOMY.tags.map(cloneItem),
+    nb_labels: DEFAULT_TAXONOMY.nb_labels.map(cloneItem),
   };
 }
 
@@ -91,6 +103,29 @@ function makeUniqueSlugId(
   return candidate;
 }
 
+function collectNormalizedAliases(
+  sources: readonly (unknown[] | undefined)[],
+  currentId: string,
+  currentName: string,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>([currentId.toLowerCase(), currentName.toLowerCase()]);
+  for (const src of sources) {
+    if (!Array.isArray(src)) continue;
+    for (const raw of src) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!trimmed || trimmed.length > MAX_LABEL_CHARS || CONTROL_RE.test(trimmed)) continue;
+      const lower = trimmed.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(trimmed);
+      if (out.length >= MAX_ITEM_ALIASES) return out;
+    }
+  }
+  return out;
+}
+
 function normalizeTaxonomyList(
   raw: unknown,
   group: TaxonomyGroup,
@@ -103,13 +138,16 @@ function normalizeTaxonomyList(
     throw new ApiError(422, 'invalid_params', `At most ${MAX_TAXONOMY_ITEMS} items are allowed in ${group}`);
   }
   const existingById = new Map<string, TaxonomyItem>();
+  const reservedExistingIds = new Set<string>();
   for (const item of existingList) {
-    existingById.set(item.id.toLowerCase(), item);
+    const lowerId = item.id.toLowerCase();
+    existingById.set(lowerId, item);
+    reservedExistingIds.add(lowerId);
   }
 
   const out: TaxonomyItem[] = [];
   const seenNames = new Set<string>();
-  const seenIds = new Set<string>();
+  const assignedIds = new Set<string>();
   const prefix = GROUP_PREFIX[group];
 
   for (let i = 0; i < raw.length; i += 1) {
@@ -134,32 +172,51 @@ function normalizeTaxonomyList(
     const matchedExisting = rawId ? existingById.get(rawId.toLowerCase()) : undefined;
 
     let finalId: string;
-    if (matchedExisting && !seenIds.has(matchedExisting.id.toLowerCase())) {
+    if (matchedExisting && !assignedIds.has(matchedExisting.id.toLowerCase())) {
       // D2: preserve immutable canonical ID on rename (name updates, ID never changes).
       finalId = matchedExisting.id;
-      seenIds.add(finalId.toLowerCase());
-    } else if (rawId && VALID_ID_RE.test(rawId)) {
-      let candidate = rawId.slice(0, 64);
-      let suffix = 2;
-      while (seenIds.has(candidate.toLowerCase())) {
-        const tail = `-${suffix++}`;
-        candidate = `${rawId.slice(0, 64 - tail.length)}${tail}`;
-      }
-      finalId = candidate;
-      seenIds.add(finalId.toLowerCase());
+      assignedIds.add(finalId.toLowerCase());
     } else {
-      finalId = makeUniqueSlugId(prefix, name, seenIds, i + 1);
+      const blockedIds = new Set<string>([...reservedExistingIds, ...assignedIds]);
+      if (rawId && VALID_ID_RE.test(rawId)) {
+        let candidate = rawId.slice(0, 64);
+        let suffix = 2;
+        while (blockedIds.has(candidate.toLowerCase())) {
+          const tail = `-${suffix++}`;
+          candidate = `${rawId.slice(0, 64 - tail.length)}${tail}`;
+        }
+        finalId = candidate;
+      } else {
+        finalId = makeUniqueSlugId(prefix, name, blockedIds, i + 1);
+      }
+      assignedIds.add(finalId.toLowerCase());
     }
 
     const color = typeof obj.color === 'string' && HEX_COLOR_RE.test(obj.color.trim())
       ? obj.color.trim().toUpperCase()
       : (matchedExisting?.color ?? DEFAULT_PASTEL_COLORS[out.length % DEFAULT_PASTEL_COLORS.length]!);
 
+    // Qodo #1: preserve prior names as aliases on rename so existing records tagged with the
+    // previous display name remain queryable under both the immutable ID and new display name.
+    const renamedPrior = matchedExisting && matchedExisting.name.toLowerCase() !== nameKey
+      ? [matchedExisting.name]
+      : undefined;
+    const aliases = collectNormalizedAliases(
+      [
+        matchedExisting?.aliases,
+        renamedPrior,
+        Array.isArray(obj.aliases) ? obj.aliases : undefined,
+      ],
+      finalId,
+      name,
+    );
+
     out.push({
       id: finalId,
       name,
       color,
       archived: obj.archived === true,
+      ...(aliases.length > 0 ? { aliases } : {}),
     });
   }
   return out;
@@ -173,37 +230,32 @@ function normalizeTaxonomyConfig(raw: unknown, existing?: TaxonomyConfig): Taxon
   const fallback = existing ?? cloneDefaultTaxonomy();
   return {
     workspaces: obj.workspaces === undefined
-      ? fallback.workspaces.map((w) => ({ ...w }))
+      ? fallback.workspaces.map(cloneItem)
       : normalizeTaxonomyList(obj.workspaces, 'workspaces', existing?.workspaces),
     tags: obj.tags === undefined
-      ? fallback.tags.map((t) => ({ ...t }))
+      ? fallback.tags.map(cloneItem)
       : normalizeTaxonomyList(obj.tags, 'tags', existing?.tags),
     nb_labels: obj.nb_labels === undefined
-      ? fallback.nb_labels.map((l) => ({ ...l }))
+      ? fallback.nb_labels.map(cloneItem)
       : normalizeTaxonomyList(obj.nb_labels, 'nb_labels', existing?.nb_labels),
   };
 }
 
+function serializeTaxonomyItems(items: readonly TaxonomyItem[]): Json[] {
+  return items.map((item) => ({
+    id: item.id,
+    name: item.name,
+    color: item.color,
+    archived: item.archived,
+    ...(item.aliases && item.aliases.length > 0 ? { aliases: item.aliases } : {}),
+  }));
+}
+
 function toRecordFields(config: TaxonomyConfig): Record<string, Json> {
   return {
-    workspaces: config.workspaces.map((item) => ({
-      id: item.id,
-      name: item.name,
-      color: item.color,
-      archived: item.archived,
-    })),
-    tags: config.tags.map((item) => ({
-      id: item.id,
-      name: item.name,
-      color: item.color,
-      archived: item.archived,
-    })),
-    nb_labels: config.nb_labels.map((item) => ({
-      id: item.id,
-      name: item.name,
-      color: item.color,
-      archived: item.archived,
-    })),
+    workspaces: serializeTaxonomyItems(config.workspaces),
+    tags: serializeTaxonomyItems(config.tags),
+    nb_labels: serializeTaxonomyItems(config.nb_labels),
   };
 }
 
@@ -239,6 +291,38 @@ export class TaxonomyService {
     await tx`SELECT pg_advisory_xact_lock(hashtextextended(${taxonomyAdvisoryLockKey(this.tenantId)}, 0))`;
   }
 
+  /**
+   * Acquires the shared per-tenant registry advisory lock (same key as SetupService and ServerApi)
+   * BEFORE any write that locks `audit_heads`, preventing lock-order inversion deadlocks.
+   */
+  private async lockRegistry(tx: TransactionSql): Promise<void> {
+    await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${this.tenantId}))`;
+  }
+
+  /**
+   * Qodo #3: Synchronizes `registries.registry` `workspace_tags` facet `options` inside the same
+   * transaction so AI/registry consumers always see only the active (non-archived) workspace names.
+   */
+  private async syncRegistryWorkspaceOptions(
+    tx: TransactionSql,
+    workspaces: readonly TaxonomyItem[],
+  ): Promise<void> {
+    const [row] = await tx<{ registry: Registry }[]>`
+      SELECT registry FROM registries WHERE tenant_id = ${this.tenantId} FOR UPDATE
+    `;
+    if (!row) return;
+    const registry = structuredClone(row.registry);
+    const def = registry.facets?.find((f) => f.key === 'workspace_tags');
+    if (!def) return;
+    const activeNames = workspaces.filter((w) => !w.archived).map((w) => w.name);
+    def.options = activeNames.map((name, position) => ({ key: name, label: name, position }));
+    await tx`
+      UPDATE registries
+         SET registry = ${JSON.stringify(registry)}::text::jsonb
+       WHERE tenant_id = ${this.tenantId}
+    `;
+  }
+
   private async readCurrentRow(tx: TransactionSql): Promise<StoredTaxonomyRow | null> {
     const [row] = await tx<StoredTaxonomyRow[]>`
       SELECT r.id AS record_id, v.id AS version_id, v.fields
@@ -262,9 +346,11 @@ export class TaxonomyService {
 
   private async readLegacySecret(): Promise<TaxonomyConfig | null> {
     if (!this.secrets) return null;
+    // Propagate transient SecretStore/DB errors so getTaxonomyConfig() never commits defaults
+    // that would permanently shadow an existing legacy SecretStore taxonomy.
+    const raw = await this.secrets.get(this.tenantId, TAXONOMY_CONFIG_SECRET_KEY);
+    if (!raw) return null;
     try {
-      const raw = await this.secrets.get(this.tenantId, TAXONOMY_CONFIG_SECRET_KEY);
-      if (!raw) return null;
       return normalizeTaxonomyConfig(JSON.parse(raw) as unknown);
     } catch {
       return null;
@@ -279,7 +365,7 @@ export class TaxonomyService {
       if (!setupRow || !Array.isArray(setupRow.workspaces) || setupRow.workspaces.length === 0) {
         return base;
       }
-      const nextWorkspaces = base.workspaces.map((w) => ({ ...w }));
+      const nextWorkspaces = base.workspaces.map(cloneItem);
       const seenNames = new Set(nextWorkspaces.map((w) => w.name.toLowerCase()));
       const seenIds = new Set(nextWorkspaces.map((w) => w.id.toLowerCase()));
       for (const entry of setupRow.workspaces) {
@@ -299,8 +385,8 @@ export class TaxonomyService {
       }
       return {
         workspaces: nextWorkspaces,
-        tags: base.tags.map((t) => ({ ...t })),
-        nb_labels: base.nb_labels.map((l) => ({ ...l })),
+        tags: base.tags.map(cloneItem),
+        nb_labels: base.nb_labels.map(cloneItem),
       };
     } catch {
       return base;
@@ -346,7 +432,8 @@ export class TaxonomyService {
 
   /**
    * Saves updated tenant taxonomy to canonical `records`/`record_versions`/`audit_events`,
-   * preserving immutable item IDs when existing items are renamed (D2).
+   * preserving immutable item IDs and prior-name aliases on rename (D2, Qodo #1), and syncing
+   * active workspace names to `registries` `workspace_tags` options in the same transaction (Qodo #3).
    */
   async saveTaxonomyConfig(raw: unknown): Promise<TaxonomyConfig> {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -355,6 +442,7 @@ export class TaxonomyService {
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       await this.lockTaxonomy(tx);
+      await this.lockRegistry(tx);
       const existingRow = await this.readCurrentRow(tx);
       const existingConfig = existingRow ? this.parseRow(existingRow) : undefined;
       const next = normalizeTaxonomyConfig(raw, existingConfig);
@@ -386,14 +474,107 @@ export class TaxonomyService {
           },
         });
       }
+      await this.syncRegistryWorkspaceOptions(tx, next.workspaces);
+      return next;
+    });
+  }
+
+  /**
+   * Qodo #2: Merges workspace names saved via SetupService (`POST /api/v1/setup`) into the
+   * canonical `taxonomy_config` record so setup workspaces added after an initial sidebar fetch
+   * always appear in the sidebar and registry.
+   */
+  async syncSetupWorkspaces(names: readonly string[]): Promise<TaxonomyConfig> {
+    const cleanedNames = names
+      .map((n) => (typeof n === 'string' ? n.trim() : ''))
+      .filter((n) => n.length > 0 && n.length <= MAX_LABEL_CHARS && !CONTROL_RE.test(n));
+    if (cleanedNames.length === 0) {
+      return this.getTaxonomyConfig();
+    }
+
+    await this.getTaxonomyConfig();
+
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      await this.lockTaxonomy(tx);
+      await this.lockRegistry(tx);
+      const existingRow = await this.readCurrentRow(tx);
+      const current = existingRow ? this.parseRow(existingRow) : cloneDefaultTaxonomy();
+      const nextWorkspaces = current.workspaces.map(cloneItem);
+      const usedIds = new Set(nextWorkspaces.map((w) => w.id.toLowerCase()));
+      let changed = false;
+
+      for (const name of cleanedNames) {
+        const lower = name.toLowerCase();
+        const matchIdx = nextWorkspaces.findIndex((w) => w.name.toLowerCase() === lower);
+        if (matchIdx !== -1) {
+          const existingWs = nextWorkspaces[matchIdx]!;
+          if (existingWs.archived) {
+            nextWorkspaces[matchIdx] = { ...existingWs, archived: false };
+            changed = true;
+          }
+          continue;
+        }
+        if (nextWorkspaces.length >= MAX_TAXONOMY_ITEMS) break;
+        const id = makeUniqueSlugId('ws', name, usedIds, nextWorkspaces.length + 1);
+        nextWorkspaces.push({
+          id,
+          name,
+          color: DEFAULT_PASTEL_COLORS[nextWorkspaces.length % DEFAULT_PASTEL_COLORS.length]!,
+          archived: false,
+        });
+        changed = true;
+      }
+
+      if (!changed) {
+        return current;
+      }
+
+      const next: TaxonomyConfig = {
+        workspaces: nextWorkspaces,
+        tags: current.tags.map(cloneItem),
+        nb_labels: current.nb_labels.map(cloneItem),
+      };
+
+      if (existingRow) {
+        await changeRecord(tx, this.tenantId, {
+          recordId: existingRow.record_id,
+          baseVersionId: existingRow.version_id,
+          actor: this.ownerActor,
+          source: 'system',
+          action: 'taxonomy.sync_setup',
+          content: {
+            fields: toRecordFields(next),
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+      } else {
+        await createRecord(tx, this.tenantId, {
+          kind: TAXONOMY_CONFIG_KIND,
+          actor: this.ownerActor,
+          source: 'system',
+          action: 'taxonomy.sync_setup',
+          content: {
+            fields: toRecordFields(next),
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+      }
+
+      await this.syncRegistryWorkspaceOptions(tx, next.workspaces);
       return next;
     });
   }
 
   /**
    * Idempotently adds a single item to `workspaces`, `nb_labels`, or `tags`.
-   * If a non-archived item with a case-insensitive matching name already exists, returns it
-   * with `created: false` without writing a duplicate version.
+   * - Active case-insensitive match: returns `{ item, taxonomy, created: false }` without writing.
+   * - Archived case-insensitive match: unarchives in-place preserving immutable `id` (D2).
+   * - New item: appends with a clean slug `id` + pastel color.
+   * When `group === 'workspaces'`, also syncs `registries` `workspace_tags` options in the same tx.
    */
   async addTaxonomyItem(
     group: TaxonomyGroup,
@@ -420,6 +601,9 @@ export class TaxonomyService {
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       await this.lockTaxonomy(tx);
+      if (group === 'workspaces') {
+        await this.lockRegistry(tx);
+      }
       const existingRow = await this.readCurrentRow(tx);
       const current = existingRow ? this.parseRow(existingRow) : cloneDefaultTaxonomy();
       const list = current[group];
@@ -430,21 +614,21 @@ export class TaxonomyService {
       if (existingIdx !== -1) {
         const existingItem = list[existingIdx]!;
         if (!existingItem.archived) {
-          return { item: { ...existingItem }, taxonomy: current, created: false };
+          return { item: cloneItem(existingItem), taxonomy: current, created: false };
         }
         const unarchived: TaxonomyItem = {
-          ...existingItem,
+          ...cloneItem(existingItem),
           name: trimmed,
           color: color && HEX_COLOR_RE.test(color.trim())
             ? color.trim().toUpperCase()
             : existingItem.color,
           archived: false,
         };
-        const updatedList = list.map((entry, idx) => (idx === existingIdx ? unarchived : entry));
+        const updatedList = list.map((entry, idx) => (idx === existingIdx ? unarchived : cloneItem(entry)));
         const next: TaxonomyConfig = {
-          workspaces: group === 'workspaces' ? updatedList : [...current.workspaces],
-          tags: group === 'tags' ? updatedList : [...current.tags],
-          nb_labels: group === 'nb_labels' ? updatedList : [...current.nb_labels],
+          workspaces: group === 'workspaces' ? updatedList : current.workspaces.map(cloneItem),
+          tags: group === 'tags' ? updatedList : current.tags.map(cloneItem),
+          nb_labels: group === 'nb_labels' ? updatedList : current.nb_labels.map(cloneItem),
         };
         if (existingRow) {
           await changeRecord(tx, this.tenantId, {
@@ -474,6 +658,9 @@ export class TaxonomyService {
             },
           });
         }
+        if (group === 'workspaces') {
+          await this.syncRegistryWorkspaceOptions(tx, next.workspaces);
+        }
         return { item: unarchived, taxonomy: next, created: true };
       }
 
@@ -495,9 +682,9 @@ export class TaxonomyService {
       };
 
       const next: TaxonomyConfig = {
-        workspaces: group === 'workspaces' ? [...current.workspaces, newItem] : [...current.workspaces],
-        tags: group === 'tags' ? [...current.tags, newItem] : [...current.tags],
-        nb_labels: group === 'nb_labels' ? [...current.nb_labels, newItem] : [...current.nb_labels],
+        workspaces: group === 'workspaces' ? [...current.workspaces.map(cloneItem), newItem] : current.workspaces.map(cloneItem),
+        tags: group === 'tags' ? [...current.tags.map(cloneItem), newItem] : current.tags.map(cloneItem),
+        nb_labels: group === 'nb_labels' ? [...current.nb_labels.map(cloneItem), newItem] : current.nb_labels.map(cloneItem),
       };
 
       if (existingRow) {
@@ -527,6 +714,10 @@ export class TaxonomyService {
             trashed: false,
           },
         });
+      }
+
+      if (group === 'workspaces') {
+        await this.syncRegistryWorkspaceOptions(tx, next.workspaces);
       }
 
       return { item: newItem, taxonomy: next, created: true };

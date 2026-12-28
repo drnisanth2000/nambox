@@ -42,6 +42,7 @@ import { gmailLogin } from './mail/login/index.js';
 import { connectGmailWriter, createGmailSender, MailWorker } from './mail/out/index.js';
 import { createCachedLabelLoader } from './mail/routes.js';
 import { createGmailAttachmentFetcher } from './pdf/index.js';
+import { buildRuleMailInput } from './rules/matcher.js';
 import { ContextCardsService } from './context/index.js';
 import { StructuralClassifier } from './ml/index.js';
 import { ServerApi } from './records/ServerApi.js';
@@ -495,18 +496,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                   if (err instanceof ApiError && err.code === 'not_found') return;
                   throw err;
                 }
-                const sender = typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '';
-                const toList = Array.isArray(mail.current.fields.to)
-                  ? mail.current.fields.to.filter((x): x is string => typeof x === 'string')
-                  : [];
-                const recipient = toList.length > 0 ? toList.join(', ') : undefined;
-                const subject = typeof mail.current.fields.title === 'string' ? mail.current.fields.title : '';
-                const rulesResult = await rulesSvc.evaluateMail({
-                  mail_id: mail.id,
-                  sender,
-                  ...(recipient ? { recipient } : {}),
-                  subject,
-                });
+                const rulesResult = await rulesSvc.evaluateMail(buildRuleMailInput(mail));
                 const res = await suggestForImportedMail({
                   api: recordsApi,
                   asker: aiAsker,

@@ -160,6 +160,11 @@ export function useWriteCount(): number {
   return useApiContext().writes
 }
 
+/** Optional variant that returns 0 when rendered outside ApiProvider (e.g. standalone unit tests). */
+export function useOptionalWriteCount(): number {
+  return useContext(ApiContext)?.writes ?? 0
+}
+
 export function useSwrCache(): SwrCache {
   return useApiContext().cache
 }

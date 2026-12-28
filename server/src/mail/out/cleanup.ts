@@ -405,6 +405,8 @@ function afterBatch(
     nextFields.inbox_state = 'archived';
   } else {
     nextFields.inbox_state = 'triage';
+    delete nextFields.snoozed_until;
+    delete nextFields.snooze_note;
   }
   return {
     fields: nextFields,

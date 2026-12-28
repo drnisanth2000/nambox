@@ -1,6 +1,6 @@
 // R3-15 (#14, D7, D15): Dedicated /snoozed screen listing currently snoozed mail with
 // local 12h AM/PM wake times, optional snooze_note, Unsnooze now, and inline Reschedule.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   listSnoozedMail,
   snoozeMail,
@@ -9,6 +9,7 @@ import {
   type SnoozedMailItem,
   type SnoozedMailResponse,
 } from '../../api/wave3'
+import { useOptionalWriteCount } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import { formatLocalTime } from '../../ui/formatTime'
@@ -53,52 +54,97 @@ function combineLocalDateTimeToIso(dateStr: string, timeStr: string): string | n
 }
 
 export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: SnoozedProps = {}) {
+  const writeCount = useOptionalWriteCount()
   const [items, setItems] = useState<SnoozedMailItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const [busyId, setBusyId] = useState<string | null>(null)
+  const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set())
+  const pendingIdsRef = useRef<Set<string>>(new Set())
   const [rescheduleId, setRescheduleId] = useState<string | null>(null)
   const [rescheduleDate, setRescheduleDate] = useState('')
   const [rescheduleTime, setRescheduleTime] = useState('09:00')
   const [rescheduleNote, setRescheduleNote] = useState('')
+  const [eventTick, setEventTick] = useState(0)
   const mountedRef = useRef(true)
+  const requestGenRef = useRef(0)
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      requestGenRef.current += 1
     }
   }, [])
 
   const fetchItems = useCallback(async () => {
+    const gen = ++requestGenRef.current
     setLoading(true)
     setError(null)
     try {
       const res = loadSnoozed
         ? await loadSnoozed()
         : await listSnoozedMail({ ...(fetchImpl ? { fetchImpl } : {}) })
-      if (!mountedRef.current) return
+      if (!mountedRef.current || requestGenRef.current !== gen) return
       setItems(res.items)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || requestGenRef.current !== gen) return
       if (err instanceof Wave3ApiError && err.status === 404) {
         setItems([])
       } else {
         setError(err instanceof Error ? err.message : 'Could not load snoozed mail.')
       }
     } finally {
-      if (mountedRef.current) setLoading(false)
+      if (mountedRef.current && requestGenRef.current === gen) {
+        setLoading(false)
+      }
     }
   }, [fetchImpl, loadSnoozed])
 
   useEffect(() => {
     void fetchItems()
-  }, [fetchItems, refreshTick])
+  }, [fetchItems, refreshTick, writeCount, eventTick])
+
+  // Subscribe to shell/cross-component snooze events so external unsnoozes update immediately.
+  useEffect(() => {
+    const onSnoozedUpdated = () => setEventTick((n) => n + 1)
+    window.addEventListener('nambox:snoozed-updated', onSnoozedUpdated)
+    return () => window.removeEventListener('nambox:snoozed-updated', onSnoozedUpdated)
+  }, [])
+
+  // Schedule a bounded wake-time refresh based on the earliest snoozed_until so expired snoozes clear automatically.
+  const earliestWakeMs = useMemo(() => {
+    let min: number | null = null
+    for (const item of items) {
+      const ms = Date.parse(item.snoozed_until)
+      if (Number.isFinite(ms) && (min === null || ms < min)) {
+        min = ms
+      }
+    }
+    return min
+  }, [items])
+
+  useEffect(() => {
+    if (earliestWakeMs === null) return
+    const now = Date.now()
+    if (earliestWakeMs <= now) return
+    const delayMs = Math.max(1000, Math.min(earliestWakeMs - now + 1000, 2_147_000_000))
+    const timer = window.setTimeout(() => {
+      void fetchItems()
+      onMutated?.()
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [earliestWakeMs, fetchItems, onMutated])
+
+  const markRowPending = useCallback((id: string, pending: boolean) => {
+    if (pending) pendingIdsRef.current.add(id)
+    else pendingIdsRef.current.delete(id)
+    setPendingIds(new Set(pendingIdsRef.current))
+  }, [])
 
   const handleUnsnooze = useCallback(async (item: SnoozedMailItem) => {
-    if (busyId) return
-    setBusyId(item.id)
+    if (pendingIdsRef.current.has(item.id)) return
+    markRowPending(item.id, true)
     setError(null)
     setNotice(null)
     try {
@@ -112,9 +158,9 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
       if (!mountedRef.current) return
       setError(err instanceof Error ? err.message : 'Could not unsnooze mail.')
     } finally {
-      if (mountedRef.current) setBusyId(null)
+      if (mountedRef.current) markRowPending(item.id, false)
     }
-  }, [busyId, fetchImpl, onMutated, rescheduleId])
+  }, [fetchImpl, markRowPending, onMutated, rescheduleId])
 
   const openReschedule = useCallback((item: SnoozedMailItem) => {
     if (rescheduleId === item.id) {
@@ -128,12 +174,13 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
   }, [rescheduleId])
 
   const handleSaveReschedule = useCallback(async (item: SnoozedMailItem) => {
+    if (pendingIdsRef.current.has(item.id)) return
     const nextIso = combineLocalDateTimeToIso(rescheduleDate, rescheduleTime)
     if (!nextIso) {
       setError('Choose a valid date and time to reschedule.')
       return
     }
-    setBusyId(item.id)
+    markRowPending(item.id, true)
     setError(null)
     setNotice(null)
     try {
@@ -162,9 +209,9 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
       if (!mountedRef.current) return
       setError(err instanceof Error ? err.message : 'Could not reschedule snoozed mail.')
     } finally {
-      if (mountedRef.current) setBusyId(null)
+      if (mountedRef.current) markRowPending(item.id, false)
     }
-  }, [fetchImpl, onMutated, rescheduleDate, rescheduleNote, rescheduleTime])
+  }, [fetchImpl, markRowPending, onMutated, rescheduleDate, rescheduleNote, rescheduleTime])
 
   return (
     <div className={css.root} data-testid="snoozed-screen">
@@ -199,7 +246,7 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
         <div className={css.card}>
           <ul className={css.list} data-testid="snoozed-list">
             {items.map((item) => {
-              const isBusy = busyId === item.id
+              const isBusy = pendingIds.has(item.id)
               const isRescheduling = rescheduleId === item.id
               return (
                 <li key={item.id} className={css.row} data-testid={`snoozed-row-${item.id}`}>

@@ -7,6 +7,7 @@
 //   Tier 3: Safe default — Local Composite Mute Rule + 30d Bin (`mail.trash`).
 //           NEVER performs a blind server-side HTTP GET on arbitrary links.
 import { lookup as dnsLookupAll } from 'node:dns/promises';
+import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { ApiError } from '../../../../web/src/api/errors.js';
 import {
@@ -24,6 +25,12 @@ export interface AssertPublicHttpsUrlOptions {
   dnsLookup?: DnsLookupFn;
   blockedHosts?: readonly string[];
   blockedIps?: readonly string[];
+}
+
+export interface VerifiedPublicHttpsUrl {
+  url: URL;
+  pinnedIp: string;
+  family: 4 | 6;
 }
 
 export class UnsubscribeSsrfError extends ApiError {
@@ -149,11 +156,13 @@ function isForbiddenHostname(host: string, blockedHosts: ReadonlySet<string>): b
  * - Blocks localhost/internal/metadata and server's own NAMBOX_ALLOWED_HOSTS / egress IPs
  * - Resolves DNS and blocks RFC1918, loopback, link-local, CGNAT (100.64.0.0/10),
  *   IPv6 ULA (fc00::/7), IPv4-mapped IPv6, multicast, and reserved ranges.
+ * - Returns `{ url, pinnedIp, family }` so the caller connects to the exact validated IP
+ *   (preventing DNS rebinding / TOCTOU, CWE-918).
  */
 export async function assertPublicHttpsUrl(
   rawUrl: string,
   opts: AssertPublicHttpsUrlOptions = {},
-): Promise<URL> {
+): Promise<VerifiedPublicHttpsUrl> {
   if (typeof rawUrl !== 'string' || !rawUrl.trim() || CONTROL_RE.test(rawUrl)) {
     throw new UnsubscribeSsrfError('Unsubscribe URL is missing or contains invalid characters');
   }
@@ -200,14 +209,68 @@ export async function assertPublicHttpsUrl(
     }
   }
 
+  let pinnedIp: string | null = null;
+  let family: 4 | 6 = 4;
   for (const rawIp of resolvedIps) {
     const ip = normalizeResolvedIp(rawIp);
     if (isNonPublicIp(ip) || blockedIps.has(ip)) {
       throw new UnsubscribeSsrfError('Unsubscribe URL resolves to a blocked or non-public IP address');
     }
+    if (pinnedIp === null) {
+      pinnedIp = ip;
+      family = isIP(ip) === 6 ? 6 : 4;
+    }
   }
 
-  return parsed;
+  return { url: parsed, pinnedIp: pinnedIp!, family };
+}
+
+/**
+ * Executes an RFC 8058 One-Click POST pinned to the exact validated IP address via Node `https.request`,
+ * preserving TLS SNI (`servername`) and `Host` header while never following redirects (CWE-918).
+ */
+export function postPinnedHttpsOneClick(
+  verified: VerifiedPublicHttpsUrl,
+  opts: {
+    timeoutMs?: number;
+    requestImpl?: typeof httpsRequest;
+  } = {},
+): Promise<{ status: number }> {
+  const body = 'List-Unsubscribe=One-Click';
+  const reqFn = opts.requestImpl ?? httpsRequest;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  const { url, pinnedIp, family } = verified;
+
+  return new Promise((resolve, reject) => {
+    const req = reqFn(
+      {
+        protocol: 'https:',
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : 443,
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        servername: url.hostname,
+        headers: {
+          Host: url.host,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Length': Buffer.byteLength(body, 'utf8'),
+        },
+        lookup: (_hostname, _options, callback) => {
+          callback(null, pinnedIp, family);
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        res.resume(); // drain response body without following redirects
+        resolve({ status: res.statusCode ?? 0 });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('RFC 8058 unsubscribe request timed out'));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
 }
 
 export interface SanitizedMailto {
@@ -273,8 +336,13 @@ export interface UnsubscribeExecutionResult {
 export interface ExecuteUnsubscribeOptions {
   mail: UnsubscribeMailContext;
   targetDomain: string;
+  /** Optional action proposal id used to derive deterministic Tier 2 SMTP Message-ID. */
+  actionId?: string;
   fromAddress?: string | null;
+  /** Optional fetch implementation (for unit tests); when omitted, uses DNS-pinned `postPinnedHttpsOneClick`. */
   fetchImpl?: typeof fetch;
+  /** Optional Node `https.request` override (for unit tests verifying pinned IP lookup & SNI). */
+  httpsRequestImpl?: typeof httpsRequest;
   dnsLookup?: DnsLookupFn;
   blockedHosts?: readonly string[];
   blockedIps?: readonly string[];
@@ -285,9 +353,10 @@ export interface ExecuteUnsubscribeOptions {
 
 /**
  * Executes the 3-tier DKIM-verified unsubscribe ladder:
- * - Tier 1: RFC 8058 One-Click HTTPS POST (`List-Unsubscribe=One-Click`, `redirect: 'manual'`)
- * - Tier 2: Sanitized `mailto:` SMTP (fixed subject "Unsubscribe", empty body "", no query params)
- * - Tier 3 (safe default): Local Composite Mute Rule + 30d Bin (`mail.trash`). NEVER blind HTTP GET.
+ * - Tier 1: RFC 8058 One-Click HTTPS POST (`List-Unsubscribe=One-Click`, DNS-pinned, never follows redirects)
+ * - Tier 2: Sanitized `mailto:` SMTP (deterministic Message-ID, fixed subject "Unsubscribe", empty body "", no query params)
+ * - Tier 3 (safe default): Local Composite Mute Rule (persisted before/independently of Gmail trash) + 30d Bin.
+ *   NEVER blind server-GET arbitrary links.
  */
 export async function executeUnsubscribe(
   opts: ExecuteUnsubscribeOptions,
@@ -312,23 +381,26 @@ export async function executeUnsubscribe(
   if (dkimPass && mail.listUnsubscribeOneClick === true && mail.listUnsubscribeUrl) {
     let tier1Status: number | null = null;
     try {
-      const safeUrl = await assertPublicHttpsUrl(mail.listUnsubscribeUrl, {
+      const verified = await assertPublicHttpsUrl(mail.listUnsubscribeUrl, {
         ...(opts.dnsLookup ? { dnsLookup: opts.dnsLookup } : {}),
         ...(opts.blockedHosts ? { blockedHosts: opts.blockedHosts } : {}),
         ...(opts.blockedIps ? { blockedIps: opts.blockedIps } : {}),
       });
-      const urlHost = normalizeHost(safeUrl.hostname);
+      const urlHost = normalizeHost(verified.url.hostname);
       if (urlHost !== expectedDomain) {
         fallbackReason = 'tier1_target_domain_mismatch';
       } else {
-        const fetchFn = opts.fetchImpl ?? fetch;
-        const res = await fetchFn(safeUrl.toString(), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: 'List-Unsubscribe=One-Click',
-          redirect: 'manual',
-          signal: AbortSignal.timeout(10_000),
-        });
+        const res = opts.fetchImpl
+          ? await opts.fetchImpl(verified.url.toString(), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: 'List-Unsubscribe=One-Click',
+              redirect: 'manual',
+              signal: AbortSignal.timeout(10_000),
+            })
+          : await postPinnedHttpsOneClick(verified, {
+              ...(opts.httpsRequestImpl ? { requestImpl: opts.httpsRequestImpl } : {}),
+            });
         if (res.status >= 200 && res.status < 300) {
           tier1Status = res.status;
         } else {
@@ -340,8 +412,9 @@ export async function executeUnsubscribe(
     }
 
     if (tier1Status !== null) {
-      // Major #7: Tier 1 HTTP POST already succeeded; do NOT fall through to Tier 2/3 or fail
-      // if moving the mail to Gmail Trash encounters a transient IMAP error.
+      // Major #7: Tier 1 HTTP POST already succeeded; persist mute rule and handle Gmail Trash
+      // failure gracefully without falling through to Tier 2/3.
+      await opts.onCreateCompositeMuteRule?.(muteFingerprint);
       let binned = false;
       if (opts.writer && mail.gmailId) {
         try {
@@ -351,7 +424,6 @@ export async function executeUnsubscribe(
           binned = false;
         }
       }
-      await opts.onCreateCompositeMuteRule?.(muteFingerprint);
       return {
         tier: 'tier1_rfc8058_one_click',
         target_domain: expectedDomain,
@@ -375,13 +447,17 @@ export async function executeUnsubscribe(
     ) {
       const verified = await opts.sender.isSendAsVerified(opts.fromAddress);
       if (verified) {
+        // Finding #7: Deterministic Message-ID prevents duplicate unsubscribe emails on retry.
+        const deterministicId = `<unsub-${opts.actionId ?? mail.recordId}@nambox.local>`;
         const sent = await opts.sender.send({
+          messageId: deterministicId,
           from: opts.fromAddress,
           to: [mailto.address],
           subject: 'Unsubscribe',
           text: '',
         });
-        // Major #7: SMTP unsubscribe already succeeded; handle Gmail Trash failure gracefully.
+        // Major #7: SMTP unsubscribe already succeeded; persist mute rule and handle Gmail Trash failure gracefully.
+        await opts.onCreateCompositeMuteRule?.(muteFingerprint);
         let binned = false;
         if (opts.writer && mail.gmailId) {
           try {
@@ -391,7 +467,6 @@ export async function executeUnsubscribe(
             binned = false;
           }
         }
-        await opts.onCreateCompositeMuteRule?.(muteFingerprint);
         return {
           tier: 'tier2_mailto_smtp',
           target_domain: expectedDomain,
@@ -409,12 +484,18 @@ export async function executeUnsubscribe(
 
   // --- Tier 3 (Safe Default): Local Composite Mute Rule + 30d Bin ---
   // NEVER blind server-GET arbitrary links.
+  // Finding #7: Persist composite mute rule BEFORE Gmail trashing so a transient Gmail trash
+  // error never skips saving the local mute rule.
+  await opts.onCreateCompositeMuteRule?.(muteFingerprint);
   let binned = false;
   if (opts.writer && mail.gmailId) {
-    await opts.writer.apply(mail.gmailId, { kind: 'trash' });
-    binned = true;
+    try {
+      await opts.writer.apply(mail.gmailId, { kind: 'trash' });
+      binned = true;
+    } catch {
+      binned = false;
+    }
   }
-  await opts.onCreateCompositeMuteRule?.(muteFingerprint);
   return {
     tier: 'tier3_local_mute_bin',
     target_domain: expectedDomain,

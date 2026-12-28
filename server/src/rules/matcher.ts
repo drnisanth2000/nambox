@@ -88,6 +88,77 @@ export function ruleMatchesMail(rule: Pick<StoredRule, 'enabled' | 'when'> & Par
   return checked > 0;
 }
 
+const VALID_COMPOSITE_CATEGORIES = new Set(['promo', 'invoice', 'statement', 'otp', 'security', 'personal']);
+
+/**
+ * Extracts canonical MailInput (including composite fingerprint metadata: list_id, body_text,
+ * attachments, has_attachment, list_unsubscribe, mail_category, and optional recipient_profile)
+ * from a canonical mail record so composite mute rules and PDF/invoice safety breakouts fire in production.
+ */
+export function buildRuleMailInput(
+  rec: { id: string; current: { fields: Record<string, unknown>; body?: string } },
+  opts: { recipientProfile?: string | null } = {},
+): MailInput {
+  const fields = rec.current.fields ?? {};
+  const sender = typeof fields.sender === 'string' ? fields.sender : '';
+  const subject = typeof fields.title === 'string' ? fields.title : '';
+  const toVal = fields.to;
+  const recipient = Array.isArray(toVal)
+    ? toVal.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).join(', ')
+    : (typeof toVal === 'string' ? toVal.trim() : '');
+  const listId = typeof fields.list_id === 'string' && fields.list_id.trim().length > 0
+    ? fields.list_id.trim()
+    : null;
+  const listUnsubscribe = Boolean(
+    fields.list_unsubscribe_url
+    || fields.list_unsubscribe_mailto
+    || fields.list_unsubscribe_one_click === true
+    || (fields.gmail && typeof fields.gmail === 'object' && (fields.gmail as { category?: unknown }).category === 'promotions'),
+  );
+  const rawAttachments = Array.isArray(fields.attachments)
+    ? (fields.attachments as Array<unknown>)
+        .map((att) => {
+          if (typeof att === 'string' && att.trim()) return { name: att.trim() };
+          if (att && typeof att === 'object' && typeof (att as { name?: unknown }).name === 'string') {
+            const a = att as { name: string; type?: unknown };
+            return {
+              name: a.name,
+              ...(typeof a.type === 'string' ? { type: a.type } : {}),
+            };
+          }
+          return null;
+        })
+        .filter((a): a is { name: string; type?: string } => a !== null)
+    : [];
+  const hasPdf = fields.has_pdf_attachment === true;
+  const hasAttachment = hasPdf || rawAttachments.length > 0;
+  const rawCat = typeof fields.mail_category === 'string' ? fields.mail_category.trim().toLowerCase() : '';
+  const mailCategory = VALID_COMPOSITE_CATEGORIES.has(rawCat)
+    ? (rawCat as MailInput['mail_category'])
+    : undefined;
+  const bodyText = typeof rec.current.body === 'string' && rec.current.body.length > 0
+    ? rec.current.body
+    : undefined;
+  const recipientProfile = typeof opts.recipientProfile === 'string' && opts.recipientProfile.trim().length > 0
+    ? opts.recipientProfile.trim()
+    : undefined;
+
+  return {
+    mail_id: rec.id,
+    sender,
+    ...(recipient ? { recipient } : {}),
+    subject,
+    ...(bodyText !== undefined ? { body_text: bodyText } : {}),
+    ...(listId ? { list_id: listId } : {}),
+    ...(listUnsubscribe ? { list_unsubscribe: true } : {}),
+    ...(rawAttachments.length > 0 ? { attachments: rawAttachments } : {}),
+    ...(hasAttachment ? { has_attachment: true } : {}),
+    ...(hasPdf && rawAttachments.length === 0 ? { attachment_exts: ['pdf'] } : {}),
+    ...(mailCategory ? { mail_category: mailCategory } : {}),
+    ...(recipientProfile ? { recipient_profile: recipientProfile } : {}),
+  };
+}
+
 /** Derives pattern-code workspace tag suggestions from first-run setup addresses. */
 export function workspacePatternSuggestions(
   workspaces: SetupState['workspaces'],

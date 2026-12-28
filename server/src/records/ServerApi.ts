@@ -1755,26 +1755,26 @@ export class ServerApi implements NamBoxApi {
         record_id: string;
         version_id: string;
         fields: Record<string, Json>;
+        fields_enc: unknown;
         body: string;
+        body_enc: Buffer | null;
         attachments: Attachment[];
         trashed: boolean;
         sensitivity: string;
-        has_fields_enc: boolean;
-        has_body_enc: boolean;
       }[]>`
-        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments, v.trashed,
-               v.sensitivity, (v.fields_enc IS NOT NULL) AS has_fields_enc, (v.body_enc IS NOT NULL) AS has_body_enc
+        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.fields_enc, v.body, v.body_enc,
+               v.attachments, v.trashed, v.sensitivity
           FROM records r
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.id = ${id}::uuid AND r.kind = 'mail' AND r.deleted_at IS NULL
-         FOR UPDATE OF r`;
+         FOR NO KEY UPDATE OF r`;
       if (!row) throw new ApiError(404, 'not_found', 'No such mail record');
       if (row.trashed) throw new ApiError(422, 'record_trashed', 'Cannot snooze a trashed mail');
 
+      const hasEncrypted = row.fields_enc !== null || row.body_enc !== null;
       const isProtected = row.sensitivity === 'phi'
         || row.sensitivity === 'vault'
-        || row.has_fields_enc
-        || row.has_body_enc
+        || hasEncrypted
         || row.fields.sensitivity === 'phi'
         || row.fields.patient_classified === true
         || (row.fields.held !== undefined && row.fields.held !== null && row.fields.held !== false && row.fields.held !== '');
@@ -1809,6 +1809,15 @@ export class ServerApi implements NamBoxApi {
         audit: {
           detail: { contract: true, actor: 'owner', record_ids: [row.record_id], action_proposal_id: null },
         },
+        ...(hasEncrypted || row.sensitivity === 'phi' || row.sensitivity === 'vault'
+          ? {
+              encrypted: {
+                fieldsEnc: row.fields_enc,
+                bodyEnc: row.body_enc,
+                sensitivity: row.sensitivity as 'normal' | 'sensitive' | 'phi' | 'vault',
+              },
+            }
+          : {}),
       });
       const [updated] = await this._views(tx, id);
       if (!updated) throw new ApiError(404, 'not_found', 'No such mail record');
@@ -1817,7 +1826,8 @@ export class ServerApi implements NamBoxApi {
   }
 
   /**
-   * R3-15: Restores a snoozed mail to `inbox_state: 'triage'` and clears `snoozed_until` / `snooze_note`.
+   * R3-15: Restores a currently snoozed mail to `inbox_state: 'triage'` and clears `snoozed_until` / `snooze_note`.
+   * Never restores an already-archived/done/trashed record back to `'triage'`, and preserves encrypted ciphertext.
    */
   async unsnoozeMail(id: string): Promise<RecordView> {
     if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such mail record');
@@ -1826,16 +1836,30 @@ export class ServerApi implements NamBoxApi {
         record_id: string;
         version_id: string;
         fields: Record<string, Json>;
+        fields_enc: unknown;
         body: string;
+        body_enc: Buffer | null;
         attachments: Attachment[];
         trashed: boolean;
+        sensitivity: string;
       }[]>`
-        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments, v.trashed
+        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.fields_enc, v.body, v.body_enc,
+               v.attachments, v.trashed, v.sensitivity
           FROM records r
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.id = ${id}::uuid AND r.kind = 'mail' AND r.deleted_at IS NULL
-         FOR UPDATE OF r`;
+         FOR NO KEY UPDATE OF r`;
       if (!row) throw new ApiError(404, 'not_found', 'No such mail record');
+      if (row.trashed) throw new ApiError(422, 'record_trashed', 'Cannot unsnooze a trashed mail');
+
+      const isCurrentlySnoozed = row.fields.inbox_state === 'snoozed'
+        || (typeof row.fields.snoozed_until === 'string' && row.fields.snoozed_until.trim().length > 0);
+      if (!isCurrentlySnoozed) {
+        // Already archived / done / triage: leave inbox_state untouched rather than resurrecting archived mail.
+        const [current] = await this._views(tx, id);
+        if (!current) throw new ApiError(404, 'not_found', 'No such mail record');
+        return current;
+      }
 
       const nextFields: Record<string, Json> = {
         ...row.fields,
@@ -1844,6 +1868,7 @@ export class ServerApi implements NamBoxApi {
       delete nextFields.snoozed_until;
       delete nextFields.snooze_note;
 
+      const hasEncrypted = row.fields_enc !== null || row.body_enc !== null;
       await changeRecord(tx, this.tenantId, {
         recordId: row.record_id,
         baseVersionId: row.version_id,
@@ -1859,6 +1884,15 @@ export class ServerApi implements NamBoxApi {
         audit: {
           detail: { contract: true, actor: 'owner', record_ids: [row.record_id], action_proposal_id: null },
         },
+        ...(hasEncrypted || row.sensitivity === 'phi' || row.sensitivity === 'vault'
+          ? {
+              encrypted: {
+                fieldsEnc: row.fields_enc,
+                bodyEnc: row.body_enc,
+                sensitivity: row.sensitivity as 'normal' | 'sensitive' | 'phi' | 'vault',
+              },
+            }
+          : {}),
       });
       const [updated] = await this._views(tx, id);
       if (!updated) throw new ApiError(404, 'not_found', 'No such mail record');

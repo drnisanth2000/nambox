@@ -611,6 +611,7 @@ export function Inbox({
   const reauthPendingRef = useRef(false)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
   const [sendAsAddresses, setSendAsAddresses] = useState<string[]>([])
+  const [sendAsIdentities, setSendAsIdentities] = useState<Array<{ workspace: string; address: string }>>([])
   const [patientLocalOnly, setPatientLocalOnly] = useState(false)
   const [unscoredInboxCount, setUnscoredInboxCount] = useState<number | null>(null)
   const [batchProgress, setBatchProgress] = useState<{ jobId: string; done: number; total: number } | null>(null)
@@ -675,13 +676,16 @@ export function Inbox({
     void namboxFetch('/api/v1/workflows/send-as', { method: 'GET' }, { readOnly: true })
       .then(async (res) => {
         if (!res.ok) return
-        const data = (await res.json()) as { identities?: Array<{ address?: string }> }
+        const data = (await res.json()) as { identities?: Array<{ workspace?: string; address?: string }> }
         if (active && bodyEpochRef.current === epoch && Array.isArray(data.identities)) {
-          setSendAsAddresses(
-            data.identities
-              .map((i) => (typeof i?.address === 'string' ? i.address.trim() : ''))
-              .filter(Boolean),
-          )
+          const parsed = data.identities
+            .map((i) => ({
+              workspace: typeof i?.workspace === 'string' ? i.workspace.trim() : '',
+              address: typeof i?.address === 'string' ? i.address.trim() : '',
+            }))
+            .filter((i) => i.address.length > 0)
+          setSendAsIdentities(parsed)
+          setSendAsAddresses(parsed.map((i) => i.address))
         }
       })
       .catch(() => {
@@ -710,6 +714,7 @@ export function Inbox({
       setDeclassifyTarget(null)
       setCustomCodebookTerms([])
       setSendAsAddresses([])
+      setSendAsIdentities([])
       setPatientLocalOnly(false)
       setUnscoredInboxCount(null)
       setBatchProgress(null)
@@ -1534,6 +1539,11 @@ export function Inbox({
     setSyncError(null)
     submitNonceRef.current += 1
     const key = boundedKey('r3-unsub', [target.id, plan.targetDomain, String(plan.tier)], submitNonceRef.current)
+    const mailWorkspaces = tagsOf(target).map((w) => w.toLowerCase())
+    const matchedIdentity = sendAsIdentities.find(
+      (i) => i.workspace && mailWorkspaces.includes(i.workspace.toLowerCase()),
+    )
+    const verifiedFromAddress = matchedIdentity?.address ?? sendAsAddresses[0] ?? undefined
     try {
       await proposeAndApproveAction({
         actionType: 'mail.unsubscribe',
@@ -1541,13 +1551,14 @@ export function Inbox({
           mail_id: target.id,
           target_domain: plan.targetDomain,
           create_mute_rule: true,
+          ...(verifiedFromAddress ? { from_address: verifiedFromAddress } : {}),
         },
         rationale: `Owner confirmed Unsubscribe (${plan.tierLabel}) for ${plan.targetDomain}.`,
         aboutRecordId: target.id,
         idempotencyKey: key,
       })
       if (mountedRef.current) {
-        if (plan.tier === 3) {
+        if (plan.tier === 3 || (plan.tier === 2 && !verifiedFromAddress)) {
           setHiddenMailIds((prev) => new Set(prev).add(target.id))
         }
         setSyncNotice(`Unsubscribe approved (${plan.tierLabel} · ${plan.targetDomain}).`)
@@ -1558,7 +1569,7 @@ export function Inbox({
         setSyncError(err instanceof Error && err.message ? err.message : 'Could not execute Unsubscribe.')
       }
     }
-  }, [mail])
+  }, [mail, sendAsAddresses, sendAsIdentities])
 
   // R3-12 & R3-15: Direct Snooze calling POST /api/v1/mail/:id/snooze immediately with 5s Undo (unsnoozeMail).
   const handleQuickSnooze = useCallback(async (
@@ -1580,7 +1591,15 @@ export function Inbox({
         async () => {
           cache.invalidate('shell:snoozed-count')
           cache.invalidate('shell:bootstrap')
-          mail.reload()
+          await Promise.resolve(mail.reload())
+          if (mountedRef.current) {
+            setHiddenMailIds((prev) => {
+              if (!prev.has(target.id)) return prev
+              const next = new Set(prev)
+              next.delete(target.id)
+              return next
+            })
+          }
         },
         {
           onUndo: async () => {
@@ -2402,6 +2421,7 @@ export function Inbox({
   // Keyboard triage (V2-08): J / K / Enter / E / # / Cmd+Enter (! disabled until mail.spam exists — CR #37)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (triageTab === 'bulk_cleanup') return
       if (isEditableTarget(e.target)) return
       if (document.querySelector('[role="dialog"]')) return
       if (shown.length === 0) return
@@ -2435,7 +2455,7 @@ export function Inbox({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [current, handleIgnoreAndBin, handleQuickArchive, readOnlyTab, selected, shown])
+  }, [current, handleIgnoreAndBin, handleQuickArchive, readOnlyTab, selected, shown, triageTab])
 
   // Drag-resizable splitter handler with mouse + pointer + keyboard support & localStorage persistence (R12, V2-02)
   const adjustPanelWidth = useCallback((delta: number) => {

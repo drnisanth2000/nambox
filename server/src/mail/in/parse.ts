@@ -81,7 +81,7 @@ function headerValue(line: string, name: string): string {
   return line.slice(idx + 1).replace(/\r?\n[ \t]+/g, ' ').trim();
 }
 
-function stripRfc5322CommentsIterative(raw: string): string {
+function stripRfc5322CommentsAndQuotes(raw: string): string {
   let out = '';
   let depth = 0;
   let inQuote = false;
@@ -89,18 +89,16 @@ function stripRfc5322CommentsIterative(raw: string): string {
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i]!;
     if (escaped) {
-      if (depth === 0) out += ch;
       escaped = false;
       continue;
     }
     if (ch === '\\' && (inQuote || depth > 0)) {
-      if (depth === 0) out += ch;
       escaped = true;
       continue;
     }
     if (depth === 0 && ch === '"') {
       inQuote = !inQuote;
-      out += ch;
+      out += ' ';
       continue;
     }
     if (!inQuote) {
@@ -115,7 +113,7 @@ function stripRfc5322CommentsIterative(raw: string): string {
         continue;
       }
     }
-    if (depth === 0) out += ch;
+    if (depth === 0 && !inQuote) out += ch;
   }
   return out;
 }
@@ -123,14 +121,14 @@ function stripRfc5322CommentsIterative(raw: string): string {
 function extractAuthResults(
   headerLines: ReadonlyArray<{ key: string; line: string }> | undefined,
 ): { authSpf?: string; authDkim?: string; authDmarc?: string } {
-  // Major #5: Only parse the FIRST (topmost trusted MTA) Authentication-Results header,
-  // and strip RFC 5322 (...) comments before matching spf=/dkim=/dmarc= tokens so
-  // `arc=pass (i=1 dkim=pass); dkim=fail` or a forged second header cannot spoof auth_dkim.
+  // Major #5 & Finding #3: Only parse the FIRST (topmost trusted MTA) Authentication-Results header,
+  // and strip BOTH RFC 5322 (...) comments AND quoted strings "..." before matching spf=/dkim=/dmarc=
+  // tokens so `arc=pass (i=1 dkim=pass); dkim=fail reason="dkim=pass"` cannot spoof auth_dkim.
   for (const h of headerLines ?? []) {
     if (h.key.toLowerCase() !== 'authentication-results') continue;
     const rawVal = headerValue(h.line, 'authentication-results');
     if (!rawVal) break;
-    const val = stripRfc5322CommentsIterative(rawVal);
+    const val = stripRfc5322CommentsAndQuotes(rawVal);
     const spfMatch = /(?:^|[;\s])spf=([a-z0-9_-]+)/i.exec(val);
     const dkimMatch = /(?:^|[;\s])dkim=([a-z0-9_-]+)/i.exec(val);
     const dmarcMatch = /(?:^|[;\s])dmarc=([a-z0-9_-]+)/i.exec(val);

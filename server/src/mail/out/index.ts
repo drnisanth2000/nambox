@@ -12,9 +12,10 @@ export {
   type SentCopy, type SwitchReplyFromOptions,
 } from './send.js';
 export {
-  assertPublicHttpsUrl, executeUnsubscribe, parseSanitizedMailto, UnsubscribeSsrfError,
+  assertPublicHttpsUrl, executeUnsubscribe, parseSanitizedMailto, postPinnedHttpsOneClick, UnsubscribeSsrfError,
   type AssertPublicHttpsUrlOptions, type DnsLookupFn, type ExecuteUnsubscribeOptions,
-  type SanitizedMailto, type UnsubscribeExecutionResult, type UnsubscribeMailContext, type UnsubscribeTier,
+  type SanitizedMailto, type UnsubscribeExecutionResult, type UnsubscribeMailContext,
+  type UnsubscribeTier, type VerifiedPublicHttpsUrl,
 } from './unsubscribe.js';
 export {
   connectGmailWriter, DRAFTS, GmailRefused, type DraftMessage, type DraftSaved, type GmailChange,

@@ -16,6 +16,7 @@ import {
   StructuralClassifier,
 } from '../../ml/index.js';
 import type { RulesEvaluator } from '../../router/smartRouter.js';
+import { buildRuleMailInput } from '../../rules/matcher.js';
 import {
   matchRecipientProfile,
   type MatchedRecipientProfile,
@@ -1338,12 +1339,9 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     let rulesDisposition: 'keep' | 'archive' | 'bin' = local.disposition;
     if (deps.rules) {
       try {
-        const evalRes = await deps.rules.evaluateMail({
-          mail_id: rec.id,
-          sender: mail.sender,
-          subject: mail.title,
-          ...(mail.to && typeof mail.to === 'string' ? { recipient: mail.to } : {}),
-        });
+        const evalRes = await deps.rules.evaluateMail(
+          buildRuleMailInput(rec, { recipientProfile: matchedProfile?.profile.id ?? null }),
+        );
         if (evalRes.choice.tags.length > 0 || evalRes.choice.action !== null) {
           rulesMatched = true;
           if (evalRes.choice.tags.length > 0) rulesWorkspace = evalRes.choice.tags[0]!;

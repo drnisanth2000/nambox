@@ -111,4 +111,52 @@ describe('Snoozed screen (R3-15)', () => {
     expect(screen.getByTestId('snoozed-note-mail-snz-2').textContent).toContain('Review after GST filing')
     expect(onMutated).toHaveBeenCalled()
   })
+
+  it('tracks pending mutations per-row so clicking row B while row A is in flight does not drop row B', async () => {
+    let resolveA!: () => void
+    const calls: string[] = []
+    const mockFetch: typeof globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input)
+      calls.push(url)
+      if (url.includes('mail-snz-1')) {
+        await new Promise<void>((r) => { resolveA = r })
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+
+    render(<Snoozed loadSnoozed={async () => sampleSnoozed()} fetchImpl={mockFetch} />)
+
+    fireEvent.click(await screen.findByTestId('snoozed-unsnooze-btn-mail-snz-1'))
+    fireEvent.click(screen.getByTestId('snoozed-unsnooze-btn-mail-snz-2'))
+
+    await waitFor(() => {
+      expect(calls).toContain('/api/v1/mail/mail-snz-1/unsnooze')
+      expect(calls).toContain('/api/v1/mail/mail-snz-2/unsnooze')
+    })
+
+    resolveA()
+    await waitFor(() => {
+      expect(screen.queryByTestId('snoozed-row-mail-snz-1')).toBeNull()
+      expect(screen.queryByTestId('snoozed-row-mail-snz-2')).toBeNull()
+    })
+  })
+
+  it('reloads automatically when nambox:snoozed-updated is dispatched', async () => {
+    let callCount = 0
+    const loadSnoozed = vi.fn(async (): Promise<SnoozedMailResponse> => {
+      callCount += 1
+      if (callCount === 1) return sampleSnoozed()
+      return { total_count: 0, items: [] }
+    })
+
+    render(<Snoozed loadSnoozed={loadSnoozed} />)
+    expect(await screen.findByTestId('snoozed-row-mail-snz-1')).toBeTruthy()
+
+    window.dispatchEvent(new CustomEvent('nambox:snoozed-updated'))
+    expect(await screen.findByTestId('snoozed-empty')).toBeTruthy()
+    expect(loadSnoozed).toHaveBeenCalledTimes(2)
+  })
 })

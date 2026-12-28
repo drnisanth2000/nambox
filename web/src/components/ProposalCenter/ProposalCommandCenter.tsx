@@ -1470,19 +1470,27 @@ export function ProposalCommandCenter({
             <span data-testid="unsubscribe-target-domain" style={{ color: 'var(--text-3, #7488A0)' }}>
               Target domain: <strong>{unsubscribePlan.targetDomain}</strong> · {unsubscribePlan.methodLabel}
             </span>
+            {unsubscribePlan.tier === 2 && sendAsAddresses.length === 0 ? (
+              <span data-testid="unsubscribe-sendas-fallback" style={{ color: '#92400E', fontSize: 12 }}>
+                No verified Send-As address configured — will fall back to Tier 3 (Local Mute + 30d Bin).
+              </span>
+            ) : null}
+            {!onQuickUnsubscribe ? (
+              <span data-testid="unsubscribe-unavailable-note" style={{ color: 'var(--text-3, #7488A0)', fontSize: 12 }}>
+                Unsubscribe is not available in this view.
+              </span>
+            ) : null}
           </div>
           <div className={css.inlineRow}>
             <button
               type="button"
               className={css.primaryBtn}
               data-testid="confirm-unsubscribe-btn"
+              disabled={!onQuickUnsubscribe}
               onClick={() => {
+                if (!onQuickUnsubscribe) return
                 setPrimePopover(null)
-                if (onQuickUnsubscribe) {
-                  void onQuickUnsubscribe(mail, unsubscribePlan)
-                } else {
-                  setPrimeNotice(`Queued ${unsubscribePlan.tierLabel} for ${unsubscribePlan.targetDomain}.`)
-                }
+                void onQuickUnsubscribe(mail, unsubscribePlan)
               }}
             >
               Confirm Unsubscribe
@@ -1497,6 +1505,11 @@ export function ProposalCommandCenter({
       {primePopover === 'snooze' ? (
         <div className={css.primePopoverBar} data-testid="prime-snooze-popover">
           <div className={css.zoneLabel}>Snooze until</div>
+          {!onQuickSnooze ? (
+            <span data-testid="snooze-unavailable-note" style={{ color: 'var(--text-3, #7488A0)', fontSize: 12 }}>
+              Snooze is not available in this view.
+            </span>
+          ) : null}
           <div className={css.inlineRow}>
             <input
               type="date"
@@ -1532,17 +1545,13 @@ export function ProposalCommandCenter({
               type="button"
               className={css.primaryBtn}
               data-testid="confirm-snooze-btn"
-              disabled={!draft.snoozeDate}
+              disabled={!draft.snoozeDate || !onQuickSnooze}
               onClick={() => {
-                if (!draft.snoozeDate) return
+                if (!draft.snoozeDate || !onQuickSnooze) return
                 const local = new Date(`${draft.snoozeDate}T${draft.snoozeTime || '09:00'}:00`)
                 if (!Number.isFinite(local.getTime())) return
                 setPrimePopover(null)
-                if (onQuickSnooze) {
-                  void onQuickSnooze(mail, local.toISOString(), draft.snoozeNote?.trim() || undefined)
-                } else {
-                  setPrimeNotice(`Snoozed until ${formatLocalTime(local.toISOString())}.`)
-                }
+                void onQuickSnooze(mail, local.toISOString(), draft.snoozeNote?.trim() || undefined)
               }}
             >
               Snooze

@@ -6,6 +6,7 @@ import type { FacetOption, RecordView } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { labelsOfMailRecord } from '../../api/mailV2'
 import { fetchVerifiedSendAs } from '../../api/workflows'
+import { proposeAndApproveAction, snoozeMail, type UnsubscribePlanInfo } from '../../api/wave3'
 import { useApi } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import {
@@ -915,6 +916,49 @@ export function RecordActionPanel({
             failedStep={failedStep}
             onRetryFailedStep={handleRetryFailedStep}
             onIgnoreAndBin={handleIgnoreAndBin}
+            {...(record.kind === 'mail'
+              ? {
+                  onQuickUnsubscribe: async (target: RecordView, plan: UnsubscribePlanInfo) => {
+                    setError(null)
+                    setNotice(null)
+                    submitNonceRef.current += 1
+                    const key = boundedKey('urp-unsub', [target.id, plan.targetDomain], submitNonceRef.current)
+                    try {
+                      await proposeAndApproveAction({
+                        actionType: 'mail.unsubscribe',
+                        params: {
+                          mail_id: target.id,
+                          target_domain: plan.targetDomain,
+                          create_mute_rule: true,
+                        },
+                        rationale: `Owner confirmed Unsubscribe (${plan.tierLabel}) for ${plan.targetDomain}.`,
+                        aboutRecordId: target.id,
+                        idempotencyKey: key,
+                      })
+                      if (!mountedRef.current) return
+                      setNotice(`Unsubscribe approved (${plan.tierLabel} · ${plan.targetDomain}).`)
+                      await onMutated?.()
+                    } catch (err) {
+                      if (!mountedRef.current) return
+                      setError(err instanceof Error && err.message ? err.message : 'Could not execute Unsubscribe.')
+                    }
+                  },
+                  onQuickSnooze: async (target: RecordView, snoozedUntilIso: string, snoozeNote?: string) => {
+                    setError(null)
+                    setNotice(null)
+                    try {
+                      await snoozeMail(target.id, snoozedUntilIso, snoozeNote)
+                      if (!mountedRef.current) return
+                      window.dispatchEvent(new CustomEvent('nambox:snoozed-updated'))
+                      setNotice(`Snoozed until ${formatLocalTime(snoozedUntilIso)}.`)
+                      await onMutated?.()
+                    } catch (err) {
+                      if (!mountedRef.current) return
+                      setError(err instanceof Error && err.message ? err.message : 'Could not snooze mail.')
+                    }
+                  },
+                }
+              : {})}
             onCommit={(m, d) => runCommit(m, d)}
             onDeleteForever={handleDeleteForever}
           />

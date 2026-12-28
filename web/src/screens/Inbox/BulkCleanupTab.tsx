@@ -278,8 +278,16 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
   }, [busy, clearUndoTimers, fetchImpl, groups, onMutated, selectedIds])
 
   const handleUndoSweep = useCallback(async () => {
+    if (busy) {
+      setNotice('Please wait for the current sweep to finish before undoing.')
+      return
+    }
     const active = undoBannerRef.current
     if (!active) return
+    if (!active.actionId) {
+      setError('Cannot undo yet — the batch action ID is not settled.')
+      return
+    }
     clearUndoTimers(active)
     undoBannerRef.current = null
     setUndoBanner(null)
@@ -311,7 +319,7 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
     } finally {
       if (mountedRef.current) setBusy(false)
     }
-  }, [clearUndoTimers, fetchCleanup, fetchImpl, onMutated])
+  }, [busy, clearUndoTimers, fetchCleanup, fetchImpl, onMutated])
 
   const selectedCount = selectedIds.size
 
@@ -496,6 +504,7 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
           <button
             type="button"
             className={css.undoBtn}
+            disabled={busy}
             data-testid="bulk-cleanup-undo-btn"
             onClick={() => void handleUndoSweep()}
           >

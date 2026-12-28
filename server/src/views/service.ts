@@ -836,12 +836,15 @@ export class ViewsService {
         tags: string[] | null;
         sensitivity: string;
         fields: Record<string, unknown> | null;
+        total_count: number;
       }[]>`
-        SELECT id, current_version_id, content_hash, workspaces, tags, sensitivity, fields
+        SELECT id, current_version_id, content_hash, workspaces, tags, sensitivity, fields,
+               count(*) OVER()::int AS total_count
           FROM v_current_records
          WHERE kind = 'mail'
            AND NOT trashed
            AND deleted_at IS NULL
+           AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
            AND coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
            AND CASE
              WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
@@ -870,7 +873,7 @@ export class ViewsService {
 
       return {
         generated_at: nowIso,
-        total_count: items.length,
+        total_count: rows[0]?.total_count ?? 0,
         items,
       };
     });
@@ -901,8 +904,17 @@ export class ViewsService {
            AND coalesce(fields->>'sensitivity', 'normal') <> 'phi'
            AND fields->>'held' IS NULL
            AND coalesce(fields->>'patient_classified', 'false') <> 'true'
+           AND coalesce(lower(fields->>'disposition'), '') <> 'keep'
            AND coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
            AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
+           AND (
+             lower(coalesce(fields->>'proposed_action', '')) IN ('bin', 'trash', 'mail.trash', 'ignore_and_bin', 'spam', 'mark_spam', 'unsubscribe', 'mail.unsubscribe')
+             OR lower(coalesce(fields->>'disposition', '')) IN ('bin', 'trash', 'mail.trash', 'ignore_and_bin', 'spam', 'mark_spam', 'unsubscribe', 'mail.unsubscribe')
+             OR fields->>'ai_suggestion' ~* '"(action|proposed_action|disposition)"\\s*:\\s*"(bin|trash|mail\\.trash|ignore_and_bin|spam|mark_spam|unsubscribe|mail\\.unsubscribe)"'
+             OR fields->>'decision_suggestion' ~* '"(action|proposed_action|disposition)"\\s*:\\s*"(bin|trash|mail\\.trash|ignore_and_bin|spam|mark_spam|unsubscribe|mail\\.unsubscribe)"'
+             OR fields->>'ml_suggestion' ~* '"(action|proposed_action|disposition)"\\s*:\\s*"(bin|trash|mail\\.trash|ignore_and_bin|spam|mark_spam|unsubscribe|mail\\.unsubscribe)"'
+             OR fields->>'rule_suggestion' ~* '"(action|proposed_action|disposition)"\\s*:\\s*"(bin|trash|mail\\.trash|ignore_and_bin|spam|mark_spam|unsubscribe|mail\\.unsubscribe)"'
+           )
            AND NOT (
              coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
              AND CASE
@@ -928,7 +940,7 @@ export class ViewsService {
                 )
            )
          ORDER BY coalesce(occurred_at, created_at) DESC, id DESC
-         LIMIT ${limit * 3}`;
+         LIMIT ${limit}`;
 
       const bySender = new Map<string, BulkCleanupMailItem[]>();
       let totalMails = 0;
@@ -1018,6 +1030,11 @@ function normalizeCleanupAction(raw: unknown): 'bin' | 'spam' | 'unsubscribe' | 
 function extractCleanupProposal(
   fields: Record<string, unknown>,
 ): { action: 'bin' | 'spam' | 'unsubscribe'; confidence: number; reason: string } | null {
+  // Finding #8: Honor owner's explicit Keep rescue BEFORE inspecting AI/ML/Rule suggestions.
+  if (typeof fields.disposition === 'string' && fields.disposition.trim().toLowerCase() === 'keep') {
+    return null;
+  }
+
   for (const key of ['ai_suggestion', 'decision_suggestion', 'ml_suggestion', 'rule_suggestion'] as const) {
     const raw = fields[key];
     if (!raw) continue;

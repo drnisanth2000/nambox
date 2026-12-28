@@ -17,6 +17,10 @@ const CONDITION_LABELS: { key: keyof Rule['when']; label: string }[] = [
   { key: 'sender', label: 'Sender' },
   { key: 'recipient', label: 'Recipient' },
   { key: 'subject_has', label: 'Subject contains' },
+  { key: 'subject_pattern', label: 'Subject pattern' },
+  { key: 'list_id', label: 'Mailing list' },
+  { key: 'mail_category', label: 'Category' },
+  { key: 'has_attachment', label: 'Attachment' },
 ]
 
 function buildWhen(sender: string, recipient: string, subjectHas: string): RuleInput['when'] {
@@ -206,8 +210,17 @@ function RuleItem({
 }) {
   const conditions = CONDITION_LABELS.filter(({ key }) => {
     const val = rule.when[key]
+    if (typeof val === 'boolean') return true
     return typeof val === 'string' && Boolean(val.trim())
   })
+
+  function formatConditionValue(key: keyof Rule['when']): string {
+    const val = rule.when[key]
+    if (key === 'has_attachment' && typeof val === 'boolean') {
+      return val ? 'Has attachment' : 'No attachment'
+    }
+    return String(val ?? '')
+  }
 
   return (
     <article aria-label={rule.name}>
@@ -229,7 +242,7 @@ function RuleItem({
           {conditions.length > 0 ? (
             conditions.map(({ key, label }) => (
               <span key={key} className={css.condition}>
-                {label}: {rule.when[key]}
+                {label}: {formatConditionValue(key)}
               </span>
             ))
           ) : (

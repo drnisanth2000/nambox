@@ -190,29 +190,55 @@ export class MailImporter {
           uid?: number;
           uid_validity?: string;
           gmail_id?: string | null;
+          thread_id?: string | null;
           category?: GmailCategory;
           folder_kind?: GmailFolderKind;
         } | undefined;
         const folderKind = classifyFolderKind(at.folder);
         const category = resolveGmailCategory(fetched.category, mail);
-        // Only relocate when the same Gmail message moved (matching gmail_id) and is ordinary;
+        const incomingThreadId = typeof fetched.threadId === 'string' && fetched.threadId.trim()
+          ? fetched.threadId.trim()
+          : (prev?.thread_id ?? null);
+        // Only relocate/backfill when the same Gmail message moved or is re-fetched (matching gmail_id) and is ordinary;
         // a different Gmail message reusing a Message-ID must never overwrite the stored location.
         const sameGmailMessage = Boolean(
           prev?.gmail_id && fetched.gmailId && prev.gmail_id === fetched.gmailId,
         );
         const storedHeld = typeof existing.fields.held === 'string';
+        const locationChanged = Boolean(
+          prev
+          && (
+            prev.folder !== at.folder
+            || prev.uid !== at.uid
+            || prev.uid_validity !== at.uid_validity
+            || prev.folder_kind !== folderKind
+            || (fetched.category && prev.category !== category)
+          ),
+        );
+        const backfillPatch: Record<string, Json> = {};
+        if (incomingThreadId && !existing.fields.thread_id) backfillPatch.thread_id = incomingThreadId;
+        if (mail.authSpf && !existing.fields.auth_spf) backfillPatch.auth_spf = mail.authSpf;
+        if (mail.authDkim && !existing.fields.auth_dkim) backfillPatch.auth_dkim = mail.authDkim;
+        if (mail.authDmarc && !existing.fields.auth_dmarc) backfillPatch.auth_dmarc = mail.authDmarc;
+        if (mail.listUnsubscribeUrl && !existing.fields.list_unsubscribe_url) {
+          backfillPatch.list_unsubscribe_url = mail.listUnsubscribeUrl;
+        }
+        if (mail.listUnsubscribeMailto && !existing.fields.list_unsubscribe_mailto) {
+          backfillPatch.list_unsubscribe_mailto = mail.listUnsubscribeMailto;
+        }
+        if (mail.listUnsubscribeOneClick && existing.fields.list_unsubscribe_one_click !== true) {
+          backfillPatch.list_unsubscribe_one_click = true;
+        }
+        if (mail.listId && !existing.fields.list_id) backfillPatch.list_id = mail.listId;
+        const threadMissingInGmailRef = Boolean(incomingThreadId && !prev?.thread_id);
+        const hasBackfill = Object.keys(backfillPatch).length > 0 || threadMissingInGmailRef;
+
         if (
           !held
           && !storedHeld
           && !existing.isEncryptedPhi
           && sameGmailMessage
-          && (
-            prev!.folder !== at.folder
-            || prev!.uid !== at.uid
-            || prev!.uid_validity !== at.uid_validity
-            || prev!.folder_kind !== folderKind
-            || (fetched.category && prev!.category !== category)
-          )
+          && (locationChanged || hasBackfill)
         ) {
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
@@ -220,9 +246,11 @@ export class MailImporter {
             content: {
               fields: {
                 ...existing.fields,
+                ...backfillPatch,
                 gmail: gmail(mail, at, fetched.gmailId, {
                   folderKind,
                   category: fetched.category ? category : (prev?.category ?? category),
+                  threadId: incomingThreadId,
                 }),
               },
               body: existing.body,
@@ -231,7 +259,7 @@ export class MailImporter {
             },
             actor: IMPORTER,
             source: 'import',
-            action: 'mail.relocate',
+            action: locationChanged ? 'mail.relocate' : 'mail.backfill_metadata',
           });
         }
         return { kind: 'alreadyHad' as const, recordId: null };

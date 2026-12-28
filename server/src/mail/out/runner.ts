@@ -303,6 +303,7 @@ export class MailActionRunner {
           unsubscribed = await executeUnsubscribe({
             mail: prep.mailCtx,
             targetDomain: prep.targetDomain,
+            actionId: prep.a.id,
             fromAddress: prep.fromAddress,
             writer: this.o.writer,
             ...(this.o.sender ? { sender: this.o.sender } : {}),

@@ -29,6 +29,7 @@ export interface MailInput {
   has_attachment?: boolean;
   attachment_exts?: readonly string[];
   mail_category?: CompositeMailCategory;
+  recipient_profile?: string;
 }
 
 export interface ExternalSuggestion {

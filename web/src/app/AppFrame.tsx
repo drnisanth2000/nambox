@@ -13,7 +13,7 @@ import { CF_REAUTH_EVENT } from '../api/http/transport'
 import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
-import { listSnoozedMail } from '../api/wave3'
+import { listSnoozedMail, Wave3ApiError } from '../api/wave3'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { MyBox } from '../screens/MyBox/MyBox'
@@ -775,19 +775,47 @@ function AuthenticatedShell({
           ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}),
           silent401: true,
         })
-        return res.total_count
-      } catch {
-        return 0
+        let earliestWakeMs: number | null = null
+        for (const item of res.items) {
+          const ms = Date.parse(item.snoozed_until)
+          if (Number.isFinite(ms) && (earliestWakeMs === null || ms < earliestWakeMs)) {
+            earliestWakeMs = ms
+          }
+        }
+        return { totalCount: res.total_count, earliestWakeMs }
+      } catch (err) {
+        // Stand-in / unauthenticated harnesses without /views/snoozed return 404;
+        // let transient 500s/network errors propagate so useApiData preserves the last known count.
+        if (err instanceof Wave3ApiError && err.status === 404) {
+          return { totalCount: 0, earliestWakeMs: null }
+        }
+        throw err
       }
     },
     [writes, syncRefreshTick, snoozedRefreshTick, authFetchImpl],
     { cacheKey: 'shell:snoozed-count' },
   )
 
+  // Schedule a bounded wake-time refresh when the earliest snoozed email is due to resurface.
+  const earliestSnoozeWakeMs = snoozedCountState.data?.earliestWakeMs ?? null
+  useEffect(() => {
+    if (earliestSnoozeWakeMs === null) return
+    const now = Date.now()
+    if (earliestSnoozeWakeMs <= now) return
+    const delayMs = Math.max(1000, Math.min(earliestSnoozeWakeMs - now + 1000, 2_147_000_000))
+    const timer = window.setTimeout(() => {
+      cache.invalidate('shell:snoozed-count')
+      cache.invalidate('shell:bootstrap')
+      setSnoozedRefreshTick((n) => n + 1)
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [cache, earliestSnoozeWakeMs])
+
   const navCounts = useMemo<SidebarCounts | undefined>(() => {
     const c = bootstrapState.data?.counts
-    const snoozedCount = typeof snoozedCountState.data === 'number' && snoozedCountState.data > 0
-      ? snoozedCountState.data
+    const rawSnoozed = snoozedCountState.data?.totalCount
+    const snoozedCount = typeof rawSnoozed === 'number' && rawSnoozed > 0
+      ? rawSnoozed
       : undefined
     if (!c && snoozedCount === undefined) return undefined
     const inbox = typeof c?.inbox === 'number' ? c.inbox : undefined

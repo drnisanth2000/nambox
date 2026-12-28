@@ -1044,4 +1044,30 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(within(dispGroup).getByRole('radio', { name: 'Archive' }).getAttribute('aria-checked')).toBe('true')
     expect(screen.getByTestId('categorisation-compact-summary').textContent).toContain('Personal')
   })
+
+  it('disables Unsubscribe and Snooze confirm buttons when handlers are absent and shows Tier 2 Send-As fallback warning', () => {
+    const mail = makeSyntheticMail({
+      sender: 'Offers <news@brand.example>',
+      list_unsubscribe_mailto: 'mailto:unsub@brand.example?subject=track',
+      auth_dkim: 'pass',
+    })
+    render(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        sendAsAddresses={[]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('prime-action-unsubscribe'))
+    expect(screen.getByTestId('unsubscribe-sendas-fallback').textContent).toContain('No verified Send-As address')
+    expect((screen.getByTestId('confirm-unsubscribe-btn') as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.click(screen.getByTestId('prime-action-snooze'))
+    expect((screen.getByTestId('confirm-snooze-btn') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId('snooze-unavailable-note')).toBeTruthy()
+  })
 })

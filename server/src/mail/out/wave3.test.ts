@@ -19,6 +19,7 @@ import {
 import { StructuralClassifier } from '../../ml/index.js';
 import { ServerApi } from '../../records/ServerApi.js';
 import { SmartRouter } from '../../router/smartRouter.js';
+import { buildRuleMailInput, ruleMatchesMail } from '../../rules/matcher.js';
 import { ViewsService } from '../../views/service.js';
 import type { BulkCleanupViewResponse, SnoozedViewResponse } from '../../views/types.js';
 import { createApiRouter } from '../../web/routes.js';
@@ -206,9 +207,72 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
       blockedIps: ['93.184.216.34'],
     })).rejects.toThrow(UnsubscribeSsrfError);
 
-    // Allows legitimate public HTTPS URL
+    // Allows legitimate public HTTPS URL and returns pinned IP + family (Finding #1)
     const ok = await assertPublicHttpsUrl('https://lists.example.test/unsub?token=abc', { dnsLookup: publicDns });
-    expect(ok.hostname).toBe('lists.example.test');
+    expect(ok.url.hostname).toBe('lists.example.test');
+    expect(ok.pinnedIp).toBe('93.184.216.34');
+    expect(ok.family).toBe(4);
+  });
+
+  it('Finding #1: default Tier 1 HTTP sender uses DNS-pinned https.request with SNI, Host header, and rejects 3xx without redirecting', async () => {
+    const captured: Array<{ options: Record<string, unknown>; pinned: [string, number] }> = [];
+    const makeFakeHttpsRequest = (statusCode: number) =>
+      ((options: Record<string, unknown>, cb: (res: { statusCode: number; resume: () => void }) => void) => {
+        const lookupFn = options.lookup as (
+          h: string,
+          o: unknown,
+          done: (err: Error | null, addr: string, fam: number) => void,
+        ) => void;
+        let pinned: [string, number] = ['', 0];
+        lookupFn('unsub.mailer.example.test', {}, (_err, addr, fam) => {
+          pinned = [addr, fam];
+        });
+        captured.push({ options, pinned });
+        return {
+          on: () => {},
+          end: () => {
+            cb({ statusCode, resume: () => {} });
+          },
+          destroy: () => {},
+        };
+      }) as unknown as typeof import('node:https').request;
+
+    const okRes = await executeUnsubscribe({
+      mail: {
+        recordId: 'r-pin-1',
+        sender: 'news@mailer.example.test',
+        subject: 'Weekly Promo',
+        authDkim: 'pass',
+        listUnsubscribeUrl: 'https://unsub.mailer.example.test/oneclick',
+        listUnsubscribeOneClick: true,
+      },
+      targetDomain: 'unsub.mailer.example.test',
+      dnsLookup: publicDns,
+      httpsRequestImpl: makeFakeHttpsRequest(200),
+    });
+    expect(okRes.tier).toBe('tier1_rfc8058_one_click');
+    expect(okRes.http_status).toBe(200);
+    expect(captured).toHaveLength(1);
+    expect(captured[0]!.options.servername).toBe('unsub.mailer.example.test');
+    expect((captured[0]!.options.headers as Record<string, unknown>).Host).toBe('unsub.mailer.example.test');
+    expect(captured[0]!.pinned).toEqual(['93.184.216.34', 4]);
+
+    // 3xx redirect must NOT be followed and falls back safely to Tier 3
+    const redirRes = await executeUnsubscribe({
+      mail: {
+        recordId: 'r-pin-2',
+        sender: 'news@mailer.example.test',
+        subject: 'Weekly Promo',
+        authDkim: 'pass',
+        listUnsubscribeUrl: 'https://unsub.mailer.example.test/oneclick',
+        listUnsubscribeOneClick: true,
+      },
+      targetDomain: 'unsub.mailer.example.test',
+      dnsLookup: publicDns,
+      httpsRequestImpl: makeFakeHttpsRequest(302),
+    });
+    expect(redirRes.tier).toBe('tier3_local_mute_bin');
+    expect(redirRes.fallback_reason).toBe('tier1_http_302');
   });
 
   it('parseMail extracts Authentication-Results, List-Unsubscribe, List-Unsubscribe-Post, and List-Id', async () => {
@@ -236,13 +300,13 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
     expect(parsed.listId).toBe('weekly.mailer.example.test');
   });
 
-  it('Major #5: parseMail strips RFC 5322 comments and ignores forged second Authentication-Results header', async () => {
+  it('Major #5 & Finding #3: parseMail strips RFC 5322 comments, quoted reason strings, and ignores forged second header', async () => {
     const commentedSpoof = Buffer.from([
       'From: Spoofer <spoof@evil.example.test>',
       'To: owner@example.test',
       'Subject: Forged',
       'Message-ID: <spoof-1@evil.example.test>',
-      'Authentication-Results: mx.google.com; arc=pass (i=1 dkim=pass (nested dkim=pass)); dkim=fail; spf=fail',
+      'Authentication-Results: mx.google.com; arc=pass (i=1 dkim=pass (nested dkim=pass)); dkim=fail reason="dkim=pass spoofed"; dmarc=fail reason="dmarc=pass"; spf=fail',
       'Authentication-Results: attacker.example.test; dkim=pass; spf=pass; dmarc=pass',
       '',
       'Body.',
@@ -250,8 +314,36 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
 
     const parsed = await parseMail(commentedSpoof);
     expect(parsed.authDkim).toBe('fail');
+    expect(parsed.authDmarc).toBe('fail');
     expect(parsed.authSpf).toBe('fail');
-    expect(parsed.authDmarc).toBeUndefined();
+  });
+
+  it('Finding #6: learned attachment_exts refuses destructive match on unlearned extension (e.g. .png vs .ics)', () => {
+    const learnedPngRule = {
+      enabled: true,
+      when: { sender: 'promo@shop.example.test' },
+      then: { add_tags: [], action: 'trash' },
+      learned_fingerprint: {
+        sender_email: 'promo@shop.example.test',
+        mail_category: 'promo' as const,
+        has_attachment: true,
+        attachment_exts: ['png'],
+      },
+    };
+    expect(matchesCompositeRule(learnedPngRule, {
+      sender: 'promo@shop.example.test',
+      subject: 'Summer Sale Banner',
+      list_unsubscribe: true,
+      attachments: [{ name: 'banner.png' }],
+    })).toBe(true);
+    const icsRes = explainCompositeRuleMatch(learnedPngRule, {
+      sender: 'promo@shop.example.test',
+      subject: 'Summer Sale Event Invite',
+      list_unsubscribe: true,
+      attachments: [{ name: 'invite.ics' }],
+    });
+    expect(icsRes.matched).toBe(false);
+    expect(icsRes.breakout).toBe(true);
   });
 
   it('parseSanitizedMailto strips ALL query params (cc/bcc/body/subject)', () => {
@@ -260,7 +352,7 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
     expect(parseSanitizedMailto('mailto:a@x.test,b@x.test')).toBeNull();
   });
 
-  it('executes Tier 1 RFC 8058 POST, Tier 2 sanitized mailto SMTP, and Tier 3 safe fallback (never blind GET)', async () => {
+  it('executes Tier 1 RFC 8058 POST, Tier 2 sanitized mailto SMTP (with deterministic messageId), and Tier 3 mute-before-trash fallback', async () => {
     // Tier 1: DKIM pass + One-Click + matching target_domain + public HTTPS
     const fetchMock = vi.fn(async () => new Response('ok', { status: 200 }));
     const res1 = await executeUnsubscribe({
@@ -308,13 +400,13 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
     expect(res1TrashErr.binned_in_gmail).toBe(false);
     expect(failingWriter.apply).toHaveBeenCalledTimes(1);
 
-    // Tier 2: DKIM pass + no one-click, mailto matches sender domain, strips query params
-    const sentMsgs: Array<{ from: string; to: string[]; subject: string; text: string }> = [];
+    // Tier 2: DKIM pass + no one-click, mailto matches sender domain, strips query params, passes deterministic messageId (Finding #7)
+    const sentMsgs: Array<{ messageId?: string; from: string; to: string[]; subject: string; text: string }> = [];
     const fakeSender = {
       isSendAsVerified: async () => true,
-      send: async (msg: { from: string; to: string[]; subject: string; text: string }) => {
+      send: async (msg: { messageId?: string; from: string; to: string[]; subject: string; text: string }) => {
         sentMsgs.push(msg);
-        return { messageId: '<unsub-1@nambox.local>' };
+        return { messageId: msg.messageId ?? '<unsub-1@nambox.local>' };
       },
       findSentCopy: async () => null,
     };
@@ -327,6 +419,7 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
         listUnsubscribeMailto: 'mailto:unsub@mailer.example.test?cc=spy@evil.test&body=leaked',
         listUnsubscribeOneClick: false,
       },
+      actionId: 'act-det-42',
       targetDomain: 'mailer.example.test',
       fromAddress: 'owner@example.test',
       sender: fakeSender,
@@ -336,14 +429,16 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
     expect(res2.tier).toBe('tier2_mailto_smtp');
     expect(sentMsgs).toHaveLength(1);
     expect(sentMsgs[0]).toEqual({
+      messageId: '<unsub-act-det-42@nambox.local>',
       from: 'owner@example.test',
       to: ['unsub@mailer.example.test'],
       subject: 'Unsubscribe',
       text: '',
     });
 
-    // Tier 3: DKIM fail -> NEVER calls fetch or SMTP, falls back to local mute + bin
+    // Tier 3: DKIM fail -> NEVER calls fetch or SMTP, persists composite mute rule BEFORE Gmail trash even if trash fails (Finding #7)
     const fetchNever = vi.fn(async () => new Response('should not run', { status: 200 }));
+    const muteSaved = vi.fn();
     const res3 = await executeUnsubscribe({
       mail: {
         recordId: 'r3',
@@ -352,13 +447,18 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
         authDkim: 'fail',
         listUnsubscribeUrl: 'https://unsub.mailer.example.test/oc',
         listUnsubscribeOneClick: true,
+        gmailId: 'gid-t3',
       },
       targetDomain: 'unsub.mailer.example.test',
+      writer: { apply: vi.fn(async () => { throw new Error('gmail down'); }) },
+      onCreateCompositeMuteRule: muteSaved,
       fetchImpl: fetchNever as unknown as typeof fetch,
       dnsLookup: publicDns,
     });
     expect(res3.tier).toBe('tier3_local_mute_bin');
     expect(res3.fallback_reason).toBe('dkim_not_pass');
+    expect(res3.binned_in_gmail).toBe(false);
+    expect(muteSaved).toHaveBeenCalledTimes(1);
     expect(fetchNever).not.toHaveBeenCalled();
   });
 
@@ -753,5 +853,231 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     expect(unsnzRes.status).toBe(200);
     const afterManual = await api.getRecord(normalMail!.id);
     expect(afterManual.current.fields.inbox_state).toBe('triage');
+  });
+
+  it('Findings #2, #4, #5, #8, #9 DB: preserves encrypted PHI on snooze/unsnooze, guards archived unsnooze, backfills re-import metadata, honors Keep rescue & true snoozed total_count, and clears stale snooze on untrash_batch', async () => {
+    const tenantId = await nextTenant('Wave3 Review Fixes');
+    const now = new Date('2027-02-01T10:00:00Z');
+    const clock = { now: () => now };
+    const api = new ServerApi({ sql: appSql, tenantId, clock });
+    const views = new ViewsService({ sql: appSql, tenantId, clock });
+
+    // Finding #5: buildRuleMailInput carries attachments/list_id/body_text/recipient_profile and triggers PDF breakout
+    const ruleInput = buildRuleMailInput(
+      {
+        id: '0190f300-0000-7000-8000-000000009999',
+        current: {
+          fields: {
+            sender: 'alerts@coastalbank.example.test',
+            title: 'Monthly Promo Notice',
+            to: ['owner@example.test'],
+            list_id: 'promos.coastalbank.example.test',
+            attachments: [{ name: 'statement.pdf', type: 'application/pdf' }],
+          },
+          body: 'Attached is your statement.',
+        },
+      },
+      { recipientProfile: 'personal' },
+    );
+    expect(ruleInput.list_id).toBe('promos.coastalbank.example.test');
+    expect(ruleInput.recipient_profile).toBe('personal');
+    expect(ruleInput.has_attachment).toBe(true);
+    expect(ruleMatchesMail(
+      {
+        enabled: true,
+        when: { sender: 'alerts@coastalbank.example.test', mail_category: 'promo', has_attachment: false },
+        then: { add_tags: [], action: 'trash' },
+      },
+      ruleInput,
+    )).toBe(false);
+
+    // Finding #2: Snooze & unsnooze preserve encrypted PHI columns (`fields_enc`, `body_enc`, `sensitivity = 'phi'`)
+    const encCreated = await withTenant(appSql, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: { title: 'Classified Patient Mail', sensitivity: 'phi' },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    await withTenant(appSql, tenantId, (tx) =>
+      changeRecord(tx, tenantId, {
+        recordId: encCreated.recordId,
+        baseVersionId: encCreated.versionId,
+        content: {
+          fields: { title: 'Classified Patient Mail', sensitivity: 'phi' },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'owner_edit',
+        action: 'record.classify_phi',
+        encrypted: {
+          fieldsEnc: { v: 1, ct: 'ciphertext-blob' },
+          bodyEnc: Buffer.from('encrypted-body-bytes'),
+          sensitivity: 'phi',
+        },
+      }),
+    );
+    const encMail = encCreated.recordId;
+
+    await api.snoozeMail(encMail, { snoozed_until: '2027-02-01T15:00:00Z' });
+    const [afterSnoozeEnc] = await withTenant(appSql, tenantId, (tx) => tx<{
+      sensitivity: string; fields_enc: unknown; body_enc: Buffer | null; fields: Record<string, unknown>;
+    }[]>`
+      SELECT v.sensitivity, v.fields_enc, v.body_enc, v.fields
+        FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE r.id = ${encMail}::uuid`);
+    expect(afterSnoozeEnc!.sensitivity).toBe('phi');
+    expect(afterSnoozeEnc!.fields_enc).toEqual({ v: 1, ct: 'ciphertext-blob' });
+    expect(afterSnoozeEnc!.body_enc?.toString('utf8')).toBe('encrypted-body-bytes');
+    expect(afterSnoozeEnc!.fields.inbox_state).toBe('snoozed');
+
+    await api.unsnoozeMail(encMail);
+    const [afterUnsnoozeEnc] = await withTenant(appSql, tenantId, (tx) => tx<{
+      sensitivity: string; fields_enc: unknown; body_enc: Buffer | null; fields: Record<string, unknown>;
+    }[]>`
+      SELECT v.sensitivity, v.fields_enc, v.body_enc, v.fields
+        FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE r.id = ${encMail}::uuid`);
+    expect(afterUnsnoozeEnc!.sensitivity).toBe('phi');
+    expect(afterUnsnoozeEnc!.fields_enc).toEqual({ v: 1, ct: 'ciphertext-blob' });
+    expect(afterUnsnoozeEnc!.body_enc?.toString('utf8')).toBe('encrypted-body-bytes');
+    expect(afterUnsnoozeEnc!.fields.inbox_state).toBe('triage');
+
+    // Finding #2: unsnoozeMail NEVER restores an already-archived mail back to 'triage'
+    const archivedId = await withTenant(appSql, tenantId, async (tx) => {
+      const c = await createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: { title: 'Already Archived', sender: 'a@example.test', inbox_state: 'archived' },
+          body: 'Old mail',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      });
+      return c.recordId;
+    });
+    const afterArchUnsnooze = await api.unsnoozeMail(archivedId);
+    expect(afterArchUnsnooze.current.fields.inbox_state).toBe('archived');
+
+    // Finding #8: getSnoozed returns true total_count before LIMIT and excludes gmail_state.location='trash'
+    await withTenant(appSql, tenantId, async (tx) => {
+      for (const [idx, loc] of [['1', 'in_folder'], ['2', 'in_folder'], ['3', 'trash']] as const) {
+        await createRecord(tx, tenantId, {
+          kind: 'mail',
+          content: {
+            fields: {
+              title: `Snoozed ${idx}`,
+              sender: `s${idx}@example.test`,
+              inbox_state: 'snoozed',
+              snoozed_until: `2027-02-0${idx}T12:00:00.000Z`,
+              gmail_state: { read: false, starred: false, location: loc },
+            },
+            body: 'Snoozed body',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: null, kind: 'system' },
+          source: 'import',
+          action: 'mail.import',
+        });
+      }
+    });
+    const snoozedLimited = await views.getSnoozed({ limit: 1 });
+    expect(snoozedLimited.items).toHaveLength(1);
+    expect(snoozedLimited.total_count).toBe(2); // 2 non-trashed snoozed mails (excludes 'trash')
+
+    // Finding #8: getBulkCleanup honors owner's Keep disposition BEFORE ai_suggestion
+    await withTenant(appSql, tenantId, async (tx) => {
+      await createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Rescued by Owner Keep',
+            sender: 'promo@rescued.example.test',
+            disposition: 'keep',
+            ai_suggestion: JSON.stringify({ action: 'bin', confidence: 0.99, rationale: 'Old AI bin' }),
+          },
+          body: 'Keep me',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      });
+    });
+    const bulkAfterKeep = await views.getBulkCleanup();
+    expect(bulkAfterKeep.groups.some((g) => g.sender === 'promo@rescued.example.test')).toBe(false);
+
+    // Finding #4: Re-importing an existing ordinary Gmail message backfills missing Wave 3 metadata + thread_id
+    const box = new PretendMailbox(() => now);
+    const rawMsg = [
+      'From: Alerts <alerts@backfill.example.test>',
+      'To: owner@example.test',
+      'Subject: Backfill Test',
+      'Message-ID: <w3-backfill-1@backfill.example.test>',
+      'Authentication-Results: mx.google.com; dkim=pass; spf=pass; dmarc=pass',
+      'List-Unsubscribe: <https://unsub.backfill.example.test/oc>',
+      'List-Unsubscribe-Post: List-Unsubscribe=One-Click',
+      'List-Id: <alerts.backfill.example.test>',
+      '',
+      'Backfill body.',
+    ].join('\r\n');
+    box.deliver('INBOX', rawMsg, { threadId: 'th-backfill-1' });
+    await new MailImporter({ sql: appSql, tenantId, client: box, gate: () => 'ordinary' }).importUnread();
+    // Simulate a legacy record missing Wave 3 fields by clearing them on the current version
+    const [bfRow] = await withTenant(appSql, tenantId, (tx) => tx<{ id: string; version_id: string; fields: Record<string, any> }[]>`
+      SELECT r.id, v.id AS version_id, v.fields FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE v.fields->>'sender' = 'alerts@backfill.example.test' LIMIT 1`);
+    await withTenant(appSql, tenantId, async (tx) => {
+      const stripped = { ...bfRow!.fields };
+      delete stripped.thread_id;
+      delete stripped.auth_dkim;
+      delete stripped.list_id;
+      delete stripped.list_unsubscribe_url;
+      stripped.gmail = { ...(stripped.gmail as Record<string, unknown>) };
+      delete (stripped.gmail as Record<string, unknown>).thread_id;
+      await changeRecord(tx, tenantId, {
+        recordId: bfRow!.id,
+        baseVersionId: bfRow!.version_id,
+        content: { fields: stripped, body: 'Backfill body.', attachments: [], trashed: false },
+        actor: { id: null, kind: 'system' },
+        source: 'system',
+        action: 'test.strip',
+      });
+    });
+    // Re-import the same message -> backfills all Wave 3 metadata
+    await new MailImporter({ sql: appSql, tenantId, client: box, gate: () => 'ordinary' }).importUnread();
+    const backfilled = await api.getRecord(bfRow!.id);
+    expect(backfilled.current.fields.thread_id).toBe('th-backfill-1');
+    expect(backfilled.current.fields.auth_dkim).toBe('pass');
+    expect(backfilled.current.fields.list_id).toBe('alerts.backfill.example.test');
+    expect(backfilled.current.fields.list_unsubscribe_url).toBe('https://unsub.backfill.example.test/oc');
+
+    // Finding #9: mail.untrash_batch clears stale snoozed_until & snooze_note when restoring to triage
+    await api.snoozeMail(bfRow!.id, { snoozed_until: '2027-02-05T12:00:00Z', snooze_note: 'Stale note' });
+    const tProp = await api.createActionProposal('mail.trash_batch', { mail_ids: [bfRow!.id] }, 'Trash', null, 'w3-f9-trash');
+    await api.approveAction(tProp.id, tProp.action_hash, 'w3-f9-trash-ok');
+    const cRunner = new MailCleanupRunner({ sql: appSql, tenantId, writer: box, now: clock.now });
+    expect(await cRunner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    const uProp = await proposeUndoBatchTrash(api, tProp.id, 'w3-f9-undo');
+    await api.approveAction(uProp.id, uProp.action_hash, 'w3-f9-undo-ok');
+    expect(await cRunner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    const restored = await api.getRecord(bfRow!.id);
+    expect(restored.current.fields.inbox_state).toBe('triage');
+    expect(restored.current.fields.snoozed_until).toBeUndefined();
+    expect(restored.current.fields.snooze_note).toBeUndefined();
   });
 });

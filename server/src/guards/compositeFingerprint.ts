@@ -450,6 +450,19 @@ export function explainCompositeRuleMatch(
     if (typeof lf.has_attachment === 'boolean' && mailFingerprint.has_attachment !== lf.has_attachment) {
       return { matched: false, breakout: true, reason: 'learned attachment_state mismatch', mailFingerprint };
     }
+    if (
+      lf.has_attachment === true
+      && Array.isArray(lf.attachment_exts)
+      && lf.attachment_exts.length > 0
+    ) {
+      const learnedSet = new Set(lf.attachment_exts.map((e) => e.trim().replace(/^\./, '').toLowerCase()).filter(Boolean));
+      const hasUnlearnedExt =
+        mailFingerprint.attachment_exts.length === 0
+        || mailFingerprint.attachment_exts.some((ext) => !learnedSet.has(ext));
+      if (hasUnlearnedExt) {
+        return { matched: false, breakout: true, reason: 'learned attachment_exts mismatch', mailFingerprint };
+      }
+    }
     if (lf.subject_pattern && mailFingerprint.subject_pattern !== lf.subject_pattern) {
       return { matched: false, breakout: false, reason: 'learned subject_pattern mismatch', mailFingerprint };
     }

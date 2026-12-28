@@ -191,4 +191,33 @@ describe('Rules', () => {
     expect(removeSpy).toHaveBeenCalledTimes(1)
     expect((await api.listRules()).some((r) => r.name === 'Vendor bills go to Company')).toBe(false)
   })
+
+  it('renders extended rule conditions including list_id, subject_pattern, mail_category, and has_attachment: false', async () => {
+    await renderRules(async (api) => {
+      const origList = api.listRules.bind(api)
+      api.listRules = async () => [
+        ...(await origList()),
+        {
+          id: 'rule-ext-1',
+          name: 'Newsletter mute rule',
+          source: 'owner',
+          enabled: true,
+          when: {
+            list_id: 'news.promo.example',
+            subject_pattern: 'Weekly .* Digest',
+            mail_category: 'promotions',
+            has_attachment: false,
+          },
+          then: { add_tags: ['Personal'], action: 'trash' },
+          created_at: '2026-12-28T09:00:00Z',
+        },
+      ]
+    })
+
+    const card = await screen.findByRole('article', { name: 'Newsletter mute rule' })
+    expect(card.textContent).toContain('Mailing list: news.promo.example')
+    expect(card.textContent).toContain('Subject pattern: Weekly .* Digest')
+    expect(card.textContent).toContain('Category: promotions')
+    expect(card.textContent).toContain('Attachment: No attachment')
+  })
 })

@@ -43,8 +43,22 @@ export type ActionType = LegacyActionType | FirstReleaseActionType;
 
 export type FilingTarget = 'gdrive' | 'mac' | 'both';
 // PROVISIONAL: parameter shapes of the first-release actions (A7); the server tickets may refine them.
+export interface StagedAttachmentRef {
+  id: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  mime: string;
+}
 interface MailRef { mail_id: string }
-interface Outgoing { from_address: string; to: string[]; cc?: string[]; subject: string; body: string }
+interface Outgoing {
+  from_address: string;
+  to: string[];
+  cc?: string[];
+  subject: string;
+  body: string;
+  attachments?: StagedAttachmentRef[];
+}
 interface OutgoingMeta {
   retention?: 'keep_short_summary' | 'keep_full_body' | 'dont_retain' | 'save_gmail_draft';
   workspace?: string;

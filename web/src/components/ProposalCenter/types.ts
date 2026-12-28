@@ -1,5 +1,6 @@
 // GB4 (V2-36): Types and pure helpers for the 5-Step Proposal Command Center.
 import type { FilingTarget, RecordView } from '../../api/contract'
+import type { StagedReplyAttachment } from '../../api/wave4'
 
 export type RetentionMode = 'ignore' | 'one_liner' | 'summary_points' | 'full_mail'
 
@@ -91,6 +92,7 @@ export interface ProposalDraftState {
   replySendMode?: ReplySendMode
   replyFrom?: string
   replyTo?: string
+  replyAttachments?: StagedReplyAttachment[]
   forwardTo: string
   taskTitle: string
   snoozeUntil: string
@@ -144,6 +146,7 @@ export interface EngineProposalOption {
   decode_mismatch?: boolean
   unsubscribe_recommended?: boolean
   assistant_note?: string
+  rolling_context_layers?: string[]
 }
 
 export interface SimilarMailRef {

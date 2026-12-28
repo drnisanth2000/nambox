@@ -42,6 +42,11 @@ import {
   type QuickReplyIntent,
 } from '../../api/ai'
 import { fetchAiProvidersList } from '../../api/settings'
+import {
+  createCalendarEvent,
+  type CalendarEventItem,
+  type CreateCalendarEventInput,
+} from '../../api/wave4'
 import type { LiveEvent } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { CF_REAUTH_EVENT, namboxFetch } from '../../api/http/transport'
@@ -1619,6 +1624,26 @@ export function Inbox({
     }
   }, [cache, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
 
+  // R3-17: Direct Calendar event save calling POST /api/v1/calendar/events, updating Sidebar badge, and returning created event for 1-click .ics toast.
+  const handleQuickCalendar = useCallback(async (
+    target: RecordView,
+    input: CreateCalendarEventInput,
+  ): Promise<CalendarEventItem> => {
+    const isPhi = isMailPatientClassified(target, patientOverrides)
+    setSyncError(null)
+    const created = await createCalendarEvent({
+      ...input,
+      source_mail_id: target.id,
+      ...(isPhi ? { is_phi: true } : {}),
+    })
+    cache.invalidate('shell:calendar-count')
+    window.dispatchEvent(new CustomEvent('nambox:calendar-updated'))
+    if (mountedRef.current) {
+      setSyncNotice(`Saved calendar event "${created.title}".`)
+    }
+    return created
+  }, [cache, patientOverrides])
+
   // Full 1->5 commit pipeline with retryStep support for targeted retry (CR #53, Qodo #19, CR re-review #5–#8).
   const runCommitPipeline = useCallback(async (
     target: RecordView,
@@ -2075,6 +2100,15 @@ export function Inbox({
           })
           return
         }
+        const stagedAttachments = draft.replyAttachments && draft.replyAttachments.length > 0
+          ? draft.replyAttachments.map((a) => ({
+            id: a.id,
+            filename: a.filename,
+            sha256: a.sha256 ?? '',
+            size_bytes: a.size_bytes,
+            mime: a.mime,
+          }))
+          : undefined
         if (draft.replySendMode === 'send') {
           await api.createActionProposal(
             'mail.reply',
@@ -2084,6 +2118,7 @@ export function Inbox({
               to: [recipientEmail],
               subject: `Re: ${subjectTitle}`,
               body: draft.replyText.trim(),
+              ...(stagedAttachments ? { attachments: stagedAttachments } : {}),
             },
             'Send approval-gated reply from Proposal Command Center (queued for Outbox approval).',
             target.id,
@@ -2098,6 +2133,7 @@ export function Inbox({
               to: [recipientEmail],
               subject: `Re: ${subjectTitle}`,
               body: draft.replyText.trim(),
+              ...(stagedAttachments ? { attachments: stagedAttachments } : {}),
             },
             'Save approval-gated reply draft from Proposal Command Center.',
             target.id,
@@ -2659,12 +2695,12 @@ export function Inbox({
     }
   }
 
-  // R24/R25/R3-06/R3-08: Real-time draft-only Ask AI to revise (supports edited_prompt & force, zero AI calls on Approve)
+  // R24/R25/R3-06/R3-08/R3-16: Real-time draft-only Ask AI to revise (supports edited_prompt, force, & include_rolling_context)
   async function handleReviseDraftWithAi(
     targetMail: RecordView,
     draft: ProposalDraftState,
     instruction: string,
-    opts?: { edited_prompt?: string; force?: boolean },
+    opts?: { edited_prompt?: string; force?: boolean; include_rolling_context?: boolean },
   ): Promise<Partial<ProposalDraftState> & Record<string, unknown>> {
     const startEpoch = bodyEpochRef.current
     const res = await reviseDraftWithLiveAi({
@@ -2673,6 +2709,7 @@ export function Inbox({
       current_draft: draft as unknown as Record<string, unknown>,
       ...(opts?.edited_prompt ? { edited_prompt: opts.edited_prompt } : {}),
       ...(opts?.force ? { force: true } : {}),
+      ...(opts?.include_rolling_context !== undefined ? { include_rolling_context: opts.include_rolling_context } : {}),
     })
     if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
       return {}
@@ -2690,6 +2727,7 @@ export function Inbox({
         ...mergedPatch,
         redacted_prompt: res.redacted_prompt,
         raw_response: res.raw_response,
+        ...(Array.isArray(res.rolling_context_layers) ? { rolling_context_layers: res.rolling_context_layers } : {}),
       },
       {
         ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
@@ -3640,6 +3678,7 @@ export function Inbox({
                 onQuickUnread={handleQuickUnread}
                 onQuickUnsubscribe={handleQuickUnsubscribe}
                 onQuickSnooze={handleQuickSnooze}
+                onQuickCalendar={handleQuickCalendar}
                 onCommit={handleCommitPipeline}
                 onApplySimilar={handleApplySimilar}
                 onDeleteForever={handleDeleteForever}
@@ -3729,6 +3768,7 @@ export function Inbox({
                 onQuickUnread={handleQuickUnread}
                 onQuickUnsubscribe={handleQuickUnsubscribe}
                 onQuickSnooze={handleQuickSnooze}
+                onQuickCalendar={handleQuickCalendar}
                 onCommit={handleCommitPipeline}
                 onApplySimilar={handleApplySimilar}
                 onDeleteForever={handleDeleteForever}
@@ -3834,6 +3874,7 @@ function MailPanel({
   onQuickUnread,
   onQuickUnsubscribe,
   onQuickSnooze,
+  onQuickCalendar,
   onCommit,
   onApplySimilar,
   onDeleteForever,
@@ -3870,6 +3911,7 @@ function MailPanel({
   onQuickUnread?: (m: RecordView) => void | Promise<void>
   onQuickUnsubscribe?: (m: RecordView, plan: UnsubscribePlanInfo) => void | Promise<void>
   onQuickSnooze?: (m: RecordView, snoozedUntilIso: string, snoozeNote?: string) => void | Promise<void>
+  onQuickCalendar?: (m: RecordView, input: CreateCalendarEventInput) => Promise<CalendarEventItem | void> | void
   onCommit: (m: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) => void | Promise<void>
   onApplySimilar: (refs: SimilarMailRef[], draft: ProposalDraftState) => void | Promise<void>
   onDeleteForever: (m: RecordView) => void | Promise<void>
@@ -3886,7 +3928,7 @@ function MailPanel({
     m: RecordView,
     draft: ProposalDraftState,
     instruction: string,
-    opts?: { edited_prompt?: string; force?: boolean },
+    opts?: { edited_prompt?: string; force?: boolean; include_rolling_context?: boolean },
   ) => Promise<Partial<ProposalDraftState> & Record<string, unknown>>
   onResummarize?: (m: RecordView, draft: ProposalDraftState) => Promise<string>
   onRedraft?: (
@@ -3964,6 +4006,7 @@ function MailPanel({
         {...(onQuickUnread ? { onQuickUnread } : {})}
         {...(onQuickUnsubscribe ? { onQuickUnsubscribe } : {})}
         {...(onQuickSnooze ? { onQuickSnooze } : {})}
+        {...(onQuickCalendar ? { onQuickCalendar } : {})}
         onCommit={onCommit}
         onApplySimilar={onApplySimilar}
         onDeleteForever={onDeleteForever}

@@ -62,6 +62,10 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.settingsConfig !== undefined
     || opts.taxonomy !== undefined
     || opts.liveAi !== undefined
+    || opts.rollingContext !== undefined
+    || opts.calendar !== undefined
+    || opts.stagedAttachments !== undefined
+    || opts.fetchMailAttachment !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -96,6 +100,10 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.settingsConfig !== undefined ? { settingsConfig: opts.settingsConfig } : {}),
       ...(opts.taxonomy !== undefined ? { taxonomy: opts.taxonomy } : {}),
       ...(opts.liveAi !== undefined ? { liveAi: opts.liveAi } : {}),
+      ...(opts.rollingContext !== undefined ? { rollingContext: opts.rollingContext } : {}),
+      ...(opts.calendar !== undefined ? { calendar: opts.calendar } : {}),
+      ...(opts.stagedAttachments !== undefined ? { stagedAttachments: opts.stagedAttachments } : {}),
+      ...(opts.fetchMailAttachment !== undefined ? { fetchMailAttachment: opts.fetchMailAttachment } : {}),
     }));
   }
 

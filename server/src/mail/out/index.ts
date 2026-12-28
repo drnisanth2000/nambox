@@ -24,3 +24,17 @@ export {
 export {
   MailWorker, type MailWorkerOptions, type MailWorkerTickResult, type ManagedGmailWriter,
 } from './worker.js';
+export {
+  ALLOWED_ATTACHMENT_EXTENSIONS,
+  DEFAULT_STAGED_TTL_MS,
+  MAX_ATTACHMENTS_PER_PROPOSAL,
+  MAX_SINGLE_ATTACHMENT_BYTES,
+  MAX_TOTAL_ATTACHMENT_BYTES,
+  StagedAttachmentError,
+  StagedAttachmentStore,
+  sanitizeAttachmentFilename,
+  validateAttachmentTypeAndMagic,
+  type StagedAttachmentErrorCode,
+  type StagedAttachmentMeta,
+  type VerifiedAttachmentPayload,
+} from './stagedAttachments.js';

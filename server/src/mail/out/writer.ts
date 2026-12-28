@@ -60,6 +60,7 @@ export interface DraftMessage {
   subject: string;
   text: string;
   inReplyTo?: string;
+  attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
 }
 
 export interface DraftSaved {
@@ -368,6 +369,7 @@ async function saveDraftWith(
       text: draft.text,
       messageId,
       ...(draft.inReplyTo ? { inReplyTo: draft.inReplyTo } : {}),
+      ...(draft.attachments && draft.attachments.length > 0 ? { attachments: draft.attachments } : {}),
     }).compile().build();
     const res = await client.append(drafts, raw, ['\\Draft']);
     if (res === false) throw new GmailRefused('refused');

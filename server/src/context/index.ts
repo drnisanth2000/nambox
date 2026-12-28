@@ -12,3 +12,25 @@ export {
   type SaveContextCardInput,
   type WorkspaceContextCard,
 } from './cards.js';
+export {
+  LAYER_A_MAX_TOKENS,
+  LAYER_B_MAX_TOKENS,
+  LAYER_C_MAX_TOKENS,
+  LAYER_D_MAX_ENTRIES,
+  LAYER_D_MAX_TOKENS,
+  PERSON_CONTEXT_CARD_KIND,
+  ROLLING_CONTEXT_MAX_CHARS,
+  ROLLING_CONTEXT_MAX_TOKENS,
+  RollingContextService,
+  TOPIC_ARCHIVE_DAYS,
+  TOPIC_CONTEXT_CARD_KIND,
+  extractBareEmail,
+  hasVerifiedSenderAuth,
+  type PersonContextCard,
+  type RollingContextLayer,
+  type RollingContextResult,
+  type SavePersonContextInput,
+  type SaveTopicContextInput,
+  type TopicContextCard,
+} from './rollingContext.js';
+export { mountRollingContextRoutes, type RollingContextRouteDeps } from './routes.js';

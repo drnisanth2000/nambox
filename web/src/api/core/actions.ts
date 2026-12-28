@@ -80,10 +80,46 @@ const filedFile: Check = (v) => {
 
 interface Shape { required: Record<string, Check>; optional?: Record<string, Check> }
 
+const MAX_ATTACHMENT_COUNT = 10;
+const MAX_SINGLE_ATTACHMENT_SIZE = 10 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_SIZE = 18 * 1024 * 1024;
+
+const stagedAttachmentItem: Check = (v) => {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const obj = v as Params;
+  const keys = Object.keys(obj).sort().join();
+  if (keys !== 'filename,id,mime,sha256,size_bytes') return false;
+  if (!uuid(obj.id)) return false;
+  if (!headerText(obj.filename) || (obj.filename as string).length > 180) return false;
+  if (typeof obj.sha256 !== 'string' || !SHA256_HEX.test(obj.sha256)) return false;
+  if (
+    typeof obj.size_bytes !== 'number'
+    || !Number.isInteger(obj.size_bytes)
+    || obj.size_bytes <= 0
+    || obj.size_bytes > MAX_SINGLE_ATTACHMENT_SIZE
+  ) {
+    return false;
+  }
+  if (!headerText(obj.mime)) return false;
+  return true;
+};
+
+const stagedAttachmentsList: Check = (v) => {
+  if (!Array.isArray(v) || v.length > MAX_ATTACHMENT_COUNT) return false;
+  let totalBytes = 0;
+  for (const item of v) {
+    if (!stagedAttachmentItem(item)) return false;
+    totalBytes += (item as { size_bytes: number }).size_bytes;
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_SIZE) return false;
+  }
+  return true;
+};
+
 const positiveIntUpTo90: Check = (v) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 90;
 const outgoing = { from_address: singleAddress, to: list(singleAddress, 1), subject: headerText, body: text };
 const outgoingOptional = {
   cc: list(singleAddress),
+  attachments: stagedAttachmentsList,
   retention: oneOf('keep_short_summary', 'keep_full_body', 'dont_retain', 'save_gmail_draft'),
   workspace: text,
   waiting_for_reply_days: positiveIntUpTo90,
@@ -93,13 +129,13 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
   'mail.reply': { required: { mail_id: text, ...outgoing }, optional: outgoingOptional },
   'mail.new': { required: outgoing, optional: outgoingOptional },
   'mail.forward': { required: { mail_id: text, from_address: singleAddress, to: list(singleAddress, 1), body: text },
-    optional: { subject: headerText, cc: list(singleAddress) } },
+    optional: { subject: headerText, cc: list(singleAddress), attachments: stagedAttachmentsList } },
   'mail.archive': { required: { mail_id: text } },
   'mail.label_add': { required: { mail_id: text, label: text } },
   'mail.label_remove': { required: { mail_id: text, label: text } },
   'mail.mark_read': { required: { mail_id: text } },
   'mail.mark_unread': { required: { mail_id: text } },
-  'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(singleAddress) } },
+  'mail.save_draft': { required: { mail_id: textOrNull, ...outgoing }, optional: { cc: list(singleAddress), attachments: stagedAttachmentsList } },
   'mail.trash': { required: { mail_id: text }, optional: { after_action_id: text, erase_content: bool } },
   'mail.delete_forever': { required: { mail_id: text }, optional: { after_action_id: text } },
   'mail.unspam': {

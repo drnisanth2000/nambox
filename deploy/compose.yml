@@ -79,6 +79,9 @@ services:
       NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES: ${NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES:-}
       NAMBOX_ZOHO_PARSER_CMD: ${NAMBOX_ZOHO_PARSER_CMD:-}
       NAMBOX_ZOHO_PARSER_TIMEOUT_MS: ${NAMBOX_ZOHO_PARSER_TIMEOUT_MS:-}
+      NAMBOX_STAGED_ATTACHMENTS_DIR: /data/staged_attachments
+    volumes:
+      - nambox_staged_attachments:/data/staged_attachments
     healthcheck:
       test:
         [
@@ -158,3 +161,4 @@ networks:
 
 volumes:
   postgres_data:
+  nambox_staged_attachments:

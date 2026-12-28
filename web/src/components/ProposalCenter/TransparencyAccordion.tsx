@@ -15,6 +15,11 @@ export interface TransparencyAccordionProps {
   redactedPrompt: string
   rawResponse: string
   customTerms: readonly CustomCodebookRule[]
+  /** R3-16: Which rolling context layers were included (e.g. ['Workspace', 'Person', 'Last 5']). */
+  rollingContextLayers?: readonly string[]
+  /** R3-16: Optional checkbox state for including rolling context on non-PHI re-runs. */
+  includeRollingContext?: boolean
+  onToggleIncludeRollingContext?: (include: boolean) => void
   onAddCustomTerm: (term: string, token: string) => void | Promise<void>
   onDeleteCustomTerm?: (idOrToken: string) => void | Promise<void>
   onRerunWithNewRedaction?: (editedPrompt: string) => void | Promise<void>
@@ -54,6 +59,9 @@ export function TransparencyAccordion({
   redactedPrompt,
   rawResponse,
   customTerms,
+  rollingContextLayers,
+  includeRollingContext = true,
+  onToggleIncludeRollingContext,
   onAddCustomTerm,
   onDeleteCustomTerm,
   onRerunWithNewRedaction,
@@ -249,22 +257,39 @@ export function TransparencyAccordion({
     }
   }
 
+  const rollingContextLabel = isPatientClassified || masked
+    ? 'Context: Off (Patient / Classified)'
+    : !includeRollingContext
+      ? 'Context: Off'
+      : rollingContextLayers && rollingContextLayers.length > 0
+        ? `Context: ${rollingContextLayers.join(' · ')}`
+        : 'Context: Workspace · Person · Last 5'
+
   return (
     <div className={css.transparencyWrap} data-testid="llm-transparency-accordion">
-      <button
-        type="button"
-        className={css.transparencyToggle}
-        aria-expanded={open}
-        data-testid="llm-transparency-toggle"
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className={css.transparencyToggleLabel}>
-          <Icon name={open ? 'chev' : 'chevronRight'} size={13} />
-          <span>
-            <strong>Transparency:</strong> Exact text sent to AI &amp; response · Edit or highlight to Codebook
+      <div className={css.transparencyHeaderRow}>
+        <button
+          type="button"
+          className={css.transparencyToggle}
+          aria-expanded={open}
+          data-testid="llm-transparency-toggle"
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className={css.transparencyToggleLabel}>
+            <Icon name={open ? 'chev' : 'chevronRight'} size={13} />
+            <span>
+              <strong>Transparency:</strong> Exact text sent to AI &amp; response · Edit or highlight to Codebook
+            </span>
           </span>
+        </button>
+        <span
+          className={`${css.rollingContextBadge} ${isPatientClassified || masked ? css.rollingContextBadgeOff : ''}`}
+          data-testid="rolling-context-badge"
+        >
+          <Icon name={isPatientClassified || masked ? 'lock' : 'memory'} size={11} />
+          <span>{rollingContextLabel}</span>
         </span>
-      </button>
+      </div>
 
       {open ? (
         <div className={css.transparencyBody} data-testid="llm-transparency-body">
@@ -371,18 +396,31 @@ export function TransparencyAccordion({
                 </div>
               ) : null}
 
-              {rerunHandler ? (
-                <div className={css.inlineRow} style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className={css.codebookBtn}
-                    disabled={isRerunning || !editedPrompt.trim()}
-                    data-testid="rerun-ai-redaction-btn"
-                    onClick={() => void handleRerunClick()}
-                  >
-                    <Icon name="refresh" size={12} />
-                    <span>{isRerunning ? 'Re-running…' : 'Re-run AI with edited prompt'}</span>
-                  </button>
+              {rerunHandler || (!isPatientClassified && onToggleIncludeRollingContext) ? (
+                <div className={css.inlineRow} style={{ marginTop: 6, justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                  {rerunHandler ? (
+                    <button
+                      type="button"
+                      className={css.codebookBtn}
+                      disabled={isRerunning || !editedPrompt.trim()}
+                      data-testid="rerun-ai-redaction-btn"
+                      onClick={() => void handleRerunClick()}
+                    >
+                      <Icon name="refresh" size={12} />
+                      <span>{isRerunning ? 'Re-running…' : 'Re-run AI with edited prompt'}</span>
+                    </button>
+                  ) : null}
+                  {!isPatientClassified && onToggleIncludeRollingContext ? (
+                    <label className={css.rollingContextToggleLabel}>
+                      <input
+                        type="checkbox"
+                        checked={includeRollingContext}
+                        data-testid="include-rolling-context-checkbox"
+                        onChange={(e) => onToggleIncludeRollingContext(e.target.checked)}
+                      />
+                      <span>Include rolling context</span>
+                    </label>
+                  ) : null}
                 </div>
               ) : null}
 

@@ -72,6 +72,7 @@ export function buildUntrustedEmailPrompt(opts: {
   redactedSender: string;
   redactedBody: string;
   recipientContextLine?: string | null;
+  historicalContextBlock?: string | null;
   taxonomyHint?: {
     workspaces: readonly string[];
     tags: readonly string[];
@@ -93,6 +94,9 @@ export function buildUntrustedEmailPrompt(opts: {
         ? [`Allowed Email Labels: ${opts.taxonomyHint.email_labels.join(', ')}`]
         : []),
     );
+  }
+  if (opts.historicalContextBlock && opts.historicalContextBlock.trim()) {
+    sections.push(opts.historicalContextBlock.trim());
   }
   sections.push(
     '<EMAIL_DATA>',

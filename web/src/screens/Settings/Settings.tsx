@@ -16,6 +16,7 @@ import { ScreenHeader } from '../../ui/ScreenHeader'
 import { AiProviderCard } from './AiProviderCard'
 import { FilingStatusCard } from './FilingStatusCard'
 import { PillColorsCard } from './PillColorsCard'
+import { RollingContextCard } from './RollingContextCard'
 import { SendAsCard } from './SendAsCard'
 import { ShortcutCard } from './ShortcutCard'
 import { TaxonomyCard } from './TaxonomyCard'
@@ -527,6 +528,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
           <FilingStatusCard hasActiveMacDevice={hasActiveMacDevice} />
 
           <TaxonomyCard />
+
+          <RollingContextCard />
 
           <ShortcutCard />
 

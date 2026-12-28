@@ -771,8 +771,8 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
           workspaces: [{ id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false }],
           nb_labels: [{ id: 'lbl-needs-reply', name: 'Needs reply', color: '#E8F0FE', archived: false }],
           tags: [
-            { id: 'Invoices', name: 'Invoices', color: '#FDEFD0', archived: false },
-            { id: 'Finance', name: 'Finance', color: '#DFF3E9', archived: false },
+            { id: 'tag-invoices', name: 'Invoices', color: '#FDEFD0', archived: false },
+            { id: 'tag-finance', name: 'Finance', color: '#DFF3E9', archived: false },
           ],
         }), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }
@@ -843,8 +843,8 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
       await waitFor(() => {
         expect(Array.from(nbLabelSelect.options).map((o) => o.text)).toContain('Needs reply')
       })
-      fireEvent.change(nbLabelSelect, { target: { value: 'lbl-needs-reply' } })
-      expect(window.location.search).toContain('nb_label=lbl-needs-reply')
+      fireEvent.change(nbLabelSelect, { target: { value: 'Needs reply' } })
+      expect(window.location.search).toContain('nb_label=Needs%20reply')
 
       const tagSelect = screen.getByTestId('sidebar-tag-select') as HTMLSelectElement
       const tagOptions = Array.from(tagSelect.options).map((o) => o.text)

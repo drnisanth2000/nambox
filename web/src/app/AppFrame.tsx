@@ -478,9 +478,10 @@ function Screen({
   const sidebarTag = matchTagRoute(route)
   if (sidebarTag) {
     const matchedTag = tags.find(
-      (t) => t.key.toLowerCase() === sidebarTag.toLowerCase() || t.label.toLowerCase() === sidebarTag.toLowerCase(),
+      (t) => t.label.toLowerCase() === sidebarTag.toLowerCase() || t.key.toLowerCase() === sidebarTag.toLowerCase(),
     )
-    return <WorkspaceView tag={matchedTag?.key ?? sidebarTag} displayLabel={matchedTag?.label ?? sidebarTag} eyebrow="TAG" refreshTick={refreshTick} />
+    const tagDisplay = matchedTag?.label ?? sidebarTag
+    return <WorkspaceView tag={tagDisplay} displayLabel={tagDisplay} eyebrow="TAG" refreshTick={refreshTick} />
   }
 
   switch (route) {
@@ -537,6 +538,7 @@ function Screen({
             activeNbLabel={activeNbLabel}
             availableLabels={labels}
             availableNbLabels={nbLabels}
+            availableTags={tags}
             onSelectTab={setTab}
             onSelectLabel={setEmailLabel}
             onSelectNbLabel={setNbLabel}

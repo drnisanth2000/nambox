@@ -173,6 +173,23 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
     expect(dup.item.id).toBe('lbl-follow-up');
     expect(dup.taxonomy.nb_labels.filter((l) => l.id === 'lbl-follow-up')).toHaveLength(1);
 
+    // Major #1 regression: archiving an item and re-adding the same name unarchives it in-place preserving immutable ID
+    await taxonomyService.saveTaxonomyConfig({
+      ...dup.taxonomy,
+      nb_labels: dup.taxonomy.nb_labels.map((l) =>
+        l.id === 'lbl-follow-up' ? { ...l, archived: true } : l,
+      ),
+    });
+    const readded = await taxonomyService.addTaxonomyItem('nb_labels', 'Follow Up', '#DFF3E9');
+    expect(readded.created).toBe(true);
+    expect(readded.item.id).toBe('lbl-follow-up');
+    expect(readded.item.archived).toBe(false);
+    expect(readded.item.color).toBe('#DFF3E9');
+    const afterReadd = await taxonomyService.getTaxonomyConfig();
+    const followUps = afterReadd.nb_labels.filter((l) => l.name.toLowerCase() === 'follow up');
+    expect(followUps).toHaveLength(1);
+    expect(followUps[0]).toMatchObject({ id: 'lbl-follow-up', archived: false, color: '#DFF3E9' });
+
     // Rejects invalid / overly long label
     await expect(taxonomyService.addTaxonomyItem('tags', '   ')).rejects.toMatchObject({ status: 422 });
     await expect(taxonomyService.addTaxonomyItem('tags', 'x'.repeat(61))).rejects.toMatchObject({ status: 422 });
@@ -185,7 +202,7 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
        WHERE r.kind = ${TAXONOMY_CONFIG_KIND}
        ORDER BY v.seq ASC
     `);
-    expect(versions.map((v) => v.seq)).toEqual([1, 2, 3]);
+    expect(versions.map((v) => v.seq)).toEqual([1, 2, 3, 4, 5]);
 
     const chain = await withTenant(db.as('nambox_verify'), tenantId, (tx) => verifyAuditChain(tx));
     expect(chain.ok).toBe(true);

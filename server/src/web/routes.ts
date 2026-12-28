@@ -430,6 +430,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const rec = requireRecords() as ServerApi;
     if (typeof rec.queryRecordsSlim !== 'function') return notBuiltResponse(c);
     const body = await readJsonObject(c);
+    if (body.email_label !== undefined && typeof body.email_label !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'email_label must be a string');
+    }
+    if (body.gmail_label !== undefined && typeof body.gmail_label !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'gmail_label must be a string');
+    }
+    if (body.nb_label !== undefined && typeof body.nb_label !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'nb_label must be a string');
+    }
     return c.json(await rec.queryRecordsSlim({
       ...(Array.isArray(body.kinds) && body.kinds.every((x): x is string => typeof x === 'string') ? { kinds: body.kinds } : {}),
       ...(typeof body.workspace === 'string' ? { workspace: body.workspace } : {}),
@@ -1275,7 +1284,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const body = await readJsonObject(c);
     const group = body.group;
     const label = body.label ?? body.name;
-    const color = typeof body.color === 'string' ? body.color : undefined;
+    if (body.color !== undefined && typeof body.color !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'color must be a hex string');
+    }
+    const color = body.color;
     if (
       (group !== 'workspaces' && group !== 'nb_labels' && group !== 'tags')
       || typeof label !== 'string'

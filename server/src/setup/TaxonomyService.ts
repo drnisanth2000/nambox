@@ -424,11 +424,57 @@ export class TaxonomyService {
       const current = existingRow ? this.parseRow(existingRow) : cloneDefaultTaxonomy();
       const list = current[group];
 
-      const existingItem = list.find(
-        (entry) => !entry.archived && entry.name.toLowerCase() === trimmed.toLowerCase(),
+      const existingIdx = list.findIndex(
+        (entry) => entry.name.toLowerCase() === trimmed.toLowerCase(),
       );
-      if (existingItem) {
-        return { item: { ...existingItem }, taxonomy: current, created: false };
+      if (existingIdx !== -1) {
+        const existingItem = list[existingIdx]!;
+        if (!existingItem.archived) {
+          return { item: { ...existingItem }, taxonomy: current, created: false };
+        }
+        const unarchived: TaxonomyItem = {
+          ...existingItem,
+          name: trimmed,
+          color: color && HEX_COLOR_RE.test(color.trim())
+            ? color.trim().toUpperCase()
+            : existingItem.color,
+          archived: false,
+        };
+        const updatedList = list.map((entry, idx) => (idx === existingIdx ? unarchived : entry));
+        const next: TaxonomyConfig = {
+          workspaces: group === 'workspaces' ? updatedList : [...current.workspaces],
+          tags: group === 'tags' ? updatedList : [...current.tags],
+          nb_labels: group === 'nb_labels' ? updatedList : [...current.nb_labels],
+        };
+        if (existingRow) {
+          await changeRecord(tx, this.tenantId, {
+            recordId: existingRow.record_id,
+            baseVersionId: existingRow.version_id,
+            actor: this.ownerActor,
+            source: 'owner_edit',
+            action: 'taxonomy.item_unarchive',
+            content: {
+              fields: toRecordFields(next),
+              body: '',
+              attachments: [],
+              trashed: false,
+            },
+          });
+        } else {
+          await createRecord(tx, this.tenantId, {
+            kind: TAXONOMY_CONFIG_KIND,
+            actor: this.ownerActor,
+            source: 'owner_edit',
+            action: 'taxonomy.item_unarchive',
+            content: {
+              fields: toRecordFields(next),
+              body: '',
+              attachments: [],
+              trashed: false,
+            },
+          });
+        }
+        return { item: unarchived, taxonomy: next, created: true };
       }
 
       if (list.length >= MAX_TAXONOMY_ITEMS) {

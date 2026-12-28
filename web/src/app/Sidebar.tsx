@@ -175,14 +175,14 @@ export function Sidebar({
   const accountDisplay = resolveAccountDisplay(account.data)
 
   const matchedNbLabel = activeNbLabel
-    ? nbLabels.find((l) => l.key.toLowerCase() === activeNbLabel.toLowerCase() || l.label.toLowerCase() === activeNbLabel.toLowerCase())
+    ? nbLabels.find((l) => l.label.toLowerCase() === activeNbLabel.toLowerCase() || l.key.toLowerCase() === activeNbLabel.toLowerCase())
     : null
-  const selectedNbLabelValue = matchedNbLabel?.key ?? (activeNbLabel ?? '')
+  const selectedNbLabelValue = matchedNbLabel?.label ?? (activeNbLabel ?? '')
 
   const matchedTagOption = activeTag
-    ? tags.find((t) => t.key.toLowerCase() === activeTag.toLowerCase() || t.label.toLowerCase() === activeTag.toLowerCase())
+    ? tags.find((t) => t.label.toLowerCase() === activeTag.toLowerCase() || t.key.toLowerCase() === activeTag.toLowerCase())
     : null
-  const selectedTagValue = matchedTagOption?.key ?? (activeTag ?? '')
+  const selectedTagValue = matchedTagOption?.label ?? (activeTag ?? '')
 
   function handleWorkspaceChange(nextKey: string) {
     if (!nextKey) {
@@ -351,7 +351,7 @@ export function Sidebar({
                   <option value={activeNbLabel}>{activeNbLabel}</option>
                 ) : null}
                 {nbLabels.map((lbl) => (
-                  <option key={lbl.key} value={lbl.key}>
+                  <option key={lbl.key} value={lbl.label}>
                     {lbl.label}
                   </option>
                 ))}
@@ -375,7 +375,7 @@ export function Sidebar({
                   <option value={activeTag}>{activeTag}</option>
                 ) : null}
                 {tags.map((tag) => (
-                  <option key={tag.key} value={tag.key}>
+                  <option key={tag.key} value={tag.label}>
                     {tag.label}
                   </option>
                 ))}

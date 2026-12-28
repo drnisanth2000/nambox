@@ -219,6 +219,9 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
     eventBus.subscribe((ev) => events.push(ev), { tenantId: r3TenantId });
     const app = createApp({ records, taxonomy, eventBus, tenantId: r3TenantId });
 
+    // Seed canonical taxonomy so ws-clinic <-> Clinic and lbl-needs-reply <-> Needs reply aliases exist
+    await taxonomy.getTaxonomyConfig();
+
     const gmailMailId = uuidv7();
     const emailLabelsMailId = uuidv7();
     const phiMailId = uuidv7();
@@ -234,6 +237,7 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
           fields: {
             title: 'Vendor Receipt — Gmail Label',
             sender: 'receipts@vendor.example.test',
+            workspaces: ['Clinic'],
             gmail_state: { labels: ['INBOX', 'UNREAD', 'Vendor Bills'] },
             nb_labels: ['Needs Reply'],
           },
@@ -252,6 +256,7 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
           fields: {
             title: 'Tax Notice — Email Labels',
             sender: 'notice@tax.example.test',
+            workspaces: ['ws-clinic'],
             email_labels: ['Tax-2026', 'SENT'],
             nb_labels: ['Waiting on'],
           },
@@ -271,6 +276,7 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
           fields: {
             title: 'Classified Clinical Case',
             sensitivity: 'phi',
+            workspaces: ['Clinic'],
             gmail_state: { labels: ['Vendor Bills', 'Secret-PHI-Label'] },
             nb_labels: ['Needs Reply'],
           },
@@ -280,6 +286,20 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
         },
       });
     });
+
+    // Major #4: filtering by workspace ID ('ws-clinic') matches BOTH 'Clinic' and 'ws-clinic' records (excluding PHI)
+    const byWsId = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { workspace: 'ws-clinic', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byWsId.total_count).toBe(2);
+    expect(new Set(byWsId.items.map((r) => r.id))).toEqual(new Set([gmailMailId, emailLabelsMailId]));
+
+    // And filtering by display name ('Clinic') also matches both
+    const byWsName = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { workspace: 'Clinic', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byWsName.total_count).toBe(2);
+    expect(new Set(byWsName.items.map((r) => r.id))).toEqual(new Set([gmailMailId, emailLabelsMailId]));
 
     // email_label matches gmail_state.labels case-insensitively and excludes PHI
     const byEmailLbl = (await (
@@ -295,12 +315,26 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
     expect(byGmailAlias.total_count).toBe(1);
     expect(byGmailAlias.items.map((r) => r.id)).toEqual([emailLabelsMailId]);
 
-    // nb_label matches fields->nb_labels case-insensitively and excludes PHI
+    // nb_label matches fields->nb_labels case-insensitively by name AND by taxonomy ID, excluding PHI
     const byNbLbl = (await (
       await app.request(postJson('/api/v1/records/slim-query', { nb_label: 'needs reply', limit: 10 }))
     ).json()) as { items: Array<{ id: string }>; total_count: number };
     expect(byNbLbl.total_count).toBe(1);
     expect(byNbLbl.items.map((r) => r.id)).toEqual([gmailMailId]);
+
+    const byNbLblId = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { nb_label: 'lbl-needs-reply', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byNbLblId.total_count).toBe(1);
+    expect(byNbLblId.items.map((r) => r.id)).toEqual([gmailMailId]);
+
+    // Minor #5 & #6: reject non-string label filters, control chars in filter values, and non-string color
+    expect((await app.request(postJson('/api/v1/records/slim-query', { email_label: 123 }))).status).toBe(422);
+    expect((await app.request(postJson('/api/v1/records/slim-query', { gmail_label: true }))).status).toBe(422);
+    expect((await app.request(postJson('/api/v1/records/slim-query', { nb_label: ['bad'] }))).status).toBe(422);
+    expect((await app.request(postJson('/api/v1/records/slim-query', { email_label: 'bad\u0000label' }))).status).toBe(422);
+    expect((await app.request(postJson('/api/v1/records/slim-query', { workspace: 'Clinic\nBad' }))).status).toBe(422);
+    expect((await app.request(postJson('/api/v1/settings/taxonomy/item', { group: 'tags', label: 'Valid', color: 12345 }))).status).toBe(422);
 
     // GET /api/v1/mail/labels falls back to non-PHI seeded labels, excluding system tokens & PHI labels
     const labelsRes = await app.request('/api/v1/mail/labels');

@@ -434,6 +434,7 @@ export interface InboxProps {
   activeNbLabel?: string | null
   availableLabels?: readonly string[]
   availableNbLabels?: readonly { key: string; label: string }[]
+  availableTags?: readonly { key: string; label: string }[]
   onSelectTab?: (tab: GmailTabKey) => void
   onSelectLabel?: (label: string | null) => void
   onSelectNbLabel?: (nbLabel: string | null) => void
@@ -487,7 +488,9 @@ export function Inbox({
   activeTab: propTab,
   activeLabel: propLabel,
   activeNbLabel: propNbLabel,
+  availableLabels = [],
   availableNbLabels = [],
+  availableTags = [],
   onSelectTab,
   onSelectLabel,
   onSelectNbLabel,
@@ -2915,6 +2918,9 @@ export function Inbox({
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
                 tagOptions={tagOptions}
+                gmailLabelsAvailable={[...availableLabels]}
+                nbLabelSuggestions={availableNbLabels.map((l) => l.label)}
+                tagSuggestions={availableTags.map((t) => t.label)}
                 sendAsAddresses={sendAsAddresses}
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
@@ -2994,6 +3000,9 @@ export function Inbox({
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
                 tagOptions={tagOptions}
+                gmailLabelsAvailable={[...availableLabels]}
+                nbLabelSuggestions={availableNbLabels.map((l) => l.label)}
+                tagSuggestions={availableTags.map((t) => t.label)}
                 sendAsAddresses={sendAsAddresses}
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
@@ -3090,6 +3099,9 @@ function MailPanel({
   mail,
   ownerDecrypted,
   tagOptions,
+  gmailLabelsAvailable = [],
+  nbLabelSuggestions = [],
+  tagSuggestions = [],
   sendAsAddresses,
   readOnlyTab,
   activeTab,
@@ -3117,6 +3129,9 @@ function MailPanel({
   mail: RecordView
   ownerDecrypted?: OwnerDecryptedContent | undefined
   tagOptions: FacetOption[]
+  gmailLabelsAvailable?: string[]
+  nbLabelSuggestions?: readonly string[]
+  tagSuggestions?: readonly string[]
   sendAsAddresses: readonly string[]
   readOnlyTab: boolean
   activeTab: GmailTabKey
@@ -3195,6 +3210,9 @@ function MailPanel({
         key={mail.id}
         mail={mail}
         tagOptions={tagOptions}
+        gmailLabelsAvailable={gmailLabelsAvailable}
+        nbLabelSuggestions={nbLabelSuggestions}
+        tagSuggestions={tagSuggestions}
         sendAsAddresses={sendAsAddresses}
         similarMails={similarMails}
         engineProposals={engineProposals}

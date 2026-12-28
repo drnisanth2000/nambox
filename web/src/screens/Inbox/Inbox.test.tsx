@@ -1440,5 +1440,38 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     fireEvent.click(within(coldErr).getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('Invoice for November')).toBeTruthy()
   })
+
+  it('Major #3: forwards availableLabels, availableNbLabels, and availableTags to Card 4 ProposalCommandCenter', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    render(
+      <ApiProvider api={api}>
+        <Inbox
+          availableLabels={['VendorReceipts', 'Tax2026']}
+          availableNbLabels={[{ key: 'lbl-needs-reply', label: 'Needs reply' }]}
+          availableTags={[{ key: 'tag-invoices', label: 'Invoices' }]}
+        />
+      </ApiProvider>,
+    )
+    await screen.findByText('Invoice for November')
+    open('Invoice for November')
+    const center = await screen.findByTestId('proposal-command-center')
+    fireEvent.click(within(center).getByTestId('categorisation-toggle'))
+
+    const emailLabelsGroup = within(center).getByRole('group', { name: 'Email Labels' })
+    expect(within(emailLabelsGroup).getByRole('button', { name: 'VendorReceipts' })).toBeTruthy()
+    expect(within(emailLabelsGroup).getByRole('button', { name: 'Tax2026' })).toBeTruthy()
+
+    // Typing into NB labels & NB Tags chip inputs shows passed canonical suggestions
+    const nbLabelsZone = within(center).getByTestId('categorisation-nb-labels')
+    const nbInput = within(nbLabelsZone).getByLabelText('NB labels')
+    fireEvent.focus(nbInput)
+    expect(nbLabelsZone.textContent).toContain('Needs reply')
+
+    const nbTagsZone = within(center).getByTestId('categorisation-nb-tags')
+    const tagInput = within(nbTagsZone).getByLabelText('NB Tags')
+    fireEvent.focus(tagInput)
+    expect(nbTagsZone.textContent).toContain('Invoices')
+  })
 })
 

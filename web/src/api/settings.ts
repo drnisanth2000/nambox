@@ -197,12 +197,18 @@ export async function saveTaxonomySettings(config: TaxonomyConfig): Promise<Taxo
   return saved
 }
 
+export interface AddTaxonomyItemResponse {
+  item: TaxonomyItem
+  taxonomy: TaxonomyConfig
+  created: boolean
+}
+
 export async function addTaxonomyItem(
   group: 'workspaces' | 'nb_labels' | 'tags',
   label: string,
   color?: string,
 ): Promise<TaxonomyConfig> {
-  const saved = await requestSettingsJson<TaxonomyConfig>('POST', '/api/v1/settings/taxonomy/item', {
+  const res = await requestSettingsJson<AddTaxonomyItemResponse>('POST', '/api/v1/settings/taxonomy/item', {
     group,
     name: label,
     label,
@@ -211,5 +217,5 @@ export async function addTaxonomyItem(
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('nambox:taxonomy-updated'))
   }
-  return saved
+  return res.taxonomy
 }

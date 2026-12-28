@@ -8,6 +8,7 @@ import { ApiError, checkIdempotencyKey, keyReused } from '../../../web/src/api/e
 import { appendAuditEvent } from '../db/audit.js';
 import { uuidv7 } from '../db/canonical.js';
 import { withTenant } from '../db/tenant.js';
+import { isDestructiveRuleAction, isSenderOnlyRuleWhen } from '../guards/compositeFingerprint.js';
 import {
   caseKeysForMail, evaluateSuggestions, normalizeAddress, workspacePatternSuggestions,
 } from './matcher.js';
@@ -61,7 +62,9 @@ interface StoredError {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const WHEN_KEYS = new Set(['sender', 'recipient', 'subject_has']);
+const WHEN_KEYS = new Set([
+  'sender', 'recipient', 'recipient_profile', 'subject_has', 'subject_pattern', 'list_id', 'mail_category', 'has_attachment',
+]);
 const PATCH_KEYS = new Set(['name', 'when', 'then', 'enabled']);
 const VALID_ACTIONS = new Set(['keep', 'archive', 'reply', 'trash']);
 
@@ -80,7 +83,10 @@ function toContractRule(row: RuleRow): Rule {
     source: row.source,
     enabled: row.enabled,
     when: row.when_clause,
-    then: { add_tags: [...row.then_clause.add_tags] },
+    then: {
+      add_tags: [...row.then_clause.add_tags],
+      ...(row.then_clause.action ? { action: row.then_clause.action } : {}),
+    },
     created_at: row.created_at.toISOString(),
   };
 }
@@ -119,11 +125,18 @@ function sanitizeWhen(raw: unknown): Rule['when'] {
     }
     const val = raw[key];
     if (val === undefined) continue;
+    if (key === 'has_attachment') {
+      if (typeof val !== 'boolean') {
+        throw new ApiError(422, 'invalid_params', 'has_attachment must be true or false');
+      }
+      when.has_attachment = val;
+      continue;
+    }
     if (typeof val !== 'string') {
       throw new ApiError(422, 'invalid_params', 'Rule conditions must be text');
     }
     if (val.trim() !== '') {
-      when[key as keyof Rule['when']] = val;
+      (when as Record<string, unknown>)[key] = val;
     }
   }
   if (Object.keys(when).length === 0) {
@@ -271,6 +284,13 @@ export class RulesService {
       add_tags: [...new Set(rawTags)],
       ...(hasAction ? { action: rawAction as Exclude<MailAction, null> } : {}),
     };
+    if (isDestructiveRuleAction(then.action) && isSenderOnlyRuleWhen(when)) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'Destructive rules cannot match by sender alone; include a composite signal (subject, category, list_id, or attachment state)',
+      );
+    }
     return { name: candidate.name, when, then };
   }
 

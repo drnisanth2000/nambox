@@ -17,6 +17,7 @@ import { checkActionParams, isHelperAction, isMailCleanup, isMailRunnerAction, i
 import { appendAuditEvent, type ActorKind, type Outcome } from '../db/audit.js';
 import { uuidv7, type Json } from '../db/canonical.js';
 import {
+  changeRecord,
   contentHash as storedContentHash,
   createRecordRelation as dbCreateRecordRelation,
   extractCanonicalMetadata,
@@ -726,6 +727,35 @@ export class ServerApi implements NamBoxApi {
     const owned = structuredClone(params) as Record<string, unknown>;
     return this._idempotent(key, 'createActionProposal', async (tx) => {
       const checked = checkActionParams(actionType, owned);
+      if (actionType === 'mail.trash_batch') {
+        const mailIds = Array.isArray(checked.mail_ids)
+          ? (checked.mail_ids as string[])
+          : [];
+        if (mailIds.length === 0 || mailIds.length > 50 || mailIds.some((mid) => !isUuid(mid))) {
+          throw new ApiError(422, 'invalid_params', 'mail.trash_batch requires 1 to 50 valid mail UUIDs');
+        }
+        const protectedRows = await tx<{ id: string }[]>`
+          SELECT r.id
+            FROM records r
+            JOIN record_versions v ON v.id = r.current_version_id
+           WHERE r.id = ANY(${mailIds}::uuid[])
+             AND (
+               v.sensitivity IN ('phi', 'vault')
+               OR v.fields->>'sensitivity' = 'phi'
+               OR v.fields->>'held' IS NOT NULL
+               OR coalesce(v.fields->>'patient_classified', 'false') = 'true'
+               OR v.fields_enc IS NOT NULL
+               OR v.body_enc IS NOT NULL
+             )
+           LIMIT 1`;
+        if (protectedRows.length > 0) {
+          throw new ApiError(
+            422,
+            'protected_record_excluded' as ApiError['code'],
+            'Protected patient, vault, or held records cannot be included in bulk trash',
+          );
+        }
+      }
       const after = checked.after_action_id;
       if (typeof after === 'string') {
         const [row] = isUuid(after) ? await tx`SELECT 1 FROM action_proposals WHERE id = ${after}` : [];
@@ -1349,12 +1379,30 @@ export class ServerApi implements NamBoxApi {
           : tx`true`}
         AND ${inboxOnly
           ? tx`coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+               AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
+               AND NOT (
+                 coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
+                 AND CASE
+                   WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
+                   THEN (fields->>'snoozed_until') > ${this.clock.now().toISOString()}
+                   ELSE false
+                 END
+               )
                AND NOT EXISTS (
                  SELECT 1 FROM action_proposals ap
                   WHERE ap.state = 'approved'
                     AND ap.outcome IS DISTINCT FROM 'failed'
-                    AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever')
-                    AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                    AND (
+                      (
+                        ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
+                        AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                      )
+                      OR (
+                        ap.action_type = 'mail.trash_batch'
+                        AND ap.outcome IS NULL
+                        AND ap.params->'mail_ids' ? v_current_records.id::text
+                      )
+                    )
                )`
           : tx`true`}
         AND ${searchPattern
@@ -1631,23 +1679,224 @@ export class ServerApi implements NamBoxApi {
     pending_actions: number;
   }> {
     const now = this.clock.now();
+    const nowIso = now.toISOString();
     return this.tx(async (tx) => {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
           (SELECT count(*)::int FROM v_current_records
             WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture'))
               AND coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+              AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
+              AND NOT (
+                coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
+                AND CASE
+                  WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
+                  THEN (fields->>'snoozed_until') > ${nowIso}
+                  ELSE false
+                END
+              )
               AND NOT EXISTS (
                 SELECT 1 FROM action_proposals ap
                  WHERE ap.state = 'approved'
                    AND ap.outcome IS DISTINCT FROM 'failed'
-                   AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever')
-                   AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                   AND (
+                     (
+                       ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
+                       AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                     )
+                     OR (
+                       ap.action_type = 'mail.trash_batch'
+                       AND ap.outcome IS NULL
+                       AND ap.params->'mail_ids' ? v_current_records.id::text
+                     )
+                   )
               )
               AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,
           (SELECT count(*)::int FROM action_proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_actions`;
       return row ?? { inbox: 0, pending_proposals: 0, pending_actions: 0 };
+    });
+  }
+
+  /**
+   * R3-15 (#14, D7, D15, M1): Snoozes a canonical mail record until a future UTC ISO timestamp.
+   * Rejects non-empty plaintext `snooze_note` on `phi`/`vault`/`held` records with 422.
+   */
+  async snoozeMail(
+    id: string,
+    input: { snoozed_until: string; snooze_note?: string },
+  ): Promise<RecordView> {
+    if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such mail record');
+    const rawUntil = typeof input.snoozed_until === 'string' ? input.snoozed_until.trim() : '';
+    const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/;
+    if (!rawUntil || !ISO_TS_RE.test(rawUntil)) {
+      throw new ApiError(422, 'invalid_params', 'snoozed_until must be a valid ISO-8601 UTC timestamp');
+    }
+    const untilMs = Date.parse(rawUntil);
+    const now = this.clock.now();
+    if (!Number.isFinite(untilMs) || untilMs <= now.getTime()) {
+      throw new ApiError(422, 'invalid_params', 'snoozed_until must be in the future');
+    }
+    const normalizedUntil = new Date(untilMs).toISOString();
+
+    let snoozeNote = '';
+    if (input.snooze_note !== undefined) {
+      if (typeof input.snooze_note !== 'string') {
+        throw new ApiError(422, 'invalid_params', 'snooze_note must be a string');
+      }
+      if (/[\u0000-\u001f\u007f]/.test(input.snooze_note) || input.snooze_note.length > 500) {
+        throw new ApiError(422, 'invalid_params', 'snooze_note must be 500 characters or fewer without control characters');
+      }
+      snoozeNote = input.snooze_note.trim();
+    }
+
+    return this.tx(async (tx) => {
+      const [row] = await tx<{
+        record_id: string;
+        version_id: string;
+        fields: Record<string, Json>;
+        fields_enc: unknown;
+        body: string;
+        body_enc: Buffer | null;
+        attachments: Attachment[];
+        trashed: boolean;
+        sensitivity: string;
+      }[]>`
+        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.fields_enc, v.body, v.body_enc,
+               v.attachments, v.trashed, v.sensitivity
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id
+         WHERE r.id = ${id}::uuid AND r.kind = 'mail' AND r.deleted_at IS NULL
+         FOR NO KEY UPDATE OF r`;
+      if (!row) throw new ApiError(404, 'not_found', 'No such mail record');
+      if (row.trashed) throw new ApiError(422, 'record_trashed', 'Cannot snooze a trashed mail');
+
+      const hasEncrypted = row.fields_enc !== null || row.body_enc !== null;
+      const isProtected = row.sensitivity === 'phi'
+        || row.sensitivity === 'vault'
+        || hasEncrypted
+        || row.fields.sensitivity === 'phi'
+        || row.fields.patient_classified === true
+        || (row.fields.held !== undefined && row.fields.held !== null && row.fields.held !== false && row.fields.held !== '');
+
+      if (isProtected && snoozeNote.length > 0) {
+        throw new ApiError(422, 'invalid_params', 'Plaintext snooze_note is not allowed on protected PHI, vault, or held records');
+      }
+
+      const nextFields: Record<string, Json> = {
+        ...row.fields,
+        inbox_state: 'snoozed',
+        snoozed_until: normalizedUntil,
+      };
+      if (snoozeNote.length > 0) {
+        nextFields.snooze_note = snoozeNote;
+      } else {
+        delete nextFields.snooze_note;
+      }
+
+      await changeRecord(tx, this.tenantId, {
+        recordId: row.record_id,
+        baseVersionId: row.version_id,
+        content: {
+          fields: nextFields,
+          body: row.body,
+          attachments: row.attachments,
+          trashed: row.trashed,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'owner_edit',
+        action: 'mail.snooze',
+        audit: {
+          detail: { contract: true, actor: 'owner', record_ids: [row.record_id], action_proposal_id: null },
+        },
+        ...(hasEncrypted || row.sensitivity === 'phi' || row.sensitivity === 'vault'
+          ? {
+              encrypted: {
+                fieldsEnc: row.fields_enc,
+                bodyEnc: row.body_enc,
+                sensitivity: row.sensitivity as 'normal' | 'sensitive' | 'phi' | 'vault',
+              },
+            }
+          : {}),
+      });
+      const [updated] = await this._views(tx, id);
+      if (!updated) throw new ApiError(404, 'not_found', 'No such mail record');
+      return updated;
+    });
+  }
+
+  /**
+   * R3-15: Restores a currently snoozed mail to `inbox_state: 'triage'` and clears `snoozed_until` / `snooze_note`.
+   * Never restores an already-archived/done/trashed record back to `'triage'`, and preserves encrypted ciphertext.
+   */
+  async unsnoozeMail(id: string): Promise<RecordView> {
+    if (!isUuid(id)) throw new ApiError(404, 'not_found', 'No such mail record');
+    return this.tx(async (tx) => {
+      const [row] = await tx<{
+        record_id: string;
+        version_id: string;
+        fields: Record<string, Json>;
+        fields_enc: unknown;
+        body: string;
+        body_enc: Buffer | null;
+        attachments: Attachment[];
+        trashed: boolean;
+        sensitivity: string;
+      }[]>`
+        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.fields_enc, v.body, v.body_enc,
+               v.attachments, v.trashed, v.sensitivity
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id
+         WHERE r.id = ${id}::uuid AND r.kind = 'mail' AND r.deleted_at IS NULL
+         FOR NO KEY UPDATE OF r`;
+      if (!row) throw new ApiError(404, 'not_found', 'No such mail record');
+      if (row.trashed) throw new ApiError(422, 'record_trashed', 'Cannot unsnooze a trashed mail');
+
+      const isCurrentlySnoozed = row.fields.inbox_state === 'snoozed';
+      const hasStaleSnooze = row.fields.snoozed_until !== undefined || row.fields.snooze_note !== undefined;
+      if (!isCurrentlySnoozed && !hasStaleSnooze) {
+        // Already archived / done / triage with no stale snooze metadata: leave untouched.
+        const [current] = await this._views(tx, id);
+        if (!current) throw new ApiError(404, 'not_found', 'No such mail record');
+        return current;
+      }
+
+      const nextFields: Record<string, Json> = {
+        ...row.fields,
+        ...(isCurrentlySnoozed ? { inbox_state: 'triage' } : {}),
+      };
+      delete nextFields.snoozed_until;
+      delete nextFields.snooze_note;
+
+      const hasEncrypted = row.fields_enc !== null || row.body_enc !== null;
+      await changeRecord(tx, this.tenantId, {
+        recordId: row.record_id,
+        baseVersionId: row.version_id,
+        content: {
+          fields: nextFields,
+          body: row.body,
+          attachments: row.attachments,
+          trashed: row.trashed,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'owner_edit',
+        action: 'mail.unsnooze',
+        audit: {
+          detail: { contract: true, actor: 'owner', record_ids: [row.record_id], action_proposal_id: null },
+        },
+        ...(hasEncrypted || row.sensitivity === 'phi' || row.sensitivity === 'vault'
+          ? {
+              encrypted: {
+                fieldsEnc: row.fields_enc,
+                bodyEnc: row.body_enc,
+                sensitivity: row.sensitivity as 'normal' | 'sensitive' | 'phi' | 'vault',
+              },
+            }
+          : {}),
+      });
+      const [updated] = await this._views(tx, id);
+      if (!updated) throw new ApiError(404, 'not_found', 'No such mail record');
+      return updated;
     });
   }
 

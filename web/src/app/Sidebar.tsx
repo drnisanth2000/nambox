@@ -17,10 +17,11 @@ const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
 }
 const THEME_ICON: Record<UiPreferences['theme'], IconName> = { light: 'sun', dark: 'moon', system: 'half' }
 
-export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' }> = [
+export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' | 'snoozed' }> = [
   { to: '/inbox', icon: 'inbox', label: 'Inbox', countKey: 'inbox' },
   { to: '/outbox', icon: 'out', label: 'Outbox', countKey: 'outbox' },
   { to: '/mybox', icon: 'box', label: 'MyBox', countKey: 'mybox' },
+  { to: '/snoozed', icon: 'clock', label: 'Snoozed', countKey: 'snoozed' },
 ]
 
 export interface TaxonomyOption {
@@ -38,6 +39,7 @@ export interface SidebarCounts {
   inbox?: number
   outbox?: number
   mybox?: number
+  snoozed?: number
 }
 
 const HONORIFICS = new Set(['dr', 'dr.', 'mr', 'mr.', 'mrs', 'mrs.', 'ms', 'ms.', 'prof', 'prof.'])
@@ -76,6 +78,7 @@ function LiveItem({
   label,
   active,
   badge,
+  testId,
   badgeTestId,
   onNavigate,
 }: {
@@ -84,6 +87,7 @@ function LiveItem({
   label: string
   active: boolean
   badge?: number
+  testId?: string
   badgeTestId?: string
   onNavigate?: () => void
 }) {
@@ -92,6 +96,7 @@ function LiveItem({
       to={to}
       aria-label={label}
       aria-current={active ? 'page' : undefined}
+      data-testid={testId}
       className={`${css.item} ${active ? css.active : ''}`}
       {...(onNavigate ? { onClick: onNavigate } : {})}
     >
@@ -276,6 +281,7 @@ export function Sidebar({
                 icon={item.icon}
                 label={item.label}
                 active={route === item.to}
+                testId={`nav-${item.countKey}`}
                 badgeTestId={`nav-badge-${item.countKey}`}
                 {...(typeof badgeValue === 'number' ? { badge: badgeValue } : {})}
                 {...(onCloseMobile ? { onNavigate: onCloseMobile } : {})}

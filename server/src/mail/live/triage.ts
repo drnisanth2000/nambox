@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import type { NamBoxApi, RecordView } from '../../../../web/src/api/contract.js';
 import { classify } from '../../ai/gate/index.js';
 import { proposePdfFiling, type AttachmentFetcher, type PdfFilingRule } from '../../pdf/index.js';
+import { buildRuleMailInput } from '../../rules/matcher.js';
 import type { RulesService } from '../../rules/RulesService.js';
 import type { EvaluationResult } from '../../rules/types.js';
 
@@ -84,16 +85,11 @@ export async function triageImportedMail(o: TriageImportedMailOptions): Promise<
     const subject = asString(mail.current.fields.title);
 
     // 1. Evaluate Rules & workspace patterns first (read-only).
-    // Pass the full comma-separated recipient list in one evaluateMail() call so
-    // matcher.ts preserves owner-over-learned precedence while matching secondary recipients.
+    // Pass full canonical metadata (list_id, body, attachments, mail_category, recipients) so
+    // composite mute rules and PDF/invoice safety breakouts fire in production.
     let evaluated: EvaluationResult | null = null;
     try {
-      evaluated = await o.rules.evaluateMail({
-        mail_id: mail.id,
-        sender,
-        ...(recipient ? { recipient } : {}),
-        subject,
-      });
+      evaluated = await o.rules.evaluateMail(buildRuleMailInput(mail));
     } catch (err) {
       report.failed += 1;
       mailFailed = true;

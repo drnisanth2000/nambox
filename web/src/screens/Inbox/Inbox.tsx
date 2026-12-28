@@ -59,7 +59,14 @@ import {
   type ProposalDraftState,
   type SimilarMailRef,
 } from '../../components/ProposalCenter'
+import {
+  proposeAndApproveAction,
+  snoozeMail,
+  unsnoozeMail,
+  type UnsubscribePlanInfo,
+} from '../../api/wave3'
 import { formatLocalTime } from '../../ui/formatTime'
+import { BulkCleanupTab } from './BulkCleanupTab'
 import { proposalSource } from './describe'
 import { StudyPanel } from './StudyPanel'
 import css from './Inbox.module.css'
@@ -492,6 +499,8 @@ interface PendingUndo {
   settled: boolean
   /** Returns IDs that succeeded so partial batch failures restore only unapproved mails (CR #47). */
   commit: () => Promise<{ succeededIds?: string[] } | void>
+  /** Optional custom undo handler (e.g. calling unsnoozeMail after immediate snoozeMail). */
+  onUndo?: () => void | Promise<void>
 }
 
 interface OwnerDecryptedContent {
@@ -519,7 +528,7 @@ const DEFAULT_PANEL_WIDTH = 560
 const RIGHT_PANEL_WIDTH_KEY = 'nambox.ui.rightPanelWidth'
 const RIGHT_PANEL_COLLAPSED_KEY = 'nambox.ui.rightPanelCollapsed'
 
-type InboxTriageTab = 'needs_you' | 'ready' | 'promotions'
+type InboxTriageTab = 'needs_you' | 'ready' | 'promotions' | 'bulk_cleanup'
 type PriorityFilter = 'all' | 'high' | 'medium' | 'low'
 
 function loadPersistedRightPanelWidth(): number {
@@ -602,6 +611,7 @@ export function Inbox({
   const reauthPendingRef = useRef(false)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
   const [sendAsAddresses, setSendAsAddresses] = useState<string[]>([])
+  const [sendAsIdentities, setSendAsIdentities] = useState<Array<{ workspace: string; address: string }>>([])
   const [patientLocalOnly, setPatientLocalOnly] = useState(false)
   const [unscoredInboxCount, setUnscoredInboxCount] = useState<number | null>(null)
   const [batchProgress, setBatchProgress] = useState<{ jobId: string; done: number; total: number } | null>(null)
@@ -666,13 +676,16 @@ export function Inbox({
     void namboxFetch('/api/v1/workflows/send-as', { method: 'GET' }, { readOnly: true })
       .then(async (res) => {
         if (!res.ok) return
-        const data = (await res.json()) as { identities?: Array<{ address?: string }> }
+        const data = (await res.json()) as { identities?: Array<{ workspace?: string; address?: string }> }
         if (active && bodyEpochRef.current === epoch && Array.isArray(data.identities)) {
-          setSendAsAddresses(
-            data.identities
-              .map((i) => (typeof i?.address === 'string' ? i.address.trim() : ''))
-              .filter(Boolean),
-          )
+          const parsed = data.identities
+            .map((i) => ({
+              workspace: typeof i?.workspace === 'string' ? i.workspace.trim() : '',
+              address: typeof i?.address === 'string' ? i.address.trim() : '',
+            }))
+            .filter((i) => i.address.length > 0)
+          setSendAsIdentities(parsed)
+          setSendAsAddresses(parsed.map((i) => i.address))
         }
       })
       .catch(() => {
@@ -701,6 +714,7 @@ export function Inbox({
       setDeclassifyTarget(null)
       setCustomCodebookTerms([])
       setSendAsAddresses([])
+      setSendAsIdentities([])
       setPatientLocalOnly(false)
       setUnscoredInboxCount(null)
       setBatchProgress(null)
@@ -1266,34 +1280,39 @@ export function Inbox({
     mailIds: string[],
     label: string,
     commit: () => Promise<{ succeededIds?: string[] } | void>,
+    opts?: { onUndo?: () => void | Promise<void>; hideIds?: boolean },
   ) => {
     const previous = pendingUndoRef.current
     if (previous) {
       settleAndCommit(previous)
     }
 
-    setHiddenMailIds((prev) => {
-      const next = new Set(prev)
-      for (const id of mailIds) next.add(id)
-      return next
-    })
-    setCheckedIds((prev) => {
-      const next = new Set(prev)
-      for (const id of mailIds) next.delete(id)
-      return next
-    })
+    const shouldHide = opts?.hideIds !== false && mailIds.length > 0
+    if (shouldHide) {
+      setHiddenMailIds((prev) => {
+        const next = new Set(prev)
+        for (const id of mailIds) next.add(id)
+        return next
+      })
+      setCheckedIds((prev) => {
+        const next = new Set(prev)
+        for (const id of mailIds) next.delete(id)
+        return next
+      })
+    }
 
     undoSeqRef.current += 1
     const undoId = `undo-${undoSeqRef.current}`
     const entry: PendingUndo = {
       id: undoId,
-      mailIds,
+      mailIds: shouldHide ? mailIds : [],
       label,
       secondsLeft: 5,
       timerId: 0,
       tickId: 0,
       settled: false,
       commit,
+      ...(opts?.onUndo ? { onUndo: opts.onUndo } : {}),
     }
 
     entry.tickId = window.setInterval(() => {
@@ -1320,11 +1339,20 @@ export function Inbox({
     pendingUndoRef.current = null
     setPendingUndo(null)
     setSyncNotice(null)
-    setHiddenMailIds((prev) => {
-      const next = new Set(prev)
-      for (const id of active.mailIds) next.delete(id)
-      return next
-    })
+    if (active.mailIds.length > 0) {
+      setHiddenMailIds((prev) => {
+        const next = new Set(prev)
+        for (const id of active.mailIds) next.delete(id)
+        return next
+      })
+    }
+    if (active.onUndo) {
+      void Promise.resolve(active.onUndo()).catch((err) => {
+        if (mountedRef.current) {
+          setSyncError(err instanceof Error && err.message ? err.message : 'Could not undo recent action.')
+        }
+      })
+    }
   }, [])
 
   // CR #36: Upsert learned rule (edit existing rule for sender if present, else create) inside delayed commit.
@@ -1455,6 +1483,141 @@ export function Inbox({
       },
     )
   }, [api, captures, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
+
+  // R3-12: 1-click Spam quick action with 5s Undo toast (routed to §11 mail.trash with erase_content: true).
+  const handleQuickSpam = useCallback((target: RecordView) => {
+    const isPhi = isMailPatientClassified(target, patientOverrides)
+    const safe = resolveSafeDisplay(target, isPhi, ownerDecryptedViews[target.id])
+    const title = safe.title
+    submitNonceRef.current += 1
+    const key = boundedKey('r3-spam', [target.id, target.current.content_hash], submitNonceRef.current)
+    scheduleUndoableAction(
+      [target.id],
+      `Reported "${title}" as Spam (moved to Bin)`,
+      async () => {
+        await proposeAndApproveAction({
+          actionType: 'mail.trash',
+          params: { mail_id: target.id, erase_content: true },
+          rationale: 'Owner 1-click Spam quick action (R3-12): move to Bin with zero body retained.',
+          aboutRecordId: target.id,
+          idempotencyKey: key,
+        })
+        if (mountedRef.current) setSyncNotice('Spam moved to Bin (approved)')
+        mail.reload()
+      },
+    )
+  }, [mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
+
+  // R3-12: 1-click Mark Unread quick action with 5s Undo toast (keeps mail visible in Inbox).
+  const handleQuickUnread = useCallback((target: RecordView) => {
+    const isPhi = isMailPatientClassified(target, patientOverrides)
+    const safe = resolveSafeDisplay(target, isPhi, ownerDecryptedViews[target.id])
+    const title = safe.title
+    submitNonceRef.current += 1
+    const key = boundedKey('r3-unread', [target.id, target.current.content_hash], submitNonceRef.current)
+    scheduleUndoableAction(
+      [target.id],
+      `Marked "${title}" as Unread`,
+      async () => {
+        const created = await api.createActionProposal(
+          'mail.mark_unread',
+          { mail_id: target.id },
+          'Owner 1-click Mark Unread quick action (R3-12).',
+          target.id,
+          key,
+        )
+        await api.approveAction(created.id, created.action_hash, `${key}-ok`)
+        if (mountedRef.current) setSyncNotice('Marked Unread (approved)')
+        mail.reload()
+      },
+      { hideIds: false },
+    )
+  }, [api, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
+
+  // R3-13: Approval-gated Unsubscribe action after 1-step tier confirmation popover.
+  const handleQuickUnsubscribe = useCallback(async (target: RecordView, plan: UnsubscribePlanInfo) => {
+    setSyncError(null)
+    submitNonceRef.current += 1
+    const key = boundedKey('r3-unsub', [target.id, plan.targetDomain, String(plan.tier)], submitNonceRef.current)
+    const mailWorkspaces = tagsOf(target).map((w) => w.toLowerCase())
+    const matchedIdentity = sendAsIdentities.find(
+      (i) => i.workspace && mailWorkspaces.includes(i.workspace.toLowerCase()),
+    )
+    const verifiedFromAddress = matchedIdentity?.address ?? sendAsAddresses[0] ?? undefined
+    try {
+      await proposeAndApproveAction({
+        actionType: 'mail.unsubscribe',
+        params: {
+          mail_id: target.id,
+          target_domain: plan.targetDomain,
+          create_mute_rule: true,
+          ...(verifiedFromAddress ? { from_address: verifiedFromAddress } : {}),
+        },
+        rationale: `Owner confirmed Unsubscribe (${plan.tierLabel}) for ${plan.targetDomain}.`,
+        aboutRecordId: target.id,
+        idempotencyKey: key,
+      })
+      if (mountedRef.current) {
+        if (plan.tier === 3 || (plan.tier === 2 && !verifiedFromAddress)) {
+          setHiddenMailIds((prev) => new Set(prev).add(target.id))
+        }
+        setSyncNotice(`Unsubscribe approved (${plan.tierLabel} · ${plan.targetDomain}).`)
+      }
+      mail.reload()
+    } catch (err) {
+      if (mountedRef.current) {
+        setSyncError(err instanceof Error && err.message ? err.message : 'Could not execute Unsubscribe.')
+      }
+    }
+  }, [mail, sendAsAddresses, sendAsIdentities])
+
+  // R3-12 & R3-15: Direct Snooze calling POST /api/v1/mail/:id/snooze immediately with 5s Undo (unsnoozeMail).
+  const handleQuickSnooze = useCallback(async (
+    target: RecordView,
+    snoozedUntilIso: string,
+    snoozeNote?: string,
+  ) => {
+    const isPhi = isMailPatientClassified(target, patientOverrides)
+    const safe = resolveSafeDisplay(target, isPhi, ownerDecryptedViews[target.id])
+    const title = safe.title
+    setSyncError(null)
+    try {
+      await snoozeMail(target.id, snoozedUntilIso, snoozeNote)
+      if (!mountedRef.current) return
+      window.dispatchEvent(new CustomEvent('nambox:snoozed-updated'))
+      scheduleUndoableAction(
+        [target.id],
+        `Snoozed "${title}" until ${formatLocalTime(snoozedUntilIso)}`,
+        async () => {
+          cache.invalidate('shell:snoozed-count')
+          cache.invalidate('shell:bootstrap')
+          await Promise.resolve(mail.reload())
+          if (mountedRef.current) {
+            setHiddenMailIds((prev) => {
+              if (!prev.has(target.id)) return prev
+              const next = new Set(prev)
+              next.delete(target.id)
+              return next
+            })
+          }
+        },
+        {
+          onUndo: async () => {
+            await unsnoozeMail(target.id)
+            window.dispatchEvent(new CustomEvent('nambox:snoozed-updated'))
+            if (mountedRef.current) {
+              setSyncNotice(`Unsnoozed "${title}" — returned to Inbox.`)
+            }
+            mail.reload()
+          },
+        },
+      )
+    } catch (err) {
+      if (mountedRef.current) {
+        setSyncError(err instanceof Error && err.message ? err.message : 'Could not snooze mail.')
+      }
+    }
+  }, [cache, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
 
   // Full 1->5 commit pipeline with retryStep support for targeted retry (CR #53, Qodo #19, CR re-review #5–#8).
   const runCommitPipeline = useCallback(async (
@@ -2258,6 +2421,7 @@ export function Inbox({
   // Keyboard triage (V2-08): J / K / Enter / E / # / Cmd+Enter (! disabled until mail.spam exists — CR #37)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (triageTab === 'bulk_cleanup') return
       if (isEditableTarget(e.target)) return
       if (document.querySelector('[role="dialog"]')) return
       if (shown.length === 0) return
@@ -2291,7 +2455,7 @@ export function Inbox({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [current, handleIgnoreAndBin, handleQuickArchive, readOnlyTab, selected, shown])
+  }, [current, handleIgnoreAndBin, handleQuickArchive, readOnlyTab, selected, shown, triageTab])
 
   // Drag-resizable splitter handler with mouse + pointer + keyboard support & localStorage persistence (R12, V2-02)
   const adjustPanelWidth = useCallback((delta: number) => {
@@ -2932,6 +3096,7 @@ export function Inbox({
                   { key: 'needs_you', run: () => { setTriageTab('needs_you'); if (activeTab !== 'primary') switchMailTab('primary') } },
                   { key: 'ready', run: () => { setTriageTab('ready'); if (activeTab !== 'primary') switchMailTab('primary') } },
                   { key: 'promotions', run: () => { setTriageTab('promotions'); switchMailTab('promotions') } },
+                  { key: 'bulk_cleanup', run: () => { setTriageTab('bulk_cleanup'); if (activeTab !== 'primary') switchMailTab('primary') } },
                   { key: 'bin', run: () => switchMailTab('bin') },
                   { key: 'spam', run: () => switchMailTab('spam') },
                 ]
@@ -3000,6 +3165,21 @@ export function Inbox({
                 }}
               >
                 <span>Promotions / Updates</span>
+              </button>
+              <button
+                id="nambox-mail-tab-bulk-cleanup"
+                type="button"
+                role="tab"
+                aria-controls="nambox-inbox-tabpanel"
+                aria-selected={!readOnlyTab && triageTab === 'bulk_cleanup'}
+                className={`${css.underlineTab} ${!readOnlyTab && triageTab === 'bulk_cleanup' ? css.underlineTabActive : ''}`}
+                data-testid="inbox-tab-bulk-cleanup"
+                onClick={() => {
+                  setTriageTab('bulk_cleanup')
+                  if (activeTab !== 'primary') switchMailTab('primary')
+                }}
+              >
+                <span>Bulk Clean-up</span>
               </button>
 
               <span className={css.tabSpacer} />
@@ -3100,65 +3280,105 @@ export function Inbox({
             ) : null}
           </div>
 
-          {/* Batch bar: visible count only (CR #41), Archive & Bin (30d) only — ZERO batched Delete forever */}
-          {visibleCheckedMails.length > 0 && !readOnlyTab ? (
-            <div className={css.batchBar} data-testid="inbox-batch-bar">
-              <span><strong>{visibleCheckedMails.length}</strong> selected</span>
-              <div className={css.batchActions}>
-                <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchArchive}>
-                  Archive selected
-                </button>
-                <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchBin}>
-                  Bin selected (30d)
-                </button>
-                <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={() => setCheckedIds(new Set())}>
-                  Clear
-                </button>
-              </div>
-            </div>
-          ) : null}
+          {!readOnlyTab && triageTab === 'bulk_cleanup' ? (
+            <BulkCleanupTab
+              onRescuePersist={async (item) => {
+                const rec = await api.getRecord(item.id)
+                let existingAi: Record<string, unknown> = {}
+                const rawAi = rec.current.fields.ai_suggestion
+                if (typeof rawAi === 'string' && rawAi.trim().startsWith('{')) {
+                  try {
+                    const parsed: unknown = JSON.parse(rawAi)
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                      existingAi = parsed as Record<string, unknown>
+                    }
+                  } catch {
+                    existingAi = {}
+                  }
+                } else if (rawAi && typeof rawAi === 'object' && !Array.isArray(rawAi)) {
+                  existingAi = rawAi as Record<string, unknown>
+                }
+                submitNonceRef.current += 1
+                const key = boundedKey('r3-bulk-keep', [rec.id, rec.current.content_hash], submitNonceRef.current)
+                await api.editRecord(
+                  rec.id,
+                  rec.current.id,
+                  rec.current.content_hash,
+                  {
+                    set: {
+                      disposition: 'keep',
+                      ai_suggestion: JSON.stringify({ ...existingAi, disposition: 'keep' }),
+                    },
+                  },
+                  key,
+                )
+              }}
+              onMutated={() => {
+                cache.invalidate('shell:bootstrap')
+                mail.reload()
+              }}
+            />
+          ) : (
+            <>
+              {/* Batch bar: visible count only (CR #41), Archive & Bin (30d) only — ZERO batched Delete forever */}
+              {visibleCheckedMails.length > 0 && !readOnlyTab ? (
+                <div className={css.batchBar} data-testid="inbox-batch-bar">
+                  <span><strong>{visibleCheckedMails.length}</strong> selected</span>
+                  <div className={css.batchActions}>
+                    <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchArchive}>
+                      Archive selected
+                    </button>
+                    <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={handleBatchBin}>
+                      Bin selected (30d)
+                    </button>
+                    <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={() => setCheckedIds(new Set())}>
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
-          {mail.refreshError && mail.status === 'ready' ? (
-            <div
-              role="status"
-              className={css.batchBar}
-              data-testid="inbox-refresh-error-banner"
-              style={{ background: '#FEF3C7', borderColor: '#F59E0B', color: '#78350F' }}
-            >
-              <span>Could not refresh mail — showing last loaded messages.</span>
-              <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
-                Retry
-              </button>
-            </div>
-          ) : null}
+              {mail.refreshError && mail.status === 'ready' ? (
+                <div
+                  role="status"
+                  className={css.batchBar}
+                  data-testid="inbox-refresh-error-banner"
+                  style={{ background: '#FEF3C7', borderColor: '#F59E0B', color: '#78350F' }}
+                >
+                  <span>Could not refresh mail — showing last loaded messages.</span>
+                  <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
+                    Retry
+                  </button>
+                </div>
+              ) : null}
 
-          {mail.status === 'error' ? (
-            <div role="alert" className={css.error} data-testid="inbox-cold-error">
-              <span>The mail could not load.</span>{' '}
-              <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
-                Retry
-              </button>
-            </div>
-          ) : null}
-          {mail.status === 'ready' && shown.length === 0 ? (
-            <p className={css.note}>
-              {triageTab === 'ready'
-                ? 'No proposals ready to approve yet.'
-                : priorityFilter !== 'all'
-                  ? `No ${priorityFilter} priority mail.`
-                  : view !== null
-                    ? `No mail in ${labelOf(view)}.`
-                    : activeLabel
-                      ? `No mail labeled ${activeLabel}.`
-                      : activeNbLabelDisplay
-                        ? `No mail with NB label ${activeNbLabelDisplay}.`
-                        : activeTab !== 'primary'
-                          ? `No mail in ${activeTab}.`
-                          : 'No mail yet.'}
-            </p>
-          ) : null}
+              {mail.status === 'error' ? (
+                <div role="alert" className={css.error} data-testid="inbox-cold-error">
+                  <span>The mail could not load.</span>{' '}
+                  <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
+                    Retry
+                  </button>
+                </div>
+              ) : null}
+              {mail.status === 'ready' && shown.length === 0 ? (
+                <p className={css.note}>
+                  {triageTab === 'ready'
+                    ? 'No proposals ready to approve yet.'
+                    : priorityFilter !== 'all'
+                      ? `No ${priorityFilter} priority mail.`
+                      : view !== null
+                        ? `No mail in ${labelOf(view)}.`
+                        : activeLabel
+                          ? `No mail labeled ${activeLabel}.`
+                          : activeNbLabelDisplay
+                            ? `No mail with NB label ${activeNbLabelDisplay}.`
+                            : activeTab !== 'primary'
+                              ? `No mail in ${activeTab}.`
+                              : 'No mail yet.'}
+                </p>
+              ) : null}
 
-          <div className={css.listScrollArea}>
+              <div className={css.listScrollArea}>
             <ul className={css.list} aria-label="Mail">
               {pageItems.map((m) => {
                 const isCapture = isCaptureRecord(m)
@@ -3352,10 +3572,12 @@ export function Inbox({
               </div>
             </nav>
           ) : null}
+            </>
+          )}
         </div>
 
         {/* Drag-resizable collapsible right panel (V2-02) — stays mounted when collapsed to preserve draft */}
-        {current && !isCompactViewport ? (
+        {triageTab !== 'bulk_cleanup' && current && !isCompactViewport ? (
           <>
             {panelCollapsed ? (
               <div className={css.panelCollapsedCol}>
@@ -3414,6 +3636,10 @@ export function Inbox({
                 onTogglePatient={(next) => handleTogglePatient(current, next)}
                 onCollapse={() => setPersistedPanelCollapsed(true)}
                 onIgnoreAndBin={handleIgnoreAndBin}
+                onQuickSpam={handleQuickSpam}
+                onQuickUnread={handleQuickUnread}
+                onQuickUnsubscribe={handleQuickUnsubscribe}
+                onQuickSnooze={handleQuickSnooze}
                 onCommit={handleCommitPipeline}
                 onApplySimilar={handleApplySimilar}
                 onDeleteForever={handleDeleteForever}
@@ -3432,7 +3658,7 @@ export function Inbox({
               />
             </div>
           </>
-        ) : !isCompactViewport && shown.length ? (
+        ) : triageTab !== 'bulk_cleanup' && !isCompactViewport && shown.length ? (
           <div className={css.emptyPanelCol}>
             <div className={css.emptyPanelInner}>
               <Icon name="inbox" size={24} />
@@ -3499,6 +3725,10 @@ export function Inbox({
                 onCollapse={closeMobileDrawer}
                 hideCollapseButton
                 onIgnoreAndBin={handleIgnoreAndBin}
+                onQuickSpam={handleQuickSpam}
+                onQuickUnread={handleQuickUnread}
+                onQuickUnsubscribe={handleQuickUnsubscribe}
+                onQuickSnooze={handleQuickSnooze}
                 onCommit={handleCommitPipeline}
                 onApplySimilar={handleApplySimilar}
                 onDeleteForever={handleDeleteForever}
@@ -3600,6 +3830,10 @@ function MailPanel({
   onCollapse,
   hideCollapseButton = false,
   onIgnoreAndBin,
+  onQuickSpam,
+  onQuickUnread,
+  onQuickUnsubscribe,
+  onQuickSnooze,
   onCommit,
   onApplySimilar,
   onDeleteForever,
@@ -3632,6 +3866,10 @@ function MailPanel({
   onCollapse: () => void
   hideCollapseButton?: boolean
   onIgnoreAndBin: (m: RecordView) => void | Promise<void>
+  onQuickSpam?: (m: RecordView) => void | Promise<void>
+  onQuickUnread?: (m: RecordView) => void | Promise<void>
+  onQuickUnsubscribe?: (m: RecordView, plan: UnsubscribePlanInfo) => void | Promise<void>
+  onQuickSnooze?: (m: RecordView, snoozedUntilIso: string, snoozeNote?: string) => void | Promise<void>
   onCommit: (m: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) => void | Promise<void>
   onApplySimilar: (refs: SimilarMailRef[], draft: ProposalDraftState) => void | Promise<void>
   onDeleteForever: (m: RecordView) => void | Promise<void>
@@ -3722,6 +3960,10 @@ function MailPanel({
         masked={masked || safe.masked}
         onTogglePatient={onTogglePatient}
         onIgnoreAndBin={onIgnoreAndBin}
+        {...(onQuickSpam ? { onQuickSpam } : {})}
+        {...(onQuickUnread ? { onQuickUnread } : {})}
+        {...(onQuickUnsubscribe ? { onQuickUnsubscribe } : {})}
+        {...(onQuickSnooze ? { onQuickSnooze } : {})}
         onCommit={onCommit}
         onApplySimilar={onApplySimilar}
         onDeleteForever={onDeleteForever}

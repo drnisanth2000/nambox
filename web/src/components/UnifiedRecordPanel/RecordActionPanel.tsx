@@ -5,7 +5,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FacetOption, RecordView } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { labelsOfMailRecord } from '../../api/mailV2'
-import { fetchVerifiedSendAs } from '../../api/workflows'
+import { fetchVerifiedSendAs, type VerifiedSendAsIdentity } from '../../api/workflows'
+import { proposeAndApproveAction, snoozeMail, unsnoozeMail, type UnsubscribePlanInfo } from '../../api/wave3'
 import { useApi } from '../../app/ApiContext'
 import { useApiData } from '../../app/useApiData'
 import {
@@ -62,17 +63,49 @@ export function RecordActionPanel({
   const [failedStep, setFailedStep] = useState<PartialFailureStep | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [sendAsIdentities, setSendAsIdentities] = useState<VerifiedSendAsIdentity[]>([])
+  const [snoozeUndo, setSnoozeUndo] = useState<{ mailId: string; timerId: number } | null>(null)
+  const [undoingSnooze, setUndoingSnooze] = useState(false)
 
   const drawerRef = useRef<HTMLDivElement | null>(null)
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const submitNonceRef = useRef(0)
   const busyRef = useRef(false)
   const mountedRef = useRef(true)
+  const selectionGenRef = useRef(0)
+  const snoozeUndoRef = useRef<{ mailId: string; timerId: number } | null>(null)
+
+  const clearSnoozeUndo = useCallback(() => {
+    if (snoozeUndoRef.current) {
+      window.clearTimeout(snoozeUndoRef.current.timerId)
+      snoozeUndoRef.current = null
+    }
+    setSnoozeUndo(null)
+  }, [])
 
   const open = Boolean(record || loading || loadError)
 
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
   const rulesData = useApiData((a) => a.listRules(), [], { cacheKey: 'panel:rules' })
+
+  const sendAsAddresses = useMemo(
+    () => sendAsIdentities.map((i) => i.address).filter(Boolean),
+    [sendAsIdentities],
+  )
+
+  useEffect(() => {
+    let active = true
+    void fetchVerifiedSendAs()
+      .then((list) => {
+        if (active && mountedRef.current) setSendAsIdentities(list)
+      })
+      .catch(() => {
+        // Stand-in / offline harnesses without /workflows/send-as
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   const tagOptions: FacetOption[] = useMemo(() => {
     if (tagOptionsProp && tagOptionsProp.length > 0) return [...tagOptionsProp]
@@ -84,22 +117,32 @@ export function RecordActionPanel({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      selectionGenRef.current += 1
+      if (snoozeUndoRef.current) {
+        window.clearTimeout(snoozeUndoRef.current.timerId)
+        snoozeUndoRef.current = null
+      }
     }
   }, [])
 
   // Reset per-record status/errors when switching records
   useEffect(() => {
+    selectionGenRef.current += 1
     setFailedStep(null)
     setNotice(null)
     setError(null)
-  }, [record?.id])
+    clearSnoozeUndo()
+  }, [clearSnoozeUndo, record?.id])
 
   // Clear state and close immediately on session end or record erasure
   useEffect(() => {
     const clear = () => {
+      selectionGenRef.current += 1
       setFailedStep(null)
       setNotice(null)
       setError(null)
+      setSendAsIdentities([])
+      clearSnoozeUndo()
       onClose()
     }
     window.addEventListener('nambox:unauthorized', clear)
@@ -110,7 +153,7 @@ export function RecordActionPanel({
       window.removeEventListener('nambox:logout', clear)
       window.removeEventListener('nambox:record-erased', clear)
     }
-  }, [onClose])
+  }, [clearSnoozeUndo, onClose])
 
   // Track responsive viewport breakpoint (<= 1023px = mobile bottom-sheet drawer)
   useEffect(() => {
@@ -901,20 +944,114 @@ export function RecordActionPanel({
             </div>
           ) : null}
           {notice ? (
-            <div role="status" className={css.statusBanner} data-testid="unified-panel-status">
-              {notice}
+            <div role="status" className={css.statusBanner} data-testid="unified-panel-status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span>{notice}</span>
+              {snoozeUndo ? (
+                <button
+                  type="button"
+                  className={css.closeBtn}
+                  disabled={undoingSnooze}
+                  data-testid="unified-panel-snooze-undo"
+                  onClick={async () => {
+                    const activeUndo = snoozeUndoRef.current
+                    if (!activeUndo || undoingSnooze) return
+                    const gen = selectionGenRef.current
+                    setUndoingSnooze(true)
+                    try {
+                      await unsnoozeMail(activeUndo.mailId)
+                      window.dispatchEvent(new CustomEvent('nambox:snoozed-updated'))
+                      await onMutated?.()
+                      if (mountedRef.current && selectionGenRef.current === gen) {
+                        clearSnoozeUndo()
+                        setNotice('Unsnoozed — returned to Inbox.')
+                      }
+                    } catch (err) {
+                      if (mountedRef.current && selectionGenRef.current === gen) {
+                        setError(err instanceof Error && err.message ? err.message : 'Could not undo snooze.')
+                      }
+                    } finally {
+                      if (mountedRef.current) setUndoingSnooze(false)
+                    }
+                  }}
+                >
+                  {undoingSnooze ? 'Undoing…' : 'Undo'}
+                </button>
+              ) : null}
             </div>
           ) : null}
 
           <ProposalCommandCenter
             mail={record}
             tagOptions={tagOptions}
+            sendAsAddresses={sendAsAddresses}
             engineProposals={engineProposals}
             isPatientClassified={safe.isPhi}
             masked={safe.masked}
             failedStep={failedStep}
             onRetryFailedStep={handleRetryFailedStep}
             onIgnoreAndBin={handleIgnoreAndBin}
+            {...(record.kind === 'mail'
+              ? {
+                  onQuickUnsubscribe: async (target: RecordView, plan: UnsubscribePlanInfo) => {
+                    const gen = selectionGenRef.current
+                    setError(null)
+                    setNotice(null)
+                    clearSnoozeUndo()
+                    submitNonceRef.current += 1
+                    const key = boundedKey('urp-unsub', [target.id, plan.targetDomain], submitNonceRef.current)
+                    const mailWorkspaces = workspacesOfRecord(target).map((w) => w.toLowerCase())
+                    const matchedIdentity = sendAsIdentities.find(
+                      (i) => i.workspace && mailWorkspaces.includes(i.workspace.toLowerCase()),
+                    )
+                    const verifiedFromAddress = matchedIdentity?.address ?? sendAsAddresses[0] ?? undefined
+                    try {
+                      await proposeAndApproveAction({
+                        actionType: 'mail.unsubscribe',
+                        params: {
+                          mail_id: target.id,
+                          target_domain: plan.targetDomain,
+                          create_mute_rule: true,
+                          ...(verifiedFromAddress ? { from_address: verifiedFromAddress } : {}),
+                        },
+                        rationale: `Owner confirmed Unsubscribe (${plan.tierLabel}) for ${plan.targetDomain}.`,
+                        aboutRecordId: target.id,
+                        idempotencyKey: key,
+                      })
+                      await onMutated?.()
+                      if (!mountedRef.current || selectionGenRef.current !== gen) return
+                      setNotice(`Unsubscribe approved (${plan.tierLabel} · ${plan.targetDomain}).`)
+                    } catch (err) {
+                      if (!mountedRef.current || selectionGenRef.current !== gen) return
+                      setError(err instanceof Error && err.message ? err.message : 'Could not execute Unsubscribe.')
+                    }
+                  },
+                  onQuickSnooze: async (target: RecordView, snoozedUntilIso: string, snoozeNote?: string) => {
+                    const gen = selectionGenRef.current
+                    setError(null)
+                    setNotice(null)
+                    clearSnoozeUndo()
+                    try {
+                      await snoozeMail(target.id, snoozedUntilIso, snoozeNote)
+                      window.dispatchEvent(new CustomEvent('nambox:snoozed-updated'))
+                      await onMutated?.()
+                      if (!mountedRef.current || selectionGenRef.current !== gen) return
+                      const timerId = window.setTimeout(() => {
+                        if (snoozeUndoRef.current?.mailId === target.id) {
+                          snoozeUndoRef.current = null
+                          if (mountedRef.current) setSnoozeUndo(null)
+                        }
+                      }, 5000)
+                      const nextUndo = { mailId: target.id, timerId }
+                      snoozeUndoRef.current = nextUndo
+                      setSnoozeUndo(nextUndo)
+                      setNotice(`Snoozed until ${formatLocalTime(snoozedUntilIso)}.`)
+                    } catch (err) {
+                      if (!mountedRef.current || selectionGenRef.current !== gen) return
+                      setError(err instanceof Error && err.message ? err.message : 'Could not snooze mail.')
+                    }
+                  },
+                }
+              : {})}
             onCommit={(m, d) => runCommit(m, d)}
             onDeleteForever={handleDeleteForever}
           />

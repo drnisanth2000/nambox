@@ -16,6 +16,7 @@ import {
 interface StoredMail {
   uid: number;
   gmailId: string;
+  threadId?: string;
   raw: Buffer;
   seen: boolean;
   starred: boolean;
@@ -84,11 +85,23 @@ export class PretendMailbox implements MailClient, GmailWriter, MailSender {
     for (const wake of waiting) wake();
   }
 
-  deliver(folder: string, raw: string | Buffer, opts: { seen?: boolean; receivedAt?: Date; labels?: string[] } = {}): number {
+  deliver(
+    folder: string,
+    raw: string | Buffer,
+    opts: { seen?: boolean; receivedAt?: Date; labels?: string[]; threadId?: string } = {},
+  ): number {
     const f = this.folder(folder);
     const uid = f.nextUid++;
-    f.mails.push({ uid, gmailId: String(this.nextGmailId++), raw: Buffer.from(raw), seen: opts.seen ?? false,
-      starred: false, labels: new Set(opts.labels ?? []), receivedAt: opts.receivedAt ?? this.clock() });
+    f.mails.push({
+      uid,
+      gmailId: String(this.nextGmailId++),
+      ...(opts.threadId ? { threadId: opts.threadId } : {}),
+      raw: Buffer.from(raw),
+      seen: opts.seen ?? false,
+      starred: false,
+      labels: new Set(opts.labels ?? []),
+      receivedAt: opts.receivedAt ?? this.clock(),
+    });
     this.changed();
     return uid;
   }
@@ -167,6 +180,7 @@ export class PretendMailbox implements MailClient, GmailWriter, MailSender {
       return {
         uid: m.uid,
         gmailId: m.gmailId,
+        ...(m.threadId ? { threadId: m.threadId } : {}),
         read: m.seen,
         starred: m.starred,
         labels: ownLabels(m.labels),

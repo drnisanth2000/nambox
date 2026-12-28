@@ -8,7 +8,7 @@ export type IconName =
   | 'close' | 'menu' | 'audit' | 'device'
   | 'paperclip' | 'lock' | 'file' | 'mail' | 'clock' | 'calendar' | 'alert' | 'sparkle'
   | 'eye' | 'eyeOff' | 'download' | 'share' | 'printer' | 'edit' | 'check'
-  | 'chevronRight' | 'chevronLeft';
+  | 'chevronRight' | 'chevronLeft' | 'unsubscribe';
 
 const PATHS: Record<IconName, ReactNode> = {
   collapse: (
@@ -281,6 +281,12 @@ const PATHS: Record<IconName, ReactNode> = {
   chevronLeft: (
     <>
       <path d="m15 6-6 6 6 6" />
+    </>
+  ),
+  unsubscribe: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="m6.5 6.5 11 11" />
     </>
   ),
 }

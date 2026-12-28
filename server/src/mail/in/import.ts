@@ -190,29 +190,55 @@ export class MailImporter {
           uid?: number;
           uid_validity?: string;
           gmail_id?: string | null;
+          thread_id?: string | null;
           category?: GmailCategory;
           folder_kind?: GmailFolderKind;
         } | undefined;
         const folderKind = classifyFolderKind(at.folder);
         const category = resolveGmailCategory(fetched.category, mail);
-        // Only relocate when the same Gmail message moved (matching gmail_id) and is ordinary;
+        const incomingThreadId = typeof fetched.threadId === 'string' && fetched.threadId.trim()
+          ? fetched.threadId.trim()
+          : (prev?.thread_id ?? null);
+        // Only relocate/backfill when the same Gmail message moved or is re-fetched (matching gmail_id) and is ordinary;
         // a different Gmail message reusing a Message-ID must never overwrite the stored location.
         const sameGmailMessage = Boolean(
           prev?.gmail_id && fetched.gmailId && prev.gmail_id === fetched.gmailId,
         );
         const storedHeld = typeof existing.fields.held === 'string';
+        const locationChanged = Boolean(
+          prev
+          && (
+            prev.folder !== at.folder
+            || prev.uid !== at.uid
+            || prev.uid_validity !== at.uid_validity
+            || prev.folder_kind !== folderKind
+            || (fetched.category && prev.category !== category)
+          ),
+        );
+        const backfillPatch: Record<string, Json> = {};
+        if (incomingThreadId && !existing.fields.thread_id) backfillPatch.thread_id = incomingThreadId;
+        if (mail.authSpf && !existing.fields.auth_spf) backfillPatch.auth_spf = mail.authSpf;
+        if (mail.authDkim && !existing.fields.auth_dkim) backfillPatch.auth_dkim = mail.authDkim;
+        if (mail.authDmarc && !existing.fields.auth_dmarc) backfillPatch.auth_dmarc = mail.authDmarc;
+        if (mail.listUnsubscribeUrl && !existing.fields.list_unsubscribe_url) {
+          backfillPatch.list_unsubscribe_url = mail.listUnsubscribeUrl;
+        }
+        if (mail.listUnsubscribeMailto && !existing.fields.list_unsubscribe_mailto) {
+          backfillPatch.list_unsubscribe_mailto = mail.listUnsubscribeMailto;
+        }
+        if (mail.listUnsubscribeOneClick && existing.fields.list_unsubscribe_one_click !== true) {
+          backfillPatch.list_unsubscribe_one_click = true;
+        }
+        if (mail.listId && !existing.fields.list_id) backfillPatch.list_id = mail.listId;
+        const threadMissingInGmailRef = Boolean(incomingThreadId && !prev?.thread_id);
+        const hasBackfill = Object.keys(backfillPatch).length > 0 || threadMissingInGmailRef;
+
         if (
           !held
           && !storedHeld
           && !existing.isEncryptedPhi
           && sameGmailMessage
-          && (
-            prev!.folder !== at.folder
-            || prev!.uid !== at.uid
-            || prev!.uid_validity !== at.uid_validity
-            || prev!.folder_kind !== folderKind
-            || (fetched.category && prev!.category !== category)
-          )
+          && (locationChanged || hasBackfill)
         ) {
           await changeRecord(tx, this.o.tenantId, {
             recordId: existing.recordId,
@@ -220,9 +246,11 @@ export class MailImporter {
             content: {
               fields: {
                 ...existing.fields,
+                ...backfillPatch,
                 gmail: gmail(mail, at, fetched.gmailId, {
                   folderKind,
                   category: fetched.category ? category : (prev?.category ?? category),
+                  threadId: incomingThreadId,
                 }),
               },
               body: existing.body,
@@ -231,7 +259,7 @@ export class MailImporter {
             },
             actor: IMPORTER,
             source: 'import',
-            action: 'mail.relocate',
+            action: locationChanged ? 'mail.relocate' : 'mail.backfill_metadata',
           });
         }
         return { kind: 'alreadyHad' as const, recordId: null };
@@ -243,6 +271,13 @@ export class MailImporter {
         source: 'import',
         action: 'mail.import',
       });
+      // R3-15: Auto-unsnooze any snoozed mail in the same Gmail thread when a new reply arrives.
+      const incomingThreadId = typeof fetched.threadId === 'string' && fetched.threadId.trim()
+        ? fetched.threadId.trim()
+        : null;
+      if (incomingThreadId) {
+        await this.autoUnsnoozeThread(tx, incomingThreadId, created.recordId);
+      }
       return held
         ? { kind: 'held' as const, recordId: null }
         : { kind: 'imported' as const, recordId: created.recordId };
@@ -354,6 +389,45 @@ export class MailImporter {
       return row?.last ?? null;
     });
   }
+  private async autoUnsnoozeThread(tx: TransactionSql, threadId: string, incomingRecordId: string): Promise<void> {
+    const snoozedRows = await tx<{
+      record_id: string;
+      version_id: string;
+      fields: Record<string, Json>;
+      body: string;
+      attachments: Attachment[];
+      trashed: boolean;
+    }[]>`
+      SELECT r.id AS record_id, v.id AS version_id, v.fields, v.body, v.attachments, v.trashed
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+       WHERE r.kind = 'mail'
+         AND r.id <> ${incomingRecordId}::uuid
+         AND r.deleted_at IS NULL
+         AND NOT v.trashed
+         AND v.fields_enc IS NULL
+         AND v.body_enc IS NULL
+         AND coalesce(v.fields->>'inbox_state', 'triage') = 'snoozed'
+         AND (v.fields->>'thread_id' = ${threadId} OR v.fields->'gmail'->>'thread_id' = ${threadId})`;
+    for (const row of snoozedRows) {
+      const nextFields: Record<string, Json> = { ...row.fields, inbox_state: 'triage' };
+      delete nextFields.snoozed_until;
+      delete nextFields.snooze_note;
+      await changeRecord(tx, this.o.tenantId, {
+        recordId: row.record_id,
+        baseVersionId: row.version_id,
+        content: {
+          fields: nextFields,
+          body: row.body,
+          attachments: row.attachments,
+          trashed: row.trashed,
+        },
+        actor: IMPORTER,
+        source: 'import',
+        action: 'mail.auto_unsnooze',
+      });
+    }
+  }
 }
 
 type FetchedMailLike = Omit<ObservedMail, 'uid'> & { source: Buffer };
@@ -362,12 +436,14 @@ function gmail(
   mail: ParsedMail,
   at: Location,
   gmailId: string | null,
-  meta: { folderKind: GmailFolderKind; category?: GmailCategory },
+  meta: { folderKind: GmailFolderKind; category?: GmailCategory; threadId?: string | null },
 ): Json {
+  const threadId = typeof meta.threadId === 'string' && meta.threadId.trim() ? meta.threadId.trim() : null;
   return {
     message_key: mail.messageKey,
     message_id: mail.messageId,
     gmail_id: gmailId,
+    ...(threadId ? { thread_id: threadId } : {}),
     folder: at.folder,
     folder_kind: meta.folderKind,
     uid: at.uid,
@@ -379,6 +455,7 @@ function gmail(
 function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): VersionContent {
   const folderKind = classifyFolderKind(at.folder);
   const category = resolveGmailCategory(seen.category, mail);
+  const threadId = typeof seen.threadId === 'string' && seen.threadId.trim() ? seen.threadId.trim() : null;
   return {
     fields: {
       title: mail.subject || '(no subject)',
@@ -388,7 +465,15 @@ function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): Ver
       sent_at: mail.sentAt,
       attachments: mail.attachments.map((a) => ({ name: a.name, size: a.size, type: a.type })),
       workspace_tags: [],
-      gmail: gmail(mail, at, seen.gmailId, { folderKind, category }),
+      ...(mail.authSpf ? { auth_spf: mail.authSpf } : {}),
+      ...(mail.authDkim ? { auth_dkim: mail.authDkim } : {}),
+      ...(mail.authDmarc ? { auth_dmarc: mail.authDmarc } : {}),
+      ...(mail.listUnsubscribeUrl ? { list_unsubscribe_url: mail.listUnsubscribeUrl } : {}),
+      ...(mail.listUnsubscribeMailto ? { list_unsubscribe_mailto: mail.listUnsubscribeMailto } : {}),
+      ...(mail.listUnsubscribeOneClick ? { list_unsubscribe_one_click: true } : {}),
+      ...(mail.listId ? { list_id: mail.listId } : {}),
+      ...(threadId ? { thread_id: threadId } : {}),
+      gmail: gmail(mail, at, seen.gmailId, { folderKind, category, threadId }),
       gmail_state: stateOf(seen, 'in_folder', false) as unknown as Json,
     },
     body: mail.text,
@@ -400,11 +485,12 @@ function mailContent(mail: ParsedMail, at: Location, seen: FetchedMailLike): Ver
 
 function heldContent(mail: ParsedMail, at: Location, seen: FetchedMailLike, verdict: GateVerdict): VersionContent {
   const folderKind = classifyFolderKind(at.folder);
+  const threadId = typeof seen.threadId === 'string' && seen.threadId.trim() ? seen.threadId.trim() : null;
   return {
     fields: {
       title: 'Held: possible patient mail',
       held: verdict === 'patient' ? 'patient' : 'unsure',
-      gmail: gmail(mail, at, seen.gmailId, { folderKind }),
+      gmail: gmail(mail, at, seen.gmailId, { folderKind, threadId }),
       gmail_state: stateOf(seen, 'in_folder', true) as unknown as Json,
     },
     body: '',

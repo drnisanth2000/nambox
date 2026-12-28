@@ -16,6 +16,7 @@ import {
   StructuralClassifier,
 } from '../../ml/index.js';
 import type { RulesEvaluator } from '../../router/smartRouter.js';
+import { buildRuleMailInput } from '../../rules/matcher.js';
 import {
   matchRecipientProfile,
   type MatchedRecipientProfile,
@@ -1259,6 +1260,15 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         for (const r of queried.rows) {
           if (r.current.trashed) continue;
           if (isPhiOrProtectedRecord(r)) continue;
+          const inboxState = r.current.fields.inbox_state;
+          if (inboxState === 'triaged' || inboxState === 'archived' || inboxState === 'done') continue;
+          if (
+            inboxState === 'snoozed'
+            && typeof r.current.fields.snoozed_until === 'string'
+            && Date.parse(r.current.fields.snoozed_until) > Date.now()
+          ) {
+            continue;
+          }
           const disp = r.current.fields.disposition;
           if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
           if (isAlreadyScoredExternally(r.current.fields)) continue;
@@ -1329,12 +1339,9 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     let rulesDisposition: 'keep' | 'archive' | 'bin' = local.disposition;
     if (deps.rules) {
       try {
-        const evalRes = await deps.rules.evaluateMail({
-          mail_id: rec.id,
-          sender: mail.sender,
-          subject: mail.title,
-          ...(mail.to && typeof mail.to === 'string' ? { recipient: mail.to } : {}),
-        });
+        const evalRes = await deps.rules.evaluateMail(
+          buildRuleMailInput(rec, { recipientProfile: matchedProfile?.profile.id ?? null }),
+        );
         if (evalRes.choice.tags.length > 0 || evalRes.choice.action !== null) {
           rulesMatched = true;
           if (evalRes.choice.tags.length > 0) rulesWorkspace = evalRes.choice.tags[0]!;
@@ -1807,6 +1814,15 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             if (r.current.trashed) continue;
             if (isPhiOrProtectedRecord(r)) {
               skippedPhi += 1;
+              continue;
+            }
+            const inboxState = r.current.fields.inbox_state;
+            if (inboxState === 'triaged' || inboxState === 'archived' || inboxState === 'done') continue;
+            if (
+              inboxState === 'snoozed'
+              && typeof r.current.fields.snoozed_until === 'string'
+              && Date.parse(r.current.fields.snoozed_until) > Date.now()
+            ) {
               continue;
             }
             const disp = r.current.fields.disposition;

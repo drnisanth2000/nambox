@@ -39,6 +39,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'mail.trash': 'Move email to Trash',
   'mail.delete_forever': 'Delete email forever',
   'mail.unspam': 'Rescue email from Spam',
+  'mail.unsubscribe': 'Unsubscribe from sender',
   'mail.trash_batch': 'Move batch to Trash',
   'mail.untrash_batch': 'Restore batch from Trash',
   'pdf.file': 'File PDF',
@@ -502,6 +503,21 @@ export function ActionParams({
           value: `SPF: ${spf || 'none'} · DKIM: ${dkim || 'none'} · DMARC: ${dmarc || 'none'}`,
         })
       }
+      break
+    }
+    case 'mail.unsubscribe': {
+      const targetId = str(p.mail_id) || action.about_record_id || ''
+      const targetDomain = str(p.target_domain).trim()
+      const fromAddress = str(p.from_address).trim()
+      rows.push({ label: 'Email', value: describeMail(targetId, mailById) })
+      if (targetDomain) rows.push({ label: 'Target domain', value: targetDomain })
+      if (fromAddress) rows.push({ label: 'From', value: fromAddress })
+      rows.push({
+        label: 'Mute rule',
+        value: p.create_mute_rule === true
+          ? 'Create local mute rule + move to Bin (30d)'
+          : 'No local mute rule',
+      })
       break
     }
     case 'mail.label_add':

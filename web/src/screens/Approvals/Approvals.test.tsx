@@ -124,6 +124,12 @@ describe('Approvals', () => {
       makeAction('a-del', 'mail.delete_forever', { mail_id: 'mail-1', after_action_id: 'a-pdf' }),
       makeAction('a-tbatch', 'mail.trash_batch', { mail_ids: ['mail-1', 'mail-2'] }),
       makeAction('a-unspam', 'mail.unspam', { mail_id: 'mail-1' }),
+      makeAction('a-unsub', 'mail.unsubscribe', {
+        mail_id: 'mail-1',
+        target_domain: 'promo.example',
+        from_address: 'me@example.test',
+        create_mute_rule: true,
+      }),
       makeAction('a-ubatch', 'mail.untrash_batch', { mail_ids: ['mail-1', 'mail-2'], undoes_action_id: 'a-tbatch' }),
       makeAction('a-pdf', 'pdf.file', { mail_id: 'mail-1', attachment_name: 'bill.pdf', attachment_hash: 'sha-pdf', folder: 'Finance/Invoices', naming: 'iso_date_content', file_name: '2026-11-30_bill.pdf', password_protected: false }),
       makeAction('a-clean', 'file.cleanup', { folder: 'Finance/Invoices', files: [{ path: 'Finance/Invoices/2023-04-01_old.pdf', filed_by_action_id: 'a-old' }] }),
@@ -161,6 +167,11 @@ describe('Approvals', () => {
       expect(card.textContent).toContain(ACTION_LABELS[action.action_type])
       expect(card.textContent).toContain(action.action_hash)
     }
+
+    const unsubCard = screen.getByTestId('action-card-a-unsub')
+    expect(unsubCard.textContent).toContain('promo.example')
+    expect(unsubCard.textContent).toContain('me@example.test')
+    expect(unsubCard.textContent).toContain('Create local mute rule')
 
     const zohoCard = screen.getByTestId('action-card-a-zoho')
     expect(zohoCard.textContent).toContain('Apex Diagnostics')

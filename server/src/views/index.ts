@@ -8,6 +8,9 @@ export {
   type ViewsServiceOptions,
 } from './service.js';
 export type {
+  BulkCleanupMailItem,
+  BulkCleanupSenderGroup,
+  BulkCleanupViewResponse,
   DealsKpi,
   LifeMapHistoryResponse,
   LifeMapItem,
@@ -20,5 +23,7 @@ export type {
   OutboxLinkedRecord,
   OutboxTab,
   OutboxViewResponse,
+  SnoozedMailItem,
+  SnoozedViewResponse,
   SubscriptionsKpi,
 } from './types.js';

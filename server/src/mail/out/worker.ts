@@ -5,7 +5,7 @@
 import type { Sql } from 'postgres';
 import type { ActionType } from '../../../../web/src/api/contract.js';
 import {
-  GMAIL_CHANGE_TYPES, MAIL_CLEANUP_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES,
+  GMAIL_CHANGE_TYPES, MAIL_CLEANUP_TYPES, MAIL_DRAFT_TYPES, MAIL_SEND_TYPES, MAIL_UNSUBSCRIBE_TYPES,
 } from '../../../../web/src/api/core/actions.js';
 import { withTenant } from '../../db/tenant.js';
 import { MailCleanupRunner, type CleanupRunReport } from './cleanup.js';
@@ -59,7 +59,12 @@ export class MailWorker {
   }
 
   private watchedTypes(): ActionType[] {
-    const types: ActionType[] = [...GMAIL_CHANGE_TYPES, ...MAIL_CLEANUP_TYPES, ...MAIL_DRAFT_TYPES];
+    const types: ActionType[] = [
+      ...GMAIL_CHANGE_TYPES,
+      ...MAIL_CLEANUP_TYPES,
+      ...MAIL_DRAFT_TYPES,
+      ...MAIL_UNSUBSCRIBE_TYPES,
+    ];
     if (this.o.sender) types.push(...MAIL_SEND_TYPES);
     return types;
   }

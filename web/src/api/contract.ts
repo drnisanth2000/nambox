@@ -36,7 +36,7 @@ export type LegacyActionType = 'browser.open' | 'email.send' | 'archive.copy' | 
 /** The nine Gmail actions of the first release (design §6), plus the batch, PDF and hand-off actions. */
 export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.archive'
   | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
-  | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam';
+  | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam' | 'mail.unsubscribe';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
   | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal';
 export type ActionType = LegacyActionType | FirstReleaseActionType;
@@ -78,6 +78,12 @@ export interface ActionParamsByType {
     auth_spf?: string;
     auth_dkim?: string;
     auth_dmarc?: string;
+  };
+  /** R3-13 DKIM-verified 3-tier unsubscribe (RFC 8058 One-Click POST, sanitized mailto:, or local composite mute + 30d bin). */
+  'mail.unsubscribe': MailRef & {
+    target_domain: string;
+    from_address?: string;
+    create_mute_rule?: boolean;
   };
   /** The hash covers exactly these mails, sorted; mail that arrives later is never swept in (226). */
   'mail.trash_batch': { mail_ids: string[] };
@@ -130,7 +136,15 @@ export interface Account { display_name: string; initials: string }
 
 /** A rule the owner set, or a learned rule the owner approved (design §4). */
 export interface Rule { id: string; name: string; source: 'owner' | 'learned'; enabled: boolean;
-  when: { sender?: string; recipient?: string; subject_has?: string };
+  when: {
+    sender?: string;
+    recipient?: string;
+    subject_has?: string;
+    subject_pattern?: string;
+    list_id?: string;
+    mail_category?: string;
+    has_attachment?: boolean;
+  };
   then: { add_tags: string[]; action?: Exclude<MailChoice['action'], null> };
   created_at: string }
 export type RuleInput = Pick<Rule, 'name' | 'when' | 'then'>;

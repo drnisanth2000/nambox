@@ -1209,6 +1209,28 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onError: deps.mailV2?.onError ?? deps.onError ?? (() => {}),
   });
 
+  api.post('/mail/:id/snooze', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.snoozeMail !== 'function') return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const id = c.req.param('id');
+    const updated = await rec.snoozeMail(id, {
+      snoozed_until: typeof body.snoozed_until === 'string' ? body.snoozed_until : '',
+      ...(body.snooze_note !== undefined ? { snooze_note: body.snooze_note as string } : {}),
+    });
+    eventBus.publish('records.changed', id, deps.tenantId);
+    return c.json(updated);
+  });
+
+  api.post('/mail/:id/unsnooze', async (c) => {
+    const rec = requireRecords() as ServerApi;
+    if (typeof rec.unsnoozeMail !== 'function') return notBuiltResponse(c);
+    const id = c.req.param('id');
+    const updated = await rec.unsnoozeMail(id);
+    eventBus.publish('records.changed', id, deps.tenantId);
+    return c.json(updated);
+  });
+
   mountFilingRoutes(api, {
     ...(deps.records ? { records: deps.records } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
@@ -1402,7 +1424,7 @@ const KNOWN_ACTION_TYPES = new Set<ActionType>([
   'browser.open', 'email.send', 'archive.copy', 'trash.move',
   'mail.reply', 'mail.new', 'mail.forward', 'mail.archive',
   'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
-  'mail.save_draft', 'mail.trash', 'mail.delete_forever',
+  'mail.save_draft', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe',
   'mail.trash_batch', 'mail.untrash_batch',
   'pdf.file', 'file.cleanup', 'agent.handoff',
 ]);

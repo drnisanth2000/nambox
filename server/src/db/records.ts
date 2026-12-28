@@ -114,6 +114,8 @@ export async function changeRecord(
     action: string;
     /** More for the version's audit event: an approved action's receipt and contract detail (B3). */
     audit?: { detail?: Json; receipt?: Json; reason?: string | null };
+    /** Preserves existing encrypted ciphertext columns (`fields_enc`, `body_enc`) and sensitivity on classified records. */
+    encrypted?: { fieldsEnc: unknown; bodyEnc: Buffer | null; sensitivity?: RecordSensitivity };
   },
 ): Promise<{ versionId: string; eventId: string }> {
   refusePhi(input.content);
@@ -137,6 +139,7 @@ export async function changeRecord(
         versionId, recordId: input.recordId, seq: base.seq + 1,
         parentVersionId: input.baseVersionId, hash, eventId,
         content: input.content, actor: input.actor, source: input.source,
+        ...(input.encrypted ? { encrypted: input.encrypted } : {}),
       });
       const swap = await sp`
         UPDATE records
@@ -173,26 +176,39 @@ async function insertVersion(
   v: {
     versionId: string; recordId: string; seq: number; parentVersionId: string | null;
     hash: string; eventId: string; content: VersionContent; actor: Actor; source: VersionSource;
+    encrypted?: { fieldsEnc: unknown; bodyEnc: Buffer | null; sensitivity?: RecordSensitivity };
   },
 ): Promise<void> {
   const meta = extractCanonicalMetadata(v.content);
+  const sensitivity = v.encrypted?.sensitivity ?? meta.sensitivity;
+  const isClassified = sensitivity === 'phi' || sensitivity === 'vault' || (v.encrypted?.fieldsEnc !== undefined && v.encrypted.fieldsEnc !== null);
+  const fieldsEncJson = v.encrypted && v.encrypted.fieldsEnc !== undefined && v.encrypted.fieldsEnc !== null
+    ? JSON.stringify(v.encrypted.fieldsEnc)
+    : null;
+  const bodyEnc = v.encrypted?.bodyEnc ?? null;
   await tx`
     INSERT INTO record_versions
-      (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at, fields,
-       body, attachments, content_hash, created_by, source, audit_event_id,
+      (id, record_id, tenant_id, seq, parent_version_id, trashed, trashed_at, fields, fields_enc,
+       body, body_enc, attachments, content_hash, created_by, source, audit_event_id,
        occurred_at, source_date, record_kind, source_channel, retention_mode,
        media_types, workspaces, department, people, tags, participants,
        waiting_on, due_at, completed_at, sensitivity)
     VALUES
       (${v.versionId}, ${v.recordId}, ${tenantId}, ${v.seq}, ${v.parentVersionId},
        ${v.content.trashed}, ${v.content.trashed ? tx`now()` : null},
-       ${JSON.stringify(v.content.fields)}::text::jsonb, ${v.content.body},
+       ${JSON.stringify(v.content.fields)}::text::jsonb,
+       ${fieldsEncJson ? tx`${fieldsEncJson}::text::jsonb` : null},
+       ${v.content.body}, ${bodyEnc},
        ${JSON.stringify(storedAttachments(v.content.attachments))}::text::jsonb, ${v.hash}, ${v.actor.id},
        ${v.source}, ${v.eventId},
-       ${meta.occurredAt}, ${meta.sourceDate}, ${meta.recordKind}, ${meta.sourceChannel}, ${meta.retentionMode},
-       ${meta.mediaTypes}::text[], ${meta.workspaces}::text[], ${meta.department},
-       ${meta.people}::text[], ${meta.tags}::text[], ${JSON.stringify(meta.participants)}::text::jsonb,
-       ${meta.waitingOn}, ${meta.dueAt}, ${meta.completedAt}, ${meta.sensitivity})`;
+       ${isClassified ? null : meta.occurredAt}, ${isClassified ? null : meta.sourceDate},
+       ${isClassified ? null : meta.recordKind}, ${isClassified ? null : meta.sourceChannel},
+       ${meta.retentionMode},
+       ${isClassified ? [] : meta.mediaTypes}::text[], ${isClassified ? [] : meta.workspaces}::text[],
+       ${isClassified ? null : meta.department}, ${isClassified ? [] : meta.people}::text[],
+       ${isClassified ? [] : meta.tags}::text[], ${JSON.stringify(isClassified ? [] : meta.participants)}::text::jsonb,
+       ${isClassified ? null : meta.waitingOn}, ${isClassified ? null : meta.dueAt},
+       ${isClassified ? null : meta.completedAt}, ${sensitivity})`;
 }
 
 export type RecordSensitivity = 'normal' | 'sensitive' | 'phi' | 'vault';

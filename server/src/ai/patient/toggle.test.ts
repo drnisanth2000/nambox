@@ -397,4 +397,79 @@ describe('GB4 atomic Postgres fields_enc/body_enc persistence & restart survival
       expect(pv.body).toBe('');
     }
   });
+
+  it('retains current inbox_state and cleared snooze fields on PHI declassification (CodeRabbit Re-Review #4)', async () => {
+    const app = createApp({
+      tenantId: TENANT_ID,
+      patient: { sql: appSql, tenantId: TENANT_ID, keyring },
+    });
+    const snoozed = await withTenant(appSql, TENANT_ID, (tx) =>
+      createRecord(tx, TENANT_ID, {
+        kind: 'mail',
+        actor: OWNER,
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Synthetic Clinic Snoozed',
+            sender: 'Dr. Test <clinic@example.test>',
+            inbox_state: 'snoozed',
+            snoozed_until: '2027-03-01T09:00:00.000Z',
+            snooze_note: 'Original note',
+          },
+          body: 'Synthetic patient follow-up.',
+          attachments: [],
+          trashed: false,
+        },
+      }),
+    );
+
+    // 1. Classify as PHI (snapshots originalFields containing snoozed_until)
+    const onRes = await app.request(`http://localhost/api/v1/patient/${snoozed.recordId}/toggle`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({ classified: true }),
+    });
+    expect(onRes.status).toBe(200);
+
+    // 2. Simulate unsnooze while classified (updates current version's inbox_state to 'triage' and clears snooze fields)
+    const [cur] = await withTenant(appSql, TENANT_ID, (tx) => tx<{
+      version_id: string; fields: Record<string, unknown>; fields_enc: unknown; body_enc: Buffer | null;
+    }[]>`
+      SELECT v.id AS version_id, v.fields, v.fields_enc, v.body_enc
+        FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE r.id = ${snoozed.recordId}::uuid`);
+    const { changeRecord } = await import('../../db/records.js');
+    await withTenant(appSql, TENANT_ID, (tx) =>
+      changeRecord(tx, TENANT_ID, {
+        recordId: snoozed.recordId,
+        baseVersionId: cur!.version_id,
+        content: {
+          fields: { ...(cur!.fields as Record<string, any>), inbox_state: 'triage' },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        encrypted: { fieldsEnc: cur!.fields_enc, bodyEnc: cur!.body_enc, sensitivity: 'phi' },
+        actor: OWNER,
+        source: 'owner_edit',
+        action: 'mail.unsnooze',
+      }),
+    );
+
+    // 3. Declassify: must retain inbox_state='triage' and NOT resurrect stale snoozed_until/snooze_note
+    const offRes = await app.request(`http://localhost/api/v1/patient/${snoozed.recordId}/toggle`, {
+      method: 'POST',
+      headers: { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' },
+      body: JSON.stringify({ classified: false, confirm_declassify: true }),
+    });
+    expect(offRes.status).toBe(200);
+
+    const [afterOff] = await withTenant(appSql, TENANT_ID, (tx) => tx<{ fields: Record<string, unknown> }[]>`
+      SELECT v.fields FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE r.id = ${snoozed.recordId}::uuid`);
+    expect(afterOff!.fields.inbox_state).toBe('triage');
+    expect(afterOff!.fields.snoozed_until).toBeUndefined();
+    expect(afterOff!.fields.snooze_note).toBeUndefined();
+  });
 });

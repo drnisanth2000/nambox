@@ -24,6 +24,8 @@ export function isMailCleanup(type: ActionType): boolean {
 
 export const MAIL_SEND_TYPES: readonly ActionType[] = ['mail.reply', 'mail.new', 'mail.forward'];
 export const MAIL_DRAFT_TYPES: readonly ActionType[] = ['mail.save_draft'];
+/** R3-13: DKIM-verified 3-tier unsubscribe action handled by MailActionRunner. */
+export const MAIL_UNSUBSCRIBE_TYPES: readonly ActionType[] = ['mail.unsubscribe'];
 /** Mac helper actions (D2/D4/D5/D6): wait approved for the paired Mac helper to execute and report. */
 export const HELPER_ACTION_TYPES: readonly ActionType[] = ['pdf.file', 'file.cleanup', 'agent.handoff'];
 
@@ -35,12 +37,19 @@ export function isMailSend(type: ActionType): boolean {
   return MAIL_SEND_TYPES.includes(type);
 }
 
+export function isMailUnsubscribe(type: ActionType): boolean {
+  return MAIL_UNSUBSCRIBE_TYPES.includes(type);
+}
+
 export function isHelperAction(type: ActionType): boolean {
   return HELPER_ACTION_TYPES.includes(type);
 }
 
 export function isMailRunnerAction(type: ActionType): boolean {
-  return GMAIL_CHANGE_TYPES.includes(type) || MAIL_SEND_TYPES.includes(type) || MAIL_DRAFT_TYPES.includes(type);
+  return GMAIL_CHANGE_TYPES.includes(type)
+    || MAIL_SEND_TYPES.includes(type)
+    || MAIL_DRAFT_TYPES.includes(type)
+    || MAIL_UNSUBSCRIBE_TYPES.includes(type);
 }
 type Check = (v: unknown) => boolean;
 
@@ -52,7 +61,9 @@ const textOrNull: Check = (v) => v === null || text(v);
 const bool: Check = (v) => typeof v === 'boolean';
 const list = (each: Check, min = 0): Check => (v) =>
   Array.isArray(v) && v.length >= min && v.every(each);
-const uniqueTexts: Check = (v) => list(text, 1)(v) && new Set(v as string[]).size === (v as string[]).length;
+export const MAX_TRASH_BATCH_SIZE = 50;
+const uniqueTextsCapped = (max: number): Check => (v) =>
+  list(text, 1)(v) && (v as string[]).length <= max && new Set(v as string[]).size === (v as string[]).length;
 const oneOf = (...values: string[]): Check => (v) => typeof v === 'string' && values.includes(v);
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
 const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -105,8 +116,12 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
       auth_dmarc: text,
     },
   },
-  'mail.trash_batch': { required: { mail_ids: uniqueTexts } },
-  'mail.untrash_batch': { required: { mail_ids: uniqueTexts, undoes_action_id: text } },
+  'mail.unsubscribe': {
+    required: { mail_id: text, target_domain: headerText },
+    optional: { from_address: singleAddress, create_mute_rule: bool },
+  },
+  'mail.trash_batch': { required: { mail_ids: uniqueTextsCapped(MAX_TRASH_BATCH_SIZE) } },
+  'mail.untrash_batch': { required: { mail_ids: uniqueTextsCapped(MAX_TRASH_BATCH_SIZE), undoes_action_id: text } },
   'pdf.file': {
     required: { mail_id: text, attachment_name: text, attachment_hash: text, folder: text,
       naming: oneOf('iso_date_content'), file_name: textOrNull, password_protected: bool },

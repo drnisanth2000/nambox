@@ -20,6 +20,7 @@ import {
 import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
 import { addTaxonomyItem } from '../../api/settings'
+import { detectUnsubscribePlan, type UnsubscribePlanInfo } from '../../api/wave3'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import { formatLocalTime } from '../../ui/formatTime'
@@ -71,6 +72,14 @@ export interface ProposalCommandCenterProps {
   onDeleteCustomCodebookTerm?: (idOrToken: string) => void | Promise<void>
   onTogglePatient?: (classified: boolean) => void | Promise<void>
   onIgnoreAndBin: (mail: RecordView) => void | Promise<void>
+  /** R3-12: 1-click Spam quick action with 5s Undo toast. */
+  onQuickSpam?: (mail: RecordView) => void | Promise<void>
+  /** R3-12: 1-click Mark Unread quick action with 5s Undo toast. */
+  onQuickUnread?: (mail: RecordView) => void | Promise<void>
+  /** R3-13: Approval-gated Unsubscribe action after 1-step tier confirmation popover. */
+  onQuickUnsubscribe?: (mail: RecordView, plan: UnsubscribePlanInfo) => void | Promise<void>
+  /** R3-12/R3-15: Direct Snooze action calling POST /api/v1/mail/:id/snooze with 5s Undo toast. */
+  onQuickSnooze?: (mail: RecordView, snoozedUntilIso: string, snoozeNote?: string) => void | Promise<void>
   onCommit: (mail: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) => void | Promise<void>
   onApplySimilar?: (refs: SimilarMailRef[], draft: ProposalDraftState) => void | Promise<void>
   onSaveDraft?: (mail: RecordView, draft: ProposalDraftState) => void | Promise<void>
@@ -384,6 +393,10 @@ export function ProposalCommandCenter({
   onDeleteCustomCodebookTerm,
   onTogglePatient,
   onIgnoreAndBin,
+  onQuickSpam,
+  onQuickUnread,
+  onQuickUnsubscribe,
+  onQuickSnooze,
   onCommit,
   onApplySimilar,
   onSaveDraft,
@@ -416,8 +429,9 @@ export function ProposalCommandCenter({
   const [engineNotice, setEngineNotice] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
-  const [primePopover, setPrimePopover] = useState<'snooze' | 'calendar' | null>(null)
+  const [primePopover, setPrimePopover] = useState<'snooze' | 'calendar' | 'unsubscribe' | null>(null)
   const [primeNotice, setPrimeNotice] = useState<string | null>(null)
+  const unsubscribePlan = useMemo(() => detectUnsubscribePlan(mail), [mail])
   // Frozen mockup defaults: Edit path & Categorisation start COLLAPSED for clean progressive disclosure!
   const [editPathOpen, setEditPathOpen] = useState(false)
   const [categorisationExpanded, setCategorisationExpanded] = useState(false)
@@ -1339,7 +1353,7 @@ export function ProposalCommandCenter({
         </div>
 
         <div className={css.panelHeaderRight}>
-          {/* R15: 5 Colorful Pastel-Tile Prime Action Icons matching mockup */}
+          {/* R3-12 & R3-13: 6 Colorful Pastel-Tile Prime Action Icons (1-click Unread/Delete/Spam + Unsubscribe/Snooze/Calendar) */}
           <div className={css.primeBar} role="toolbar" aria-label="Prime actions" data-testid="prime-actions-bar">
             <button
               type="button"
@@ -1347,8 +1361,12 @@ export function ProposalCommandCenter({
               aria-pressed={Boolean(draft.markUnread)}
               data-testid="prime-action-unread"
               onClick={() => {
-                setDraft((prev) => ({ ...prev, markUnread: !prev.markUnread }))
-                setPrimeNotice(draft.markUnread ? 'Cleared Unread flag.' : 'Marked to keep Unread on approval.')
+                if (onQuickUnread) {
+                  void onQuickUnread(mail)
+                } else {
+                  setDraft((prev) => ({ ...prev, markUnread: !prev.markUnread }))
+                  setPrimeNotice(draft.markUnread ? 'Cleared Unread flag.' : 'Marked to keep Unread on approval.')
+                }
               }}
             >
               <span className={`${css.primeTile} ${css.tileBlue}`}><Icon name="mail" size={14} /></span>
@@ -1369,7 +1387,11 @@ export function ProposalCommandCenter({
               aria-pressed={draft.disposition === 'spam'}
               data-testid="prime-action-spam"
               onClick={() => {
-                setPrimeNotice('Report Spam requires approval via Bin (30d) safety net — nothing executed automatically.')
+                if (onQuickSpam) {
+                  void onQuickSpam(mail)
+                } else {
+                  setPrimeNotice('Report Spam requires approval via Bin (30d) safety net — nothing executed automatically.')
+                }
               }}
             >
               <span className={`${css.primeTile} ${css.tileAmber}`}><Icon name="alert" size={14} /></span>
@@ -1378,9 +1400,36 @@ export function ProposalCommandCenter({
             <button
               type="button"
               className={css.primeIconBtn}
+              aria-pressed={primePopover === 'unsubscribe'}
+              data-testid="prime-action-unsubscribe"
+              onClick={() => setPrimePopover((p) => (p === 'unsubscribe' ? null : 'unsubscribe'))}
+            >
+              <span className={`${css.primeTile} ${css.tileTeal}`}><Icon name="unsubscribe" size={14} /></span>
+              <span className={`${css.primeLabel} ${css.primeLabelTeal}`}>Unsubscribe</span>
+            </button>
+            <button
+              type="button"
+              className={css.primeIconBtn}
               aria-pressed={primePopover === 'snooze'}
               data-testid="prime-action-snooze"
-              onClick={() => setPrimePopover((p) => (p === 'snooze' ? null : 'snooze'))}
+              onClick={() => {
+                setPrimePopover((p) => {
+                  const next = p === 'snooze' ? null : 'snooze'
+                  if (next === 'snooze' && !draft.snoozeDate) {
+                    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
+                    const y = tomorrow.getFullYear()
+                    const m = String(tomorrow.getMonth() + 1).padStart(2, '0')
+                    const d = String(tomorrow.getDate()).padStart(2, '0')
+                    const defaultDate = `${y}-${m}-${d}`
+                    setDraft((prev) => ({
+                      ...prev,
+                      snoozeDate: prev.snoozeDate || defaultDate,
+                      snoozeUntil: prev.snoozeUntil || `${defaultDate}T${prev.snoozeTime || '09:00'}`,
+                    }))
+                  }
+                  return next
+                })
+              }}
             >
               <span className={`${css.primeTile} ${css.tilePurple}`}><Icon name="clock" size={14} /></span>
               <span className={`${css.primeLabel} ${css.primeLabelPurple}`}>Snooze</span>
@@ -1412,10 +1461,55 @@ export function ProposalCommandCenter({
         </div>
       </div>
 
-      {/* Snooze / Calendar popovers */}
+      {/* Unsubscribe / Snooze / Calendar popovers */}
+      {primePopover === 'unsubscribe' ? (
+        <div className={css.primePopoverBar} data-testid="prime-unsubscribe-popover">
+          <div className={css.zoneLabel}>Confirm Unsubscribe (approval-gated)</div>
+          <div style={{ fontSize: 12.5, color: 'var(--text, #102A43)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+            <span data-testid="unsubscribe-tier-label"><strong>{unsubscribePlan.tierLabel}</strong></span>
+            <span data-testid="unsubscribe-target-domain" style={{ color: 'var(--text-3, #7488A0)' }}>
+              Target domain: <strong>{unsubscribePlan.targetDomain}</strong> · {unsubscribePlan.methodLabel}
+            </span>
+            {unsubscribePlan.tier === 2 && sendAsAddresses.length === 0 ? (
+              <span data-testid="unsubscribe-sendas-fallback" style={{ color: '#92400E', fontSize: 12 }}>
+                No verified Send-As address configured — will fall back to Tier 3 (Local Mute + 30d Bin).
+              </span>
+            ) : null}
+            {!onQuickUnsubscribe ? (
+              <span data-testid="unsubscribe-unavailable-note" style={{ color: 'var(--text-3, #7488A0)', fontSize: 12 }}>
+                Unsubscribe is not available in this view.
+              </span>
+            ) : null}
+          </div>
+          <div className={css.inlineRow}>
+            <button
+              type="button"
+              className={css.primaryBtn}
+              data-testid="confirm-unsubscribe-btn"
+              disabled={!onQuickUnsubscribe}
+              onClick={() => {
+                if (!onQuickUnsubscribe) return
+                setPrimePopover(null)
+                void onQuickUnsubscribe(mail, unsubscribePlan)
+              }}
+            >
+              Confirm Unsubscribe
+            </button>
+            <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {primePopover === 'snooze' ? (
         <div className={css.primePopoverBar} data-testid="prime-snooze-popover">
-          <div className={css.zoneLabel}>Snooze until (approval-gated)</div>
+          <div className={css.zoneLabel}>Snooze until</div>
+          {!onQuickSnooze ? (
+            <span data-testid="snooze-unavailable-note" style={{ color: 'var(--text-3, #7488A0)', fontSize: 12 }}>
+              Snooze is not available in this view.
+            </span>
+          ) : null}
           <div className={css.inlineRow}>
             <input
               type="date"
@@ -1447,7 +1541,24 @@ export function ProposalCommandCenter({
               value={draft.snoozeNote ?? ''}
               onChange={(e) => setDraft((prev) => ({ ...prev, snoozeNote: e.target.value }))}
             />
-            <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>Done</button>
+            <button
+              type="button"
+              className={css.primaryBtn}
+              data-testid="confirm-snooze-btn"
+              disabled={!draft.snoozeDate || !onQuickSnooze}
+              onClick={() => {
+                if (!draft.snoozeDate || !onQuickSnooze) return
+                const local = new Date(`${draft.snoozeDate}T${draft.snoozeTime || '09:00'}:00`)
+                if (!Number.isFinite(local.getTime())) return
+                setPrimePopover(null)
+                void onQuickSnooze(mail, local.toISOString(), draft.snoozeNote?.trim() || undefined)
+              }}
+            >
+              Snooze
+            </button>
+            <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>
+              Cancel
+            </button>
           </div>
         </div>
       ) : null}

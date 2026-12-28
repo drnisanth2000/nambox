@@ -20,6 +20,11 @@ import type { GenericCaseQuestion } from '../ai/patient/types.js';
 import type { WorkspaceContextCard } from '../context/cards.js';
 import { uuidv7 } from '../db/canonical.js';
 import {
+  shouldBreakOutDestructiveAction,
+  type CompositeAttachmentLike,
+  type CompositeMailCategory,
+} from '../guards/compositeFingerprint.js';
+import {
   extractStructuralFeatures,
   type StructuralClassifier,
   type StructuralFeatures,
@@ -91,7 +96,13 @@ export interface SmartRouterInput {
   sender: string;
   recipient?: string;
   subject: string;
+  bodyText?: string;
   hasPdf?: boolean;
+  attachments?: ReadonlyArray<CompositeAttachmentLike | string>;
+  attachmentExts?: readonly string[];
+  listId?: string | null;
+  listUnsubscribe?: boolean;
+  mailCategory?: CompositeMailCategory;
   dept?: string | null;
   workspaceTags: readonly string[];
   encodeInput?: EncodeInput;
@@ -367,16 +378,30 @@ export class SmartRouter {
 
     // --- Tier 1: Deterministic Rules (<1ms) ---
     const t1Start = performance.now();
+    const compositeAttachmentExts = [
+      ...(input.attachmentExts ?? []),
+      ...(input.hasPdf ? ['pdf'] : []),
+    ];
     const mailInput: MailInput = {
       mail_id: input.mailId,
       sender: input.sender,
       subject: input.subject,
       ...(input.recipient !== undefined ? { recipient: input.recipient } : {}),
+      ...(input.bodyText !== undefined ? { body_text: input.bodyText } : {}),
+      ...(input.listId !== undefined ? { list_id: input.listId } : {}),
+      ...(input.listUnsubscribe !== undefined ? { list_unsubscribe: input.listUnsubscribe } : {}),
+      ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+      ...(compositeAttachmentExts.length > 0 ? { attachment_exts: compositeAttachmentExts, has_attachment: true } : {}),
+      ...(input.mailCategory !== undefined ? { mail_category: input.mailCategory } : {}),
     };
     const ruleEval = await this.o.rules.evaluateMail(mailInput);
     const t1Latency = elapsedMs(t1Start);
+    const t1Breakout = shouldBreakOutDestructiveAction(mailInput, ruleEval.choice.action);
+    const safeRuleChoice: MailChoice = t1Breakout.breakout
+      ? { tags: ruleEval.choice.tags, action: null }
+      : ruleEval.choice;
     const t1Matched = (ruleEval.tags_authority === 'owner' || ruleEval.action_authority === 'owner')
-      && (ruleEval.choice.tags.length > 0 || ruleEval.choice.action !== null);
+      && (safeRuleChoice.tags.length > 0 || safeRuleChoice.action !== null);
 
     trace.push({
       tier: 'rule',
@@ -385,7 +410,7 @@ export class SmartRouter {
       would_short_circuit: t1Matched,
       confidence: null,
       latency_ms: t1Latency,
-      choice: t1Matched ? ruleEval.choice : null,
+      choice: t1Matched ? safeRuleChoice : null,
       cost_micros: 0,
     });
     if (!isPhi) {
@@ -405,7 +430,7 @@ export class SmartRouter {
 
     if (t1Matched && chosenTier === 'none') {
       chosenTier = 'rule';
-      proposal = ruleEval.choice;
+      proposal = safeRuleChoice;
       chosenConfidence = 1;
     }
 
@@ -428,13 +453,19 @@ export class SmartRouter {
       const pred = this.o.classifier.predict(features);
       t2Latency = elapsedMs(t2Start);
       const canonicalTagMap = new Map(input.workspaceTags.map((t) => [t.trim().toLowerCase(), t]));
-      const predChoice: MailChoice | null = pred
+      const rawPredChoice: MailChoice | null = pred
         ? {
             tags: pred.choice.tags.map((t) => canonicalTagMap.get(t.trim().toLowerCase()) ?? t).sort(),
             action: pred.choice.action,
           }
         : null;
-      const t2MeetsThreshold = pred !== null && pred.confidence >= this.mlThreshold;
+      const t2Breakout = rawPredChoice
+        ? shouldBreakOutDestructiveAction(mailInput, rawPredChoice.action)
+        : { breakout: false };
+      const predChoice: MailChoice | null = rawPredChoice
+        ? (t2Breakout.breakout ? { tags: rawPredChoice.tags, action: null } : rawPredChoice)
+        : null;
+      const t2MeetsThreshold = pred !== null && !t2Breakout.breakout && pred.confidence >= this.mlThreshold;
 
       trace.push({
         tier: 'ml',

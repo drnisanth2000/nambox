@@ -23,6 +23,7 @@ export interface PerMailReceipt {
   status: 'committed' | 'already_gone' | 'failed';
   at: string;
   response?: string;
+  prior_inbox_state?: string;
 }
 
 export interface CleanupRunReport {
@@ -49,12 +50,14 @@ interface MailRow {
   body: string;
   attachments: VersionContent['attachments'];
   trashed: boolean;
+  isProtected?: boolean;
 }
 
 interface PreparedMail {
   mailId: string;
   gmailId: string | null;
   restoreTo: 'INBOX' | '[Gmail]/All Mail';
+  restoreInboxState: string;
 }
 
 const SYSTEM = { id: null, kind: 'system' } as const;
@@ -123,6 +126,7 @@ export class MailCleanupRunner {
       const mailIds = Array.isArray(a.params.mail_ids)
         ? a.params.mail_ids.filter((x): x is string => typeof x === 'string')
         : [];
+      const priorInboxStateByMailId = new Map<string, string>();
       if (a.action_type === 'mail.untrash_batch') {
         const undoesId = typeof a.params.undoes_action_id === 'string' ? a.params.undoes_action_id : null;
         if (!undoesId || !UUID.test(undoesId)) {
@@ -146,8 +150,15 @@ export class MailCleanupRunner {
           origMovedIds = new Set(singleId ? [singleId] : []);
         } else {
           const origReceipts = Array.isArray(orig.receipt?.receipts)
-            ? (orig.receipt!.receipts as Array<{ mail_id?: unknown; status?: unknown }>)
+            ? (orig.receipt!.receipts as Array<{ mail_id?: unknown; status?: unknown; prior_inbox_state?: unknown }>)
             : null;
+          if (origReceipts) {
+            for (const r of origReceipts) {
+              if (typeof r.mail_id === 'string' && typeof r.prior_inbox_state === 'string' && r.prior_inbox_state.trim()) {
+                priorInboxStateByMailId.set(r.mail_id, r.prior_inbox_state.trim());
+              }
+            }
+          }
           origMovedIds = new Set(
             origReceipts
               ? origReceipts
@@ -165,12 +176,16 @@ export class MailCleanupRunner {
       const targets: PreparedMail[] = [];
       for (const mailId of mailIds) {
         const mail = await this.mail(tx, mailId);
+        if (a.action_type === 'mail.trash_batch' && mail?.isProtected) {
+          return { a, invalidReason: 'protected_record_excluded: protected patient, vault, or held records cannot be bulk trashed' as const };
+        }
         const ref = mail?.fields.gmail as { gmail_id?: string | null } | undefined;
         const prevLoc = (mail?.fields.gmail_state as { prior_location?: string } | undefined)?.prior_location;
         targets.push({
           mailId,
           gmailId: ref?.gmail_id ?? null,
           restoreTo: prevLoc === 'archived' ? '[Gmail]/All Mail' : 'INBOX',
+          restoreInboxState: priorInboxStateByMailId.get(mailId) ?? 'triage',
         });
       }
       return { a, targets };
@@ -187,6 +202,9 @@ export class MailCleanupRunner {
     const uniqueSortedMailIds = [...new Set(prep.targets.map((t) => t.mailId))].sort();
     const restoreToByMailId = new Map<string, 'INBOX' | '[Gmail]/All Mail'>(
       prep.targets.map((t) => [t.mailId, t.restoreTo]),
+    );
+    const restoreInboxStateByMailId = new Map<string, string>(
+      prep.targets.map((t) => [t.mailId, t.restoreInboxState]),
     );
     try {
       for (const mid of uniqueSortedMailIds) {
@@ -227,7 +245,7 @@ export class MailCleanupRunner {
         }
       }
 
-      return await this.settleBatch(id, receipts, restoreToByMailId);
+      return await this.settleBatch(id, receipts, restoreToByMailId, restoreInboxStateByMailId);
     } finally {
       for (let i = lockedMailIds.length - 1; i >= 0; i -= 1) {
         await conn`SELECT pg_advisory_unlock(hashtextextended(${`nambox-mail:${lockedMailIds[i]}`}, 0))`.catch(() => undefined);
@@ -261,6 +279,7 @@ export class MailCleanupRunner {
     id: string,
     receipts: PerMailReceipt[],
     restoreToByMailId: Map<string, 'INBOX' | '[Gmail]/All Mail'>,
+    restoreInboxStateByMailId?: Map<string, string>,
   ): Promise<keyof CleanupRunReport | null> {
 
     // 3. Short tx: record per-mail versions/audit events and settle the batch action once.
@@ -296,16 +315,32 @@ export class MailCleanupRunner {
         if (item.status === 'committed') {
           const mail = await this.mail(tx, item.mail_id);
           if (mail) {
+            const priorInboxState =
+              a.action_type === 'mail.trash_batch'
+                ? (typeof mail.fields.inbox_state === 'string' && mail.fields.inbox_state.trim()
+                    ? mail.fields.inbox_state.trim()
+                    : 'triage')
+                : undefined;
+            const settledPerMailReceipt = priorInboxState
+              ? { ...perMailReceipt, prior_inbox_state: priorInboxState }
+              : perMailReceipt;
             await changeRecord(tx, this.o.tenantId, {
               recordId: mail.record_id,
               baseVersionId: mail.version_id,
-              content: afterBatch(a.action_type, mail, restoreToByMailId.get(item.mail_id)),
+              content: afterBatch(
+                a.action_type,
+                mail,
+                restoreToByMailId.get(item.mail_id),
+                restoreInboxStateByMailId?.get(item.mail_id),
+              ),
               actor: SYSTEM,
               source: 'approval',
               action: a.action_type,
-              audit: { detail, receipt: perMailReceipt },
+              audit: { detail, receipt: settledPerMailReceipt },
             });
-            settledReceipts.push(item);
+            settledReceipts.push(
+              priorInboxState ? { ...item, prior_inbox_state: priorInboxState } : item,
+            );
           } else {
             const goneItem: PerMailReceipt = { mail_id: item.mail_id, status: 'already_gone', at: item.at, response: 'already gone' };
             await appendAuditEvent(tx, this.o.tenantId, {
@@ -352,11 +387,29 @@ export class MailCleanupRunner {
 
   private async mail(tx: TransactionSql, mailId: string): Promise<MailRow | undefined> {
     if (!UUID.test(mailId)) return undefined;
-    const [row] = await tx<MailRow[]>`
-      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed
+    const [row] = await tx<(MailRow & { sensitivity: string; has_fields_enc: boolean; has_body_enc: boolean })[]>`
+      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed,
+             v.sensitivity, (v.fields_enc IS NOT NULL) AS has_fields_enc, (v.body_enc IS NOT NULL) AS has_body_enc
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ${mailId} AND r.kind = 'mail'`;
-    return row;
+    if (!row) return undefined;
+    const isProtected = row.sensitivity === 'phi'
+      || row.sensitivity === 'vault'
+      || row.has_fields_enc
+      || row.has_body_enc
+      || row.fields.sensitivity === 'phi'
+      || row.fields.patient_classified === true
+      || (row.fields.held !== undefined && row.fields.held !== null && row.fields.held !== false && row.fields.held !== '');
+    return {
+      record_id: row.record_id,
+      version_id: row.version_id,
+      kind: row.kind,
+      fields: row.fields,
+      body: row.body,
+      attachments: row.attachments,
+      trashed: row.trashed,
+      isProtected,
+    };
   }
 }
 
@@ -364,6 +417,7 @@ function afterBatch(
   type: string,
   mail: MailRow,
   restoreTo?: 'INBOX' | '[Gmail]/All Mail',
+  restoreInboxState?: string,
 ): VersionContent {
   const fields = mail.fields;
   const prev = (fields.gmail_state as unknown as (GmailState & { prior_location?: string }) | undefined)
@@ -378,8 +432,20 @@ function afterBatch(
       : (prev.prior_location === 'archived' ? 'archived' : 'in_folder');
     delete next.prior_location;
   }
+  const nextFields: Record<string, Json> = { ...fields, gmail_state: next };
+  if (type === 'mail.trash_batch') {
+    nextFields.inbox_state = 'archived';
+  } else {
+    const restoredState =
+      restoreInboxState === 'archived' || restoreInboxState === 'done' || restoreInboxState === 'triage'
+        ? restoreInboxState
+        : 'triage';
+    nextFields.inbox_state = restoredState;
+    delete nextFields.snoozed_until;
+    delete nextFields.snooze_note;
+  }
   return {
-    fields: { ...fields, gmail_state: next },
+    fields: nextFields,
     body: mail.body,
     attachments: mail.attachments,
     trashed: mail.trashed,

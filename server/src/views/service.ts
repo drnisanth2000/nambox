@@ -826,6 +826,7 @@ export class ViewsService {
   async getSnoozed(opts: { limit?: number } = {}): Promise<SnoozedViewResponse> {
     const limit = parseLimit(opts.limit);
     const now = this.now();
+    const nowIso = now.toISOString();
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const rows = await tx<{
         id: string;
@@ -842,9 +843,12 @@ export class ViewsService {
            AND NOT trashed
            AND deleted_at IS NULL
            AND coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
-           AND (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T'
-           AND (fields->>'snoozed_until')::timestamptz > ${now}
-         ORDER BY (fields->>'snoozed_until')::timestamptz ASC, id ASC
+           AND CASE
+             WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
+             THEN (fields->>'snoozed_until') > ${nowIso}
+             ELSE false
+           END
+         ORDER BY (fields->>'snoozed_until') ASC, id ASC
          LIMIT ${limit}`;
 
       const items: SnoozedMailItem[] = rows.map((row) => {
@@ -855,7 +859,7 @@ export class ViewsService {
           content_hash: row.content_hash,
           title: extractTitle(fields, null),
           sender: asNonEmptyString(fields.sender),
-          snoozed_until: asNonEmptyString(fields.snoozed_until) ?? now.toISOString(),
+          snoozed_until: asNonEmptyString(fields.snoozed_until) ?? nowIso,
           snooze_note: asNonEmptyString(fields.snooze_note),
           workspaces: Array.isArray(row.workspaces) ? row.workspaces : [],
           tags: Array.isArray(row.tags) ? row.tags : [],
@@ -865,7 +869,7 @@ export class ViewsService {
       });
 
       return {
-        generated_at: now.toISOString(),
+        generated_at: nowIso,
         total_count: items.length,
         items,
       };
@@ -880,6 +884,7 @@ export class ViewsService {
   async getBulkCleanup(opts: { limit?: number } = {}): Promise<BulkCleanupViewResponse> {
     const limit = parseLimit(opts.limit ?? MAX_LIMIT);
     const now = this.now();
+    const nowIso = now.toISOString();
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const rows = await tx<{
         id: string;
@@ -897,17 +902,30 @@ export class ViewsService {
            AND fields->>'held' IS NULL
            AND coalesce(fields->>'patient_classified', 'false') <> 'true'
            AND coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+           AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
            AND NOT (
              coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
-             AND (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T'
-             AND (fields->>'snoozed_until')::timestamptz > ${now}
+             AND CASE
+               WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
+               THEN (fields->>'snoozed_until') > ${nowIso}
+               ELSE false
+             END
            )
            AND NOT EXISTS (
              SELECT 1 FROM action_proposals ap
               WHERE ap.state = 'approved'
                 AND ap.outcome IS DISTINCT FROM 'failed'
-                AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
-                AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                AND (
+                  (
+                    ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
+                    AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                  )
+                  OR (
+                    ap.action_type = 'mail.trash_batch'
+                    AND ap.outcome IS NULL
+                    AND ap.params->'mail_ids' ? v_current_records.id::text
+                  )
+                )
            )
          ORDER BY coalesce(occurred_at, created_at) DESC, id DESC
          LIMIT ${limit * 3}`;

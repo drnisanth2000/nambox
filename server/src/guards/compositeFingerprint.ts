@@ -328,8 +328,19 @@ export function explainCompositeRuleMatch(
   const action = rule.then?.action ?? rule.action ?? null;
   const destructive = isDestructiveRuleAction(action);
 
-  // D16: Sender-only destructive rules are impossible unless backed by a learned composite fingerprint.
-  if (destructive && isSenderOnlyRuleWhen(when) && !rule.learned_fingerprint) {
+  // D16: Sender-only destructive rules are impossible unless backed by a learned composite fingerprint
+  // carrying at least one secondary composite signal (empty `{}` cannot bypass this check).
+  const lf = rule.learned_fingerprint;
+  const hasSecondaryLearnedSignal = Boolean(
+    lf
+    && (
+      (typeof lf.mail_category === 'string' && lf.mail_category.trim() !== '')
+      || (typeof lf.subject_pattern === 'string' && lf.subject_pattern.trim() !== '')
+      || (typeof lf.list_id === 'string' && lf.list_id.trim() !== '')
+      || typeof lf.has_attachment === 'boolean'
+    ),
+  );
+  if (destructive && isSenderOnlyRuleWhen(when) && !hasSecondaryLearnedSignal) {
     return {
       matched: false,
       breakout: true,

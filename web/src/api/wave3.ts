@@ -129,16 +129,31 @@ export function detectUnsubscribePlan(mail: RecordView): UnsubscribePlanInfo {
   const authDkim = String(f.auth_dkim ?? gmail.auth_dkim ?? '').trim().toLowerCase()
   const dkimVerified = authDkim === 'pass' || f.dkim_verified === true || gmail.dkim_verified === true
 
-  const httpsMatch = rawListUnsub.match(/<(https:\/\/[^>\s]+)>/i)
-    ?? rawListUnsub.match(/(https:\/\/[^\s,>]+)/i)
-  const mailtoMatch = rawListUnsub.match(/<(mailto:[^>\s]+)>/i)
-    ?? rawListUnsub.match(/(mailto:[^\s,>]+)/i)
+  const directUrl = typeof f.list_unsubscribe_url === 'string' && f.list_unsubscribe_url.trim()
+    ? f.list_unsubscribe_url.trim()
+    : typeof gmail.list_unsubscribe_url === 'string' && gmail.list_unsubscribe_url.trim()
+      ? gmail.list_unsubscribe_url.trim()
+      : null
+  const httpsMatch = directUrl
+    ? [directUrl, directUrl]
+    : (rawListUnsub.match(/<(https:\/\/[^>\s]+)>/i) ?? rawListUnsub.match(/(https:\/\/[^\s,>]+)/i))
 
-  const hasOneClickPost = /List-Unsubscribe=One-Click/i.test(rawListUnsubPost)
+  const directMailto = typeof f.list_unsubscribe_mailto === 'string' && f.list_unsubscribe_mailto.trim()
+    ? f.list_unsubscribe_mailto.trim()
+    : typeof gmail.list_unsubscribe_mailto === 'string' && gmail.list_unsubscribe_mailto.trim()
+      ? gmail.list_unsubscribe_mailto.trim()
+      : null
+  const mailtoMatch = directMailto
+    ? [directMailto, directMailto]
+    : (rawListUnsub.match(/<(mailto:[^>\s]+)>/i) ?? rawListUnsub.match(/(mailto:[^\s,>]+)/i))
+
+  const hasOneClickPost = f.list_unsubscribe_one_click === true
+    || gmail.list_unsubscribe_one_click === true
+    || /List-Unsubscribe=One-Click/i.test(rawListUnsubPost)
     || f.rfc8058_one_click === true
     || gmail.rfc8058_one_click === true
 
-  if (httpsMatch?.[1] && hasOneClickPost && dkimVerified) {
+  if (httpsMatch?.[1] && /^https:\/\//i.test(httpsMatch[1]) && hasOneClickPost && dkimVerified) {
     const url = httpsMatch[1]
     return {
       tier: 1,
@@ -150,19 +165,21 @@ export function detectUnsubscribePlan(mail: RecordView): UnsubscribePlanInfo {
     }
   }
 
-  if (mailtoMatch?.[1]) {
+  if (mailtoMatch?.[1] && dkimVerified) {
     const rawMailto = mailtoMatch[1]
     const strippedAddr = rawMailto.replace(/^mailto:/i, '').split('?')[0]?.trim() || ''
     const mailtoDomain = strippedAddr.includes('@')
       ? strippedAddr.split('@')[1]!.toLowerCase()
-      : senderDomain
-    return {
-      tier: 2,
-      tierLabel: 'Tier 2 · Stripped mailto: unsubscribe',
-      methodLabel: 'Stripped mailto: (no tracking query params)',
-      targetDomain: mailtoDomain,
-      targetMailto: strippedAddr ? `mailto:${strippedAddr}` : rawMailto,
-      dkimVerified,
+      : ''
+    if (mailtoDomain && mailtoDomain === senderDomain) {
+      return {
+        tier: 2,
+        tierLabel: 'Tier 2 · Stripped mailto: unsubscribe',
+        methodLabel: 'Stripped mailto: (no tracking query params)',
+        targetDomain: mailtoDomain,
+        targetMailto: `mailto:${strippedAddr}`,
+        dkimVerified: true,
+      }
     }
   }
 
@@ -348,11 +365,14 @@ function normalizeBulkItem(raw: unknown): BulkCleanupItem | null {
   const hasAttachments = r.has_attachments === true || r.has_pdf === true
   const trustedSender = r.trusted_sender === true
   const isPhi = r.is_phi === true || r.sensitivity === 'phi' || r.patient_classified === true
-  const proposedDisposition = typeof r.proposed_disposition === 'string'
-    ? r.proposed_disposition
-    : typeof r.disposition === 'string'
-      ? r.disposition
-      : 'bin'
+  const proposedDisposition = typeof r.proposed_action === 'string' && r.proposed_action.trim()
+    ? r.proposed_action
+    : typeof r.proposed_disposition === 'string' && r.proposed_disposition.trim()
+      ? r.proposed_disposition
+      : typeof r.disposition === 'string' && r.disposition.trim()
+        ? r.disposition
+        : 'bin'
+  const canUnsubscribe = r.can_unsubscribe === true || r.unsubscribe_recommended === true
   return {
     id,
     title,
@@ -365,7 +385,7 @@ function normalizeBulkItem(raw: unknown): BulkCleanupItem | null {
     has_attachments: hasAttachments,
     trusted_sender: trustedSender,
     is_phi: isPhi,
-    ...(r.unsubscribe_recommended === true ? { unsubscribe_recommended: true } : {}),
+    ...(canUnsubscribe ? { unsubscribe_recommended: true } : {}),
   }
 }
 

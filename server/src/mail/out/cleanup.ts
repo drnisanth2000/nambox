@@ -400,8 +400,14 @@ function afterBatch(
       : (prev.prior_location === 'archived' ? 'archived' : 'in_folder');
     delete next.prior_location;
   }
+  const nextFields: Record<string, Json> = { ...fields, gmail_state: next };
+  if (type === 'mail.trash_batch') {
+    nextFields.inbox_state = 'archived';
+  } else {
+    nextFields.inbox_state = 'triage';
+  }
   return {
-    fields: { ...fields, gmail_state: next },
+    fields: nextFields,
     body: mail.body,
     attachments: mail.attachments,
     trashed: mail.trashed,

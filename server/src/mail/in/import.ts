@@ -375,6 +375,7 @@ export class MailImporter {
         JOIN record_versions v ON v.id = r.current_version_id
        WHERE r.kind = 'mail'
          AND r.id <> ${incomingRecordId}::uuid
+         AND r.deleted_at IS NULL
          AND NOT v.trashed
          AND v.fields_enc IS NULL
          AND v.body_enc IS NULL

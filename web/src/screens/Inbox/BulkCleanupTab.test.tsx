@@ -130,14 +130,16 @@ describe('BulkCleanupTab (R3-14)', () => {
     expect(screen.getByTestId('bulk-cleanup-notice').textContent).toContain('capped at 50')
   })
 
-  it('1-click Keep in Inbox rescues the email and calls POST /api/v1/ml/train-approved with disposition keep', async () => {
+  it('1-click Keep in Inbox rescues the email, calls POST /api/v1/ml/train-approved with disposition keep, and persists rescue', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
     )
     const onMutated = vi.fn()
+    const onRescuePersist = vi.fn()
     render(
       <BulkCleanupTab
         loadGroups={async () => ({ groups: makeSampleGroups(), total_count: 3 })}
+        onRescuePersist={onRescuePersist}
         onMutated={onMutated}
       />,
     )
@@ -155,6 +157,7 @@ describe('BulkCleanupTab (R3-14)', () => {
         body: JSON.stringify({ record_id: 'mail-1', disposition: 'keep' }),
       }),
     )
+    expect(onRescuePersist).toHaveBeenCalledWith(expect.objectContaining({ id: 'mail-1' }))
     expect(onMutated).toHaveBeenCalled()
   })
 

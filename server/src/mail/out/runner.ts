@@ -550,13 +550,46 @@ export class MailActionRunner {
           }
 
           if (isMailUnsubscribe(a.action_type) && unsubscribed) {
+            const fp = unsubscribed.mute_fingerprint;
+            let muteRuleId: string | null = null;
+            if (a.params.create_mute_rule !== false && fp.sender_email) {
+              const whenClause: Record<string, Json> = {
+                sender: fp.sender_email,
+                mail_category: fp.mail_category,
+                has_attachment: fp.has_attachment,
+                ...(fp.list_id ? { list_id: fp.list_id } : {}),
+                ...(fp.subject_pattern && fp.subject_pattern !== '(empty)' ? { subject_pattern: fp.subject_pattern } : {}),
+              };
+              const thenClause: Record<string, Json> = { add_tags: [], action: 'trash' };
+              const whenJson = JSON.stringify(whenClause);
+              const [existingRule] = await tx<{ id: string }[]>`
+                SELECT id FROM rules
+                 WHERE enabled = true
+                   AND when_clause = ${whenJson}::text::jsonb
+                   AND then_clause->>'action' = 'trash'
+                 LIMIT 1`;
+              if (existingRule) {
+                muteRuleId = existingRule.id;
+              } else {
+                const nowDate = this.now();
+                muteRuleId = uuidv7(nowDate.getTime());
+                const ruleName = `Mute promo mail from ${fp.sender_email}`;
+                await tx`
+                  INSERT INTO rules (id, tenant_id, name, source, enabled, when_clause, then_clause, created_at, updated_at)
+                  VALUES (${muteRuleId}, ${this.o.tenantId}, ${ruleName}, 'learned', true,
+                          ${whenJson}::text::jsonb,
+                          ${JSON.stringify(thenClause)}::text::jsonb, ${nowDate}, ${nowDate})`;
+              }
+            }
+
             const receipt: Record<string, Json> = {
               provider: 'unsubscribe',
               at,
               tier: unsubscribed.tier,
               target_domain: unsubscribed.target_domain,
               binned_in_gmail: unsubscribed.binned_in_gmail,
-              mute_fingerprint: unsubscribed.mute_fingerprint.fingerprint_key,
+              mute_fingerprint: fp.fingerprint_key,
+              ...(muteRuleId ? { mute_rule_id: muteRuleId } : {}),
               ...(unsubscribed.http_status !== undefined ? { http_status: unsubscribed.http_status } : {}),
               ...(unsubscribed.mailto_address ? { mailto_address: unsubscribed.mailto_address } : {}),
               ...(unsubscribed.smtp_message_id ? { smtp_message_id: unsubscribed.smtp_message_id } : {}),

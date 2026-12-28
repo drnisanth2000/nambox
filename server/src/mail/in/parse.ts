@@ -81,35 +81,66 @@ function headerValue(line: string, name: string): string {
   return line.slice(idx + 1).replace(/\r?\n[ \t]+/g, ' ').trim();
 }
 
+function stripRfc5322CommentsIterative(raw: string): string {
+  let out = '';
+  let depth = 0;
+  let inQuote = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (escaped) {
+      if (depth === 0) out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && (inQuote || depth > 0)) {
+      if (depth === 0) out += ch;
+      escaped = true;
+      continue;
+    }
+    if (depth === 0 && ch === '"') {
+      inQuote = !inQuote;
+      out += ch;
+      continue;
+    }
+    if (!inQuote) {
+      if (ch === '(') {
+        depth += 1;
+        out += ' ';
+        continue;
+      }
+      if (ch === ')' && depth > 0) {
+        depth -= 1;
+        out += ' ';
+        continue;
+      }
+    }
+    if (depth === 0) out += ch;
+  }
+  return out;
+}
+
 function extractAuthResults(
   headerLines: ReadonlyArray<{ key: string; line: string }> | undefined,
 ): { authSpf?: string; authDkim?: string; authDmarc?: string } {
-  let authSpf: string | undefined;
-  let authDkim: string | undefined;
-  let authDmarc: string | undefined;
+  // Major #5: Only parse the FIRST (topmost trusted MTA) Authentication-Results header,
+  // and strip RFC 5322 (...) comments before matching spf=/dkim=/dmarc= tokens so
+  // `arc=pass (i=1 dkim=pass); dkim=fail` or a forged second header cannot spoof auth_dkim.
   for (const h of headerLines ?? []) {
     if (h.key.toLowerCase() !== 'authentication-results') continue;
-    const val = headerValue(h.line, 'authentication-results');
-    if (!val) continue;
-    if (!authSpf) {
-      const m = /\bspf=([a-z0-9_-]+)/i.exec(val);
-      if (m?.[1]) authSpf = m[1].toLowerCase();
-    }
-    if (!authDkim) {
-      const m = /\bdkim=([a-z0-9_-]+)/i.exec(val);
-      if (m?.[1]) authDkim = m[1].toLowerCase();
-    }
-    if (!authDmarc) {
-      const m = /\bdmarc=([a-z0-9_-]+)/i.exec(val);
-      if (m?.[1]) authDmarc = m[1].toLowerCase();
-    }
-    if (authSpf && authDkim && authDmarc) break;
+    const rawVal = headerValue(h.line, 'authentication-results');
+    if (!rawVal) break;
+    const val = stripRfc5322CommentsIterative(rawVal);
+    const spfMatch = /(?:^|[;\s])spf=([a-z0-9_-]+)/i.exec(val);
+    const dkimMatch = /(?:^|[;\s])dkim=([a-z0-9_-]+)/i.exec(val);
+    const dmarcMatch = /(?:^|[;\s])dmarc=([a-z0-9_-]+)/i.exec(val);
+    return {
+      ...(spfMatch?.[1] ? { authSpf: spfMatch[1].toLowerCase() } : {}),
+      ...(dkimMatch?.[1] ? { authDkim: dkimMatch[1].toLowerCase() } : {}),
+      ...(dmarcMatch?.[1] ? { authDmarc: dmarcMatch[1].toLowerCase() } : {}),
+    };
   }
-  return {
-    ...(authSpf ? { authSpf } : {}),
-    ...(authDkim ? { authDkim } : {}),
-    ...(authDmarc ? { authDmarc } : {}),
-  };
+  return {};
 }
 
 function extractListHeaders(headerLines: ReadonlyArray<{ key: string; line: string }> | undefined): {

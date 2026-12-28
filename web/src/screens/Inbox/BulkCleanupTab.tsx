@@ -24,6 +24,8 @@ const LOW_CONFIDENCE_THRESHOLD = 0.80
 export interface BulkCleanupTabProps {
   /** Optional custom loader (primarily for tests). */
   loadGroups?: () => Promise<{ groups: BulkCleanupGroup[]; total_count: number }>
+  /** Optional persistence callback to clear cleanup disposition via editRecord so rescued mail stays out across reloads. */
+  onRescuePersist?: (item: BulkCleanupItem) => void | Promise<void>
   /** Optional callback after a sweep or rescue mutates Inbox state. */
   onMutated?: () => void
   /** Optional custom fetch implementation for wave3 calls in tests. */
@@ -50,7 +52,7 @@ function dispositionLabel(disp: string): string {
   }
 }
 
-export function BulkCleanupTab({ loadGroups, onMutated, fetchImpl }: BulkCleanupTabProps) {
+export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchImpl }: BulkCleanupTabProps) {
   const [groups, setGroups] = useState<BulkCleanupGroup[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -167,6 +169,13 @@ export function BulkCleanupTab({ loadGroups, onMutated, fetchImpl }: BulkCleanup
         record_id: item.id,
         disposition: 'keep',
       })
+      if (onRescuePersist) {
+        try {
+          await onRescuePersist(item)
+        } catch {
+          // Gracefully ignore persistence errors in standalone harnesses
+        }
+      }
       if (!mountedRef.current) return
       setGroups((prev) =>
         prev

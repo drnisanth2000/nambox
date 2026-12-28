@@ -31,34 +31,61 @@ function makeMail(fields: Record<string, unknown>): RecordView {
 }
 
 describe('wave3 client helpers (R3-12–R3-15)', () => {
-  it('detectUnsubscribePlan selects Tier 1 RFC 8058 POST only when DKIM is verified', () => {
+  it('detectUnsubscribePlan enforces DKIM + senderDomain match for Tier 2 and reads MailImporter fields first (Major #4)', () => {
+    // MailImporter exact fields: Tier 1 RFC 8058 One-Click POST when DKIM verified
     const tier1 = detectUnsubscribePlan(makeMail({
       sender: 'Offers <news@brand.example>',
-      list_unsubscribe: '<https://unsub.brand.example/one-click?id=99>, <mailto:unsub@brand.example>',
-      list_unsubscribe_post: 'List-Unsubscribe=One-Click',
+      list_unsubscribe_url: 'https://unsub.brand.example/one-click?id=99',
+      list_unsubscribe_mailto: 'mailto:unsub@brand.example?subject=unsubscribe',
+      list_unsubscribe_one_click: true,
       auth_dkim: 'pass',
     }))
     expect(tier1.tier).toBe(1)
     expect(tier1.targetDomain).toBe('unsub.brand.example')
     expect(tier1.dkimVerified).toBe(true)
 
-    // Without DKIM pass, falls back to Tier 2 stripped mailto:
+    // MailImporter exact fields: Tier 2 stripped mailto when DKIM verified AND mailto domain matches sender domain
     const tier2 = detectUnsubscribePlan(makeMail({
       sender: 'Offers <news@brand.example>',
-      list_unsubscribe: '<https://unsub.brand.example/one-click>, <mailto:unsub@brand.example?subject=track123>',
-      list_unsubscribe_post: 'List-Unsubscribe=One-Click',
-      auth_dkim: 'fail',
+      list_unsubscribe_mailto: 'mailto:unsub@brand.example?subject=track123',
+      list_unsubscribe_one_click: false,
+      auth_dkim: 'pass',
     }))
     expect(tier2.tier).toBe(2)
     expect(tier2.targetDomain).toBe('brand.example')
     expect(tier2.targetMailto).toBe('mailto:unsub@brand.example')
+    expect(tier2.dkimVerified).toBe(true)
 
-    // Without headers, falls back to Tier 3 Local Mute + 30d Bin
-    const tier3 = detectUnsubscribePlan(makeMail({
-      sender: 'Digest <digest@alerts.example>',
+    // Tier 2 rejected -> Tier 3 fallback when DKIM fails
+    const tier3DkimFail = detectUnsubscribePlan(makeMail({
+      sender: 'Offers <news@brand.example>',
+      list_unsubscribe_url: 'https://unsub.brand.example/one-click',
+      list_unsubscribe_mailto: 'mailto:unsub@brand.example?subject=track123',
+      list_unsubscribe_one_click: true,
+      auth_dkim: 'fail',
     }))
-    expect(tier3.tier).toBe(3)
-    expect(tier3.targetDomain).toBe('alerts.example')
+    expect(tier3DkimFail.tier).toBe(3)
+    expect(tier3DkimFail.targetDomain).toBe('brand.example')
+
+    // Tier 2 rejected -> Tier 3 fallback when mailto domain != sender domain
+    const tier3DomainMismatch = detectUnsubscribePlan(makeMail({
+      sender: 'Offers <news@brand.example>',
+      list_unsubscribe_mailto: 'mailto:unsub@thirdparty-tracker.example?subject=track',
+      list_unsubscribe_one_click: false,
+      auth_dkim: 'pass',
+    }))
+    expect(tier3DomainMismatch.tier).toBe(3)
+    expect(tier3DomainMismatch.targetDomain).toBe('brand.example')
+
+    // Legacy raw List-Unsubscribe header fallback still works
+    const legacyTier1 = detectUnsubscribePlan(makeMail({
+      sender: 'Digest <digest@alerts.example>',
+      list_unsubscribe: '<https://alerts.example/unsub>',
+      list_unsubscribe_post: 'List-Unsubscribe=One-Click',
+      auth_dkim: 'pass',
+    }))
+    expect(legacyTier1.tier).toBe(1)
+    expect(legacyTier1.targetDomain).toBe('alerts.example')
   })
 
   it('snoozeMail and unsnoozeMail hit the canonical mail snooze endpoints', async () => {
@@ -87,7 +114,7 @@ describe('wave3 client helpers (R3-12–R3-15)', () => {
     })
   })
 
-  it('listSnoozedMail and listBulkCleanupGroups normalize responses and strip PHI', async () => {
+  it('listSnoozedMail and listBulkCleanupGroups normalize ViewsService.getBulkCleanup JSON shape and strip PHI (Major #9)', async () => {
     const fetchImpl: typeof globalThis.fetch = vi.fn(async (input) => {
       const url = String(input)
       if (url.includes('/views/snoozed')) {
@@ -96,14 +123,52 @@ describe('wave3 client helpers (R3-12–R3-15)', () => {
           items: [{ id: 's-1', title: 'Later', sender: 'a@b.example', snoozed_until: '2026-12-30T09:00:00Z', snooze_note: null }],
         }), { status: 200 })
       }
+      // Exact BulkCleanupViewResponse shape emitted by server/src/views/service.ts
       return new Response(JSON.stringify({
+        generated_at: '2026-12-28T17:00:00Z',
+        total_emails: 2,
+        total_senders: 1,
         groups: [{
           sender: 'promo@shop.example',
           sender_domain: 'shop.example',
           count: 2,
+          max_confidence: 0.92,
+          min_confidence: 0.90,
+          has_attachments: false,
+          trusted_sender: false,
+          warning: null,
+          proposal_reason: 'Promotional newsletter',
+          mail_ids: ['c-1', 'c-phi'],
           items: [
-            { id: 'c-1', title: 'Promo', sender: 'promo@shop.example', sender_domain: 'shop.example', received_at: '2026-12-28T08:00:00Z', proposed_disposition: 'bin', confidence: 0.9, has_attachments: false, trusted_sender: false },
-            { id: 'c-phi', title: 'Patient chart', sender: 'promo@shop.example', sender_domain: 'shop.example', received_at: '2026-12-28T08:00:00Z', proposed_disposition: 'bin', confidence: 0.9, has_attachments: false, trusted_sender: false, is_phi: true },
+            {
+              id: 'c-1',
+              title: 'Promo',
+              sender: 'promo@shop.example',
+              sender_domain: 'shop.example',
+              sent_at: '2026-12-28T08:00:00Z',
+              proposed_action: 'unsubscribe',
+              confidence: 0.92,
+              has_attachments: false,
+              trusted_sender: false,
+              proposal_reason: 'Promotional newsletter',
+              can_unsubscribe: true,
+              auth_dkim: 'pass',
+            },
+            {
+              id: 'c-phi',
+              title: 'Patient chart',
+              sender: 'promo@shop.example',
+              sender_domain: 'shop.example',
+              sent_at: '2026-12-28T08:05:00Z',
+              proposed_action: 'bin',
+              confidence: 0.9,
+              has_attachments: false,
+              trusted_sender: false,
+              proposal_reason: 'PHI guard test',
+              can_unsubscribe: false,
+              auth_dkim: null,
+              is_phi: true,
+            },
           ],
         }],
       }), { status: 200 })
@@ -116,6 +181,9 @@ describe('wave3 client helpers (R3-12–R3-15)', () => {
     const bulk = await listBulkCleanupGroups({ fetchImpl })
     expect(bulk.total_count).toBe(1)
     expect(bulk.groups[0]?.items.map((i) => i.id)).toEqual(['c-1'])
+    expect(bulk.groups[0]?.items[0]?.proposed_disposition).toBe('unsubscribe')
+    expect(bulk.groups[0]?.items[0]?.unsubscribe_recommended).toBe(true)
+    expect(bulk.groups[0]?.items[0]?.received_at).toBe('2026-12-28T08:00:00Z')
   })
 
   it('proposeAndApproveAction performs both §11 propose and approve steps', async () => {
@@ -132,7 +200,7 @@ describe('wave3 client helpers (R3-12–R3-15)', () => {
 
     const res = await proposeAndApproveAction({
       actionType: 'mail.unsubscribe',
-      params: { mail_id: 'mail-1', tier: 3, target_domain: 'alerts.example' },
+      params: { mail_id: 'mail-1', target_domain: 'alerts.example', create_mute_rule: true },
       rationale: 'Unsubscribe test',
       aboutRecordId: 'mail-1',
       idempotencyKey: 'k-unsub-1',

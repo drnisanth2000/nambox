@@ -113,7 +113,7 @@ describe('R3-12: Composite 3-signal safe learning fingerprint (D16)', () => {
     }
   });
 
-  it('blocks sender-only destructive rules completely', () => {
+  it('blocks sender-only destructive rules completely (including empty learned_fingerprint {})', () => {
     const senderOnlyTrash = {
       enabled: true,
       when: { sender: 'promo@vendor.example.test' },
@@ -125,6 +125,14 @@ describe('R3-12: Composite 3-signal safe learning fingerprint (D16)', () => {
     });
     expect(res.matched).toBe(false);
     expect(res.breakout).toBe(true);
+
+    // Minor #12: Empty learned_fingerprint `{}` must NOT bypass sender-only destructive block
+    const emptyLearned = explainCompositeRuleMatch(
+      { ...senderOnlyTrash, learned_fingerprint: {} },
+      { sender: 'promo@vendor.example.test', subject: 'Weekly newsletter deals' },
+    );
+    expect(emptyLearned.matched).toBe(false);
+    expect(emptyLearned.breakout).toBe(true);
   });
 
   it('SmartRouter enforces composite breakout on destructive Tier 1 / Tier 2 proposals when PDF or transactional signal exists', async () => {
@@ -228,6 +236,24 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
     expect(parsed.listId).toBe('weekly.mailer.example.test');
   });
 
+  it('Major #5: parseMail strips RFC 5322 comments and ignores forged second Authentication-Results header', async () => {
+    const commentedSpoof = Buffer.from([
+      'From: Spoofer <spoof@evil.example.test>',
+      'To: owner@example.test',
+      'Subject: Forged',
+      'Message-ID: <spoof-1@evil.example.test>',
+      'Authentication-Results: mx.google.com; arc=pass (i=1 dkim=pass (nested dkim=pass)); dkim=fail; spf=fail',
+      'Authentication-Results: attacker.example.test; dkim=pass; spf=pass; dmarc=pass',
+      '',
+      'Body.',
+    ].join('\r\n'));
+
+    const parsed = await parseMail(commentedSpoof);
+    expect(parsed.authDkim).toBe('fail');
+    expect(parsed.authSpf).toBe('fail');
+    expect(parsed.authDmarc).toBeUndefined();
+  });
+
   it('parseSanitizedMailto strips ALL query params (cc/bcc/body/subject)', () => {
     const parsed = parseSanitizedMailto('mailto:unsub@mailer.example.test?cc=leak@evil.test&bcc=a@b.test&subject=Custom&body=Secret');
     expect(parsed).toEqual({ address: 'unsub@mailer.example.test', domain: 'mailer.example.test' });
@@ -257,6 +283,30 @@ describe('R3-13: SSRF guard, header parsing & 3-tier DKIM-verified unsubscribe',
     expect(calledInit.method).toBe('POST');
     expect(calledInit.body).toBe('List-Unsubscribe=One-Click');
     expect(calledInit.redirect).toBe('manual');
+
+    // Major #7: Tier 1 HTTP POST 200 succeeds even if writer.apply(trash) throws -> stays Tier 1 with binned_in_gmail: false
+    const failingWriter = {
+      apply: vi.fn(async () => { throw new Error('transient IMAP error'); }),
+    };
+    const res1TrashErr = await executeUnsubscribe({
+      mail: {
+        recordId: 'r1b',
+        sender: 'news@mailer.example.test',
+        subject: 'Weekly Promo',
+        authDkim: 'pass',
+        listUnsubscribeUrl: 'https://unsub.mailer.example.test/oc',
+        listUnsubscribeMailto: 'mailto:unsub@mailer.example.test',
+        listUnsubscribeOneClick: true,
+        gmailId: 'gid-1',
+      },
+      targetDomain: 'unsub.mailer.example.test',
+      writer: failingWriter,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      dnsLookup: publicDns,
+    });
+    expect(res1TrashErr.tier).toBe('tier1_rfc8058_one_click');
+    expect(res1TrashErr.binned_in_gmail).toBe(false);
+    expect(failingWriter.apply).toHaveBeenCalledTimes(1);
 
     // Tier 2: DKIM pass + no one-click, mailto matches sender domain, strips query params
     const sentMsgs: Array<{ from: string; to: string[]; subject: string; text: string }> = [];
@@ -371,15 +421,37 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
 
     const clock = { now: () => new Date('2027-02-01T10:00:00Z') };
     const api = new ServerApi({ sql: appSql, tenantId, clock });
+    const router = createApiRouter({ records: api, tenantId });
 
-    const prop = await api.createActionProposal(
-      'mail.unsubscribe',
-      { mail_id: imported!.id, target_domain: 'unsub.digest.example.test' },
-      'Unsubscribe from daily digest',
-      imported!.id,
-      'w3-unsub-create',
-    );
-    const approved = await api.approveAction(prop.id, prop.action_hash, 'w3-unsub-approve');
+    // Critical #1: POST /actions + POST /actions/:id/approve for mail.unsubscribe over HTTP
+    const createRes = await router.request('http://localhost/actions', {
+      method: 'POST',
+      headers: {
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'idempotency-key': 'w3-unsub-http-create',
+      },
+      body: JSON.stringify({
+        action_type: 'mail.unsubscribe',
+        params: { mail_id: imported!.id, target_domain: 'unsub.digest.example.test' },
+        rationale: 'Unsubscribe from daily digest',
+        about_record_id: imported!.id,
+      }),
+    });
+    expect(createRes.status).toBe(200);
+    const prop = (await createRes.json()) as { id: string; action_hash: string };
+
+    const approveRes = await router.request(`http://localhost/actions/${prop.id}/approve`, {
+      method: 'POST',
+      headers: {
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+        'idempotency-key': 'w3-unsub-http-approve',
+      },
+      body: JSON.stringify({ shown_action_hash: prop.action_hash }),
+    });
+    expect(approveRes.status).toBe(200);
+    const approved = (await approveRes.json()) as { state: string; outcome: string | null };
     // Must wait for MailActionRunner (never fake-committed in ServerApi._run!)
     expect(approved.state).toBe('approved');
     expect(approved.outcome).toBeNull();
@@ -402,12 +474,24 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     expect(settled.outcome).toBe('committed');
     expect(settled.receipt?.tier).toBe('tier1_rfc8058_one_click');
     expect(settled.receipt?.binned_in_gmail).toBe(true);
+    expect(typeof settled.receipt?.mute_rule_id).toBe('string');
+
+    // Major #6: Composite mute rule is persisted in `rules` table
+    const persistedRules = await withTenant(appSql, tenantId, (tx) => tx<{
+      id: string; source: string; when_clause: Record<string, unknown>; then_clause: Record<string, unknown>;
+    }[]>`SELECT id, source, when_clause, then_clause FROM rules WHERE id = ${settled.receipt!.mute_rule_id as string}::uuid`);
+    expect(persistedRules).toHaveLength(1);
+    expect(persistedRules[0]!.source).toBe('learned');
+    expect(persistedRules[0]!.when_clause.sender).toBe('news@digest.example.test');
+    expect(persistedRules[0]!.when_clause.mail_category).toBe('promo');
+    expect(persistedRules[0]!.when_clause.has_attachment).toBe(false);
+    expect(persistedRules[0]!.then_clause.action).toBe('trash');
 
     const verify = await withTenant(appSql, tenantId, (tx) => verifyAuditChain(tx));
     expect(verify.ok).toBe(true);
   });
 
-  it('R3-14 DB: mail.trash_batch rejects PHI/held records (422 protected_record_excluded), trashes eligible mail, supports undo, and serves /views/bulk-cleanup', async () => {
+  it('R3-14 DB: mail.trash_batch rejects PHI/held records (422 protected_record_excluded), trashes eligible mail, excludes from Inbox/BulkCleanup, supports undo', async () => {
     const tenantId = await nextTenant('Wave3 Bulk Cleanup');
     const now = new Date('2027-02-01T10:00:00Z');
     const clock = { now: () => now };
@@ -496,7 +580,7 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
       api.createActionProposal('mail.trash_batch', { mail_ids: [promo1!.id, heldMail!.id] }, 'Bulk clean', null, 'w3-bulk-phi-block'),
     ).rejects.toMatchObject({ status: 422, code: 'protected_record_excluded' });
 
-    // Eligible batch trashes cleanly and supports undo via mail.untrash_batch
+    // Eligible batch trashes cleanly
     const trashProp = await api.createActionProposal(
       'mail.trash_batch',
       { mail_ids: [promo1!.id, promo2!.id] },
@@ -506,15 +590,27 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     );
     await api.approveAction(trashProp.id, trashProp.action_hash, 'w3-bulk-ok-approve');
 
+    // Major #8: Approved unsettled mail.trash_batch immediately hides trashed mail from Inbox, counts, and bulk-cleanup
+    expect((await api.queryRecordsSlim({ kinds: ['mail'], inbox_only: true })).items.map((i) => i.id)).toEqual([heldMail!.id]);
+    expect((await api.getBootstrapCounts()).inbox).toBe(1);
+    expect((await views.getBulkCleanup()).total_mails).toBe(0);
+
     const cleanupRunner = new MailCleanupRunner({ sql: appSql, tenantId, writer: box, now: clock.now });
     expect(await cleanupRunner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
 
+    // Major #8: After runner commits, mail stays out of Inbox, counts, and bulk-cleanup
+    expect((await api.queryRecordsSlim({ kinds: ['mail'], inbox_only: true })).items.map((i) => i.id)).toEqual([heldMail!.id]);
+    expect((await api.getBootstrapCounts()).inbox).toBe(1);
+    expect((await views.getBulkCleanup()).total_mails).toBe(0);
+
+    // Undo restores them cleanly
     const undoProp = await proposeUndoBatchTrash(api, trashProp.id, 'w3-bulk-undo');
     await api.approveAction(undoProp.id, undoProp.action_hash, 'w3-bulk-undo-approve');
     expect(await cleanupRunner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    expect((await api.getBootstrapCounts()).inbox).toBe(3);
   });
 
-  it('R3-15 DB: Snooze persistence, PHI note block, read-time SQL resurfacing, /views/snoozed & X-GM-THRID auto-unsnooze', async () => {
+  it('R3-15 DB: Snooze persistence, PHI note block, malformed snoozed_until resilience, read-time SQL resurfacing, /views/snoozed & X-GM-THRID auto-unsnooze', async () => {
     const tenantId = await nextTenant('Wave3 Snooze');
     let currentTime = new Date('2027-02-01T10:00:00Z');
     const clock = { now: () => currentTime };
@@ -607,7 +703,32 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     const snoozedAfterExpiry = (await (await router.request('/views/snoozed')).json()) as SnoozedViewResponse;
     expect(snoozedAfterExpiry.total_count).toBe(0);
 
-    // 5. Re-snooze normalMail until 18:00Z, then import an incoming reply in the SAME thread 'th-9001' -> auto-unsnooze!
+    // 5. Critical #3: Malformed snoozed_until ('2026-99-99Tbad') MUST NOT trigger Postgres 22007 on any of the 4 queries
+    await withTenant(appSql, tenantId, async (tx) => {
+      await createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Malformed Snooze Mail',
+            sender: 'weird@example.test',
+            inbox_state: 'snoozed',
+            snoozed_until: '2026-99-99Tbad',
+          },
+          body: 'Test malformed timestamp',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      });
+    });
+    expect((await api.queryRecordsSlim({ kinds: ['mail'], inbox_only: true })).items.length).toBeGreaterThanOrEqual(2);
+    expect((await api.getBootstrapCounts()).inbox).toBeGreaterThanOrEqual(2);
+    expect((await views.getSnoozed()).total_count).toBe(0);
+    expect((await views.getBulkCleanup()).total_mails).toBe(0);
+
+    // 6. Re-snooze normalMail until 18:00Z, then import an incoming reply in the SAME thread 'th-9001' -> auto-unsnooze!
     const reSnz = await postJson(`/mail/${normalMail!.id}/snooze`, { snoozed_until: '2027-02-01T18:00:00Z' });
     expect(reSnz.status).toBe(200);
 
@@ -626,7 +747,7 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     expect(updatedRec.current.fields.inbox_state).toBe('triage');
     expect(updatedRec.current.fields.snoozed_until).toBeUndefined();
 
-    // 6. Manual POST /mail/:id/unsnooze works cleanly too
+    // 7. Manual POST /mail/:id/unsnooze works cleanly too
     await api.snoozeMail(normalMail!.id, { snoozed_until: '2027-02-01T20:00:00Z' });
     const unsnzRes = await postJson(`/mail/${normalMail!.id}/unsnooze`);
     expect(unsnzRes.status).toBe(200);

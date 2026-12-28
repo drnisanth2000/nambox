@@ -1479,7 +1479,7 @@ export function Inbox({
     )
   }, [api, captures, mail, ownerDecryptedViews, patientOverrides, scheduleUndoableAction])
 
-  // R3-12: 1-click Spam quick action with 5s Undo toast (always §11 approval-gated).
+  // R3-12: 1-click Spam quick action with 5s Undo toast (routed to §11 mail.trash with erase_content: true).
   const handleQuickSpam = useCallback((target: RecordView) => {
     const isPhi = isMailPatientClassified(target, patientOverrides)
     const safe = resolveSafeDisplay(target, isPhi, ownerDecryptedViews[target.id])
@@ -1488,16 +1488,16 @@ export function Inbox({
     const key = boundedKey('r3-spam', [target.id, target.current.content_hash], submitNonceRef.current)
     scheduleUndoableAction(
       [target.id],
-      `Reported "${title}" as Spam`,
+      `Reported "${title}" as Spam (moved to Bin)`,
       async () => {
         await proposeAndApproveAction({
-          actionType: 'mail.spam',
-          params: { mail_id: target.id },
-          rationale: 'Owner 1-click Spam quick action (R3-12).',
+          actionType: 'mail.trash',
+          params: { mail_id: target.id, erase_content: true },
+          rationale: 'Owner 1-click Spam quick action (R3-12): move to Bin with zero body retained.',
           aboutRecordId: target.id,
           idempotencyKey: key,
         })
-        if (mountedRef.current) setSyncNotice('Spam report queued (approved)')
+        if (mountedRef.current) setSyncNotice('Spam moved to Bin (approved)')
         mail.reload()
       },
     )
@@ -1539,10 +1539,8 @@ export function Inbox({
         actionType: 'mail.unsubscribe',
         params: {
           mail_id: target.id,
-          tier: plan.tier,
           target_domain: plan.targetDomain,
-          ...(plan.targetUrl ? { url: plan.targetUrl } : {}),
-          ...(plan.targetMailto ? { mailto: plan.targetMailto } : {}),
+          create_mute_rule: true,
         },
         rationale: `Owner confirmed Unsubscribe (${plan.tierLabel}) for ${plan.targetDomain}.`,
         aboutRecordId: target.id,
@@ -3264,6 +3262,27 @@ export function Inbox({
 
           {!readOnlyTab && triageTab === 'bulk_cleanup' ? (
             <BulkCleanupTab
+              onRescuePersist={async (item) => {
+                const rec = await api.getRecord(item.id)
+                const existingAi =
+                  rec.current.fields.ai_suggestion && typeof rec.current.fields.ai_suggestion === 'object' && !Array.isArray(rec.current.fields.ai_suggestion)
+                    ? (rec.current.fields.ai_suggestion as Record<string, unknown>)
+                    : {}
+                submitNonceRef.current += 1
+                const key = boundedKey('r3-bulk-keep', [rec.id, rec.current.content_hash], submitNonceRef.current)
+                await api.editRecord(
+                  rec.id,
+                  rec.current.id,
+                  rec.current.content_hash,
+                  {
+                    set: {
+                      disposition: 'keep',
+                      ai_suggestion: { ...existingAi, disposition: 'keep' },
+                    },
+                  },
+                  key,
+                )
+              }}
               onMutated={() => {
                 cache.invalidate('shell:bootstrap')
                 mail.reload()

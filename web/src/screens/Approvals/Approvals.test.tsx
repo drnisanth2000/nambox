@@ -124,7 +124,7 @@ describe('Approvals', () => {
       makeAction('a-del', 'mail.delete_forever', { mail_id: 'mail-1', after_action_id: 'a-pdf' }),
       makeAction('a-tbatch', 'mail.trash_batch', { mail_ids: ['mail-1', 'mail-2'] }),
       makeAction('a-unspam', 'mail.unspam', { mail_id: 'mail-1' }),
-      makeAction('a-unsub', 'mail.unsubscribe', { mail_id: 'mail-1', tier: 3, target_domain: 'promo.example' }),
+      makeAction('a-unsub', 'mail.unsubscribe', { mail_id: 'mail-1', target_domain: 'promo.example', create_mute_rule: true }),
       makeAction('a-ubatch', 'mail.untrash_batch', { mail_ids: ['mail-1', 'mail-2'], undoes_action_id: 'a-tbatch' }),
       makeAction('a-pdf', 'pdf.file', { mail_id: 'mail-1', attachment_name: 'bill.pdf', attachment_hash: 'sha-pdf', folder: 'Finance/Invoices', naming: 'iso_date_content', file_name: '2026-11-30_bill.pdf', password_protected: false }),
       makeAction('a-clean', 'file.cleanup', { folder: 'Finance/Invoices', files: [{ path: 'Finance/Invoices/2023-04-01_old.pdf', filed_by_action_id: 'a-old' }] }),

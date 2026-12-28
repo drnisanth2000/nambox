@@ -1379,17 +1379,30 @@ export class ServerApi implements NamBoxApi {
           : tx`true`}
         AND ${inboxOnly
           ? tx`coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+               AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
                AND NOT (
                  coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
-                 AND (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T'
-                 AND (fields->>'snoozed_until')::timestamptz > ${this.clock.now()}
+                 AND CASE
+                   WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
+                   THEN (fields->>'snoozed_until') > ${this.clock.now().toISOString()}
+                   ELSE false
+                 END
                )
                AND NOT EXISTS (
                  SELECT 1 FROM action_proposals ap
                   WHERE ap.state = 'approved'
                     AND ap.outcome IS DISTINCT FROM 'failed'
-                    AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
-                    AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                    AND (
+                      (
+                        ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
+                        AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                      )
+                      OR (
+                        ap.action_type = 'mail.trash_batch'
+                        AND ap.outcome IS NULL
+                        AND ap.params->'mail_ids' ? v_current_records.id::text
+                      )
+                    )
                )`
           : tx`true`}
         AND ${searchPattern
@@ -1666,23 +1679,37 @@ export class ServerApi implements NamBoxApi {
     pending_actions: number;
   }> {
     const now = this.clock.now();
+    const nowIso = now.toISOString();
     return this.tx(async (tx) => {
       const [row] = await tx<{ inbox: number; pending_proposals: number; pending_actions: number }[]>`
         SELECT
           (SELECT count(*)::int FROM v_current_records
             WHERE (kind = 'mail' OR (kind = 'note' AND record_kind = 'capture'))
               AND coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
+              AND coalesce(fields->'gmail_state'->>'location', '') NOT IN ('trash', 'trashed', 'gone')
               AND NOT (
                 coalesce(fields->>'inbox_state', 'triage') = 'snoozed'
-                AND (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T'
-                AND (fields->>'snoozed_until')::timestamptz > ${now}
+                AND CASE
+                  WHEN (fields->>'snoozed_until') ~ '^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,6})?Z$'
+                  THEN (fields->>'snoozed_until') > ${nowIso}
+                  ELSE false
+                END
               )
               AND NOT EXISTS (
                 SELECT 1 FROM action_proposals ap
                  WHERE ap.state = 'approved'
                    AND ap.outcome IS DISTINCT FROM 'failed'
-                   AND ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
-                   AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                   AND (
+                     (
+                       ap.action_type IN ('mail.archive', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe')
+                       AND (ap.about_record_id = v_current_records.id OR ap.params->>'mail_id' = v_current_records.id::text)
+                     )
+                     OR (
+                       ap.action_type = 'mail.trash_batch'
+                       AND ap.outcome IS NULL
+                       AND ap.params->'mail_ids' ? v_current_records.id::text
+                     )
+                   )
               )
               AND deleted_at IS NULL AND NOT trashed) AS inbox,
           (SELECT count(*)::int FROM proposals WHERE state = 'pending' AND expires_at > ${now}) AS pending_proposals,

@@ -310,6 +310,7 @@ export async function executeUnsubscribe(
 
   // --- Tier 1: RFC 8058 One-Click HTTPS POST ---
   if (dkimPass && mail.listUnsubscribeOneClick === true && mail.listUnsubscribeUrl) {
+    let tier1Status: number | null = null;
     try {
       const safeUrl = await assertPublicHttpsUrl(mail.listUnsubscribeUrl, {
         ...(opts.dnsLookup ? { dnsLookup: opts.dnsLookup } : {}),
@@ -329,24 +330,35 @@ export async function executeUnsubscribe(
           signal: AbortSignal.timeout(10_000),
         });
         if (res.status >= 200 && res.status < 300) {
-          let binned = false;
-          if (opts.writer && mail.gmailId) {
-            await opts.writer.apply(mail.gmailId, { kind: 'trash' });
-            binned = true;
-          }
-          await opts.onCreateCompositeMuteRule?.(muteFingerprint);
-          return {
-            tier: 'tier1_rfc8058_one_click',
-            target_domain: expectedDomain,
-            http_status: res.status,
-            binned_in_gmail: binned,
-            mute_fingerprint: muteFingerprint,
-          };
+          tier1Status = res.status;
+        } else {
+          fallbackReason = `tier1_http_${res.status}`;
         }
-        fallbackReason = `tier1_http_${res.status}`;
       }
     } catch (err) {
       fallbackReason = err instanceof UnsubscribeSsrfError ? 'tier1_ssrf_blocked' : 'tier1_network_error';
+    }
+
+    if (tier1Status !== null) {
+      // Major #7: Tier 1 HTTP POST already succeeded; do NOT fall through to Tier 2/3 or fail
+      // if moving the mail to Gmail Trash encounters a transient IMAP error.
+      let binned = false;
+      if (opts.writer && mail.gmailId) {
+        try {
+          await opts.writer.apply(mail.gmailId, { kind: 'trash' });
+          binned = true;
+        } catch {
+          binned = false;
+        }
+      }
+      await opts.onCreateCompositeMuteRule?.(muteFingerprint);
+      return {
+        tier: 'tier1_rfc8058_one_click',
+        target_domain: expectedDomain,
+        http_status: tier1Status,
+        binned_in_gmail: binned,
+        mute_fingerprint: muteFingerprint,
+      };
     }
   } else if (!dkimPass) {
     fallbackReason = 'dkim_not_pass';
@@ -369,10 +381,15 @@ export async function executeUnsubscribe(
           subject: 'Unsubscribe',
           text: '',
         });
+        // Major #7: SMTP unsubscribe already succeeded; handle Gmail Trash failure gracefully.
         let binned = false;
         if (opts.writer && mail.gmailId) {
-          await opts.writer.apply(mail.gmailId, { kind: 'trash' });
-          binned = true;
+          try {
+            await opts.writer.apply(mail.gmailId, { kind: 'trash' });
+            binned = true;
+          } catch {
+            binned = false;
+          }
         }
         await opts.onCreateCompositeMuteRule?.(muteFingerprint);
         return {

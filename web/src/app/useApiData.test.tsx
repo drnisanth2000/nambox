@@ -605,4 +605,67 @@ describe('useApiData', () => {
     })
     expect(screen.getByTestId('autokey').textContent).toBe('loading:0')
   })
+
+  it('preserves loaded data with refreshError on transient background error and clears refreshError on next success (R3-03)', async () => {
+    const api = await setup()
+    let attempt = 0
+    const loader = vi.fn(async () => {
+      attempt += 1
+      if (attempt === 2) throw new Error('503 temporary outage')
+      return `rows-${attempt}`
+    })
+
+    function ResilientProbe() {
+      const r = useApiData(() => loader(), [], { cacheKey: 'inbox:resilient' })
+      return (
+        <div>
+          <p data-testid="resilient">{r.status}:{r.data ?? ''}:{r.refreshError ? 'err' : 'ok'}</p>
+          <button type="button" onClick={r.reload}>Retry</button>
+        </div>
+      )
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <ResilientProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('resilient').textContent).toBe('ready:rows-1:ok')
+
+    // Trigger reload that fails transiently -> data MUST stay visible with refreshError set
+    await act(async () => {
+      screen.getByRole('button', { name: 'Retry' }).click()
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('resilient').textContent).toBe('ready:rows-1:err')
+
+    // Next retry succeeds -> refreshError clears and fresh data renders
+    await act(async () => {
+      screen.getByRole('button', { name: 'Retry' }).click()
+    })
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('resilient').textContent).toBe('ready:rows-3:ok')
+  })
+
+  it('hard-wipes retained data on nambox:cf-reauth and nambox:unauthorized (R3-02, V2-25)', async () => {
+    const api = await setup()
+    function WipeProbe() {
+      const r = useApiData(async () => 'secret-mail-list', [], { cacheKey: 'inbox:cf-wipe' })
+      return <p data-testid="cf-wipe">{r.status}:{r.data ?? ''}</p>
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <WipeProbe />
+      </ApiProvider>,
+    )
+    await act(async () => Promise.resolve())
+    expect(screen.getByTestId('cf-wipe').textContent).toBe('ready:secret-mail-list')
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('nambox:cf-reauth'))
+    })
+    expect(screen.getByTestId('cf-wipe').textContent).toBe('loading:')
+  })
 })

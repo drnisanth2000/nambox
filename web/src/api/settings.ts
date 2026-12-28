@@ -1,4 +1,5 @@
 // Typed web client helpers for Settings endpoints (/api/v1/settings/send-as and /api/v1/settings/ai-provider).
+import { namboxFetch } from './http/transport'
 import type { VerifiedSendAsIdentity } from './workflows'
 
 export type AiProviderPreset = 'openrouter' | 'openai_compatible'
@@ -49,12 +50,15 @@ async function requestSettingsJson<T>(
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
-    ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-  })
+  const res = await namboxFetch(
+    path,
+    {
+      method,
+      headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
+      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+    },
+    { readOnly: method === 'GET' },
+  )
   notifyUnauthorizedIf401(res.status)
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
@@ -186,5 +190,26 @@ export async function fetchTaxonomySettings(): Promise<TaxonomyConfig> {
 }
 
 export async function saveTaxonomySettings(config: TaxonomyConfig): Promise<TaxonomyConfig> {
-  return requestSettingsJson<TaxonomyConfig>('POST', '/api/v1/settings/taxonomy', config)
+  const saved = await requestSettingsJson<TaxonomyConfig>('POST', '/api/v1/settings/taxonomy', config)
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('nambox:taxonomy-updated'))
+  }
+  return saved
+}
+
+export async function addTaxonomyItem(
+  group: 'workspaces' | 'nb_labels' | 'tags',
+  label: string,
+  color?: string,
+): Promise<TaxonomyConfig> {
+  const saved = await requestSettingsJson<TaxonomyConfig>('POST', '/api/v1/settings/taxonomy/item', {
+    group,
+    name: label,
+    label,
+    ...(color ? { color } : {}),
+  })
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('nambox:taxonomy-updated'))
+  }
+  return saved
 }

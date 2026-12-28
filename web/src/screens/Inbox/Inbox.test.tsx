@@ -1394,5 +1394,51 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     expect(window.location.search).not.toContain('tab=promotions')
     window.localStorage.clear()
   })
+
+  it('R3-05: renders active Email Label and NB Label filter chips with Clear controls from URL query params', async () => {
+    window.history.replaceState({}, '', '/inbox?email_label=Receipts&nb_label=lbl-needs-reply')
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    render(
+      <ApiProvider api={api}>
+        <Inbox />
+      </ApiProvider>,
+    )
+    const emailChip = await screen.findByTestId('active-email-label-chip')
+    expect(emailChip.textContent).toContain('Email Label: Receipts')
+    const nbChip = await screen.findByTestId('active-nb-label-chip')
+    expect(nbChip.textContent).toContain('NB Label: lbl-needs-reply')
+
+    fireEvent.click(emailChip)
+    expect(window.location.search).not.toContain('email_label=')
+    expect(window.location.search).toContain('nb_label=lbl-needs-reply')
+
+    fireEvent.click(screen.getByTestId('active-nb-label-chip'))
+    expect(window.location.search).not.toContain('nb_label=')
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+  })
+
+  it('R3-03: shows Retry button on cold mail load error and reloads when clicked', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    let shouldFail = true
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const origQuery = api.queryRecords.bind(api)
+    api.queryRecords = async (q) => {
+      if (shouldFail && q.kinds?.includes('mail')) {
+        throw new Error('503 service unavailable')
+      }
+      return origQuery(q)
+    }
+
+    render(
+      <ApiProvider api={api}>
+        <Inbox />
+      </ApiProvider>,
+    )
+    const coldErr = await screen.findByTestId('inbox-cold-error')
+    expect(coldErr.textContent).toContain('The mail could not load.')
+    shouldFail = false
+    fireEvent.click(within(coldErr).getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Invoice for November')).toBeTruthy()
+  })
 })
 

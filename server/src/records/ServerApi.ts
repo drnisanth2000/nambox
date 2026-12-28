@@ -26,10 +26,22 @@ import {
   type RelationType,
 } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
+import { INTERNAL_RECORD_KINDS_PG, isInternalRecordKind } from './internalKinds.js';
 
 const DAY = 24 * 3600 * 1000;
-const INTERNAL_RECORD_KINDS = new Set(['study_entry', 'workspace_context_card', 'ml_model_weights']);
-const isInternalKind = (kind: string): boolean => INTERNAL_RECORD_KINDS.has(kind);
+const isInternalKind = isInternalRecordKind;
+
+const SYSTEM_EMAIL_LABEL_TOKENS = new Set([
+  'inbox',
+  'unread',
+  'sent',
+  'draft',
+  'drafts',
+  'trash',
+  'spam',
+  'starred',
+  'important',
+]);
 
 interface VersionRow {
   id: string; record_id: string; seq: number; parent_version_id: string | null; fields: Fields;
@@ -241,7 +253,7 @@ export class ServerApi implements NamBoxApi {
              v.sensitivity, (v.fields_enc IS NOT NULL) AS has_encrypted_fields
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
-       WHERE r.kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights') AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
+       WHERE r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[]) AND ${id === null ? tx`true` : tx`r.id = ${id}`}`;
     return rows.map((r) => ({
       id: r.record_id,
       kind: r.kind,
@@ -1186,6 +1198,9 @@ export class ServerApi implements NamBoxApi {
     workspace?: string;
     tag?: string;
     department?: string;
+    email_label?: string;
+    gmail_label?: string;
+    nb_label?: string;
     include_trashed?: boolean;
     inbox_only?: boolean;
     q?: string;
@@ -1241,11 +1256,17 @@ export class ServerApi implements NamBoxApi {
     const workspace = typeof q.workspace === 'string' && q.workspace.trim() ? q.workspace.trim() : null;
     const tag = typeof q.tag === 'string' && q.tag.trim() ? q.tag.trim() : null;
     const department = typeof q.department === 'string' && q.department.trim() ? q.department.trim() : null;
+    const emailLabel = typeof q.email_label === 'string' && q.email_label.trim() ? q.email_label.trim() : null;
+    const gmailLabel = typeof q.gmail_label === 'string' && q.gmail_label.trim() ? q.gmail_label.trim() : null;
+    const effectiveEmailLabel = emailLabel ?? gmailLabel;
+    const nbLabel = typeof q.nb_label === 'string' && q.nb_label.trim() ? q.nb_label.trim() : null;
     const searchQ = typeof q.q === 'string' && q.q.trim() ? q.q.trim() : null;
     if (
       (workspace && workspace.length > 200)
       || (tag && tag.length > 200)
       || (department && department.length > 200)
+      || (effectiveEmailLabel && effectiveEmailLabel.length > 200)
+      || (nbLabel && nbLabel.length > 200)
       || (searchQ && searchQ.length > 200)
     ) {
       throw new ApiError(422, 'invalid_params', 'Filter value is too long');
@@ -1258,19 +1279,49 @@ export class ServerApi implements NamBoxApi {
 
     return this.tx(async (tx) => {
       const baseWhere = () => tx`
-        kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights')
+        kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
         AND ${includeTrashed ? tx`true` : tx`NOT trashed AND deleted_at IS NULL`}
         AND ${kinds ? tx`kind = ANY(${kinds}::text[])` : tx`true`}
         AND ${workspace
           ? tx`sensitivity NOT IN ('phi', 'vault') AND (
                  EXISTS (SELECT 1 FROM unnest(workspaces) AS w WHERE lower(w) = lower(${workspace}))
                  OR lower(coalesce(fields->>'workspace', '')) = lower(${workspace})
+                 OR EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(fields->'workspace_tags') = 'array'
+                          THEN fields->'workspace_tags' ELSE '[]'::jsonb END
+                   ) AS wt WHERE lower(wt) = lower(${workspace})
+                 )
                )`
           : tx`true`}
         AND ${tag
           ? tx`sensitivity NOT IN ('phi', 'vault') AND EXISTS (SELECT 1 FROM unnest(tags) AS t WHERE lower(t) = lower(${tag}))`
           : tx`true`}
         AND ${department ? tx`sensitivity NOT IN ('phi', 'vault') AND lower(coalesce(department, '')) = lower(${department})` : tx`true`}
+        AND ${effectiveEmailLabel
+          ? tx`sensitivity NOT IN ('phi', 'vault') AND (
+                 EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(fields->'gmail_state'->'labels') = 'array'
+                          THEN fields->'gmail_state'->'labels' ELSE '[]'::jsonb END
+                   ) AS lbl WHERE lower(lbl) = lower(${effectiveEmailLabel})
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(
+                     CASE WHEN jsonb_typeof(fields->'email_labels') = 'array'
+                          THEN fields->'email_labels' ELSE '[]'::jsonb END
+                   ) AS lbl WHERE lower(lbl) = lower(${effectiveEmailLabel})
+                 )
+               )`
+          : tx`true`}
+        AND ${nbLabel
+          ? tx`sensitivity NOT IN ('phi', 'vault') AND EXISTS (
+                 SELECT 1 FROM jsonb_array_elements_text(
+                   CASE WHEN jsonb_typeof(fields->'nb_labels') = 'array'
+                        THEN fields->'nb_labels' ELSE '[]'::jsonb END
+                 ) AS lbl WHERE lower(lbl) = lower(${nbLabel})
+               )`
+          : tx`true`}
         AND ${inboxOnly
           ? tx`coalesce(fields->>'inbox_state', 'triage') NOT IN ('triaged', 'archived', 'done')
                AND NOT EXISTS (
@@ -1359,6 +1410,61 @@ export class ServerApi implements NamBoxApi {
     });
   }
 
+  /**
+   * Derives distinct sorted owner email labels from non-PHI mail records (`gmail_state.labels` and
+   * `email_labels`), excluding Gmail/IMAP system tokens. Used as a read-only fallback when live
+   * IMAP labels are empty (e.g. staging mode before Gmail is connected).
+   */
+  async listEmailLabels(): Promise<string[]> {
+    return this.tx(async (tx) => {
+      const rows = await tx<{ lbl: string }[]>`
+        SELECT DISTINCT lbl
+          FROM (
+            SELECT jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(fields->'gmail_state'->'labels') = 'array'
+                   THEN fields->'gmail_state'->'labels' ELSE '[]'::jsonb END
+            ) AS lbl
+              FROM v_current_records
+             WHERE kind = 'mail'
+               AND NOT trashed
+               AND deleted_at IS NULL
+               AND sensitivity NOT IN ('phi', 'vault')
+            UNION
+            SELECT jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(fields->'email_labels') = 'array'
+                   THEN fields->'email_labels' ELSE '[]'::jsonb END
+            ) AS lbl
+              FROM v_current_records
+             WHERE kind = 'mail'
+               AND NOT trashed
+               AND deleted_at IS NULL
+               AND sensitivity NOT IN ('phi', 'vault')
+          ) AS all_labels
+         WHERE trim(lbl) <> ''
+         ORDER BY lbl ASC`;
+      const out = new Set<string>();
+      for (const row of rows) {
+        const trimmed = row.lbl.trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        if (
+          SYSTEM_EMAIL_LABEL_TOKENS.has(lower)
+          || lower === '[gmail]'
+          || lower.startsWith('[gmail]/')
+          || lower === '[google mail]'
+          || lower.startsWith('[google mail]/')
+          || lower.startsWith('^smartlabel_')
+          || lower.startsWith('category_')
+          || trimmed.startsWith('\\')
+        ) {
+          continue;
+        }
+        out.add(trimmed);
+      }
+      return [...out].sort((a, b) => a.localeCompare(b));
+    });
+  }
+
   async getRecordBody(id: string): Promise<{
     record_id: string;
     version_id: string;
@@ -1374,7 +1480,7 @@ export class ServerApi implements NamBoxApi {
         SELECT r.id AS record_id, v.id AS version_id, v.body, v.content_hash, v.erased_at
           FROM records r
           JOIN record_versions v ON v.id = r.current_version_id AND v.tenant_id = r.tenant_id
-         WHERE r.id = ${id} AND r.kind NOT IN ('study_entry', 'workspace_context_card', 'ml_model_weights')`;
+         WHERE r.id = ${id} AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])`;
       if (!row) throw new ApiError(404, 'not_found', 'No such record');
       return {
         record_id: row.record_id,

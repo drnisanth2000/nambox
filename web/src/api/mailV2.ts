@@ -4,6 +4,7 @@
 import type { NamBoxApi, Registry, RecordView } from './contract.js';
 import { NetworkError } from './errors.js';
 import { HttpError } from './http/HttpApi.js';
+import { CfReauthError, namboxFetch } from './http/transport.js';
 
 export type GmailCategory = 'primary' | 'promotions' | 'social' | 'updates' | 'forums';
 export type GmailFolderKind = 'inbox' | 'bin' | 'spam' | 'all_mail';
@@ -134,12 +135,12 @@ export function createHttpMailV2Api(
     let res: Response;
     let text: string;
     try {
-      res = await fetchFn(`${baseUrl}/api/v1${path}`, {
+      res = await namboxFetch(`${baseUrl}/api/v1${path}`, {
         method: 'GET',
-        credentials: 'same-origin',
-      });
+      }, { fetchImpl: fetchFn, readOnly: true });
       text = await res.text();
-    } catch {
+    } catch (err) {
+      if (err instanceof CfReauthError) throw err;
       throw new NetworkError('Could not reach the NamBox server');
     }
     let parsed: unknown = undefined;

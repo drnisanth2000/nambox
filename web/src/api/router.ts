@@ -1,5 +1,6 @@
 // GB6 typed client helpers for Smart Router status, 3-way blind Study, and Workspace Context Cards.
 import type { MailChoice } from './contract'
+import { namboxFetch } from './http/transport'
 
 export type ThreeWayEngineKey = 'generative_llm' | 'decision_model' | 'local_ml_rules'
 export type OptionLabel = 'Option A' | 'Option B' | 'Option C'
@@ -140,15 +141,14 @@ async function requestJson<T>(
 ): Promise<T> {
   const baseUrl = (opts.baseUrl ?? '').replace(/\/+$/, '')
   const fetchFn = opts.fetch ?? ((...args) => globalThis.fetch(...args))
-  const res = await fetchFn(`${baseUrl}/api/v1${path}`, {
+  const res = await namboxFetch(`${baseUrl}/api/v1${path}`, {
     method,
-    credentials: 'same-origin',
     headers: {
       ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
       ...headers,
     },
     ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-  })
+  }, { fetchImpl: fetchFn, readOnly: method === 'GET' })
   const text = await res.text()
   let parsed: Record<string, unknown> = {}
   if (text.length > 0) {

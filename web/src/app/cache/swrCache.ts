@@ -24,6 +24,7 @@ interface InflightEntry<T> {
 
 export const WIPE_EVENTS = [
   'nambox:unauthorized',
+  'nambox:cf-reauth',
   'nambox:logout',
   'nambox:device-revoked',
   'nambox:record-erased',
@@ -105,7 +106,7 @@ export class SwrCache {
   async fetch<T>(
     key: string,
     fetcher: () => Promise<T>,
-    opts?: { onUpdate?: (value: T) => void; force?: boolean },
+    opts?: { onUpdate?: (value: T) => void; onError?: (error: unknown) => void; force?: boolean },
   ): Promise<T> {
     const res = await this.fetchWithMeta(key, fetcher, opts)
     return res.value
@@ -115,7 +116,7 @@ export class SwrCache {
   async fetchWithMeta<T>(
     key: string,
     fetcher: () => Promise<T>,
-    opts?: { onUpdate?: (value: T) => void; force?: boolean },
+    opts?: { onUpdate?: (value: T) => void; onError?: (error: unknown) => void; force?: boolean },
   ): Promise<{ value: T; committed: boolean }> {
     if (!opts?.force) {
       const cached = this.get<T>(key)
@@ -133,8 +134,12 @@ export class SwrCache {
                 opts?.onUpdate?.(next.value)
               }
             })
-            .catch(() => {
-              // Background revalidation errors leave the existing cached entry untouched.
+            .catch((err: unknown) => {
+              // Background revalidation errors leave the existing cached entry untouched
+              // and surface refreshError to callers when no wipe occurred.
+              if (epochAtRevalidate === this.wipeEpoch) {
+                opts?.onError?.(err)
+              }
             })
         }
         return { value: cached.value, committed: true }

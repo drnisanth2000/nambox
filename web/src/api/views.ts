@@ -2,6 +2,7 @@
 // projections (/api/v1/views/lifemap, /api/v1/views/lifemap/history, /api/v1/views/outbox),
 // plus a stand-in adapter that derives the exact same projections live from NamBoxApi.
 import type { ActionType, NamBoxApi, ProposalState, RecordView } from './contract'
+import { namboxFetch } from './http/transport'
 import { loadAllKindRecords } from './mailV2'
 
 export type OutboxTab = 'scheduled' | 'queue' | 'done'
@@ -181,7 +182,7 @@ export function createHttpViewsApi(opts: {
       }
     }
     const url = qs.size > 0 ? `${path}?${qs.toString()}` : path
-    const res = await fetchImpl(url, { credentials: 'same-origin' })
+    const res = await namboxFetch(url, { method: 'GET' }, { fetchImpl, readOnly: true })
     notifyUnauthorizedIf401(res.status, opts.onUnauthorized)
     const body = await res.json().catch(() => ({}))
     if (!res.ok) {

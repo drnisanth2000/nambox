@@ -33,7 +33,8 @@ import {
   type CustomCodebookTerm,
 } from '../../api/ai'
 import { ApiError } from '../../api/errors'
-import { useApi, useNotifyWrite, useV2Api } from '../../app/ApiContext'
+import { CF_REAUTH_EVENT, namboxFetch } from '../../api/http/transport'
+import { useApi, useNotifyWrite, useSwrCache, useV2Api } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
 import { Link, navigate, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
@@ -430,9 +431,12 @@ interface OwnerDecryptedContent {
 export interface InboxProps {
   activeTab?: GmailTabKey
   activeLabel?: string | null
+  activeNbLabel?: string | null
   availableLabels?: readonly string[]
+  availableNbLabels?: readonly { key: string; label: string }[]
   onSelectTab?: (tab: GmailTabKey) => void
   onSelectLabel?: (label: string | null) => void
+  onSelectNbLabel?: (nbLabel: string | null) => void
   hideWorkspaceChips?: boolean
 }
 
@@ -482,24 +486,32 @@ function checkCompactViewport(): boolean {
 export function Inbox({
   activeTab: propTab,
   activeLabel: propLabel,
+  activeNbLabel: propNbLabel,
+  availableNbLabels = [],
   onSelectTab,
   onSelectLabel,
+  onSelectNbLabel,
   hideWorkspaceChips = false,
 }: InboxProps = {}) {
   const api = useApi()
   const v2Api = useV2Api()
+  const cache = useSwrCache()
   const notifyWrite = useNotifyWrite()
   const search = useLocationSearch()
   const params = new URLSearchParams(search)
   const rawTab = params.get('tab')
   const activeTab: GmailTabKey = propTab ?? (isGmailTabKey(rawTab) ? rawTab : 'primary')
-  const activeLabel = propLabel !== undefined ? propLabel : (params.get('label') || null)
+  const activeLabel = propLabel !== undefined ? propLabel : (params.get('email_label') || params.get('label') || null)
+  const activeNbLabel = propNbLabel !== undefined ? propNbLabel : (params.get('nb_label') || null)
   const readOnlyTab = isReadOnlyMailTab(activeTab)
 
   const [page, setPage] = useState(1)
   const [pageCursors, setPageCursors] = useState<Array<string | null>>([null])
   const currentCursor = pageCursors[page - 1] ?? null
   const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
+  const [localRecordPatches, setLocalRecordPatches] = useState<
+    Record<string, { fields: Record<string, unknown>; versionId?: string; contentHash?: string }>
+  >({})
   const loadingBodiesRef = useRef<Set<string>>(new Set())
   const bodyEpochRef = useRef(0)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
@@ -517,7 +529,7 @@ export function Inbox({
       .catch(() => {
         // Stand-in / unauthenticated harnesses without /api/v1/codebook/custom-terms
       })
-    void fetch('/api/v1/workflows/send-as', { method: 'GET', credentials: 'same-origin' })
+    void namboxFetch('/api/v1/workflows/send-as', { method: 'GET' }, { readOnly: true })
       .then(async (res) => {
         if (!res.ok) return
         const data = (await res.json()) as { identities?: Array<{ address?: string }> }
@@ -537,12 +549,13 @@ export function Inbox({
     }
   }, [])
 
-  // V2-25 (Major #5 + Qodo #4): Deterministically wipe cached plaintext bodies & custom terms on logout, 401, device revoke, or record erase.
+  // V2-25 (Major #5 + Qodo #4 + R3-02): Deterministically wipe cached plaintext bodies & custom terms on logout, 401, CF re-auth, device revoke, or record erase.
   useEffect(() => {
     const clearAll = () => {
       bodyEpochRef.current += 1
       loadingBodiesRef.current.clear()
       setLoadedBodies({})
+      setLocalRecordPatches({})
       setLoadingBodyIds(new Set())
       setCustomCodebookTerms([])
       setSendAsAddresses([])
@@ -578,17 +591,20 @@ export function Inbox({
     }
     window.addEventListener('nambox:logout', clearAll)
     window.addEventListener('nambox:unauthorized', clearAll)
+    window.addEventListener(CF_REAUTH_EVENT, clearAll)
     window.addEventListener('nambox:device-revoked', clearAll)
     window.addEventListener('nambox:record-erased', onErased)
     return () => {
       window.removeEventListener('nambox:logout', clearAll)
       window.removeEventListener('nambox:unauthorized', clearAll)
+      window.removeEventListener(CF_REAUTH_EVENT, clearAll)
       window.removeEventListener('nambox:device-revoked', clearAll)
       window.removeEventListener('nambox:record-erased', onErased)
     }
   }, [])
 
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
+  const mailCacheKey = `inbox:mail:${readOnlyTab ? 'ro' : 'active'}:el=${activeLabel ?? ''}:nb=${activeNbLabel ?? ''}:p${page}:${currentCursor ?? 'first'}`
   const mail = useApiData(
     async () => ({
       requestedCursor: currentCursor,
@@ -597,10 +613,12 @@ export function Inbox({
         limit: INBOX_PAGE_SIZE,
         cursor: currentCursor,
         inbox_only: !readOnlyTab,
+        ...(activeLabel ? { email_label: activeLabel } : {}),
+        ...(activeNbLabel ? { nb_label: activeNbLabel } : {}),
       }),
     }),
-    [v2Api, currentCursor, readOnlyTab],
-    { cacheKey: `inbox:mail:${readOnlyTab ? 'ro' : 'active'}:p${page}:${currentCursor ?? 'first'}` },
+    [v2Api, currentCursor, readOnlyTab, activeLabel, activeNbLabel],
+    { cacheKey: mailCacheKey },
   )
   const captures = useApiData(loadCapturedNotes, [], { cacheKey: 'inbox:captures' })
   const proposals = useApiData((a) => a.listProposals(), [], { cacheKey: 'inbox:proposals' })
@@ -735,7 +753,7 @@ export function Inbox({
   useEffect(() => {
     setPage(1)
     setPageCursors([null])
-  }, [activeTab, activeLabel, view, triageTab, priorityFilter, search])
+  }, [activeTab, activeLabel, activeNbLabel, view, triageTab, priorityFilter, search])
 
   const closeMobileDrawer = useCallback(() => {
     setMobileDrawerOpen(false)
@@ -787,8 +805,20 @@ export function Inbox({
   )
 
   const slimItems = useMemo(
-    () => (mail.data?.data.items ?? []).filter((m) => !m.trashed),
-    [mail.data],
+    () =>
+      (mail.data?.data.items ?? [])
+        .filter((m) => !m.trashed)
+        .map((m) => {
+          const patch = localRecordPatches[m.id]
+          if (!patch) return m
+          return {
+            ...m,
+            ...(patch.versionId ? { current_version_id: patch.versionId } : {}),
+            ...(patch.contentHash ? { content_hash: patch.contentHash } : {}),
+            fields: { ...m.fields, ...patch.fields },
+          }
+        }),
+    [mail.data, localRecordPatches],
   )
   const all = useMemo(
     () => slimItems.map((m) => slimToRecordView(m, loadedBodies[`${m.id}:${m.current_version_id}`])),
@@ -927,6 +957,7 @@ export function Inbox({
   const isUnfilteredPrimary =
     activeTab === 'primary'
     && !activeLabel
+    && !activeNbLabel
     && view === null
     && triageTab === 'needs_you'
     && priorityFilter === 'all'
@@ -966,10 +997,9 @@ export function Inbox({
       const target = shown.find((m) => m.id === id)
       if (!target) continue
       loadingPhiIdsRef.current.add(id)
-      void fetch(`/api/v1/patient/${encodeURIComponent(id)}/view`, {
+      void namboxFetch(`/api/v1/patient/${encodeURIComponent(id)}/view`, {
         method: 'GET',
-        credentials: 'same-origin',
-      })
+      }, { readOnly: true })
         .then(async (res) => {
           if (res.status === 401 && typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
@@ -1900,9 +1930,8 @@ export function Inbox({
         setSyncError('Could not update Patient / Classified status.')
         return
       }
-      const res = await fetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
+      const res = await namboxFetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: {
           'sec-fetch-site': 'same-origin',
           'content-type': 'application/json',
@@ -2108,6 +2137,50 @@ export function Inbox({
     }
   }
 
+  // R3-03: Patch a single mail record in local state + SwrCache instead of wiping/reloading the full 990-row Inbox.
+  function patchSingleRecordInCache(
+    recordId: string,
+    fieldPatch: Record<string, unknown>,
+    versionMeta?: { versionId?: string; contentHash?: string },
+  ) {
+    setLocalRecordPatches((prev) => {
+      const existing = prev[recordId]
+      return {
+        ...prev,
+        [recordId]: {
+          fields: { ...(existing?.fields ?? {}), ...fieldPatch },
+          ...(versionMeta?.versionId
+            ? { versionId: versionMeta.versionId }
+            : existing?.versionId
+              ? { versionId: existing.versionId }
+              : {}),
+          ...(versionMeta?.contentHash
+            ? { contentHash: versionMeta.contentHash }
+            : existing?.contentHash
+              ? { contentHash: existing.contentHash }
+              : {}),
+        },
+      }
+    })
+    const cached = cache.get<{ requestedCursor: string | null; data: { items: SlimRecordItem[]; next_cursor: string | null; total_count?: number } }>(mailCacheKey)
+    if (cached) {
+      const updatedItems = cached.value.data.items.map((item) =>
+        item.id === recordId
+          ? {
+            ...item,
+            ...(versionMeta?.versionId ? { current_version_id: versionMeta.versionId } : {}),
+            ...(versionMeta?.contentHash ? { content_hash: versionMeta.contentHash } : {}),
+            fields: { ...item.fields, ...fieldPatch },
+          }
+          : item,
+      )
+      cache.set(mailCacheKey, {
+        ...cached.value,
+        data: { ...cached.value.data, items: updatedItems },
+      })
+    }
+  }
+
   // R24/R25: Real-time draft-only Ask AI to revise (blocked on Patient/Classified, zero AI calls on Approve)
   async function handleReviseDraftWithAi(
     targetMail: RecordView,
@@ -2119,7 +2192,18 @@ export function Inbox({
       instruction,
       current_draft: draft as unknown as Record<string, unknown>,
     })
-    await Promise.resolve(mail.reload())
+    patchSingleRecordInCache(
+      targetMail.id,
+      {
+        ...(res.patch ?? {}),
+        ai_last_redacted_prompt: res.redacted_prompt,
+        ai_last_raw_response: res.raw_response,
+      },
+      {
+        ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
+        ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
+      },
+    )
     if (mountedRef.current) {
       setSyncNotice(`Draft revised (${res.provider}).`)
     }
@@ -2132,7 +2216,18 @@ export function Inbox({
       record_id: targetMail.id,
       retention: draft.retention,
     })
-    await Promise.resolve(mail.reload())
+    patchSingleRecordInCache(
+      targetMail.id,
+      {
+        kept_summary: res.summary,
+        ai_last_redacted_prompt: res.redacted_prompt,
+        ai_last_raw_response: res.raw_response,
+      },
+      {
+        ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
+        ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
+      },
+    )
     if (mountedRef.current) {
       setSyncNotice(`Summary refreshed (${res.provider}).`)
     }
@@ -2145,7 +2240,18 @@ export function Inbox({
       record_id: targetMail.id,
       current_reply: draft.replyText,
     })
-    await Promise.resolve(mail.reload())
+    patchSingleRecordInCache(
+      targetMail.id,
+      {
+        draft_reply: res.reply_text,
+        ai_last_redacted_prompt: res.redacted_prompt,
+        ai_last_raw_response: res.raw_response,
+      },
+      {
+        ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
+        ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
+      },
+    )
     if (mountedRef.current) {
       setSyncNotice(`Reply re-drafted (${res.provider}).`)
     }
@@ -2219,10 +2325,28 @@ export function Inbox({
       return
     }
     const next = new URLSearchParams(search)
+    next.delete('email_label')
     next.delete('label')
     const qs = next.toString()
     navigate(qs ? `/inbox?${qs}` : '/inbox')
   }
+
+  function clearActiveNbLabel() {
+    if (onSelectNbLabel) {
+      onSelectNbLabel(null)
+      return
+    }
+    const next = new URLSearchParams(search)
+    next.delete('nb_label')
+    const qs = next.toString()
+    navigate(qs ? `/inbox?${qs}` : '/inbox')
+  }
+
+  const activeNbLabelDisplay = activeNbLabel
+    ? (availableNbLabels.find(
+      (l) => l.key.toLowerCase() === activeNbLabel.toLowerCase() || l.label.toLowerCase() === activeNbLabel.toLowerCase(),
+    )?.label ?? activeNbLabel)
+    : null
 
   return (
     <div
@@ -2446,11 +2570,24 @@ export function Inbox({
                   <button
                     type="button"
                     className={css.activeLabelChip}
+                    data-testid="active-email-label-chip"
                     onClick={clearActiveLabel}
-                    title="Clear label filter"
+                    title="Clear email label filter"
                   >
-                    <span>Label: {activeLabel}</span>
-                    <span aria-hidden="true">×</span>
+                    <span>Email Label: {activeLabel}</span>
+                    <span aria-hidden="true">× Clear</span>
+                  </button>
+                ) : null}
+                {activeNbLabelDisplay ? (
+                  <button
+                    type="button"
+                    className={css.activeLabelChip}
+                    data-testid="active-nb-label-chip"
+                    onClick={clearActiveNbLabel}
+                    title="Clear NB label filter"
+                  >
+                    <span>NB Label: {activeNbLabelDisplay}</span>
+                    <span aria-hidden="true">× Clear</span>
                   </button>
                 ) : null}
               </div>
@@ -2494,7 +2631,28 @@ export function Inbox({
             </div>
           ) : null}
 
-          {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
+          {mail.refreshError && mail.status === 'ready' ? (
+            <div
+              role="status"
+              className={css.batchBar}
+              data-testid="inbox-refresh-error-banner"
+              style={{ background: '#FEF3C7', borderColor: '#F59E0B', color: '#78350F' }}
+            >
+              <span>Could not refresh mail — showing last loaded messages.</span>
+              <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
+                Retry
+              </button>
+            </div>
+          ) : null}
+
+          {mail.status === 'error' ? (
+            <div role="alert" className={css.error} data-testid="inbox-cold-error">
+              <span>The mail could not load.</span>{' '}
+              <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
+                Retry
+              </button>
+            </div>
+          ) : null}
           {mail.status === 'ready' && shown.length === 0 ? (
             <p className={css.note}>
               {triageTab === 'ready'
@@ -2505,9 +2663,11 @@ export function Inbox({
                     ? `No mail in ${labelOf(view)}.`
                     : activeLabel
                       ? `No mail labeled ${activeLabel}.`
-                      : activeTab !== 'primary'
-                        ? `No mail in ${activeTab}.`
-                        : 'No mail yet.'}
+                      : activeNbLabelDisplay
+                        ? `No mail with NB label ${activeNbLabelDisplay}.`
+                        : activeTab !== 'primary'
+                          ? `No mail in ${activeTab}.`
+                          : 'No mail yet.'}
             </p>
           ) : null}
 

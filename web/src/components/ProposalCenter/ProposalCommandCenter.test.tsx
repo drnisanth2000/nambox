@@ -681,6 +681,11 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.getByTestId('categorisation-compact-summary')).toBeTruthy()
     fireEvent.click(screen.getByTestId('categorisation-toggle'))
     expect(screen.getByTestId('categorisation-editor')).toBeTruthy()
+    // R3-04 (D2): Department dropdown removed from V2 Core UI
+    expect(screen.queryByLabelText('Department')).toBeNull()
+    // R3-05 (D17): Provider-agnostic Email Labels and Email Disposition wording
+    expect(screen.getByRole('group', { name: 'Email Labels' })).toBeTruthy()
+    expect(screen.getByRole('radiogroup', { name: 'Email Disposition' })).toBeTruthy()
 
     // MAJOR-3 (V2-25): nambox:logout wipes in-memory custom Codebook terms
     fireEvent(window, new CustomEvent('nambox:logout'))

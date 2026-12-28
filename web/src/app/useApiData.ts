@@ -6,6 +6,7 @@ export type ApiData<T> = {
   status: 'loading' | 'ready' | 'error'
   data?: T
   error?: unknown
+  refreshError?: unknown
   reload(): void
 }
 
@@ -20,7 +21,7 @@ export interface UseApiDataOptions {
   keepPreviousData?: boolean
 }
 
-type State<T> = { status: 'loading' | 'ready' | 'error'; data?: T; error?: unknown }
+type State<T> = { status: 'loading' | 'ready' | 'error'; data?: T; error?: unknown; refreshError?: unknown }
 
 const SIMPLE_API_CALL = /^\(?\s*([a-zA-Z_$][\w$]*)\s*\)?\s*=>\s*\1\.([a-zA-Z_$][\w$]*)\(\s*\)$/
 // `listDevices` stays mounted on Settings across `revokeDevice()` (which dispatches `nambox:device-revoked`),
@@ -120,6 +121,17 @@ export function useApiData<T>(
           onUpdate: (next) => {
             if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data: next })
           },
+          onError: (error) => {
+            if (current && cache.getEpoch() === startEpoch) {
+              setState((s) =>
+                keepPreviousData && s.data !== undefined
+                  ? { status: 'ready', data: s.data, refreshError: error }
+                  : hit
+                    ? { status: 'ready', data: hit.value, refreshError: error }
+                    : { status: 'error', error },
+              )
+            }
+          },
         })
         .then(
           (res) => {
@@ -145,7 +157,15 @@ export function useApiData<T>(
               maybeRetryEpochChange()
               return
             }
-            if (!hit) setState({ status: 'error', error })
+            setState((s) => {
+              if (keepPreviousData && s.data !== undefined) {
+                return { status: 'ready', data: s.data, refreshError: error }
+              }
+              if (hit) {
+                return { status: 'ready', data: hit.value, refreshError: error }
+              }
+              return { status: 'error', error }
+            })
           },
         )
     } else {
@@ -160,7 +180,13 @@ export function useApiData<T>(
           if (current && cache.getEpoch() === startEpoch) setState({ status: 'ready', data })
         },
         (error: unknown) => {
-          if (current && cache.getEpoch() === startEpoch) setState({ status: 'error', error })
+          if (current && cache.getEpoch() === startEpoch) {
+            setState((s) =>
+              keepPreviousData && s.data !== undefined
+                ? { status: 'ready', data: s.data, refreshError: error }
+                : { status: 'error', error },
+            )
+          }
         },
       )
     }

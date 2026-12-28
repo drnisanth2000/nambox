@@ -1,5 +1,6 @@
 // GB10 (V2-37): Typed web client helpers for Quick Capture (`/api/v1/capture`)
 // and owner-only scoped iPhone Shortcut tokens (`/api/v1/capture/tokens`).
+import { namboxFetch } from './http/transport'
 
 export type CaptureSource = 'web_modal' | 'iphone_shortcut' | 'share_sheet'
 
@@ -68,9 +69,8 @@ export async function submitQuickCapture(
   payload: CapturePayload,
   idempotencyKey?: string,
 ): Promise<CaptureReceipt> {
-  const res = await fetch('/api/v1/capture', {
+  const res = await namboxFetch('/api/v1/capture', {
     method: 'POST',
-    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
       ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
@@ -93,7 +93,7 @@ export async function listCaptureTokens(): Promise<{
   tokens: PublicCaptureToken[]
   shortcut_setup: AppleShortcutSetup
 }> {
-  const res = await fetch('/api/v1/capture/tokens', { credentials: 'same-origin' })
+  const res = await namboxFetch('/api/v1/capture/tokens', { method: 'GET' }, { readOnly: true })
   notifyUnauthorizedIf401(res.status)
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
@@ -107,9 +107,8 @@ export async function listCaptureTokens(): Promise<{
 }
 
 export async function mintCaptureToken(label: string, ttlDays = 90): Promise<MintedCaptureToken> {
-  const res = await fetch('/api/v1/capture/tokens', {
+  const res = await namboxFetch('/api/v1/capture/tokens', {
     method: 'POST',
-    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ label, ttl_days: ttlDays }),
   })
@@ -126,9 +125,8 @@ export async function mintCaptureToken(label: string, ttlDays = 90): Promise<Min
 }
 
 export async function revokeCaptureToken(tokenId: string): Promise<{ id: string; revoked: true; revoked_at: string }> {
-  const res = await fetch(`/api/v1/capture/tokens/${encodeURIComponent(tokenId)}`, {
+  const res = await namboxFetch(`/api/v1/capture/tokens/${encodeURIComponent(tokenId)}`, {
     method: 'DELETE',
-    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: '{}',
   })

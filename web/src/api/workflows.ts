@@ -1,5 +1,6 @@
 // GB8 (V2-18..V2-22, V2-25): Typed web client helpers for Daily Workflows API (/api/v1/workflows/*).
 import type { ActionProposal, Proposal } from './contract'
+import { namboxFetch } from './http/transport'
 
 export type EmailRetentionChoice =
   | 'keep_short_summary'
@@ -152,9 +153,8 @@ function notifyUnauthorizedIf401(status: number): void {
 }
 
 async function postWorkflowJson<T>(path: string, body: Record<string, unknown>, idempotencyKey?: string): Promise<T> {
-  const res = await fetch(path, {
+  const res = await namboxFetch(path, {
     method: 'POST',
-    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
       ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
@@ -173,7 +173,7 @@ async function postWorkflowJson<T>(path: string, body: Record<string, unknown>, 
 }
 
 export async function fetchVerifiedSendAs(): Promise<VerifiedSendAsIdentity[]> {
-  const res = await fetch('/api/v1/workflows/send-as', { credentials: 'same-origin' })
+  const res = await namboxFetch('/api/v1/workflows/send-as', { method: 'GET' }, { readOnly: true })
   notifyUnauthorizedIf401(res.status)
   if (!res.ok) throw new Error(`Could not load verified send-as addresses (${res.status})`)
   const data = (await res.json()) as { identities?: VerifiedSendAsIdentity[] }

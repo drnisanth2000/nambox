@@ -59,8 +59,19 @@ export function ApiProvider({
 
   useEffect(() => {
     const detach = cache.attachWipeListeners()
+    const onTaxonomyUpdated = () => {
+      cache.invalidate('shell:taxonomy')
+      cache.invalidate('shell:registry')
+      setWrites((n) => n + 1)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
+    }
     return () => {
       detach()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
+      }
       cache.clear()
     }
   }, [cache])
@@ -72,6 +83,15 @@ export function ApiProvider({
     return subscribeLiveEvents(
       (ev) => {
         if (ev.type === 'record.erased') return
+        if (ev.type === 'taxonomy.updated') {
+          cache.invalidate('shell:taxonomy')
+          cache.invalidate('shell:registry')
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('nambox:taxonomy-updated'))
+          }
+          setWrites((n) => n + 1)
+          return
+        }
         cache.markStale()
         setWrites((n) => n + 1)
       },

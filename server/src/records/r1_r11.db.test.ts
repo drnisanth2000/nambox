@@ -13,6 +13,8 @@ import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import { Keyring } from '../secrets/keyring.js';
 import { SecretStore } from '../secrets/store.js';
 import { SettingsConfigService } from '../setup/SettingsConfigService.js';
+import { TaxonomyService } from '../setup/TaxonomyService.js';
+import { EventBus, type LiveEvent } from '../web/events.js';
 import { ServerApi } from './ServerApi.js';
 import { fixedClock } from '../../../web/src/api/clock.js';
 
@@ -203,5 +205,134 @@ describe('PR 1 (R1–R11) real Postgres 17 HTTP integration', () => {
     const verifySql = db.as('nambox_verify');
     const chain = await withTenant(verifySql, tenantId, (tx) => verifyAuditChain(tx));
     expect(chain.ok).toBe(true);
+  }, 30_000);
+
+  it('supports email_label/gmail_label/nb_label filters with PHI exclusion, staging /mail/labels fallback, and POST /settings/taxonomy/item', async () => {
+    const r3TenantId = uuidv7();
+    await createTenant(db.as('nambox_migrate'), r3TenantId, 'Synthetic R3 Labels Tenant');
+    const appSql = db.as('nambox_app');
+    const clock = fixedClock('2026-12-28T12:00:00Z');
+    const records = new ServerApi({ sql: appSql, tenantId: r3TenantId, clock });
+    const taxonomy = new TaxonomyService({ sql: appSql, tenantId: r3TenantId });
+    const eventBus = new EventBus();
+    const events: LiveEvent[] = [];
+    eventBus.subscribe((ev) => events.push(ev), { tenantId: r3TenantId });
+    const app = createApp({ records, taxonomy, eventBus, tenantId: r3TenantId });
+
+    const gmailMailId = uuidv7();
+    const emailLabelsMailId = uuidv7();
+    const phiMailId = uuidv7();
+
+    await withTenant(appSql, r3TenantId, async (tx) => {
+      await createRecord(tx, r3TenantId, {
+        recordId: gmailMailId,
+        kind: 'mail',
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Vendor Receipt — Gmail Label',
+            sender: 'receipts@vendor.example.test',
+            gmail_state: { labels: ['INBOX', 'UNREAD', 'Vendor Bills'] },
+            nb_labels: ['Needs Reply'],
+          },
+          body: 'Synthetic receipt body.',
+          attachments: [],
+          trashed: false,
+        },
+      });
+      await createRecord(tx, r3TenantId, {
+        recordId: emailLabelsMailId,
+        kind: 'mail',
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Tax Notice — Email Labels',
+            sender: 'notice@tax.example.test',
+            email_labels: ['Tax-2026', 'SENT'],
+            nb_labels: ['Waiting on'],
+          },
+          body: 'Synthetic tax notice body.',
+          attachments: [],
+          trashed: false,
+        },
+      });
+      // PHI record with matching labels must NEVER be returned by label filters or /mail/labels fallback
+      await createRecord(tx, r3TenantId, {
+        recordId: phiMailId,
+        kind: 'mail',
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Classified Clinical Case',
+            sensitivity: 'phi',
+            gmail_state: { labels: ['Vendor Bills', 'Secret-PHI-Label'] },
+            nb_labels: ['Needs Reply'],
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+      });
+    });
+
+    // email_label matches gmail_state.labels case-insensitively and excludes PHI
+    const byEmailLbl = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { email_label: 'vendor bills', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byEmailLbl.total_count).toBe(1);
+    expect(byEmailLbl.items.map((r) => r.id)).toEqual([gmailMailId]);
+
+    // gmail_label alias works identically and matches email_labels too
+    const byGmailAlias = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { gmail_label: 'tax-2026', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byGmailAlias.total_count).toBe(1);
+    expect(byGmailAlias.items.map((r) => r.id)).toEqual([emailLabelsMailId]);
+
+    // nb_label matches fields->nb_labels case-insensitively and excludes PHI
+    const byNbLbl = (await (
+      await app.request(postJson('/api/v1/records/slim-query', { nb_label: 'needs reply', limit: 10 }))
+    ).json()) as { items: Array<{ id: string }>; total_count: number };
+    expect(byNbLbl.total_count).toBe(1);
+    expect(byNbLbl.items.map((r) => r.id)).toEqual([gmailMailId]);
+
+    // GET /api/v1/mail/labels falls back to non-PHI seeded labels, excluding system tokens & PHI labels
+    const labelsRes = await app.request('/api/v1/mail/labels');
+    expect(labelsRes.status).toBe(200);
+    const labelsBody = (await labelsRes.json()) as { labels: string[] };
+    expect(labelsBody.labels).toEqual(['Tax-2026', 'Vendor Bills']);
+
+    // POST /api/v1/settings/taxonomy/item creates item and emits taxonomy.updated + records.changed
+    const addRes = await app.request(postJson('/api/v1/settings/taxonomy/item', {
+      group: 'tags',
+      label: 'Insurance',
+    }));
+    expect(addRes.status).toBe(200);
+    const addBody = (await addRes.json()) as {
+      item: { id: string; name: string };
+      taxonomy: { tags: Array<{ id: string; name: string }> };
+      created: boolean;
+    };
+    expect(addBody.created).toBe(true);
+    expect(addBody.item.id).toBe('tag-insurance');
+    expect(addBody.item.name).toBe('Insurance');
+    expect(events.some((e) => e.type === 'taxonomy.updated')).toBe(true);
+    expect(events.some((e) => e.type === 'records.changed')).toBe(true);
+
+    // Idempotent second call returns created: false
+    const addDupRes = await app.request(postJson('/api/v1/settings/taxonomy/item', {
+      group: 'tags',
+      label: 'insurance',
+    }));
+    expect(addDupRes.status).toBe(200);
+    const addDupBody = (await addDupRes.json()) as { created: boolean; item: { id: string } };
+    expect(addDupBody.created).toBe(false);
+    expect(addDupBody.item.id).toBe('tag-insurance');
   }, 30_000);
 });

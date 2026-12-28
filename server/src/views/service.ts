@@ -6,6 +6,7 @@ import type { Sql } from 'postgres';
 import type { ActionType, ProposalState } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import { withTenant } from '../db/tenant.js';
+import { INTERNAL_RECORD_KINDS_PG } from '../records/internalKinds.js';
 import type {
   LifeMapHistoryResponse,
   LifeMapItem,
@@ -587,6 +588,7 @@ export class ViewsService {
           FROM v_current_records
          WHERE deleted_at IS NULL
            AND NOT trashed
+           AND kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
            AND completed_at IS NOT NULL
            AND sensitivity NOT IN ('phi', 'vault')
            AND (${workspace}::text IS NULL OR EXISTS (
@@ -612,6 +614,7 @@ export class ViewsService {
           FROM v_current_records
          WHERE deleted_at IS NULL
            AND NOT trashed
+           AND kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
            AND completed_at IS NOT NULL
            AND sensitivity NOT IN ('phi', 'vault')
            AND (${workspace}::text IS NULL OR EXISTS (
@@ -723,6 +726,7 @@ export class ViewsService {
             ON r.id = ol.about_record_id
            AND r.tenant_id = ol.tenant_id
            AND r.deleted_at IS NULL
+           AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
           LEFT JOIN LATERAL (
             SELECT reason, receipt
               FROM audit_events

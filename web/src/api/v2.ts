@@ -17,6 +17,7 @@ import type {
 } from './contract.js';
 import { ApiError, type ApiErrorCode, type ApiErrorExtra, NetworkError } from './errors.js';
 import { HttpError } from './http/HttpApi.js';
+import { CfReauthError, namboxFetch } from './http/transport.js';
 
 interface ErrorEnvelope {
   code?: unknown;
@@ -61,17 +62,20 @@ export function createHttpV2Api(opts: { baseUrl?: string; fetch?: typeof globalT
     let res: Response;
     let text: string;
     try {
-      res = await fetchFn(`${baseUrl}/api/v1${path}`, {
+      res = await namboxFetch(`${baseUrl}/api/v1${path}`, {
         method,
-        credentials: 'same-origin',
         headers: {
           ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
           ...(extraHeaders ?? {}),
         },
         ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+      }, {
+        fetchImpl: fetchFn,
+        readOnly: method === 'GET' || path === '/records/slim-query',
       });
       text = await res.text();
-    } catch {
+    } catch (err) {
+      if (err instanceof CfReauthError) throw err;
       throw new NetworkError('Could not reach the NamBox server');
     }
 
@@ -264,6 +268,8 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
       const workspace = trimOrNull(q.workspace)?.toLowerCase() ?? null;
       const tag = trimOrNull(q.tag)?.toLowerCase() ?? null;
       const department = trimOrNull(q.department)?.toLowerCase() ?? null;
+      const emailLabel = trimOrNull(q.email_label)?.toLowerCase() ?? null;
+      const nbLabel = trimOrNull(q.nb_label)?.toLowerCase() ?? null;
       const searchQ = trimOrNull(q.q)?.toLowerCase() ?? null;
       const cursor = trimOrNull(q.cursor);
       const [{ rows: all, customMock }, actions] = await Promise.all([
@@ -295,6 +301,24 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
         })
         .filter((item) => !tag || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && item.tags.some((t) => t.toLowerCase() === tag)))
         .filter((item) => !department || (item.sensitivity !== 'phi' && item.sensitivity !== 'vault' && (item.department ?? '').toLowerCase() === department))
+        .filter((item) => {
+          if (!emailLabel) return true;
+          if (item.sensitivity === 'phi' || item.sensitivity === 'vault') return false;
+          const gmailState = item.fields.gmail_state as { labels?: unknown } | undefined;
+          const labels = Array.isArray(gmailState?.labels)
+            ? gmailState.labels.filter((l): l is string => typeof l === 'string')
+            : [];
+          return labels.some((l) => l.trim().toLowerCase() === emailLabel);
+        })
+        .filter((item) => {
+          if (!nbLabel) return true;
+          if (item.sensitivity === 'phi' || item.sensitivity === 'vault') return false;
+          const nbLabels = stringArray(item.fields.nb_labels);
+          const singleNb = trimOrNull(item.fields.nb_label);
+          return nbLabels.some((l) => l.toLowerCase() === nbLabel)
+            || (singleNb !== null && singleNb.toLowerCase() === nbLabel)
+            || item.tags.some((t) => t.toLowerCase() === nbLabel);
+        })
         .filter((item) => {
           if (q.inbox_only !== true) return true;
           const state = typeof item.fields.inbox_state === 'string' ? item.fields.inbox_state.trim().toLowerCase() : 'triage';
@@ -469,6 +493,7 @@ const LIVE_EVENT_TYPES: readonly LiveEventType[] = [
   'proposals.changed',
   'actions.changed',
   'record.erased',
+  'taxonomy.updated',
 ];
 
 /** Subscribes to content-free SSE invalidation events from GET /api/v1/events. */
@@ -493,7 +518,7 @@ export function subscribeLiveEvents(
     if (closed || probingAuth || es.readyState !== EventSource.CLOSED) return;
     if (typeof globalThis.fetch !== 'function') return;
     probingAuth = true;
-    void globalThis.fetch(`${baseUrl}/api/v1/auth/status`, { credentials: 'same-origin' })
+    void namboxFetch(`${baseUrl}/api/v1/auth/status`, { method: 'GET' }, { readOnly: true })
       .then(async (res) => {
         if (closed) return;
         const body = res.ok ? await res.json().catch(() => null) as { authenticated?: boolean } | null : null;

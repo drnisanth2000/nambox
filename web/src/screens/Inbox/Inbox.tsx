@@ -3264,10 +3264,20 @@ export function Inbox({
             <BulkCleanupTab
               onRescuePersist={async (item) => {
                 const rec = await api.getRecord(item.id)
-                const existingAi =
-                  rec.current.fields.ai_suggestion && typeof rec.current.fields.ai_suggestion === 'object' && !Array.isArray(rec.current.fields.ai_suggestion)
-                    ? (rec.current.fields.ai_suggestion as Record<string, unknown>)
-                    : {}
+                let existingAi: Record<string, unknown> = {}
+                const rawAi = rec.current.fields.ai_suggestion
+                if (typeof rawAi === 'string' && rawAi.trim().startsWith('{')) {
+                  try {
+                    const parsed: unknown = JSON.parse(rawAi)
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                      existingAi = parsed as Record<string, unknown>
+                    }
+                  } catch {
+                    existingAi = {}
+                  }
+                } else if (rawAi && typeof rawAi === 'object' && !Array.isArray(rawAi)) {
+                  existingAi = rawAi as Record<string, unknown>
+                }
                 submitNonceRef.current += 1
                 const key = boundedKey('r3-bulk-keep', [rec.id, rec.current.content_hash], submitNonceRef.current)
                 await api.editRecord(
@@ -3277,7 +3287,7 @@ export function Inbox({
                   {
                     set: {
                       disposition: 'keep',
-                      ai_suggestion: { ...existingAi, disposition: 'keep' },
+                      ai_suggestion: JSON.stringify({ ...existingAi, disposition: 'keep' }),
                     },
                   },
                   key,

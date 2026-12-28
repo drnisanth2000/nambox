@@ -258,12 +258,13 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
       return row!.registry.facets.find((f) => f.key === 'workspace_tags')?.options?.map((o) => o.key) ?? [];
     };
 
-    // Qodo #3: archived Home & Bills must NOT be in registries workspace_tags options
-    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal']);
+    // Qodo #3 + CR Major #1: archived Home & Bills is excluded, while active names + historical
+    // rename alias ('Clinic') are preserved in registries workspace_tags options so existing mail stays valid.
+    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal', 'Clinic']);
 
     // Adding a workspace via addTaxonomyItem also updates registries workspace_tags options
     await taxonomyService.addTaxonomyItem('workspaces', 'Studio');
-    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal', 'Studio']);
+    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal', 'Studio', 'Clinic']);
 
     // Qodo #2: Late SetupService submitSetup merges new setup workspace into TaxonomyService & registry
     const setupService = new SetupService({ sql: appSql, tenantId, clock });
@@ -281,6 +282,30 @@ describe('Canonical TaxonomyService, INTERNAL_RECORD_KINDS & ensureRegistryFacet
     const afterSetup = await taxonomyService.getTaxonomyConfig();
     expect(afterSetup.workspaces.some((w) => w.name === 'Diagnostics' && !w.archived)).toBe(true);
     expect(await readWsOptions()).toContain('Diagnostics');
+
+    // CR Major #2: submitSetup with a subset of ALREADY-existing workspaces overwrites registries.workspace_tags
+    // to just ['Practice']; syncSetupWorkspaces must reconcile registries even when taxonomy itself is unchanged!
+    const subsetState = await setupService.submitSetup(
+      {
+        workspaces: [{ name: 'Practice', addresses: ['practice@example.test'] }],
+        pdf_folders: [{ path: '/Users/demo/NamBox-PDFs', keep_years: 2 }],
+      },
+      'cr-major-2-subset-setup-1',
+    );
+    expect(await readWsOptions()).toEqual(['Practice']);
+    await taxonomyService.syncSetupWorkspaces(subsetState.workspaces.map((w) => w.name));
+    expect(await readWsOptions()).toEqual(['Practice', 'Education', 'Personal', 'Studio', 'Diagnostics', 'Clinic']);
+
+    // CR Minor #3: creating a new active workspace named 'Clinic' strips 'Clinic' from ws-clinic's historical aliases
+    const withNewClinic = await taxonomyService.saveTaxonomyConfig({
+      ...afterSetup,
+      workspaces: [
+        ...afterSetup.workspaces,
+        { name: 'Clinic', color: '#E0F2FE', archived: false },
+      ],
+    });
+    const practiceWs = withNewClinic.workspaces.find((w) => w.id === 'ws-clinic');
+    expect(practiceWs?.aliases).toBeUndefined();
   }, 30_000);
 
   it('ensureRegistryFacets idempotently merges Round-3 kinds & facets into an existing tenant registry', async () => {

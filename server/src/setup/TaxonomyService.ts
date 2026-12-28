@@ -219,6 +219,21 @@ function normalizeTaxonomyList(
       ...(aliases.length > 0 ? { aliases } : {}),
     });
   }
+
+  // Strip any historical alias that now collides with an active item's current name.
+  const activeNames = new Set(
+    out.filter((item) => !item.archived).map((item) => item.name.toLowerCase()),
+  );
+  for (const item of out) {
+    if (!item.aliases || item.aliases.length === 0) continue;
+    const filtered = item.aliases.filter((a) => !activeNames.has(a.toLowerCase()));
+    if (filtered.length > 0) {
+      item.aliases = filtered;
+    } else {
+      delete item.aliases;
+    }
+  }
+
   return out;
 }
 
@@ -300,8 +315,10 @@ export class TaxonomyService {
   }
 
   /**
-   * Qodo #3: Synchronizes `registries.registry` `workspace_tags` facet `options` inside the same
-   * transaction so AI/registry consumers always see only the active (non-archived) workspace names.
+   * Qodo #3 + CR Major #1: Synchronizes `registries.registry` `workspace_tags` facet `options`
+   * inside the same transaction with active (non-archived) workspace names plus their historical
+   * rename `aliases` (deduped case-insensitively), so existing mail tagged with a pre-rename name
+   * remains valid on subsequent writes (`tagMail` / `editRecord`) while archived workspaces stay hidden.
    */
   private async syncRegistryWorkspaceOptions(
     tx: TransactionSql,
@@ -314,8 +331,28 @@ export class TaxonomyService {
     const registry = structuredClone(row.registry);
     const def = registry.facets?.find((f) => f.key === 'workspace_tags');
     if (!def) return;
-    const activeNames = workspaces.filter((w) => !w.archived).map((w) => w.name);
-    def.options = activeNames.map((name, position) => ({ key: name, label: name, position }));
+    const optionNames: string[] = [];
+    const seenLower = new Set<string>();
+    const activeWorkspaces = workspaces.filter((w) => !w.archived);
+    for (const ws of activeWorkspaces) {
+      const lower = ws.name.toLowerCase();
+      if (!seenLower.has(lower)) {
+        seenLower.add(lower);
+        optionNames.push(ws.name);
+      }
+    }
+    for (const ws of activeWorkspaces) {
+      for (const alias of ws.aliases ?? []) {
+        const trimmed = alias.trim();
+        if (!trimmed) continue;
+        const lower = trimmed.toLowerCase();
+        if (!seenLower.has(lower)) {
+          seenLower.add(lower);
+          optionNames.push(trimmed);
+        }
+      }
+    }
+    def.options = optionNames.map((name, position) => ({ key: name, label: name, position }));
     await tx`
       UPDATE registries
          SET registry = ${JSON.stringify(registry)}::text::jsonb
@@ -526,6 +563,7 @@ export class TaxonomyService {
       }
 
       if (!changed) {
+        await this.syncRegistryWorkspaceOptions(tx, current.workspaces);
         return current;
       }
 

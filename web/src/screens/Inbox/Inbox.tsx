@@ -839,6 +839,25 @@ export function Inbox({
     [tagOptions],
   )
 
+  const parseSuggestionObject = useCallback((raw: unknown): Record<string, unknown> => {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      if (!trimmed) return {}
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? { ...(parsed as Record<string, unknown>) }
+          : {}
+      } catch {
+        return {}
+      }
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return { ...(raw as Record<string, unknown>) }
+    }
+    return {}
+  }, [])
+
   const slimItems = useMemo(
     () =>
       (mail.data?.data.items ?? [])
@@ -851,10 +870,7 @@ export function Inbox({
             && (m.current_version_id === patch.baseVersionId
               || (patch.versionId !== undefined && m.current_version_id === patch.versionId))
           if (!matchesKnownVersion) return m
-          const existingAi =
-            m.fields.ai_suggestion && typeof m.fields.ai_suggestion === 'object' && !Array.isArray(m.fields.ai_suggestion)
-              ? (m.fields.ai_suggestion as Record<string, unknown>)
-              : {}
+          const existingAi = parseSuggestionObject(m.fields.ai_suggestion)
           return {
             ...m,
             ...(patch.versionId ? { current_version_id: patch.versionId } : {}),
@@ -865,7 +881,7 @@ export function Inbox({
             },
           }
         }),
-    [mail.data, localRecordPatches],
+    [mail.data, localRecordPatches, parseSuggestionObject],
   )
   const all = useMemo(
     () => slimItems.map((m) => slimToRecordView(m, loadedBodies[`${m.id}:${m.current_version_id}`])),
@@ -1990,6 +2006,7 @@ export function Inbox({
         setSyncError('Could not update Patient / Classified status.')
         return
       }
+      const startEpoch = bodyEpochRef.current
       const res = await namboxFetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
         method: 'POST',
         headers: {
@@ -2009,6 +2026,9 @@ export function Inbox({
         const data = (await res.json()) as {
           view?: { ownerVisible?: { subject?: string; body?: string; sender?: string } }
         }
+        if (!mountedRef.current || bodyEpochRef.current !== startEpoch || reauthPendingRef.current) {
+          return
+        }
         setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
         if (nextState && data.view?.ownerVisible) {
           setOwnerDecryptedViews((prev) => ({
@@ -2023,9 +2043,13 @@ export function Inbox({
         mail.reload()
         return
       }
-      setSyncError('Could not update Patient / Classified status.')
+      if (mountedRef.current) {
+        setSyncError('Could not update Patient / Classified status.')
+      }
     } catch {
-      setSyncError('Could not update Patient / Classified status.')
+      if (mountedRef.current) {
+        setSyncError('Could not update Patient / Classified status.')
+      }
     }
   }, [mail])
 
@@ -2209,21 +2233,27 @@ export function Inbox({
     const baseVersionId = targetMail.current.id
     setLocalRecordPatches((prev) => {
       const existing = prev[recordId]
-      const sameBase = existing && existing.baseVersionId === baseVersionId && existing.baseSeq === baseSeq
+      const sameBase = Boolean(
+        existing
+        && (
+          (existing.baseVersionId === baseVersionId && existing.baseSeq === baseSeq)
+          || (existing.versionId !== undefined && existing.versionId === baseVersionId)
+        ),
+      )
       return {
         ...prev,
         [recordId]: {
-          baseSeq,
-          baseVersionId,
-          aiSuggestionPatch: { ...(sameBase ? existing.aiSuggestionPatch : {}), ...aiSuggestionPatch },
+          baseSeq: sameBase && existing ? existing.baseSeq : baseSeq,
+          baseVersionId: sameBase && existing ? existing.baseVersionId : baseVersionId,
+          aiSuggestionPatch: { ...(sameBase && existing ? existing.aiSuggestionPatch : {}), ...aiSuggestionPatch },
           ...(versionMeta?.versionId
             ? { versionId: versionMeta.versionId }
-            : sameBase && existing.versionId
+            : sameBase && existing?.versionId
               ? { versionId: existing.versionId }
               : {}),
           ...(versionMeta?.contentHash
             ? { contentHash: versionMeta.contentHash }
-            : sameBase && existing.contentHash
+            : sameBase && existing?.contentHash
               ? { contentHash: existing.contentHash }
               : {}),
         },
@@ -2236,10 +2266,7 @@ export function Inbox({
         if (item.seq > baseSeq || (item.current_version_id !== baseVersionId && item.current_version_id !== versionMeta?.versionId)) {
           return item
         }
-        const existingAi =
-          item.fields.ai_suggestion && typeof item.fields.ai_suggestion === 'object' && !Array.isArray(item.fields.ai_suggestion)
-            ? (item.fields.ai_suggestion as Record<string, unknown>)
-            : {}
+        const existingAi = parseSuggestionObject(item.fields.ai_suggestion)
         return {
           ...item,
           ...(versionMeta?.versionId ? { current_version_id: versionMeta.versionId } : {}),

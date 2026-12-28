@@ -318,6 +318,8 @@ export interface SlimQuery {
   workspace?: string;
   tag?: string;
   department?: string;
+  email_label?: string;
+  nb_label?: string;
   include_trashed?: boolean;
   inbox_only?: boolean;
   q?: string;
@@ -373,7 +375,8 @@ export type LiveEventType =
   | 'records.changed'
   | 'proposals.changed'
   | 'actions.changed'
-  | 'record.erased';
+  | 'record.erased'
+  | 'taxonomy.updated';
 
 export interface LiveEvent {
   type: LiveEventType;

@@ -54,12 +54,16 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     { key: 'mail', label: 'Mail' },
     { key: 'note', label: 'Note' },
     { key: 'deal', label: 'Deal' },
+    { key: 'calendar_event', label: 'Calendar Event' },
+    { key: 'person_context_card', label: 'Person Context Card' },
+    { key: 'topic_context_card', label: 'Topic Context Card' },
+    { key: 'story', label: 'Story' },
   ],
   facets: [
     coreFacet('workspace_tags', 'Workspaces', 'multi_select', ['mail', 'note', 'deal'], 'many'),
     coreFacet('workspaces', 'Canonical Workspaces', 'text', ['mail', 'note', 'deal'], 'many'),
     coreFacet('tags', 'Tags', 'text', ['mail', 'note', 'deal'], 'many'),
-    coreFacet('title', 'Title', 'text', ['mail', 'note', 'deal']),
+    coreFacet('title', 'Title', 'text', ['mail', 'note', 'deal', 'calendar_event', 'story']),
     coreFacet('record_kind', 'Record Kind', 'text', ['mail', 'note', 'deal']),
     coreFacet('source_channel', 'Source Channel', 'text', ['mail', 'note', 'deal']),
     coreFacet('occurred_at', 'Occurred At', 'datetime', ['mail', 'note', 'deal']),
@@ -70,11 +74,29 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     coreFacet('waiting_on', 'Waiting On', 'text', ['mail', 'note', 'deal']),
     coreFacet('due_at', 'Due At', 'datetime', ['mail', 'note', 'deal']),
     coreFacet('completed_at', 'Completed At', 'datetime', ['mail', 'note', 'deal']),
+    // Triage, snooze, labels & drafts (`mail`, `note`, `deal`, Round-3 C5/D11)
+    coreFacet('inbox_state', 'Inbox State', 'text', ['mail', 'note']),
+    coreMailFacet('snoozed_until', 'Snoozed Until', 'datetime'),
+    coreMailFacet('snooze_note', 'Snooze Note', 'text'),
+    coreFacet('nb_labels', 'NamBox Labels', 'text', ['mail', 'note', 'deal'], 'many'),
+    coreFacet('priority', 'Priority', 'text', ['mail', 'note']),
+    coreMailFacet('draft_reply', 'Draft Reply', 'text'),
+    coreMailFacet('email_labels', 'Email Labels', 'text', 'many'),
     // Quick Capture (`note`, V2-37)
-    coreFacet('inbox_state', 'Inbox State', 'text', ['note']),
     coreFacet('url', 'Link', 'url', ['note']),
     coreFacet('media_types', 'Media Types', 'text', ['mail', 'note', 'deal'], 'many'),
     coreFacet('capture_token_id', 'Capture Token ID', 'text', ['note']),
+    // Calendar Events (`calendar_event`, Round-3 C5/D11)
+    coreFacet('event_start_at', 'Event Start', 'datetime', ['calendar_event']),
+    coreFacet('event_end_at', 'Event End', 'datetime', ['calendar_event']),
+    coreFacet('event_location', 'Event Location', 'text', ['calendar_event']),
+    coreFacet('event_notes', 'Event Notes', 'text', ['calendar_event']),
+    coreFacet('source_mail_id', 'Source Mail ID', 'text', ['calendar_event']),
+    // Stories (`story`, Round-3 C5/D11)
+    coreFacet('story_status', 'Story Status', 'text', ['story']),
+    coreFacet('story_summary', 'Story Summary', 'text', ['story']),
+    coreFacet('vendor', 'Vendor', 'text', ['story']),
+    coreFacet('filing_folder', 'Filing Folder', 'text', ['story']),
     // Zoho 4-Stage Reseller Deals (`deal`, V2-27)
     coreFacet('customer_name', 'Customer Name', 'text', ['deal']),
     coreFacet('deal_stage', 'Deal Stage', 'text', ['deal']),
@@ -111,7 +133,7 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     coreMailFacet('netbanking_direction', 'NetBanking Direction', 'text'),
     coreMailFacet('netbanking_amount_inr', 'NetBanking Amount (INR)', 'number'),
     coreMailFacet('counterparty', 'Counterparty', 'text'),
-    coreMailFacet('reference_no', 'Reference Number', 'text'),
+    coreFacet('reference_no', 'Reference Number', 'text', ['mail', 'story']),
     // Subscriptions (V2-21)
     coreMailFacet('subscription_service', 'Subscription Service', 'text'),
     coreMailFacet('subscription_status', 'Subscription Status', 'text'),
@@ -187,6 +209,29 @@ export function mergeDefaultRegistryFacets(existing: Registry): { registry: Regi
   }
 
   return { registry: next, changed };
+}
+
+/**
+ * Idempotently merges any newly added default kinds/facets into an existing tenant's `registries`
+ * row under `withTenant` (using the shared per-tenant registry advisory lock). Safe to run as
+ * `nambox_app` during server startup (SELECT + UPDATE only; returns `false` if no row exists).
+ */
+export async function ensureRegistryFacets(sql: Sql, tenantId: string): Promise<boolean> {
+  return withTenant(sql, tenantId, async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(72491, hashtext(${tenantId}))`;
+    const [existingRow] = await tx<{ registry: Registry }[]>`
+      SELECT registry FROM registries WHERE tenant_id = ${tenantId} FOR UPDATE
+    `;
+    if (!existingRow) return false;
+    const merged = mergeDefaultRegistryFacets(existingRow.registry);
+    if (!merged.changed) return false;
+    await tx`
+      UPDATE registries
+         SET registry = ${JSON.stringify(merged.registry)}::text::jsonb
+       WHERE tenant_id = ${tenantId}
+    `;
+    return true;
+  });
 }
 
 function quoteLiteral(text: string): string {

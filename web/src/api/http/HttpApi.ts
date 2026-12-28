@@ -9,6 +9,7 @@ import type {
 import {
   ApiError, type ApiErrorCode, type ApiErrorExtra, NetworkError,
 } from '../errors.js';
+import { CfReauthError, namboxFetch } from './transport.js';
 
 export interface HttpApiOptions {
   /** Base origin without trailing slash. Defaults to '' (same origin). */
@@ -111,9 +112,13 @@ export class HttpApi implements NamBoxApi {
     let res: Response;
     let text: string;
     try {
-      res = await this._fetch(`${this._baseUrl}/api/v1${path}`, init);
+      res = await namboxFetch(`${this._baseUrl}/api/v1${path}`, init, {
+        fetchImpl: this._fetch,
+        readOnly: method === 'GET' || path === '/records/query',
+      });
       text = await res.text();
-    } catch {
+    } catch (err) {
+      if (err instanceof CfReauthError) throw err;
       throw new NetworkError('Could not reach the NamBox server');
     }
 

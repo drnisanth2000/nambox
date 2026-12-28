@@ -51,6 +51,7 @@ export interface TaxonomyItem {
   name: string;
   color: string;
   archived: boolean;
+  aliases?: string[];
 }
 
 export interface TaxonomyConfig {

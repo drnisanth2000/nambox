@@ -18,6 +18,7 @@ export interface EmailTabProps {
   mode?: 'new' | 'reply'
   replyToMailId?: string | null
   initialWorkspace?: string
+  workspaces?: readonly string[]
   initialTo?: string
   initialSubject?: string
   /** Verified send-as identities. When omitted, EmailTab loads them from `/api/v1/workflows/send-as` (failing closed to `[]`). */
@@ -44,6 +45,7 @@ export function EmailTab({
   mode = 'new',
   replyToMailId = null,
   initialWorkspace,
+  workspaces: providedWorkspaces = [],
   initialTo = '',
   initialSubject = '',
   sendAsIdentities,
@@ -100,11 +102,11 @@ export function EmailTab({
     for (const id of effectiveIdentities) {
       unique.add(id.workspace)
     }
-    for (const ws of ['Clinic', 'Home & Bills', 'Education', 'Personal']) {
-      unique.add(ws)
+    for (const ws of providedWorkspaces) {
+      if (ws.trim()) unique.add(ws.trim())
     }
     return [...unique]
-  }, [effectiveIdentities])
+  }, [effectiveIdentities, providedWorkspaces])
 
   const [workspace, setWorkspace] = useState<string>(initialWorkspace ?? '')
   const [fromAddress, setFromAddress] = useState<string>('')
@@ -117,7 +119,7 @@ export function EmailTab({
       : undefined
     const nextWs = workspaces.includes(workspace)
       ? workspace
-      : (matchedInitial ?? workspaces[0] ?? 'Clinic')
+      : (matchedInitial ?? workspaces[0] ?? '')
     if (nextWs !== workspace) {
       setWorkspace(nextWs)
     }

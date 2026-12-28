@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import {
   createHttpMailV2Api,
   createStandInMailV2Api,
-  deriveWorkspaceOptions,
   formatLastPulled,
   isGmailTabKey,
   loadAllKindRecords,
@@ -10,6 +9,8 @@ import {
   type MailV2Api,
   type WorkspaceOption,
 } from '../api/mailV2'
+import { CF_REAUTH_EVENT } from '../api/http/transport'
+import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { Inbox } from '../screens/Inbox/Inbox'
@@ -38,7 +39,7 @@ import { CommandPalette } from './CommandPalette'
 import { Icon } from './icons'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
 import { Link, matchWorkspaceRoute, navigate, replaceRoute, useLocationSearch, useRoute } from './router'
-import { matchTagRoute, MobileBottomNav, Sidebar, type SidebarCounts } from './Sidebar'
+import { matchTagRoute, MobileBottomNav, Sidebar, type SidebarCounts, type TaxonomyOption } from './Sidebar'
 import { useApiData } from './useApiData'
 import css from './AppFrame.module.css'
 
@@ -447,6 +448,8 @@ function Screen({
   route,
   search,
   labels,
+  nbLabels,
+  tags,
   workspaces,
   preferences,
   onPreferences,
@@ -456,6 +459,8 @@ function Screen({
   route: string
   search: string
   labels: readonly string[]
+  nbLabels: readonly TaxonomyOption[]
+  tags: readonly TaxonomyOption[]
   workspaces: readonly WorkspaceOption[]
   preferences: UiPreferences
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
@@ -464,13 +469,19 @@ function Screen({
 }) {
   const workspaceTag = matchWorkspaceRoute(route, search)
   if (workspaceTag) {
-    const matched = workspaces.find((w) => w.key.toLowerCase() === workspaceTag.toLowerCase())
+    const matched = workspaces.find(
+      (w) => w.key.toLowerCase() === workspaceTag.toLowerCase() || w.label.toLowerCase() === workspaceTag.toLowerCase(),
+    )
     return <WorkspaceView tag={matched?.key ?? workspaceTag} displayLabel={matched?.label ?? workspaceTag} refreshTick={refreshTick} />
   }
 
   const sidebarTag = matchTagRoute(route)
   if (sidebarTag) {
-    return <WorkspaceView tag={sidebarTag} displayLabel={sidebarTag} eyebrow="TAG" refreshTick={refreshTick} />
+    const matchedTag = tags.find(
+      (t) => t.label.toLowerCase() === sidebarTag.toLowerCase() || t.key.toLowerCase() === sidebarTag.toLowerCase(),
+    )
+    const tagDisplay = matchedTag?.label ?? sidebarTag
+    return <WorkspaceView tag={tagDisplay} displayLabel={tagDisplay} eyebrow="TAG" refreshTick={refreshTick} />
   }
 
   switch (route) {
@@ -494,7 +505,8 @@ function Screen({
       const params = new URLSearchParams(search)
       const rawTab = params.get('tab')
       const activeTab: GmailTabKey = isGmailTabKey(rawTab) ? rawTab : 'primary'
-      const activeLabel = params.get('label') || null
+      const activeEmailLabel = params.get('email_label') || params.get('label') || null
+      const activeNbLabel = params.get('nb_label') || null
       const setTab = (nextTab: GmailTabKey) => {
         const next = new URLSearchParams(search)
         if (nextTab === 'primary') next.delete('tab')
@@ -502,10 +514,18 @@ function Screen({
         const qs = next.toString()
         navigate(qs ? `/inbox?${qs}` : '/inbox')
       }
-      const setLabel = (nextLabel: string | null) => {
+      const setEmailLabel = (nextLabel: string | null) => {
         const next = new URLSearchParams(search)
-        if (!nextLabel) next.delete('label')
-        else next.set('label', nextLabel)
+        next.delete('label')
+        if (!nextLabel) next.delete('email_label')
+        else next.set('email_label', nextLabel)
+        const qs = next.toString()
+        navigate(qs ? `/inbox?${qs}` : '/inbox')
+      }
+      const setNbLabel = (nextNbLabel: string | null) => {
+        const next = new URLSearchParams(search)
+        if (!nextNbLabel) next.delete('nb_label')
+        else next.set('nb_label', nextNbLabel)
         const qs = next.toString()
         navigate(qs ? `/inbox?${qs}` : '/inbox')
       }
@@ -514,10 +534,14 @@ function Screen({
           <InboxGuardBannerHost refreshTick={refreshTick} />
           <Inbox
             activeTab={activeTab}
-            activeLabel={activeLabel}
+            activeLabel={activeEmailLabel}
+            activeNbLabel={activeNbLabel}
             availableLabels={labels}
+            availableNbLabels={nbLabels}
+            availableTags={tags}
             onSelectTab={setTab}
-            onSelectLabel={setLabel}
+            onSelectLabel={setEmailLabel}
+            onSelectNbLabel={setNbLabel}
             hideWorkspaceChips
           />
         </>
@@ -620,6 +644,8 @@ function AuthenticatedShell({
   }, [])
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [newDialogOpen, setNewDialogOpen] = useState(false)
+  const [cfReauthExpired, setCfReauthExpired] = useState(false)
+  const [taxonomyRefreshTick, setTaxonomyRefreshTick] = useState(0)
   const [syncingManual, setSyncingManual] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [syncErrorBaselineAt, setSyncErrorBaselineAt] = useState<string | null | undefined>(undefined)
@@ -678,7 +704,41 @@ function AuthenticatedShell({
   )
 
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
-  const workspaces = useMemo(() => deriveWorkspaceOptions(registry.data), [registry.data])
+  const taxonomyState = useApiData(
+    async () => {
+      try {
+        return await fetchTaxonomySettings()
+      } catch {
+        return null
+      }
+    },
+    [writes, taxonomyRefreshTick],
+    { cacheKey: 'shell:taxonomy' },
+  )
+
+  const workspaces = useMemo<WorkspaceOption[]>(() => {
+    if (taxonomyState.data && Array.isArray(taxonomyState.data.workspaces)) {
+      return taxonomyState.data.workspaces
+        .filter((w) => !w.archived)
+        .map((w) => ({ key: w.id, label: w.name }))
+    }
+    const wsFacet = registry.data?.facets.find((f) => f.key === 'workspace_tags')
+    return (wsFacet?.options ?? []).map((opt) => ({ key: opt.key, label: opt.label || opt.key }))
+  }, [taxonomyState.data, registry.data])
+
+  const nbLabels = useMemo<TaxonomyOption[]>(() => {
+    if (!taxonomyState.data || !Array.isArray(taxonomyState.data.nb_labels)) return []
+    return taxonomyState.data.nb_labels
+      .filter((l) => !l.archived)
+      .map((l) => ({ key: l.id, label: l.name }))
+  }, [taxonomyState.data])
+
+  const tags = useMemo<TaxonomyOption[]>(() => {
+    if (!taxonomyState.data || !Array.isArray(taxonomyState.data.tags)) return []
+    return taxonomyState.data.tags
+      .filter((t) => !t.archived)
+      .map((t) => ({ key: t.id, label: t.name }))
+  }, [taxonomyState.data])
 
   const bootstrapState = useApiData(
     () => v2Api.getBootstrap(),
@@ -766,7 +826,7 @@ function AuthenticatedShell({
 
   useLiveEventsSync(requireAuth)
 
-  // Clear local shell state immediately on logout or 401 even in non-auth stand-in mode.
+  // Clear local shell state immediately on logout, 401, or CF Access re-auth expiry, and refresh taxonomy on SSE/save.
   useEffect(() => {
     const clearShellState = () => {
       setManualPulledAt(null)
@@ -777,13 +837,25 @@ function AuthenticatedShell({
       setNewDialogOpen(false)
       setExpandedWhileCompact(false)
     }
+    const onCfReauth = () => {
+      clearShellState()
+      setCfReauthExpired(true)
+    }
+    const onTaxonomyUpdated = () => {
+      cache.invalidate('shell:taxonomy')
+      setTaxonomyRefreshTick((n) => n + 1)
+    }
     window.addEventListener('nambox:unauthorized', clearShellState)
     window.addEventListener('nambox:logout', clearShellState)
+    window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
+    window.addEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
     return () => {
       window.removeEventListener('nambox:unauthorized', clearShellState)
       window.removeEventListener('nambox:logout', clearShellState)
+      window.removeEventListener(CF_REAUTH_EVENT, onCfReauth)
+      window.removeEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
     }
-  }, [])
+  }, [cache])
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -988,6 +1060,8 @@ function AuthenticatedShell({
         preferences={preferences}
         workspaces={workspaces}
         labels={labels}
+        nbLabels={nbLabels}
+        tags={tags}
         {...(navCounts ? { counts: navCounts } : {})}
         onPreferences={change}
         onToggleCollapsed={toggleCollapsed}
@@ -997,6 +1071,19 @@ function AuthenticatedShell({
       />
 
       <div className={css.contentColumn}>
+        {cfReauthExpired ? (
+          <div role="alert" className={css.cfReauthBanner} data-testid="cf-reauth-banner">
+            <span>Your Cloudflare Access session expired — reload to sign back in.</span>
+            <button
+              type="button"
+              className={css.cfReauthBtn}
+              onClick={() => window.location.reload()}
+            >
+              Reload session
+            </button>
+          </div>
+        ) : null}
+
         <header className={css.topbar}>
           <div className={css.topbarLeft}>
             <button
@@ -1058,6 +1145,8 @@ function AuthenticatedShell({
               route={route}
               search={search}
               labels={labels}
+              nbLabels={nbLabels}
+              tags={tags}
               workspaces={workspaces}
               preferences={preferences}
               onPreferences={change}
@@ -1081,9 +1170,17 @@ function AuthenticatedShell({
       <NewModal
         open={newDialogOpen}
         onClose={closeNewDialog}
-        emailProps={{
-          ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),
-        }}
+        emailProps={(() => {
+          const activeWs = matchWorkspaceRoute(route, search)
+          const activeWsOpt = activeWs
+            ? workspaces.find((w) => w.key.toLowerCase() === activeWs.toLowerCase() || w.label.toLowerCase() === activeWs.toLowerCase())
+            : null
+          const initialEmailWs = activeWsOpt?.label ?? activeWs
+          return {
+            ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => w.label) } : {}),
+            ...(initialEmailWs ? { initialWorkspace: initialEmailWs } : {}),
+          }
+        })()}
         captureProps={{
           ...(workspaces.length > 0 ? { workspaces: workspaces.map((w) => ({ key: w.key, label: w.label })) } : {}),
           ...(matchWorkspaceRoute(route, search) ? { initialWorkspace: matchWorkspaceRoute(route, search)! } : {}),

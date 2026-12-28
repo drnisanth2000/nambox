@@ -16,6 +16,7 @@ export const CA_CATEGORIES = [
 export type CaCategory = (typeof CA_CATEGORIES)[number]
 
 import { DEFAULT_WORKSPACES } from './mailV2'
+import { namboxFetch } from './http/transport'
 export { DEFAULT_WORKSPACES }
 
 export const PERMANENT_FOLDER = 'Permanent'
@@ -316,15 +317,14 @@ export function createFilingApi(opts: { baseUrl?: string; fetch?: typeof globalT
     body?: unknown,
     extraHeaders?: Record<string, string>,
   ): Promise<T> {
-    const res = await fetchFn(`${baseUrl}/api/v1${path}`, {
+    const res = await namboxFetch(`${baseUrl}/api/v1${path}`, {
       method,
-      credentials: 'same-origin',
       headers: {
         ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
         ...extraHeaders,
       },
       ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-    })
+    }, { fetchImpl: fetchFn, readOnly: method === 'GET' || path === '/filing/preview' })
     const data = (await res.json().catch(() => null)) as { message?: string } | null
     if (!res.ok) {
       throw new Error(data?.message || `Filing request failed (${res.status})`)

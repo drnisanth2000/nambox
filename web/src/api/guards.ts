@@ -1,5 +1,6 @@
 // GB7 typed client helpers for History Dedup Guard (V2-17), Mixed-Sender Guard (V2-30),
 // and Read-Only [Gmail]/Spam Rescue Watchdog (V2-31).
+import { namboxFetch } from './http/transport'
 
 export type DedupChoiceId = 'delete_only' | 'update_and_delete' | 'not_duplicate'
 export type DedupLayer = 'l1_exact' | 'l2_tfidf' | 'l3_decision_model' | 'none'
@@ -157,12 +158,11 @@ async function requestJson<T>(
 ): Promise<T> {
   const baseUrl = (opts.baseUrl ?? '').replace(/\/+$/, '')
   const fetchFn = opts.fetch ?? ((...args) => globalThis.fetch(...args))
-  const res = await fetchFn(`${baseUrl}/api/v1/guards${path}`, {
+  const res = await namboxFetch(`${baseUrl}/api/v1/guards${path}`, {
     method,
-    credentials: 'same-origin',
     headers: method === 'POST' ? { 'Content-Type': 'application/json' } : {},
     ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-  })
+  }, { fetchImpl: fetchFn, readOnly: method === 'GET' })
   const text = await res.text()
   let parsed: Record<string, unknown> = {}
   if (text.length > 0) {

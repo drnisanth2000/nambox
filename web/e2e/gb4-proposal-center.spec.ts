@@ -70,7 +70,7 @@ function buildHarnessHtml(reactQuery: string): string {
         React.createElement(
           ApiProvider,
           { api },
-          React.createElement('div', { style: { padding: '12px', maxWidth: '100%' } }, React.createElement(Inbox)),
+          React.createElement('div', { style: { padding: '12px', maxWidth: '100%', height: '100vh', display: 'flex', flexDirection: 'column', boxSizing: 'border-box' } }, React.createElement(Inbox)),
         ),
       )
     </script>
@@ -110,10 +110,10 @@ test('GB4 Inbox accordion, quarantine badges, 5-step pipeline, splitter & 5s Und
 
   await page.goto('/__gb4_harness__', { waitUntil: 'networkidle' })
   const mailList = page.getByRole('list', { name: 'Mail' })
-  await expect(mailList.getByText('Invoice for November')).toBeVisible()
+  await expect(mailList.getByText('Invoice for November', { exact: true })).toBeVisible()
 
   // 1. Expand inline accordion (desktop) or mobile bottom-sheet drawer (tablet/phone)
-  await mailList.getByText('Invoice for November').click()
+  await mailList.getByText('Invoice for November', { exact: true }).click()
   if (testInfo.project.name === 'desktop') {
     await expect(page.getByTestId('accordion-body-mail-1')).toBeVisible()
     await expect(page.getByTestId('thumb-quarantine-suspicious_macro.xlsm')).toBeVisible()

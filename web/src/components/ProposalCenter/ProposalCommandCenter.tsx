@@ -46,6 +46,8 @@ export interface ProposalCommandCenterProps {
   mail: RecordView
   tagOptions: FacetOption[]
   gmailLabelsAvailable?: string[]
+  nbLabelSuggestions?: readonly string[]
+  tagSuggestions?: readonly string[]
   sendAsAddresses?: readonly string[]
   similarMails?: SimilarMailRef[]
   engineProposals?: readonly EngineProposalOption[]
@@ -164,10 +166,6 @@ const DISPOSITIONS: Array<{ key: GmailDisposition; label: string }> = [
   { key: 'keep', label: 'Keep' },
   { key: 'bin', label: 'Bin' },
 ]
-
-const DEFAULT_DEPARTMENTS = ['General', 'Finance & Tax', 'Clinic Care', 'Operations', 'Family']
-const DEFAULT_TAG_SUGGESTIONS = ['Invoices', 'Follow-Up', 'Receipts', 'Waiting']
-const DEFAULT_NB_LABELS = ['Action Needed', 'Reference', 'Tax FY', 'Clinic Admin']
 
 function deriveInitialSummary(mail: RecordView, masked: boolean): string {
   if (masked) return ''
@@ -316,7 +314,9 @@ function buildSuggestedPlanSentence(
 export function ProposalCommandCenter({
   mail,
   tagOptions,
-  gmailLabelsAvailable = ['Invoices', 'Receipts', 'Clinic', 'Follow-Up'],
+  gmailLabelsAvailable = [],
+  nbLabelSuggestions = [],
+  tagSuggestions = [],
   sendAsAddresses = [],
   similarMails = [],
   engineProposals,
@@ -857,7 +857,7 @@ export function ProposalCommandCenter({
         key={mail.id}
         workspaces={tagOptions.map((t) => t.key)}
         initialTarget={draft.filingTarget}
-        initialWorkspace={draft.workspaces[0] || tagOptions[0]?.key || 'Personal'}
+        initialWorkspace={draft.workspaces[0] || tagOptions[0]?.key || ''}
         initialCategory="Invoices & Receipts"
         initialDocumentDate={extractDocumentDateIso(mail)}
         initialEntity={deriveFilingEntity(mail)}
@@ -1647,8 +1647,8 @@ export function ProposalCommandCenter({
                 ) : <span />}
 
                 <div className={css.dispositionGroup}>
-                  <span className={css.attMeta}>Gmail:</span>
-                  <div className={css.segmented} role="radiogroup" aria-label="Gmail disposition" data-testid="step-5a-disposition">
+                  <span className={css.attMeta}>Email Disposition:</span>
+                  <div className={css.segmented} role="radiogroup" aria-label="Email Disposition" data-testid="step-5a-disposition">
                     {DISPOSITIONS.map((d) => {
                       const lockedByIgnore = isIgnoreMode && d.key !== 'bin'
                       return (
@@ -1657,7 +1657,7 @@ export function ProposalCommandCenter({
                           type="button"
                           role="radio"
                           disabled={lockedByIgnore}
-                          title={lockedByIgnore ? 'Ignore mode locks Gmail disposition to Bin' : d.label}
+                          title={lockedByIgnore ? 'Ignore mode locks Email Disposition to Bin' : d.label}
                           aria-checked={draft.disposition === d.key}
                           className={css.pill}
                           onClick={() => {
@@ -1726,24 +1726,11 @@ export function ProposalCommandCenter({
                             </button>
                           ))}
                         </div>
-                        <label className={css.inlineRow}>
-                          <span className={css.attMeta}>Department</span>
-                          <select
-                            className={css.select}
-                            aria-label="Department"
-                            value={draft.department}
-                            onChange={(e) => setDraft((prev) => ({ ...prev, department: e.target.value }))}
-                          >
-                            {DEFAULT_DEPARTMENTS.map((dept) => (
-                              <option key={dept} value={dept}>{dept}</option>
-                            ))}
-                          </select>
-                        </label>
                       </div>
 
                       <div className={css.zone} data-testid="step-3-gmail">
-                        <div className={css.zoneLabel}>Gmail labels</div>
-                        <div className={css.segmented} role="group" aria-label="Gmail labels">
+                        <div className={css.zoneLabel}>Email Labels</div>
+                        <div className={css.segmented} role="group" aria-label="Email Labels">
                           {allGmailLabels.map((lbl) => (
                             <button
                               key={lbl}
@@ -1760,7 +1747,7 @@ export function ProposalCommandCenter({
                           <input
                             type="text"
                             className={css.input}
-                            aria-label="Add Gmail label"
+                            aria-label="Add Email label"
                             placeholder="+ Label"
                             value={newGmailLabel}
                             onChange={(e) => setNewGmailLabel(e.target.value)}
@@ -1790,7 +1777,7 @@ export function ProposalCommandCenter({
                         <TagChipInput
                           values={draft.nbLabels ?? []}
                           onChange={(next) => setDraft((prev) => ({ ...prev, nbLabels: next }))}
-                          suggestions={DEFAULT_NB_LABELS}
+                          suggestions={nbLabelSuggestions}
                           placeholder="Type NB label + Enter or ,"
                           ariaLabel="NB labels"
                         />
@@ -1800,7 +1787,7 @@ export function ProposalCommandCenter({
                         <TagChipInput
                           values={draft.tags}
                           onChange={(next) => setDraft((prev) => ({ ...prev, tags: next }))}
-                          suggestions={DEFAULT_TAG_SUGGESTIONS}
+                          suggestions={tagSuggestions}
                           placeholder="Type NB tag + Enter or ,"
                           ariaLabel="NB Tags"
                         />

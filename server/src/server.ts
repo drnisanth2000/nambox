@@ -17,6 +17,7 @@ import {
 } from './ai/suggestions.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
+import { ensureRegistryFacets } from './db/bootstrap.js';
 import { withTenant } from './db/tenant.js';
 import { DevicePairingService } from './devices/index.js';
 import {
@@ -49,6 +50,7 @@ import { RulesService } from './rules/RulesService.js';
 import { keyringFromEnv, SecretStore } from './secrets/index.js';
 import { SetupService } from './setup/SetupService.js';
 import { SettingsConfigService } from './setup/SettingsConfigService.js';
+import { TaxonomyService } from './setup/TaxonomyService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
 import { ViewsService } from './views/index.js';
 import {
@@ -137,6 +139,12 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
 
       sql = postgres(env.DATABASE_URL, { onnotice: () => {} });
       appOpts.tenantId = tenantId;
+      try {
+        await ensureRegistryFacets(sql, tenantId);
+      } catch (err) {
+        const kind = err instanceof Error ? err.name : 'Error';
+        console.warn(`NamBox startup registry facet sync skipped (${kind})`);
+      }
       auditFeed = new CommittedAuditFeed({
         sql,
         tenantId,
@@ -215,6 +223,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         // Leave env-configured verifiedSendAs active if initial SecretStore load fails.
       }
       appOpts.settingsConfig = settingsConfig;
+      appOpts.taxonomy = new TaxonomyService({ sql, tenantId, secrets });
       appOpts.liveAi = { secrets };
       appOpts.auth = new AuthService({
         sql,

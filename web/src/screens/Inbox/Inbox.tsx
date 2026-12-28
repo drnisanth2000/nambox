@@ -33,7 +33,8 @@ import {
   type CustomCodebookTerm,
 } from '../../api/ai'
 import { ApiError } from '../../api/errors'
-import { useApi, useNotifyWrite, useV2Api } from '../../app/ApiContext'
+import { CF_REAUTH_EVENT, namboxFetch } from '../../api/http/transport'
+import { useApi, useNotifyWrite, useSwrCache, useV2Api } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
 import { Link, navigate, useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
@@ -430,9 +431,13 @@ interface OwnerDecryptedContent {
 export interface InboxProps {
   activeTab?: GmailTabKey
   activeLabel?: string | null
+  activeNbLabel?: string | null
   availableLabels?: readonly string[]
+  availableNbLabels?: readonly { key: string; label: string }[]
+  availableTags?: readonly { key: string; label: string }[]
   onSelectTab?: (tab: GmailTabKey) => void
   onSelectLabel?: (label: string | null) => void
+  onSelectNbLabel?: (nbLabel: string | null) => void
   hideWorkspaceChips?: boolean
 }
 
@@ -482,26 +487,46 @@ function checkCompactViewport(): boolean {
 export function Inbox({
   activeTab: propTab,
   activeLabel: propLabel,
+  activeNbLabel: propNbLabel,
+  availableLabels = [],
+  availableNbLabels = [],
+  availableTags = [],
   onSelectTab,
   onSelectLabel,
+  onSelectNbLabel,
   hideWorkspaceChips = false,
 }: InboxProps = {}) {
   const api = useApi()
   const v2Api = useV2Api()
+  const cache = useSwrCache()
   const notifyWrite = useNotifyWrite()
   const search = useLocationSearch()
   const params = new URLSearchParams(search)
   const rawTab = params.get('tab')
   const activeTab: GmailTabKey = propTab ?? (isGmailTabKey(rawTab) ? rawTab : 'primary')
-  const activeLabel = propLabel !== undefined ? propLabel : (params.get('label') || null)
+  const activeLabel = propLabel !== undefined ? propLabel : (params.get('email_label') || params.get('label') || null)
+  const activeNbLabel = propNbLabel !== undefined ? propNbLabel : (params.get('nb_label') || null)
   const readOnlyTab = isReadOnlyMailTab(activeTab)
 
   const [page, setPage] = useState(1)
   const [pageCursors, setPageCursors] = useState<Array<string | null>>([null])
   const currentCursor = pageCursors[page - 1] ?? null
   const [loadedBodies, setLoadedBodies] = useState<Record<string, string>>({})
+  const [localRecordPatches, setLocalRecordPatches] = useState<
+    Record<
+      string,
+      {
+        baseSeq: number
+        baseVersionId: string
+        aiSuggestionPatch: Record<string, unknown>
+        versionId?: string
+        contentHash?: string
+      }
+    >
+  >({})
   const loadingBodiesRef = useRef<Set<string>>(new Set())
   const bodyEpochRef = useRef(0)
+  const reauthPendingRef = useRef(false)
   const [customCodebookTerms, setCustomCodebookTerms] = useState<CustomCodebookTerm[]>([])
   const [sendAsAddresses, setSendAsAddresses] = useState<string[]>([])
   const [runningProposals, setRunningProposals] = useState(false)
@@ -517,7 +542,7 @@ export function Inbox({
       .catch(() => {
         // Stand-in / unauthenticated harnesses without /api/v1/codebook/custom-terms
       })
-    void fetch('/api/v1/workflows/send-as', { method: 'GET', credentials: 'same-origin' })
+    void namboxFetch('/api/v1/workflows/send-as', { method: 'GET' }, { readOnly: true })
       .then(async (res) => {
         if (!res.ok) return
         const data = (await res.json()) as { identities?: Array<{ address?: string }> }
@@ -537,21 +562,31 @@ export function Inbox({
     }
   }, [])
 
-  // V2-25 (Major #5 + Qodo #4): Deterministically wipe cached plaintext bodies & custom terms on logout, 401, device revoke, or record erase.
+  // V2-25 (Major #5 + Qodo #4 + R3-02 + CR Major): Deterministically wipe cached plaintext bodies, decrypted PHI views,
+  // declassify modal target, local patches & custom terms on logout, 401, CF re-auth, device revoke, or record erase.
   useEffect(() => {
     const clearAll = () => {
       bodyEpochRef.current += 1
       loadingBodiesRef.current.clear()
+      loadingPhiIdsRef.current.clear()
       setLoadedBodies({})
+      setLocalRecordPatches({})
       setLoadingBodyIds(new Set())
+      setOwnerDecryptedViews((prev) => (Object.keys(prev).length === 0 ? prev : {}))
+      setDeclassifyTarget(null)
       setCustomCodebookTerms([])
       setSendAsAddresses([])
+    }
+    const onCfReauth = () => {
+      reauthPendingRef.current = true
+      clearAll()
     }
     const onErased = (ev: Event) => {
       bodyEpochRef.current += 1
       const detail = (ev as CustomEvent<{ record_id?: string }>).detail
       const erasedId = detail?.record_id
       if (erasedId) {
+        loadingPhiIdsRef.current.delete(erasedId)
         for (const key of Array.from(loadingBodiesRef.current)) {
           if (key.startsWith(`${erasedId}:`)) loadingBodiesRef.current.delete(key)
         }
@@ -572,23 +607,39 @@ export function Inbox({
           }
           return changed ? next : prev
         })
+        setLocalRecordPatches((prev) => {
+          if (!(erasedId in prev)) return prev
+          const next = { ...prev }
+          delete next[erasedId]
+          return next
+        })
+        setOwnerDecryptedViews((prev) => {
+          if (!(erasedId in prev)) return prev
+          const next = { ...prev }
+          delete next[erasedId]
+          return next
+        })
+        setDeclassifyTarget((prev) => (prev?.id === erasedId ? null : prev))
       } else {
         clearAll()
       }
     }
     window.addEventListener('nambox:logout', clearAll)
     window.addEventListener('nambox:unauthorized', clearAll)
+    window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
     window.addEventListener('nambox:device-revoked', clearAll)
     window.addEventListener('nambox:record-erased', onErased)
     return () => {
       window.removeEventListener('nambox:logout', clearAll)
       window.removeEventListener('nambox:unauthorized', clearAll)
+      window.removeEventListener(CF_REAUTH_EVENT, onCfReauth)
       window.removeEventListener('nambox:device-revoked', clearAll)
       window.removeEventListener('nambox:record-erased', onErased)
     }
   }, [])
 
   const registry = useApiData((a) => a.getRegistry(), [], { cacheKey: 'shell:registry' })
+  const mailCacheKey = `inbox:mail:${readOnlyTab ? 'ro' : 'active'}:el=${activeLabel ?? ''}:nb=${activeNbLabel ?? ''}:p${page}:${currentCursor ?? 'first'}`
   const mail = useApiData(
     async () => ({
       requestedCursor: currentCursor,
@@ -597,10 +648,12 @@ export function Inbox({
         limit: INBOX_PAGE_SIZE,
         cursor: currentCursor,
         inbox_only: !readOnlyTab,
+        ...(activeLabel ? { email_label: activeLabel } : {}),
+        ...(activeNbLabel ? { nb_label: activeNbLabel } : {}),
       }),
     }),
-    [v2Api, currentCursor, readOnlyTab],
-    { cacheKey: `inbox:mail:${readOnlyTab ? 'ro' : 'active'}:p${page}:${currentCursor ?? 'first'}` },
+    [v2Api, currentCursor, readOnlyTab, activeLabel, activeNbLabel],
+    { cacheKey: mailCacheKey },
   )
   const captures = useApiData(loadCapturedNotes, [], { cacheKey: 'inbox:captures' })
   const proposals = useApiData((a) => a.listProposals(), [], { cacheKey: 'inbox:proposals' })
@@ -735,7 +788,7 @@ export function Inbox({
   useEffect(() => {
     setPage(1)
     setPageCursors([null])
-  }, [activeTab, activeLabel, view, triageTab, priorityFilter, search])
+  }, [activeTab, activeLabel, activeNbLabel, view, triageTab, priorityFilter, search])
 
   const closeMobileDrawer = useCallback(() => {
     setMobileDrawerOpen(false)
@@ -786,9 +839,49 @@ export function Inbox({
     [tagOptions],
   )
 
+  const parseSuggestionObject = useCallback((raw: unknown): Record<string, unknown> => {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim()
+      if (!trimmed) return {}
+      try {
+        const parsed = JSON.parse(trimmed) as unknown
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? { ...(parsed as Record<string, unknown>) }
+          : {}
+      } catch {
+        return {}
+      }
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      return { ...(raw as Record<string, unknown>) }
+    }
+    return {}
+  }, [])
+
   const slimItems = useMemo(
-    () => (mail.data?.data.items ?? []).filter((m) => !m.trashed),
-    [mail.data],
+    () =>
+      (mail.data?.data.items ?? [])
+        .filter((m) => !m.trashed)
+        .map((m) => {
+          const patch = localRecordPatches[m.id]
+          if (!patch) return m
+          const matchesKnownVersion =
+            m.seq <= patch.baseSeq
+            && (m.current_version_id === patch.baseVersionId
+              || (patch.versionId !== undefined && m.current_version_id === patch.versionId))
+          if (!matchesKnownVersion) return m
+          const existingAi = parseSuggestionObject(m.fields.ai_suggestion)
+          return {
+            ...m,
+            ...(patch.versionId ? { current_version_id: patch.versionId } : {}),
+            ...(patch.contentHash ? { content_hash: patch.contentHash } : {}),
+            fields: {
+              ...m.fields,
+              ai_suggestion: { ...existingAi, ...patch.aiSuggestionPatch },
+            },
+          }
+        }),
+    [mail.data, localRecordPatches, parseSuggestionObject],
   )
   const all = useMemo(
     () => slimItems.map((m) => slimToRecordView(m, loadedBodies[`${m.id}:${m.current_version_id}`])),
@@ -878,15 +971,27 @@ export function Inbox({
       })
       if (activeTab !== 'primary' || readOnlyTab || page > 1) return mailRows
       const captureRows = visibleCaptures.filter((cap) => {
-        if (!activeLabel) return true
-        const needle = activeLabel.toLowerCase()
-        return tagsOf(cap).some((t) => t.toLowerCase() === needle)
+        if (activeLabel) {
+          const needle = activeLabel.toLowerCase()
+          if (!tagsOf(cap).some((t) => t.toLowerCase() === needle)) return false
+        }
+        if (activeNbLabel) {
+          const needle = activeNbLabel.toLowerCase()
+          const rawNbLabels = Array.isArray(cap.current.fields.nb_labels)
+            ? cap.current.fields.nb_labels.filter((x): x is string => typeof x === 'string')
+            : []
+          const singleNb = typeof cap.current.fields.nb_label === 'string' ? cap.current.fields.nb_label : ''
+          const matchesNb = rawNbLabels.some((l) => l.trim().toLowerCase() === needle)
+            || singleNb.trim().toLowerCase() === needle
+          if (!matchesNb) return false
+        }
+        return true
       })
       if (captureRows.length === 0) return mailRows
       // Place untriaged Quick Captures cleanly inside Inbox page 1 alongside emails
       return [...captureRows, ...mailRows]
     },
-    [all, visibleCaptures, activeTab, activeLabel, hiddenMailIds, actionedIds, readOnlyTab, page],
+    [all, visibleCaptures, activeTab, activeLabel, activeNbLabel, hiddenMailIds, actionedIds, readOnlyTab, page],
   )
   const readyRecordIds = useMemo(() => {
     const ids = new Set<string>()
@@ -927,6 +1032,7 @@ export function Inbox({
   const isUnfilteredPrimary =
     activeTab === 'primary'
     && !activeLabel
+    && !activeNbLabel
     && view === null
     && triageTab === 'needs_you'
     && priorityFilter === 'all'
@@ -960,25 +1066,25 @@ export function Inbox({
   }, [shown, patientOverrides, ownerDecryptedViews])
 
   useEffect(() => {
-    if (phiIdsToLoad.length === 0 || typeof fetch !== 'function') return
+    if (reauthPendingRef.current || phiIdsToLoad.length === 0 || typeof fetch !== 'function') return
     for (const id of phiIdsToLoad) {
       if (loadingPhiIdsRef.current.has(id)) continue
       const target = shown.find((m) => m.id === id)
       if (!target) continue
+      const startEpoch = bodyEpochRef.current
       loadingPhiIdsRef.current.add(id)
-      void fetch(`/api/v1/patient/${encodeURIComponent(id)}/view`, {
+      void namboxFetch(`/api/v1/patient/${encodeURIComponent(id)}/view`, {
         method: 'GET',
-        credentials: 'same-origin',
-      })
+      }, { readOnly: true })
         .then(async (res) => {
           if (res.status === 401 && typeof window !== 'undefined') {
             window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
           }
-          if (!res.ok || !mountedRef.current) return
+          if (!res.ok || !mountedRef.current || bodyEpochRef.current !== startEpoch || reauthPendingRef.current) return
           const data = (await res.json()) as {
             ownerVisible?: { subject?: string; body?: string; sender?: string }
           }
-          if (mountedRef.current && data.ownerVisible) {
+          if (mountedRef.current && bodyEpochRef.current === startEpoch && !reauthPendingRef.current && data.ownerVisible) {
             setOwnerDecryptedViews((prev) => ({
               ...prev,
               [id]: {
@@ -1900,9 +2006,9 @@ export function Inbox({
         setSyncError('Could not update Patient / Classified status.')
         return
       }
-      const res = await fetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
+      const startEpoch = bodyEpochRef.current
+      const res = await namboxFetch(`/api/v1/patient/${encodeURIComponent(target.id)}/toggle`, {
         method: 'POST',
-        credentials: 'same-origin',
         headers: {
           'sec-fetch-site': 'same-origin',
           'content-type': 'application/json',
@@ -1920,6 +2026,9 @@ export function Inbox({
         const data = (await res.json()) as {
           view?: { ownerVisible?: { subject?: string; body?: string; sender?: string } }
         }
+        if (!mountedRef.current || bodyEpochRef.current !== startEpoch || reauthPendingRef.current) {
+          return
+        }
         setPatientOverrides((prev) => ({ ...prev, [target.id]: nextState }))
         if (nextState && data.view?.ownerVisible) {
           setOwnerDecryptedViews((prev) => ({
@@ -1934,9 +2043,13 @@ export function Inbox({
         mail.reload()
         return
       }
-      setSyncError('Could not update Patient / Classified status.')
+      if (mountedRef.current) {
+        setSyncError('Could not update Patient / Classified status.')
+      }
     } catch {
-      setSyncError('Could not update Patient / Classified status.')
+      if (mountedRef.current) {
+        setSyncError('Could not update Patient / Classified status.')
+      }
     }
   }, [mail])
 
@@ -2108,47 +2221,149 @@ export function Inbox({
     }
   }
 
+  // R3-03 + Qodo #4/#5: Patch only fields.ai_suggestion (never committed record fields like kept_summary/draft_reply)
+  // and track baseSeq/baseVersionId so newer server versions always supersede local AI patches.
+  function patchSingleRecordInCache(
+    targetMail: RecordView,
+    aiSuggestionPatch: Record<string, unknown>,
+    versionMeta?: { versionId?: string; contentHash?: string },
+  ) {
+    const recordId = targetMail.id
+    const baseSeq = targetMail.current.seq
+    const baseVersionId = targetMail.current.id
+    setLocalRecordPatches((prev) => {
+      const existing = prev[recordId]
+      const sameBase = Boolean(
+        existing
+        && (
+          (existing.baseVersionId === baseVersionId && existing.baseSeq === baseSeq)
+          || (existing.versionId !== undefined && existing.versionId === baseVersionId)
+        ),
+      )
+      return {
+        ...prev,
+        [recordId]: {
+          baseSeq: sameBase && existing ? existing.baseSeq : baseSeq,
+          baseVersionId: sameBase && existing ? existing.baseVersionId : baseVersionId,
+          aiSuggestionPatch: { ...(sameBase && existing ? existing.aiSuggestionPatch : {}), ...aiSuggestionPatch },
+          ...(versionMeta?.versionId
+            ? { versionId: versionMeta.versionId }
+            : sameBase && existing?.versionId
+              ? { versionId: existing.versionId }
+              : {}),
+          ...(versionMeta?.contentHash
+            ? { contentHash: versionMeta.contentHash }
+            : sameBase && existing?.contentHash
+              ? { contentHash: existing.contentHash }
+              : {}),
+        },
+      }
+    })
+    const cached = cache.get<{ requestedCursor: string | null; data: { items: SlimRecordItem[]; next_cursor: string | null; total_count?: number } }>(mailCacheKey)
+    if (cached) {
+      const updatedItems = cached.value.data.items.map((item) => {
+        if (item.id !== recordId) return item
+        if (item.seq > baseSeq || (item.current_version_id !== baseVersionId && item.current_version_id !== versionMeta?.versionId)) {
+          return item
+        }
+        const existingAi = parseSuggestionObject(item.fields.ai_suggestion)
+        return {
+          ...item,
+          ...(versionMeta?.versionId ? { current_version_id: versionMeta.versionId } : {}),
+          ...(versionMeta?.contentHash ? { content_hash: versionMeta.contentHash } : {}),
+          fields: {
+            ...item.fields,
+            ai_suggestion: { ...existingAi, ...aiSuggestionPatch },
+          },
+        }
+      })
+      cache.set(mailCacheKey, {
+        ...cached.value,
+        data: { ...cached.value.data, items: updatedItems },
+      })
+    }
+  }
+
   // R24/R25: Real-time draft-only Ask AI to revise (blocked on Patient/Classified, zero AI calls on Approve)
   async function handleReviseDraftWithAi(
     targetMail: RecordView,
     draft: ProposalDraftState,
     instruction: string,
   ): Promise<Partial<ProposalDraftState>> {
+    const startEpoch = bodyEpochRef.current
     const res = await reviseDraftWithLiveAi({
       record_id: targetMail.id,
       instruction,
       current_draft: draft as unknown as Record<string, unknown>,
     })
-    await Promise.resolve(mail.reload())
-    if (mountedRef.current) {
-      setSyncNotice(`Draft revised (${res.provider}).`)
+    if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
+      return {}
     }
+    patchSingleRecordInCache(
+      targetMail,
+      {
+        ...(res.patch ?? {}),
+        redacted_prompt: res.redacted_prompt,
+        raw_response: res.raw_response,
+      },
+      {
+        ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
+        ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
+      },
+    )
+    setSyncNotice(`Draft revised (${res.provider}).`)
     return res.patch as Partial<ProposalDraftState>
   }
 
   // R24/R26: Real-time Re-summarize (prefers optional fast paraphraser provider)
   async function handleResummarize(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+    const startEpoch = bodyEpochRef.current
     const res = await resummarizeWithLiveAi({
       record_id: targetMail.id,
       retention: draft.retention,
     })
-    await Promise.resolve(mail.reload())
-    if (mountedRef.current) {
-      setSyncNotice(`Summary refreshed (${res.provider}).`)
+    if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
+      return ''
     }
+    patchSingleRecordInCache(
+      targetMail,
+      {
+        summary: res.summary,
+        redacted_prompt: res.redacted_prompt,
+        raw_response: res.raw_response,
+      },
+      {
+        ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
+        ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
+      },
+    )
+    setSyncNotice(`Summary refreshed (${res.provider}).`)
     return res.summary
   }
 
   // R24: Real-time Re-draft reply
   async function handleRedraft(targetMail: RecordView, draft: ProposalDraftState): Promise<string> {
+    const startEpoch = bodyEpochRef.current
     const res = await redraftWithLiveAi({
       record_id: targetMail.id,
       current_reply: draft.replyText,
     })
-    await Promise.resolve(mail.reload())
-    if (mountedRef.current) {
-      setSyncNotice(`Reply re-drafted (${res.provider}).`)
+    if (!mountedRef.current || bodyEpochRef.current !== startEpoch) {
+      return ''
     }
+    patchSingleRecordInCache(
+      targetMail,
+      {
+        draft_reply: res.reply_text,
+        redacted_prompt: res.redacted_prompt,
+        raw_response: res.raw_response,
+      },
+      {
+        ...(res.record_version_id ? { versionId: res.record_version_id } : {}),
+        ...(res.record_content_hash ? { contentHash: res.record_content_hash } : {}),
+      },
+    )
+    setSyncNotice(`Reply re-drafted (${res.provider}).`)
     return res.reply_text
   }
 
@@ -2219,10 +2434,28 @@ export function Inbox({
       return
     }
     const next = new URLSearchParams(search)
+    next.delete('email_label')
     next.delete('label')
     const qs = next.toString()
     navigate(qs ? `/inbox?${qs}` : '/inbox')
   }
+
+  function clearActiveNbLabel() {
+    if (onSelectNbLabel) {
+      onSelectNbLabel(null)
+      return
+    }
+    const next = new URLSearchParams(search)
+    next.delete('nb_label')
+    const qs = next.toString()
+    navigate(qs ? `/inbox?${qs}` : '/inbox')
+  }
+
+  const activeNbLabelDisplay = activeNbLabel
+    ? (availableNbLabels.find(
+      (l) => l.key.toLowerCase() === activeNbLabel.toLowerCase() || l.label.toLowerCase() === activeNbLabel.toLowerCase(),
+    )?.label ?? activeNbLabel)
+    : null
 
   return (
     <div
@@ -2446,11 +2679,24 @@ export function Inbox({
                   <button
                     type="button"
                     className={css.activeLabelChip}
+                    data-testid="active-email-label-chip"
                     onClick={clearActiveLabel}
-                    title="Clear label filter"
+                    title="Clear email label filter"
                   >
-                    <span>Label: {activeLabel}</span>
-                    <span aria-hidden="true">×</span>
+                    <span>Email Label: {activeLabel}</span>
+                    <span aria-hidden="true">× Clear</span>
+                  </button>
+                ) : null}
+                {activeNbLabelDisplay ? (
+                  <button
+                    type="button"
+                    className={css.activeLabelChip}
+                    data-testid="active-nb-label-chip"
+                    onClick={clearActiveNbLabel}
+                    title="Clear NB label filter"
+                  >
+                    <span>NB Label: {activeNbLabelDisplay}</span>
+                    <span aria-hidden="true">× Clear</span>
                   </button>
                 ) : null}
               </div>
@@ -2494,7 +2740,28 @@ export function Inbox({
             </div>
           ) : null}
 
-          {mail.status === 'error' ? <p role="alert" className={css.error}>The mail could not load.</p> : null}
+          {mail.refreshError && mail.status === 'ready' ? (
+            <div
+              role="status"
+              className={css.batchBar}
+              data-testid="inbox-refresh-error-banner"
+              style={{ background: '#FEF3C7', borderColor: '#F59E0B', color: '#78350F' }}
+            >
+              <span>Could not refresh mail — showing last loaded messages.</span>
+              <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
+                Retry
+              </button>
+            </div>
+          ) : null}
+
+          {mail.status === 'error' ? (
+            <div role="alert" className={css.error} data-testid="inbox-cold-error">
+              <span>The mail could not load.</span>{' '}
+              <button type="button" className={css.button} style={{ marginTop: 0 }} onClick={mail.reload}>
+                Retry
+              </button>
+            </div>
+          ) : null}
           {mail.status === 'ready' && shown.length === 0 ? (
             <p className={css.note}>
               {triageTab === 'ready'
@@ -2505,9 +2772,11 @@ export function Inbox({
                     ? `No mail in ${labelOf(view)}.`
                     : activeLabel
                       ? `No mail labeled ${activeLabel}.`
-                      : activeTab !== 'primary'
-                        ? `No mail in ${activeTab}.`
-                        : 'No mail yet.'}
+                      : activeNbLabelDisplay
+                        ? `No mail with NB label ${activeNbLabelDisplay}.`
+                        : activeTab !== 'primary'
+                          ? `No mail in ${activeTab}.`
+                          : 'No mail yet.'}
             </p>
           ) : null}
 
@@ -2755,6 +3024,9 @@ export function Inbox({
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
                 tagOptions={tagOptions}
+                gmailLabelsAvailable={[...availableLabels]}
+                nbLabelSuggestions={availableNbLabels.map((l) => l.label)}
+                tagSuggestions={availableTags.map((t) => t.label)}
                 sendAsAddresses={sendAsAddresses}
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
@@ -2834,6 +3106,9 @@ export function Inbox({
                 mail={current}
                 ownerDecrypted={ownerDecryptedViews[current.id]}
                 tagOptions={tagOptions}
+                gmailLabelsAvailable={[...availableLabels]}
+                nbLabelSuggestions={availableNbLabels.map((l) => l.label)}
+                tagSuggestions={availableTags.map((t) => t.label)}
                 sendAsAddresses={sendAsAddresses}
                 readOnlyTab={readOnlyTab}
                 activeTab={activeTab}
@@ -2930,6 +3205,9 @@ function MailPanel({
   mail,
   ownerDecrypted,
   tagOptions,
+  gmailLabelsAvailable = [],
+  nbLabelSuggestions = [],
+  tagSuggestions = [],
   sendAsAddresses,
   readOnlyTab,
   activeTab,
@@ -2957,6 +3235,9 @@ function MailPanel({
   mail: RecordView
   ownerDecrypted?: OwnerDecryptedContent | undefined
   tagOptions: FacetOption[]
+  gmailLabelsAvailable?: string[]
+  nbLabelSuggestions?: readonly string[]
+  tagSuggestions?: readonly string[]
   sendAsAddresses: readonly string[]
   readOnlyTab: boolean
   activeTab: GmailTabKey
@@ -3035,6 +3316,9 @@ function MailPanel({
         key={mail.id}
         mail={mail}
         tagOptions={tagOptions}
+        gmailLabelsAvailable={gmailLabelsAvailable}
+        nbLabelSuggestions={nbLabelSuggestions}
+        tagSuggestions={tagSuggestions}
         sendAsAddresses={sendAsAddresses}
         similarMails={similarMails}
         engineProposals={engineProposals}

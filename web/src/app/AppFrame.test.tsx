@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { fixedClock } from '../api/clock'
 import { StandInApi } from '../api/standin/StandInApi'
 import { ApiProvider, useApi } from './ApiContext'
@@ -63,16 +63,37 @@ describe('AppFrame', () => {
     expect(screen.getByRole('navigation', { name: 'Places' }).querySelector('a[href="/inbox"]')).toBeTruthy()
   })
 
-  it('workspaces dropdown lists V2-07 defaults and navigates to /workspaces/:tag', async () => {
-    await renderAt('/inbox')
-    const wsSelect = screen.getByTestId('sidebar-workspace-select') as HTMLSelectElement
-    const optionTexts = Array.from(wsSelect.options).map((o) => o.text)
-    for (const ws of ['All', 'Clinic', 'Home & Bills', 'Education', 'Personal']) {
-      expect(optionTexts).toContain(ws)
+  it('workspaces dropdown lists canonical taxonomy workspaces (excluding archived) and navigates to /workspaces/:id', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/v1/settings/taxonomy')) {
+        return new Response(JSON.stringify({
+          workspaces: [
+            { id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false },
+            { id: 'ws-home-bills', name: 'Home & Bills', color: '#FDEFD0', archived: false },
+            { id: 'ws-old', name: 'Archived WS', color: '#EEEEEE', archived: true },
+          ],
+          nb_labels: [{ id: 'lbl-reply', name: 'Needs reply', color: '#E8F0FE', archived: false }],
+          tags: [{ id: 'tag-invoices', name: 'Invoices', color: '#FDEFD0', archived: false }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      await renderAt('/inbox')
+      const wsSelect = (await screen.findByTestId('sidebar-workspace-select')) as HTMLSelectElement
+      await waitFor(() => {
+        const optionTexts = Array.from(wsSelect.options).map((o) => o.text)
+        expect(optionTexts).toContain('Clinic')
+        expect(optionTexts).toContain('Home & Bills')
+      })
+      const optionTexts = Array.from(wsSelect.options).map((o) => o.text)
+      expect(optionTexts).not.toContain('Archived WS')
+      fireEvent.change(wsSelect, { target: { value: 'ws-home-bills' } })
+      expect(window.location.pathname).toBe('/workspaces/ws-home-bills')
+      expect(await screen.findByRole('heading', { name: 'Home & Bills' })).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
     }
-    fireEvent.change(wsSelect, { target: { value: 'Home & Bills' } })
-    expect(window.location.pathname).toBe('/workspaces/Home%20%26%20Bills')
-    expect(await screen.findByRole('heading', { name: 'Home & Bills' })).toBeTruthy()
   })
 
   it('Outbox link navigates', async () => {
@@ -344,9 +365,9 @@ describe('GB3 shell: ⌘K palette, Last pulled, Gmail tabs, + New & SwrCache', (
     fireEvent.click(within(tablist).getByRole('tab', { name: /Needs you/i }))
     expect(screen.queryByTestId('mail-readonly-banner')).toBeNull()
 
-    const labelSelect = await screen.findByTestId('sidebar-label-select')
+    const labelSelect = await screen.findByTestId('sidebar-email-label-select')
     fireEvent.change(labelSelect, { target: { value: 'Company' } })
-    expect(window.location.search).toContain('label=Company')
+    expect(window.location.search).toContain('email_label=Company')
   })
 
   it('renders Last pulled status chip and triggers manual sync on Refresh', async () => {
@@ -742,86 +763,114 @@ describe('Staging QA PR A: sidebar chrome, badges, tags/labels, calm sync pill, 
     expect(screen.getByTestId('sidebar-subtitle').textContent).toBe('Clinic workspace')
   })
 
-  it('renders pending count badges, filters mail on TAGS click, and renders LABELS placeholders when empty', async () => {
+  it('renders pending count badges, 4 canonical sidebar dropdowns (zero hardcoded placeholders), and CF re-auth banner', async () => {
     window.history.replaceState({}, '', '/inbox')
-    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
-    const origQuery = api.queryRecords.bind(api)
-    const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
-    const invoiceMail = {
-      ...sample,
-      id: '0190f100-0000-7000-8000-000000000001',
-      current: {
-        ...sample.current,
-        fields: {
-          title: 'Synthetic November Invoice #101',
-          sender: 'billing@vendor.example.test',
-          tags: ['Invoices'],
-          gmail: { folder_kind: 'inbox', category: 'primary' },
-          gmail_state: { location: 'in_folder', read: false, starred: false },
-        },
-        trashed: false,
-      },
-    }
-    const untaggedMail = {
-      ...sample,
-      id: '0190f100-0000-7000-8000-000000000002',
-      current: {
-        ...sample.current,
-        fields: {
-          title: 'Untagged General Notice',
-          sender: 'info@general.example.test',
-          gmail: { folder_kind: 'inbox', category: 'primary' },
-          gmail_state: { location: 'in_folder', read: false, starred: false },
-        },
-        trashed: false,
-      },
-    }
-    api.queryRecords = async (q) => {
-      if (q.kinds?.includes('mail')) {
-        return { rows: [invoiceMail, untaggedMail], next_cursor: null }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/v1/settings/taxonomy')) {
+        return new Response(JSON.stringify({
+          workspaces: [{ id: 'ws-clinic', name: 'Clinic', color: '#E8F0FE', archived: false }],
+          nb_labels: [{ id: 'lbl-needs-reply', name: 'Needs reply', color: '#E8F0FE', archived: false }],
+          tags: [
+            { id: 'tag-invoices', name: 'Invoices', color: '#FDEFD0', archived: false },
+            { id: 'tag-finance', name: 'Finance', color: '#DFF3E9', archived: false },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
       }
-      return origQuery(q)
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+      const origQuery = api.queryRecords.bind(api)
+      const sample = (await origQuery({ kinds: ['mail'], limit: 1 })).rows[0]!
+      const invoiceMail = {
+        ...sample,
+        id: '0190f100-0000-7000-8000-000000000001',
+        current: {
+          ...sample.current,
+          fields: {
+            title: 'Synthetic November Invoice #101',
+            sender: 'billing@vendor.example.test',
+            tags: ['Invoices'],
+            gmail: { folder_kind: 'inbox', category: 'primary' },
+            gmail_state: { location: 'in_folder', read: false, starred: false },
+          },
+          trashed: false,
+        },
+      }
+      const untaggedMail = {
+        ...sample,
+        id: '0190f100-0000-7000-8000-000000000002',
+        current: {
+          ...sample.current,
+          fields: {
+            title: 'Untagged General Notice',
+            sender: 'info@general.example.test',
+            gmail: { folder_kind: 'inbox', category: 'primary' },
+            gmail_state: { location: 'in_folder', read: false, starred: false },
+          },
+          trashed: false,
+        },
+      }
+      api.queryRecords = async (q) => {
+        if (q.kinds?.includes('mail')) {
+          return { rows: [invoiceMail, untaggedMail], next_cursor: null }
+        }
+        return origQuery(q)
+      }
+
+      render(
+        <ApiProvider api={api}>
+          <AppFrame
+            mailV2Api={{
+              getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: 'IMAP not configured' }),
+              listLabels: async () => [],
+            }}
+          />
+        </ApiProvider>,
+      )
+
+      // Pending count badge appears on Inbox from bootstrap counts.
+      const inboxBadge = await screen.findByTestId('nav-badge-inbox')
+      expect(Number(inboxBadge.textContent)).toBe(2)
+
+      // All 4 separate sidebar filter dropdowns exist with zero hardcoded placeholder labels.
+      expect(screen.getByTestId('sidebar-workspace-select')).toBeTruthy()
+      const emailLabelSelect = screen.getByTestId('sidebar-email-label-select') as HTMLSelectElement
+      expect(Array.from(emailLabelSelect.options).map((o) => o.text)).toEqual(['Any'])
+      expect(screen.queryByTestId('sidebar-labels-placeholder')).toBeNull()
+
+      const nbLabelSelect = screen.getByTestId('sidebar-nb-label-select') as HTMLSelectElement
+      await waitFor(() => {
+        expect(Array.from(nbLabelSelect.options).map((o) => o.text)).toContain('Needs reply')
+      })
+      fireEvent.change(nbLabelSelect, { target: { value: 'Needs reply' } })
+      expect(window.location.search).toContain('nb_label=Needs%20reply')
+
+      const tagSelect = screen.getByTestId('sidebar-tag-select') as HTMLSelectElement
+      const tagOptions = Array.from(tagSelect.options).map((o) => o.text)
+      for (const tag of ['Any', 'Invoices', 'Finance']) {
+        expect(tagOptions).toContain(tag)
+      }
+      fireEvent.change(tagSelect, { target: { value: 'Invoices' } })
+      expect(window.location.pathname).toBe('/tags/Invoices')
+      expect(await screen.findByRole('heading', { name: 'Invoices' })).toBeTruthy()
+      const filteredList = await screen.findByTestId('workspace-mail-list')
+      expect(filteredList.textContent).toContain('Synthetic November Invoice #101')
+      expect(filteredList.textContent).not.toContain('Untagged General Notice')
+
+      // Calm neutral "Gmail not connected" pill when lastPulledAt is null and server reports not configured.
+      const chip = await screen.findByTestId('last-pulled-chip')
+      expect(chip.textContent).toBe('Gmail not connected')
+      expect(chip.textContent).not.toContain('error')
+
+      // Cloudflare Access re-auth event displays top reload banner.
+      fireEvent(window, new CustomEvent('nambox:cf-reauth'))
+      const cfBanner = await screen.findByTestId('cf-reauth-banner')
+      expect(cfBanner.textContent).toContain('Your Cloudflare Access session expired')
+      expect(within(cfBanner).getByRole('button', { name: 'Reload session' })).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
     }
-
-    render(
-      <ApiProvider api={api}>
-        <AppFrame
-          mailV2Api={{
-            getSyncStatus: async () => ({ lastPulledAt: null, syncing: false, lastError: 'IMAP not configured' }),
-            listLabels: async () => [],
-          }}
-        />
-      </ApiProvider>,
-    )
-
-    // Pending count badge appears on Inbox from bootstrap counts.
-    const inboxBadge = await screen.findByTestId('nav-badge-inbox')
-    expect(Number(inboxBadge.textContent)).toBe(2)
-
-    // FILTER BY TAGS dropdown lists Invoices, Memorandums, Finance and selecting Invoices filters to only Invoices-tagged mail.
-    const tagSelect = screen.getByTestId('sidebar-tag-select') as HTMLSelectElement
-    const tagOptions = Array.from(tagSelect.options).map((o) => o.text)
-    for (const tag of ['Any', 'Invoices', 'Memorandums', 'Finance']) {
-      expect(tagOptions).toContain(tag)
-    }
-    fireEvent.change(tagSelect, { target: { value: 'Invoices' } })
-    expect(window.location.pathname).toBe('/tags/Invoices')
-    expect(await screen.findByRole('heading', { name: 'Invoices' })).toBeTruthy()
-    const filteredList = await screen.findByTestId('workspace-mail-list')
-    expect(filteredList.textContent).toContain('Synthetic November Invoice #101')
-    expect(filteredList.textContent).not.toContain('Untagged General Notice')
-
-    // LABELS section renders placeholder labels + sync hint when Gmail labels are empty.
-    const placeholder = screen.getByTestId('sidebar-labels-placeholder')
-    expect(placeholder.textContent).toContain('Work')
-    expect(placeholder.textContent).toContain('Receipts')
-    expect(placeholder.textContent).toContain('Follow-up')
-    expect(placeholder.textContent).toContain('Sync Gmail to populate')
-
-    // Calm neutral "Gmail not connected" pill when lastPulledAt is null and server reports not configured.
-    const chip = await screen.findByTestId('last-pulled-chip')
-    expect(chip.textContent).toBe('Gmail not connected')
-    expect(chip.textContent).not.toContain('error')
   })
 
   it('does not double-count pending Outbox proposals under MyBox when MyBox has 0 open items', async () => {

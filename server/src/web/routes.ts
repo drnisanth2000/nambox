@@ -29,6 +29,7 @@ import type { ServerApi } from '../records/ServerApi.js';
 import type { RulesService } from '../rules/RulesService.js';
 import type { SetupService } from '../setup/SetupService.js';
 import type { SettingsConfigService } from '../setup/SettingsConfigService.js';
+import type { TaxonomyService } from '../setup/TaxonomyService.js';
 import type { BudgetService } from '../study/budget.js';
 import type { StudyService } from '../study/study.js';
 import { mountCaptureRoutes, type CaptureRouteDeps } from '../capture/routes.js';
@@ -234,6 +235,9 @@ export interface ApiRouterDeps {
     | 'testSavedAiProvider'
     | 'resolveActiveProviderCredentials'
   >>;
+  /** Optional canonical Postgres-backed tenant TaxonomyService (R3-04, D1, D2). */
+  taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig' | 'saveTaxonomyConfig' | 'addTaxonomyItem'>
+    & Partial<Pick<TaxonomyService, 'syncSetupWorkspaces'>>;
   /** Optional R22-R26 live contextual AI, multi-provider, custom Codebook & 3-engine runner deps. */
   liveAi?: LiveAiRouteDeps;
 }
@@ -427,11 +431,23 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const rec = requireRecords() as ServerApi;
     if (typeof rec.queryRecordsSlim !== 'function') return notBuiltResponse(c);
     const body = await readJsonObject(c);
+    if (body.email_label !== undefined && typeof body.email_label !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'email_label must be a string');
+    }
+    if (body.gmail_label !== undefined && typeof body.gmail_label !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'gmail_label must be a string');
+    }
+    if (body.nb_label !== undefined && typeof body.nb_label !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'nb_label must be a string');
+    }
     return c.json(await rec.queryRecordsSlim({
       ...(Array.isArray(body.kinds) && body.kinds.every((x): x is string => typeof x === 'string') ? { kinds: body.kinds } : {}),
       ...(typeof body.workspace === 'string' ? { workspace: body.workspace } : {}),
       ...(typeof body.tag === 'string' ? { tag: body.tag } : {}),
       ...(typeof body.department === 'string' ? { department: body.department } : {}),
+      ...(typeof body.email_label === 'string' ? { email_label: body.email_label } : {}),
+      ...(typeof body.gmail_label === 'string' ? { gmail_label: body.gmail_label } : {}),
+      ...(typeof body.nb_label === 'string' ? { nb_label: body.nb_label } : {}),
       ...(typeof body.include_trashed === 'boolean' ? { include_trashed: body.include_trashed } : {}),
       ...(typeof body.inbox_only === 'boolean' ? { inbox_only: body.inbox_only } : {}),
       ...(typeof body.q === 'string' ? { q: body.q } : {}),
@@ -761,7 +777,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   api.post('/setup', async (c) => {
     const body = await readJsonObject(c);
-    return c.json(await requireSetup().submitSetup(body as unknown as SetupInput, idempotencyKey(c)));
+    const state = await requireSetup().submitSetup(body as unknown as SetupInput, idempotencyKey(c));
+    if (deps.taxonomy?.syncSetupWorkspaces && state.workspaces.length > 0) {
+      await deps.taxonomy.syncSetupWorkspaces(state.workspaces.map((w) => w.name));
+      eventBus.publish('taxonomy.updated', undefined, deps.tenantId);
+    }
+    return c.json(state);
   });
 
   api.post('/setup/finish', async (c) => {
@@ -1165,8 +1186,25 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
   });
 
+  const recWithEmailLabels = deps.records as (ServerApi | undefined);
+  const fallbackListLabels =
+    recWithEmailLabels && typeof recWithEmailLabels.listEmailLabels === 'function'
+      ? () => recWithEmailLabels.listEmailLabels()
+      : undefined;
+  const primaryListLabels = deps.mailV2?.listLabels;
+  const resolvedListLabels = primaryListLabels || fallbackListLabels
+    ? async (): Promise<string[]> => {
+        if (primaryListLabels) {
+          const live = await primaryListLabels();
+          if (live.length > 0) return live;
+        }
+        return fallbackListLabels ? fallbackListLabels() : [];
+      }
+    : undefined;
+
   mountMailV2Routes(api, {
     ...(deps.mailV2 ?? {}),
+    ...(resolvedListLabels ? { listLabels: resolvedListLabels } : {}),
     onError: deps.mailV2?.onError ?? deps.onError ?? (() => {}),
   });
 
@@ -1224,16 +1262,48 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   api.get('/settings/taxonomy', async (c) => {
+    if (deps.taxonomy) {
+      return c.json(await deps.taxonomy.getTaxonomyConfig());
+    }
     if (!deps.settingsConfig?.getTaxonomyConfig) return notBuiltResponse(c);
     return c.json(await deps.settingsConfig.getTaxonomyConfig());
   });
 
   api.post('/settings/taxonomy', async (c) => {
+    if (deps.taxonomy) {
+      const body = await readJsonObject(c);
+      const saved = await deps.taxonomy.saveTaxonomyConfig(body);
+      eventBus.publish('taxonomy.updated', undefined, deps.tenantId);
+      eventBus.publish('records.changed', undefined, deps.tenantId);
+      return c.json(saved);
+    }
     if (!deps.settingsConfig?.saveTaxonomyConfig) return notBuiltResponse(c);
     const body = await readJsonObject(c);
     const saved = await deps.settingsConfig.saveTaxonomyConfig(body);
+    eventBus.publish('taxonomy.updated', undefined, deps.tenantId);
     eventBus.publish('records.changed', undefined, deps.tenantId);
     return c.json(saved);
+  });
+
+  api.post('/settings/taxonomy/item', async (c) => {
+    if (!deps.taxonomy) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const group = body.group;
+    const label = body.label ?? body.name;
+    if (body.color !== undefined && typeof body.color !== 'string') {
+      throw new ApiError(422, 'invalid_params', 'color must be a hex string');
+    }
+    const color = body.color;
+    if (
+      (group !== 'workspaces' && group !== 'nb_labels' && group !== 'tags')
+      || typeof label !== 'string'
+    ) {
+      throw new ApiError(422, 'invalid_params', 'group (workspaces | nb_labels | tags) and label are required');
+    }
+    const result = await deps.taxonomy.addTaxonomyItem(group, label, color);
+    eventBus.publish('taxonomy.updated', undefined, deps.tenantId);
+    eventBus.publish('records.changed', undefined, deps.tenantId);
+    return c.json(result);
   });
 
   const liveSettingsConfig =

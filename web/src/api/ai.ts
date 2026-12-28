@@ -1,5 +1,6 @@
 // R23–R26 typed web client for Custom Codebook Terms, Live Draft-Only Contextual AI,
 // and the On-Demand 3-Engine Proposal Runner.
+import { namboxFetch } from './http/transport'
 
 export interface CustomCodebookTerm {
   term: string
@@ -65,12 +66,15 @@ async function requestAiJson<T>(
   body?: unknown,
   opts?: { silent401?: boolean },
 ): Promise<T> {
-  const res = await fetch(path, {
-    method,
-    credentials: 'same-origin',
-    headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
-    ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
-  })
+  const res = await namboxFetch(
+    path,
+    {
+      method,
+      headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
+      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+    },
+    { readOnly: method === 'GET' },
+  )
   if (!opts?.silent401) {
     notifyUnauthorizedIf401(res.status)
   }

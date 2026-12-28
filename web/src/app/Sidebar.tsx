@@ -23,17 +23,10 @@ export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: str
   { to: '/mybox', icon: 'box', label: 'MyBox', countKey: 'mybox' },
 ]
 
-export const DEFAULT_SIDEBAR_TAGS: ReadonlyArray<string> = [
-  'Invoices',
-  'Memorandums',
-  'Finance',
-]
-
-export const PLACEHOLDER_GMAIL_LABELS: ReadonlyArray<string> = [
-  'Work',
-  'Receipts',
-  'Follow-up',
-]
+export interface TaxonomyOption {
+  key: string
+  label: string
+}
 
 export const SETTINGS_SUBLINKS: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
   { to: '/devices', icon: 'device', label: 'Devices' },
@@ -119,6 +112,8 @@ export interface SidebarProps {
   preferences: UiPreferences
   workspaces: readonly WorkspaceOption[]
   labels?: readonly string[]
+  nbLabels?: readonly TaxonomyOption[]
+  tags?: readonly TaxonomyOption[]
   counts?: SidebarCounts
   onToggleCollapsed: () => void
   onStartResize?: (e: React.MouseEvent<HTMLDivElement> | React.PointerEvent<HTMLDivElement>) => void
@@ -145,6 +140,8 @@ export function Sidebar({
   preferences,
   workspaces,
   labels = [],
+  nbLabels = [],
+  tags = [],
   counts,
   onToggleCollapsed,
   onStartResize,
@@ -158,7 +155,8 @@ export function Sidebar({
   const activeWorkspace = matchWorkspaceRoute(route, search)
   const searchParams = new URLSearchParams(search)
   const activeTag = matchTagRoute(route)
-  const activeLabel = route === '/inbox' ? (searchParams.get('label') || null) : null
+  const activeEmailLabel = route === '/inbox' ? (searchParams.get('email_label') || searchParams.get('label') || null) : null
+  const activeNbLabel = route === '/inbox' ? (searchParams.get('nb_label') || null) : null
 
   const account = useApiData((api) => api.getAccount(), [], { cacheKey: 'shell:account' })
   const kill = useApiData((api) => api.getKillSwitch(), [route], { cacheKey: 'shell:kill-switch' })
@@ -168,7 +166,7 @@ export function Sidebar({
 
   const settingsActive = route === '/settings' || SETTINGS_SUBLINKS.some((s) => s.to === route)
   const activeWsOption = activeWorkspace
-    ? workspaces.find((w) => w.key.toLowerCase() === activeWorkspace.toLowerCase())
+    ? workspaces.find((w) => w.key.toLowerCase() === activeWorkspace.toLowerCase() || w.label.toLowerCase() === activeWorkspace.toLowerCase())
     : null
   const selectedWorkspaceValue = activeWsOption?.key ?? (activeWorkspace ?? '')
   const brandSubtitle = activeWorkspace
@@ -176,13 +174,15 @@ export function Sidebar({
     : 'One inbox, one outbox'
   const accountDisplay = resolveAccountDisplay(account.data)
 
-  const tagOptions = activeTag && !DEFAULT_SIDEBAR_TAGS.some((t) => t.toLowerCase() === activeTag.toLowerCase())
-    ? [activeTag, ...DEFAULT_SIDEBAR_TAGS]
-    : DEFAULT_SIDEBAR_TAGS
-  const matchedTagOption = activeTag
-    ? tagOptions.find((t) => t.toLowerCase() === activeTag.toLowerCase())
+  const matchedNbLabel = activeNbLabel
+    ? nbLabels.find((l) => l.label.toLowerCase() === activeNbLabel.toLowerCase() || l.key.toLowerCase() === activeNbLabel.toLowerCase())
     : null
-  const selectedTagValue = matchedTagOption ?? (activeTag ?? '')
+  const selectedNbLabelValue = matchedNbLabel?.label ?? (activeNbLabel ?? '')
+
+  const matchedTagOption = activeTag
+    ? tags.find((t) => t.label.toLowerCase() === activeTag.toLowerCase() || t.key.toLowerCase() === activeTag.toLowerCase())
+    : null
+  const selectedTagValue = matchedTagOption?.label ?? (activeTag ?? '')
 
   function handleWorkspaceChange(nextKey: string) {
     if (!nextKey) {
@@ -193,11 +193,20 @@ export function Sidebar({
     onCloseMobile?.()
   }
 
-  function handleLabelChange(nextLabel: string) {
+  function handleEmailLabelChange(nextLabel: string) {
     if (!nextLabel) {
       navigate('/inbox')
     } else {
-      navigate(`/inbox?label=${encodeURIComponent(nextLabel)}`)
+      navigate(`/inbox?email_label=${encodeURIComponent(nextLabel)}`)
+    }
+    onCloseMobile?.()
+  }
+
+  function handleNbLabelChange(nextNbLabel: string) {
+    if (!nextNbLabel) {
+      navigate('/inbox')
+    } else {
+      navigate(`/inbox?nb_label=${encodeURIComponent(nextNbLabel)}`)
     }
     onCloseMobile?.()
   }
@@ -279,11 +288,11 @@ export function Sidebar({
           <div className={css.filtersStack} aria-label="Filters">
             <div className={css.filterGroup}>
               <label htmlFor="sidebar-workspace-select" className={css.filterLabel}>
-                WORKSPACES
+                Workspaces
               </label>
               <select
                 id="sidebar-workspace-select"
-                aria-label="Filter by workspace"
+                aria-label="Workspaces"
                 data-testid="sidebar-workspace-select"
                 className={css.filterSelect}
                 value={selectedWorkspaceValue}
@@ -302,60 +311,72 @@ export function Sidebar({
             </div>
 
             <div className={css.filterGroup}>
-              <label htmlFor="sidebar-label-select" className={css.filterLabel}>
-                FILTER BY LABEL
+              <label htmlFor="sidebar-email-label-select" className={css.filterLabel}>
+                Label (Email)
               </label>
               <select
-                id="sidebar-label-select"
-                aria-label="Filter by label"
-                data-testid="sidebar-label-select"
+                id="sidebar-email-label-select"
+                aria-label="Label (Email)"
+                data-testid="sidebar-email-label-select"
                 className={css.filterSelect}
-                value={activeLabel ?? ''}
-                onChange={(e) => handleLabelChange(e.target.value)}
+                value={activeEmailLabel ?? ''}
+                onChange={(e) => handleEmailLabelChange(e.target.value)}
               >
                 <option value="">Any</option>
-                {activeLabel && !labels.includes(activeLabel) ? (
-                  <option value={activeLabel}>{activeLabel}</option>
+                {activeEmailLabel && !labels.includes(activeEmailLabel) ? (
+                  <option value={activeEmailLabel}>{activeEmailLabel}</option>
                 ) : null}
-                {labels.length > 0 ? (
-                  labels.map((lbl) => (
-                    <option key={lbl} value={lbl}>
-                      {lbl}
-                    </option>
-                  ))
-                ) : (
-                  <optgroup label="Sync Gmail to populate">
-                    {PLACEHOLDER_GMAIL_LABELS.map((placeholder) => (
-                      <option key={placeholder} value={placeholder} disabled>
-                        {placeholder}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
+                {labels.map((lbl) => (
+                  <option key={lbl} value={lbl}>
+                    {lbl}
+                  </option>
+                ))}
               </select>
-              {labels.length === 0 ? (
-                <span className={css.placeholderHint} data-testid="sidebar-labels-placeholder">
-                  Sync Gmail to populate ({PLACEHOLDER_GMAIL_LABELS.join(', ')})
-                </span>
-              ) : null}
+            </div>
+
+            <div className={css.filterGroup}>
+              <label htmlFor="sidebar-nb-label-select" className={css.filterLabel}>
+                Label (NB)
+              </label>
+              <select
+                id="sidebar-nb-label-select"
+                aria-label="Label (NB)"
+                data-testid="sidebar-nb-label-select"
+                className={css.filterSelect}
+                value={selectedNbLabelValue}
+                onChange={(e) => handleNbLabelChange(e.target.value)}
+              >
+                <option value="">Any</option>
+                {activeNbLabel && !matchedNbLabel ? (
+                  <option value={activeNbLabel}>{activeNbLabel}</option>
+                ) : null}
+                {nbLabels.map((lbl) => (
+                  <option key={lbl.key} value={lbl.label}>
+                    {lbl.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className={css.filterGroup}>
               <label htmlFor="sidebar-tag-select" className={css.filterLabel}>
-                FILTER BY TAGS
+                Tags
               </label>
               <select
                 id="sidebar-tag-select"
-                aria-label="Filter by tags"
+                aria-label="Tags"
                 data-testid="sidebar-tag-select"
                 className={css.filterSelect}
                 value={selectedTagValue}
                 onChange={(e) => handleTagChange(e.target.value)}
               >
                 <option value="">Any</option>
-                {tagOptions.map((tag) => (
-                  <option key={tag} value={tag}>
-                    {tag}
+                {activeTag && !matchedTagOption ? (
+                  <option value={activeTag}>{activeTag}</option>
+                ) : null}
+                {tags.map((tag) => (
+                  <option key={tag.key} value={tag.label}>
+                    {tag.label}
                   </option>
                 ))}
               </select>

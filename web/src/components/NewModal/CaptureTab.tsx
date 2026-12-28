@@ -30,7 +30,7 @@ function makeCaptureIntentKey(): string {
 
 export function CaptureTab({
   initialWorkspace = '',
-  workspaces = ['Personal', 'Company', 'Clinic'],
+  workspaces = [],
   onCapture,
   onCaptured,
   onNavigateSettings,

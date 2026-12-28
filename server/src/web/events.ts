@@ -6,7 +6,8 @@ export type LiveEventType =
   | 'records.changed'
   | 'proposals.changed'
   | 'actions.changed'
-  | 'record.erased';
+  | 'record.erased'
+  | 'taxonomy.updated';
 
 export interface LiveEvent {
   type: LiveEventType;

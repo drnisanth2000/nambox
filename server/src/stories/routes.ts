@@ -7,6 +7,7 @@
 //   POST /api/v1/stories/:id/merge
 import type { Context, Hono } from 'hono';
 import { PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
+import { RecordConflict } from '../db/records.js';
 import {
   StoryNotFoundError,
   StoryService,
@@ -38,6 +39,9 @@ function handleStoryError(c: Context, err: unknown) {
   }
   if (err instanceof StoryNotFoundError) {
     return c.json({ code: err.code, message: err.message }, 404);
+  }
+  if (err instanceof RecordConflict) {
+    return c.json({ code: 'conflict', message: err.message }, 409);
   }
   if (err instanceof StoryValidationError) {
     return c.json({ code: err.code, message: err.message }, 422);

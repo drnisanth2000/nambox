@@ -1593,5 +1593,69 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
       fetchSpy.mockRestore()
     }
   })
-})
 
+  it('R3-22 (Critical #2): edited rule_suggestion with template_id calls recordParserTemplateOverride and skips learnParserTemplate', async () => {
+    const parserUrls: string[] = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/api/v1/parser/templates')) {
+        parserUrls.push(url)
+        return new Response(
+          JSON.stringify({
+            template: { id: 'tpl-override-1', status: 'active', consecutive_overrides: 1 },
+            demoted: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    try {
+      await renderInbox(undefined, {
+        wrap: (api) => new Proxy(api, {
+          get(target, prop, receiver) {
+            if (prop === 'queryRecords') {
+              return async (q: Parameters<NamBoxApi['queryRecords']>[0]) => {
+                const page = await target.queryRecords(q)
+                if (q.kinds[0] !== 'mail') return page
+                return {
+                  ...page,
+                  rows: page.rows.map((r) => (r.id !== 'mail-1' ? r : {
+                    ...r,
+                    current: {
+                      ...r.current,
+                      fields: {
+                        ...r.current.fields,
+                        rule_suggestion: JSON.stringify({
+                          template_id: 'tpl-override-1',
+                          workspaces: ['Company'],
+                          disposition: 'archive',
+                        }),
+                      },
+                    },
+                  })),
+                }
+              }
+            }
+            const v = Reflect.get(target, prop, receiver)
+            return typeof v === 'function' ? v.bind(target) : v
+          },
+        }),
+      })
+
+      open('Invoice for November')
+      const center = await screen.findByTestId('proposal-command-center')
+      // Override suggested disposition ('archive') -> 'keep'
+      fireEvent.click(within(center).getByRole('radio', { name: 'Keep' }))
+      fireEvent.click(within(center).getByTestId('do-it-btn'))
+
+      await waitFor(() => {
+        expect(parserUrls).toContain('/api/v1/parser/templates/tpl-override-1/override')
+      })
+      expect(parserUrls).not.toContain('/api/v1/parser/templates/learn')
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+})

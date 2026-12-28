@@ -11,7 +11,7 @@ import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
-import { createRecord } from '../db/records.js';
+import { createRecord, RecordConflict } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import {
@@ -723,6 +723,254 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
         attachment_exts: ['pdf'],
       });
       expect(matchAfterDemote).toBeNull();
+    });
+  });
+
+  // =========================================================================
+  // Adversarial Review Hardening (Major #4, Major #5, Minor #6, Minor #7)
+  // =========================================================================
+  describe('Adversarial Review Hardening (#4–#7)', () => {
+    it('Major #4: handles concurrent linkMailToStory (23505) cleanly and maps RecordConflict to 409', async () => {
+      const app = createApp({
+        records,
+        stories,
+        templateParser,
+        tenantId,
+      });
+
+      const story = await stories.createStory({
+        title: 'Concurrent Link Story',
+        vendor: 'Acme Logistics',
+        reference_no: 'AWB-990011',
+      });
+      const mailId = await seedMail({
+        title: 'Shipment AWB-990011 dispatched',
+        sender: 'Acme Logistics <dispatch@acmelogistics.example>',
+        body: 'Dispatched AWB-990011.',
+      });
+
+      // Fire two concurrent link requests for the exact same (mail, story) edge
+      const [resA, resB] = await Promise.all([
+        app.request(`/api/v1/stories/${story.id}/link`, {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ mail_id: mailId }),
+        }),
+        app.request(`/api/v1/stories/${story.id}/link`, {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ mail_id: mailId }),
+        }),
+      ]);
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+      const bodyA = (await resA.json()) as { already_linked: boolean };
+      const bodyB = (await resB.json()) as { already_linked: boolean };
+      expect([bodyA.already_linked, bodyB.already_linked].sort()).toEqual([false, true]);
+
+      // RecordConflict maps to HTTP 409 on both stories and parser routes
+      const conflictStories = {
+        ...stories,
+        linkMailToStory: async () => {
+          throw new RecordConflict('0190e000-0000-7000-8000-000000099999');
+        },
+      } as unknown as StoryService;
+      const conflictParser = {
+        ...templateParser,
+        recordTemplateOverride: async () => {
+          throw new RecordConflict('0190e000-0000-7000-8000-000000099999');
+        },
+      } as unknown as TemplateParserService;
+
+      const conflictApp = createApp({
+        stories: conflictStories,
+        templateParser: conflictParser,
+        tenantId,
+      });
+      const storyConflictRes = await conflictApp.request(`/api/v1/stories/${story.id}/link`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ mail_id: mailId }),
+      });
+      expect(storyConflictRes.status).toBe(409);
+      expect(((await storyConflictRes.json()) as { code: string }).code).toBe('conflict');
+
+      const parserConflictRes = await conflictApp.request(`/api/v1/parser/templates/${story.id}/override`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: '',
+      });
+      expect(parserConflictRes.status).toBe(409);
+      expect(((await parserConflictRes.json()) as { code: string }).code).toBe('conflict');
+    });
+
+    it('Major #5: Codebook-encodes story reference_no inside <OPEN_STORIES_HINT> before external AI', async () => {
+      const capturedPrompts: string[] = [];
+      await stories.createStory({
+        title: 'Tax Filing Story',
+        vendor: 'Tax Portal',
+        reference_no: 'ABCPK1234F',
+      });
+
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        capturedPrompts.push(payload.messages?.find((m) => m.role === 'user')?.content ?? '');
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    plan_sentence: 'Keep tax filing receipt.',
+                    summary: 'Tax receipt.',
+                    retention: 'summary',
+                    disposition: 'keep',
+                    priority: 'medium',
+                    workspaces: ['Personal'],
+                    tags: [],
+                    nb_labels: [],
+                    email_labels: [],
+                    confidence: 0.85,
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const app = createApp({
+        records,
+        stories,
+        settingsConfig,
+        liveAi: {
+          fetchImpl: fakeFetch,
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+          shadowMode: false,
+        },
+        tenantId,
+      });
+
+      const mailId = await seedMail({
+        title: 'Tax portal receipt',
+        sender: 'Tax Portal <noreply@taxportal.example>',
+        body: 'Your return was received.',
+      });
+
+      const runRes = await app.request('/api/v1/proposals/run-now', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_ids: [mailId], force: true }),
+      });
+      expect(runRes.status).toBe(200);
+      expect(capturedPrompts).toHaveLength(1);
+      expect(capturedPrompts[0]).toContain('<OPEN_STORIES_HINT>');
+      // Raw PAN in reference_no MUST be Codebook-encoded and NEVER sent raw
+      expect(capturedPrompts[0]).not.toContain('ABCPK1234F');
+      expect(capturedPrompts[0]).toMatch(/\[ref:\s*\[NB_P_[A-F0-9]+\]\]/);
+    });
+
+    it('Minor #6: override route returns 400 invalid_json on malformed/non-object JSON and accepts empty body', async () => {
+      const app = createApp({
+        records,
+        templateParser,
+        tenantId,
+      });
+
+      const m1 = await seedMail({
+        title: 'Fiber Bill F-101 for Rs 999 due 01 Dec 2026',
+        sender: 'FiberNet <billing@fibernet.example>',
+        body: 'Bill F-101 Rs 999.',
+      });
+      const m2 = await seedMail({
+        title: 'Fiber Bill F-102 for Rs 999 due 01 Jan 2027',
+        sender: 'FiberNet <billing@fibernet.example>',
+        body: 'Bill F-102 Rs 999.',
+      });
+      await app.request('/api/v1/parser/templates/learn', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: m1, workspace: 'Home', disposition: 'archive' }),
+      });
+      const l2 = (await (await app.request('/api/v1/parser/templates/learn', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: m2, workspace: 'Home', disposition: 'archive' }),
+      })).json()) as { template: { id: string } };
+      const tplId = l2.template.id;
+
+      // Malformed JSON -> 400 invalid_json
+      const badJsonRes = await app.request(`/api/v1/parser/templates/${tplId}/override`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: '{not-valid-json',
+      });
+      expect(badJsonRes.status).toBe(400);
+      expect(((await badJsonRes.json()) as { code: string }).code).toBe('invalid_json');
+
+      // Non-object JSON array -> 400 invalid_json
+      const arrayJsonRes = await app.request(`/api/v1/parser/templates/${tplId}/override`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: '[1, 2, 3]',
+      });
+      expect(arrayJsonRes.status).toBe(400);
+      expect(((await arrayJsonRes.json()) as { code: string }).code).toBe('invalid_json');
+
+      // Empty body -> 200 OK
+      const emptyRes = await app.request(`/api/v1/parser/templates/${tplId}/override`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: '   ',
+      });
+      expect(emptyRes.status).toBe(200);
+    });
+
+    it('Minor #7: defense-in-depth PHI guards block mergeStories (403) and templateParser.matchMail (null)', async () => {
+      const app = createApp({
+        records,
+        stories,
+        templateParser,
+        tenantId,
+      });
+
+      const normalStory = await stories.createStory({ title: 'Normal Story' });
+      // Directly seed a PHI-marked story record to verify defense-in-depth in mergeStories
+      const phiStoryId = await withTenant(sql, tenantId, async (tx) => {
+        const created = await createRecord(tx, tenantId, {
+          kind: 'story',
+          content: {
+            fields: { title: 'Protected Story', sensitivity: 'phi', story_status: 'open' },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: null, kind: 'system' },
+          source: 'create',
+          action: 'story.create',
+        });
+        return created.recordId;
+      });
+
+      const mergePhiRes = await app.request(`/api/v1/stories/${normalStory.id}/merge`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ source_story_id: phiStoryId }),
+      });
+      expect(mergePhiRes.status).toBe(403);
+      expect(((await mergePhiRes.json()) as { code: string }).code).toBe('phi_local_only');
+
+      // TemplateParserService.matchMail returns null for PHI-flagged mail even if an active template matches
+      const phiMatch = await templateParser.matchMail({
+        sender: 'FiberNet <billing@fibernet.example>',
+        subject: 'Fiber Bill F-103 for Rs 999 due 01 Feb 2027',
+        body: 'Bill F-103 Rs 999.',
+        fields: { sensitivity: 'phi', patient_classified: true },
+      });
+      expect(phiMatch).toBeNull();
     });
   });
 });

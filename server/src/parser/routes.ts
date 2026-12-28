@@ -6,6 +6,7 @@
 //   DELETE /api/v1/parser/templates/:id
 import type { Context, Hono } from 'hono';
 import { PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
+import { RecordConflict } from '../db/records.js';
 import {
   TemplateLeakBlockedError,
   TemplateNotFoundError,
@@ -39,6 +40,9 @@ function handleParserError(c: Context, err: unknown) {
   }
   if (err instanceof TemplateNotFoundError) {
     return c.json({ code: err.code, message: err.message }, 404);
+  }
+  if (err instanceof RecordConflict) {
+    return c.json({ code: 'conflict', message: err.message }, 409);
   }
   if (err instanceof TemplateLeakBlockedError) {
     return c.json({ code: err.code, message: err.message, hits: err.hits }, 422);
@@ -92,14 +96,18 @@ export function mountParserTemplateRoutes(api: Hono, deps: ParserTemplateRouteDe
   api.post('/parser/templates/:id/override', async (c) => {
     if (!deps.templateParser) return notBuilt(c);
     const id = c.req.param('id');
+    const rawText = await c.req.text();
     let body: Record<string, unknown> = {};
-    try {
-      const raw: unknown = await c.req.json();
-      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        body = raw as Record<string, unknown>;
+    if (rawText.trim() !== '') {
+      try {
+        const parsed: unknown = JSON.parse(rawText);
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return c.json({ code: 'invalid_json', message: 'Request body must be a valid JSON object' }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return c.json({ code: 'invalid_json', message: 'Request body must be a valid JSON object' }, 400);
       }
-    } catch {
-      // Allow empty body for simple 1-click override
     }
     try {
       const result = await deps.templateParser.recordTemplateOverride(id, {

@@ -124,4 +124,17 @@ describe('StoriesSection (R3-20 Living Timeline Story Cards)', () => {
     await waitFor(() => expect(screen.queryByTestId('living-story-card-story-beta')).toBeNull())
     expect(screen.getByTestId('stories-status-bar').textContent).toContain('Merged')
   })
+
+  it('surfaces fetch errors via alert instead of swallowing them into empty state', async () => {
+    const onListStories = vi.fn(async () => {
+      throw new Error('Stories service temporarily unavailable')
+    })
+
+    render(<StoriesSection onListStories={onListStories} />)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Stories service temporarily unavailable')
+    expect(screen.queryByText(/No living stories yet/i)).toBeNull()
+  })
 })
+

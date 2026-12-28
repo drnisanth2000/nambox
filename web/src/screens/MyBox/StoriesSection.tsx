@@ -80,9 +80,10 @@ export function StoriesSection({
       if (seq !== reqSeqRef.current) return
       setStories(res.items)
       setErrorMessage(null)
-    } catch {
+    } catch (err) {
       if (seq !== reqSeqRef.current) return
       setStories([])
+      setErrorMessage(err instanceof Error && err.message.trim() ? err.message : 'Could not load living stories.')
     } finally {
       if (seq === reqSeqRef.current) setLoading(false)
     }
@@ -138,7 +139,7 @@ export function StoriesSection({
         ...(newVendor.trim() ? { vendor: newVendor.trim() } : {}),
         ...(newRefNo.trim() ? { reference_no: newRefNo.trim() } : {}),
         ...(newFolder.trim() ? { filing_folder: newFolder.trim() } : {}),
-        ...(newSummary.trim() ? { summary: newSummary.trim() } : {}),
+        ...(newSummary.trim() ? { story_summary: newSummary.trim() } : {}),
         ...(selectedWorkspace.trim() ? { workspace: selectedWorkspace.trim() } : {}),
       }
       const created = onCreateStory ? await onCreateStory(input) : await createStory(input)
@@ -310,11 +311,11 @@ export function StoriesSection({
 
       {loading && visibleStories.length === 0 ? (
         <p className={css.empty}>Loading living stories…</p>
-      ) : visibleStories.length === 0 ? (
+      ) : visibleStories.length === 0 && !errorMessage ? (
         <p className={css.empty}>
           No living stories yet. Link related emails from a proposal or click + New Story to start a timeline.
         </p>
-      ) : (
+      ) : visibleStories.length === 0 ? null : (
         <ul className={css.cards}>
           {visibleStories.map((story) => {
             const expanded = Boolean(expandedIds[story.id])

@@ -1506,7 +1506,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           if (hints.length > 0) {
             const lines = hints.map((h) => {
               const titleSafe = codebook.encode(h.title);
-              const refPart = h.reference_no ? ` [ref: ${h.reference_no}]` : '';
+              const refPart = h.reference_no ? ` [ref: ${codebook.encode(h.reference_no)}]` : '';
               return `- ${h.id}: ${titleSafe}${refPart}`;
             });
             openStoriesBlock = `<OPEN_STORIES_HINT>\n${lines.join('\n')}\n</OPEN_STORIES_HINT>`;

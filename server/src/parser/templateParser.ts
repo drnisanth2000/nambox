@@ -510,6 +510,9 @@ export class TemplateParserService {
    * Strictly proposal-only: never executes actions or modifies records.
    */
   async matchMail(mail: TemplateMailInput): Promise<TemplateMatchResult | null> {
+    if (mail.fields && isStoredRecordPhiOrProtected({ fields: mail.fields })) {
+      return null;
+    }
     const activeTemplates = await withTenant(this.sql, this.tenantId, async (tx) => {
       const rows = await tx<StoredRow[]>`
         SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body,

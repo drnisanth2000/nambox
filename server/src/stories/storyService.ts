@@ -859,14 +859,24 @@ export class StoryService {
          LIMIT 1
       `;
 
-      const alreadyLinked = Boolean(existingEdge);
+      let alreadyLinked = Boolean(existingEdge);
       if (!alreadyLinked) {
-        await createRecordRelation(tx, this.tenantId, {
-          fromRecordId: input.mail_id,
-          toRecordId: storyId,
-          relationType: STORY_RELATION_TYPE,
-          actor: this.actor,
-        });
+        try {
+          await tx.savepoint(async (sp) => {
+            await createRecordRelation(sp, this.tenantId, {
+              fromRecordId: input.mail_id,
+              toRecordId: storyId,
+              relationType: STORY_RELATION_TYPE,
+              actor: this.actor,
+            });
+          });
+        } catch (err) {
+          if (typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505') {
+            alreadyLinked = true;
+          } else {
+            throw err;
+          }
+        }
       }
 
       const summaryUpdate = typeof input.summary_update === 'string' ? input.summary_update.trim() : '';
@@ -932,8 +942,14 @@ export class StoryService {
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const targetRow = await this.loadStoryRow(tx, targetStoryId);
       if (!targetRow) throw new StoryNotFoundError('Target story not found');
+      if (isStoredRecordPhiOrProtected(targetRow)) {
+        throw new PhiLocalOnlyError('Protected story cannot be merged.');
+      }
       const sourceRow = await this.loadStoryRow(tx, sourceStoryId);
       if (!sourceRow) throw new StoryNotFoundError('Source story not found');
+      if (isStoredRecordPhiOrProtected(sourceRow)) {
+        throw new PhiLocalOnlyError('Protected story cannot be merged.');
+      }
 
       const sourceEdges = await tx<{ from_record_id: string }[]>`
         SELECT from_record_id
@@ -953,14 +969,24 @@ export class StoryService {
       for (const edge of sourceEdges) {
         if (edge.from_record_id === targetStoryId) continue;
         if (existingTargetMailIds.has(edge.from_record_id)) continue;
-        await createRecordRelation(tx, this.tenantId, {
-          fromRecordId: edge.from_record_id,
-          toRecordId: targetStoryId,
-          relationType: STORY_RELATION_TYPE,
-          actor: this.actor,
-        });
-        existingTargetMailIds.add(edge.from_record_id);
-        mergedCount += 1;
+        try {
+          await tx.savepoint(async (sp) => {
+            await createRecordRelation(sp, this.tenantId, {
+              fromRecordId: edge.from_record_id,
+              toRecordId: targetStoryId,
+              relationType: STORY_RELATION_TYPE,
+              actor: this.actor,
+            });
+          });
+          existingTargetMailIds.add(edge.from_record_id);
+          mergedCount += 1;
+        } catch (err) {
+          if (typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505') {
+            existingTargetMailIds.add(edge.from_record_id);
+          } else {
+            throw err;
+          }
+        }
       }
 
       // Enrich target story summary/metadata with any missing fields from source

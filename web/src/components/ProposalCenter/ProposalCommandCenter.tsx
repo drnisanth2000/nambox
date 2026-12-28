@@ -37,8 +37,8 @@ import {
   type StagedReplyAttachment,
 } from '../../api/wave4'
 import {
+  extractEmbeddedStorySuggestion,
   linkMailToStory,
-  normalizeStorySuggestion,
   suggestStoryForMail,
   type LinkMailToStoryInput,
   type StorySuggestion,
@@ -467,9 +467,11 @@ export function ProposalCommandCenter({
     || (typeof mail.current.fields.held === 'string' && mail.current.fields.held.trim()),
   )
   const embeddedStorySuggestion = useMemo(
-    () => (isPhiMailForStory ? null : normalizeStorySuggestion(mail.current.fields.story_link_suggestion)),
-    [isPhiMailForStory, mail.current.fields.story_link_suggestion],
+    () => (isPhiMailForStory ? null : extractEmbeddedStorySuggestion(mail.current.fields)),
+    [isPhiMailForStory, mail.current.fields],
   )
+  const activeMailIdRef = useRef(mail.id)
+  activeMailIdRef.current = mail.id
   const [fetchedStorySuggestion, setFetchedStorySuggestion] = useState<StorySuggestion | null>(null)
   const [storyBannerDismissed, setStoryBannerDismissed] = useState(false)
   const [storyLinking, setStoryLinking] = useState(false)
@@ -536,30 +538,36 @@ export function ProposalCommandCenter({
 
   const handleLinkToExistingStory = useCallback(async () => {
     if (!activeStorySuggestion || storyLinking || storyLinkedTitle) return
+    const targetMailId = mail.id
+    const targetStory = activeStorySuggestion
     setStoryLinking(true)
     setStoryLinkError(null)
     try {
       const payload: LinkMailToStoryInput = {
-        mail_id: mail.id,
+        mail_id: targetMailId,
         ...(draft.filingFolder.trim() ? { filing_folder: draft.filingFolder.trim() } : {}),
       }
       if (onLinkStory) {
-        await onLinkStory(activeStorySuggestion.story_id, payload)
+        await onLinkStory(targetStory.story_id, payload)
       } else {
-        await linkMailToStory(activeStorySuggestion.story_id, payload)
+        await linkMailToStory(targetStory.story_id, payload)
       }
-      setStoryLinkedTitle(activeStorySuggestion.title)
+      if (activeMailIdRef.current !== targetMailId) return
+      setStoryLinkedTitle(targetStory.title)
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('nambox:stories-updated', {
-            detail: { storyId: activeStorySuggestion.story_id, mailId: mail.id },
+            detail: { storyId: targetStory.story_id, mailId: targetMailId },
           }),
         )
       }
     } catch (err) {
+      if (activeMailIdRef.current !== targetMailId) return
       setStoryLinkError(err instanceof Error ? err.message : 'Could not link mail to story.')
     } finally {
-      setStoryLinking(false)
+      if (activeMailIdRef.current === targetMailId) {
+        setStoryLinking(false)
+      }
     }
   }, [activeStorySuggestion, draft.filingFolder, mail.id, onLinkStory, storyLinkedTitle, storyLinking])
   // Frozen mockup defaults: Edit path & Categorisation start COLLAPSED for clean progressive disclosure!
@@ -592,8 +600,6 @@ export function ProposalCommandCenter({
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
   const lastEngineTagsRef = useRef<string[]>([])
   const lastHandledTrigger = useRef(commitTrigger)
-  const activeMailIdRef = useRef(mail.id)
-  activeMailIdRef.current = mail.id
 
   function markDirty(field: string) {
     dirtyFieldsRef.current.add(field)

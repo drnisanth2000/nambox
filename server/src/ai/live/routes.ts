@@ -371,6 +371,9 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     editedPrompt: string,
     rawSender: string,
   ): string => {
+    // Register any previously minted [NB_...] tokens in the edited prompt as valid passthrough markers
+    // so re-runs don't falsely trigger decode_mismatch.
+    codebook.registerPassthroughTokens(editedPrompt);
     // Re-redact edited_prompt with LiveCodebook + custom terms while preserving existing valid tokens.
     const reRedacted = codebook.encode(editedPrompt, { preserveExistingTokens: true });
     const senderId = extractSenderIdentity(rawSender);
@@ -480,11 +483,44 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       );
     }
 
+    // C3 strict check on owner instruction/intent/tone before appending to de-identified clinical case prompt.
+    const extraOwnerLines: string[] = [];
+    if (opts.instruction?.trim()) {
+      const instrLeak = checkLeak(opts.instruction.trim(), built.leakContext);
+      if (!instrLeak.ok) {
+        return c.json(
+          {
+            code: 'leak_blocked',
+            message: 'Instruction contains sensitive patient or personal text — remove it before sending to AI.',
+          },
+          422,
+        );
+      }
+      extraOwnerLines.push(`Owner instruction: ${opts.instruction.trim()}`);
+    }
+    if (opts.intent?.trim()) {
+      extraOwnerLines.push(`Intent: ${opts.intent.trim()}`);
+    }
+    if (opts.tone?.trim()) {
+      const toneLeak = checkLeak(opts.tone.trim(), built.leakContext);
+      if (!toneLeak.ok) {
+        return c.json(
+          {
+            code: 'leak_blocked',
+            message: 'Tone contains sensitive patient or personal text — remove it before sending to AI.',
+          },
+          422,
+        );
+      }
+      extraOwnerLines.push(`Tone: ${opts.tone.trim()}`);
+    }
+
     const casePrompt = [
       `Demographics: age=${built.question.ageBand}, sex=${built.question.sex}`,
       `Clinical question: ${built.question.question}`,
       `De-identified clinical statements: ${built.question.clinicalSentences.join(' ')}`,
       `Disclaimer: ${built.question.label}`,
+      ...extraOwnerLines,
     ].join('\n');
 
     const providerRole = kind === 'resummarize' ? 'paraphraser' : 'primary';
@@ -745,12 +781,16 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     const tags: string[] = [];
     if (typeof body.workspace === 'string' && body.workspace.trim()) {
-      tags.push(body.workspace.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_'));
+      const wsSlug = body.workspace.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+      if (wsSlug) {
+        tags.push(`ws_${wsSlug}`.slice(0, 32));
+      }
     }
     if (Array.isArray(body.tags)) {
       for (const t of body.tags as string[]) {
-        if (t.trim()) {
-          tags.push(t.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_'));
+        const tagSlug = t.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+        if (tagSlug) {
+          tags.push(`tag_${tagSlug}`.slice(0, 32));
         }
       }
     }
@@ -824,7 +864,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         finalRedactedPrompt = defaultPrompt;
       }
 
-      const deterministicPatch = parseRevisionPatch(instruction, mail.title);
+      const deterministicPatch = parseRevisionPatch(instruction, redactedTitle);
       const provider = deps.settingsConfig
         ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
         : null;
@@ -1314,11 +1354,21 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       const redactedSender = codebook.encode(mail.sender);
       const redactedBody = codebook.encode(mail.body);
 
+      const recipientLabelNames = new Set(
+        (params.taxonomy?.recipient_profiles ?? [])
+          .filter((p) => !p.archived)
+          .flatMap((p) => [
+            p.display_label.trim().toLowerCase(),
+            p.display_label.slice(0, 50).trim().toLowerCase(),
+          ]),
+      );
       const taxonomyHint = params.taxonomy
         ? {
             workspaces: params.taxonomy.workspaces.filter((w) => !w.archived).map((w) => w.name),
             tags: params.taxonomy.tags.filter((t) => !t.archived).map((t) => t.name),
-            nb_labels: params.taxonomy.nb_labels.filter((l) => !l.archived).map((l) => l.name),
+            nb_labels: params.taxonomy.nb_labels
+              .filter((l) => !l.archived && !recipientLabelNames.has(l.name.trim().toLowerCase()))
+              .map((l) => l.name),
             email_labels: DEFAULT_ALLOWED_EMAIL_LABELS,
           }
         : undefined;
@@ -1354,7 +1404,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         return true;
       };
 
-      // Tier 3: Optional Decision Model
+      // Tier 3: Optional Decision Model (ZDR enforced for OpenRouter endpoints)
       let decisionParsed: StructuredProposalOutput | null = null;
       let decisionAiRes: Awaited<ReturnType<typeof callOpenAiCompatibleChat>> | null = null;
       if (shouldCallDecision && params.decisionProvider) {
@@ -1366,6 +1416,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             redactedUserPrompt: finalRedactedPrompt,
             fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
             responseFormatJson: true,
+            zeroDataRetention: true,
             ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
             ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
           });
@@ -1586,6 +1637,23 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const isAsync = body.async === true;
     const editedPrompt = parseOptionalEditedPrompt(body);
 
+    const customTerms = codebookStore ? await codebookStore.list() : [];
+    const taxonomy = await loadTaxonomy();
+    const primaryProvider = deps.settingsConfig
+      ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
+      : null;
+    const decisionProvider = deps.settingsConfig
+      ? await deps.settingsConfig.resolveActiveProviderCredentials('decision')
+      : null;
+    const localOnlyMode = primaryProvider === null && decisionProvider === null;
+    const shouldSkipScored = (fields: Record<string, unknown>): boolean => {
+      if (force) return false;
+      if (localOnlyMode) {
+        return Boolean(fields.ai_suggestion && fields.ml_suggestion && fields.rule_suggestion);
+      }
+      return isAlreadyScoredExternally(fields);
+    };
+
     const candidateIds: string[] = [];
     const seenIds = new Set<string>();
     let skippedPhi = 0;
@@ -1638,7 +1706,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }
             const disp = item.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-            if (!force && isAlreadyScoredExternally(item.fields)) {
+            if (shouldSkipScored(item.fields)) {
               continue;
             }
             pushCandidateId(item.id);
@@ -1663,7 +1731,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }
             const disp = r.current.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-            if (!force && isAlreadyScoredExternally(r.current.fields)) {
+            if (shouldSkipScored(r.current.fields)) {
               continue;
             }
             pushCandidateId(r.id);
@@ -1682,15 +1750,6 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         'edited_prompt is only supported for single-record force: true proposal runs',
       );
     }
-
-    const customTerms = codebookStore ? await codebookStore.list() : [];
-    const taxonomy = await loadTaxonomy();
-    const primaryProvider = deps.settingsConfig
-      ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
-      : null;
-    const decisionProvider = deps.settingsConfig
-      ? await deps.settingsConfig.resolveActiveProviderCredentials('decision')
-      : null;
 
     if (isAsync) {
       const existingRun = batchRunsByTenant.get(tenantId);

@@ -194,7 +194,7 @@ function isStringArray(v: unknown): v is string[] {
 }
 
 function hasUnknownBracketToken(text: string): boolean {
-  return /\[[A-Z][A-Z0-9_-]{1,30}\]/.test(text)
+  return /\[NB_[A-Z0-9_]+\]/.test(text)
 }
 
 function deriveFilingEntity(mail: RecordView): string {
@@ -443,6 +443,7 @@ export function ProposalCommandCenter({
 
   // R3-08: Track manually edited fields per mail.id so structured AI hydration NEVER overwrites owner edits.
   const dirtyFieldsRef = useRef<Set<string>>(new Set())
+  const userSelectedEngineRef = useRef(false)
   const lastHydratedSigRef = useRef<string>('')
   const preIgnoreDispositionRef = useRef<GmailDisposition>('archive')
   const lastEngineTagsRef = useRef<string[]>([])
@@ -563,6 +564,7 @@ export function ProposalCommandCenter({
   useEffect(() => {
     const nextDraft = initialDraftFor(mail, isPatientClassified, masked, sendAsAddresses)
     dirtyFieldsRef.current = new Set()
+    userSelectedEngineRef.current = false
     lastHydratedSigRef.current = ''
     setDraft(nextDraft)
     preIgnoreDispositionRef.current = nextDraft.disposition
@@ -602,11 +604,12 @@ export function ProposalCommandCenter({
     })
   }, [sendAsAddresses])
 
-  // When fresh live engine proposals arrive (e.g. after "Run AI proposals"), auto-select the winning engine tab.
+  // When fresh live engine proposals arrive (e.g. after "Run AI proposals") or winning_engine changes
+  // for the same mail, auto-select the winning engine tab unless the user manually switched tabs.
   useEffect(() => {
-    if (selectedEngine !== null) return
+    if (userSelectedEngineRef.current) return
     const winner = detectWinningEngine(mail, resolvedEngines)
-    if (winner) {
+    if (winner && winner !== selectedEngine) {
       setSelectedEngine(winner)
     }
   }, [mail, resolvedEngines, selectedEngine])
@@ -709,6 +712,7 @@ export function ProposalCommandCenter({
 
   function applyEngineProposal(opt: EngineProposalOption) {
     if (opt.status !== 'ready') return
+    userSelectedEngineRef.current = true
     setSelectedEngine(opt.engine)
     const normDisp = normalizeDisposition(opt.disposition)
     if (opt.decode_mismatch === true) {
@@ -1049,6 +1053,12 @@ export function ProposalCommandCenter({
       }
       if (patch.decode_mismatch === true) {
         setDecodeMismatch(true)
+      } else if (
+        typeof patch.reply_draft === 'string'
+        && patch.reply_draft.trim()
+        && !hasUnknownBracketToken(patch.reply_draft)
+      ) {
+        setDecodeMismatch(false)
       }
       if (normalizeDisposition(patch.disposition).unsubscribeRecommended) {
         setUnsubscribeRecommended(true)
@@ -1116,10 +1126,10 @@ export function ProposalCommandCenter({
         const result = await onRedraft(mail, draft, opts)
         if (activeMailIdRef.current !== targetMailId) return
         const nextReply = typeof result === 'string' ? result : result.reply_text
-        const hasMismatch = typeof result === 'object' && result !== null && result.decode_mismatch === true
-        if (hasMismatch) {
-          setDecodeMismatch(true)
-        }
+        const hasMismatch =
+          (typeof result === 'object' && result !== null && result.decode_mismatch === true)
+          || hasUnknownBracketToken(nextReply)
+        setDecodeMismatch(hasMismatch)
         setDraft((prev) => ({
           ...prev,
           replyText: nextReply,
@@ -1137,6 +1147,9 @@ export function ProposalCommandCenter({
           : opts?.instruction?.trim()
             ? `Regarding "${title}": ${opts.instruction.trim()}`
             : `Thank you for your message regarding "${title}". I have received it and will follow up shortly.`
+        if (!hasUnknownBracketToken(fallbackText)) {
+          setDecodeMismatch(false)
+        }
         setDraft((prev) => ({
           ...prev,
           replyText: opts?.intent || opts?.instruction ? fallbackText : (prev.replyText.trim() || fallbackText),

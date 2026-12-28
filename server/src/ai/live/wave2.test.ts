@@ -594,28 +594,28 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
       recipient_profiles: [{
         id: 'rcpt_clinic',
         email_addresses: ['desk@clinic.example.test'],
-        display_label: 'Clinic Desk',
-        ai_alias: 'CLINIC_DESK',
-        ai_role: 'Shared clinic operations mailbox',
+        display_label: 'Meera Iyer',
+        ai_alias: 'PRIMARY_DESK',
+        ai_role: 'Shared operations mailbox',
         default_workspace: 'Clinic',
         filing_subfolder: 'Clinic/Desk',
       }],
     });
-    expect(tax.nb_labels.some((l) => l.name === 'Clinic Desk')).toBe(true);
+    expect(tax.nb_labels.some((l) => l.name === 'Meera Iyer')).toBe(true);
 
     // Matches +alias in Delivered-To / To / Cc
     const matched = matchRecipientProfile(tax.recipient_profiles, {
       to: 'Clinic <desk+urgent@clinic.example.test>',
     });
     expect(matched).not.toBeNull();
-    expect(matched!.nb_label).toBe('Clinic Desk');
-    expect(matched!.ai_context_line).toBe('For: [CLINIC_DESK] (Role: Shared clinic operations mailbox)');
+    expect(matched!.nb_label).toBe('Meera Iyer');
+    expect(matched!.ai_context_line).toBe('For: [PRIMARY_DESK] (Role: Shared operations mailbox)');
 
-    // LiveCodebook injects anonymous context & decodes [CLINIC_DESK] -> Clinic Desk on Channel A
+    // LiveCodebook injects anonymous context & decodes [PRIMARY_DESK] -> Meera Iyer on Channel A
     const cb = new LiveCodebook({ recipientProfile: matched });
-    expect(cb.getRecipientContextLine()).toBe('For: [CLINIC_DESK] (Role: Shared clinic operations mailbox)');
-    const decoded = cb.decodeOwnerText('Route to [CLINIC_DESK] today.');
-    expect(decoded.text).toBe('Route to Clinic Desk today.');
+    expect(cb.getRecipientContextLine()).toBe('For: [PRIMARY_DESK] (Role: Shared operations mailbox)');
+    const decoded = cb.decodeOwnerText('Route to [PRIMARY_DESK] today.');
+    expect(decoded.text).toBe('Route to Meera Iyer today.');
     cb.wipe();
 
     // ML features include sanitized recipient_profile_id token
@@ -646,9 +646,9 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
           recipient_profiles: [{
             id: 'p1',
             email_addresses: ['desk@clinic.example.test'],
-            display_label: 'Clinic Desk',
-            ai_alias: 'CLINIC_DESK',
-            ai_role: 'Front desk',
+            display_label: 'Meera Iyer',
+            ai_alias: 'PRIMARY_DESK',
+            ai_role: 'Shared operations mailbox',
             filing_subfolder: badSub,
           }],
         }),
@@ -659,9 +659,9 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
         recipient_profiles: [{
           id: 'p1',
           email_addresses: ['desk@clinic.example.test'],
-          display_label: 'Clinic Desk',
-          ai_alias: 'CLINIC_DESK',
-          ai_role: 'Front desk',
+          display_label: 'Meera Iyer',
+          ai_alias: 'PRIMARY_DESK',
+          ai_role: 'Shared operations mailbox',
           default_workspace: 'Clinic\x07',
         }],
       }),
@@ -763,5 +763,184 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
     expect((await postJson(app, '/ml/train-approved', { record_id: 'rec-local-only-1', disposition: 'bogus' })).status).toBe(422);
     expect((await postJson(app, '/ml/train-approved', { record_id: 'rec-local-only-1', tags: [123] })).status).toBe(422);
     expect((await postJson(app, '/ml/train-approved', { record_id: 'rec-local-only-1' })).status).toBe(422);
+  });
+
+  it('CodeRabbit & Qodo fixes: bracketed custom terms, passthrough tokens, patient instruction C3, ZDR Decision Model, local-only batch progression & serialized provider writes', async () => {
+    // #3: Bracketed custom term "[Acme Corp] Invoice" IS redacted while minted [NB_E_CAFE] is preserved
+    const cb = new LiveCodebook({
+      customTerms: [
+        { term: 'Acme Corp', token: '[CUSTOM-01]' },
+        { term: 'cafe', token: '[CUSTOM-02]' },
+      ],
+    });
+    const encoded = cb.encode('[Acme Corp] Invoice at cafe keeping [NB_E_CAFE] intact', { preserveExistingTokens: true });
+    expect(encoded).not.toContain('Acme Corp');
+    expect(encoded).toContain('[NB_E_CAFE]');
+    expect(encoded).toMatch(/\[NB_C_[0-9A-F]{4}\]/);
+    cb.wipe();
+
+    // #7: validateRecipientProfiles rejects ai_role containing the profile's own display_label
+    expect(() =>
+      validateTaxonomyConfig({
+        recipient_profiles: [{
+          id: 'p1',
+          email_addresses: ['desk@clinic.example.test'],
+          display_label: 'Sunrise Clinic',
+          ai_alias: 'PRIMARY_DESK',
+          ai_role: 'Mailbox for Sunrise Clinic operations',
+        }],
+      }),
+    ).toThrow(/sensitive PII/i);
+
+    // #4, #5, #7, #8: Passthrough tokens, Patient instruction C3, recipient display_label excluded from Allowed NB Labels, OpenRouter ZDR on Tier 3
+    const secrets = makeMemorySecrets();
+    const dnsLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    const capturedPayloads: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.fn<typeof fetch>(async (_u, init) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      capturedPayloads.push(payload);
+      return new Response(
+        JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                assistant_note: 'Reviewed [NB_E_1234] cleanly.',
+                patch: { priority: 'high' },
+                plan_sentence: 'Archive bill',
+                summary: 'Short summary',
+                retention: 'summary',
+                disposition: 'archive',
+                unsubscribe_recommended: false,
+                priority: 'medium',
+                workspaces: ['Clinic'],
+                email_labels: ['INBOX'],
+                nb_labels: [],
+                tags: [],
+                proposed_new_taxonomy: { tags: [], nb_labels: [] },
+                needs_reply: false,
+                reply_send_mode: 'leave_it',
+                reply_draft: null,
+                confidence: 0.9,
+              }),
+            },
+          }],
+        }),
+        { status: 200 },
+      );
+    });
+    const settingsConfig = new SettingsConfigService({ secrets, tenantId: TENANT_ID, fetchImpl: fetchMock, dnsLookup });
+    await settingsConfig.saveAiProvider({
+      id: 'or-primary',
+      nickname: 'OpenRouter Primary',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o-mini',
+      api_key: 'syn-1',
+      set_active: true,
+    });
+    await settingsConfig.saveAiProvider({
+      id: 'or-decision',
+      nickname: 'OpenRouter Decision',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'qwen/qwen-2.5-7b',
+      api_key: 'syn-2',
+      set_decision: true,
+    });
+
+    // #10: Concurrent provider state mutations never clobber each other
+    await Promise.all([
+      settingsConfig.setPatientLocalOnly(false),
+      settingsConfig.activateAiProvider('or-decision', 'decision'),
+      settingsConfig.activateAiProvider('or-decision', 'decision'),
+      settingsConfig.setPatientLocalOnly(false),
+    ]);
+    const listAfterConcurrent = await settingsConfig.listAiProviders();
+    expect(listAfterConcurrent.decision_provider_id).toBe('or-decision');
+    expect(listAfterConcurrent.patient_local_only).toBe(false);
+
+    const taxonomyWithProfile = validateTaxonomyConfig({
+      recipient_profiles: [{
+        id: 'rcpt-secret-person',
+        email_addresses: ['desk@clinic.example.test'],
+        display_label: 'Priya Menon',
+        ai_alias: 'OPS_OWNER',
+        ai_role: 'Primary operations lead',
+      }],
+    });
+    const normalRec = makeRecord({ id: 'rec-cr-1', fields: { title: 'Roster', to: 'desk@clinic.example.test' } });
+    const runRec = makeRecord({ id: 'rec-cr-2', fields: { title: 'Billing Roster', to: 'desk@clinic.example.test' } });
+    const patientRec = makeRecord({
+      id: 'rec-cr-pat',
+      fields: { title: 'Patient note', sender: 'Rohan Sharma <rohan@example.test>', patient_classified: true, sensitivity: 'phi' },
+      body: 'Rohan Sharma is a 40 year old male presenting with cough and fever for 3 days. Blood pressure 120/80.',
+    });
+    const records = makeMemoryRecords([normalRec, runRec, patientRec]);
+    const mockDeidentifier = {
+      async deidentify(text: string) {
+        return { text: text.replace(/Rohan Sharma/g, '<PERSON>'), detectedNames: ['Rohan Sharma'] };
+      },
+    };
+    const app = createApiRouter({
+      settingsConfig,
+      tenantId: TENANT_ID,
+      liveAi: {
+        secrets,
+        records,
+        taxonomy: { getTaxonomyConfig: async () => taxonomyWithProfile },
+        deidentifier: mockDeidentifier,
+        fetchImpl: fetchMock,
+        dnsLookup,
+        shadowMode: false,
+      },
+    });
+
+    // #4: edited_prompt with previous-request [NB_E_1234] does NOT trigger false decode_mismatch
+    const editRes = await postJson(app, '/ai/revise', {
+      record_id: 'rec-cr-1',
+      instruction: 'Mark high priority',
+      edited_prompt: 'Please review redacted message from [NB_E_1234] concisely.',
+    });
+    expect(editRes.status).toBe(200);
+    expect(((await editRes.json()) as { decode_mismatch: boolean }).decode_mismatch).toBe(false);
+
+    // #5: Patient /ai/revise rejects PII instruction with 422 leak_blocked, and appends clean instruction
+    const badPatInstr = await postJson(app, '/ai/revise', {
+      record_id: 'rec-cr-pat',
+      instruction: 'Tell Rohan Sharma to visit tomorrow',
+    });
+    expect(badPatInstr.status).toBe(422);
+    expect(((await badPatInstr.json()) as { code: string }).code).toBe('leak_blocked');
+
+    const okPatInstr = await postJson(app, '/ai/revise', {
+      record_id: 'rec-cr-pat',
+      instruction: 'Keep concise and polite',
+    });
+    expect(okPatInstr.status).toBe(200);
+    expect(((await okPatInstr.json()) as { redacted_prompt: string }).redacted_prompt).toContain('Owner instruction: Keep concise and polite');
+
+    // #7 & #8: Tier 3 Decision Model sends ZDR payload AND never includes recipient display_label "Priya Menon" in Allowed NB Labels
+    capturedPayloads.length = 0;
+    const runRes = await postJson(app, '/proposals/run-now', { record_ids: ['rec-cr-2'] });
+    expect(runRes.status).toBe(200);
+    expect(capturedPayloads).toHaveLength(1);
+    expect(capturedPayloads[0]!.provider).toEqual({ data_collection: 'deny', zdr: true });
+    expect(JSON.stringify(capturedPayloads[0])).not.toContain('Priya Menon');
+
+    // #9: Local-only mode advances past already locally-scored records
+    const localSecrets = makeMemorySecrets();
+    const localSettings = new SettingsConfigService({ secrets: localSecrets, tenantId: TENANT_ID });
+    const recA = makeRecord({ id: 'rec-loc-a', fields: { title: 'Invoice A' } });
+    const recB = makeRecord({ id: 'rec-loc-b', fields: { title: 'Invoice B' } });
+    const localRecords = makeMemoryRecords([recA, recB]);
+    const localApp = createApiRouter({
+      settingsConfig: localSettings,
+      tenantId: TENANT_ID,
+      liveAi: { secrets: localSecrets, records: localRecords },
+    });
+    const batch1 = (await (await postJson(localApp, '/proposals/run-now', { limit: 1 })).json()) as { results: Array<{ record_id: string }> };
+    const batch2 = (await (await postJson(localApp, '/proposals/run-now', { limit: 1 })).json()) as { results: Array<{ record_id: string }> };
+    expect(batch1.results[0]!.record_id).toBe('rec-loc-a');
+    expect(batch2.results[0]!.record_id).toBe('rec-loc-b');
   });
 });

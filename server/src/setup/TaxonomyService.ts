@@ -261,12 +261,16 @@ function normalizeTaxonomyConfig(raw: unknown, existing?: TaxonomyConfig): Taxon
     const existingIds = new Set(nb_labels.map((l) => l.id.toLowerCase()));
     for (const profile of recipient_profiles) {
       if (profile.archived) continue;
-      if (existingNames.has(profile.display_label.toLowerCase())) continue;
-      existingNames.add(profile.display_label.toLowerCase());
+      const labelName = profile.display_label.slice(0, 50).trim();
+      if (!labelName || existingNames.has(labelName.toLowerCase())) continue;
+      if (nb_labels.length >= MAX_TAXONOMY_ITEMS) {
+        throw new ApiError(422, 'invalid_params', `At most ${MAX_TAXONOMY_ITEMS} items are allowed in nb_labels`);
+      }
+      existingNames.add(labelName.toLowerCase());
       const finalId = makeUniqueSlugId('lbl-rcpt', profile.ai_alias, existingIds, nb_labels.length + 1);
       nb_labels.push({
         id: finalId,
-        name: profile.display_label,
+        name: labelName,
         color: '#E0F2FE',
         archived: false,
       });
@@ -616,6 +620,9 @@ export class TaxonomyService {
         workspaces: nextWorkspaces,
         tags: current.tags.map(cloneItem),
         nb_labels: current.nb_labels.map(cloneItem),
+        ...(current.recipient_profiles !== undefined
+          ? { recipient_profiles: current.recipient_profiles.map((p) => ({ ...p, email_addresses: [...p.email_addresses] })) }
+          : {}),
       };
 
       if (existingRow) {
@@ -712,6 +719,9 @@ export class TaxonomyService {
           workspaces: group === 'workspaces' ? updatedList : current.workspaces.map(cloneItem),
           tags: group === 'tags' ? updatedList : current.tags.map(cloneItem),
           nb_labels: group === 'nb_labels' ? updatedList : current.nb_labels.map(cloneItem),
+          ...(current.recipient_profiles !== undefined
+            ? { recipient_profiles: current.recipient_profiles.map((p) => ({ ...p, email_addresses: [...p.email_addresses] })) }
+            : {}),
         };
         if (existingRow) {
           await changeRecord(tx, this.tenantId, {
@@ -768,6 +778,9 @@ export class TaxonomyService {
         workspaces: group === 'workspaces' ? [...current.workspaces.map(cloneItem), newItem] : current.workspaces.map(cloneItem),
         tags: group === 'tags' ? [...current.tags.map(cloneItem), newItem] : current.tags.map(cloneItem),
         nb_labels: group === 'nb_labels' ? [...current.nb_labels.map(cloneItem), newItem] : current.nb_labels.map(cloneItem),
+        ...(current.recipient_profiles !== undefined
+          ? { recipient_profiles: current.recipient_profiles.map((p) => ({ ...p, email_addresses: [...p.email_addresses] })) }
+          : {}),
       };
 
       if (existingRow) {

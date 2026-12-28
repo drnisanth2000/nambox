@@ -48,7 +48,7 @@ services:
       NAMBOX_RP_ID: ${STAGING_NAMBOX_RP_ID:-staging.nambox.example.test}
       NAMBOX_EXPECTED_ORIGIN: ${STAGING_NAMBOX_EXPECTED_ORIGIN:-https://staging.nambox.example.test}
       NAMBOX_BOOTSTRAP_TOKEN: ${STAGING_NAMBOX_BOOTSTRAP_TOKEN:-}
-      PRESIDIO_URL: http://presidio_staging:5050
+      PRESIDIO_URL: http://presidio_staging:3000
     healthcheck:
       test:
         [

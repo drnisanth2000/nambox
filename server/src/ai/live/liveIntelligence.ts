@@ -267,6 +267,7 @@ export async function callOpenAiCompatibleChat(opts: {
   redactedUserPrompt: string;
   fallbackText: string;
   responseFormatJson?: boolean;
+  zeroDataRetention?: boolean;
   fetchImpl?: typeof fetch;
   dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 }): Promise<LiveAiCallResult> {
@@ -310,6 +311,9 @@ export async function callOpenAiCompatibleChat(opts: {
         { role: 'user', content: redactedUserPrompt },
       ],
       ...(withResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+      ...(opts.zeroDataRetention && provider.preset === 'openrouter'
+        ? { provider: { data_collection: 'deny', zdr: true } }
+        : {}),
     };
     return fetchImpl(`${validBaseUrl}/chat/completions`, {
       method: 'POST',

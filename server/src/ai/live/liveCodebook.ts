@@ -42,6 +42,7 @@ export class LiveCodebook {
   private readonly extractedEmails = new Set<string>();
   private readonly extractedNames = new Set<string>();
   private readonly aliasToDisplay = new Map<string, string>();
+  private readonly passthroughTokens = new Set<string>();
 
   constructor(opts: LiveCodebookOptions = {}) {
     this.customTerms = opts.customTerms ?? [];
@@ -51,6 +52,17 @@ export class LiveCodebook {
         `[${this.recipientProfile.profile.ai_alias}]`,
         this.recipientProfile.profile.display_label,
       );
+    }
+  }
+
+  /** Registers previously minted `[NB_...]` tokens from an owner-edited prompt as valid passthrough markers. */
+  registerPassthroughTokens(text: string): void {
+    const matches = text.match(NB_TOKEN_RE);
+    if (!matches) return;
+    for (const tok of matches) {
+      if (!this.tokenToValue.has(tok)) {
+        this.passthroughTokens.add(tok);
+      }
     }
   }
 
@@ -127,6 +139,8 @@ export class LiveCodebook {
     );
 
     // 6. Custom terms: strictly length >= 3, longest-first, Unicode word boundaries.
+    // Split on already-minted [NB_...] tokens so minted hex tokens (e.g. [NB_E_CAFE]) are untouched
+    // while bracketed custom terms (e.g. "[Acme Corp] Invoice") ARE properly redacted.
     if (this.customTerms.length > 0) {
       const uniqueTerms: string[] = [];
       const seenLower = new Set<string>();
@@ -142,8 +156,11 @@ export class LiveCodebook {
       if (uniqueTerms.length > 0) {
         uniqueTerms.sort((a, b) => b.length - a.length);
         const alternation = uniqueTerms.map(escapeRegExp).join('|');
-        const re = new RegExp(`(?<![\\p{L}\\p{N}_\\[])(?:${alternation})(?![\\p{L}\\p{N}_\\]])`, 'giu');
-        out = out.replace(re, (match) => this.getOrMint('C', match, 'custom'));
+        const re = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternation})(?![\\p{L}\\p{N}])`, 'giu');
+        const segments = out.split(/(\[NB_[A-Z0-9_]+\])/g);
+        out = segments
+          .map((seg, idx) => (idx % 2 === 1 ? seg : seg.replace(re, (match) => this.getOrMint('C', match, 'custom'))))
+          .join('');
       }
     }
 
@@ -180,6 +197,7 @@ export class LiveCodebook {
     let decoded = text.replace(NB_TOKEN_RE, (tok) => {
       const real = this.tokenToValue.get(tok);
       if (real !== undefined) return real;
+      if (this.passthroughTokens.has(tok)) return tok;
       unknownSet.add(tok);
       return tok;
     });
@@ -207,5 +225,6 @@ export class LiveCodebook {
     this.extractedEmails.clear();
     this.extractedNames.clear();
     this.aliasToDisplay.clear();
+    this.passthroughTokens.clear();
   }
 }

@@ -1510,6 +1510,9 @@ export function Inbox({
           // CodeRabbit Minor #7: Also write canonical `workspaces` field matching server/src/capture/service.ts.
           nextFields.workspaces = draft.workspaces
         }
+        if (Array.isArray(draft.nbLabels) && draft.nbLabels.length > 0) {
+          nextFields.nb_labels = Array.from(new Set(draft.nbLabels.map((l) => l.trim()).filter(Boolean)))
+        }
         const remark = draft.internalRemark.trim()
         const bodyPatch = remark
           ? { body: { op: 'replace' as const, text: target.current.body ? `${target.current.body}\n\n[Remark] ${remark}` : `[Remark] ${remark}` } }
@@ -1761,7 +1764,50 @@ export function Inbox({
       }
     }
 
-    // Step 4 / Internal Remark: save against current version & report failure; refuse plaintext writes on PHI (CR #34, CR #52)
+    // Step 4 / NB Labels & Internal Remark: save against current version & report failure; refuse plaintext writes on PHI (CR #34, CR #52)
+    const existingNbLabels = Array.isArray(target.current.fields.nb_labels)
+      ? (target.current.fields.nb_labels as unknown[])
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      : []
+    const nextNbLabels = Array.isArray(draft.nbLabels)
+      ? Array.from(new Set(draft.nbLabels.map((l) => l.trim()).filter(Boolean)))
+      : []
+    const nbLabelsChanged =
+      draft.retention !== 'ignore'
+      && draft.includeCategorisation !== false
+      && !isPhi
+      && (existingNbLabels.length !== nextNbLabels.length
+        || existingNbLabels.some((lbl, idx) => lbl !== nextNbLabels[idx]))
+
+    const runNbLabels = shouldRun('nb-labels')
+    if (runNbLabels && nbLabelsChanged) {
+      const nbLblKey = keyForStep('nb-labels', 'gb4-nblbl', [target.id, activeContentHash, nextNbLabels.join(',')])
+      try {
+        const nextVer = await api.editRecord(
+          target.id,
+          activeVersionId,
+          activeContentHash,
+          { set: { nb_labels: nextNbLabels } },
+          nbLblKey,
+        )
+        activeVersionId = nextVer.id
+        activeContentHash = nextVer.content_hash
+        wroteServer = true
+      } catch (err) {
+        setFailedStep({
+          mailId: target.id,
+          stepKey: 'nb-labels',
+          label: 'Save NB Labels',
+          error: err instanceof Error ? err.message : 'Failed to save NB labels',
+          idempotencyKey: nbLblKey,
+          draft,
+          retryableWithSameKey: !(err instanceof ApiError),
+        })
+        return
+      }
+    }
+
     const runRemark = shouldRun('remark')
     if (runRemark && draft.retention !== 'ignore' && draft.internalRemark.trim()) {
       const remarkKey = keyForStep('remark', 'gb4-remark', [target.id, activeContentHash, draft.internalRemark.trim()])
@@ -1790,6 +1836,7 @@ export function Inbox({
         )
         activeVersionId = nextVer.id
         activeContentHash = nextVer.content_hash
+        wroteServer = true
       } catch (err) {
         setFailedStep({
           mailId: target.id,

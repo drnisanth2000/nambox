@@ -357,6 +357,7 @@ export class SettingsConfigService {
   private readonly onSendAsUpdated: ((identities: readonly VerifiedSendAsIdentity[]) => void) | undefined;
   private readonly fetchImpl: typeof fetch;
   private readonly dnsLookup: DnsLookupFn;
+  private providerStateQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: SettingsConfigServiceOptions) {
     this.secrets = opts.secrets;
@@ -365,6 +366,13 @@ export class SettingsConfigService {
     this.onSendAsUpdated = opts.onSendAsUpdated;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.dnsLookup = opts.dnsLookup ?? ((hostname) => dnsLookupAll(hostname, { all: true }));
+  }
+
+  /** Serializes concurrent mutations to AI_PROVIDERS_LIST_SECRET_KEY so fields never clobber each other. */
+  private serializeProviderState<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.providerStateQueue.then(fn, fn);
+    this.providerStateQueue = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   private get ownerActor(): Actor {
@@ -859,143 +867,147 @@ export class SettingsConfigService {
 
   /** Updates the Patient / Classified local-only toggle (R3-09, D12). */
   async setPatientLocalOnly(localOnly: boolean): Promise<AiProvidersListPublic> {
-    if (typeof localOnly !== 'boolean') {
-      throw new ApiError(422, 'invalid_params', 'patient_local_only must be a boolean');
-    }
-    const state = await this.readStoredProvidersState();
-    if (state.fromLegacy) {
-      const legacyDefault = state.providers.find((p) => p.id === 'default');
-      if (legacyDefault) {
-        const defaultKey = await this.resolveProviderKey(legacyDefault, true);
-        if (defaultKey) {
-          await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+    return this.serializeProviderState(async () => {
+      if (typeof localOnly !== 'boolean') {
+        throw new ApiError(422, 'invalid_params', 'patient_local_only must be a boolean');
+      }
+      const state = await this.readStoredProvidersState();
+      if (state.fromLegacy) {
+        const legacyDefault = state.providers.find((p) => p.id === 'default');
+        if (legacyDefault) {
+          const defaultKey = await this.resolveProviderKey(legacyDefault, true);
+          if (defaultKey) {
+            await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+          }
         }
       }
-    }
-    await this.secrets.put(
-      this.tenantId,
-      AI_PROVIDERS_LIST_SECRET_KEY,
-      JSON.stringify({
-        active_id: state.active_id,
-        paraphraser_provider_id: state.paraphraser_provider_id,
-        decision_provider_id: state.decision_provider_id,
-        patient_local_only: localOnly,
-        providers: state.providers,
-      }),
-      this.ownerActor,
-    );
-    return this.listAiProviders();
+      await this.secrets.put(
+        this.tenantId,
+        AI_PROVIDERS_LIST_SECRET_KEY,
+        JSON.stringify({
+          active_id: state.active_id,
+          paraphraser_provider_id: state.paraphraser_provider_id,
+          decision_provider_id: state.decision_provider_id,
+          patient_local_only: localOnly,
+          providers: state.providers,
+        }),
+        this.ownerActor,
+      );
+      return this.listAiProviders();
+    });
   }
 
   /** Creates or updates a saved AI provider (max 5), sealing its API key via SecretStore (R22, R26). */
   async saveAiProvider(raw: unknown): Promise<AiProvidersListPublic> {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new ApiError(422, 'invalid_params', 'Provider payload must be a JSON object');
-    }
-    const body = raw as Record<string, unknown>;
-    const preset = validatePreset(body.preset ?? 'openai_compatible');
-    const base_url = validateAiProviderBaseUrl(body.base_url, preset);
-    const model = validateModel(body.model);
-    const nickname = typeof body.nickname === 'string' ? body.nickname.trim() : '';
-    if (!nickname || nickname.length > 50 || CONTROL_RE.test(nickname)) {
-      throw new ApiError(422, 'invalid_params', 'Provider nickname is required (1-50 characters)');
-    }
-    if (body.api_key !== undefined && typeof body.api_key !== 'string') {
-      throw new ApiError(422, 'invalid_params', 'api_key must be a string');
-    }
-    const trimmedKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
-    if (trimmedKey.length > 512 || CONTROL_RE.test(trimmedKey)) {
-      throw new ApiError(422, 'invalid_params', 'API key contains invalid characters or is too long');
-    }
-
-    const state = await this.readStoredProvidersState();
-    const rawId = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{1,40}$/.test(body.id.trim())
-      ? body.id.trim()
-      : null;
-    const existingIdx = rawId ? state.providers.findIndex((p) => p.id === rawId) : -1;
-    if (existingIdx === -1 && state.providers.length >= MAX_AI_PROVIDERS) {
-      throw new ApiError(422, 'invalid_params', `At most ${MAX_AI_PROVIDERS} AI providers can be saved`);
-    }
-
-    const id = rawId ?? `prov_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const prevProvider = existingIdx >= 0 ? state.providers[existingIdx]! : null;
-    let originChanged = false;
-    if (prevProvider) {
-      try {
-        originChanged = new URL(base_url).origin !== new URL(prevProvider.base_url).origin;
-      } catch {
-        originChanged = true;
+    return this.serializeProviderState(async () => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new ApiError(422, 'invalid_params', 'Provider payload must be a JSON object');
       }
-    }
+      const body = raw as Record<string, unknown>;
+      const preset = validatePreset(body.preset ?? 'openai_compatible');
+      const base_url = validateAiProviderBaseUrl(body.base_url, preset);
+      const model = validateModel(body.model);
+      const nickname = typeof body.nickname === 'string' ? body.nickname.trim() : '';
+      if (!nickname || nickname.length > 50 || CONTROL_RE.test(nickname)) {
+        throw new ApiError(422, 'invalid_params', 'Provider nickname is required (1-50 characters)');
+      }
+      if (body.api_key !== undefined && typeof body.api_key !== 'string') {
+        throw new ApiError(422, 'invalid_params', 'api_key must be a string');
+      }
+      const trimmedKey = typeof body.api_key === 'string' ? body.api_key.trim() : '';
+      if (trimmedKey.length > 512 || CONTROL_RE.test(trimmedKey)) {
+        throw new ApiError(422, 'invalid_params', 'API key contains invalid characters or is too long');
+      }
 
-    // If migrating from legacy single-provider config, copy default's key into its dedicated slot before writing list
-    if (state.fromLegacy) {
-      const legacyDefault = state.providers.find((p) => p.id === 'default');
-      if (legacyDefault && id !== 'default') {
-        const defaultKey = await this.resolveProviderKey(legacyDefault, true);
-        if (defaultKey) {
-          await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+      const state = await this.readStoredProvidersState();
+      const rawId = typeof body.id === 'string' && /^[a-zA-Z0-9_-]{1,40}$/.test(body.id.trim())
+        ? body.id.trim()
+        : null;
+      const existingIdx = rawId ? state.providers.findIndex((p) => p.id === rawId) : -1;
+      if (existingIdx === -1 && state.providers.length >= MAX_AI_PROVIDERS) {
+        throw new ApiError(422, 'invalid_params', `At most ${MAX_AI_PROVIDERS} AI providers can be saved`);
+      }
+
+      const id = rawId ?? `prov_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const prevProvider = existingIdx >= 0 ? state.providers[existingIdx]! : null;
+      let originChanged = false;
+      if (prevProvider) {
+        try {
+          originChanged = new URL(base_url).origin !== new URL(prevProvider.base_url).origin;
+        } catch {
+          originChanged = true;
         }
       }
-    }
 
-    const existingEffectiveKey = prevProvider && body.clear_api_key !== true && !originChanged
-      ? await this.resolveProviderKey(prevProvider, state.fromLegacy)
-      : null;
-
-    const nextEntry = { id, nickname, preset, base_url, model };
-    const nextProviders = existingIdx >= 0
-      ? state.providers.map((p, i) => (i === existingIdx ? nextEntry : p))
-      : [...state.providers, nextEntry];
-
-    const setActive = body.set_active === true || state.active_id === null || state.active_id === id;
-    const nextActiveId = setActive ? id : state.active_id;
-    let nextParaphraserId = state.paraphraser_provider_id;
-    if (body.set_paraphraser === true) nextParaphraserId = id;
-    else if (body.set_paraphraser === false && nextParaphraserId === id) nextParaphraserId = null;
-    let nextDecisionId = state.decision_provider_id;
-    if (body.set_decision === true) nextDecisionId = id;
-    else if (body.set_decision === false && nextDecisionId === id) nextDecisionId = null;
-    const nextPatientLocalOnly = typeof body.patient_local_only === 'boolean'
-      ? body.patient_local_only
-      : state.patient_local_only;
-
-    await this.secrets.put(
-      this.tenantId,
-      AI_PROVIDERS_LIST_SECRET_KEY,
-      JSON.stringify({
-        active_id: nextActiveId,
-        paraphraser_provider_id: nextParaphraserId,
-        decision_provider_id: nextDecisionId,
-        patient_local_only: nextPatientLocalOnly,
-        providers: nextProviders,
-      }),
-      this.ownerActor,
-    );
-
-    let effectiveKeyForThisProvider: string | null;
-    if (body.clear_api_key === true) {
-      await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
-      effectiveKeyForThisProvider = null;
-    } else if (trimmedKey.length > 0) {
-      await this.secrets.put(this.tenantId, this.providerKeyName(id), trimmedKey, this.ownerActor);
-      effectiveKeyForThisProvider = trimmedKey;
-    } else if (originChanged) {
-      await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
-      effectiveKeyForThisProvider = null;
-    } else {
-      effectiveKeyForThisProvider = existingEffectiveKey;
-      if (effectiveKeyForThisProvider) {
-        await this.secrets.put(this.tenantId, this.providerKeyName(id), effectiveKeyForThisProvider, this.ownerActor);
+      // If migrating from legacy single-provider config, copy default's key into its dedicated slot before writing list
+      if (state.fromLegacy) {
+        const legacyDefault = state.providers.find((p) => p.id === 'default');
+        if (legacyDefault && id !== 'default') {
+          const defaultKey = await this.resolveProviderKey(legacyDefault, true);
+          if (defaultKey) {
+            await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+          }
+        }
       }
-    }
 
-    // Critical #2: Always sync legacy active keys to THIS provider's exact effective key (null clears old keys!)
-    if (nextActiveId === id) {
-      await this.syncLegacyActiveProvider(nextEntry, effectiveKeyForThisProvider);
-    }
+      const existingEffectiveKey = prevProvider && body.clear_api_key !== true && !originChanged
+        ? await this.resolveProviderKey(prevProvider, state.fromLegacy)
+        : null;
 
-    return this.listAiProviders();
+      const nextEntry = { id, nickname, preset, base_url, model };
+      const nextProviders = existingIdx >= 0
+        ? state.providers.map((p, i) => (i === existingIdx ? nextEntry : p))
+        : [...state.providers, nextEntry];
+
+      const setActive = body.set_active === true || state.active_id === null || state.active_id === id;
+      const nextActiveId = setActive ? id : state.active_id;
+      let nextParaphraserId = state.paraphraser_provider_id;
+      if (body.set_paraphraser === true) nextParaphraserId = id;
+      else if (body.set_paraphraser === false && nextParaphraserId === id) nextParaphraserId = null;
+      let nextDecisionId = state.decision_provider_id;
+      if (body.set_decision === true) nextDecisionId = id;
+      else if (body.set_decision === false && nextDecisionId === id) nextDecisionId = null;
+      const nextPatientLocalOnly = typeof body.patient_local_only === 'boolean'
+        ? body.patient_local_only
+        : state.patient_local_only;
+
+      await this.secrets.put(
+        this.tenantId,
+        AI_PROVIDERS_LIST_SECRET_KEY,
+        JSON.stringify({
+          active_id: nextActiveId,
+          paraphraser_provider_id: nextParaphraserId,
+          decision_provider_id: nextDecisionId,
+          patient_local_only: nextPatientLocalOnly,
+          providers: nextProviders,
+        }),
+        this.ownerActor,
+      );
+
+      let effectiveKeyForThisProvider: string | null;
+      if (body.clear_api_key === true) {
+        await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
+        effectiveKeyForThisProvider = null;
+      } else if (trimmedKey.length > 0) {
+        await this.secrets.put(this.tenantId, this.providerKeyName(id), trimmedKey, this.ownerActor);
+        effectiveKeyForThisProvider = trimmedKey;
+      } else if (originChanged) {
+        await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
+        effectiveKeyForThisProvider = null;
+      } else {
+        effectiveKeyForThisProvider = existingEffectiveKey;
+        if (effectiveKeyForThisProvider) {
+          await this.secrets.put(this.tenantId, this.providerKeyName(id), effectiveKeyForThisProvider, this.ownerActor);
+        }
+      }
+
+      // Critical #2: Always sync legacy active keys to THIS provider's exact effective key (null clears old keys!)
+      if (nextActiveId === id) {
+        await this.syncLegacyActiveProvider(nextEntry, effectiveKeyForThisProvider);
+      }
+
+      return this.listAiProviders();
+    });
   }
 
   /** Sets the active primary, optional paraphraser, or optional decision provider (R22, R26, R3-10). */
@@ -1003,93 +1015,97 @@ export class SettingsConfigService {
     id: string,
     role: 'primary' | 'paraphraser' | 'decision' = 'primary',
   ): Promise<AiProvidersListPublic> {
-    const state = await this.readStoredProvidersState();
-    const target = state.providers.find((p) => p.id === id);
-    if (!target) {
-      throw new ApiError(404, 'not_found', 'AI provider not found');
-    }
-    const nextActiveId = role === 'primary' ? id : state.active_id;
-    const nextParaphraserId = role === 'paraphraser'
-      ? (state.paraphraser_provider_id === id ? null : id)
-      : state.paraphraser_provider_id;
-    const nextDecisionId = role === 'decision'
-      ? (state.decision_provider_id === id ? null : id)
-      : state.decision_provider_id;
+    return this.serializeProviderState(async () => {
+      const state = await this.readStoredProvidersState();
+      const target = state.providers.find((p) => p.id === id);
+      if (!target) {
+        throw new ApiError(404, 'not_found', 'AI provider not found');
+      }
+      const nextActiveId = role === 'primary' ? id : state.active_id;
+      const nextParaphraserId = role === 'paraphraser'
+        ? (state.paraphraser_provider_id === id ? null : id)
+        : state.paraphraser_provider_id;
+      const nextDecisionId = role === 'decision'
+        ? (state.decision_provider_id === id ? null : id)
+        : state.decision_provider_id;
 
-    const targetKey = role === 'primary' ? await this.resolveProviderKey(target, state.fromLegacy) : null;
+      const targetKey = role === 'primary' ? await this.resolveProviderKey(target, state.fromLegacy) : null;
 
-    // CR #5066709945: If activating from legacy state (either primary or paraphraser), migrate default's key
-    // into its per-provider slot BEFORE persisting AI_PROVIDERS_LIST_SECRET_KEY (which flips fromLegacy=false).
-    if (state.fromLegacy) {
-      const legacyDefault = state.providers.find((p) => p.id === 'default');
-      if (legacyDefault) {
-        const defaultKey = await this.resolveProviderKey(legacyDefault, true);
-        if (defaultKey) {
-          await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+      // CR #5066709945: If activating from legacy state (either primary or paraphraser), migrate default's key
+      // into its per-provider slot BEFORE persisting AI_PROVIDERS_LIST_SECRET_KEY (which flips fromLegacy=false).
+      if (state.fromLegacy) {
+        const legacyDefault = state.providers.find((p) => p.id === 'default');
+        if (legacyDefault) {
+          const defaultKey = await this.resolveProviderKey(legacyDefault, true);
+          if (defaultKey) {
+            await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+          }
         }
       }
-    }
 
-    await this.secrets.put(
-      this.tenantId,
-      AI_PROVIDERS_LIST_SECRET_KEY,
-      JSON.stringify({
-        active_id: nextActiveId,
-        paraphraser_provider_id: nextParaphraserId,
-        decision_provider_id: nextDecisionId,
-        patient_local_only: state.patient_local_only,
-        providers: state.providers,
-      }),
-      this.ownerActor,
-    );
+      await this.secrets.put(
+        this.tenantId,
+        AI_PROVIDERS_LIST_SECRET_KEY,
+        JSON.stringify({
+          active_id: nextActiveId,
+          paraphraser_provider_id: nextParaphraserId,
+          decision_provider_id: nextDecisionId,
+          patient_local_only: state.patient_local_only,
+          providers: state.providers,
+        }),
+        this.ownerActor,
+      );
 
-    if (role === 'primary') {
-      if (targetKey) {
-        await this.secrets.put(this.tenantId, this.providerKeyName(target.id), targetKey, this.ownerActor);
+      if (role === 'primary') {
+        if (targetKey) {
+          await this.secrets.put(this.tenantId, this.providerKeyName(target.id), targetKey, this.ownerActor);
+        }
+        await this.syncLegacyActiveProvider(target, targetKey);
       }
-      await this.syncLegacyActiveProvider(target, targetKey);
-    }
 
-    return this.listAiProviders();
+      return this.listAiProviders();
+    });
   }
 
   /** Deletes a saved AI provider and wipes its sealed API key from SecretStore (R22). */
   async deleteAiProvider(id: string): Promise<AiProvidersListPublic> {
-    const state = await this.readStoredProvidersState();
-    const exists = state.providers.some((p) => p.id === id);
-    if (!exists) {
-      throw new ApiError(404, 'not_found', 'AI provider not found');
-    }
-    const nextProviders = state.providers.filter((p) => p.id !== id);
-    const nextActiveId = state.active_id === id ? (nextProviders[0]?.id ?? null) : state.active_id;
-    const nextParaphraserId = state.paraphraser_provider_id === id ? null : state.paraphraser_provider_id;
-    const nextDecisionId = state.decision_provider_id === id ? null : state.decision_provider_id;
-
-    const nextActive = nextActiveId ? (nextProviders.find((p) => p.id === nextActiveId) ?? null) : null;
-    const nextActiveKey = state.active_id === id && nextActive
-      ? await this.resolveProviderKey(nextActive, state.fromLegacy)
-      : null;
-
-    await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
-    await this.secrets.put(
-      this.tenantId,
-      AI_PROVIDERS_LIST_SECRET_KEY,
-      JSON.stringify({
-        active_id: nextActiveId,
-        paraphraser_provider_id: nextParaphraserId,
-        decision_provider_id: nextDecisionId,
-        patient_local_only: state.patient_local_only,
-        providers: nextProviders,
-      }),
-      this.ownerActor,
-    );
-    if (state.active_id === id) {
-      if (nextActive && nextActiveKey) {
-        await this.secrets.put(this.tenantId, this.providerKeyName(nextActive.id), nextActiveKey, this.ownerActor);
+    return this.serializeProviderState(async () => {
+      const state = await this.readStoredProvidersState();
+      const exists = state.providers.some((p) => p.id === id);
+      if (!exists) {
+        throw new ApiError(404, 'not_found', 'AI provider not found');
       }
-      await this.syncLegacyActiveProvider(nextActive, nextActiveKey);
-    }
-    return this.listAiProviders();
+      const nextProviders = state.providers.filter((p) => p.id !== id);
+      const nextActiveId = state.active_id === id ? (nextProviders[0]?.id ?? null) : state.active_id;
+      const nextParaphraserId = state.paraphraser_provider_id === id ? null : state.paraphraser_provider_id;
+      const nextDecisionId = state.decision_provider_id === id ? null : state.decision_provider_id;
+
+      const nextActive = nextActiveId ? (nextProviders.find((p) => p.id === nextActiveId) ?? null) : null;
+      const nextActiveKey = state.active_id === id && nextActive
+        ? await this.resolveProviderKey(nextActive, state.fromLegacy)
+        : null;
+
+      await this.secrets.remove(this.tenantId, this.providerKeyName(id), this.ownerActor);
+      await this.secrets.put(
+        this.tenantId,
+        AI_PROVIDERS_LIST_SECRET_KEY,
+        JSON.stringify({
+          active_id: nextActiveId,
+          paraphraser_provider_id: nextParaphraserId,
+          decision_provider_id: nextDecisionId,
+          patient_local_only: state.patient_local_only,
+          providers: nextProviders,
+        }),
+        this.ownerActor,
+      );
+      if (state.active_id === id) {
+        if (nextActive && nextActiveKey) {
+          await this.secrets.put(this.tenantId, this.providerKeyName(nextActive.id), nextActiveKey, this.ownerActor);
+        }
+        await this.syncLegacyActiveProvider(nextActive, nextActiveKey);
+      }
+      return this.listAiProviders();
+    });
   }
 
   /** Tests a saved provider by ID using ONLY its own sealed key (never falls back to another provider's key). */
@@ -1257,10 +1273,10 @@ export function validateRecipientProfiles(raw: unknown): RecipientProfile[] {
       }
     }
 
-    // Strict C3 leak check on ai_alias and ai_role so no real PII/email/phone/ID enters AI context.
+    // Strict C3 leak check on ai_alias and ai_role so no real PII/email/phone/ID or display_label enters AI context.
     const leak = checkLeak(
       { ai_alias, ai_role },
-      { names: [], addresses: email_addresses, strict: true },
+      { names: [display_label], addresses: email_addresses, strict: true },
     );
     if (!leak.ok) {
       throw new ApiError(
@@ -1440,8 +1456,12 @@ export function validateTaxonomyConfig(raw: unknown): TaxonomyConfig {
     const existingLabelIds = new Set(nb_labels.map((l) => l.id.toLowerCase()));
     for (const profile of recipient_profiles) {
       if (profile.archived) continue;
-      if (existingLabelNames.has(profile.display_label.toLowerCase())) continue;
-      existingLabelNames.add(profile.display_label.toLowerCase());
+      const labelName = profile.display_label.slice(0, 50).trim();
+      if (!labelName || existingLabelNames.has(labelName.toLowerCase())) continue;
+      if (nb_labels.length >= MAX_TAXONOMY_ITEMS) {
+        throw new ApiError(422, 'invalid_params', `At most ${MAX_TAXONOMY_ITEMS} items are allowed in nb_labels`);
+      }
+      existingLabelNames.add(labelName.toLowerCase());
       const baseId = `lbl-rcpt-${profile.ai_alias.toLowerCase()}`.slice(0, 64);
       let finalId = baseId;
       let suffix = 2;
@@ -1452,7 +1472,7 @@ export function validateTaxonomyConfig(raw: unknown): TaxonomyConfig {
       existingLabelIds.add(finalId.toLowerCase());
       nb_labels.push({
         id: finalId,
-        name: profile.display_label,
+        name: labelName,
         color: '#E0F2FE',
         archived: false,
       });

@@ -946,11 +946,16 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(within(prioGroup).getByRole('radio', { name: 'Normal' }).getAttribute('aria-checked')).toBe('true')
   })
 
-  it('Major #8: immediately downgrades reply_send_mode from send to save_draft when decode_mismatch is true and blocks Send', async () => {
+  it('Major #8: immediately downgrades reply_send_mode from send to save_draft when decode_mismatch is true, clears on clean redraft, and updates selectedEngine when winning_engine changes on same mail', async () => {
     const onCommit = vi.fn()
-    render(
+    const onRedraft = vi.fn().mockResolvedValue({
+      reply_text: 'Hi team, thanks for the invoice — received cleanly.',
+      decode_mismatch: false,
+    })
+    const mail = makeSyntheticMail({ id: 'mail-decode-downgrade' })
+    const { rerender } = render(
       <ProposalCommandCenter
-        mail={makeSyntheticMail({ id: 'mail-decode-downgrade' })}
+        mail={mail}
         tagOptions={TAG_OPTIONS}
         engineProposals={[
           {
@@ -961,11 +966,21 @@ describe('ProposalCommandCenter (V2-36)', () => {
             tags: [],
             disposition: 'keep',
             needs_reply: true,
-            reply_draft: 'Hi [UNRESOLVED_NAME], thanks for the invoice.',
+            reply_draft: 'Hi [NB_PERSON_1], thanks for the invoice.',
             reply_send_mode: 'send',
             decode_mismatch: true,
+            winning_engine: 'ai',
+          },
+          {
+            engine: 'decision',
+            label: 'Decision',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: [],
+            disposition: 'archive',
           },
         ]}
+        onRedraft={onRedraft}
         onIgnoreAndBin={vi.fn()}
         onCommit={onCommit}
         onDeleteForever={vi.fn()}
@@ -986,5 +1001,44 @@ describe('ProposalCommandCenter (V2-36)', () => {
       expect.objectContaining({ replySendMode: 'save_draft' }),
       undefined,
     )
+
+    // Clean redraft replaces unresolved reply -> clears decodeMismatch and re-enables Send
+    fireEvent.click(screen.getByTestId('quick-reply-pill-thanks'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('decode-mismatch-warning')).toBeNull()
+    })
+    expect((screen.getByTestId('reply-send-mode-send') as HTMLButtonElement).disabled).toBe(false)
+
+    // winning_engine changes on same mail (user hasn't manually switched tabs) -> auto-updates to Decision
+    rerender(
+      <ProposalCommandCenter
+        mail={mail}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: [],
+            disposition: 'keep',
+          },
+          {
+            engine: 'decision',
+            label: 'Decision',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: [],
+            disposition: 'archive',
+            winning_engine: 'decision',
+          },
+        ]}
+        onRedraft={onRedraft}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('engine-proposal-decision').getAttribute('aria-pressed')).toBe('true')
   })
 })

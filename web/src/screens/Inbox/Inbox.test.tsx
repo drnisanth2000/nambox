@@ -2,7 +2,7 @@
 // E2 acceptance: views by tag, one mail in several views, a suggestion card with its source,
 // and the side-by-side display that stays hidden on the blind tenth until the owner decides.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { fixedClock } from '../../api/clock'
 import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
@@ -1472,6 +1472,64 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
     const tagInput = within(nbTagsZone).getByLabelText('NB Tags')
     fireEvent.focus(tagInput)
     expect(nbTagsZone.textContent).toContain('Invoices')
+  })
+
+  it('R3-11: shows honest unscored_inbox badge, triggers async 202 batch runner, updates inline progress via proposals.progress SSE, and handles budget_paused', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/proposals/unscored-count' && method === 'GET') {
+        return new Response(JSON.stringify({ unscored_inbox: 25, total_inbox: 40 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/proposals/run-now' && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { async?: boolean; limit?: number }
+        expect(body.async).toBe(true)
+        return new Response(JSON.stringify({ accepted: true, job_id: 'job-r3-1', total: 25, queued: 25 }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+      render(<ApiProvider api={api}><Inbox /></ApiProvider>)
+      await screen.findByText('Invoice for November')
+
+      // Honest unscored_inbox badge appears on Run AI proposals button
+      const runBtn = await screen.findByTestId('run-proposals-now-btn')
+      await waitFor(() => {
+        expect(runBtn.textContent).toContain('Run AI proposals (25)')
+      })
+
+      // Clicking triggers 202 async batch and shows inline progress indicator
+      fireEvent.click(runBtn)
+      const indicator = await screen.findByTestId('proposals-progress-indicator')
+      expect(indicator.textContent).toContain('Scoring 0 / 25…')
+
+      // Simulated SSE proposals.progress tick updates indicator to Scoring 4 / 25…
+      fireEvent(window, new CustomEvent('nambox:proposals-progress', {
+        detail: { type: 'proposals.progress', job_id: 'job-r3-1', done: 4, total: 25, status: 'running', at: '2026-12-14T09:00:05Z' },
+      }))
+      await waitFor(() => {
+        expect(screen.getByTestId('proposals-progress-indicator').textContent).toContain('Scoring 4 / 25…')
+      })
+
+      // Budget pause event stops progress cleanly with calm notice
+      fireEvent(window, new CustomEvent('nambox:proposals-progress', {
+        detail: { type: 'proposals.progress', job_id: 'job-r3-1', done: 4, total: 25, status: 'budget_paused', budget_paused: true, at: '2026-12-14T09:00:06Z' },
+      }))
+      await waitFor(() => {
+        expect(screen.queryByTestId('proposals-progress-indicator')).toBeNull()
+        expect(screen.getByTestId('inbox-action-status').textContent).toContain('budget limit reached')
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 })
 

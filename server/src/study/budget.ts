@@ -87,6 +87,7 @@ export interface SpendResult {
   warning: boolean;
   paused: boolean;
   queuedCallId?: string;
+  reason?: 'budget_paused' | 'budget_declined' | 'study_window_ended';
 }
 
 function monthKey(d: Date): string {
@@ -248,9 +249,11 @@ export class BudgetService {
     model: string;
     attempt?: number;
     engine?: QueuedAiEngine;
+    queueOnPause?: boolean;
   }): Promise<SpendResult> {
     assertBudgetName(input.budget);
     const engine: QueuedAiEngine = input.engine ?? 'generative';
+    const queueOnPause = input.queueOnPause !== false;
     const roundedCost = typeof input.costUsd === 'number' ? roundUsd(input.costUsd) : Number.NaN;
     if (typeof input.costUsd !== 'number' || !Number.isFinite(input.costUsd) || !Number.isFinite(roundedCost) || roundedCost < 0) {
       throw new ApiError(422, 'invalid_params', 'Cost must be a non-negative finite number');
@@ -270,7 +273,7 @@ export class BudgetService {
           recorded_at: nowIso,
         });
         await this.save(tx, row, fields, 'budget.pause', SYSTEM);
-        return { allowed: false, warning: this.isWarning(target), paused: target.paused };
+        return { allowed: false, warning: this.isWarning(target), paused: target.paused, reason: 'study_window_ended' };
       }
 
       const wouldExceed = roundUsd(target.spent_usd + roundedCost) > target.limit_usd;
@@ -285,7 +288,11 @@ export class BudgetService {
               recorded_at: nowIso,
             });
             await this.save(tx, row, fields, 'budget.pause', SYSTEM);
-            return { allowed: false, warning: this.isWarning(target), paused: true };
+            return { allowed: false, warning: this.isWarning(target), paused: true, reason: 'budget_declined' };
+          }
+          if (!queueOnPause) {
+            await this.save(tx, row, fields, 'budget.pause', SYSTEM);
+            return { allowed: false, warning: this.isWarning(target), paused: true, reason: 'budget_paused' };
           }
           // Ordinary calls arriving during a paused month stay queued for next month's rollover.
           const queuedId = uuidv7();
@@ -300,11 +307,15 @@ export class BudgetService {
             engine,
           });
           await this.save(tx, row, fields, 'budget.pause', SYSTEM);
-          return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId };
+          return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId, reason: 'budget_paused' };
         }
 
         if (!fields.questions.some((q) => q.budget === input.budget)) {
           fields.questions.push({ budget: input.budget, asked_at: nowIso });
+        }
+        if (!queueOnPause) {
+          await this.save(tx, row, fields, 'budget.pause', SYSTEM);
+          return { allowed: false, warning: this.isWarning(target), paused: true, reason: 'budget_paused' };
         }
         const queuedId = uuidv7();
         fields.queued_calls.push({
@@ -318,7 +329,7 @@ export class BudgetService {
           engine,
         });
         await this.save(tx, row, fields, 'budget.pause', SYSTEM);
-        return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId };
+        return { allowed: false, warning: this.isWarning(target), paused: true, queuedCallId: queuedId, reason: 'budget_paused' };
       }
 
       target.spent_usd = roundUsd(target.spent_usd + input.costUsd);

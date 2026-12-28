@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // GB4 (V2-36): Unit tests for the 5-Step Proposal Command Center pipeline.
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { FacetOption, RecordView } from '../../api/contract'
 import { ProposalCommandCenter } from './ProposalCommandCenter'
 
@@ -644,24 +644,19 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.getByTestId('suggested-plan-card')).toBeTruthy()
     expect(screen.getByTestId('duplicate-mail-banner')).toBeTruthy()
 
-    // R18: Transparency accordion + Highlight-to-Codebook
+    // R18 + R3-06: Transparency accordion editable textarea + selectionStart/selectionEnd Highlight-to-Codebook
     fireEvent.click(screen.getByTestId('llm-transparency-toggle'))
-    const promptEl = screen.getByTestId('transparency-redacted-prompt')
-    const origGetSelection = window.getSelection
-    window.getSelection = (() => ({
-      toString: () => 'November',
-      anchorNode: promptEl.firstChild,
-    })) as unknown as typeof window.getSelection
-    try {
-      fireEvent.mouseUp(promptEl)
-      const addBtn = await screen.findByTestId('highlight-to-codebook-btn')
-      expect((screen.getByTestId('codebook-token-input') as HTMLInputElement).value).toBe('[CUSTOM-01]')
-      fireEvent.click(addBtn)
-      expect(onAddTerm).toHaveBeenCalledWith('November', '[CUSTOM-01]')
-      expect(await screen.findByTestId('rerun-ai-redaction-btn')).toBeTruthy()
-    } finally {
-      window.getSelection = origGetSelection
-    }
+    const promptEl = screen.getByTestId('transparency-prompt-textarea') as HTMLTextAreaElement
+    const phrase = 'CoastalBank'
+    const idx = promptEl.value.indexOf(phrase)
+    expect(idx).toBeGreaterThanOrEqual(0)
+    promptEl.setSelectionRange(idx, idx + phrase.length)
+    fireEvent.select(promptEl)
+    const addBtn = await screen.findByTestId('highlight-to-codebook-btn')
+    expect((screen.getByTestId('codebook-token-input') as HTMLInputElement).value).toBe('[CUSTOM-01]')
+    fireEvent.click(addBtn)
+    expect(onAddTerm).toHaveBeenCalledWith(phrase, '[CUSTOM-01]')
+    expect(await screen.findByTestId('rerun-ai-redaction-btn')).toBeTruthy()
 
     // R19 + MAJOR-1 + MAJOR-5: Auto-expanded Follow-Up Reply when reply is drafted, checkbox unchecks cleanly, Edit path toggles filing-target-box, Categorisation compact toggle
     expect(screen.getByTestId('microform-reply')).toBeTruthy()
@@ -703,5 +698,202 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.getByTestId('do-this-for-all-btn')).toBeTruthy()
     fireEvent.click(screen.getByTestId('approve-and-next-btn'))
     expect(onCommit).toHaveBeenCalledWith(mailWithDraftAndDup, expect.any(Object), { advanceNext: true })
+  })
+
+  it('R3-06 & R3-07: deduplicates custom Codebook pills, removes on ×, rejects <3 char selection, and shows 422 leak_blocked alert on edited prompt re-run', async () => {
+    const onDeleteTerm = vi.fn().mockResolvedValue(undefined)
+    const onRevise = vi.fn().mockRejectedValue(Object.assign(new Error('leak_blocked: unredacted identifier'), { status: 422, code: 'leak_blocked' }))
+
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        customCodebookTerms={[
+          { id: 'c1', term: 'ClinicAlpha', token: '[CUSTOM-01]' },
+          { id: 'c2', term: 'clinicalpha', token: '[CUSTOM-01]' },
+        ]}
+        onDeleteCustomCodebookTerm={onDeleteTerm}
+        onReviseDraftWithAi={onRevise}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('llm-transparency-toggle'))
+
+    // Deduplicated pill (only one [CUSTOM-01] rendered)
+    expect(screen.getAllByTestId('custom-codebook-pill-[CUSTOM-01]')).toHaveLength(1)
+
+    // Reject < 3 char selection with inline hint
+    const textarea = screen.getByTestId('transparency-prompt-textarea') as HTMLTextAreaElement
+    textarea.setSelectionRange(0, 2)
+    fireEvent.select(textarea)
+    expect(screen.getByTestId('codebook-selection-hint').textContent).toContain('at least 3 characters')
+    expect(screen.queryByTestId('highlight-to-codebook-bar')).toBeNull()
+
+    // Remove custom pill via ×
+    fireEvent.click(screen.getByTestId('remove-codebook-pill-[CUSTOM-01]'))
+    expect(onDeleteTerm).toHaveBeenCalledWith('c1')
+
+    // Edit prompt & click Re-run AI with edited prompt -> 422 leak_blocked alert
+    fireEvent.change(textarea, { target: { value: 'Edited prompt with unredacted token' } })
+    fireEvent.click(screen.getByTestId('rerun-ai-redaction-btn'))
+
+    await waitFor(() => {
+      expect(onRevise).toHaveBeenCalledWith(
+        expect.any(Object),
+        expect.any(Object),
+        'Re-run proposal with edited prompt',
+        { edited_prompt: 'Edited prompt with unredacted token', force: true },
+      )
+    })
+    expect(await screen.findByTestId('transparency-leak-error')).toBeTruthy()
+  })
+
+  it('R3-08: hydrates structured AI fields, protects manually edited fields via dirtyFieldsRef, applies + Create & apply taxonomy chips, and expands Card 3 on /ai/revise "reply with thanks" + quick reply pills + decode_mismatch', async () => {
+    const onAddTaxonomy = vi.fn().mockResolvedValue(undefined)
+    const onRevise = vi.fn().mockResolvedValue({
+      reply_draft: 'Thank you for sending the invoice — received!',
+      needs_reply: true,
+      assistant_note: 'Drafted a polite thank-you reply.',
+    })
+    const onRedraft = vi.fn().mockResolvedValue({
+      reply_text: 'Confirmed with [UNKNOWN_TOKEN] — please verify.',
+      decode_mismatch: true,
+    })
+
+    const mailA = makeSyntheticMail({ id: 'mail-r3-a', title: 'Vendor Quote Q4' })
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mailA}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Invoices'],
+            nb_labels: ['Needs reply'],
+            email_labels: ['Vendors'],
+            disposition: 'keep',
+            priority: 'high',
+            summary: 'AI summary of Q4 vendor quote.',
+            plan_sentence: 'File Q4 quote in Company and keep in Inbox.',
+            proposed_new_taxonomy: { tags: ['VendorQuotes'], nb_labels: ['Q4 Review'] },
+            winning_engine: 'ai',
+          },
+        ]}
+        onAddTaxonomyItem={onAddTaxonomy}
+        onReviseDraftWithAi={onRevise}
+        onRedraft={onRedraft}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Hydrated Card 1 summary & Spotlight plan sentence
+    expect((screen.getByTestId('editable-summary-input') as HTMLTextAreaElement).value).toBe('AI summary of Q4 vendor quote.')
+    expect(screen.getByTestId('suggested-plan-sentence').textContent).toBe('File Q4 quote in Company and keep in Inbox.')
+
+    // Owner manually edits summary -> marks dirtyFieldsRef
+    fireEvent.change(screen.getByTestId('editable-summary-input'), { target: { value: 'Owner custom summary' } })
+
+    // New AI suggestion arrives for same mail -> MUST NOT overwrite owner's dirty summary!
+    rerender(
+      <ProposalCommandCenter
+        mail={mailA}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: ['Invoices'],
+            disposition: 'keep',
+            summary: 'Overwriting AI summary that should be ignored',
+            proposed_new_taxonomy: { tags: ['VendorQuotes'], nb_labels: ['Q4 Review'] },
+          },
+        ]}
+        onAddTaxonomyItem={onAddTaxonomy}
+        onReviseDraftWithAi={onRevise}
+        onRedraft={onRedraft}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect((screen.getByTestId('editable-summary-input') as HTMLTextAreaElement).value).toBe('Owner custom summary')
+
+    // 1-click dashed + Create & apply taxonomy chip
+    const tagChip = screen.getByTestId('proposed-taxonomy-chip-tags-vendorquotes')
+    fireEvent.click(tagChip)
+    await waitFor(() => {
+      expect(onAddTaxonomy).toHaveBeenCalledWith('tags', 'VendorQuotes')
+    })
+
+    // /ai/revise "reply with thanks" immediately populates and expands Card 3
+    fireEvent.click(screen.getByTestId('ask-ai-revise-btn'))
+    fireEvent.change(screen.getByLabelText('AI Instruction'), { target: { value: 'reply with thanks' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Revise draft' }))
+    expect(await screen.findByTestId('microform-reply')).toBeTruthy()
+    expect((screen.getByLabelText('Reply draft') as HTMLTextAreaElement).value).toContain('Thank you for sending the invoice')
+
+    // Quick reply intent pill -> decode_mismatch warning disables Send until edited
+    fireEvent.click(screen.getByTestId('quick-reply-pill-confirm'))
+    await waitFor(() => {
+      expect(onRedraft).toHaveBeenCalledWith(mailA, expect.any(Object), { intent: 'confirm' })
+    })
+    expect(await screen.findByTestId('decode-mismatch-warning')).toBeTruthy()
+    expect((screen.getByTestId('reply-send-mode-send') as HTMLButtonElement).disabled).toBe(true)
+
+    // Editing reply text to remove unknown bracket token clears decode_mismatch and re-enables Send
+    fireEvent.change(screen.getByLabelText('Reply draft'), { target: { value: 'Confirmed — please proceed.' } })
+    expect(screen.queryByTestId('decode-mismatch-warning')).toBeNull()
+    expect((screen.getByTestId('reply-send-mode-send') as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('R3-09 & R3-10: auto-selects winning_engine tab across 4 engines and shows V2-01 Presidio scrubbed badge on Patient mail unless patientLocalOnly is on', () => {
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified={true}
+        patientLocalOnly={false}
+        engineProposals={[
+          { engine: 'ai', label: 'AI', status: 'ready', workspaces: ['Clinic'], tags: [], disposition: 'keep' },
+          { engine: 'decision', label: 'Decision', status: 'ready', workspaces: ['Clinic'], tags: [], disposition: 'archive', winning_engine: 'decision' },
+          { engine: 'ml', label: 'ML', status: 'ready', workspaces: ['Clinic'], tags: [], disposition: 'keep' },
+          { engine: 'rules', label: 'Plain Code', status: 'not_run', workspaces: [], tags: [], disposition: null },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // 4 engine tabs present & winning_engine ("decision") auto-selected
+    expect(screen.getByTestId('engine-proposal-decision').getAttribute('aria-pressed')).toBe('true')
+    // V2-01 Presidio scrubbed badge shown and Ask AI to revise is NOT blanket-disabled
+    expect(screen.getByTestId('presidio-scrubbed-badge')).toBeTruthy()
+    expect((screen.getByTestId('ask-ai-revise-btn') as HTMLButtonElement).disabled).toBe(false)
+
+    // Turning patientLocalOnly on hides Presidio badge and disables Ask AI to revise
+    rerender(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified={true}
+        patientLocalOnly={true}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('presidio-scrubbed-badge')).toBeNull()
+    expect((screen.getByTestId('ask-ai-revise-btn') as HTMLButtonElement).disabled).toBe(true)
   })
 })

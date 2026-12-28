@@ -49,6 +49,7 @@ async function requestSettingsJson<T>(
   method: 'GET' | 'POST' | 'DELETE',
   path: string,
   body?: unknown,
+  opts?: { silent401?: boolean },
 ): Promise<T> {
   const res = await namboxFetch(
     path,
@@ -59,7 +60,9 @@ async function requestSettingsJson<T>(
     },
     { readOnly: method === 'GET' },
   )
-  notifyUnauthorizedIf401(res.status)
+  if (!opts?.silent401) {
+    notifyUnauthorizedIf401(res.status)
+  }
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
     const message =
@@ -115,14 +118,19 @@ export interface SavedAiProviderPublic {
   has_api_key: boolean
   is_active: boolean
   is_paraphraser: boolean
+  is_decision?: boolean
 }
 
 export interface AiProvidersListResponse {
   providers: SavedAiProviderPublic[]
   active_id: string | null
   paraphraser_provider_id: string | null
+  decision_provider_id?: string | null
+  patient_local_only?: boolean
   max_providers: number
 }
+
+export type AiProvidersListPublic = AiProvidersListResponse
 
 export interface SaveSavedAiProviderInput {
   id?: string
@@ -134,10 +142,11 @@ export interface SaveSavedAiProviderInput {
   clear_api_key?: boolean
   set_active?: boolean
   set_paraphraser?: boolean
+  set_decision?: boolean
 }
 
-export async function fetchAiProvidersList(): Promise<AiProvidersListResponse> {
-  return requestSettingsJson<AiProvidersListResponse>('GET', '/api/v1/settings/ai-providers')
+export async function fetchAiProvidersList(opts?: { silent401?: boolean }): Promise<AiProvidersListResponse> {
+  return requestSettingsJson<AiProvidersListResponse>('GET', '/api/v1/settings/ai-providers', undefined, opts)
 }
 
 export async function saveSavedAiProvider(
@@ -154,6 +163,22 @@ export async function activateSavedAiProvider(
     'POST',
     `/api/v1/settings/ai-providers/${encodeURIComponent(id)}/activate`,
     { role },
+  )
+}
+
+export async function setDecisionAiProvider(id: string): Promise<AiProvidersListResponse> {
+  return requestSettingsJson<AiProvidersListResponse>(
+    'POST',
+    `/api/v1/settings/ai-providers/${encodeURIComponent(id)}/decision`,
+    {},
+  )
+}
+
+export async function setPatientLocalOnly(enabled: boolean): Promise<{ patient_local_only: boolean }> {
+  return requestSettingsJson<{ patient_local_only: boolean }>(
+    'POST',
+    '/api/v1/settings/ai-providers/patient-policy',
+    { patient_local_only: enabled },
   )
 }
 
@@ -179,10 +204,21 @@ export interface TaxonomyItem {
   archived: boolean
 }
 
+export interface RecipientProfile {
+  id: string
+  addresses: string[]
+  display_label: string
+  ai_alias: string
+  ai_role: string
+  default_workspace?: string
+  filing_subfolder?: string
+}
+
 export interface TaxonomyConfig {
   workspaces: TaxonomyItem[]
   tags: TaxonomyItem[]
   nb_labels: TaxonomyItem[]
+  recipient_profiles?: RecipientProfile[]
 }
 
 export async function fetchTaxonomySettings(): Promise<TaxonomyConfig> {

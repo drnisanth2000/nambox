@@ -1457,6 +1457,137 @@
   cursor: pointer;
 }
 
+.transparencyTextarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--hairline, #DCE5F2);
+  border-radius: 9px;
+  background: var(--window, #FFFFFF);
+  color: var(--text, #102A43);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  resize: vertical;
+  min-height: 86px;
+}
+
+.transparencyTextarea:focus {
+  outline: 2px solid color-mix(in srgb, var(--accent, #1E63E9) 35%, transparent);
+  border-color: var(--accent, #1E63E9);
+}
+
+.customTermRemoveBtn {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 0 0 4px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.customTermRemoveBtn:hover {
+  opacity: 1;
+}
+
+.presidioBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid color-mix(in srgb, #1F7A55 32%, var(--hairline, #DCE5F2));
+  background: #DFF3E9;
+  color: #1F7A55;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.quickReplyRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.quickReplyPill {
+  border: 1px solid var(--hairline, #DCE5F2);
+  background: var(--ground, #EEF3FA);
+  color: var(--text, #102A43);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quickReplyPill:hover:not(:disabled) {
+  border-color: var(--accent, #1E63E9);
+  color: var(--accent, #1E63E9);
+  background: #E8F0FE;
+}
+
+.quickReplyPill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.quickReplyPromptRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.proposedTaxonomyStrip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.proposedTaxonomyChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px dashed var(--accent, #1E63E9);
+  background: #F5F9FF;
+  color: var(--accent, #1E63E9);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.proposedTaxonomyChip:hover:not(:disabled) {
+  background: #E8F0FE;
+}
+
+.proposedTaxonomyChip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.decodeMismatchBanner {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  border: 1px solid #F3E2C2;
+  background: #FEF8EC;
+  color: #92400E;
+  border-radius: 9px;
+  padding: 7px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 @container proposal-center (max-width: 480px) {
   .attachmentsTopGrid {
     grid-template-columns: 1fr;

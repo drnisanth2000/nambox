@@ -45,8 +45,14 @@ export interface MailAttachmentItem {
 }
 
 export interface CustomCodebookRule {
+  id?: string
   term: string
   token: string
+}
+
+export interface ProposedNewTaxonomy {
+  tags?: string[]
+  nb_labels?: string[]
 }
 
 export interface ProposalDraftState {
@@ -111,7 +117,7 @@ export interface PartialFailureStep {
   retryableWithSameKey?: boolean
 }
 
-export type ProposalEngineKey = 'ai' | 'ml' | 'rules'
+export type ProposalEngineKey = 'ai' | 'decision' | 'ml' | 'rules'
 
 export interface EngineProposalOption {
   engine: ProposalEngineKey
@@ -124,6 +130,19 @@ export interface EngineProposalOption {
   confidence?: number
   redactedPrompt?: string
   rawResponse?: string
+  plan_sentence?: string
+  summary?: string
+  retention?: RetentionMode
+  priority?: PriorityLevel
+  email_labels?: string[]
+  nb_labels?: string[]
+  proposed_new_taxonomy?: ProposedNewTaxonomy
+  needs_reply?: boolean
+  reply_send_mode?: ReplySendMode
+  reply_draft?: string
+  winning_engine?: ProposalEngineKey
+  decode_mismatch?: boolean
+  assistant_note?: string
 }
 
 export interface SimilarMailRef {

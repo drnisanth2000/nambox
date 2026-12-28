@@ -5,6 +5,7 @@
 export type LiveEventType =
   | 'records.changed'
   | 'proposals.changed'
+  | 'proposals.progress'
   | 'actions.changed'
   | 'record.erased'
   | 'taxonomy.updated';

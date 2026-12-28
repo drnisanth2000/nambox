@@ -1,27 +1,78 @@
-// R22–R26 HTTP routes: Multi-provider AI settings (up to 5 + paraphraser slot),
-// Custom Codebook terms, real-time draft-only contextual AI (/ai/revise, /ai/resummarize, /ai/redraft),
-// and on-demand 3-engine proposal runner (/proposals/run-now).
-//
-// Security & privacy invariants:
-// - Mounted inside createApiRouter under /api/v1 (enforces owner session 401, Sec-Fetch-Site, JSON).
-// - Layer 2 (R25): PHI / Patient-Classified / Vault / Held records are hard-blocked (403) from external AI
-//   and strictly skipped by /proposals/run-now (never sent to cloud, never recorded in Study/telemetry).
-// - Layer 1 (R25): Codebook + custom highlighted terms redaction runs before any outbound prompt.
-// - Zero AI calls in the approval/commit path: /ai/* routes return draft suggestions only.
+// R22–R26 & Round-3 (R3-06..R3-11, R3-21) HTTP routes:
+// - Multi-provider AI settings (up to 5 + paraphraser + decision slot + patient_local_only)
+// - Hardened per-request RAM-only Codebook & Decode-Back (Channel A vs Channel B)
+// - Editable prompt + strict C3 leak guard (422 leak_blocked)
+// - Structured JSON AI Brain (/ai/revise, /ai/resummarize, /ai/redraft, /proposals/run-now)
+// - Frozen V2-01 Clinical Patient Scrubber (Presidio + HIPAA-18 + strict C3, fail-closed 503/422)
+// - 4-tier SmartRouter winning_engine + approve-time Local ML training (/ml/train-approved)
+// - Async 10-25 batch runner with per-tenant single-flight lock + /proposals/unscored-count
+// - Recipient Profiles integration (D18)
 import { randomUUID } from 'node:crypto';
 import type { Hono, Context } from 'hono';
-import type { NamBoxApi, RecordView } from '../../../../web/src/api/contract.js';
+import type { MailChoice, NamBoxApi, RecordView } from '../../../../web/src/api/contract.js';
 import { ApiError } from '../../../../web/src/api/errors.js';
-import type { SecretStoreLike, SettingsConfigService } from '../../setup/SettingsConfigService.js';
 import {
-  assertNotPhiForExternalAi,
+  extractStructuralFeatures,
+  StructuralClassifier,
+} from '../../ml/index.js';
+import type { RulesEvaluator } from '../../router/smartRouter.js';
+import {
+  matchRecipientProfile,
+  type MatchedRecipientProfile,
+  type ResolvedAiProviderCredentials,
+  type SecretStoreLike,
+  type SettingsConfigService,
+  type TaxonomyConfig,
+} from '../../setup/SettingsConfigService.js';
+import type { TaxonomyService } from '../../setup/TaxonomyService.js';
+import type { BudgetService } from '../../study/budget.js';
+import { checkLeak } from '../leak/leak.js';
+import {
+  buildPatientCaseQuestion,
+  type Deidentifier,
+  type PatientMailInput,
+} from '../patient/index.js';
+import { LiveCodebook } from './liveCodebook.js';
+import {
   callOpenAiCompatibleChat,
   classifyRecordLocally,
   CustomCodebookStore,
+  isHardBlockedVaultOrHeldRecord,
+  isPatientClassifiedRecord,
   isPhiOrProtectedRecord,
   parseRevisionPatch,
-  redactForExternalAi,
+  PhiLocalOnlyError,
+  type CustomCodebookTerm,
 } from './liveIntelligence.js';
+import {
+  buildUntrustedEmailPrompt,
+  REDRAFT_SYSTEM_PROMPT,
+  RESUMMARIZE_SYSTEM_PROMPT,
+  REVISE_SYSTEM_PROMPT,
+  TRIAGE_SYSTEM_PROMPT,
+} from './prompts.js';
+import {
+  clampProposalToTaxonomy,
+  RedraftOutputSchema,
+  RevisePatchSchema,
+  stripThinkAndFences,
+  StructuredProposalOutputSchema,
+  type StructuredProposalOutput,
+} from './schemas.js';
+
+export type WinningEngine = 'plain_code' | 'local_ml' | 'decision_model' | 'generative_llm';
+
+export class LeakBlockedError extends Error {
+  readonly status = 422 as const;
+  readonly code = 'leak_blocked' as const;
+
+  constructor(
+    message = 'Edited prompt still contains sensitive text — code or remove it before sending to AI.',
+  ) {
+    super(message);
+    this.name = 'LeakBlockedError';
+  }
+}
 
 export interface LiveAiRouteDeps {
   settingsConfig?: Pick<
@@ -32,14 +83,36 @@ export interface LiveAiRouteDeps {
     | 'deleteAiProvider'
     | 'testSavedAiProvider'
     | 'resolveActiveProviderCredentials'
-  >;
+  > & Partial<Pick<SettingsConfigService, 'getPatientLocalOnly' | 'setPatientLocalOnly' | 'getTaxonomyConfig'>>;
+  taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig'>;
   secrets?: SecretStoreLike;
   records?: Pick<NamBoxApi, 'getRecord' | 'queryRecords' | 'editRecord'>;
+  budgets?: Pick<BudgetService, 'trySpend'>;
+  classifier?: StructuralClassifier;
+  rules?: RulesEvaluator;
+  deidentifier?: Deidentifier;
+  shadowMode?: boolean;
   tenantId?: string;
   onRecordChanged?: (recordId?: string) => void;
+  onProposalsProgress?: () => void;
   fetchImpl?: typeof fetch;
   dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 }
+
+interface BatchRunState {
+  jobId: string;
+  running: boolean;
+  processed: number;
+  total: number;
+}
+
+const DEFAULT_ALLOWED_EMAIL_LABELS = ['INBOX', 'STARRED', 'IMPORTANT', 'SENT', 'DRAFT', 'SPAM', 'TRASH'];
+const MAX_EDITED_PROMPT_CHARS = 8_000;
+const ALLOWED_RETENTIONS = new Set(['summary', 'expand', 'full', 'metadata_only', 'ignore']);
+const ALLOWED_INTENTS = new Set(['thanks', 'confirm', 'decline_politely', 'ask_details']);
+const ML_SHORT_CIRCUIT_THRESHOLD = 0.85;
+const DM_SHORT_CIRCUIT_THRESHOLD = 0.85;
+const CLOUD_CALL_ESTIMATE_USD = 0.002;
 
 async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
   let raw: unknown;
@@ -70,20 +143,19 @@ function requireStringField(
   return trimmed;
 }
 
-function buildRedactedMailContext(
-  record: RecordView,
-  customTerms: readonly { term: string; token: string }[],
-): { redactedTitle: string; redactedSender: string; redactedBody: string } {
-  const f = record.current.fields ?? {};
-  const rawTitle = typeof f.title === 'string' ? f.title : '(no subject)';
-  const rawSender = typeof f.sender === 'string' ? f.sender : '(unknown sender)';
-  const rawSnippet = typeof f.snippet === 'string' ? f.snippet : '';
-  const rawBody = (record.current.body || rawSnippet).slice(0, 4000);
-  return {
-    redactedTitle: redactForExternalAi(rawTitle, customTerms),
-    redactedSender: redactForExternalAi(rawSender, customTerms),
-    redactedBody: redactForExternalAi(rawBody, customTerms),
-  };
+function parseOptionalEditedPrompt(body: Record<string, unknown>): string | undefined {
+  if (body.edited_prompt === undefined) return undefined;
+  if (typeof body.edited_prompt !== 'string') {
+    throw new ApiError(422, 'invalid_params', 'edited_prompt must be a string');
+  }
+  if (body.edited_prompt.length > MAX_EDITED_PROMPT_CHARS) {
+    throw new ApiError(
+      422,
+      'invalid_params',
+      `edited_prompt must be at most ${MAX_EDITED_PROMPT_CHARS} characters`,
+    );
+  }
+  return body.edited_prompt.trim();
 }
 
 function parseJsonObjectField(raw: unknown): Record<string, unknown> {
@@ -103,7 +175,125 @@ function parseJsonObjectField(raw: unknown): Record<string, unknown> {
   return {};
 }
 
-const ALLOWED_RETENTIONS = new Set(['summary', 'expand', 'full', 'metadata_only', 'ignore']);
+function extractSenderIdentity(senderRaw: string): { names: string[]; addresses: string[] } {
+  const names: string[] = [];
+  const addresses: string[] = [];
+  const trimmed = senderRaw.trim();
+  if (!trimmed) return { names, addresses };
+  const angle = /<([^<>]+)>/.exec(trimmed);
+  if (angle) {
+    const addr = angle[1]?.trim();
+    if (addr) addresses.push(addr);
+    const display = trimmed.slice(0, angle.index).trim().replace(/^["']|["']$/g, '');
+    if (display && display.length >= 2) names.push(display);
+  } else if (trimmed.includes('@')) {
+    addresses.push(trimmed);
+  } else {
+    names.push(trimmed);
+  }
+  return { names, addresses };
+}
+
+function isLocalProviderUrl(baseUrl: string): boolean {
+  try {
+    const u = new URL(baseUrl);
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) return true;
+    if (/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(h)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function getMailFields(record: RecordView): {
+  title: string;
+  sender: string;
+  body: string;
+  deliveredTo: string | null;
+  to: string | string[] | null;
+  cc: string | string[] | null;
+  hasPdf: boolean;
+  dept: string | null;
+} {
+  const f = record.current.fields ?? {};
+  const title = typeof f.title === 'string' ? f.title : '(no subject)';
+  const sender = typeof f.sender === 'string' ? f.sender : '(unknown sender)';
+  const snippet = typeof f.snippet === 'string' ? f.snippet : '';
+  const body = (record.current.body || snippet).slice(0, 4000);
+  const deliveredTo = typeof f.delivered_to === 'string' ? f.delivered_to : null;
+  const to = typeof f.to === 'string' || Array.isArray(f.to) ? (f.to as string | string[]) : null;
+  const cc = typeof f.cc === 'string' || Array.isArray(f.cc) ? (f.cc as string | string[]) : null;
+  const hasPdf = f.has_pdf === true
+    || (Array.isArray(f.attachments) && f.attachments.some((a) => typeof a === 'object' && a !== null && String((a as Record<string, unknown>).mime ?? '').toLowerCase().includes('pdf')));
+  const dept = typeof f.department === 'string' ? f.department : null;
+  return { title, sender, body, deliveredTo, to, cc, hasPdf, dept };
+}
+
+function recordToPatientMailInput(record: RecordView): PatientMailInput {
+  const m = getMailFields(record);
+  const id = extractSenderIdentity(m.sender);
+  const receivedAt = typeof record.current.fields?.received_at === 'string'
+    ? record.current.fields.received_at
+    : undefined;
+  return {
+    subject: m.title,
+    body: m.body,
+    from: {
+      ...(id.names[0] ? { name: id.names[0] } : {}),
+      ...(id.addresses[0] ? { address: id.addresses[0] } : {}),
+    },
+    ...(receivedAt ? { receivedAt } : {}),
+  };
+}
+
+function isAlreadyScoredExternally(fields: Record<string, unknown>): boolean {
+  const ai = parseJsonObjectField(fields.ai_suggestion);
+  return ai.used_external === true;
+}
+
+function buildDeterministicRedraft(
+  title: string,
+  intent: string | undefined,
+  instruction: string | undefined,
+): { reply_text: string; subject_hint: string } {
+  const cleanTitle = title.replace(/^(?:re:\s*)+/i, '').trim() || 'your message';
+  const subject_hint = `Re: ${cleanTitle}`;
+  if (intent === 'thanks') {
+    return {
+      reply_text: `Thank you for your note regarding "${cleanTitle}". I appreciate the update.`,
+      subject_hint,
+    };
+  }
+  if (intent === 'confirm') {
+    return {
+      reply_text: `Thank you for your email regarding "${cleanTitle}". Confirmed on my end — please proceed.`,
+      subject_hint,
+    };
+  }
+  if (intent === 'decline_politely') {
+    return {
+      reply_text: `Thank you for reaching out regarding "${cleanTitle}". Unfortunately, I will not be able to take this forward at this time. Appreciate your understanding.`,
+      subject_hint,
+    };
+  }
+  if (intent === 'ask_details') {
+    return {
+      reply_text: `Thank you for your message regarding "${cleanTitle}". Could you please share a few more details so I can review and respond?`,
+      subject_hint,
+    };
+  }
+  if (instruction && instruction.trim()) {
+    const patch = parseRevisionPatch(instruction, cleanTitle);
+    if (typeof patch.reply_draft === 'string' && patch.reply_draft) {
+      return { reply_text: patch.reply_draft, subject_hint };
+    }
+  }
+  return {
+    reply_text: `Thank you for your note regarding "${cleanTitle}". I have received this and will follow up shortly.`,
+    subject_hint,
+  };
+}
 
 async function persistRedactedTransparency(
   records: Pick<NamBoxApi, 'getRecord' | 'editRecord'>,
@@ -145,10 +335,9 @@ async function persistRedactedTransparency(
   try {
     return await writeOnce(record);
   } catch (err) {
-    // Major #6: Retry once on 409 record_moved after re-fetching & re-checking Layer 2 PHI guard.
     if (err instanceof ApiError && err.status === 409) {
       const fresh = await records.getRecord(record.id);
-      assertNotPhiForExternalAi(fresh);
+      if (isPhiOrProtectedRecord(fresh)) throw new PhiLocalOnlyError();
       return writeOnce(fresh);
     }
     throw err;
@@ -158,8 +347,245 @@ async function persistRedactedTransparency(
 export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
   const tenantId = deps.tenantId ?? 'default-tenant';
   const codebookStore = deps.secrets ? new CustomCodebookStore(deps.secrets, tenantId) : null;
+  const classifier = deps.classifier ?? new StructuralClassifier();
+  const batchRunsByTenant = new Map<string, BatchRunState>();
 
-  // --- R22 & R26: Multi-Provider AI Settings (up to 5 + paraphraser slot) ---
+  const loadTaxonomy = async (): Promise<TaxonomyConfig | null> => {
+    if (deps.taxonomy) return deps.taxonomy.getTaxonomyConfig();
+    if (deps.settingsConfig?.getTaxonomyConfig) return deps.settingsConfig.getTaxonomyConfig();
+    return null;
+  };
+
+  const getPatientLocalOnly = async (): Promise<boolean> => {
+    if (deps.settingsConfig?.getPatientLocalOnly) {
+      return deps.settingsConfig.getPatientLocalOnly();
+    }
+    return false;
+  };
+
+  const verifyEditedPromptOrThrow = (
+    codebook: LiveCodebook,
+    editedPrompt: string,
+    rawSender: string,
+  ): string => {
+    // Re-redact edited_prompt with LiveCodebook + custom terms while preserving existing valid tokens.
+    const reRedacted = codebook.encode(editedPrompt, { preserveExistingTokens: true });
+    const senderId = extractSenderIdentity(rawSender);
+    const tracked = codebook.getTrackedLeakSeed();
+    const leak = checkLeak(reRedacted, {
+      names: [...senderId.names, ...tracked.names],
+      addresses: [...senderId.addresses, ...tracked.addresses],
+      strict: true,
+    });
+    if (!leak.ok) {
+      throw new LeakBlockedError();
+    }
+    return reRedacted;
+  };
+
+  const handlePatientAiRequest = async (
+    c: Context,
+    record: RecordView,
+    kind: 'revise' | 'resummarize' | 'redraft',
+    opts: { instruction?: string; retention?: string; intent?: string; tone?: string },
+  ) => {
+    const localOnly = await getPatientLocalOnly();
+    const mail = getMailFields(record);
+
+    if (localOnly) {
+      // D12: Strictly local-only deterministic template; zero external network calls, never persist plaintext patient drafts.
+      if (kind === 'revise') {
+        const patch = parseRevisionPatch(opts.instruction ?? '');
+        const assistant_note = Object.keys(patch).length > 0
+          ? `Local-only Patient draft update: ${JSON.stringify(patch)}`
+          : 'Patient mail is set to local-only mode. No external AI call was made.';
+        return c.json({
+          assistant_note,
+          note: assistant_note,
+          patch,
+          proposed_new_taxonomy: { tags: [], nb_labels: [] },
+          redacted_prompt: '',
+          raw_response: JSON.stringify({ mode: 'patient_local_only' }),
+          decode_mismatch: false,
+          provider: 'Local deterministic fallback',
+          model: 'local/patient-template',
+          used_external: false,
+          local_only: true,
+        });
+      }
+      if (kind === 'resummarize') {
+        return c.json({
+          summary: opts.retention === 'ignore'
+            ? ''
+            : 'Patient / Classified record (local-only mode enabled — no external summary generated).',
+          redacted_prompt: '',
+          raw_response: JSON.stringify({ mode: 'patient_local_only' }),
+          provider: 'Local deterministic fallback',
+          model: 'local/patient-template',
+          used_external: false,
+          local_only: true,
+        });
+      }
+      const det = buildDeterministicRedraft('your clinical inquiry', opts.intent, opts.instruction);
+      return c.json({
+        reply_text: det.reply_text,
+        subject_hint: det.subject_hint,
+        redacted_prompt: '',
+        raw_response: JSON.stringify({ mode: 'patient_local_only' }),
+        decode_mismatch: false,
+        provider: 'Local deterministic fallback',
+        model: 'local/patient-template',
+        used_external: false,
+        local_only: true,
+      });
+    }
+
+    // Frozen V2-01: Route Patient mail EXCLUSIVELY through Presidio + HIPAA-18 + strict C3.
+    // Fail closed (503 if Presidio unavailable, 422 if any identifier remains — NEVER fall back to basic regex).
+    if (!deps.deidentifier) {
+      return c.json(
+        {
+          code: 'presidio_unavailable',
+          message: 'Presidio clinical scrubber is unavailable — refusing to send Patient / Classified mail externally.',
+        },
+        503,
+      );
+    }
+
+    const patientInput = recordToPatientMailInput(record);
+    const built = await buildPatientCaseQuestion(patientInput, { deidentifier: deps.deidentifier });
+    if (!built.ok) {
+      if (built.causes.includes('presidio_error')) {
+        return c.json(
+          {
+            code: 'presidio_unavailable',
+            message: 'Presidio clinical scrubber failed — refusing to send Patient / Classified mail externally.',
+            causes: built.causes,
+          },
+          503,
+        );
+      }
+      return c.json(
+        {
+          code: 'phi_scrub_failed',
+          message: built.reason,
+          causes: built.causes,
+        },
+        422,
+      );
+    }
+
+    const casePrompt = [
+      `Demographics: age=${built.question.ageBand}, sex=${built.question.sex}`,
+      `Clinical question: ${built.question.question}`,
+      `De-identified clinical statements: ${built.question.clinicalSentences.join(' ')}`,
+      `Disclaimer: ${built.question.label}`,
+    ].join('\n');
+
+    const providerRole = kind === 'resummarize' ? 'paraphraser' : 'primary';
+    const provider = deps.settingsConfig
+      ? await deps.settingsConfig.resolveActiveProviderCredentials(providerRole)
+      : null;
+
+    if (kind === 'resummarize' && opts.retention === 'ignore') {
+      return c.json({
+        summary: '',
+        redacted_prompt: '',
+        raw_response: '',
+        provider: 'Local deterministic fallback',
+        model: 'local/ignore',
+        used_external: false,
+      });
+    }
+
+    const aiRes = await callOpenAiCompatibleChat({
+      provider,
+      systemPrompt: kind === 'resummarize'
+        ? RESUMMARIZE_SYSTEM_PROMPT
+        : kind === 'redraft'
+          ? REDRAFT_SYSTEM_PROMPT
+          : REVISE_SYSTEM_PROMPT,
+      redactedUserPrompt: casePrompt,
+      fallbackText: built.question.clinicalSentences.join(' '),
+      responseFormatJson: kind !== 'resummarize',
+      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+    });
+
+    // Never store unencrypted plaintext patient drafts in record_versions.fields.
+    if (kind === 'resummarize') {
+      return c.json({
+        summary: aiRes.text,
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+      });
+    }
+    if (kind === 'redraft') {
+      const det = buildDeterministicRedraft('your clinical inquiry', opts.intent, opts.instruction);
+      let reply_text = det.reply_text;
+      let subject_hint = det.subject_hint;
+      if (aiRes.used_external) {
+        try {
+          const parsed = RedraftOutputSchema.safeParse(JSON.parse(stripThinkAndFences(aiRes.text)));
+          if (parsed.success) {
+            reply_text = parsed.data.reply_text;
+            if (parsed.data.subject_hint) subject_hint = parsed.data.subject_hint;
+          } else {
+            reply_text = aiRes.text;
+          }
+        } catch {
+          reply_text = aiRes.text;
+        }
+      }
+      return c.json({
+        reply_text,
+        subject_hint,
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        decode_mismatch: false,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+      });
+    }
+    const fallbackPatch = parseRevisionPatch(opts.instruction ?? '');
+    let patch: Record<string, unknown> = fallbackPatch;
+    let assistant_note = aiRes.text;
+    let proposed_new_taxonomy: { tags: string[]; nb_labels: string[] } = { tags: [], nb_labels: [] };
+    if (aiRes.used_external) {
+      try {
+        const parsed = RevisePatchSchema.safeParse(JSON.parse(stripThinkAndFences(aiRes.text)));
+        if (parsed.success) {
+          assistant_note = parsed.data.assistant_note;
+          patch = { ...fallbackPatch, ...parsed.data.patch };
+          proposed_new_taxonomy = {
+            tags: parsed.data.proposed_new_taxonomy?.tags ?? [],
+            nb_labels: parsed.data.proposed_new_taxonomy?.nb_labels ?? [],
+          };
+        }
+      } catch {
+        // Keep fallbackPatch + plain assistant_note
+      }
+    }
+    void mail;
+    return c.json({
+      assistant_note,
+      note: assistant_note,
+      patch,
+      proposed_new_taxonomy,
+      redacted_prompt: aiRes.redacted_prompt,
+      raw_response: aiRes.raw_response,
+      decode_mismatch: false,
+      provider: aiRes.provider,
+      model: aiRes.model,
+      used_external: aiRes.used_external,
+    });
+  };
+
+  // --- R22, R26, R3-09, R3-10: Multi-Provider AI Settings ---
 
   api.get('/settings/ai-providers', async (c) => {
     if (!deps.settingsConfig) {
@@ -176,14 +602,37 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     return c.json(await deps.settingsConfig.saveAiProvider(body));
   });
 
+  api.post('/settings/ai-providers/patient-policy', async (c) => {
+    if (!deps.settingsConfig?.setPatientLocalOnly) {
+      return c.json({ code: 'not_built', message: 'AI provider patient policy not configured' }, 501);
+    }
+    const body = await readJsonBody(c);
+    if (typeof body.patient_local_only !== 'boolean') {
+      throw new ApiError(422, 'invalid_params', 'patient_local_only must be a boolean');
+    }
+    return c.json(await deps.settingsConfig.setPatientLocalOnly(body.patient_local_only));
+  });
+
   api.post('/settings/ai-providers/:id/activate', async (c) => {
     if (!deps.settingsConfig) {
       return c.json({ code: 'not_built', message: 'AI provider settings not configured' }, 501);
     }
     const id = c.req.param('id');
     const body = await readJsonBody(c);
-    const role = body.role === 'paraphraser' ? 'paraphraser' : 'primary';
+    const role = body.role === 'paraphraser'
+      ? 'paraphraser'
+      : body.role === 'decision'
+        ? 'decision'
+        : 'primary';
     return c.json(await deps.settingsConfig.activateAiProvider(id, role));
+  });
+
+  api.post('/settings/ai-providers/:id/decision', async (c) => {
+    if (!deps.settingsConfig) {
+      return c.json({ code: 'not_built', message: 'AI provider settings not configured' }, 501);
+    }
+    const id = c.req.param('id');
+    return c.json(await deps.settingsConfig.activateAiProvider(id, 'decision'));
   });
 
   api.post('/settings/ai-providers/:id/test', async (c) => {
@@ -202,7 +651,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     return c.json(await deps.settingsConfig.deleteAiProvider(id));
   });
 
-  // --- R24 & R25: Custom Codebook Terms ---
+  // --- R24, R25 & R3-06: Custom Codebook Terms ---
 
   api.get('/codebook/custom-terms', async (c) => {
     if (!codebookStore) {
@@ -224,13 +673,68 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     if (!codebookStore) {
       return c.json({ code: 'not_built', message: 'Codebook store not configured' }, 501);
     }
-    // Major #8: Hono already URI-decodes route params once; avoid double decodeURIComponent (URIError on '%').
     const token = c.req.param('token');
     const terms = await codebookStore.removeByToken(token);
     return c.json({ terms });
   });
 
-  // --- R24, R25 & R26: Real-time Draft-Only Contextual AI ---
+  // --- R3-10: Approve-Time Structural Local ML Training (Zero-PII, Non-PHI only) ---
+
+  api.post('/ml/train-approved', async (c) => {
+    if (!deps.records) {
+      return c.json({ code: 'not_built', message: 'Records store not configured' }, 501);
+    }
+    const body = await readJsonBody(c);
+    const recordId = requireStringField(body, 'record_id', 120);
+    const record = await deps.records.getRecord(recordId);
+
+    // Strictly exclude PHI / Patient / Vault / Held records from ML training.
+    if (isPhiOrProtectedRecord(record)) {
+      return c.json({ trained: false, reason: 'phi_excluded', total_examples: classifier.exampleCount });
+    }
+
+    const taxonomy = await loadTaxonomy();
+    const mail = getMailFields(record);
+    const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
+      deliveredTo: mail.deliveredTo,
+      to: mail.to,
+      cc: mail.cc,
+    });
+
+    const features = extractStructuralFeatures({
+      sender: mail.sender,
+      subject: mail.title,
+      hasPdf: mail.hasPdf,
+      dept: mail.dept,
+      phi: false,
+      ...(matchedProfile ? { recipientProfileId: matchedProfile.profile.id } : {}),
+    });
+
+    const rawDisp = typeof body.disposition === 'string' ? body.disposition.trim().toLowerCase() : null;
+    const action: MailChoice['action'] =
+      rawDisp === 'keep' ? 'keep'
+        : rawDisp === 'archive' ? 'archive'
+          : rawDisp === 'reply' ? 'reply'
+            : rawDisp === 'bin' || rawDisp === 'trash' ? 'trash'
+              : null;
+
+    const tags: string[] = [];
+    if (typeof body.workspace === 'string' && body.workspace.trim()) {
+      tags.push(body.workspace.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_'));
+    }
+    if (Array.isArray(body.tags)) {
+      for (const t of body.tags) {
+        if (typeof t === 'string' && t.trim()) {
+          tags.push(t.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_'));
+        }
+      }
+    }
+
+    classifier.train(features, { tags, action });
+    return c.json({ trained: true, total_examples: classifier.exampleCount });
+  });
+
+  // --- R3-06, R3-07, R3-08, R3-09: Real-time Draft-Only Contextual AI ---
 
   api.post('/ai/revise', async (c) => {
     if (!deps.records) {
@@ -239,58 +743,134 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const body = await readJsonBody(c);
     const recordId = requireStringField(body, 'record_id', 120);
     const instruction = requireStringField(body, 'instruction', 1000);
+    const editedPrompt = parseOptionalEditedPrompt(body);
     const record = await deps.records.getRecord(recordId);
-    assertNotPhiForExternalAi(record);
+
+    if (isHardBlockedVaultOrHeldRecord(record)) {
+      throw new PhiLocalOnlyError();
+    }
+    if (isPatientClassifiedRecord(record)) {
+      return handlePatientAiRequest(c, record, 'revise', { instruction });
+    }
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
-    const ctx = buildRedactedMailContext(record, customTerms);
-    const redactedInstruction = redactForExternalAi(instruction, customTerms);
-    const patch = parseRevisionPatch(instruction);
-    const provider = deps.settingsConfig
-      ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
-      : null;
-
-    const redactedUserPrompt = [
-      `Subject: ${ctx.redactedTitle}`,
-      `From: ${ctx.redactedSender}`,
-      `Body: ${ctx.redactedBody}`,
-      `Owner instruction: ${redactedInstruction}`,
-    ].join('\n');
-
-    const fallbackText = Object.keys(patch).length > 0
-      ? `Revised draft according to instruction: ${JSON.stringify(patch)}`
-      : `Reviewed draft for instruction: ${redactedInstruction}`;
-
-    const aiRes = await callOpenAiCompatibleChat({
-      provider,
-      systemPrompt: 'You revise email triage drafts concisely. Never execute actions; return plain text rationale.',
-      redactedUserPrompt,
-      fallbackText,
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+    const taxonomy = await loadTaxonomy();
+    const mail = getMailFields(record);
+    const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
+      deliveredTo: mail.deliveredTo,
+      to: mail.to,
+      cc: mail.cc,
     });
 
-    const updatedVersion = await persistRedactedTransparency(deps.records, record, {
-      kind: 'revise',
-      redacted_prompt: aiRes.redacted_prompt,
-      raw_response: aiRes.raw_response,
-      provider: aiRes.provider,
-      model: aiRes.model,
-      used_external: aiRes.used_external,
-    });
-    deps.onRecordChanged?.(record.id);
+    const codebook = new LiveCodebook({ customTerms, recipientProfile: matchedProfile });
+    try {
+      const redactedTitle = codebook.encode(mail.title);
+      const redactedSender = codebook.encode(mail.sender);
+      const redactedBody = codebook.encode(mail.body);
+      const redactedInstruction = codebook.encode(instruction);
 
-    return c.json({
-      patch,
-      note: aiRes.text,
-      redacted_prompt: aiRes.redacted_prompt,
-      raw_response: aiRes.raw_response,
-      provider: aiRes.provider,
-      model: aiRes.model,
-      used_external: aiRes.used_external,
-      record_version_id: updatedVersion.id,
-      record_content_hash: updatedVersion.content_hash,
-    });
+      const defaultPrompt = buildUntrustedEmailPrompt({
+        redactedTitle,
+        redactedSender,
+        redactedBody,
+        recipientContextLine: codebook.getRecipientContextLine(),
+        extraLines: [`Owner instruction: ${redactedInstruction}`],
+      });
+
+      let finalRedactedPrompt: string;
+      if (editedPrompt !== undefined) {
+        try {
+          finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, editedPrompt, mail.sender);
+        } catch (err) {
+          if (err instanceof LeakBlockedError) {
+            return c.json({ code: err.code, message: err.message }, 422);
+          }
+          throw err;
+        }
+      } else {
+        finalRedactedPrompt = defaultPrompt;
+      }
+
+      const deterministicPatch = parseRevisionPatch(instruction, mail.title);
+      const provider = deps.settingsConfig
+        ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
+        : null;
+
+      const fallbackNote = Object.keys(deterministicPatch).length > 0
+        ? `Revised draft according to instruction: ${JSON.stringify(deterministicPatch)}`
+        : `Reviewed draft for instruction: ${redactedInstruction}`;
+
+      const aiRes = await callOpenAiCompatibleChat({
+        provider,
+        systemPrompt: REVISE_SYSTEM_PROMPT,
+        redactedUserPrompt: finalRedactedPrompt,
+        fallbackText: fallbackNote,
+        responseFormatJson: true,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      });
+
+      let rawAssistantNote = aiRes.text;
+      let patch: Record<string, unknown> = { ...deterministicPatch };
+      let proposed_new_taxonomy: { tags: string[]; nb_labels: string[] } = { tags: [], nb_labels: [] };
+
+      if (aiRes.used_external) {
+        try {
+          const parsedJson: unknown = JSON.parse(stripThinkAndFences(aiRes.text));
+          const validated = RevisePatchSchema.safeParse(parsedJson);
+          if (validated.success) {
+            rawAssistantNote = validated.data.assistant_note;
+            patch = { ...deterministicPatch, ...validated.data.patch };
+            proposed_new_taxonomy = {
+              tags: validated.data.proposed_new_taxonomy?.tags ?? [],
+              nb_labels: validated.data.proposed_new_taxonomy?.nb_labels ?? [],
+            };
+          }
+        } catch {
+          // Non-JSON response: keep deterministicPatch + decoded plain text note
+        }
+      }
+
+      // Channel A decode-back (owner-visible fields only; Channel B stays strictly redacted)
+      let decodeMismatch = false;
+      const decodedNote = codebook.decodeOwnerText(rawAssistantNote);
+      if (decodedNote.hasUnknownTokens) decodeMismatch = true;
+
+      for (const fieldKey of ['plan_sentence', 'summary', 'reply_draft'] as const) {
+        if (typeof patch[fieldKey] === 'string') {
+          const dec = codebook.decodeOwnerText(patch[fieldKey] as string);
+          patch[fieldKey] = dec.text;
+          if (dec.hasUnknownTokens) decodeMismatch = true;
+        }
+      }
+
+      const updatedVersion = await persistRedactedTransparency(deps.records, record, {
+        kind: 'revise',
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+      });
+      deps.onRecordChanged?.(record.id);
+
+      return c.json({
+        assistant_note: decodedNote.text,
+        note: decodedNote.text,
+        patch,
+        proposed_new_taxonomy,
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        decode_mismatch: decodeMismatch,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+        record_version_id: updatedVersion.id,
+        record_content_hash: updatedVersion.content_hash,
+      });
+    } finally {
+      codebook.wipe();
+    }
   });
 
   api.post('/ai/resummarize', async (c) => {
@@ -302,55 +882,94 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const rawRetention = typeof body.retention === 'string' ? body.retention.trim().toLowerCase() : 'summary';
     const retention = ALLOWED_RETENTIONS.has(rawRetention) ? rawRetention : 'summary';
     const record = await deps.records.getRecord(recordId);
-    assertNotPhiForExternalAi(record);
+
+    if (isHardBlockedVaultOrHeldRecord(record)) {
+      throw new PhiLocalOnlyError();
+    }
+    if (isPatientClassifiedRecord(record)) {
+      return handlePatientAiRequest(c, record, 'resummarize', { retention });
+    }
+
+    // R3-08: 0 LLM calls when retention === 'ignore'.
+    if (retention === 'ignore') {
+      return c.json({
+        summary: '',
+        redacted_prompt: '',
+        raw_response: '',
+        provider: 'Local deterministic fallback',
+        model: 'local/ignore',
+        used_external: false,
+        record_version_id: record.current.id,
+        record_content_hash: record.current.content_hash,
+      });
+    }
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
-    const ctx = buildRedactedMailContext(record, customTerms);
-    // R26: Prefer optional fast paraphraser model; falls back to active primary provider.
-    const provider = deps.settingsConfig
-      ? await deps.settingsConfig.resolveActiveProviderCredentials('paraphraser')
-      : null;
-
-    const redactedUserPrompt = [
-      `Retention mode: ${retention}`,
-      `Subject: ${ctx.redactedTitle}`,
-      `From: ${ctx.redactedSender}`,
-      `Body: ${ctx.redactedBody}`,
-    ].join('\n');
-
-    const fallbackSummary = ctx.redactedBody
-      ? `${ctx.redactedTitle} — ${ctx.redactedBody.slice(0, 220)}`
-      : `${ctx.redactedTitle} (from ${ctx.redactedSender})`;
-
-    const aiRes = await callOpenAiCompatibleChat({
-      provider,
-      systemPrompt: 'Summarize this redacted email in 1-2 crisp sentences for a personal filing card.',
-      redactedUserPrompt,
-      fallbackText: fallbackSummary,
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+    const taxonomy = await loadTaxonomy();
+    const mail = getMailFields(record);
+    const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
+      deliveredTo: mail.deliveredTo,
+      to: mail.to,
+      cc: mail.cc,
     });
 
-    const updatedVersion = await persistRedactedTransparency(deps.records, record, {
-      kind: 'resummarize',
-      redacted_prompt: aiRes.redacted_prompt,
-      raw_response: aiRes.raw_response,
-      provider: aiRes.provider,
-      model: aiRes.model,
-      used_external: aiRes.used_external,
-    });
-    deps.onRecordChanged?.(record.id);
+    const codebook = new LiveCodebook({ customTerms, recipientProfile: matchedProfile });
+    try {
+      const redactedTitle = codebook.encode(mail.title);
+      const redactedSender = codebook.encode(mail.sender);
+      const redactedBody = codebook.encode(mail.body);
 
-    return c.json({
-      summary: aiRes.text,
-      redacted_prompt: aiRes.redacted_prompt,
-      raw_response: aiRes.raw_response,
-      provider: aiRes.provider,
-      model: aiRes.model,
-      used_external: aiRes.used_external,
-      record_version_id: updatedVersion.id,
-      record_content_hash: updatedVersion.content_hash,
-    });
+      const provider = deps.settingsConfig
+        ? await deps.settingsConfig.resolveActiveProviderCredentials('paraphraser')
+        : null;
+
+      const redactedUserPrompt = buildUntrustedEmailPrompt({
+        redactedTitle,
+        redactedSender,
+        redactedBody,
+        recipientContextLine: codebook.getRecipientContextLine(),
+        extraLines: [`Retention mode: ${retention}`],
+      });
+
+      const fallbackSummary = redactedBody
+        ? `${redactedTitle} — ${redactedBody.slice(0, 220)}`
+        : `${redactedTitle} (from ${redactedSender})`;
+
+      const aiRes = await callOpenAiCompatibleChat({
+        provider,
+        systemPrompt: RESUMMARIZE_SYSTEM_PROMPT,
+        redactedUserPrompt,
+        fallbackText: fallbackSummary,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      });
+
+      const decodedSummary = codebook.decodeOwnerText(aiRes.text);
+
+      const updatedVersion = await persistRedactedTransparency(deps.records, record, {
+        kind: 'resummarize',
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+      });
+      deps.onRecordChanged?.(record.id);
+
+      return c.json({
+        summary: decodedSummary.text,
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        decode_mismatch: decodedSummary.hasUnknownTokens,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+        record_version_id: updatedVersion.id,
+        record_content_hash: updatedVersion.content_hash,
+      });
+    } finally {
+      codebook.wipe();
+    }
   });
 
   api.post('/ai/redraft', async (c) => {
@@ -361,59 +980,539 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const recordId = requireStringField(body, 'record_id', 120);
     const currentReply = typeof body.current_reply === 'string' ? body.current_reply.slice(0, 2000) : '';
     const rawTone = typeof body.tone === 'string' && body.tone.trim() ? body.tone.trim().slice(0, 60) : 'concise and polite';
+    const rawIntent = typeof body.intent === 'string' ? body.intent.trim().toLowerCase() : undefined;
+    const intent = rawIntent && ALLOWED_INTENTS.has(rawIntent) ? rawIntent : undefined;
+    const instruction = typeof body.instruction === 'string' && body.instruction.trim()
+      ? body.instruction.trim().slice(0, 1000)
+      : undefined;
+
     const record = await deps.records.getRecord(recordId);
-    assertNotPhiForExternalAi(record);
+
+    if (isHardBlockedVaultOrHeldRecord(record)) {
+      throw new PhiLocalOnlyError();
+    }
+    if (isPatientClassifiedRecord(record)) {
+      return handlePatientAiRequest(c, record, 'redraft', {
+        ...(intent ? { intent } : {}),
+        ...(instruction ? { instruction } : {}),
+        tone: rawTone,
+      });
+    }
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
-    const ctx = buildRedactedMailContext(record, customTerms);
-    const redactedDraft = redactForExternalAi(currentReply, customTerms);
-    const redactedTone = redactForExternalAi(rawTone, customTerms);
-    const provider = deps.settingsConfig
-      ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
-      : null;
-
-    const redactedUserPrompt = [
-      `Tone: ${redactedTone}`,
-      `Subject: ${ctx.redactedTitle}`,
-      `From: ${ctx.redactedSender}`,
-      `Body: ${ctx.redactedBody}`,
-      ...(redactedDraft ? [`Current draft: ${redactedDraft}`] : []),
-    ].join('\n');
-
-    const fallbackReply = `Thank you for your note regarding "${ctx.redactedTitle}". I have received this and will follow up shortly.`;
-
-    const aiRes = await callOpenAiCompatibleChat({
-      provider,
-      systemPrompt: 'Draft a short, helpful email reply based on this redacted email. Do not invent facts.',
-      redactedUserPrompt,
-      fallbackText: fallbackReply,
-      ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-      ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+    const taxonomy = await loadTaxonomy();
+    const mail = getMailFields(record);
+    const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
+      deliveredTo: mail.deliveredTo,
+      to: mail.to,
+      cc: mail.cc,
     });
 
-    const updatedVersion = await persistRedactedTransparency(deps.records, record, {
-      kind: 'redraft',
-      redacted_prompt: aiRes.redacted_prompt,
-      raw_response: aiRes.raw_response,
-      provider: aiRes.provider,
-      model: aiRes.model,
-      used_external: aiRes.used_external,
-    });
-    deps.onRecordChanged?.(record.id);
+    const codebook = new LiveCodebook({ customTerms, recipientProfile: matchedProfile });
+    try {
+      const redactedTitle = codebook.encode(mail.title);
+      const redactedSender = codebook.encode(mail.sender);
+      const redactedBody = codebook.encode(mail.body);
+      const redactedDraft = codebook.encode(currentReply);
+      const redactedTone = codebook.encode(rawTone);
+      const redactedInstruction = instruction ? codebook.encode(instruction) : '';
+
+      const provider = deps.settingsConfig
+        ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
+        : null;
+
+      const redactedUserPrompt = buildUntrustedEmailPrompt({
+        redactedTitle,
+        redactedSender,
+        redactedBody,
+        recipientContextLine: codebook.getRecipientContextLine(),
+        extraLines: [
+          `Tone: ${redactedTone}`,
+          ...(intent ? [`Intent: ${intent}`] : []),
+          ...(redactedInstruction ? [`Instruction: ${redactedInstruction}`] : []),
+          ...(redactedDraft ? [`Current draft: ${redactedDraft}`] : []),
+        ],
+      });
+
+      const det = buildDeterministicRedraft(redactedTitle, intent, instruction);
+
+      const aiRes = await callOpenAiCompatibleChat({
+        provider,
+        systemPrompt: REDRAFT_SYSTEM_PROMPT,
+        redactedUserPrompt,
+        fallbackText: JSON.stringify(det),
+        responseFormatJson: true,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+      });
+
+      let rawReplyText = det.reply_text;
+      let rawSubjectHint = det.subject_hint;
+
+      if (aiRes.used_external) {
+        try {
+          const parsedJson: unknown = JSON.parse(stripThinkAndFences(aiRes.text));
+          const validated = RedraftOutputSchema.safeParse(parsedJson);
+          if (validated.success) {
+            rawReplyText = validated.data.reply_text;
+            if (validated.data.subject_hint) rawSubjectHint = validated.data.subject_hint;
+          } else {
+            rawReplyText = aiRes.text;
+          }
+        } catch {
+          rawReplyText = aiRes.text;
+        }
+      }
+
+      const decodedReply = codebook.decodeOwnerText(rawReplyText);
+      const decodedSubject = codebook.decodeOwnerText(rawSubjectHint);
+      const decodeMismatch = decodedReply.hasUnknownTokens || decodedSubject.hasUnknownTokens;
+
+      const updatedVersion = await persistRedactedTransparency(deps.records, record, {
+        kind: 'redraft',
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+      });
+      deps.onRecordChanged?.(record.id);
+
+      return c.json({
+        reply_text: decodedReply.text,
+        subject_hint: decodedSubject.text,
+        redacted_prompt: aiRes.redacted_prompt,
+        raw_response: aiRes.raw_response,
+        decode_mismatch: decodeMismatch,
+        provider: aiRes.provider,
+        model: aiRes.model,
+        used_external: aiRes.used_external,
+        record_version_id: updatedVersion.id,
+        record_content_hash: updatedVersion.content_hash,
+      });
+    } finally {
+      codebook.wipe();
+    }
+  });
+
+  // --- R3-11: Unscored Inbox Counter + Async / Sync Proposal Runner ---
+
+  api.get('/proposals/unscored-count', async (c) => {
+    if (!deps.records) {
+      return c.json({ code: 'not_built', message: 'Records store not configured' }, 501);
+    }
+    const activeRun = batchRunsByTenant.get(tenantId);
+    let unscoredInbox = 0;
+
+    const slimCapable = deps.records as {
+      queryRecordsSlim?: (q: {
+        kinds?: string[];
+        inbox_only?: boolean;
+        limit?: number;
+        cursor?: string | null;
+      }) => Promise<{ items: Array<{ id: string; trashed: boolean; fields: Record<string, unknown> }>; next_cursor: string | null }>;
+    };
+
+    const isProtectedFields = (fields: Record<string, unknown>) => {
+      const fs = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : '';
+      return fs === 'phi' || fs === 'vault'
+        || fields.patient_classified === true
+        || fields.telemetry_excluded === true
+        || fields.held === true
+        || (typeof fields.held === 'string' && fields.held.trim().length > 0);
+    };
+
+    if (typeof slimCapable.queryRecordsSlim === 'function') {
+      let cursor: string | null = null;
+      for (let page = 0; page < 20; page += 1) {
+        const queried = await slimCapable.queryRecordsSlim({
+          kinds: ['mail'],
+          inbox_only: true,
+          limit: 100,
+          cursor,
+        });
+        for (const item of queried.items) {
+          if (item.trashed) continue;
+          if (isProtectedFields(item.fields)) continue;
+          const disp = item.fields.disposition;
+          if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
+          if (isAlreadyScoredExternally(item.fields)) continue;
+          unscoredInbox += 1;
+        }
+        if (!queried.next_cursor || queried.items.length === 0) break;
+        cursor = queried.next_cursor;
+      }
+    } else {
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const queried = await deps.records.queryRecords({
+          kinds: ['mail'],
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        });
+        for (const r of queried.rows) {
+          if (r.current.trashed) continue;
+          if (isPhiOrProtectedRecord(r)) continue;
+          const disp = r.current.fields.disposition;
+          if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
+          if (isAlreadyScoredExternally(r.current.fields)) continue;
+          unscoredInbox += 1;
+        }
+        if (!queried.next_cursor || queried.rows.length === 0) break;
+        cursor = queried.next_cursor;
+      }
+    }
 
     return c.json({
-      reply_text: aiRes.text,
-      redacted_prompt: aiRes.redacted_prompt,
-      raw_response: aiRes.raw_response,
-      provider: aiRes.provider,
-      model: aiRes.model,
-      used_external: aiRes.used_external,
-      record_version_id: updatedVersion.id,
-      record_content_hash: updatedVersion.content_hash,
+      unscored_inbox: unscoredInbox,
+      running: activeRun?.running ?? false,
+      processed: activeRun?.processed ?? 0,
+      total: activeRun?.total ?? 0,
     });
   });
 
-  // --- R23 & R25: On-Demand 3-Engine Proposal & Study Runner ---
+  const scoreSingleCandidate = async (params: {
+    candidateId: string;
+    customTerms: readonly CustomCodebookTerm[];
+    taxonomy: TaxonomyConfig | null;
+    primaryProvider: ResolvedAiProviderCredentials | null;
+    decisionProvider: ResolvedAiProviderCredentials | null;
+    forceSingle: boolean;
+    editedPrompt?: string | undefined;
+    budgetPausedRef: { paused: boolean };
+  }): Promise<
+    | { status: 'skipped_phi' }
+    | { status: 'skipped_already_scored' }
+    | { status: 'skipped_other' }
+    | {
+        status: 'scored';
+        result: {
+          record_id: string;
+          workspace: string;
+          disposition: 'keep' | 'archive' | 'bin' | 'unsubscribe';
+          confidence: number;
+          used_external: boolean;
+          winning_engine: WinningEngine;
+        };
+      }
+  > => {
+    const rec = await deps.records!.getRecord(params.candidateId);
+    if (rec.kind !== 'mail' || rec.current.trashed) {
+      return { status: 'skipped_other' };
+    }
+    if (isPhiOrProtectedRecord(rec)) {
+      return { status: 'skipped_phi' };
+    }
+    // R3-11: Always skip mail where ai_suggestion.used_external === true unless single-mail force: true.
+    if (!params.forceSingle && isAlreadyScoredExternally(rec.current.fields)) {
+      return { status: 'skipped_already_scored' };
+    }
+
+    const mail = getMailFields(rec);
+    const matchedProfile: MatchedRecipientProfile | null = matchRecipientProfile(
+      params.taxonomy?.recipient_profiles,
+      { deliveredTo: mail.deliveredTo, to: mail.to, cc: mail.cc },
+    );
+
+    const local = classifyRecordLocally(rec);
+    const shadowMode = deps.shadowMode === true;
+
+    // Tier 1: Plain Code rules
+    let rulesMatched = false;
+    let rulesWorkspace = matchedProfile?.default_workspace ?? local.workspace;
+    let rulesDisposition: 'keep' | 'archive' | 'bin' = local.disposition;
+    if (deps.rules) {
+      try {
+        const evalRes = await deps.rules.evaluateMail({
+          mail_id: rec.id,
+          sender: mail.sender,
+          subject: mail.title,
+          ...(mail.to && typeof mail.to === 'string' ? { recipient: mail.to } : {}),
+        });
+        if (evalRes.choice.tags.length > 0 || evalRes.choice.action !== null) {
+          rulesMatched = true;
+          if (evalRes.choice.tags.length > 0) rulesWorkspace = evalRes.choice.tags[0]!;
+          if (evalRes.choice.action === 'archive' || evalRes.choice.action === 'keep') {
+            rulesDisposition = evalRes.choice.action;
+          } else if (evalRes.choice.action === 'trash') {
+            rulesDisposition = 'bin';
+          }
+        }
+      } catch {
+        // Ignore rule eval error and continue down tiers
+      }
+    }
+
+    // Tier 2: Structural-only Local ML
+    const features = extractStructuralFeatures({
+      sender: mail.sender,
+      subject: mail.title,
+      hasPdf: mail.hasPdf,
+      dept: mail.dept,
+      phi: false,
+      ...(matchedProfile ? { recipientProfileId: matchedProfile.profile.id } : {}),
+    });
+    const mlPrediction = classifier.predict(features);
+    const mlHighConfidence = mlPrediction !== null && mlPrediction.confidence >= ML_SHORT_CIRCUIT_THRESHOLD;
+
+    // Determine if we short-circuit before Tier 3/4 (never short-circuit on forceSingle or shadowMode).
+    let winningEngine: WinningEngine = 'plain_code';
+    let shouldCallDecision = false;
+    let shouldCallMainAi = false;
+
+    if (params.forceSingle || shadowMode) {
+      shouldCallDecision = Boolean(params.decisionProvider);
+      shouldCallMainAi = Boolean(params.primaryProvider);
+    } else if (rulesMatched) {
+      winningEngine = 'plain_code';
+    } else if (mlHighConfidence) {
+      winningEngine = 'local_ml';
+    } else {
+      shouldCallDecision = Boolean(params.decisionProvider);
+      shouldCallMainAi = Boolean(params.primaryProvider);
+    }
+
+    const codebook = new LiveCodebook({
+      customTerms: params.customTerms,
+      recipientProfile: matchedProfile,
+    });
+    try {
+      const redactedTitle = codebook.encode(mail.title);
+      const redactedSender = codebook.encode(mail.sender);
+      const redactedBody = codebook.encode(mail.body);
+
+      const taxonomyHint = params.taxonomy
+        ? {
+            workspaces: params.taxonomy.workspaces.filter((w) => !w.archived).map((w) => w.name),
+            tags: params.taxonomy.tags.filter((t) => !t.archived).map((t) => t.name),
+            nb_labels: params.taxonomy.nb_labels.filter((l) => !l.archived).map((l) => l.name),
+            email_labels: DEFAULT_ALLOWED_EMAIL_LABELS,
+          }
+        : undefined;
+
+      const defaultPrompt = buildUntrustedEmailPrompt({
+        redactedTitle,
+        redactedSender,
+        redactedBody,
+        recipientContextLine: codebook.getRecipientContextLine(),
+        ...(taxonomyHint ? { taxonomyHint } : {}),
+      });
+
+      const finalRedactedPrompt = params.editedPrompt !== undefined
+        ? verifyEditedPromptOrThrow(codebook, params.editedPrompt, mail.sender)
+        : defaultPrompt;
+
+      const checkBudget = async (prov: ResolvedAiProviderCredentials, engine: 'decision_model' | 'generative'): Promise<boolean> => {
+        if (!deps.budgets) return true;
+        if (params.budgetPausedRef.paused) return false;
+        const costUsd = isLocalProviderUrl(prov.base_url) ? 0 : CLOUD_CALL_ESTIMATE_USD;
+        const res = await deps.budgets.trySpend({
+          budget: 'ordinary',
+          costUsd,
+          mailId: rec.id,
+          model: prov.model,
+          engine,
+          queueOnPause: false,
+        });
+        if (!res.allowed) {
+          params.budgetPausedRef.paused = true;
+          return false;
+        }
+        return true;
+      };
+
+      // Tier 3: Optional Decision Model
+      let decisionParsed: StructuredProposalOutput | null = null;
+      let decisionAiRes: Awaited<ReturnType<typeof callOpenAiCompatibleChat>> | null = null;
+      if (shouldCallDecision && params.decisionProvider) {
+        const allowed = await checkBudget(params.decisionProvider, 'decision_model');
+        if (allowed) {
+          decisionAiRes = await callOpenAiCompatibleChat({
+            provider: params.decisionProvider,
+            systemPrompt: TRIAGE_SYSTEM_PROMPT,
+            redactedUserPrompt: finalRedactedPrompt,
+            fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
+            responseFormatJson: true,
+            ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+            ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+          });
+          if (decisionAiRes.used_external) {
+            try {
+              const p = StructuredProposalOutputSchema.safeParse(
+                JSON.parse(stripThinkAndFences(decisionAiRes.text)),
+              );
+              if (p.success) {
+                decisionParsed = params.taxonomy
+                  ? clampProposalToTaxonomy(p.data, params.taxonomy, DEFAULT_ALLOWED_EMAIL_LABELS)
+                  : p.data;
+              }
+            } catch {
+              // Ignore unparseable decision model response and fall through to Main AI
+            }
+          }
+          if (
+            decisionParsed
+            && decisionParsed.confidence >= DM_SHORT_CIRCUIT_THRESHOLD
+            && !params.forceSingle
+            && !shadowMode
+          ) {
+            winningEngine = 'decision_model';
+            shouldCallMainAi = false;
+          }
+        }
+      }
+
+      // Tier 4: Main Generative LLM
+      let mainParsed: StructuredProposalOutput | null = null;
+      let mainAiRes: Awaited<ReturnType<typeof callOpenAiCompatibleChat>> | null = null;
+      if (shouldCallMainAi && params.primaryProvider) {
+        const allowed = await checkBudget(params.primaryProvider, 'generative');
+        if (allowed) {
+          mainAiRes = await callOpenAiCompatibleChat({
+            provider: params.primaryProvider,
+            systemPrompt: TRIAGE_SYSTEM_PROMPT,
+            redactedUserPrompt: finalRedactedPrompt,
+            fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
+            responseFormatJson: true,
+            ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+            ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+          });
+          if (mainAiRes.used_external) {
+            winningEngine = 'generative_llm';
+            try {
+              const p = StructuredProposalOutputSchema.safeParse(
+                JSON.parse(stripThinkAndFences(mainAiRes.text)),
+              );
+              if (p.success) {
+                mainParsed = params.taxonomy
+                  ? clampProposalToTaxonomy(p.data, params.taxonomy, DEFAULT_ALLOWED_EMAIL_LABELS)
+                  : p.data;
+              }
+            } catch {
+              // Plain text response handled gracefully below
+            }
+          }
+        }
+      }
+
+      const activeStructured = winningEngine === 'decision_model' ? decisionParsed : (mainParsed ?? decisionParsed);
+      const activeAiRes = winningEngine === 'decision_model' ? decisionAiRes : (mainAiRes ?? decisionAiRes);
+
+      // Build Channel A decoded fields
+      let decodeMismatch = false;
+      const decodeField = (val: string | null | undefined): string => {
+        if (!val) return '';
+        const dec = codebook.decodeOwnerText(val);
+        if (dec.hasUnknownTokens) decodeMismatch = true;
+        return dec.text;
+      };
+
+      const finalWorkspace =
+        activeStructured?.workspaces[0]
+        ?? (winningEngine === 'local_ml' && mlPrediction?.choice.tags[0] ? mlPrediction.choice.tags[0] : undefined)
+        ?? (rulesMatched ? rulesWorkspace : undefined)
+        ?? matchedProfile?.default_workspace
+        ?? local.workspace;
+
+      const finalDisposition: 'keep' | 'archive' | 'bin' | 'unsubscribe' =
+        activeStructured?.disposition
+        ?? (winningEngine === 'local_ml' && mlPrediction?.choice.action
+          ? (mlPrediction.choice.action === 'trash' ? 'bin' : mlPrediction.choice.action === 'reply' ? 'keep' : mlPrediction.choice.action)
+          : undefined)
+        ?? (rulesMatched ? rulesDisposition : local.disposition);
+
+      const finalConfidence =
+        activeStructured?.confidence
+        ?? (winningEngine === 'local_ml' && mlPrediction ? Number(mlPrediction.confidence.toFixed(2)) : undefined)
+        ?? (activeAiRes?.used_external ? Math.min(0.95, Number((local.confidence + 0.04).toFixed(2))) : local.confidence);
+
+      const planSentence = activeStructured
+        ? decodeField(activeStructured.plan_sentence)
+        : decodeField(activeAiRes?.text || `${local.rationale} Suggested workspace: ${finalWorkspace} (${finalDisposition}).`);
+      const summary = activeStructured ? decodeField(activeStructured.summary) : '';
+      const replyDraft = activeStructured?.reply_draft ? decodeField(activeStructured.reply_draft) : null;
+
+      const nbLabels = [...(activeStructured?.nb_labels ?? [])];
+      if (matchedProfile && !nbLabels.some((l) => l.toLowerCase() === matchedProfile.nb_label.toLowerCase())) {
+        nbLabels.push(matchedProfile.nb_label);
+      }
+
+      const mlConfidence = mlPrediction
+        ? Number(mlPrediction.confidence.toFixed(2))
+        : Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
+      const ruleConfidence = rulesMatched ? 0.95 : local.confidence;
+
+      await deps.records!.editRecord(
+        rec.id,
+        rec.current.id,
+        rec.current.content_hash,
+        {
+          set: {
+            ai_suggestion: JSON.stringify({
+              workspaces: activeStructured?.workspaces.length ? activeStructured.workspaces : [finalWorkspace],
+              tags: activeStructured?.tags ?? local.tags,
+              nb_labels: nbLabels,
+              email_labels: activeStructured?.email_labels ?? [],
+              proposed_new_taxonomy: activeStructured?.proposed_new_taxonomy ?? { tags: [], nb_labels: [] },
+              disposition: finalDisposition,
+              retention: activeStructured?.retention ?? 'summary',
+              priority: activeStructured?.priority ?? 'medium',
+              unsubscribe_recommended: activeStructured?.unsubscribe_recommended ?? false,
+              needs_reply: activeStructured?.needs_reply ?? false,
+              reply_send_mode: activeStructured?.reply_send_mode ?? 'leave_it',
+              reply_draft: replyDraft,
+              ...(activeStructured?.snooze_suggestion ? { snooze_suggestion: activeStructured.snooze_suggestion } : {}),
+              ...(activeStructured?.calendar_suggestion ? { calendar_suggestion: activeStructured.calendar_suggestion } : {}),
+              plan_sentence: planSentence,
+              summary,
+              rationale: planSentence,
+              confidence: finalConfidence,
+              winning_engine: winningEngine,
+              decode_mismatch: decodeMismatch,
+              redactedPrompt: activeAiRes?.redacted_prompt ?? finalRedactedPrompt,
+              rawResponse: activeAiRes?.raw_response ?? JSON.stringify({ mode: winningEngine }),
+              provider: activeAiRes?.provider ?? 'Local deterministic fallback',
+              model: activeAiRes?.model ?? 'local/deterministic',
+              used_external: activeAiRes?.used_external ?? false,
+            }),
+            ml_suggestion: JSON.stringify({
+              workspaces: mlPrediction?.choice.tags.length ? mlPrediction.choice.tags : [local.workspace],
+              tags: local.tags,
+              disposition: mlPrediction?.choice.action === 'trash'
+                ? 'bin'
+                : (mlPrediction?.choice.action === 'archive' || mlPrediction?.choice.action === 'keep'
+                  ? mlPrediction.choice.action
+                  : local.disposition),
+              rationale: `Local ML (<5ms): ${local.rationale}`,
+              confidence: mlConfidence,
+            }),
+            rule_suggestion: JSON.stringify({
+              workspaces: [rulesWorkspace],
+              tags: local.tags,
+              disposition: rulesDisposition,
+              rationale: `Plain Code rules: ${local.rationale}`,
+              confidence: ruleConfidence,
+            }),
+          },
+        },
+        `run-now-proposals-${rec.id}-${randomUUID()}`,
+      );
+
+      return {
+        status: 'scored',
+        result: {
+          record_id: rec.id,
+          workspace: finalWorkspace,
+          disposition: finalDisposition,
+          confidence: finalConfidence,
+          used_external: activeAiRes?.used_external ?? false,
+          winning_engine: winningEngine,
+        },
+      };
+    } finally {
+      codebook.wipe();
+    }
+  };
 
   api.post('/proposals/run-now', async (c) => {
     if (!deps.records) {
@@ -424,6 +1523,9 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       ? Math.trunc(body.limit)
       : 10;
     const limit = Math.max(1, Math.min(25, rawLimit));
+    const force = body.force === true;
+    const isAsync = body.async === true;
+    const editedPrompt = parseOptionalEditedPrompt(body);
 
     const candidateIds: string[] = [];
     const seenIds = new Set<string>();
@@ -435,14 +1537,13 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       candidateIds.push(trimmed);
     };
 
-    if (Array.isArray(body.record_ids) && body.record_ids.length > 0) {
-      for (const x of body.record_ids) {
+    const explicitIds = Array.isArray(body.record_ids) && body.record_ids.length > 0;
+    if (explicitIds) {
+      for (const x of body.record_ids as unknown[]) {
         if (candidateIds.length >= limit) break;
         if (typeof x === 'string') pushCandidateId(x);
       }
     } else {
-      const force = body.force === true;
-      // Score newest-first (matching Inbox page 1 order) using queryRecordsSlim when available.
       const slimCapable = deps.records as {
         queryRecordsSlim?: (q: {
           kinds?: string[];
@@ -452,13 +1553,13 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         }) => Promise<{ items: Array<{ id: string; trashed: boolean; fields: Record<string, unknown> }>; next_cursor: string | null }>;
       };
       const isProtectedFields = (fields: Record<string, unknown>, sensitivity?: string) => {
-        const s = typeof sensitivity === 'string' ? sensitivity.trim().toLowerCase() : ''
-        const fs = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''
+        const s = typeof sensitivity === 'string' ? sensitivity.trim().toLowerCase() : '';
+        const fs = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : '';
         return s === 'phi' || s === 'vault' || fs === 'phi' || fs === 'vault'
           || fields.patient_classified === true
           || fields.telemetry_excluded === true
           || fields.held === true
-          || (typeof fields.held === 'string' && fields.held.trim().length > 0)
+          || (typeof fields.held === 'string' && fields.held.trim().length > 0);
       };
       if (typeof slimCapable.queryRecordsSlim === 'function') {
         let cursor: string | null = null;
@@ -478,7 +1579,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }
             const disp = item.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-            if (!force && item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion) {
+            if (!force && (isAlreadyScoredExternally(item.fields) || (item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion))) {
               continue;
             }
             pushCandidateId(item.id);
@@ -503,8 +1604,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }
             const disp = r.current.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-            // Qodo #15: Skip mail already scored across all 3 engines unless force=true so repeated runs progress through Inbox.
-            if (!force && r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion) {
+            if (!force && (isAlreadyScoredExternally(r.current.fields) || (r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion))) {
               continue;
             }
             pushCandidateId(r.id);
@@ -515,112 +1615,121 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       }
     }
 
+    const forceSingle = force && explicitIds && candidateIds.length === 1;
+    if (editedPrompt !== undefined && !forceSingle) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'edited_prompt is only supported for single-record force: true proposal runs',
+      );
+    }
+
     const customTerms = codebookStore ? await codebookStore.list() : [];
+    const taxonomy = await loadTaxonomy();
     const primaryProvider = deps.settingsConfig
       ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
       : null;
+    const decisionProvider = deps.settingsConfig
+      ? await deps.settingsConfig.resolveActiveProviderCredentials('decision')
+      : null;
 
+    if (isAsync) {
+      const existingRun = batchRunsByTenant.get(tenantId);
+      if (existingRun?.running) {
+        return c.json(
+          {
+            code: 'batch_already_running',
+            message: 'A proposal batch is already running for this workspace.',
+          },
+          409,
+        );
+      }
+
+      const jobId = randomUUID();
+      const state: BatchRunState = {
+        jobId,
+        running: true,
+        processed: 0,
+        total: candidateIds.length,
+      };
+      batchRunsByTenant.set(tenantId, state);
+
+      void (async () => {
+        const budgetPausedRef = { paused: false };
+        try {
+          for (const candidateId of candidateIds) {
+            try {
+              const out = await scoreSingleCandidate({
+                candidateId,
+                customTerms,
+                taxonomy,
+                primaryProvider,
+                decisionProvider,
+                forceSingle: false,
+                budgetPausedRef,
+              });
+              if (out.status === 'scored') {
+                state.processed += 1;
+                deps.onRecordChanged?.(candidateId);
+                deps.onProposalsProgress?.();
+              }
+            } catch {
+              // Isolate per-record errors in async batch
+            }
+          }
+        } finally {
+          state.running = false;
+          deps.onProposalsProgress?.();
+        }
+      })();
+
+      return c.json(
+        {
+          job_id: jobId,
+          queued: candidateIds.length,
+          status: 'running',
+        },
+        202,
+      );
+    }
+
+    // Synchronous mode (backward-compatible default)
     let processed = 0;
     const failedIds: string[] = [];
     const results: Array<{
       record_id: string;
       workspace: string;
-      disposition: 'keep' | 'archive' | 'bin';
+      disposition: 'keep' | 'archive' | 'bin' | 'unsubscribe';
       confidence: number;
       used_external: boolean;
+      winning_engine: WinningEngine;
     }> = [];
+    const budgetPausedRef = { paused: false };
 
     for (const candidateId of candidateIds) {
-      // CR #5066709917: Fetch the latest record once right before preparing/transmitting so any concurrent
-      // Patient/Classified toggle aborts external AI transmission immediately.
-      let rec: RecordView;
       try {
-        rec = await deps.records.getRecord(candidateId);
-      } catch {
-        continue;
-      }
-      if (rec.kind !== 'mail' || rec.current.trashed) {
-        continue;
-      }
-      // R25 Layer 2: Hard local-only block — never transmit PHI to external AI, exclude from Study/telemetry.
-      if (isPhiOrProtectedRecord(rec)) {
-        skippedPhi += 1;
-        continue;
-      }
-
-      // Engine 1 & 2 (<5ms local structural classifier for Rules + Local ML)
-      const local = classifyRecordLocally(rec);
-
-      // Engine 3 (Active Generative LLM with Layer 1 Codebook redaction)
-      const ctx = buildRedactedMailContext(rec, customTerms);
-      const redactedUserPrompt = [
-        `Subject: ${ctx.redactedTitle}`,
-        `From: ${ctx.redactedSender}`,
-        `Body: ${ctx.redactedBody}`,
-      ].join('\n');
-
-      try {
-        const aiRes = await callOpenAiCompatibleChat({
-          provider: primaryProvider,
-          systemPrompt: 'Propose a 1-sentence triage plan (workspace, tags, keep/archive/bin) for this redacted email.',
-          redactedUserPrompt,
-          fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
-          ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
-          ...(deps.dnsLookup ? { dnsLookup: deps.dnsLookup } : {}),
+        const out = await scoreSingleCandidate({
+          candidateId,
+          customTerms,
+          taxonomy,
+          primaryProvider,
+          decisionProvider,
+          forceSingle,
+          ...(editedPrompt !== undefined ? { editedPrompt } : {}),
+          budgetPausedRef,
         });
-
-        const aiConfidence = aiRes.used_external ? Math.min(0.95, Number((local.confidence + 0.04).toFixed(2))) : local.confidence;
-        const mlConfidence = Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
-        const ruleConfidence = local.confidence;
-
-        await deps.records.editRecord(
-          rec.id,
-          rec.current.id,
-          rec.current.content_hash,
-          {
-            set: {
-              ai_suggestion: JSON.stringify({
-                workspaces: [local.workspace],
-                tags: local.tags,
-                disposition: local.disposition,
-                rationale: aiRes.text,
-                confidence: aiConfidence,
-                redactedPrompt: aiRes.redacted_prompt,
-                rawResponse: aiRes.raw_response,
-                provider: aiRes.provider,
-                model: aiRes.model,
-                used_external: aiRes.used_external,
-              }),
-              ml_suggestion: JSON.stringify({
-                workspaces: [local.workspace],
-                tags: local.tags,
-                disposition: local.disposition,
-                rationale: `Local ML (<5ms): ${local.rationale}`,
-                confidence: mlConfidence,
-              }),
-              rule_suggestion: JSON.stringify({
-                workspaces: [local.workspace],
-                tags: local.tags,
-                disposition: local.disposition,
-                rationale: `Plain Code rules: ${local.rationale}`,
-                confidence: ruleConfidence,
-              }),
-            },
-          },
-          `run-now-proposals-${rec.id}-${randomUUID()}`,
-        );
-
-        processed += 1;
-        results.push({
-          record_id: rec.id,
-          workspace: local.workspace,
-          disposition: local.disposition,
-          confidence: aiConfidence,
-          used_external: aiRes.used_external,
-        });
-      } catch {
-        // Major #6 & Qodo #7: Isolate per-record provider/edit errors so remaining batch items still commit.
-        failedIds.push(rec.id);
+        if (out.status === 'skipped_phi') {
+          skippedPhi += 1;
+        } else if (out.status === 'scored') {
+          processed += 1;
+          results.push(out.result);
+        }
+      } catch (err) {
+        // Propagate strict 422 leak_blocked directly to caller on single-record edited_prompt
+        if (err instanceof LeakBlockedError) {
+          return c.json({ code: err.code, message: err.message }, 422);
+        }
+        failedIds.push(candidateId);
       }
     }
 

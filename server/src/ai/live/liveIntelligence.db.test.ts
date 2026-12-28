@@ -134,16 +134,17 @@ describe('PR 4 (R22–R26) real Postgres 17 HTTP integration', () => {
     }));
     expect(addTerm.status).toBe(201);
 
-    // 2. DB-level PHI record is hard-blocked (403) on /ai/revise, /ai/resummarize, /ai/redraft
+    // 2. DB-level PHI record fails closed (503 presidio_unavailable) when Presidio is unconfigured
     const phiRev = await app.fetch(postJson('/api/v1/ai/revise', { record_id: phiId, instruction: 'Mark urgent' }));
-    expect(phiRev.status).toBe(403);
-    expect(((await phiRev.json()) as { code: string }).code).toBe('phi_local_only');
+    expect(phiRev.status).toBe(503);
+    expect(((await phiRev.json()) as { code: string }).code).toBe('presidio_unavailable');
 
     // 3. Normal mail succeeds on /ai/revise, /ai/resummarize, /ai/redraft with registered ai_suggestion facet
     const revRes = await app.fetch(postJson('/api/v1/ai/revise', { record_id: normalId, instruction: 'Mark urgent' }));
     expect(revRes.status).toBe(200);
     const revBody = (await revRes.json()) as { redacted_prompt: string; record_version_id: string };
-    expect(revBody.redacted_prompt).toContain('[CUSTOM-01]');
+    expect(revBody.redacted_prompt).toMatch(/\[NB_C_[0-9A-F]{4}\]/);
+    expect(revBody.redacted_prompt).not.toContain('Project Helios');
     expect(revBody.redacted_prompt).not.toContain('98765');
     expect(revBody.record_version_id).toBeTruthy();
 

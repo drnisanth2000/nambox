@@ -9,6 +9,7 @@ import type { Version } from '../../../../web/src/api/contract.js';
 import { ApiError } from '../../../../web/src/api/errors.js';
 import { appendAuditEvent } from '../../db/audit.js';
 import { type Json, uuidv7 } from '../../db/canonical.js';
+import { eraseRecordHistory } from '../../db/erasure.js';
 import { contentHash, type Attachment } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
 import type { Keyring } from '../../secrets/index.js';
@@ -488,6 +489,15 @@ export async function togglePatientInDb(
       versionId,
       contentHash: hash,
     });
+
+    if (req.classified) {
+      await eraseRecordHistory(tx, tenantId, {
+        recordId: row.record_id,
+        actor: { id: tenantId, kind: 'owner' },
+        keepCurrent: true,
+        reason: 'patient_classified',
+      });
+    }
 
     const version = rowToVersion({
       id: versionId,

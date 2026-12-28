@@ -83,6 +83,16 @@ export function ApiProvider({
     return subscribeLiveEvents(
       (ev) => {
         if (ev.type === 'record.erased') return
+        if (ev.type === 'proposals.progress') {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('nambox:proposals-progress', { detail: ev }))
+          }
+          if (ev.status === 'done' || ev.status === 'completed' || ev.budget_paused) {
+            cache.markStale()
+            setWrites((n) => n + 1)
+          }
+          return
+        }
         if (ev.type === 'taxonomy.updated') {
           cache.invalidate('shell:taxonomy')
           cache.invalidate('shell:registry')

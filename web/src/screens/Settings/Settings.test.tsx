@@ -542,5 +542,77 @@ describe('Settings', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('R3-21: adds, edits, saves, and removes Recipient Profiles in Settings → Taxonomy', async () => {
+    let savedPayload: { recipient_profiles?: Array<Record<string, unknown>> } | null = null
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/settings/taxonomy' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            workspaces: [{ id: 'ws-education', name: 'Education', color: '#EDE6FB', archived: false }],
+            tags: [{ id: 'tag-invoices', name: 'Invoices', color: '#FDEFD0', archived: false }],
+            nb_labels: [{ id: 'lbl-needs-reply', name: 'Needs reply', color: '#E8F0FE', archived: false }],
+            recipient_profiles: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url === '/api/v1/settings/taxonomy' && method === 'POST') {
+        savedPayload = JSON.parse(String(init?.body ?? '{}')) as { recipient_profiles?: Array<Record<string, unknown>> }
+        return new Response(JSON.stringify(savedPayload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      await renderSettings()
+      const section = await screen.findByTestId('recipient-profiles-section')
+      fireEvent.click(within(section).getByTestId('add-recipient-profile-btn'))
+
+      fireEvent.change(within(section).getByLabelText('Profile 1 email addresses'), {
+        target: { value: 'member+school@example.test, member@example.test' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 1 display label'), {
+        target: { value: 'Alex' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 1 anonymous AI alias'), {
+        target: { value: 'MEMBER_A' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 1 generic AI role'), {
+        target: { value: 'Family student' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 1 default workspace'), {
+        target: { value: 'Education' },
+      })
+      fireEvent.change(within(section).getByLabelText('Profile 1 filing subfolder'), {
+        target: { value: 'Education/MemberA' },
+      })
+
+      fireEvent.click(screen.getByTestId('save-taxonomy-btn'))
+
+      await waitFor(() => {
+        expect(savedPayload).not.toBeNull()
+      })
+      expect(savedPayload!.recipient_profiles).toHaveLength(1)
+      expect(savedPayload!.recipient_profiles![0]).toMatchObject({
+        addresses: ['member+school@example.test', 'member@example.test'],
+        display_label: 'Alex',
+        ai_alias: 'MEMBER_A',
+        ai_role: 'Family student',
+        default_workspace: 'Education',
+        filing_subfolder: 'Education/MemberA',
+      })
+
+      // Remove profile cleanly
+      fireEvent.click(within(section).getByTestId('remove-recipient-profile-0'))
+      expect(within(section).queryByTestId('recipient-profile-row-0')).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 

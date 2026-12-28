@@ -491,6 +491,7 @@ export function createStandInV2Api(api: NamBoxApi): V2ExtendedApi {
 const LIVE_EVENT_TYPES: readonly LiveEventType[] = [
   'records.changed',
   'proposals.changed',
+  'proposals.progress',
   'actions.changed',
   'record.erased',
   'taxonomy.updated',

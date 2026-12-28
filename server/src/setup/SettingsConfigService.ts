@@ -4,6 +4,7 @@
 import { lookup as dnsLookupAll } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { ApiError } from '../../../web/src/api/errors.js';
+import { checkLeak } from '../ai/leak/leak.js';
 import type { Actor } from '../db/records.js';
 import type { VerifiedSendAsIdentity } from '../extractors/composeEmail.js';
 
@@ -28,11 +29,14 @@ export interface SavedAiProviderPublic {
   has_api_key: boolean;
   is_active: boolean;
   is_paraphraser: boolean;
+  is_decision: boolean;
 }
 
 export interface AiProvidersListPublic {
   active_id: string | null;
   paraphraser_provider_id: string | null;
+  decision_provider_id: string | null;
+  patient_local_only: boolean;
   providers: SavedAiProviderPublic[];
   max_providers: number;
 }
@@ -54,10 +58,30 @@ export interface TaxonomyItem {
   aliases?: string[];
 }
 
+export interface RecipientProfile {
+  id: string;
+  email_addresses: string[];
+  display_label: string;
+  ai_alias: string;
+  ai_role: string;
+  default_workspace?: string;
+  filing_subfolder?: string;
+  archived?: boolean;
+}
+
+export interface MatchedRecipientProfile {
+  profile: RecipientProfile;
+  nb_label: string;
+  default_workspace?: string;
+  filing_subfolder?: string;
+  ai_context_line: string;
+}
+
 export interface TaxonomyConfig {
   workspaces: TaxonomyItem[];
   tags: TaxonomyItem[];
   nb_labels: TaxonomyItem[];
+  recipient_profiles?: RecipientProfile[];
 }
 
 export interface AiProviderConfigPublic {
@@ -483,6 +507,8 @@ export class SettingsConfigService {
           JSON.stringify({
             active_id: listState.active_id,
             paraphraser_provider_id: listState.paraphraser_provider_id,
+            decision_provider_id: listState.decision_provider_id,
+            patient_local_only: listState.patient_local_only,
             providers: updatedProviders,
           }),
           this.ownerActor,
@@ -509,6 +535,8 @@ export class SettingsConfigService {
           JSON.stringify({
             active_id: restoredId,
             paraphraser_provider_id: null,
+            decision_provider_id: null,
+            patient_local_only: listState.patient_local_only,
             providers: [restoredEntry],
           }),
           this.ownerActor,
@@ -672,6 +700,8 @@ export class SettingsConfigService {
   private async readStoredProvidersState(): Promise<{
     active_id: string | null;
     paraphraser_provider_id: string | null;
+    decision_provider_id: string | null;
+    patient_local_only: boolean;
     providers: Array<{ id: string; nickname: string; preset: AiProviderPreset; base_url: string; model: string }>;
     fromLegacy: boolean;
   }> {
@@ -681,6 +711,8 @@ export class SettingsConfigService {
         const parsed = JSON.parse(raw) as {
           active_id?: unknown;
           paraphraser_provider_id?: unknown;
+          decision_provider_id?: unknown;
+          patient_local_only?: unknown;
           providers?: unknown;
         };
         const list = Array.isArray(parsed.providers)
@@ -700,7 +732,18 @@ export class SettingsConfigService {
         const paraphraserId = typeof parsed.paraphraser_provider_id === 'string' && list.some((p) => p.id === parsed.paraphraser_provider_id)
           ? parsed.paraphraser_provider_id
           : null;
-        return { active_id: activeId, paraphraser_provider_id: paraphraserId, providers: list.slice(0, MAX_AI_PROVIDERS), fromLegacy: false };
+        const decisionId = typeof parsed.decision_provider_id === 'string' && list.some((p) => p.id === parsed.decision_provider_id)
+          ? parsed.decision_provider_id
+          : null;
+        const patientLocalOnly = parsed.patient_local_only === true;
+        return {
+          active_id: activeId,
+          paraphraser_provider_id: paraphraserId,
+          decision_provider_id: decisionId,
+          patient_local_only: patientLocalOnly,
+          providers: list.slice(0, MAX_AI_PROVIDERS),
+          fromLegacy: false,
+        };
       } catch {
         // Fall through to legacy migration
       }
@@ -710,6 +753,8 @@ export class SettingsConfigService {
       return {
         active_id: 'default',
         paraphraser_provider_id: null,
+        decision_provider_id: null,
+        patient_local_only: false,
         providers: [{
           id: 'default',
           nickname: legacy.preset === 'openrouter' ? 'OpenRouter' : 'Custom OpenAI',
@@ -720,7 +765,14 @@ export class SettingsConfigService {
         fromLegacy: true,
       };
     }
-    return { active_id: null, paraphraser_provider_id: null, providers: [], fromLegacy: false };
+    return {
+      active_id: null,
+      paraphraser_provider_id: null,
+      decision_provider_id: null,
+      patient_local_only: false,
+      providers: [],
+      fromLegacy: false,
+    };
   }
 
   private async resolveProviderKey(
@@ -771,7 +823,7 @@ export class SettingsConfigService {
     }
   }
 
-  /** Lists up to 5 saved AI providers (R22 + R26 paraphraser slot) without echoing API keys. */
+  /** Lists up to 5 saved AI providers (R22 + R26 paraphraser + R3-10 decision slot + R3-09 patient_local_only) without echoing API keys. */
   async listAiProviders(): Promise<AiProvidersListPublic> {
     const state = await this.readStoredProvidersState();
     const providers: SavedAiProviderPublic[] = [];
@@ -786,14 +838,53 @@ export class SettingsConfigService {
         has_api_key: Boolean(key),
         is_active: state.active_id === p.id,
         is_paraphraser: state.paraphraser_provider_id === p.id,
+        is_decision: state.decision_provider_id === p.id,
       });
     }
     return {
       active_id: state.active_id,
       paraphraser_provider_id: state.paraphraser_provider_id,
+      decision_provider_id: state.decision_provider_id,
+      patient_local_only: state.patient_local_only,
       providers,
       max_providers: MAX_AI_PROVIDERS,
     };
+  }
+
+  /** Returns whether Patient / Classified mail is restricted to local-only templates (R3-09, D12). */
+  async getPatientLocalOnly(): Promise<boolean> {
+    const state = await this.readStoredProvidersState();
+    return state.patient_local_only;
+  }
+
+  /** Updates the Patient / Classified local-only toggle (R3-09, D12). */
+  async setPatientLocalOnly(localOnly: boolean): Promise<AiProvidersListPublic> {
+    if (typeof localOnly !== 'boolean') {
+      throw new ApiError(422, 'invalid_params', 'patient_local_only must be a boolean');
+    }
+    const state = await this.readStoredProvidersState();
+    if (state.fromLegacy) {
+      const legacyDefault = state.providers.find((p) => p.id === 'default');
+      if (legacyDefault) {
+        const defaultKey = await this.resolveProviderKey(legacyDefault, true);
+        if (defaultKey) {
+          await this.secrets.put(this.tenantId, this.providerKeyName('default'), defaultKey, this.ownerActor);
+        }
+      }
+    }
+    await this.secrets.put(
+      this.tenantId,
+      AI_PROVIDERS_LIST_SECRET_KEY,
+      JSON.stringify({
+        active_id: state.active_id,
+        paraphraser_provider_id: state.paraphraser_provider_id,
+        decision_provider_id: state.decision_provider_id,
+        patient_local_only: localOnly,
+        providers: state.providers,
+      }),
+      this.ownerActor,
+    );
+    return this.listAiProviders();
   }
 
   /** Creates or updates a saved AI provider (max 5), sealing its API key via SecretStore (R22, R26). */
@@ -862,6 +953,12 @@ export class SettingsConfigService {
     let nextParaphraserId = state.paraphraser_provider_id;
     if (body.set_paraphraser === true) nextParaphraserId = id;
     else if (body.set_paraphraser === false && nextParaphraserId === id) nextParaphraserId = null;
+    let nextDecisionId = state.decision_provider_id;
+    if (body.set_decision === true) nextDecisionId = id;
+    else if (body.set_decision === false && nextDecisionId === id) nextDecisionId = null;
+    const nextPatientLocalOnly = typeof body.patient_local_only === 'boolean'
+      ? body.patient_local_only
+      : state.patient_local_only;
 
     await this.secrets.put(
       this.tenantId,
@@ -869,6 +966,8 @@ export class SettingsConfigService {
       JSON.stringify({
         active_id: nextActiveId,
         paraphraser_provider_id: nextParaphraserId,
+        decision_provider_id: nextDecisionId,
+        patient_local_only: nextPatientLocalOnly,
         providers: nextProviders,
       }),
       this.ownerActor,
@@ -899,8 +998,11 @@ export class SettingsConfigService {
     return this.listAiProviders();
   }
 
-  /** Sets the active primary or optional paraphraser provider (R22, R26). */
-  async activateAiProvider(id: string, role: 'primary' | 'paraphraser' = 'primary'): Promise<AiProvidersListPublic> {
+  /** Sets the active primary, optional paraphraser, or optional decision provider (R22, R26, R3-10). */
+  async activateAiProvider(
+    id: string,
+    role: 'primary' | 'paraphraser' | 'decision' = 'primary',
+  ): Promise<AiProvidersListPublic> {
     const state = await this.readStoredProvidersState();
     const target = state.providers.find((p) => p.id === id);
     if (!target) {
@@ -910,6 +1012,9 @@ export class SettingsConfigService {
     const nextParaphraserId = role === 'paraphraser'
       ? (state.paraphraser_provider_id === id ? null : id)
       : state.paraphraser_provider_id;
+    const nextDecisionId = role === 'decision'
+      ? (state.decision_provider_id === id ? null : id)
+      : state.decision_provider_id;
 
     const targetKey = role === 'primary' ? await this.resolveProviderKey(target, state.fromLegacy) : null;
 
@@ -931,6 +1036,8 @@ export class SettingsConfigService {
       JSON.stringify({
         active_id: nextActiveId,
         paraphraser_provider_id: nextParaphraserId,
+        decision_provider_id: nextDecisionId,
+        patient_local_only: state.patient_local_only,
         providers: state.providers,
       }),
       this.ownerActor,
@@ -956,6 +1063,7 @@ export class SettingsConfigService {
     const nextProviders = state.providers.filter((p) => p.id !== id);
     const nextActiveId = state.active_id === id ? (nextProviders[0]?.id ?? null) : state.active_id;
     const nextParaphraserId = state.paraphraser_provider_id === id ? null : state.paraphraser_provider_id;
+    const nextDecisionId = state.decision_provider_id === id ? null : state.decision_provider_id;
 
     const nextActive = nextActiveId ? (nextProviders.find((p) => p.id === nextActiveId) ?? null) : null;
     const nextActiveKey = state.active_id === id && nextActive
@@ -969,6 +1077,8 @@ export class SettingsConfigService {
       JSON.stringify({
         active_id: nextActiveId,
         paraphraser_provider_id: nextParaphraserId,
+        decision_provider_id: nextDecisionId,
+        patient_local_only: state.patient_local_only,
         providers: nextProviders,
       }),
       this.ownerActor,
@@ -993,14 +1103,16 @@ export class SettingsConfigService {
     return this.probeModelsEndpoint(target.base_url, target.preset, savedKey);
   }
 
-  /** Internal server-only helper to resolve credentials for the active primary or optional paraphraser provider. */
+  /** Internal server-only helper to resolve credentials for primary, paraphraser, or decision provider. */
   async resolveActiveProviderCredentials(
-    role: 'primary' | 'paraphraser' = 'primary',
+    role: 'primary' | 'paraphraser' | 'decision' = 'primary',
   ): Promise<ResolvedAiProviderCredentials | null> {
     const state = await this.readStoredProvidersState();
-    const targetId = role === 'paraphraser'
-      ? (state.paraphraser_provider_id ?? state.active_id)
-      : state.active_id;
+    const targetId = role === 'decision'
+      ? state.decision_provider_id
+      : role === 'paraphraser'
+        ? (state.paraphraser_provider_id ?? state.active_id)
+        : state.active_id;
     if (!targetId) return null;
     const target = state.providers.find((p) => p.id === targetId);
     if (!target) return null;
@@ -1089,11 +1201,232 @@ function validateTaxonomyList(raw: unknown, fieldName: string): TaxonomyItem[] {
   return out;
 }
 
+const RECIPIENT_ALIAS_RE = /^[A-Z0-9_]{2,24}$/;
+const MAX_RECIPIENT_PROFILES = 30;
+const MAX_PROFILE_EMAILS = 10;
+
+export function validateRecipientProfiles(raw: unknown): RecipientProfile[] {
+  if (!Array.isArray(raw)) {
+    throw new ApiError(422, 'invalid_params', 'recipient_profiles must be an array');
+  }
+  if (raw.length > MAX_RECIPIENT_PROFILES) {
+    throw new ApiError(422, 'invalid_params', `At most ${MAX_RECIPIENT_PROFILES} recipient profiles are allowed`);
+  }
+  const out: RecipientProfile[] = [];
+  const seenIds = new Set<string>();
+  const seenAliases = new Set<string>();
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ApiError(422, 'invalid_params', 'Each recipient profile must be an object');
+    }
+    const obj = entry as Record<string, unknown>;
+    const display_label = typeof obj.display_label === 'string' ? obj.display_label.trim() : '';
+    if (!display_label || display_label.length > 60 || CONTROL_RE.test(display_label)) {
+      throw new ApiError(422, 'invalid_params', 'Each recipient profile requires a display_label (1-60 chars)');
+    }
+    const ai_alias = typeof obj.ai_alias === 'string' ? obj.ai_alias.trim() : '';
+    if (!RECIPIENT_ALIAS_RE.test(ai_alias)) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'Recipient profile ai_alias must match ^[A-Z0-9_]{2,24}$',
+      );
+    }
+    const ai_role = typeof obj.ai_role === 'string' ? obj.ai_role.trim() : '';
+    if (!ai_role || ai_role.length > 60 || CONTROL_RE.test(ai_role)) {
+      throw new ApiError(422, 'invalid_params', 'Recipient profile ai_role must be 1-60 printable characters');
+    }
+    if (!Array.isArray(obj.email_addresses) || obj.email_addresses.length === 0) {
+      throw new ApiError(422, 'invalid_params', 'Each recipient profile requires at least one email address');
+    }
+    if (obj.email_addresses.length > MAX_PROFILE_EMAILS) {
+      throw new ApiError(422, 'invalid_params', `At most ${MAX_PROFILE_EMAILS} email addresses per recipient profile`);
+    }
+    const emailSet = new Set<string>();
+    const email_addresses: string[] = [];
+    for (const rawEmail of obj.email_addresses) {
+      const e = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+      if (!e || e.length > 254 || CONTROL_RE.test(e) || !EMAIL_RE.test(e)) {
+        throw new ApiError(422, 'invalid_params', `Invalid recipient profile email address: "${e || '(empty)'}"`);
+      }
+      if (!emailSet.has(e)) {
+        emailSet.add(e);
+        email_addresses.push(e);
+      }
+    }
+
+    // Strict C3 leak check on ai_alias and ai_role so no real PII/email/phone/ID enters AI context.
+    const leak = checkLeak(
+      { ai_alias, ai_role },
+      { names: [], addresses: email_addresses, strict: true },
+    );
+    if (!leak.ok) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'Recipient profile ai_alias and ai_role must not contain sensitive PII, emails, phones, or identifiers',
+      );
+    }
+
+    if (seenAliases.has(ai_alias)) {
+      throw new ApiError(422, 'invalid_params', `Duplicate recipient profile ai_alias: "${ai_alias}"`);
+    }
+    seenAliases.add(ai_alias);
+
+    const rawId = typeof obj.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(obj.id.trim())
+      ? obj.id.trim()
+      : `rcpt-${ai_alias.toLowerCase()}`;
+    let finalId = rawId.slice(0, 64);
+    let suffix = 2;
+    while (seenIds.has(finalId.toLowerCase())) {
+      const tail = `-${suffix++}`;
+      finalId = `${rawId.slice(0, 64 - tail.length)}${tail}`;
+    }
+    seenIds.add(finalId.toLowerCase());
+
+    const default_workspace = typeof obj.default_workspace === 'string' && obj.default_workspace.trim()
+      ? obj.default_workspace.trim().slice(0, 60)
+      : undefined;
+    const filing_subfolder = typeof obj.filing_subfolder === 'string' && obj.filing_subfolder.trim()
+      ? obj.filing_subfolder.trim().slice(0, 80)
+      : undefined;
+    const archived = obj.archived === true;
+
+    out.push({
+      id: finalId,
+      email_addresses,
+      display_label,
+      ai_alias,
+      ai_role,
+      ...(default_workspace !== undefined ? { default_workspace } : {}),
+      ...(filing_subfolder !== undefined ? { filing_subfolder } : {}),
+      ...(archived ? { archived: true } : {}),
+    });
+  }
+  return out;
+}
+
+function extractAddressesFromHeader(raw: string | readonly string[] | null | undefined): string[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw) ? raw : [raw];
+  const out: string[] = [];
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    for (const part of item.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const angle = /<([^<>]+)>/.exec(trimmed);
+      const addr = (angle ? angle[1] ?? '' : trimmed).trim().toLowerCase();
+      if (addr && EMAIL_RE.test(addr)) {
+        out.push(addr);
+      }
+    }
+  }
+  return out;
+}
+
+function stripPlusTag(email: string): string {
+  const at = email.indexOf('@');
+  if (at <= 0) return email;
+  const local = email.slice(0, at);
+  const domain = email.slice(at + 1);
+  const plus = local.indexOf('+');
+  return plus >= 0 ? `${local.slice(0, plus)}@${domain}` : email;
+}
+
+/**
+ * Matches mail headers (`Delivered-To`, `To`, `Cc`, including `+alias` addresses) against active
+ * Recipient Profiles and returns anonymous AI context + NB label metadata (R3-21, D18).
+ */
+export function matchRecipientProfile(
+  profiles: readonly RecipientProfile[] | undefined,
+  headers: {
+    deliveredTo?: string | null;
+    to?: string | readonly string[] | null;
+    cc?: string | readonly string[] | null;
+  },
+): MatchedRecipientProfile | null {
+  if (!profiles || profiles.length === 0) return null;
+  const activeProfiles = profiles.filter((p) => p.archived !== true);
+  if (activeProfiles.length === 0) return null;
+
+  const candidates = [
+    ...extractAddressesFromHeader(headers.deliveredTo),
+    ...extractAddressesFromHeader(headers.to),
+    ...extractAddressesFromHeader(headers.cc),
+  ];
+  if (candidates.length === 0) return null;
+
+  // Priority 1: exact email match
+  for (const candidate of candidates) {
+    for (const profile of activeProfiles) {
+      if (profile.email_addresses.some((e) => e.toLowerCase() === candidate)) {
+        return {
+          profile,
+          nb_label: profile.display_label,
+          ...(profile.default_workspace ? { default_workspace: profile.default_workspace } : {}),
+          ...(profile.filing_subfolder ? { filing_subfolder: profile.filing_subfolder } : {}),
+          ai_context_line: `For: [${profile.ai_alias}] (Role: ${profile.ai_role})`,
+        };
+      }
+    }
+  }
+
+  // Priority 2: +alias base address match (user+tag@domain matches user@domain)
+  for (const candidate of candidates) {
+    const baseCandidate = stripPlusTag(candidate);
+    for (const profile of activeProfiles) {
+      if (profile.email_addresses.some((e) => stripPlusTag(e.toLowerCase()) === baseCandidate)) {
+        return {
+          profile,
+          nb_label: profile.display_label,
+          ...(profile.default_workspace ? { default_workspace: profile.default_workspace } : {}),
+          ...(profile.filing_subfolder ? { filing_subfolder: profile.filing_subfolder } : {}),
+          ai_context_line: `For: [${profile.ai_alias}] (Role: ${profile.ai_role})`,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
 export function validateTaxonomyConfig(raw: unknown): TaxonomyConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ApiError(422, 'invalid_params', 'Taxonomy configuration must be an object');
   }
   const obj = raw as Record<string, unknown>;
+  const nb_labels = obj.nb_labels === undefined
+    ? DEFAULT_TAXONOMY.nb_labels.map((l) => ({ ...l }))
+    : validateTaxonomyList(obj.nb_labels, 'nb_labels');
+  const recipient_profiles = obj.recipient_profiles === undefined
+    ? undefined
+    : validateRecipientProfiles(obj.recipient_profiles);
+  if (recipient_profiles) {
+    const existingLabelNames = new Set(nb_labels.map((l) => l.name.toLowerCase()));
+    const existingLabelIds = new Set(nb_labels.map((l) => l.id.toLowerCase()));
+    for (const profile of recipient_profiles) {
+      if (profile.archived) continue;
+      if (existingLabelNames.has(profile.display_label.toLowerCase())) continue;
+      existingLabelNames.add(profile.display_label.toLowerCase());
+      const baseId = `lbl-rcpt-${profile.ai_alias.toLowerCase()}`.slice(0, 64);
+      let finalId = baseId;
+      let suffix = 2;
+      while (existingLabelIds.has(finalId.toLowerCase())) {
+        const tail = `-${suffix++}`;
+        finalId = `${baseId.slice(0, 64 - tail.length)}${tail}`;
+      }
+      existingLabelIds.add(finalId.toLowerCase());
+      nb_labels.push({
+        id: finalId,
+        name: profile.display_label,
+        color: '#E0F2FE',
+        archived: false,
+      });
+    }
+  }
   return {
     workspaces: obj.workspaces === undefined
       ? DEFAULT_TAXONOMY.workspaces.map((w) => ({ ...w }))
@@ -1101,8 +1434,7 @@ export function validateTaxonomyConfig(raw: unknown): TaxonomyConfig {
     tags: obj.tags === undefined
       ? DEFAULT_TAXONOMY.tags.map((t) => ({ ...t }))
       : validateTaxonomyList(obj.tags, 'tags'),
-    nb_labels: obj.nb_labels === undefined
-      ? DEFAULT_TAXONOMY.nb_labels.map((l) => ({ ...l }))
-      : validateTaxonomyList(obj.nb_labels, 'nb_labels'),
+    nb_labels,
+    ...(recipient_profiles !== undefined ? { recipient_profiles } : {}),
   };
 }

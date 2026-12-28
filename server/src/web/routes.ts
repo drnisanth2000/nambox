@@ -1316,11 +1316,20 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       ? (deps.settingsConfig as NonNullable<LiveAiRouteDeps['settingsConfig']>)
       : undefined;
 
+  const liveBudgets =
+    deps.budgets && 'trySpend' in deps.budgets && typeof (deps.budgets as Partial<BudgetService>).trySpend === 'function'
+      ? (deps.budgets as Pick<BudgetService, 'trySpend'>)
+      : undefined;
+
   mountLiveAiRoutes(api, {
     ...(liveSettingsConfig ? { settingsConfig: liveSettingsConfig } : {}),
+    ...(deps.taxonomy ? { taxonomy: deps.taxonomy } : {}),
     ...(deps.records ? { records: deps.records } : {}),
+    ...(liveBudgets ? { budgets: liveBudgets } : {}),
+    ...(deps.patient?.deidentifier ? { deidentifier: deps.patient.deidentifier } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    onProposalsProgress: () => eventBus.publish('proposals.progress', undefined, deps.tenantId),
     ...deps.liveAi,
   });
 

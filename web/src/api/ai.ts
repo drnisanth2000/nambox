@@ -1,15 +1,46 @@
-// R23–R26 typed web client for Custom Codebook Terms, Live Draft-Only Contextual AI,
-// and the On-Demand 3-Engine Proposal Runner.
+// R23–R26 & Round-3 (R3-06–R3-11) typed web client for Custom Codebook Terms, Live Draft-Only Contextual AI,
+// Structured Proposals, Async Batch Runner, Unscored Count, and ML Approval Feedback.
 import { namboxFetch } from './http/transport'
 
 export interface CustomCodebookTerm {
+  id?: string
   term: string
   token: string
 }
 
-export interface LiveAiReviseResponse {
-  patch: Record<string, unknown>
+export interface ProposedNewTaxonomy {
+  tags?: string[]
+  nb_labels?: string[]
+}
+
+export type QuickReplyIntent = 'thanks' | 'confirm' | 'decline_politely' | 'ask_details'
+
+export type WinningEngine = 'ai' | 'decision' | 'ml' | 'rules'
+
+export interface StructuredAiProposal {
+  plan_sentence?: string
+  summary?: string
+  retention?: 'ignore' | 'one_liner' | 'summary_points' | 'full_mail'
+  disposition?: 'keep' | 'archive' | 'bin' | 'spam'
+  priority?: 'low' | 'normal' | 'high' | 'urgent'
+  workspaces?: string[]
+  email_labels?: string[]
+  nb_labels?: string[]
+  tags?: string[]
+  proposed_new_taxonomy?: ProposedNewTaxonomy
+  needs_reply?: boolean
+  reply_send_mode?: 'save_draft' | 'send' | 'leave_it'
+  reply_draft?: string
+  winning_engine?: WinningEngine
+  decode_mismatch?: boolean
+  assistant_note?: string
+}
+
+export interface LiveAiReviseResponse extends Partial<StructuredAiProposal> {
+  patch: Partial<StructuredAiProposal> & Record<string, unknown>
   note: string
+  assistant_note?: string
+  decode_mismatch?: boolean
   redacted_prompt: string
   raw_response: string
   provider: string
@@ -32,6 +63,8 @@ export interface LiveAiResummarizeResponse {
 
 export interface LiveAiRedraftResponse {
   reply_text: string
+  decode_mismatch?: boolean
+  assistant_note?: string
   redacted_prompt: string
   raw_response: string
   provider: string
@@ -45,13 +78,39 @@ export interface RunProposalsNowResponse {
   processed: number
   skipped_phi: number
   failed_ids?: string[]
+  accepted?: boolean
+  job_id?: string
+  queued?: number
+  total?: number
+  status?: string
+  budget_paused?: boolean
   results: Array<{
     record_id: string
     workspace: string
     disposition: 'keep' | 'archive' | 'bin'
     confidence: number
     used_external: boolean
+    winning_engine?: WinningEngine
   }>
+}
+
+export interface UnscoredCountResponse {
+  unscored_inbox: number
+  total_inbox?: number
+}
+
+export class AiApiError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly details?: Record<string, unknown>
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.name = 'AiApiError'
+    this.status = status
+    this.code = code
+    this.details = details
+  }
 }
 
 function notifyUnauthorizedIf401(status: number): void {
@@ -78,13 +137,20 @@ async function requestAiJson<T>(
   if (!opts?.silent401) {
     notifyUnauthorizedIf401(res.status)
   }
-  const data = await res.json().catch(() => ({}))
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
-    const message =
-      typeof (data as { message?: unknown }).message === 'string'
-        ? (data as { message: string }).message
-        : `AI request failed (${res.status})`
-    throw new Error(message)
+    const code = typeof data.code === 'string'
+      ? data.code
+      : typeof data.error === 'string'
+        ? data.error
+        : `http_${res.status}`
+    const message = typeof data.message === 'string'
+      ? data.message
+      : `AI request failed (${res.status})`
+    throw new AiApiError(res.status, code, message, data)
+  }
+  if (res.status === 202 && typeof data === 'object' && data !== null && !('accepted' in data)) {
+    return { accepted: true, processed: 0, skipped_phi: 0, results: [], ...data } as T
   }
   return data as T
 }
@@ -108,21 +174,25 @@ export async function addCustomCodebookTerm(entry: CustomCodebookTerm): Promise<
   return data.terms ?? []
 }
 
-export async function deleteCustomCodebookTerm(token: string): Promise<CustomCodebookTerm[]> {
+export async function deleteCustomCodebookTerm(tokenOrId: string): Promise<CustomCodebookTerm[]> {
   const data = await requestAiJson<{ terms?: CustomCodebookTerm[] }>(
     'DELETE',
-    `/api/v1/codebook/custom-terms/${encodeURIComponent(token)}`,
+    `/api/v1/codebook/custom-terms/${encodeURIComponent(tokenOrId)}`,
   )
   return data.terms ?? []
 }
 
-export async function reviseDraftWithLiveAi(input: {
+export async function reviseDraftWithAi(input: {
   record_id: string
   instruction: string
   current_draft?: Record<string, unknown>
+  edited_prompt?: string
+  force?: boolean
 }): Promise<LiveAiReviseResponse> {
   return requestAiJson<LiveAiReviseResponse>('POST', '/api/v1/ai/revise', input)
 }
+
+export const reviseDraftWithLiveAi = reviseDraftWithAi
 
 export async function resummarizeWithLiveAi(input: {
   record_id: string
@@ -131,17 +201,38 @@ export async function resummarizeWithLiveAi(input: {
   return requestAiJson<LiveAiResummarizeResponse>('POST', '/api/v1/ai/resummarize', input)
 }
 
-export async function redraftWithLiveAi(input: {
+export async function redraftReplyWithAi(input: {
   record_id: string
   current_reply?: string
   tone?: string
+  intent?: QuickReplyIntent
+  instruction?: string
 }): Promise<LiveAiRedraftResponse> {
   return requestAiJson<LiveAiRedraftResponse>('POST', '/api/v1/ai/redraft', input)
 }
 
+export const redraftWithLiveAi = redraftReplyWithAi
+
 export async function runProposalsNow(input: {
   record_ids?: string[]
   limit?: number
+  force?: boolean
+  edited_prompt?: string
+  async?: boolean
 } = {}): Promise<RunProposalsNowResponse> {
   return requestAiJson<RunProposalsNowResponse>('POST', '/api/v1/proposals/run-now', input)
+}
+
+export async function getUnscoredCount(opts?: { silent401?: boolean }): Promise<UnscoredCountResponse> {
+  return requestAiJson<UnscoredCountResponse>('GET', '/api/v1/proposals/unscored-count', undefined, opts)
+}
+
+export async function trainMlApproved(input: {
+  record_id: string
+  workspace?: string
+  workspaces?: string[]
+  disposition?: string
+  tags?: string[]
+}): Promise<void> {
+  await requestAiJson<unknown>('POST', '/api/v1/ml/train-approved', input, { silent401: true })
 }

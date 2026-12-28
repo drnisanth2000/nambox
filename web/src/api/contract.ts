@@ -374,6 +374,7 @@ export interface V2ExtendedApi {
 export type LiveEventType =
   | 'records.changed'
   | 'proposals.changed'
+  | 'proposals.progress'
   | 'actions.changed'
   | 'record.erased'
   | 'taxonomy.updated';
@@ -381,5 +382,12 @@ export type LiveEventType =
 export interface LiveEvent {
   type: LiveEventType;
   record_id?: string;
+  job_id?: string;
+  done?: number;
+  processed?: number;
+  total?: number;
+  status?: string;
+  budget_paused?: boolean;
+  skipped_phi?: number;
   at: string;
 }

@@ -1,6 +1,8 @@
-// R17 + R18: Collapsible LLM Transparency Accordion with Interactive Highlight-to-Codebook.
-// Strictly read-only inspection + custom Codebook redaction term creation; zero auto-execution.
+// R17 + R18 + R3-06 + R3-07: Collapsible LLM Transparency Accordion with Editable Redacted Prompt,
+// Textarea Selection Highlight-to-Codebook, Deduplicated Removable Custom Pills, and 422 leak_blocked Alert.
+// Strictly draft-only inspection + custom Codebook redaction term management; zero auto-execution.
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { AiApiError } from '../../api/ai'
 import { Icon } from '../../app/icons'
 import type { CustomCodebookRule } from './types'
 import css from './ProposalCommandCenter.module.css'
@@ -8,12 +10,16 @@ import css from './ProposalCommandCenter.module.css'
 export interface TransparencyAccordionProps {
   mailId: string
   isPatientClassified: boolean
+  patientLocalOnly?: boolean
   masked: boolean
   redactedPrompt: string
   rawResponse: string
   customTerms: readonly CustomCodebookRule[]
   onAddCustomTerm: (term: string, token: string) => void | Promise<void>
-  onRerunWithRedaction?: () => void | Promise<void>
+  onDeleteCustomTerm?: (idOrToken: string) => void | Promise<void>
+  onRerunWithNewRedaction?: (editedPrompt: string) => void | Promise<void>
+  /** Legacy alias for onRerunWithNewRedaction */
+  onRerunWithRedaction?: (editedPrompt?: string) => void | Promise<void>
   rerunning?: boolean
 }
 
@@ -43,35 +49,83 @@ export function applyCustomCodebookMask(text: string, rules: readonly CustomCode
 export function TransparencyAccordion({
   mailId,
   isPatientClassified,
+  patientLocalOnly = false,
   masked,
   redactedPrompt,
   rawResponse,
   customTerms,
   onAddCustomTerm,
+  onDeleteCustomTerm,
+  onRerunWithNewRedaction,
   onRerunWithRedaction,
   rerunning = false,
 }: TransparencyAccordionProps) {
   const [open, setOpen] = useState(false)
   const [selectedText, setSelectedText] = useState('')
+  const [selectionHint, setSelectionHint] = useState<string | null>(null)
   const [tokenInput, setTokenInput] = useState('')
   const [savingTerm, setSavingTerm] = useState(false)
+  const [deletingKey, setDeletingKey] = useState<string | null>(null)
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
-  const promptRef = useRef<HTMLPreElement | null>(null)
+  const [leakError, setLeakError] = useState<string | null>(null)
+  const [localRerunning, setLocalRerunning] = useState(false)
+  const promptRef = useRef<HTMLTextAreaElement | null>(null)
+  const userEditedPromptRef = useRef(false)
   const activeMailIdRef = useRef(mailId)
   activeMailIdRef.current = mailId
 
+  // Deduplicate displayed custom Codebook pills by term.toLowerCase()
+  const uniqueCustomTerms = useMemo(() => {
+    const seen = new Set<string>()
+    const out: CustomCodebookRule[] = []
+    for (const rule of customTerms) {
+      const lower = rule.term.trim().toLowerCase()
+      if (!lower || seen.has(lower)) continue
+      seen.add(lower)
+      out.push(rule)
+    }
+    return out
+  }, [customTerms])
+
+  const maskedPrompt = useMemo(
+    () => applyCustomCodebookMask(redactedPrompt, uniqueCustomTerms),
+    [redactedPrompt, uniqueCustomTerms],
+  )
+  const maskedResponse = useMemo(
+    () => applyCustomCodebookMask(rawResponse, uniqueCustomTerms),
+    [rawResponse, uniqueCustomTerms],
+  )
+
+  const [editedPrompt, setEditedPrompt] = useState(maskedPrompt)
+
   useEffect(() => {
+    userEditedPromptRef.current = false
+    setEditedPrompt(applyCustomCodebookMask(redactedPrompt, uniqueCustomTerms))
     setSelectedText('')
+    setSelectionHint(null)
     setTokenInput('')
     setStatusMsg(null)
+    setLeakError(null)
     setSavingTerm(false)
+    setDeletingKey(null)
+    setLocalRerunning(false)
   }, [mailId])
 
   useEffect(() => {
+    if (!userEditedPromptRef.current) {
+      setEditedPrompt(maskedPrompt)
+    }
+  }, [maskedPrompt])
+
+  useEffect(() => {
     const clear = () => {
+      userEditedPromptRef.current = false
+      setEditedPrompt('')
       setSelectedText('')
+      setSelectionHint(null)
       setTokenInput('')
       setStatusMsg(null)
+      setLeakError(null)
     }
     window.addEventListener('nambox:logout', clear)
     window.addEventListener('nambox:unauthorized', clear)
@@ -81,27 +135,37 @@ export function TransparencyAccordion({
     }
   }, [])
 
-  const nextAutoToken = `[CUSTOM-${String(customTerms.length + 1).padStart(2, '0')}]`
+  const blockedByPolicy = masked || (isPatientClassified && patientLocalOnly)
 
-  const maskedPrompt = useMemo(
-    () => applyCustomCodebookMask(redactedPrompt, customTerms),
-    [redactedPrompt, customTerms],
-  )
-  const maskedResponse = useMemo(
-    () => applyCustomCodebookMask(rawResponse, customTerms),
-    [rawResponse, customTerms],
-  )
+  const nextAutoToken = useMemo(() => {
+    const used = new Set(uniqueCustomTerms.map((t) => t.token.toUpperCase()))
+    let n = uniqueCustomTerms.length + 1
+    while (used.has(`[CUSTOM-${String(n).padStart(2, '0')}]`)) {
+      n += 1
+    }
+    return `[CUSTOM-${String(n).padStart(2, '0')}]`
+  }, [uniqueCustomTerms])
 
-  function handlePromptMouseUp() {
-    if (isPatientClassified || masked) return
-    const sel = window.getSelection?.()
-    const raw = sel ? sel.toString().trim() : ''
-    if (!raw || raw.length < 2 || raw.length > 120) {
+  function handleTextareaSelect() {
+    if (blockedByPolicy) return
+    const el = promptRef.current
+    if (!el) return
+    const start = el.selectionStart ?? 0
+    const end = el.selectionEnd ?? 0
+    if (end <= start) return
+    const raw = el.value.slice(start, end).trim()
+    if (!raw) return
+    if (raw.length < 3) {
+      setSelectedText('')
+      setSelectionHint('Select at least 3 characters to add a phrase to the Codebook.')
       return
     }
-    if (promptRef.current && sel && sel.anchorNode && !promptRef.current.contains(sel.anchorNode)) {
+    if (raw.length > 120) {
+      setSelectedText('')
+      setSelectionHint('Select a shorter phrase (up to 120 characters) for the Codebook.')
       return
     }
+    setSelectionHint(null)
     setSelectedText(raw)
     setTokenInput(nextAutoToken)
     setStatusMsg(null)
@@ -109,14 +173,21 @@ export function TransparencyAccordion({
 
   async function handleSaveCustomTerm() {
     const term = selectedText.trim()
+    if (term.length < 3) {
+      setSelectionHint('Term must be at least 3 characters long.')
+      return
+    }
     const token = (tokenInput.trim() || nextAutoToken).replace(/\s+/g, '-')
-    if (!term || savingTerm) return
+    if (savingTerm) return
     const targetMailId = mailId
     setSavingTerm(true)
     setStatusMsg(null)
+    setSelectionHint(null)
+    setLeakError(null)
     try {
       await onAddCustomTerm(term, token)
       if (activeMailIdRef.current !== targetMailId) return
+      setEditedPrompt((prev) => applyCustomCodebookMask(prev, [{ term, token }]))
       setSelectedText('')
       setTokenInput('')
       setStatusMsg(`Added Codebook rule: "${term}" → ${token}.`)
@@ -125,6 +196,56 @@ export function TransparencyAccordion({
       setStatusMsg(err instanceof Error ? err.message : 'Could not save Codebook rule.')
     } finally {
       if (activeMailIdRef.current === targetMailId) setSavingTerm(false)
+    }
+  }
+
+  async function handleDeleteTerm(rule: CustomCodebookRule) {
+    if (!onDeleteCustomTerm || deletingKey) return
+    const key = rule.id ?? rule.token
+    const targetMailId = mailId
+    setDeletingKey(key)
+    setStatusMsg(null)
+    try {
+      await onDeleteCustomTerm(key)
+      if (activeMailIdRef.current !== targetMailId) return
+      setStatusMsg(`Removed Codebook rule ${rule.token}.`)
+    } catch (err) {
+      if (activeMailIdRef.current !== targetMailId) return
+      setStatusMsg(err instanceof Error ? err.message : 'Could not remove Codebook rule.')
+    } finally {
+      if (activeMailIdRef.current === targetMailId) setDeletingKey(null)
+    }
+  }
+
+  const rerunHandler = onRerunWithNewRedaction ?? onRerunWithRedaction
+  const isRerunning = rerunning || localRerunning
+
+  async function handleRerunClick() {
+    if (!rerunHandler || isRerunning || blockedByPolicy) return
+    const targetMailId = mailId
+    setLocalRerunning(true)
+    setLeakError(null)
+    setStatusMsg(null)
+    try {
+      await rerunHandler(editedPrompt)
+      if (activeMailIdRef.current !== targetMailId) return
+      setStatusMsg('Re-ran AI with your edited prompt (draft only — nothing executed).')
+    } catch (err) {
+      if (activeMailIdRef.current !== targetMailId) return
+      const isLeakBlocked =
+        (err instanceof AiApiError && (err.status === 422 || err.code === 'leak_blocked'))
+        || (err instanceof Error && /leak_blocked|422|unredacted|pii|phi/i.test(err.message))
+      if (isLeakBlocked) {
+        setLeakError(
+          err instanceof Error && err.message
+            ? `Leak check blocked (422): ${err.message}`
+            : 'Leak check blocked (422): Possible unredacted personal or patient data detected. Redact it in the prompt or add it to the Codebook before re-running.',
+        )
+      } else {
+        setStatusMsg(err instanceof Error ? err.message : 'Could not re-run AI with edited prompt.')
+      }
+    } finally {
+      if (activeMailIdRef.current === targetMailId) setLocalRerunning(false)
     }
   }
 
@@ -140,14 +261,14 @@ export function TransparencyAccordion({
         <span className={css.transparencyToggleLabel}>
           <Icon name={open ? 'chev' : 'chevronRight'} size={13} />
           <span>
-            <strong>Transparency:</strong> Exact text sent to AI &amp; response · Highlight text to add to Codebook
+            <strong>Transparency:</strong> Exact text sent to AI &amp; response · Edit or highlight to Codebook
           </span>
         </span>
       </button>
 
       {open ? (
         <div className={css.transparencyBody} data-testid="llm-transparency-body">
-          {isPatientClassified || masked ? (
+          {blockedByPolicy ? (
             <div className={css.transparencyBlocked} data-testid="transparency-phi-blocked">
               <Icon name="lock" size={13} />
               <span>
@@ -157,17 +278,34 @@ export function TransparencyAccordion({
           ) : (
             <>
               <div className={css.transparencyHint}>
-                Highlight any sensitive phrase in the prompt below to add it to your Codebook.
+                {isPatientClassified
+                  ? 'V2-01 Presidio scrubbed — edit the prompt below or highlight any 3+ character phrase to add to your Codebook.'
+                  : 'Edit the prompt below or highlight any 3+ character phrase to add it to your Codebook.'}
               </div>
-              <div className={css.transparencyLabel}>Redacted prompt sent to AI</div>
-              <pre
+              <div className={css.transparencyLabel}>Redacted prompt sent to AI (editable)</div>
+              <textarea
                 ref={promptRef}
-                className={css.transparencyPre}
-                data-testid="transparency-redacted-prompt"
-                onMouseUp={handlePromptMouseUp}
-              >
-                {maskedPrompt}
-              </pre>
+                className={css.transparencyTextarea}
+                maxLength={8000}
+                rows={5}
+                aria-label="Redacted prompt sent to AI"
+                data-testid="transparency-prompt-textarea"
+                value={editedPrompt}
+                onChange={(e) => {
+                  userEditedPromptRef.current = true
+                  setEditedPrompt(e.target.value)
+                  setLeakError(null)
+                }}
+                onSelect={handleTextareaSelect}
+                onMouseUp={handleTextareaSelect}
+                onKeyUp={handleTextareaSelect}
+              />
+
+              {selectionHint ? (
+                <div className={css.attMeta} role="status" data-testid="codebook-selection-hint">
+                  {selectionHint}
+                </div>
+              ) : null}
 
               {selectedText ? (
                 <div className={css.highlightBar} data-testid="highlight-to-codebook-bar">
@@ -194,32 +332,64 @@ export function TransparencyAccordion({
                   <button
                     type="button"
                     className={css.secondaryBtn}
-                    onClick={() => setSelectedText('')}
+                    onClick={() => {
+                      setSelectedText('')
+                      setSelectionHint(null)
+                    }}
                   >
                     Cancel
                   </button>
                 </div>
               ) : null}
 
-              {customTerms.length > 0 ? (
+              {uniqueCustomTerms.length > 0 ? (
                 <div className={css.customTermsStrip} data-testid="custom-codebook-terms">
-                  {customTerms.map((rule) => (
-                    <span key={`${rule.term}:${rule.token}`} className={css.customTermPill}>
-                      {rule.token}
-                    </span>
-                  ))}
-                  {onRerunWithRedaction ? (
-                    <button
-                      type="button"
-                      className={css.codebookBtn}
-                      disabled={rerunning}
-                      data-testid="rerun-ai-redaction-btn"
-                      onClick={() => void onRerunWithRedaction()}
-                    >
-                      <Icon name="refresh" size={12} />
-                      <span>{rerunning ? 'Re-running…' : 'Re-run AI with new redaction'}</span>
-                    </button>
-                  ) : null}
+                  {uniqueCustomTerms.map((rule) => {
+                    const key = rule.id ?? rule.token
+                    return (
+                      <span
+                        key={rule.term.toLowerCase()}
+                        className={css.customTermPill}
+                        data-testid={`custom-codebook-pill-${rule.token}`}
+                      >
+                        <span>{rule.token}</span>
+                        {onDeleteCustomTerm ? (
+                          <button
+                            type="button"
+                            className={css.customTermRemoveBtn}
+                            aria-label={`Remove ${rule.token}`}
+                            disabled={deletingKey === key}
+                            data-testid={`remove-codebook-pill-${rule.token}`}
+                            onClick={() => void handleDeleteTerm(rule)}
+                          >
+                            ×
+                          </button>
+                        ) : null}
+                      </span>
+                    )
+                  })}
+                </div>
+              ) : null}
+
+              {rerunHandler ? (
+                <div className={css.inlineRow} style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className={css.codebookBtn}
+                    disabled={isRerunning || !editedPrompt.trim()}
+                    data-testid="rerun-ai-redaction-btn"
+                    onClick={() => void handleRerunClick()}
+                  >
+                    <Icon name="refresh" size={12} />
+                    <span>{isRerunning ? 'Re-running…' : 'Re-run AI with edited prompt'}</span>
+                  </button>
+                </div>
+              ) : null}
+
+              {leakError ? (
+                <div className={css.retryBanner} role="alert" data-testid="transparency-leak-error">
+                  <Icon name="alert" size={13} />
+                  <span>{leakError}</span>
                 </div>
               ) : null}
 

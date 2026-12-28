@@ -47,6 +47,10 @@ import {
   type CalendarEventItem,
   type CreateCalendarEventInput,
 } from '../../api/wave4'
+import {
+  learnParserTemplate,
+  recordParserTemplateOverride,
+} from '../../api/wave5'
 import type { LiveEvent } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { CF_REAUTH_EVENT, namboxFetch } from '../../api/http/transport'
@@ -2196,6 +2200,57 @@ export function Inbox({
       }).catch(() => {
         // Non-blocking ML feedback; never disrupts approval UX.
       })
+
+      // R3-22 (D19): Self-Improving TypeScript Template Parser learns from non-PHI owner approvals
+      // and tracks overrides whenever the owner edits a parser_template suggestion.
+      const fields = target.current.fields
+      const subjectText = text(fields.title) || text(fields.subject)
+      const bodyPreview = target.current.body.slice(0, 600)
+      void learnParserTemplate(
+        {
+          mail_id: target.id,
+          ...(senderAddr ? { sender: senderAddr } : {}),
+          ...(subjectText ? { subject: subjectText } : {}),
+          ...(bodyPreview ? { body_preview: bodyPreview } : {}),
+          ...(draft.workspaces[0] ? { workspace: draft.workspaces[0] } : {}),
+          workspaces: draft.workspaces,
+          disposition: effectiveDisposition,
+          retention: draft.retention,
+          tags: draft.tags,
+          ...(draft.nbLabels && draft.nbLabels.length > 0 ? { nb_labels: draft.nbLabels } : {}),
+          ...(draft.filingFolder.trim() ? { filing_folder: draft.filingFolder.trim() } : {}),
+          is_phi: false,
+        },
+        { silent401: true },
+      ).catch(() => {
+        // Non-blocking template parser feedback; never disrupts approval UX.
+      })
+
+      const rawTplSuggestion = (fields.parser_template_suggestion && typeof fields.parser_template_suggestion === 'object'
+        ? (fields.parser_template_suggestion as Record<string, unknown>)
+        : fields.ai_proposal && typeof fields.ai_proposal === 'object'
+          ? (fields.ai_proposal as Record<string, unknown>)
+          : null)
+      const templateId = (typeof fields.parser_template_id === 'string' && fields.parser_template_id.trim())
+        || (rawTplSuggestion && typeof rawTplSuggestion.parser_template_id === 'string' && rawTplSuggestion.parser_template_id.trim())
+        || (rawTplSuggestion && typeof rawTplSuggestion.template_id === 'string' && rawTplSuggestion.template_id.trim())
+        || ''
+      if (templateId) {
+        const suggestedWs = rawTplSuggestion && typeof rawTplSuggestion.workspace === 'string'
+          ? rawTplSuggestion.workspace.trim()
+          : ''
+        const suggestedDisp = rawTplSuggestion && typeof rawTplSuggestion.disposition === 'string'
+          ? rawTplSuggestion.disposition.trim().toLowerCase()
+          : ''
+        const approvedWs = (draft.workspaces[0] ?? '').trim()
+        const wsOverridden = Boolean(suggestedWs && approvedWs && suggestedWs.toLowerCase() !== approvedWs.toLowerCase())
+        const dispOverridden = Boolean(suggestedDisp && suggestedDisp !== effectiveDisposition)
+        if (wsOverridden || dispOverridden) {
+          void recordParserTemplateOverride(templateId, { silent401: true }).catch(() => {
+            // Non-blocking drift tracking; never disrupts approval UX.
+          })
+        }
+      }
     }
 
     const learnAfter = async () => {

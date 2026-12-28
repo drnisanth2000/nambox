@@ -47,6 +47,8 @@ import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
 import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
 import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
+import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
+import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import {
   StagedAttachmentError,
   type StagedAttachmentStore,
@@ -251,6 +253,10 @@ export interface ApiRouterDeps {
   rollingContext?: RollingContextService;
   /** Optional R3-17 Calendar persistence & RFC 5545 .ics export dependencies. */
   calendar?: CalendarRouteDeps;
+  /** Optional R3-19/R3-20 Canonical Stories & Multi-Sender Matcher service. */
+  stories?: StoryService;
+  /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
+  templateParser?: TemplateParserService;
   /** Optional R3-18 Encrypted staged attachment store for outgoing replies/sends/drafts. */
   stagedAttachments?: StagedAttachmentStore;
   /** Optional on-demand attachment fetcher for POST /api/v1/mail/attachments/stage-from-mail. */
@@ -1463,6 +1469,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.patient?.deidentifier ? { deidentifier: deps.patient.deidentifier } : {}),
     ...(liveReadPatientView ? { readPatientView: liveReadPatientView } : {}),
     ...(deps.rollingContext ? { rollingContext: deps.rollingContext } : {}),
+    ...(deps.stories ? { stories: deps.stories } : {}),
+    ...(deps.templateParser ? { templateParser: deps.templateParser } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     onProposalsProgress: () => eventBus.publish('proposals.progress', undefined, deps.tenantId),
@@ -1488,6 +1496,16 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     ...deps.calendar,
+  });
+
+  mountStoriesRoutes(api, {
+    ...(deps.stories ? { stories: deps.stories } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+  });
+
+  mountParserTemplateRoutes(api, {
+    ...(deps.templateParser ? { templateParser: deps.templateParser } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
   });
 
   // --- R3-18: Encrypted Staged Reply Attachments ---

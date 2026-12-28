@@ -27,6 +27,8 @@ import {
 } from '../../setup/SettingsConfigService.js';
 import type { TaxonomyService } from '../../setup/TaxonomyService.js';
 import type { RollingContextService } from '../../context/rollingContext.js';
+import type { TemplateMatchResult, TemplateParserService } from '../../parser/index.js';
+import type { StoryService } from '../../stories/index.js';
 import type { BudgetService } from '../../study/budget.js';
 import { checkLeak } from '../leak/leak.js';
 import {
@@ -97,6 +99,8 @@ export interface LiveAiRouteDeps {
   deidentifier?: Deidentifier;
   readPatientView?: (recordId: string) => Promise<OwnerPatientView>;
   rollingContext?: Pick<RollingContextService, 'buildForMail'>;
+  stories?: Pick<StoryService, 'listOpenStoryHints'>;
+  templateParser?: Pick<TemplateParserService, 'matchMail'>;
   shadowMode?: boolean;
   tenantId?: string;
   onRecordChanged?: (recordId?: string) => void;
@@ -231,6 +235,7 @@ function getMailFields(record: RecordView): {
   const to = typeof f.to === 'string' || Array.isArray(f.to) ? (f.to as string | string[]) : null;
   const cc = typeof f.cc === 'string' || Array.isArray(f.cc) ? (f.cc as string | string[]) : null;
   const hasPdf = f.has_pdf === true
+    || f.has_pdf_attachment === true
     || (Array.isArray(f.attachments) && f.attachments.some((a) => typeof a === 'object' && a !== null && String((a as Record<string, unknown>).mime ?? '').toLowerCase().includes('pdf')));
   const dept = typeof f.department === 'string' ? f.department : null;
   return { title, sender, body, deliveredTo, to, cc, hasPdf, dept };
@@ -1374,11 +1379,42 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const local = classifyRecordLocally(rec);
     const shadowMode = deps.shadowMode === true;
 
-    // Tier 1: Plain Code rules
+    // Tier 1: Plain Code rules + Self-Improving TypeScript Template Parser (R3-22, <1ms, $0, proposal-only)
     let rulesMatched = false;
     let rulesWorkspace = matchedProfile?.default_workspace ?? local.workspace;
-    let rulesDisposition: 'keep' | 'archive' | 'bin' = local.disposition;
-    if (deps.rules) {
+    let rulesDisposition: 'keep' | 'archive' | 'bin' | 'unsubscribe' = local.disposition;
+    let templateMatch: TemplateMatchResult | null = null;
+    if (deps.templateParser) {
+      try {
+        const listIdVal = typeof rec.current.fields.list_id === 'string' ? rec.current.fields.list_id : null;
+        const listUnsub = Boolean(
+          rec.current.fields.list_unsubscribe_url || rec.current.fields.list_unsubscribe_mailto,
+        );
+        const occurredAtVal = typeof rec.current.fields.occurred_at === 'string'
+          ? rec.current.fields.occurred_at
+          : null;
+        templateMatch = await deps.templateParser.matchMail({
+          sender: mail.sender,
+          subject: mail.title,
+          body: mail.body,
+          fields: rec.current.fields,
+          list_id: listIdVal,
+          list_unsubscribe: listUnsub,
+          has_attachment: mail.hasPdf || rec.current.fields.has_attachment === true,
+          ...(mail.hasPdf ? { attachment_exts: ['pdf'] } : {}),
+          occurred_at: occurredAtVal,
+        });
+        if (templateMatch) {
+          rulesMatched = true;
+          if (templateMatch.workspaces.length > 0) rulesWorkspace = templateMatch.workspaces[0]!;
+          rulesDisposition = templateMatch.disposition;
+        }
+      } catch {
+        // Ignore template match error and fall through to rules/ML/AI
+      }
+    }
+
+    if (!templateMatch && deps.rules) {
       try {
         const evalRes = await deps.rules.evaluateMail(
           buildRuleMailInput(rec, { recipientProfile: matchedProfile?.profile.id ?? null }),
@@ -1462,11 +1498,30 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         contextLayersUsed = [...rolling.layersUsed];
       }
 
+      // Compact 30-day active Open Stories hint (titles + ref numbers only, non-PHI, Codebook-encoded)
+      let openStoriesBlock = '';
+      if (deps.stories) {
+        try {
+          const hints = await deps.stories.listOpenStoryHints(15);
+          if (hints.length > 0) {
+            const lines = hints.map((h) => {
+              const titleSafe = codebook.encode(h.title);
+              const refPart = h.reference_no ? ` [ref: ${h.reference_no}]` : '';
+              return `- ${h.id}: ${titleSafe}${refPart}`;
+            });
+            openStoriesBlock = `<OPEN_STORIES_HINT>\n${lines.join('\n')}\n</OPEN_STORIES_HINT>`;
+          }
+        } catch {
+          // Ignore story hint lookup failure and continue triage
+        }
+      }
+
       const defaultPrompt = buildUntrustedEmailPrompt({
         redactedTitle,
         redactedSender,
         redactedBody,
         recipientContextLine: codebook.getRecipientContextLine(),
+        ...(openStoriesBlock ? { openStoriesBlock } : {}),
         ...(historicalContextBlock ? { historicalContextBlock } : {}),
         ...(taxonomyHint ? { taxonomyHint } : {}),
       });
@@ -1657,12 +1712,17 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
       const finalConfidence =
         activeStructured?.confidence
+        ?? (winningEngine === 'plain_code' && templateMatch ? templateMatch.confidence : undefined)
         ?? (winningEngine === 'local_ml' && mlPrediction ? Number(mlPrediction.confidence.toFixed(2)) : undefined)
         ?? (activeAiRes?.used_external ? Math.min(0.95, Number((local.confidence + 0.04).toFixed(2))) : local.confidence);
 
+      const templatePlanSentence = templateMatch
+        ? `Matched learned template (${finalDisposition} -> ${finalWorkspace}${templateMatch.filing_folder ? `, file to ${templateMatch.filing_folder}` : ''}).`
+        : null;
+
       const planSentence = activeStructured
         ? decodeField(activeStructured.plan_sentence)
-        : decodeField(activeAiRes?.text || `${local.rationale} Suggested workspace: ${finalWorkspace} (${finalDisposition}).`);
+        : decodeField(activeAiRes?.text || templatePlanSentence || `${local.rationale} Suggested workspace: ${finalWorkspace} (${finalDisposition}).`);
       const summary = activeStructured ? decodeField(activeStructured.summary) : '';
       const replyDraft = activeStructured?.reply_draft ? decodeField(activeStructured.reply_draft) : null;
 
@@ -1674,7 +1734,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       const mlConfidence = mlPrediction
         ? Number(mlPrediction.confidence.toFixed(2))
         : Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
-      const ruleConfidence = rulesMatched ? 0.95 : local.confidence;
+      const ruleConfidence = templateMatch ? templateMatch.confidence : (rulesMatched ? 0.95 : local.confidence);
 
       const decisionSuggestionJson = (decisionAiRes || decisionParsed)
         ? JSON.stringify({
@@ -1704,8 +1764,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         {
           set: {
             ai_suggestion: JSON.stringify({
-              workspaces: activeStructured?.workspaces.length ? activeStructured.workspaces : [finalWorkspace],
-              tags: activeStructured?.tags ?? (winningEngine === 'local_ml' && mlTags.length ? mlTags : local.tags),
+              workspaces: activeStructured?.workspaces.length
+                ? activeStructured.workspaces
+                : (templateMatch && templateMatch.workspaces.length > 0 ? templateMatch.workspaces : [finalWorkspace]),
+              tags: activeStructured?.tags ?? (templateMatch ? templateMatch.tags : (winningEngine === 'local_ml' && mlTags.length ? mlTags : local.tags)),
               nb_labels: nbLabels,
               email_labels: activeStructured?.email_labels ?? [],
               proposed_new_taxonomy: activeStructured?.proposed_new_taxonomy ?? { tags: [], nb_labels: [] },
@@ -1718,6 +1780,17 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
               reply_draft: replyDraft,
               ...(activeStructured?.snooze_suggestion ? { snooze_suggestion: activeStructured.snooze_suggestion } : {}),
               ...(activeStructured?.calendar_suggestion ? { calendar_suggestion: activeStructured.calendar_suggestion } : {}),
+              ...(activeStructured?.story_link_suggestion
+                ? { story_link_suggestion: activeStructured.story_link_suggestion }
+                : {}),
+              ...(templateMatch
+                ? {
+                    template_id: templateMatch.template_id,
+                    filing_folder: templateMatch.filing_folder,
+                    extracted_amount: templateMatch.amount,
+                    extracted_reference_no: templateMatch.reference_no,
+                  }
+                : {}),
               plan_sentence: planSentence,
               summary,
               rationale: planSentence,
@@ -1727,8 +1800,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
               context_layers_used: contextLayersUsed,
               redactedPrompt: activeAiRes?.redacted_prompt ?? finalRedactedPrompt,
               rawResponse: activeAiRes?.raw_response ?? JSON.stringify({ mode: winningEngine }),
-              provider: activeAiRes?.provider ?? 'Local deterministic fallback',
-              model: activeAiRes?.model ?? 'local/deterministic',
+              provider: activeAiRes?.provider ?? (templateMatch ? 'Learned TS Template Parser' : 'Local deterministic fallback'),
+              model: activeAiRes?.model ?? (templateMatch ? 'local/template_parser' : 'local/deterministic'),
               used_external: activeAiRes?.used_external ?? false,
             }),
             ...(decisionSuggestionJson !== undefined ? { decision_suggestion: decisionSuggestionJson } : {}),
@@ -1744,10 +1817,20 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
               confidence: mlConfidence,
             }),
             rule_suggestion: JSON.stringify({
-              workspaces: [rulesWorkspace],
-              tags: local.tags,
+              workspaces: templateMatch && templateMatch.workspaces.length > 0 ? templateMatch.workspaces : [rulesWorkspace],
+              tags: templateMatch ? templateMatch.tags : local.tags,
               disposition: rulesDisposition,
-              rationale: `Plain Code rules: ${local.rationale}`,
+              ...(templateMatch
+                ? {
+                    template_id: templateMatch.template_id,
+                    filing_folder: templateMatch.filing_folder,
+                    amount: templateMatch.amount,
+                    reference_no: templateMatch.reference_no,
+                  }
+                : {}),
+              rationale: templateMatch
+                ? `Learned TS Template Parser (<1ms, $0): template ${templateMatch.template_id}`
+                : `Plain Code rules: ${local.rationale}`,
               confidence: ruleConfidence,
             }),
           },

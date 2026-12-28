@@ -1,0 +1,366 @@
+/* R3-20 (D14): Living Timeline Story Cards — LifeMap.html visual tokens */
+.section {
+  background: #FFFFFF;
+  border: 1px solid #DCE5F2;
+  border-left: 3px solid #1E63E9;
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.titleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #0F172A;
+}
+
+.countBadge {
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 2px 9px;
+  border: 1px solid #DCE5F2;
+  color: #1E63E9;
+  background: #EEF3FA;
+  white-space: nowrap;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.searchWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #DCE5F2;
+  background: #EEF3FA;
+  border-radius: 8px;
+  padding: 5px 10px;
+  color: #475569;
+}
+
+.searchInput {
+  border: none;
+  background: transparent;
+  color: #0F172A;
+  font: inherit;
+  font-size: 12.5px;
+  min-width: 160px;
+  outline: none;
+}
+
+.primaryBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid #1E63E9;
+  background: #1E63E9;
+  color: #FFFFFF;
+  border-radius: 8px;
+  padding: 6px 11px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.primaryBtn:hover:not(:disabled) {
+  background: #1752C9;
+  border-color: #1752C9;
+}
+
+.primaryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.secondaryBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid #DCE5F2;
+  background: #FFFFFF;
+  color: #334155;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.secondaryBtn:hover:not(:disabled) {
+  background: #EEF3FA;
+  color: #0F172A;
+}
+
+.secondaryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.newForm {
+  background: #EEF3FA;
+  border: 1px solid #DCE5F2;
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.formGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .formGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.input {
+  border: 1px solid #DCE5F2;
+  background: #FFFFFF;
+  color: #0F172A;
+  border-radius: 8px;
+  padding: 7px 10px;
+  font: inherit;
+  font-size: 12.5px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.formActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.statusBar {
+  font-size: 12.5px;
+  color: #0F766E;
+  background: #F0FDF4;
+  border: 1px solid #BBF7D0;
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.errorBar {
+  font-size: 12.5px;
+  color: #B91C1C;
+  background: #FEF2F2;
+  border: 1px solid #FECACA;
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.empty {
+  margin: 0;
+  font-size: 13px;
+  color: #64748B;
+}
+
+.cards {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card {
+  background: #FFFFFF;
+  border: 1px solid #DCE5F2;
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.cardHighlighted {
+  border-color: #1E63E9;
+  box-shadow: 0 0 0 2px rgba(30, 99, 233, 0.14);
+}
+
+.cardTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cardTitleBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.cardTitle {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #0F172A;
+}
+
+.metaRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.metaPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border-radius: 999px;
+  padding: 2px 8px;
+  border: 1px solid #DCE5F2;
+  background: #EEF3FA;
+  color: #334155;
+}
+
+.folderBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  border-radius: 6px;
+  padding: 2px 8px;
+  border: 1px solid #DCE5F2;
+  background: #F8FAFC;
+  color: #1E63E9;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.summary {
+  margin: 0;
+  font-size: 12.5px;
+  color: #334155;
+  line-height: 1.45;
+}
+
+.cardActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mergeRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  background: #EEF3FA;
+  border: 1px solid #DCE5F2;
+  border-radius: 8px;
+}
+
+.mergeSelect {
+  border: 1px solid #DCE5F2;
+  background: #FFFFFF;
+  color: #0F172A;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 12px;
+  min-width: 180px;
+}
+
+.timeline {
+  list-style: none;
+  margin: 4px 0 0 6px;
+  padding: 0 0 0 14px;
+  border-left: 2px solid #DCE5F2;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.timelineItem {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.timelineDot {
+  position: absolute;
+  left: -20px;
+  top: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #1E63E9;
+  border: 2px solid #FFFFFF;
+}
+
+.timelineHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.timelineSubject {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #0F172A;
+}
+
+.timelineTime {
+  font-size: 11.5px;
+  color: #64748B;
+  white-space: nowrap;
+}
+
+.timelineSender {
+  font-size: 12px;
+  color: #475569;
+}
+
+.timelineSummary {
+  font-size: 12px;
+  color: #64748B;
+  margin: 2px 0 0;
+}

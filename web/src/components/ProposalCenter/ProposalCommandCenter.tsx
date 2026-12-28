@@ -36,6 +36,13 @@ import {
   type CreateCalendarEventInput,
   type StagedReplyAttachment,
 } from '../../api/wave4'
+import {
+  linkMailToStory,
+  normalizeStorySuggestion,
+  suggestStoryForMail,
+  type LinkMailToStoryInput,
+  type StorySuggestion,
+} from '../../api/wave5'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import { formatLocalTime } from '../../ui/formatTime'
@@ -136,6 +143,10 @@ export interface ProposalCommandCenterProps {
   hideCollapseButton?: boolean
   /** Optional study/suggestion slot rendered inside the scrollable body when applicable. */
   topBodySlot?: ReactNode
+  /** R3-20 (D14): Optional pre-resolved Living Story suggestion or test overrides. */
+  storySuggestion?: StorySuggestion | null
+  onSuggestStory?: (mailId: string) => Promise<StorySuggestion | null>
+  onLinkStory?: (storyId: string, input: LinkMailToStoryInput) => Promise<{ linked: boolean }>
 }
 
 const RETENTION_OPTIONS: Array<{ key: RetentionMode; label: string }> = [
@@ -442,8 +453,57 @@ export function ProposalCommandCenter({
   onCollapsePanel,
   hideCollapseButton = false,
   topBodySlot,
+  storySuggestion: storySuggestionProp,
+  onSuggestStory,
+  onLinkStory,
 }: ProposalCommandCenterProps) {
   const isCapture = mail.kind === 'note' && mail.current.fields.record_kind === 'capture'
+  const isPhiMailForStory = Boolean(
+    isPatientClassified
+    || masked
+    || (typeof mail.current.fields.sensitivity === 'string'
+      && (mail.current.fields.sensitivity.trim().toLowerCase() === 'phi'
+        || mail.current.fields.sensitivity.trim().toLowerCase() === 'vault'))
+    || (typeof mail.current.fields.held === 'string' && mail.current.fields.held.trim()),
+  )
+  const embeddedStorySuggestion = useMemo(
+    () => (isPhiMailForStory ? null : normalizeStorySuggestion(mail.current.fields.story_link_suggestion)),
+    [isPhiMailForStory, mail.current.fields.story_link_suggestion],
+  )
+  const [fetchedStorySuggestion, setFetchedStorySuggestion] = useState<StorySuggestion | null>(null)
+  const [storyBannerDismissed, setStoryBannerDismissed] = useState(false)
+  const [storyLinking, setStoryLinking] = useState(false)
+  const [storyLinkedTitle, setStoryLinkedTitle] = useState<string | null>(null)
+  const [storyLinkError, setStoryLinkError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setStoryBannerDismissed(false)
+    setStoryLinking(false)
+    setStoryLinkedTitle(null)
+    setStoryLinkError(null)
+    setFetchedStorySuggestion(null)
+    if (isPhiMailForStory || isCapture) return
+    if (storySuggestionProp !== undefined || embeddedStorySuggestion) return
+    let cancelled = false
+    const loader = onSuggestStory
+      ? () => onSuggestStory(mail.id)
+      : () => suggestStoryForMail(mail.id, { silent401: true })
+    void loader()
+      .then((suggestion) => {
+        if (!cancelled) setFetchedStorySuggestion(suggestion)
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedStorySuggestion(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [embeddedStorySuggestion, isCapture, isPhiMailForStory, mail.id, onSuggestStory, storySuggestionProp])
+
+  const activeStorySuggestion: StorySuggestion | null = isPhiMailForStory || isCapture
+    ? null
+    : (storySuggestionProp !== undefined ? storySuggestionProp : (embeddedStorySuggestion ?? fetchedStorySuggestion))
+
   const attachments = useMemo(() => (masked ? [] : extractAttachments(mail)), [mail, masked])
   const resolvedEngines = useMemo(() => resolveEngineProposals(engineProposals), [engineProposals])
   const aiBlockedByPolicy = masked || (isPatientClassified && patientLocalOnly)
@@ -473,6 +533,35 @@ export function ProposalCommandCenter({
   const onDeleteStagedAttachmentRef = useRef(onDeleteStagedAttachment)
   onDeleteStagedAttachmentRef.current = onDeleteStagedAttachment
   const unsubscribePlan = useMemo(() => detectUnsubscribePlan(mail), [mail])
+
+  const handleLinkToExistingStory = useCallback(async () => {
+    if (!activeStorySuggestion || storyLinking || storyLinkedTitle) return
+    setStoryLinking(true)
+    setStoryLinkError(null)
+    try {
+      const payload: LinkMailToStoryInput = {
+        mail_id: mail.id,
+        ...(draft.filingFolder.trim() ? { filing_folder: draft.filingFolder.trim() } : {}),
+      }
+      if (onLinkStory) {
+        await onLinkStory(activeStorySuggestion.story_id, payload)
+      } else {
+        await linkMailToStory(activeStorySuggestion.story_id, payload)
+      }
+      setStoryLinkedTitle(activeStorySuggestion.title)
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('nambox:stories-updated', {
+            detail: { storyId: activeStorySuggestion.story_id, mailId: mail.id },
+          }),
+        )
+      }
+    } catch (err) {
+      setStoryLinkError(err instanceof Error ? err.message : 'Could not link mail to story.')
+    } finally {
+      setStoryLinking(false)
+    }
+  }, [activeStorySuggestion, draft.filingFolder, mail.id, onLinkStory, storyLinkedTitle, storyLinking])
   // Frozen mockup defaults: Edit path & Categorisation start COLLAPSED for clean progressive disclosure!
   const [editPathOpen, setEditPathOpen] = useState(false)
   const [categorisationExpanded, setCategorisationExpanded] = useState(false)
@@ -2005,6 +2094,52 @@ export function ProposalCommandCenter({
         ) : null}
         {engineNotice ? (
           <div className={css.statusBanner} role="status" data-testid="engine-applied-notice">{engineNotice}</div>
+        ) : null}
+        {activeStorySuggestion && !storyBannerDismissed ? (
+          <div
+            className={`${css.storyLinkBanner} ${storyLinkedTitle ? css.storyLinkBannerLinked : ''}`}
+            role="status"
+            data-testid="story-link-banner"
+          >
+            <div className={css.storyLinkContent}>
+              <Icon name={storyLinkedTitle ? 'check' : 'memory'} size={14} />
+              <span className={css.storyLinkText}>
+                {storyLinkedTitle ? (
+                  <span data-testid="story-linked-confirmation">Linked to {storyLinkedTitle}</span>
+                ) : (
+                  <>
+                    Matches open story: <strong>{activeStorySuggestion.title}</strong>
+                    {activeStorySuggestion.reference_no ? ` (Ref ${activeStorySuggestion.reference_no})` : ''}
+                  </>
+                )}
+              </span>
+            </div>
+            {!storyLinkedTitle ? (
+              <div className={css.storyLinkActions}>
+                <button
+                  type="button"
+                  className={css.storyLinkBtn}
+                  data-testid="link-to-story-btn"
+                  disabled={storyLinking}
+                  onClick={() => void handleLinkToExistingStory()}
+                >
+                  {storyLinking ? 'Linking…' : 'Link to existing story'}
+                </button>
+                <button
+                  type="button"
+                  className={css.storyDismissBtn}
+                  data-testid="dismiss-story-link-btn"
+                  disabled={storyLinking}
+                  onClick={() => setStoryBannerDismissed(true)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            ) : null}
+            {storyLinkError ? (
+              <div className={css.storyLinkError} role="alert">{storyLinkError}</div>
+            ) : null}
+          </div>
         ) : null}
         {topBodySlot}
 

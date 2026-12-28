@@ -53,6 +53,8 @@ import { SetupService } from './setup/SetupService.js';
 import { SettingsConfigService } from './setup/SettingsConfigService.js';
 import { TaxonomyService } from './setup/TaxonomyService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
+import { TemplateParserService } from './parser/index.js';
+import { StoryService } from './stories/index.js';
 import { ViewsService } from './views/index.js';
 import {
   CaptureTokenService,
@@ -204,6 +206,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       clearStagedSweepOnShutdown = () => clearInterval(stagedSweepTimer);
       appOpts.rollingContext = rollingContext;
       appOpts.calendar = { sql, tenantId };
+      appOpts.stories = new StoryService({ sql, tenantId });
+      appOpts.templateParser = new TemplateParserService({ sql, tenantId });
       appOpts.stagedAttachments = stagedAttachments;
       const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();
       let validatedDecisionModel: string | undefined;

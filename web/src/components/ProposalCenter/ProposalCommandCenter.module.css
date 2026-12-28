@@ -1716,3 +1716,88 @@
   text-decoration: underline;
 }
 
+/* R3-20 (D14): 1-click Link to existing story confirmation banner */
+.storyLinkBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #FFFFFF;
+  border: 1px solid #DCE5F2;
+  border-left: 3px solid #1E63E9;
+  font-size: 12.5px;
+  color: #0F172A;
+}
+
+.storyLinkBannerLinked {
+  border-left-color: #10B981;
+  background: #F4FBF7;
+}
+
+.storyLinkContent {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.storyLinkText {
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.storyLinkActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.storyLinkBtn {
+  border: 1px solid #1E63E9;
+  background: #1E63E9;
+  color: #FFFFFF;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.storyLinkBtn:hover:not(:disabled) {
+  background: #1752C9;
+  border-color: #1752C9;
+}
+
+.storyLinkBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.storyDismissBtn {
+  border: 1px solid #DCE5F2;
+  background: #FFFFFF;
+  color: #475569;
+  border-radius: 8px;
+  padding: 5px 9px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.storyDismissBtn:hover:not(:disabled) {
+  background: #EEF3FA;
+  color: #0F172A;
+}
+
+.storyLinkError {
+  width: 100%;
+  font-size: 11.5px;
+  color: #B91C1C;
+}

@@ -11,6 +11,7 @@ export const INTERNAL_RECORD_KINDS_LIST = [
   'study_entry',
   'workspace_context_card',
   'ml_model_weights',
+  'parser_template',
 ] as const;
 
 export type InternalRecordKind = (typeof INTERNAL_RECORD_KINDS_LIST)[number];

@@ -1333,5 +1333,81 @@ describe('ProposalCommandCenter (V2-36)', () => {
       expect(onDeleteStagedAttachment).toHaveBeenCalledWith('staged-first')
     })
   })
-})
 
+  it('R3-20: shows 1-click Link to existing story banner without silent auto-merge, dispatches nambox:stories-updated on click, and hides on PHI mail', async () => {
+    const onSuggestStory = vi.fn(async () => ({
+      story_id: 'story-99',
+      title: 'Annual Health Policy Renewal',
+      vendor: 'ShieldCare',
+      reference_no: 'POL-9921',
+    }))
+    const onLinkStory = vi.fn(async () => ({ linked: true }))
+    const updatedSpy = vi.fn()
+    window.addEventListener('nambox:stories-updated', updatedSpy)
+
+    try {
+      const mail = makeSyntheticMail()
+      const { rerender } = render(
+        <ProposalCommandCenter
+          mail={mail}
+          tagOptions={TAG_OPTIONS}
+          onSuggestStory={onSuggestStory}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+
+      // Banner renders with matching story title and ref, and NEVER silently auto-merges
+      const banner = await screen.findByTestId('story-link-banner')
+      expect(banner.textContent).toContain('Matches open story:')
+      expect(banner.textContent).toContain('Annual Health Policy Renewal')
+      expect(banner.textContent).toContain('Ref POL-9921')
+      expect(onLinkStory).not.toHaveBeenCalled()
+
+      // Clicking Link to existing story links explicitly and dispatches nambox:stories-updated
+      fireEvent.click(screen.getByTestId('link-to-story-btn'))
+      await waitFor(() => {
+        expect(onLinkStory).toHaveBeenCalledWith(
+          'story-99',
+          expect.objectContaining({ mail_id: mail.id }),
+        )
+      })
+      expect(await screen.findByTestId('story-linked-confirmation')).toBeTruthy()
+      expect(screen.getByTestId('story-linked-confirmation').textContent).toBe(
+        'Linked to Annual Health Policy Renewal',
+      )
+      expect(updatedSpy).toHaveBeenCalledTimes(1)
+
+      // Strict PHI isolation: on Patient / Classified mail, never query suggestStory or render banner
+      const phiSuggestSpy = vi.fn(async () => ({
+        story_id: 'story-phi',
+        title: 'Should Never Appear',
+      }))
+      const phiMail = makeSyntheticMail({
+        story_link_suggestion: {
+          story_id: 'story-phi',
+          title: 'Should Never Appear',
+          reference_no: 'PHI-001',
+        },
+      })
+      rerender(
+        <ProposalCommandCenter
+          mail={phiMail}
+          tagOptions={TAG_OPTIONS}
+          isPatientClassified
+          onSuggestStory={phiSuggestSpy}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      expect(screen.queryByTestId('story-link-banner')).toBeNull()
+      expect(phiSuggestSpy).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('nambox:stories-updated', updatedSpy)
+    }
+  })
+})

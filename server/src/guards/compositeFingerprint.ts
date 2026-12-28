@@ -45,6 +45,7 @@ export interface CompositeAttachmentLike {
 export interface CompositeMailInput {
   sender: string;
   recipient?: string;
+  recipient_profile?: string | null;
   subject: string;
   body_text?: string;
   list_id?: string | null;
@@ -59,6 +60,7 @@ export interface CompositeFingerprint {
   sender_domain: string;
   sender_email: string;
   list_id: string | null;
+  recipient_profile: string | null;
   subject_pattern: string;
   mail_category: CompositeMailCategory;
   has_attachment: boolean;
@@ -71,6 +73,7 @@ export interface CompositeFingerprint {
 export interface CompositeRuleWhen {
   sender?: string;
   recipient?: string;
+  recipient_profile?: string;
   subject_has?: string;
   subject_pattern?: string;
   list_id?: string;
@@ -239,6 +242,9 @@ export function computeCompositeFingerprint(mail: CompositeMailInput): Composite
     || STATEMENT_RE.test(`${subject}\n${body.slice(0, 1000)}`)
     || INVOICE_RE.test(`${subject}\n${body.slice(0, 1000)}`);
 
+  const recipient_profile = typeof mail.recipient_profile === 'string' && mail.recipient_profile.trim()
+    ? mail.recipient_profile.trim().toLowerCase()
+    : null;
   const subject_pattern = normalizeSubjectPattern(subject);
   const attPart = has_attachment
     ? `att:${attachment_exts.length > 0 ? attachment_exts.join(',') : 'any'}`
@@ -247,6 +253,7 @@ export function computeCompositeFingerprint(mail: CompositeMailInput): Composite
     sender_domain,
     sender_email,
     list_id ?? '',
+    ...(recipient_profile ? [`rp:${recipient_profile}`] : []),
     mail_category,
     attPart,
     subject_pattern,
@@ -256,6 +263,7 @@ export function computeCompositeFingerprint(mail: CompositeMailInput): Composite
     sender_domain,
     sender_email,
     list_id,
+    recipient_profile,
     subject_pattern,
     mail_category,
     has_attachment,
@@ -395,6 +403,14 @@ export function explainCompositeRuleMatch(
     }
   }
 
+  if (typeof when.recipient_profile === 'string' && when.recipient_profile.trim() !== '') {
+    checked += 1;
+    const expectedProfile = when.recipient_profile.trim().toLowerCase();
+    if (mailFingerprint.recipient_profile !== expectedProfile) {
+      return { matched: false, breakout: false, reason: 'recipient_profile mismatch', mailFingerprint };
+    }
+  }
+
   if (typeof when.subject_has === 'string' && when.subject_has.trim() !== '') {
     checked += 1;
     if (!(mail.subject ?? '').toLowerCase().includes(when.subject_has.trim().toLowerCase())) {
@@ -443,6 +459,9 @@ export function explainCompositeRuleMatch(
     }
     if (lf.list_id !== undefined && lf.list_id !== null && mailFingerprint.list_id !== normalizeListId(lf.list_id)) {
       return { matched: false, breakout: false, reason: 'learned list_id mismatch', mailFingerprint };
+    }
+    if (lf.recipient_profile && mailFingerprint.recipient_profile !== lf.recipient_profile.trim().toLowerCase()) {
+      return { matched: false, breakout: false, reason: 'learned recipient_profile mismatch', mailFingerprint };
     }
     if (lf.mail_category && mailFingerprint.mail_category !== lf.mail_category) {
       return { matched: false, breakout: true, reason: 'learned mail_category mismatch', mailFingerprint };

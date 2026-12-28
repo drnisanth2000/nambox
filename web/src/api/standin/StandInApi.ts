@@ -599,7 +599,9 @@ export class StandInApi implements NamBoxApi {
 
   private _checkRule(r: Pick<Rule, 'name' | 'when' | 'then'>): void {
     const tags = this._workspaceTags();
-    const conditions = Object.values(r.when ?? {}).filter((v) => typeof v === 'string' && v.trim() !== '');
+    const conditions = Object.values(r.when ?? {}).filter(
+      (v) => (typeof v === 'string' && v.trim() !== '') || typeof v === 'boolean',
+    );
     if (typeof r.name !== 'string' || r.name.trim() === '') throw new ApiError(422, 'invalid_params', 'A rule needs a name');
     if (conditions.length === 0) throw new ApiError(422, 'invalid_params', 'A rule needs at least one condition');
     if (!Array.isArray(r.then?.add_tags) || r.then.add_tags.length === 0

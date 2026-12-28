@@ -63,7 +63,7 @@ interface StoredError {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const WHEN_KEYS = new Set([
-  'sender', 'recipient', 'subject_has', 'subject_pattern', 'list_id', 'mail_category', 'has_attachment',
+  'sender', 'recipient', 'recipient_profile', 'subject_has', 'subject_pattern', 'list_id', 'mail_category', 'has_attachment',
 ]);
 const PATCH_KEYS = new Set(['name', 'when', 'then', 'enabled']);
 const VALID_ACTIONS = new Set(['keep', 'archive', 'reply', 'trash']);

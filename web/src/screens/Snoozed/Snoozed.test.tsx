@@ -159,4 +159,25 @@ describe('Snoozed screen (R3-15)', () => {
     expect(await screen.findByTestId('snoozed-empty')).toBeTruthy()
     expect(loadSnoozed).toHaveBeenCalledTimes(2)
   })
+
+  it('preserves the original snoozed_until instant when only the note changes during Reschedule', async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = []
+    const mockFetch: typeof globalThis.fetch = vi.fn(async (input, init) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+      calls.push({ url: String(input), body })
+      return new Response(JSON.stringify({ id: 'mail-snz-1' }), { status: 200 })
+    })
+
+    render(<Snoozed loadSnoozed={async () => sampleSnoozed()} fetchImpl={mockFetch} />)
+
+    fireEvent.click(await screen.findByTestId('snoozed-reschedule-btn-mail-snz-1'))
+    fireEvent.change(screen.getByLabelText('Reschedule note'), { target: { value: 'Updated note only' } })
+    fireEvent.click(screen.getByTestId('snoozed-reschedule-save-mail-snz-1'))
+
+    await waitFor(() => {
+      expect(calls.length).toBe(1)
+    })
+    expect(calls[0]?.body.snoozed_until).toBe('2026-12-29T09:30:00Z')
+    expect(calls[0]?.body.snooze_note).toBe('Updated note only')
+  })
 })

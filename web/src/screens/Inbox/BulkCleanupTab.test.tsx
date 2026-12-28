@@ -214,4 +214,58 @@ describe('BulkCleanupTab (R3-14)', () => {
       undoes_action_id: 'act-trash-1',
     })
   })
+
+  it('does NOT report success or remove row when onRescuePersist rejects', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    const onMutated = vi.fn()
+    render(
+      <BulkCleanupTab
+        loadGroups={async () => ({ groups: makeSampleGroups(), total_count: 3 })}
+        onRescuePersist={async () => { throw new Error('Persist failed') }}
+        onMutated={onMutated}
+      />,
+    )
+
+    fireEvent.click(await screen.findByTestId('bulk-keep-mail-1'))
+    expect(await screen.findByTestId('bulk-cleanup-error')).toBeTruthy()
+    expect(screen.getByTestId('bulk-cleanup-error').textContent).toContain('Persist failed')
+    expect(screen.getByTestId('bulk-row-mail-1')).toBeTruthy()
+    expect(screen.queryByTestId('bulk-cleanup-notice')).toBeNull()
+    expect(onMutated).not.toHaveBeenCalled()
+  })
+
+  it('retains the Undo button when mail.untrash_batch fails so the user can retry', async () => {
+    const mockFetch: typeof globalThis.fetch = vi.fn(async (input, init) => {
+      const url = String(input)
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+      if (url.endsWith('/api/v1/actions') && body.action_type === 'mail.trash_batch') {
+        return new Response(JSON.stringify({ id: 'act-trash-2', action_hash: 'h-2', state: 'pending' }), { status: 200 })
+      }
+      if (url.includes('/act-trash-2/approve')) {
+        return new Response(JSON.stringify({
+          id: 'act-trash-2',
+          state: 'approved',
+          receipt: { trashed_ids: ['mail-1'] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ message: 'Transient untrash failure' }), { status: 500 })
+    })
+
+    render(
+      <BulkCleanupTab
+        loadGroups={async () => ({ groups: makeSampleGroups(), total_count: 3 })}
+        fetchImpl={mockFetch}
+      />,
+    )
+
+    fireEvent.click(await screen.findByLabelText('Select 50% off weekend sale'))
+    fireEvent.click(screen.getByTestId('bulk-cleanup-move-bin-btn'))
+    expect(await screen.findByTestId('bulk-cleanup-undo-toast')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId('bulk-cleanup-undo-btn'))
+    expect(await screen.findByTestId('bulk-cleanup-error')).toBeTruthy()
+    expect(screen.getByTestId('bulk-cleanup-undo-btn')).toBeTruthy()
+  })
 })

@@ -60,17 +60,45 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
   // ALL groups and rows strictly start UNCHECKED by default.
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [busy, setBusy] = useState(false)
-  const [rescuingId, setRescuingId] = useState<string | null>(null)
+  const [rescuingIds, setRescuingIds] = useState<Set<string>>(() => new Set())
+  const rescuingIdsRef = useRef<Set<string>>(new Set())
   const [undoBanner, setUndoBanner] = useState<ActiveUndoBanner | null>(null)
   const undoBannerRef = useRef<ActiveUndoBanner | null>(null)
   const mountedRef = useRef(true)
   const nonceRef = useRef(0)
+
+  const markRescuing = useCallback((id: string, active: boolean) => {
+    if (active) rescuingIdsRef.current.add(id)
+    else rescuingIdsRef.current.delete(id)
+    setRescuingIds(new Set(rescuingIdsRef.current))
+  }, [])
 
   const clearUndoTimers = useCallback((banner: ActiveUndoBanner | null) => {
     if (!banner) return
     window.clearTimeout(banner.timerId)
     window.clearInterval(banner.tickId)
   }, [])
+
+  const startUndoCountdown = useCallback((banner: ActiveUndoBanner) => {
+    clearUndoTimers(banner)
+    banner.tickId = window.setInterval(() => {
+      if (!mountedRef.current) return
+      setUndoBanner((prev) =>
+        prev && prev.actionId === banner.actionId
+          ? { ...prev, secondsLeft: Math.max(0, prev.secondsLeft - 1) }
+          : prev,
+      )
+    }, 1000)
+    banner.timerId = window.setTimeout(() => {
+      clearUndoTimers(banner)
+      if (undoBannerRef.current?.actionId === banner.actionId) {
+        undoBannerRef.current = null
+      }
+      if (mountedRef.current) {
+        setUndoBanner((prev) => (prev?.actionId === banner.actionId ? null : prev))
+      }
+    }, Math.max(1000, banner.secondsLeft * 1000))
+  }, [clearUndoTimers])
 
   useEffect(() => {
     mountedRef.current = true
@@ -161,8 +189,8 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
   }, [])
 
   const handleKeepInInbox = useCallback(async (item: BulkCleanupItem) => {
-    if (rescuingId) return
-    setRescuingId(item.id)
+    if (rescuingIdsRef.current.has(item.id)) return
+    markRescuing(item.id, true)
     setError(null)
     try {
       await trainMlApproved({
@@ -170,11 +198,7 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
         disposition: 'keep',
       })
       if (onRescuePersist) {
-        try {
-          await onRescuePersist(item)
-        } catch {
-          // Gracefully ignore persistence errors in standalone harnesses
-        }
+        await onRescuePersist(item)
       }
       if (!mountedRef.current) return
       setGroups((prev) =>
@@ -197,25 +221,28 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
       if (!mountedRef.current) return
       setError(err instanceof Error ? err.message : 'Could not rescue mail to Inbox.')
     } finally {
-      if (mountedRef.current) setRescuingId(null)
+      if (mountedRef.current) markRescuing(item.id, false)
     }
-  }, [onMutated, rescuingId])
+  }, [markRescuing, onMutated, onRescuePersist])
+
+  const selectedHasRescuing = useMemo(
+    () => Array.from(selectedIds).some((id) => rescuingIds.has(id)),
+    [rescuingIds, selectedIds],
+  )
 
   const handleMoveSelectedToBin = useCallback(async () => {
     const ids = Array.from(selectedIds).slice(0, MAX_BULK_CLEANUP_SWEEP).sort()
     if (ids.length === 0 || busy) return
+    if (ids.some((id) => rescuingIdsRef.current.has(id))) {
+      setNotice('Please wait for Keep in Inbox rescue to finish before sweeping.')
+      return
+    }
     setBusy(true)
     setError(null)
     setNotice(null)
     nonceRef.current += 1
     const key = `r3-bulk-bin-${ids.length}-${Date.now()}-${nonceRef.current}`.slice(0, 180)
-    const idSet = new Set(ids)
-    const snapshotItems: BulkCleanupItem[] = []
-    for (const g of groups) {
-      for (const item of g.items) {
-        if (idSet.has(item.id)) snapshotItems.push(item)
-      }
-    }
+    const requestedIdSet = new Set(ids)
 
     try {
       const approved = await proposeAndApproveAction(
@@ -230,44 +257,61 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
       )
       if (!mountedRef.current) return
 
+      if (approved.outcome === 'failed') {
+        setError('Could not move selected emails to Bin.')
+        return
+      }
+
+      // Derive the exact committed mail IDs from the action receipt or approved params when present.
+      const receipt = approved.receipt && typeof approved.receipt === 'object'
+        ? (approved.receipt as Record<string, unknown>)
+        : null
+      const rawCommitted =
+        (Array.isArray(receipt?.trashed_ids) ? receipt.trashed_ids : null)
+        ?? (Array.isArray(receipt?.committed_ids) ? receipt.committed_ids : null)
+        ?? (Array.isArray(receipt?.mail_ids) ? receipt.mail_ids : null)
+        ?? (Array.isArray(approved.params?.mail_ids) ? approved.params.mail_ids : null)
+      const committedIds = rawCommitted
+        ? rawCommitted.filter((v): v is string => typeof v === 'string' && requestedIdSet.has(v))
+        : ids
+      if (committedIds.length === 0) {
+        setError('No emails were moved to Bin.')
+        return
+      }
+      const committedSet = new Set(committedIds)
+      const snapshotItems: BulkCleanupItem[] = []
+      for (const g of groups) {
+        for (const item of g.items) {
+          if (committedSet.has(item.id)) snapshotItems.push(item)
+        }
+      }
+
       setGroups((prev) =>
         prev
           .map((g) => {
-            const remaining = g.items.filter((i) => !idSet.has(i.id))
+            const remaining = g.items.filter((i) => !committedSet.has(i.id))
             return { ...g, count: remaining.length, items: remaining }
           })
           .filter((g) => g.items.length > 0),
       )
-      setSelectedIds(new Set())
+      setSelectedIds((prev) => {
+        const next = new Set(prev)
+        for (const id of committedIds) next.delete(id)
+        return next
+      })
 
       clearUndoTimers(undoBannerRef.current)
       const banner: ActiveUndoBanner = {
         actionId: approved.id,
-        mailIds: ids,
+        mailIds: committedIds,
         restoredItems: snapshotItems,
         secondsLeft: 5,
         timerId: 0,
         tickId: 0,
       }
-      banner.tickId = window.setInterval(() => {
-        if (!mountedRef.current) return
-        setUndoBanner((prev) =>
-          prev && prev.actionId === banner.actionId
-            ? { ...prev, secondsLeft: Math.max(0, prev.secondsLeft - 1) }
-            : prev,
-        )
-      }, 1000)
-      banner.timerId = window.setTimeout(() => {
-        clearUndoTimers(banner)
-        if (undoBannerRef.current?.actionId === banner.actionId) {
-          undoBannerRef.current = null
-        }
-        if (mountedRef.current) {
-          setUndoBanner((prev) => (prev?.actionId === banner.actionId ? null : prev))
-        }
-      }, 5000)
       undoBannerRef.current = banner
       setUndoBanner(banner)
+      startUndoCountdown(banner)
       onMutated?.()
     } catch (err) {
       if (!mountedRef.current) return
@@ -275,7 +319,7 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
     } finally {
       if (mountedRef.current) setBusy(false)
     }
-  }, [busy, clearUndoTimers, fetchImpl, groups, onMutated, selectedIds])
+  }, [busy, clearUndoTimers, fetchImpl, groups, onMutated, selectedIds, startUndoCountdown])
 
   const handleUndoSweep = useCallback(async () => {
     if (busy) {
@@ -284,13 +328,12 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
     }
     const active = undoBannerRef.current
     if (!active) return
-    if (!active.actionId) {
+    if (!active.actionId || active.mailIds.length === 0) {
       setError('Cannot undo yet — the batch action ID is not settled.')
       return
     }
+    // Pause countdown while undo is in flight, but retain Undo banner until untrash succeeds!
     clearUndoTimers(active)
-    undoBannerRef.current = null
-    setUndoBanner(null)
     setBusy(true)
     setError(null)
     nonceRef.current += 1
@@ -310,16 +353,25 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
       if (!mountedRef.current) return
+      if (undoBannerRef.current?.actionId === active.actionId) {
+        undoBannerRef.current = null
+      }
+      setUndoBanner((prev) => (prev?.actionId === active.actionId ? null : prev))
       setNotice(`Restored ${active.mailIds.length} email(s) from Bin.`)
       await fetchCleanup()
       onMutated?.()
     } catch (err) {
       if (!mountedRef.current) return
       setError(err instanceof Error ? err.message : 'Could not undo Bin sweep.')
+      // Keep the Undo control available for retry with a refreshed countdown
+      const retryBanner: ActiveUndoBanner = { ...active, secondsLeft: 5 }
+      undoBannerRef.current = retryBanner
+      setUndoBanner(retryBanner)
+      startUndoCountdown(retryBanner)
     } finally {
       if (mountedRef.current) setBusy(false)
     }
-  }, [busy, clearUndoTimers, fetchCleanup, fetchImpl, onMutated])
+  }, [busy, clearUndoTimers, fetchCleanup, fetchImpl, onMutated, startUndoCountdown])
 
   const selectedCount = selectedIds.size
 
@@ -352,7 +404,7 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
           <button
             type="button"
             className={css.primaryBtn}
-            disabled={selectedCount === 0 || busy}
+            disabled={selectedCount === 0 || busy || selectedHasRescuing}
             data-testid="bulk-cleanup-move-bin-btn"
             onClick={() => void handleMoveSelectedToBin()}
           >
@@ -473,12 +525,12 @@ export function BulkCleanupTab({ loadGroups, onRescuePersist, onMutated, fetchIm
                           <button
                             type="button"
                             className={css.keepBtn}
-                            disabled={busy || rescuingId === item.id}
+                            disabled={busy || rescuingIds.has(item.id)}
                             data-testid={`bulk-keep-${item.id}`}
                             onClick={() => void handleKeepInInbox(item)}
                           >
                             <Icon name="inbox" size={12} />
-                            <span>{rescuingId === item.id ? 'Keeping…' : 'Keep in Inbox'}</span>
+                            <span>{rescuingIds.has(item.id) ? 'Keeping…' : 'Keep in Inbox'}</span>
                           </button>
                         </div>
                       </li>

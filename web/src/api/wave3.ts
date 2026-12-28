@@ -68,12 +68,7 @@ export interface BulkCleanupResponse {
   total_count: number
 }
 
-export interface SnoozeMutationResponse {
-  ok: boolean
-  record_id?: string
-  snoozed_until?: string | null
-  snooze_note?: string | null
-}
+export type SnoozeMutationResponse = RecordView
 
 export interface UnsubscribePlanInfo {
   tier: 1 | 2 | 3
@@ -83,6 +78,31 @@ export interface UnsubscribePlanInfo {
   targetUrl?: string
   targetMailto?: string
   dkimVerified: boolean
+}
+
+const CONTROL_CHAR_RE = /[\r\n\u0000-\u001f\u007f]/
+const SINGLE_ADDR_RE = /^[^\s@<>,"';]+@[^\s@<>,"';]+\.[^\s@<>,"';]+$/
+
+/** Mirrors server/src/mail/out/unsubscribe.ts parseSanitizedMailto for preview accuracy. */
+export function parseSanitizedMailtoPreview(rawMailto: string): { address: string; domain: string } | null {
+  if (typeof rawMailto !== 'string' || CONTROL_CHAR_RE.test(rawMailto)) return null
+  const trimmed = rawMailto.trim()
+  if (!/^mailto:/i.test(trimmed)) return null
+  const withoutScheme = trimmed.slice('mailto:'.length)
+  const qIndex = withoutScheme.indexOf('?')
+  const rawAddr = (qIndex >= 0 ? withoutScheme.slice(0, qIndex) : withoutScheme).trim()
+  if (!rawAddr || rawAddr.includes(',') || rawAddr.includes(';')) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawAddr).trim().toLowerCase()
+  } catch {
+    return null
+  }
+  if (CONTROL_CHAR_RE.test(decoded) || !SINGLE_ADDR_RE.test(decoded)) return null
+  const at = decoded.lastIndexOf('@')
+  const domain = decoded.slice(at + 1)
+  if (!domain) return null
+  return { address: decoded, domain }
 }
 
 function extractDomainFromSender(sender: string): string {
@@ -166,18 +186,14 @@ export function detectUnsubscribePlan(mail: RecordView): UnsubscribePlanInfo {
   }
 
   if (mailtoMatch?.[1] && dkimVerified) {
-    const rawMailto = mailtoMatch[1]
-    const strippedAddr = rawMailto.replace(/^mailto:/i, '').split('?')[0]?.trim() || ''
-    const mailtoDomain = strippedAddr.includes('@')
-      ? strippedAddr.split('@')[1]!.toLowerCase()
-      : ''
-    if (mailtoDomain && mailtoDomain === senderDomain) {
+    const parsedMailto = parseSanitizedMailtoPreview(mailtoMatch[1])
+    if (parsedMailto && parsedMailto.domain === senderDomain) {
       return {
         tier: 2,
         tierLabel: 'Tier 2 · Stripped mailto: unsubscribe',
         methodLabel: 'Stripped mailto: (no tracking query params)',
-        targetDomain: mailtoDomain,
-        targetMailto: `mailto:${strippedAddr}`,
+        targetDomain: parsedMailto.domain,
+        targetMailto: `mailto:${parsedMailto.address}`,
         dkimVerified: true,
       }
     }

@@ -77,6 +77,28 @@ describe('wave3 client helpers (R3-12–R3-15)', () => {
     expect(tier3DomainMismatch.tier).toBe(3)
     expect(tier3DomainMismatch.targetDomain).toBe('brand.example')
 
+    // Malformed / multi-recipient / control-char mailto falls back to Tier 3 (matching server parseSanitizedMailto)
+    const tier3MultiAddr = detectUnsubscribePlan(makeMail({
+      sender: 'Offers <news@brand.example>',
+      list_unsubscribe_mailto: 'mailto:a@brand.example,b@brand.example',
+      auth_dkim: 'pass',
+    }))
+    expect(tier3MultiAddr.tier).toBe(3)
+
+    const tier3ControlChar = detectUnsubscribePlan(makeMail({
+      sender: 'Offers <news@brand.example>',
+      list_unsubscribe_mailto: 'mailto:unsub@brand.example\r\nBcc:evil@x.test',
+      auth_dkim: 'pass',
+    }))
+    expect(tier3ControlChar.tier).toBe(3)
+
+    const tier3BadUri = detectUnsubscribePlan(makeMail({
+      sender: 'Offers <news@brand.example>',
+      list_unsubscribe_mailto: 'mailto:%E0%A4%A@brand.example',
+      auth_dkim: 'pass',
+    }))
+    expect(tier3BadUri.tier).toBe(3)
+
     // Legacy raw List-Unsubscribe header fallback still works
     const legacyTier1 = detectUnsubscribePlan(makeMail({
       sender: 'Digest <digest@alerts.example>',

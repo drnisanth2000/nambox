@@ -242,6 +242,27 @@ export function postPinnedHttpsOneClick(
   const { url, pinnedIp, family } = verified;
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let deadline: ReturnType<typeof setTimeout> | null = null;
+    const clearDeadline = () => {
+      if (deadline !== null) {
+        clearTimeout(deadline);
+        deadline = null;
+      }
+    };
+    const finishResolve = (status: number) => {
+      if (settled) return;
+      settled = true;
+      clearDeadline();
+      resolve({ status });
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearDeadline();
+      reject(err);
+    };
+
     const req = reqFn(
       {
         protocol: 'https:',
@@ -269,13 +290,23 @@ export function postPinnedHttpsOneClick(
       },
       (res) => {
         res.resume(); // drain response body without following redirects
-        resolve({ status: res.statusCode ?? 0 });
+        finishResolve(res.statusCode ?? 0);
       },
     );
+    // Finding #2: Absolute wall-clock deadline in addition to socket inactivity timeout
+    // so a slow-drip response cannot hang the mail runner indefinitely.
+    deadline = setTimeout(() => {
+      const err = new Error('RFC 8058 unsubscribe request timed out');
+      req.destroy(err);
+      finishReject(err);
+    }, timeoutMs);
     req.on('timeout', () => {
-      req.destroy(new Error('RFC 8058 unsubscribe request timed out'));
+      const err = new Error('RFC 8058 unsubscribe request timed out');
+      req.destroy(err);
+      finishReject(err);
     });
-    req.on('error', reject);
+    req.on('error', finishReject);
+    req.on('close', clearDeadline);
     req.end(body);
   });
 }
@@ -325,6 +356,7 @@ export interface UnsubscribeMailContext {
   listUnsubscribeMailto?: string | null;
   listUnsubscribeOneClick?: boolean;
   listId?: string | null;
+  recipientProfile?: string | null;
   gmailId?: string | null;
   attachments?: CompositeMailInput['attachments'];
 }
@@ -378,6 +410,7 @@ export async function executeUnsubscribe(
     subject: mail.subject,
     ...(mail.bodyText ? { body_text: mail.bodyText } : {}),
     ...(mail.listId ? { list_id: mail.listId } : {}),
+    ...(mail.recipientProfile ? { recipient_profile: mail.recipientProfile } : {}),
     list_unsubscribe: true,
     ...(mail.attachments ? { attachments: mail.attachments } : {}),
   });

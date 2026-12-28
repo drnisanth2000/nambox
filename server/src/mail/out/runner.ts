@@ -61,6 +61,9 @@ interface MailRow {
   body: string;
   attachments: VersionContent['attachments'];
   trashed: boolean;
+  fields_enc: unknown;
+  body_enc: Buffer | null;
+  sensitivity: string;
 }
 
 const SYSTEM = { id: null, kind: 'system' } as const;
@@ -235,6 +238,7 @@ export class MailActionRunner {
           listId: typeof mail.fields.list_id === 'string' ? mail.fields.list_id : null,
           gmailId: ref?.gmail_id ?? null,
           attachments: rawAttachments,
+          recipientProfile: typeof mail.fields.recipient_profile === 'string' ? mail.fields.recipient_profile : null,
         };
         const targetDomain = typeof a.params.target_domain === 'string' ? a.params.target_domain : '';
         const fromAddress = typeof a.params.from_address === 'string' ? a.params.from_address : null;
@@ -560,6 +564,7 @@ export class MailActionRunner {
                 has_attachment: fp.has_attachment,
                 ...(fp.list_id ? { list_id: fp.list_id } : {}),
                 ...(fp.subject_pattern && fp.subject_pattern !== '(empty)' ? { subject_pattern: fp.subject_pattern } : {}),
+                ...(fp.recipient_profile ? { recipient_profile: fp.recipient_profile } : {}),
               };
               const thenClause: Record<string, Json> = { add_tags: [], action: 'trash' };
               const whenJson = JSON.stringify(whenClause);
@@ -605,6 +610,11 @@ export class MailActionRunner {
                 if (prevState.location !== 'trash') nextState.prior_location = prevState.location;
                 nextState.location = 'trash';
               }
+              const isEncrypted =
+                mail.fields_enc !== null
+                || mail.body_enc !== null
+                || mail.sensitivity === 'phi'
+                || mail.sensitivity === 'vault';
               await changeRecord(tx, this.o.tenantId, {
                 recordId: mail.record_id,
                 baseVersionId: mail.version_id,
@@ -618,6 +628,21 @@ export class MailActionRunner {
                   attachments: mail.attachments,
                   trashed: mail.trashed,
                 },
+                ...(isEncrypted
+                  ? {
+                      encrypted: {
+                        fieldsEnc: mail.fields_enc,
+                        bodyEnc: mail.body_enc,
+                        sensitivity: (
+                          mail.sensitivity === 'phi'
+                          || mail.sensitivity === 'vault'
+                          || mail.sensitivity === 'sensitive'
+                            ? mail.sensitivity
+                            : 'normal'
+                        ),
+                      },
+                    }
+                  : {}),
                 actor: SYSTEM,
                 source: 'approval',
                 action: a.action_type,
@@ -662,7 +687,8 @@ export class MailActionRunner {
     const id = a.params.mail_id;
     if (typeof id !== 'string' || !UUID.test(id)) return undefined;
     const [row] = await tx<MailRow[]>`
-      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed
+      SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body, v.attachments, v.trashed,
+             v.fields_enc, v.body_enc, v.sensitivity
       FROM records r JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ${id} AND r.kind = 'mail'`;
     return row;

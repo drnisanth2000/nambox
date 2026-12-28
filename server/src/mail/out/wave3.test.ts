@@ -1123,4 +1123,221 @@ describe('Wave 3 DB integration: mail.unsubscribe, bulk cleanup, and snooze resu
     lookupFn('unsub.example.test', { all: false }, scalarCb);
     expect(scalarCb).toHaveBeenCalledWith(null, '93.184.216.34', 4);
   });
+
+  it('postPinnedHttpsOneClick enforces an absolute wall-clock deadline (CodeRabbit Re-Review #2)', async () => {
+    const fakeReq = {
+      on: vi.fn(),
+      end: vi.fn(),
+      destroy: vi.fn(),
+    };
+    // Never invokes response callback -> simulates a slow-drip / hung peer.
+    const hangingRequestImpl = vi.fn(() => fakeReq);
+
+    await expect(
+      postPinnedHttpsOneClick(
+        {
+          url: new URL('https://slow.example.test/one-click'),
+          pinnedIp: '93.184.216.34',
+          family: 4,
+        },
+        {
+          timeoutMs: 25,
+          requestImpl: hangingRequestImpl as unknown as Parameters<typeof postPinnedHttpsOneClick>[1] extends { requestImpl?: infer R } ? R : never,
+        },
+      ),
+    ).rejects.toThrow(/timed out/i);
+    expect(fakeReq.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it('CodeRabbit Re-Review #1, #3, #4a, #5: unsubscribe preserves ciphertext & recipient_profile, unsnooze preserves archived with stale snooze, and batch undo restores prior_inbox_state', async () => {
+    const tenantId = '0191a000-0000-7000-8000-000000000097';
+    await createTenant(db.as('nambox_migrate'), tenantId, 'Wave3 ReReview Tenant');
+    const now = new Date('2027-01-15T10:00:00.000Z');
+    const clock = { now: () => now };
+    const api = new ServerApi({ sql: appSql, tenantId, clock });
+    const box = new PretendMailbox(() => now);
+
+    // #1 + #3: Classified mail with recipient_profile='clinic' -> mail.unsubscribe preserves ciphertext and scopes mute rule
+    const encCreated = await withTenant(appSql, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Weekly Promo Digest',
+            sender: 'promo@clinicnews.example.test',
+            recipient_profile: 'clinic',
+            list_id: 'digest.clinicnews.example.test',
+            gmail: { message_key: 'm-enc-unsub', gmail_id: 'gid-enc-unsub', folder_kind: 'inbox' },
+            gmail_state: { read: false, starred: false, location: 'in_folder' },
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    await withTenant(appSql, tenantId, (tx) =>
+      changeRecord(tx, tenantId, {
+        recordId: encCreated.recordId,
+        baseVersionId: encCreated.versionId,
+        content: {
+          fields: {
+            title: 'Weekly Promo Digest',
+            sender: 'promo@clinicnews.example.test',
+            recipient_profile: 'clinic',
+            list_id: 'digest.clinicnews.example.test',
+            gmail: { message_key: 'm-enc-unsub', gmail_id: 'gid-enc-unsub', folder_kind: 'inbox' },
+            gmail_state: { read: false, starred: false, location: 'in_folder' },
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'owner_edit',
+        action: 'record.classify_phi',
+        encrypted: {
+          fieldsEnc: { v: 1, ct: 'unsub-ciphertext' },
+          bodyEnc: Buffer.from('unsub-encrypted-body'),
+          sensitivity: 'phi',
+        },
+      }),
+    );
+    const unsubProp = await api.createActionProposal(
+      'mail.unsubscribe',
+      {
+        mail_id: encCreated.recordId,
+        target_domain: 'clinicnews.example.test',
+        create_mute_rule: true,
+      },
+      'Unsubscribe promo',
+      encCreated.recordId,
+      'w3-rr-unsub-1',
+    );
+    await api.approveAction(unsubProp.id, unsubProp.action_hash, 'w3-rr-unsub-1-ok');
+    const runner = new MailActionRunner({
+      sql: appSql,
+      tenantId,
+      writer: box,
+      now: clock.now,
+    });
+    const runRes = await runner.runApproved();
+    expect(runRes.committed).toBe(1);
+
+    // #1: Verify fields_enc, body_enc, sensitivity preserved after unsubscribe settlement
+    const [afterUnsub] = await withTenant(appSql, tenantId, (tx) => tx<{
+      sensitivity: string; fields_enc: unknown; body_enc: Buffer | null; fields: Record<string, unknown>;
+    }[]>`
+      SELECT v.sensitivity, v.fields_enc, v.body_enc, v.fields
+        FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE r.id = ${encCreated.recordId}::uuid`);
+    expect(afterUnsub!.sensitivity).toBe('phi');
+    expect(afterUnsub!.fields_enc).toEqual({ v: 1, ct: 'unsub-ciphertext' });
+    expect(afterUnsub!.body_enc?.toString('utf8')).toBe('unsub-encrypted-body');
+    expect(afterUnsub!.fields.inbox_state).toBe('archived');
+
+    // #3: Verify persisted composite mute rule carries recipient_profile='clinic' and scopes matching
+    const [ruleRow] = await withTenant(appSql, tenantId, (tx) => tx<{ when_clause: Record<string, unknown> }[]>`
+      SELECT when_clause FROM rules WHERE source = 'learned' LIMIT 1`);
+    expect(ruleRow?.when_clause.recipient_profile).toBe('clinic');
+    expect(
+      matchesCompositeRule(
+        {
+          action: 'trash',
+          when: ruleRow!.when_clause as Record<string, unknown>,
+        },
+        {
+          sender: 'promo@clinicnews.example.test',
+          subject: 'Weekly Promo Digest',
+          list_id: 'digest.clinicnews.example.test',
+          recipient_profile: 'clinic',
+        },
+      ),
+    ).toBe(true);
+    expect(
+      matchesCompositeRule(
+        {
+          action: 'trash',
+          when: ruleRow!.when_clause as Record<string, unknown>,
+        },
+        {
+          sender: 'promo@clinicnews.example.test',
+          subject: 'Weekly Promo Digest',
+          list_id: 'digest.clinicnews.example.test',
+          recipient_profile: 'personal',
+        },
+      ),
+    ).toBe(false);
+
+    // #4a: unsnoozeMail on an archived mail with stale snoozed_until clears snoozed_until while preserving inbox_state='archived'
+    const archWithStale = await withTenant(appSql, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Archived With Stale Snooze',
+            sender: 'stale@example.test',
+            inbox_state: 'archived',
+            snoozed_until: '2027-02-01T10:00:00.000Z',
+            snooze_note: 'Old note',
+          },
+          body: 'Archived body',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+      }),
+    );
+    const unsnoozedArch = await api.unsnoozeMail(archWithStale.recordId);
+    expect(unsnoozedArch.current.fields.inbox_state).toBe('archived');
+    expect(unsnoozedArch.current.fields.snoozed_until).toBeUndefined();
+    expect(unsnoozedArch.current.fields.snooze_note).toBeUndefined();
+    const persistedArch = await api.getRecord(archWithStale.recordId);
+    expect(persistedArch.current.fields.inbox_state).toBe('archived');
+    expect(persistedArch.current.fields.snoozed_until).toBeUndefined();
+
+    // #5: mail.trash_batch + mail.untrash_batch restores prior inbox_state='archived'
+    const rawArchMsg = [
+      'From: Archive Sender <arch@example.test>',
+      'To: owner@example.test',
+      'Subject: Archived Batch Mail',
+      'Message-ID: <w3-rr-arch-1@example.test>',
+      '',
+      'Body.',
+    ].join('\r\n');
+    box.deliver('INBOX', rawArchMsg);
+    await new MailImporter({ sql: appSql, tenantId, client: box, gate: () => 'ordinary' }).importUnread();
+    const [archBatchRow] = await withTenant(appSql, tenantId, (tx) => tx<{ id: string; version_id: string; fields: Record<string, any> }[]>`
+      SELECT r.id, v.id AS version_id, v.fields FROM records r JOIN record_versions v ON v.id = r.current_version_id
+       WHERE v.fields->>'sender' = 'arch@example.test' LIMIT 1`);
+    await withTenant(appSql, tenantId, (tx) =>
+      changeRecord(tx, tenantId, {
+        recordId: archBatchRow!.id,
+        baseVersionId: archBatchRow!.version_id,
+        content: {
+          fields: { ...archBatchRow!.fields, inbox_state: 'archived' },
+          body: 'Body.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: null, kind: 'system' },
+        source: 'owner_edit',
+        action: 'test.archive',
+      }),
+    );
+    const trashBatchProp = await api.createActionProposal('mail.trash_batch', { mail_ids: [archBatchRow!.id] }, 'Batch trash', null, 'w3-rr-tb-1');
+    await api.approveAction(trashBatchProp.id, trashBatchProp.action_hash, 'w3-rr-tb-1-ok');
+    const cRunner = new MailCleanupRunner({ sql: appSql, tenantId, writer: box, now: clock.now });
+    expect(await cRunner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    const undoBatchProp = await proposeUndoBatchTrash(api, trashBatchProp.id, 'w3-rr-ub-1');
+    await api.approveAction(undoBatchProp.id, undoBatchProp.action_hash, 'w3-rr-ub-1-ok');
+    expect(await cRunner.runApproved()).toEqual({ committed: 1, failed: 0, heldByKillSwitch: 0 });
+    const restoredArch = await api.getRecord(archBatchRow!.id);
+    expect(restoredArch.current.fields.inbox_state).toBe('archived');
+  });
 });

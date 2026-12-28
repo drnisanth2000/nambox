@@ -430,6 +430,23 @@ export async function togglePatientInDb(
       if (existingDecrypted?.subject && !restoredFields.title) restoredFields.title = existingDecrypted.subject;
       if (existingDecrypted?.sender && !restoredFields.sender) restoredFields.sender = existingDecrypted.sender;
       if (existingDecrypted?.receivedAt && !restoredFields.received_at) restoredFields.received_at = existingDecrypted.receivedAt;
+      // Finding #4: Retain current version's triage/snooze state (including explicitly cleared values)
+      // rather than resurrecting stale snooze fields from the old encrypted snapshot.
+      if (existingFields.inbox_state !== undefined) {
+        restoredFields.inbox_state = existingFields.inbox_state;
+      } else {
+        delete restoredFields.inbox_state;
+      }
+      if (existingFields.snoozed_until !== undefined) {
+        restoredFields.snoozed_until = existingFields.snoozed_until;
+      } else {
+        delete restoredFields.snoozed_until;
+      }
+      if (existingFields.snooze_note !== undefined) {
+        restoredFields.snooze_note = existingFields.snooze_note;
+      } else {
+        delete restoredFields.snooze_note;
+      }
       nextFields = restoredFields;
       nextBody = existingDecrypted !== null ? existingDecrypted.body : row.body;
       nextSensitivity = 'normal';

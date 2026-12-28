@@ -1852,10 +1852,10 @@ export class ServerApi implements NamBoxApi {
       if (!row) throw new ApiError(404, 'not_found', 'No such mail record');
       if (row.trashed) throw new ApiError(422, 'record_trashed', 'Cannot unsnooze a trashed mail');
 
-      const isCurrentlySnoozed = row.fields.inbox_state === 'snoozed'
-        || (typeof row.fields.snoozed_until === 'string' && row.fields.snoozed_until.trim().length > 0);
-      if (!isCurrentlySnoozed) {
-        // Already archived / done / triage: leave inbox_state untouched rather than resurrecting archived mail.
+      const isCurrentlySnoozed = row.fields.inbox_state === 'snoozed';
+      const hasStaleSnooze = row.fields.snoozed_until !== undefined || row.fields.snooze_note !== undefined;
+      if (!isCurrentlySnoozed && !hasStaleSnooze) {
+        // Already archived / done / triage with no stale snooze metadata: leave untouched.
         const [current] = await this._views(tx, id);
         if (!current) throw new ApiError(404, 'not_found', 'No such mail record');
         return current;
@@ -1863,7 +1863,7 @@ export class ServerApi implements NamBoxApi {
 
       const nextFields: Record<string, Json> = {
         ...row.fields,
-        inbox_state: 'triage',
+        ...(isCurrentlySnoozed ? { inbox_state: 'triage' } : {}),
       };
       delete nextFields.snoozed_until;
       delete nextFields.snooze_note;

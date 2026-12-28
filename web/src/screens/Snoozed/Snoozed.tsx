@@ -65,6 +65,7 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
   const [rescheduleDate, setRescheduleDate] = useState('')
   const [rescheduleTime, setRescheduleTime] = useState('09:00')
   const [rescheduleNote, setRescheduleNote] = useState('')
+  const initialRescheduleRef = useRef<{ id: string; date: string; time: string; iso: string } | null>(null)
   const [eventTick, setEventTick] = useState(0)
   const mountedRef = useRef(true)
   const requestGenRef = useRef(0)
@@ -151,7 +152,7 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
       await unsnoozeMail(item.id, { ...(fetchImpl ? { fetchImpl } : {}) })
       if (!mountedRef.current) return
       setItems((prev) => prev.filter((x) => x.id !== item.id))
-      if (rescheduleId === item.id) setRescheduleId(null)
+      setRescheduleId((prev) => (prev === item.id ? null : prev))
       setNotice(`Returned "${item.title}" to Inbox.`)
       onMutated?.()
     } catch (err) {
@@ -160,22 +161,40 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
     } finally {
       if (mountedRef.current) markRowPending(item.id, false)
     }
-  }, [fetchImpl, markRowPending, onMutated, rescheduleId])
+  }, [fetchImpl, markRowPending, onMutated])
 
   const openReschedule = useCallback((item: SnoozedMailItem) => {
     if (rescheduleId === item.id) {
       setRescheduleId(null)
+      initialRescheduleRef.current = null
       return
     }
+    const initDate = toDateInputValue(item.snoozed_until)
+    const initTime = toTimeInputValue(item.snoozed_until)
+    initialRescheduleRef.current = {
+      id: item.id,
+      date: initDate,
+      time: initTime,
+      iso: item.snoozed_until,
+    }
     setRescheduleId(item.id)
-    setRescheduleDate(toDateInputValue(item.snoozed_until))
-    setRescheduleTime(toTimeInputValue(item.snoozed_until))
+    setRescheduleDate(initDate)
+    setRescheduleTime(initTime)
     setRescheduleNote(item.snooze_note ?? '')
   }, [rescheduleId])
 
   const handleSaveReschedule = useCallback(async (item: SnoozedMailItem) => {
     if (pendingIdsRef.current.has(item.id)) return
-    const nextIso = combineLocalDateTimeToIso(rescheduleDate, rescheduleTime)
+    const init = initialRescheduleRef.current
+    const dateAndTimeUnchanged =
+      init !== null
+      && init.id === item.id
+      && init.date === rescheduleDate
+      && init.time === rescheduleTime
+      && Number.isFinite(Date.parse(init.iso))
+    const nextIso = dateAndTimeUnchanged
+      ? init.iso
+      : combineLocalDateTimeToIso(rescheduleDate, rescheduleTime)
     if (!nextIso) {
       setError('Choose a valid date and time to reschedule.')
       return
@@ -202,7 +221,10 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
             : x,
         ),
       )
-      setRescheduleId(null)
+      setRescheduleId((prev) => (prev === item.id ? null : prev))
+      if (initialRescheduleRef.current?.id === item.id) {
+        initialRescheduleRef.current = null
+      }
       setNotice(`Rescheduled "${item.title}" until ${formatLocalTime(nextIso)}.`)
       onMutated?.()
     } catch (err) {

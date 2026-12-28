@@ -36,7 +36,7 @@ import {
 import type { RecordView, SlimRecordItem, Version } from '../api/contract'
 import { formatAuditAction, formatAuditOutcome, formatAuditReason, formatLocalTime } from '../ui/formatTime'
 import { ScreenHeader } from '../ui/ScreenHeader'
-import { useApi, useLiveEventsSync, useSwrCache, useV2Api, useWriteCount } from './ApiContext'
+import { useApi, useLiveEventsSync, useNotifyWrite, useSwrCache, useV2Api, useWriteCount } from './ApiContext'
 import { CommandPalette } from './CommandPalette'
 import { Icon } from './icons'
 import { applyPreferences, browserStorage, loadPreferences, savePreferences, type UiPreferences } from './preferences'
@@ -635,6 +635,7 @@ function AuthenticatedShell({
 }) {
   const api = useApi()
   const cache = useSwrCache()
+  const notifyWrite = useNotifyWrite()
   const writes = useWriteCount()
   const route = useRoute()
   const search = useLocationSearch()
@@ -806,10 +807,11 @@ function AuthenticatedShell({
     const timer = window.setTimeout(() => {
       cache.invalidate('shell:snoozed-count')
       cache.invalidate('shell:bootstrap')
+      notifyWrite()
       setSnoozedRefreshTick((n) => n + 1)
     }, delayMs)
     return () => window.clearTimeout(timer)
-  }, [cache, earliestSnoozeWakeMs])
+  }, [cache, earliestSnoozeWakeMs, notifyWrite])
 
   const navCounts = useMemo<SidebarCounts | undefined>(() => {
     const c = bootstrapState.data?.counts

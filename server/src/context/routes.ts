@@ -22,8 +22,22 @@ function notBuilt(c: Context) {
   return c.json({ code: 'not_built', message: 'This part of NamBox is not built yet' }, 501);
 }
 
+class InvalidJsonBodyError extends Error {
+  readonly status = 400 as const;
+  readonly code = 'invalid_json' as const;
+  constructor() {
+    super('Request body must be valid JSON');
+    this.name = 'InvalidJsonBodyError';
+  }
+}
+
 async function parseJsonObject(c: Context): Promise<Record<string, unknown>> {
-  const raw: unknown = await c.req.json();
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    throw new InvalidJsonBodyError();
+  }
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new ContextCardValidationError('invalid_params', 'Request body must be a JSON object');
   }
@@ -31,6 +45,9 @@ async function parseJsonObject(c: Context): Promise<Record<string, unknown>> {
 }
 
 function handleCardError(c: Context, err: unknown) {
+  if (err instanceof InvalidJsonBodyError) {
+    return c.json({ code: err.code, message: err.message }, 400);
+  }
   if (err instanceof ContextCardPiiBlockedError) {
     return c.json({ code: err.code, message: err.message, hits: err.hits }, 422);
   }

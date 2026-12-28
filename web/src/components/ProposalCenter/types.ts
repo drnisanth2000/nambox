@@ -146,6 +146,7 @@ export interface EngineProposalOption {
   decode_mismatch?: boolean
   unsubscribe_recommended?: boolean
   assistant_note?: string
+  context_layers_used?: string[]
   rolling_context_layers?: string[]
 }
 

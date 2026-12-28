@@ -618,13 +618,14 @@ export class RollingContextService {
         LIMIT 12`;
 
       // Layer D: Last 5 verified same-thread / same-person kept_summary entries
-      // Explicitly SQL-excludes phi, vault, held, patient_classified, fields_enc, body_enc.
+      // Explicitly SQL-excludes phi, vault, held, patient_classified, telemetry_excluded, fields_enc, body_enc.
+      // Requires verifiedSender (auth_dmarc === 'pass' OR aligned auth_dkim === 'pass') for BOTH thread & person matches.
       const personEmails = verifiedSender
         ? (matchedPerson ? matchedPerson.email_addresses.map((e) => e.toLowerCase()) : (senderEmail ? [senderEmail] : []))
         : [];
 
       let historyRows: HistorySummaryRow[] = [];
-      if (threadId || personEmails.length > 0) {
+      if (verifiedSender && (threadId || personEmails.length > 0)) {
         const candidateRows = await tx<HistorySummaryRow[]>`
           SELECT r.id AS record_id,
                  COALESCE(v.fields->>'title', '') AS title,
@@ -638,15 +639,21 @@ export class RollingContextService {
             AND v.trashed = false
             AND v.fields_enc IS NULL
             AND v.body_enc IS NULL
-            AND COALESCE(v.sensitivity, 'normal') <> 'phi'
+            AND COALESCE(v.sensitivity, 'normal') NOT IN ('phi', 'vault')
+            AND lower(COALESCE(v.fields->>'sensitivity', 'normal')) NOT IN ('phi', 'vault')
             AND COALESCE(v.fields->>'held', '') = ''
             AND COALESCE(v.fields->>'vault', '') = ''
             AND COALESCE((v.fields->>'patient_classified')::boolean, false) = false
+            AND COALESCE((v.fields->>'telemetry_excluded')::boolean, false) = false
             AND COALESCE(v.fields->>'kept_summary', '') <> ''
             AND (
               (${threadId !== null} AND v.fields->>'thread_id' = ${threadId ?? ''})
               OR (
                 ${personEmails.length > 0}
+                AND EXISTS (
+                  SELECT 1 FROM unnest(${personEmails}::text[]) AS pe
+                  WHERE position(pe IN lower(COALESCE(v.fields->>'sender', ''))) > 0
+                )
                 AND (
                   lower(COALESCE(v.fields->>'auth_dmarc', '')) = 'pass'
                   OR (
@@ -657,7 +664,7 @@ export class RollingContextService {
               )
             )
           ORDER BY v.created_at DESC
-          LIMIT 50`;
+          LIMIT 25`;
 
         const emailSet = new Set(personEmails);
         for (const row of candidateRows) {
@@ -670,7 +677,6 @@ export class RollingContextService {
             continue;
           }
           if (threadId) {
-            // Confirm thread_id match when not matched by person email
             const [tMatch] = await tx<{ matched: boolean }[]>`
               SELECT (v.fields->>'thread_id' = ${threadId}) AS matched
               FROM records r JOIN record_versions v ON v.id = r.current_version_id
@@ -799,17 +805,13 @@ export class RollingContextService {
     const shouldWipeTempCodebook = !opts.codebook;
     try {
       let rawInner = activeCodebook.escapeBracketLookalikes(sections.join('\n\n'));
-      // If a matched person card has a real display_label, ensure it is coded via a dedicated
-      // ephemeral LiveCodebook term pass so the real name NEVER appears in plaintext in the prompt.
+      // If a matched person card has a real display_label, code it via activeCodebook so the real
+      // name NEVER egresses in plaintext AND decode-back restores it cleanly if the LLM echoes the token.
       if (person && person.display_label.trim().length >= 3) {
         const label = sanitizePromptLine(person.display_label);
         const personLabelRe = new RegExp(`(?<![\\p{L}\\p{N}_\\[])(?:${escapeRegExp(label)})(?![\\p{L}\\p{N}_\\]])`, 'giu');
-        const personCb = new LiveCodebook({
-          customTerms: [{ term: label, token: 'PERSON' }],
-        });
-        const codedLabel = personCb.encode(label);
+        const codedLabel = activeCodebook.encodeTerm(label);
         rawInner = rawInner.replace(personLabelRe, codedLabel);
-        personCb.wipe();
       }
 
       const encodedInner = activeCodebook.encode(rawInner, { preserveExistingTokens: true });

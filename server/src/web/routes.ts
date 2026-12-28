@@ -44,7 +44,7 @@ import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js
 import { mountViewsRoutes, type ViewsRouteDeps } from '../views/routes.js';
 import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
 import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
-import { PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
+import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
 import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
 import {
@@ -400,26 +400,26 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
             const gen2 = sessionCache.captureGeneration();
             session = await auth.verifySession(token);
             if (!session) {
-              sessionCache.deleteByToken(token, { onlyIfPresent: true });
+              const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
               workflowsDigestCache.flushAll();
               deps.guards?.clearSpamCache?.();
-              wipeStagedForTenant();
+              if (evicted) wipeStagedForTenant();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
             if (put2 !== 'stored') {
               workflowsDigestCache.flushAll();
               deps.guards?.clearSpamCache?.();
-              wipeStagedForTenant();
+              if (put2 === 'expired') wipeStagedForTenant();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
           }
         }
       }
       if (!session) {
-        sessionCache.deleteByToken(token, { onlyIfPresent: true });
+        const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
         workflowsDigestCache.flushAll();
-        wipeStagedForTenant();
+        if (evicted) wipeStagedForTenant();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -1449,7 +1449,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       let expiresAt: string | undefined;
 
       if (contentType === 'multipart/form-data') {
-        const form = await c.req.formData();
+        let form: FormData;
+        try {
+          form = await c.req.formData();
+        } catch {
+          return c.json({ code: 'invalid_multipart', message: 'Malformed multipart/form-data payload' }, 400);
+        }
         const fileEntry = form.get('file');
         if (!fileEntry || typeof fileEntry === 'string') {
           return c.json({ code: 'invalid_params', message: 'multipart field "file" is required' }, 422);
@@ -1499,6 +1504,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     }
 
     const record = await deps.records.getRecord(mailId);
+    if (record.kind !== 'mail') {
+      return c.json({ code: 'not_found', message: 'Mail record not found' }, 404);
+    }
+    if (isPhiOrProtectedRecord(record)) {
+      return c.json(
+        { code: 'phi_local_only', message: 'Attachments from Patient / Classified or protected mail cannot be staged for external reply' },
+        403,
+      );
+    }
     const fields = record.current.fields;
     const gmailRef = fields.gmail as { gmail_id?: string | null } | undefined;
     const gmailId = typeof gmailRef?.gmail_id === 'string' ? gmailRef.gmail_id.trim() : '';

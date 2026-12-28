@@ -1358,16 +1358,27 @@ export function ProposalCommandCenter({
 
   const resolvedRollingContextLayers = useMemo<readonly string[] | undefined>(() => {
     if (rollingContextLayers && rollingContextLayers.length > 0) return rollingContextLayers
+    if (activeEngineOption?.context_layers_used && activeEngineOption.context_layers_used.length > 0) {
+      return activeEngineOption.context_layers_used
+    }
     if (activeEngineOption?.rolling_context_layers && activeEngineOption.rolling_context_layers.length > 0) {
       return activeEngineOption.rolling_context_layers
     }
-    const aiField = mail.current.fields.ai_suggestion as { rolling_context_layers?: unknown } | undefined
-    if (Array.isArray(aiField?.rolling_context_layers)) {
-      const cleaned = aiField.rolling_context_layers.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    const aiField = mail.current.fields.ai_suggestion as {
+      context_layers_used?: unknown
+      rolling_context_layers?: unknown
+    } | undefined
+    const rawLayers = Array.isArray(aiField?.context_layers_used)
+      ? aiField.context_layers_used
+      : Array.isArray(aiField?.rolling_context_layers)
+        ? aiField.rolling_context_layers
+        : undefined
+    if (rawLayers) {
+      const cleaned = rawLayers.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       if (cleaned.length > 0) return cleaned
     }
     return undefined
-  }, [activeEngineOption?.rolling_context_layers, mail.current.fields.ai_suggestion, rollingContextLayers])
+  }, [activeEngineOption?.context_layers_used, activeEngineOption?.rolling_context_layers, mail.current.fields.ai_suggestion, rollingContextLayers])
 
   async function handleSaveCalendarEvent() {
     if (savingCalendar) return

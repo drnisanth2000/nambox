@@ -160,8 +160,6 @@ async function requestWave4Json<T>(
   const headers: Record<string, string> = {}
   if (method !== 'GET') {
     headers['Sec-Fetch-Site'] = 'same-origin'
-  }
-  if (method === 'POST' || method === 'PUT') {
     headers['Content-Type'] = 'application/json'
   }
   if (opts.idempotencyKey) {
@@ -334,7 +332,13 @@ function normalizeStagedAttachment(raw: unknown): StagedReplyAttachment {
   const inner = obj.attachment && typeof obj.attachment === 'object' && !Array.isArray(obj.attachment)
     ? (obj.attachment as Record<string, unknown>)
     : obj
-  const id = typeof inner.id === 'string' ? inner.id : typeof inner.staged_id === 'string' ? inner.staged_id : ''
+  const id = typeof inner.attachment_id === 'string'
+    ? inner.attachment_id
+    : typeof inner.id === 'string'
+      ? inner.id
+      : typeof inner.staged_id === 'string'
+        ? inner.staged_id
+        : ''
   const filename = typeof inner.filename === 'string' && inner.filename.trim()
     ? inner.filename.trim()
     : typeof inner.name === 'string' && inner.name.trim()
@@ -623,7 +627,12 @@ export async function stageAttachmentFromMail(
     },
     opts,
   )
-  return normalizeStagedAttachment(data)
+  const normalized = normalizeStagedAttachment(data)
+  return {
+    ...normalized,
+    source: 'original_mail',
+    source_mail_id: normalized.source_mail_id || mailId,
+  }
 }
 
 export async function deleteStagedAttachment(

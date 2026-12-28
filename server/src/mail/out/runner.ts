@@ -340,13 +340,13 @@ export class MailActionRunner {
             if (!(await this.o.sender!.isSendAsVerified(prep.message.from))) {
               throw new SmtpRefused('send_as_unverified');
             }
-            // Re-check the kill switch immediately before SMTP dispatch so a toggle during lookup holds the send.
+            const verifiedAttachments = await resolveVerifiedAttachments();
+            // Re-check the kill switch immediately before SMTP dispatch so a toggle during lookup/decrypt holds the send.
             const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
               const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
               return Boolean(kill?.is_on);
             });
             if (heldNow) return 'heldByKillSwitch';
-            const verifiedAttachments = await resolveVerifiedAttachments();
             const messageToSend: OutgoingMessage = verifiedAttachments.length > 0
               ? { ...prep.message, attachments: verifiedAttachments }
               : prep.message;
@@ -359,12 +359,12 @@ export class MailActionRunner {
             };
           }
         } else if (prep.kind === 'draft') {
+          const verifiedAttachments = await resolveVerifiedAttachments();
           const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
             const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
             return Boolean(kill?.is_on);
           });
           if (heldNow) return 'heldByKillSwitch';
-          const verifiedAttachments = await resolveVerifiedAttachments();
           const draftToSave: DraftMessage = verifiedAttachments.length > 0
             ? { ...prep.draft, attachments: verifiedAttachments }
             : prep.draft;

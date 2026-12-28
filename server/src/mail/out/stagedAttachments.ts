@@ -15,7 +15,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
-import { mkdir, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
 import type { Keyring } from '../../secrets/keyring.js';
 
@@ -329,14 +329,20 @@ export class StagedAttachmentStore {
 
     const attachmentId = randomUUID();
     const sha256 = sha256Hex(buf);
+    const nowMs = this.now().getTime();
+    const maxExpiresMs = nowMs + DEFAULT_STAGED_TTL_MS;
     let expiresDate: Date;
-    if (input.expiresAt) {
-      expiresDate = input.expiresAt instanceof Date ? input.expiresAt : new Date(input.expiresAt);
-      if (Number.isNaN(expiresDate.getTime())) {
-        expiresDate = new Date(this.now().getTime() + DEFAULT_STAGED_TTL_MS);
+    if (input.expiresAt !== undefined) {
+      const parsed = input.expiresAt instanceof Date ? input.expiresAt : new Date(input.expiresAt);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new StagedAttachmentError(422, 'invalid_attachment_type', 'expires_at must be a valid ISO-8601 timestamp');
       }
+      if (parsed.getTime() <= nowMs) {
+        throw new StagedAttachmentError(422, 'attachment_expired', 'expires_at must be in the future');
+      }
+      expiresDate = new Date(Math.min(parsed.getTime(), maxExpiresMs));
     } else {
-      expiresDate = new Date(this.now().getTime() + DEFAULT_STAGED_TTL_MS);
+      expiresDate = new Date(maxExpiresMs);
     }
     const expiresAt = expiresDate.toISOString();
 
@@ -495,16 +501,32 @@ export class StagedAttachmentStore {
       } catch {
         continue;
       }
+      const fileSet = new Set(files);
       for (const file of files) {
-        if (!file.endsWith('.meta.json')) continue;
-        try {
-          const raw = await readFile(join(tPath, file), 'utf8');
-          const rec = JSON.parse(raw) as StoredAttachmentRecord;
-          if (Date.parse(rec.expires_at) <= nowMs) {
-            swept += await this.wipe(rec.tenant_id, [rec.attachment_id]);
+        if (file.endsWith('.meta.json')) {
+          try {
+            const raw = await readFile(join(tPath, file), 'utf8');
+            const rec = JSON.parse(raw) as StoredAttachmentRecord;
+            if (Date.parse(rec.expires_at) <= nowMs) {
+              swept += await this.wipe(rec.tenant_id, [rec.attachment_id]);
+            }
+          } catch {
+            // Ignore malformed meta file
           }
-        } catch {
-          // Ignore malformed meta file
+        } else if (file.endsWith('.enc')) {
+          const id = file.slice(0, -'.enc'.length);
+          const siblingMeta = `${id}.meta.json`;
+          if (!fileSet.has(siblingMeta)) {
+            try {
+              const info = await stat(join(tPath, file));
+              if (nowMs - info.mtimeMs >= DEFAULT_STAGED_TTL_MS) {
+                await unlink(join(tPath, file));
+                swept += 1;
+              }
+            } catch {
+              // Ignore ENOENT / stat errors
+            }
+          }
         }
       }
     }

@@ -257,13 +257,35 @@ export function TransparencyAccordion({
     }
   }
 
+  const CONTEXT_LAYER_LABELS: Record<string, string> = {
+    A: 'Workspace',
+    B: 'Person',
+    C: 'Topic',
+    D: 'Last 5',
+  }
+  const formattedContextLayers = useMemo(() => {
+    if (!rollingContextLayers || rollingContextLayers.length === 0) return []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const raw of rollingContextLayers) {
+      const trimmed = raw.trim()
+      if (!trimmed) continue
+      const mapped = CONTEXT_LAYER_LABELS[trimmed.toUpperCase()] ?? trimmed
+      if (!seen.has(mapped)) {
+        seen.add(mapped)
+        out.push(mapped)
+      }
+    }
+    return out
+  }, [rollingContextLayers])
+
   const rollingContextLabel = isPatientClassified || masked
     ? 'Context: Off (Patient / Classified)'
     : !includeRollingContext
       ? 'Context: Off'
-      : rollingContextLayers && rollingContextLayers.length > 0
-        ? `Context: ${rollingContextLayers.join(' · ')}`
-        : 'Context: Workspace · Person · Last 5'
+      : formattedContextLayers.length > 0
+        ? `Context: ${formattedContextLayers.join(' · ')}`
+        : 'Context: None'
 
   return (
     <div className={css.transparencyWrap} data-testid="llm-transparency-accordion">

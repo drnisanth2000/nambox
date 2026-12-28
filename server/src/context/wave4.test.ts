@@ -7,18 +7,21 @@
 //          Keyring AES-256-GCM at rest, SHA-256 re-verification, deterministic wipe/sweep,
 //          path-scoped 22 MiB listen.ts cap, MailActionRunner send+wipe)
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
+import { LiveCodebook } from '../ai/live/liveCodebook.js';
+import type { AuthService } from '../auth/index.js';
 import { buildCalendarIcs } from '../calendar/ics.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
 import { createRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import {
+  DEFAULT_STAGED_TTL_MS,
   MailActionRunner,
   StagedAttachmentError,
   StagedAttachmentStore,
@@ -752,15 +755,37 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
         }),
       ).toThrow();
 
-      // sweepExpired cleans up expired files
-      const expired = await stagedAttachments.stage(tenantId, {
-        filename: 'old.txt',
-        bytes: Buffer.from('temporary note'),
-        expiresAt: new Date(fixedNow.getTime() - 1000),
+      // Major #7: past expires_at rejected with 422; far-future expires_at clamped to DEFAULT_STAGED_TTL_MS
+      await expect(
+        stagedAttachments.stage(tenantId, {
+          filename: 'past.txt',
+          bytes: Buffer.from('expired'),
+          expiresAt: new Date(fixedNow.getTime() - 1000),
+        }),
+      ).rejects.toMatchObject({ status: 422, code: 'attachment_expired' });
+
+      const farFuture = await stagedAttachments.stage(tenantId, {
+        filename: 'clamped.txt',
+        bytes: Buffer.from('bounded ttl'),
+        expiresAt: new Date(fixedNow.getTime() + 365 * 86_400_000),
       });
-      const swept = await stagedAttachments.sweepExpired(fixedNow);
-      expect(swept).toBeGreaterThanOrEqual(1);
-      await expect(stat(join(stagedDir, tenantId, `${expired.attachment_id}.enc`))).rejects.toThrow();
+      expect(Date.parse(farFuture.expires_at)).toBeLessThanOrEqual(fixedNow.getTime() + DEFAULT_STAGED_TTL_MS);
+
+      // sweepExpired cleans up expired files AND orphaned .enc files older than DEFAULT_STAGED_TTL_MS (Minor #12)
+      const shortLived = await stagedAttachments.stage(tenantId, {
+        filename: 'short.txt',
+        bytes: Buffer.from('temporary note'),
+        expiresAt: new Date(fixedNow.getTime() + 1000),
+      });
+      const orphanPath = join(stagedDir, tenantId, '00000000-0000-4000-8000-000000000099.enc');
+      await writeFile(orphanPath, Buffer.from('orphaned-ciphertext'));
+      const ancient = new Date(fixedNow.getTime() - DEFAULT_STAGED_TTL_MS - 60_000);
+      await utimes(orphanPath, ancient, ancient);
+
+      const swept = await stagedAttachments.sweepExpired(new Date(fixedNow.getTime() + 5000));
+      expect(swept).toBeGreaterThanOrEqual(2);
+      await expect(stat(join(stagedDir, tenantId, `${shortLived.attachment_id}.enc`))).rejects.toThrow();
+      await expect(stat(orphanPath)).rejects.toThrow();
 
       // Deterministic wipeAllForTenant removes remaining files
       await stagedAttachments.wipeAllForTenant(tenantId);
@@ -909,6 +934,260 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
 
       // Staged file MUST be deterministically wiped from disk after commit!
       await expect(stat(join(stagedDir, tenantId, `${staged.attachment_id}.enc`))).rejects.toThrow();
+    });
+
+    it('adversarial hardening: bogus 401 cookie does not wipe staged files (C#3), stage-from-mail blocks PHI/non-mail (C#4), Layer D excludes vault/spoofed-thread and survives >50 unrelated mails (M#5), activeCodebook decodes person label (m#9), malformed JSON/multipart return 400 (m#10)', async () => {
+      // Critical #3: bogus nambox_session cookie returning 401 must NOT wipe staged attachments
+      const staged = await stagedAttachments.stage(tenantId, {
+        filename: 'keep-me.pdf',
+        bytes: VALID_PDF,
+      });
+      const fakeAuth = {
+        verifySession: async () => null,
+      } as unknown as AuthService;
+      const authApp = createApp({
+        tenantId,
+        records,
+        auth: fakeAuth,
+        stagedAttachments,
+      });
+      const bogusRes = await authApp.request('/api/v1/account', {
+        headers: { cookie: 'nambox_session=bogus-attacker-cookie-value' },
+      });
+      expect(bogusRes.status).toBe(401);
+      // Staged attachment MUST still exist and verify cleanly!
+      const stillThere = await stagedAttachments.readAndVerify(tenantId, staged.attachment_id, staged.sha256);
+      expect(stillThere.content.equals(VALID_PDF)).toBe(true);
+      await stagedAttachments.wipe(tenantId, [staged.attachment_id]);
+
+      // Critical #4: stage-from-mail rejects non-mail (404) and PHI/protected mail (403) BEFORE calling fetchMailAttachment
+      const ownerActor = { id: tenantId, kind: 'owner' as const };
+      const { nonMailId, phiMailId } = await withTenant(sql, tenantId, async (tx) => {
+        const noteRec = await createRecord(tx, tenantId, {
+          kind: 'note',
+          actor: ownerActor,
+          source: 'owner_edit',
+          action: 'note.created',
+          content: { fields: { title: 'Private note' }, body: 'body', attachments: [], trashed: false },
+        });
+        const phiRec = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Patient scan',
+              sender: 'lab@clinic-synth.example',
+              sensitivity: 'phi',
+              patient_classified: true,
+              gmail: { gmail_id: 'gm-phi-att' },
+              attachments: [{ id: 'phi-att-1', name: 'scan.pdf', sha256: sha256(VALID_PDF) }],
+            },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        return { nonMailId: noteRec.recordId, phiMailId: phiRec.recordId };
+      });
+
+      let fetchCalls = 0;
+      const stageApp = createApp({
+        tenantId,
+        records,
+        rollingContext,
+        stagedAttachments,
+        fetchMailAttachment: async () => {
+          fetchCalls += 1;
+          return VALID_PDF;
+        },
+      });
+
+      const nonMailStage = await stageApp.request('/api/v1/mail/attachments/stage-from-mail', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ mail_id: nonMailId, attachment_id: 'phi-att-1' }),
+      });
+      expect(nonMailStage.status).toBe(404);
+      expect(fetchCalls).toBe(0);
+
+      const phiStage = await stageApp.request('/api/v1/mail/attachments/stage-from-mail', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ mail_id: phiMailId, attachment_id: 'phi-att-1' }),
+      });
+      expect(phiStage.status).toBe(403);
+      expect(fetchCalls).toBe(0);
+
+      // Minor #10: malformed JSON on /context-cards/topics and malformed multipart on /mail/attachments/stage return 400
+      const badJsonRes = await stageApp.request('/api/v1/context-cards/topics', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: '{not-valid-json',
+      });
+      expect(badJsonRes.status).toBe(400);
+
+      const badMultipartRes = await stageApp.request('/api/v1/mail/attachments/stage', {
+        method: 'POST',
+        headers: {
+          'content-type': 'multipart/form-data; boundary=broken',
+          'sec-fetch-site': 'same-origin',
+        },
+        body: 'not-a-valid-multipart-body',
+      });
+      expect(badMultipartRes.status).toBe(400);
+
+      // Major #5 & Minor #9: vault/telemetry_excluded excluded from Layer D, spoofed same-thread gated off,
+      // >50 newer unrelated emails do NOT truncate collaborator history, and activeCodebook decodes person label
+      const { spoofedThreadMailId, verifiedTargetMailId } = await withTenant(sql, tenantId, async (tx) => {
+        // Older verified mail from Meera's alt address with unique summary
+        await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Older collaborator milestone',
+              sender: 'meera.alt@synth.example',
+              thread_id: 'thr-hardened-55',
+              auth_dmarc: 'pass',
+              kept_summary: 'SURVIVED_OVER_50_UNRELATED_EMAILS_SUMMARY',
+            },
+            body: 'Milestone details.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        // Vault & telemetry_excluded mails in same thread — MUST be excluded!
+        await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Vault secret',
+              sender: 'meera.work@synth.example',
+              thread_id: 'thr-hardened-55',
+              auth_dmarc: 'pass',
+              sensitivity: 'vault',
+              kept_summary: 'SECRET_VAULT_NEVER_LEAK',
+            },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Excluded telemetry mail',
+              sender: 'meera.work@synth.example',
+              thread_id: 'thr-hardened-55',
+              auth_dmarc: 'pass',
+              telemetry_excluded: true,
+              kept_summary: 'SECRET_TELEMETRY_EXCLUDED_NEVER_LEAK',
+            },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        // Insert 55 newer unrelated verified emails to ensure SQL filters personEmails BEFORE LIMIT
+        for (let i = 0; i < 55; i += 1) {
+          await createRecord(tx, tenantId, {
+            kind: 'mail',
+            actor: ownerActor,
+            source: 'import',
+            action: 'mail.import',
+            content: {
+              fields: {
+                title: `Unrelated newsletter ${i}`,
+                sender: `unrelated-${i}@other-synth.example`,
+                auth_dmarc: 'pass',
+                kept_summary: `Unrelated noise ${i}`,
+              },
+              body: 'Noise',
+              attachments: [],
+              trashed: false,
+            },
+          });
+        }
+
+        // Spoofed mail with same thread_id but auth_dmarc: 'fail' — MUST NOT pull Layer D thread history!
+        const spoofed = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Spoofed thread hijack',
+              sender: 'attacker@evil-synth.example',
+              thread_id: 'thr-hardened-55',
+              auth_dmarc: 'fail',
+              auth_dkim: 'fail',
+            },
+            body: 'Hijacking thread.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+
+        // Verified mail from Meera's primary email (different thread_id, testing personEmails SQL filter past 55 noise mails)
+        const target = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Checking status',
+              sender: 'meera.work@synth.example',
+              auth_dmarc: 'pass',
+              workspace_tags: ['company'],
+            },
+            body: 'Checking milestone status.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        return { spoofedThreadMailId: spoofed.recordId, verifiedTargetMailId: target.recordId };
+      });
+
+      // Spoofed same-thread mail gets ZERO Layer D history
+      const spoofedRec = await records.getRecord(spoofedThreadMailId);
+      const spoofedCtx = await rollingContext.buildForMail({ mailRecord: spoofedRec });
+      expect(spoofedCtx.layersUsed).not.toContain('D');
+      expect(spoofedCtx.contextBlock).not.toContain('SURVIVED_OVER_50_UNRELATED_EMAILS_SUMMARY');
+
+      // Verified collaborator mail finds history past 55 unrelated emails, excludes vault & telemetry_excluded,
+      // AND activeCodebook decodes the collaborator's display_label back cleanly (Minor #9)!
+      const targetRec = await records.getRecord(verifiedTargetMailId);
+      const cb = new LiveCodebook();
+      try {
+        const targetCtx = await rollingContext.buildForMail({ mailRecord: targetRec, codebook: cb });
+        expect(targetCtx.layersUsed).toContain('B');
+        expect(targetCtx.layersUsed).toContain('D');
+        expect(targetCtx.contextBlock).toContain('SURVIVED_OVER_50_UNRELATED_EMAILS_SUMMARY');
+        expect(targetCtx.contextBlock).not.toContain('SECRET_VAULT_NEVER_LEAK');
+        expect(targetCtx.contextBlock).not.toContain('SECRET_TELEMETRY_EXCLUDED_NEVER_LEAK');
+        expect(targetCtx.contextBlock).not.toContain('Meera Collaborator');
+
+        const tokenMatch = /Contact: (\[NB_C_[0-9A-F]{4}\])/.exec(targetCtx.contextBlock);
+        expect(tokenMatch?.[1]).toBeTruthy();
+        const decoded = cb.decodeOwnerText(`Reply to ${tokenMatch![1]} shortly.`);
+        expect(decoded.hasUnknownTokens).toBe(false);
+        expect(decoded.text).toBe('Reply to Meera Collaborator shortly.');
+      } finally {
+        cb.wipe();
+      }
     });
   });
 });

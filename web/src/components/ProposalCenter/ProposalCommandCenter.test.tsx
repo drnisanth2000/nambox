@@ -1117,6 +1117,36 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
     expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: Off (Patient / Classified)')
+
+    // Server context_layers_used ['A'] maps cleanly to Context: Workspace
+    rerender(
+      <ProposalCommandCenter
+        mail={{
+          ...makeSyntheticMail({ ai_suggestion: { context_layers_used: ['A'] } }),
+          id: 'mail-rc-layer-a',
+        }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: Workspace')
+
+    // Empty context_layers_used [] renders Context: None (never claims layers that were not used)
+    rerender(
+      <ProposalCommandCenter
+        mail={{
+          ...makeSyntheticMail({ ai_suggestion: { context_layers_used: [] } }),
+          id: 'mail-rc-empty',
+        }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: None')
   })
 
   it('R3-17: Prime Action Calendar Save Event calls onQuickCalendar and shows 1-click .ics download toast', async () => {

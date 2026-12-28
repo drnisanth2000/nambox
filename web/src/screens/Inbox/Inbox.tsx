@@ -303,6 +303,14 @@ function parseFieldEngineSuggestion(
   const winningEngine = normalizeWinningEngine(obj.winning_engine)
   const decodeMismatch = obj.decode_mismatch === true ? true : undefined
   const assistantNote = typeof obj.assistant_note === 'string' ? obj.assistant_note : undefined
+  const rawContextLayers = Array.isArray(obj.context_layers_used)
+    ? obj.context_layers_used
+    : Array.isArray(obj.rolling_context_layers)
+      ? obj.rolling_context_layers
+      : undefined
+  const contextLayersUsed = rawContextLayers
+    ? rawContextLayers.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : undefined
 
   if (workspaces.length === 0 && tags.length === 0 && !disposition && !rationale && !summary && !planSentence && !replyDraft) return null
   return {
@@ -330,6 +338,7 @@ function parseFieldEngineSuggestion(
     ...(decodeMismatch ? { decode_mismatch: decodeMismatch } : {}),
     ...(unsubscribeRecommended ? { unsubscribe_recommended: unsubscribeRecommended } : {}),
     ...(assistantNote ? { assistant_note: assistantNote } : {}),
+    ...(contextLayersUsed ? { context_layers_used: contextLayersUsed } : {}),
   }
 }
 
@@ -2727,7 +2736,11 @@ export function Inbox({
         ...mergedPatch,
         redacted_prompt: res.redacted_prompt,
         raw_response: res.raw_response,
-        ...(Array.isArray(res.rolling_context_layers) ? { rolling_context_layers: res.rolling_context_layers } : {}),
+        ...(Array.isArray(res.context_layers_used)
+          ? { context_layers_used: res.context_layers_used }
+          : Array.isArray(res.rolling_context_layers)
+            ? { context_layers_used: res.rolling_context_layers, rolling_context_layers: res.rolling_context_layers }
+            : {}),
       },
       {
         ...(res.record_version_id ? { versionId: res.record_version_id } : {}),

@@ -878,7 +878,17 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
     const records = makeMemoryRecords([normalRec, runRec, patientRec]);
     const mockDeidentifier = {
       async deidentify(text: string) {
-        return { text: text.replace(/Rohan Sharma/g, '<PERSON>'), detectedNames: ['Rohan Sharma'] };
+        const detectedNames: string[] = [];
+        let out = text;
+        if (out.includes('Rohan Sharma')) {
+          detectedNames.push('Rohan Sharma');
+          out = out.replace(/Rohan Sharma/g, '<PERSON>');
+        }
+        if (out.includes('Kavya Nair')) {
+          detectedNames.push('Kavya Nair');
+          out = out.replace(/Kavya Nair/g, '<PERSON>');
+        }
+        return { text: out, detectedNames };
       },
     };
     const app = createApiRouter({
@@ -904,13 +914,22 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
     expect(editRes.status).toBe(200);
     expect(((await editRes.json()) as { decode_mismatch: boolean }).decode_mismatch).toBe(false);
 
-    // #5: Patient /ai/revise rejects PII instruction with 422 leak_blocked, and appends clean instruction
+    // #5: Patient /ai/revise rejects PII instruction (known name OR new Presidio-detected name) with 422 leak_blocked before external call
     const badPatInstr = await postJson(app, '/ai/revise', {
       record_id: 'rec-cr-pat',
       instruction: 'Tell Rohan Sharma to visit tomorrow',
     });
     expect(badPatInstr.status).toBe(422);
     expect(((await badPatInstr.json()) as { code: string }).code).toBe('leak_blocked');
+
+    const callsBeforeNewName = fetchMock.mock.calls.length;
+    const newNamePatInstr = await postJson(app, '/ai/revise', {
+      record_id: 'rec-cr-pat',
+      instruction: 'Tell Kavya Nair to follow up soon',
+    });
+    expect(newNamePatInstr.status).toBe(422);
+    expect(((await newNamePatInstr.json()) as { code: string }).code).toBe('leak_blocked');
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeNewName);
 
     const okPatInstr = await postJson(app, '/ai/revise', {
       record_id: 'rec-cr-pat',

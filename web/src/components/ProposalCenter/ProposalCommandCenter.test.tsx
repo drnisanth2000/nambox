@@ -1009,7 +1009,7 @@ describe('ProposalCommandCenter (V2-36)', () => {
     })
     expect((screen.getByTestId('reply-send-mode-send') as HTMLButtonElement).disabled).toBe(false)
 
-    // winning_engine changes on same mail (user hasn't manually switched tabs) -> auto-updates to Decision
+    // winning_engine changes on same mail (user hasn't manually switched tabs) -> auto-updates to Decision AND hydrates draft fields
     rerender(
       <ProposalCommandCenter
         mail={mail}
@@ -1027,8 +1027,8 @@ describe('ProposalCommandCenter (V2-36)', () => {
             engine: 'decision',
             label: 'Decision',
             status: 'ready',
-            workspaces: ['Company'],
-            tags: [],
+            workspaces: ['Personal'],
+            tags: ['DecisionTag'],
             disposition: 'archive',
             winning_engine: 'decision',
           },
@@ -1040,5 +1040,8 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
     expect(screen.getByTestId('engine-proposal-decision').getAttribute('aria-pressed')).toBe('true')
+    const dispGroup = screen.getByRole('radiogroup', { name: 'Email Disposition' })
+    expect(within(dispGroup).getByRole('radio', { name: 'Archive' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByTestId('categorisation-compact-summary').textContent).toContain('Personal')
   })
 })

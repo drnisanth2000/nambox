@@ -605,14 +605,40 @@ export function ProposalCommandCenter({
   }, [sendAsAddresses])
 
   // When fresh live engine proposals arrive (e.g. after "Run AI proposals") or winning_engine changes
-  // for the same mail, auto-select the winning engine tab unless the user manually switched tabs.
+  // for the same mail, auto-select the winning engine tab AND hydrate its fields (respecting dirtyFieldsRef)
+  // unless the user manually switched tabs.
   useEffect(() => {
     if (userSelectedEngineRef.current) return
     const winner = detectWinningEngine(mail, resolvedEngines)
     if (winner && winner !== selectedEngine) {
       setSelectedEngine(winner)
+      const winnerOpt = resolvedEngines.find((e) => e.engine === winner && e.status === 'ready')
+      if (winnerOpt && !masked) {
+        const normDisp = normalizeDisposition(winnerOpt.disposition)
+        if (winnerOpt.decode_mismatch === true) {
+          setDecodeMismatch(true)
+        }
+        if (winnerOpt.unsubscribe_recommended === true || normDisp.unsubscribeRecommended) {
+          setUnsubscribeRecommended(true)
+        }
+        if (winnerOpt.plan_sentence) {
+          setAiPlanSentenceOverride(winnerOpt.plan_sentence)
+        }
+        setDraft((prev) =>
+          applyStructuredPatchToDraft(
+            prev,
+            {
+              ...winnerOpt,
+              workspaces: winnerOpt.workspaces,
+              tags: winnerOpt.tags,
+              disposition: winnerOpt.disposition ?? undefined,
+            } as unknown as Record<string, unknown>,
+            { respectDirty: true },
+          ),
+        )
+      }
     }
-  }, [mail, resolvedEngines, selectedEngine])
+  }, [mail, masked, resolvedEngines, selectedEngine, applyStructuredPatchToDraft])
 
   // R3-08: Hydrate structured AI proposal fields into Card 1/3/4 while strictly respecting dirtyFieldsRef.
   useEffect(() => {

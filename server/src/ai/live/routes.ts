@@ -483,35 +483,57 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       );
     }
 
-    // C3 strict check on owner instruction/intent/tone before appending to de-identified clinical case prompt.
-    const extraOwnerLines: string[] = [];
-    if (opts.instruction?.trim()) {
-      const instrLeak = checkLeak(opts.instruction.trim(), built.leakContext);
-      if (!instrLeak.ok) {
+    // Run Presidio + strict C3 leak check on owner instruction/tone before appending to de-identified clinical case prompt.
+    const checkPatientOwnerText = async (
+      rawText: string,
+      fieldLabel: 'Instruction' | 'Tone',
+    ): Promise<Response | null> => {
+      let deid: { text: string; detectedNames?: readonly string[] | undefined };
+      try {
+        deid = await deps.deidentifier!.deidentify(rawText);
+      } catch {
+        return c.json(
+          {
+            code: 'presidio_unavailable',
+            message: 'Presidio clinical scrubber failed — refusing to send Patient / Classified mail externally.',
+          },
+          503,
+        );
+      }
+      if ((deid.detectedNames && deid.detectedNames.length > 0) || deid.text !== rawText) {
         return c.json(
           {
             code: 'leak_blocked',
-            message: 'Instruction contains sensitive patient or personal text — remove it before sending to AI.',
+            message: `${fieldLabel} contains sensitive patient or personal text — remove it before sending to AI.`,
           },
           422,
         );
       }
+      const leak = checkLeak(rawText, built.leakContext);
+      if (!leak.ok) {
+        return c.json(
+          {
+            code: 'leak_blocked',
+            message: `${fieldLabel} contains sensitive patient or personal text — remove it before sending to AI.`,
+          },
+          422,
+        );
+      }
+      return null;
+    };
+
+    const extraOwnerLines: string[] = [];
+    if (opts.instruction?.trim()) {
+      const blocked = await checkPatientOwnerText(opts.instruction.trim(), 'Instruction');
+      if (blocked) return blocked;
       extraOwnerLines.push(`Owner instruction: ${opts.instruction.trim()}`);
     }
     if (opts.intent?.trim()) {
       extraOwnerLines.push(`Intent: ${opts.intent.trim()}`);
     }
     if (opts.tone?.trim()) {
-      const toneLeak = checkLeak(opts.tone.trim(), built.leakContext);
-      if (!toneLeak.ok) {
-        return c.json(
-          {
-            code: 'leak_blocked',
-            message: 'Tone contains sensitive patient or personal text — remove it before sending to AI.',
-          },
-          422,
-        );
-      }
+      const blocked = await checkPatientOwnerText(opts.tone.trim(), 'Tone');
+      if (blocked) return blocked;
       extraOwnerLines.push(`Tone: ${opts.tone.trim()}`);
     }
 
@@ -522,6 +544,17 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       `Disclaimer: ${built.question.label}`,
       ...extraOwnerLines,
     ].join('\n');
+
+    const finalPromptLeak = checkLeak(casePrompt, built.leakContext);
+    if (!finalPromptLeak.ok) {
+      return c.json(
+        {
+          code: 'leak_blocked',
+          message: 'Composed patient prompt still contains sensitive text — refusing to send externally.',
+        },
+        422,
+      );
+    }
 
     const providerRole = kind === 'resummarize' ? 'paraphraser' : 'primary';
     const provider = deps.settingsConfig

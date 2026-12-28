@@ -29,6 +29,10 @@ import {
   deleteCustomCodebookTerm,
   fetchCustomCodebookTerms,
   getUnscoredCount,
+  normalizeDisposition,
+  normalizePriority,
+  normalizeRetention,
+  normalizeWinningEngine,
   redraftWithLiveAi,
   resummarizeWithLiveAi,
   reviseDraftWithLiveAi,
@@ -251,12 +255,9 @@ function parseFieldEngineSuggestion(
   const nbLabels = Array.isArray(obj.nb_labels)
     ? obj.nb_labels.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     : undefined
-  const rawDisp = typeof obj.disposition === 'string' ? obj.disposition.toLowerCase() : ''
-  const disposition: GmailDisposition | null = rawDisp === 'keep' || rawDisp === 'archive' || rawDisp === 'bin'
-    ? rawDisp
-    : rawDisp === 'trash'
-      ? 'bin'
-      : null
+  const normDisp = normalizeDisposition(obj.disposition)
+  const disposition: GmailDisposition | null = normDisp.disposition ?? null
+  const unsubscribeRecommended = normDisp.unsubscribeRecommended === true ? true : undefined
   const rationale = typeof obj.rationale === 'string' ? obj.rationale : undefined
   const confidence = typeof obj.confidence === 'number' && Number.isFinite(obj.confidence)
     ? obj.confidence
@@ -273,12 +274,8 @@ function parseFieldEngineSuggestion(
       : undefined
   const planSentence = typeof obj.plan_sentence === 'string' ? obj.plan_sentence : undefined
   const summary = typeof obj.summary === 'string' ? obj.summary : undefined
-  const retention = obj.retention === 'ignore' || obj.retention === 'one_liner' || obj.retention === 'summary_points' || obj.retention === 'full_mail'
-    ? obj.retention
-    : undefined
-  const priority = obj.priority === 'low' || obj.priority === 'normal' || obj.priority === 'high' || obj.priority === 'urgent'
-    ? obj.priority
-    : undefined
+  const retention = normalizeRetention(obj.retention)
+  const priority = normalizePriority(obj.priority)
   const proposedNewTaxonomy = obj.proposed_new_taxonomy && typeof obj.proposed_new_taxonomy === 'object' && !Array.isArray(obj.proposed_new_taxonomy)
     ? (obj.proposed_new_taxonomy as EngineProposalOption['proposed_new_taxonomy'])
     : undefined
@@ -291,10 +288,7 @@ function parseFieldEngineSuggestion(
     : typeof obj.draft_reply === 'string'
       ? obj.draft_reply
       : undefined
-  const rawWin = typeof obj.winning_engine === 'string' ? obj.winning_engine.toLowerCase() : ''
-  const winningEngine = rawWin === 'ai' || rawWin === 'decision' || rawWin === 'ml' || rawWin === 'rules'
-    ? rawWin
-    : undefined
+  const winningEngine = normalizeWinningEngine(obj.winning_engine)
   const decodeMismatch = obj.decode_mismatch === true ? true : undefined
   const assistantNote = typeof obj.assistant_note === 'string' ? obj.assistant_note : undefined
 
@@ -322,6 +316,7 @@ function parseFieldEngineSuggestion(
     ...(replyDraft ? { reply_draft: replyDraft } : {}),
     ...(winningEngine ? { winning_engine: winningEngine } : {}),
     ...(decodeMismatch ? { decode_mismatch: decodeMismatch } : {}),
+    ...(unsubscribeRecommended ? { unsubscribe_recommended: unsubscribeRecommended } : {}),
     ...(assistantNote ? { assistant_note: assistantNote } : {}),
   }
 }
@@ -611,13 +606,36 @@ export function Inbox({
   const [unscoredInboxCount, setUnscoredInboxCount] = useState<number | null>(null)
   const [batchProgress, setBatchProgress] = useState<{ jobId: string; done: number; total: number } | null>(null)
   const [runningProposals, setRunningProposals] = useState(false)
+  const runningProposalsRef = useRef(false)
+  runningProposalsRef.current = runningProposals
+  const mailReloadRef = useRef<(() => void) | null>(null)
 
   const refreshUnscoredCount = useCallback(() => {
     const epoch = bodyEpochRef.current
     void getUnscoredCount({ silent401: true })
       .then((res) => {
-        if (mountedRef.current && bodyEpochRef.current === epoch && typeof res.unscored_inbox === 'number') {
+        if (!mountedRef.current || bodyEpochRef.current !== epoch) return
+        if (typeof res.unscored_inbox === 'number') {
           setUnscoredInboxCount(res.unscored_inbox)
+        }
+        if (res.running === true) {
+          const done = typeof res.processed === 'number' ? res.processed : 0
+          const total = typeof res.total === 'number' && res.total > 0 ? res.total : Math.max(done, 25)
+          setRunningProposals(true)
+          setBatchProgress((prev) => ({ jobId: prev?.jobId ?? 'active', done, total }))
+        } else if (res.running === false && runningProposalsRef.current) {
+          setBatchProgress(null)
+          setRunningProposals(false)
+          mailReloadRef.current?.()
+          if (res.budget_paused === true || res.status === 'budget_paused') {
+            setSyncNotice('AI scoring paused — budget limit reached. Review Budgets in Settings.')
+          } else {
+            const done = typeof res.processed === 'number' ? res.processed : 0
+            const skippedText = typeof res.skipped_phi === 'number' && res.skipped_phi > 0
+              ? `; skipped ${res.skipped_phi} Patient / Classified`
+              : ''
+            setSyncNotice(`Scored ${done} mail(s) across engines${skippedText}.`)
+          }
         }
       })
       .catch(() => {
@@ -2535,11 +2553,29 @@ export function Inbox({
     }
   }
 
-  // R3-11: Listen for content-free proposals.progress SSE updates from ApiContext.
+  // Keep mailReloadRef bound to the latest mail.reload for async batch completion.
+  mailReloadRef.current = () => {
+    void Promise.resolve(mail.reload())
+  }
+
+  // R3-11 (Critical #3): Listen for strictly content-free proposals.progress SSE events from ApiContext
+  // and fetch live progress from GET /api/v1/proposals/unscored-count (with 3s fallback poll while running).
   useEffect(() => {
     const onProgress = (rawEv: Event) => {
       const detail = (rawEv as CustomEvent<LiveEvent>).detail
       if (!detail || !mountedRef.current) return
+      const hasInlinePayload =
+        typeof detail.done === 'number'
+        || typeof detail.processed === 'number'
+        || typeof detail.status === 'string'
+        || detail.budget_paused === true
+
+      // Content-free SSE event ({ type: 'proposals.progress', at }): fetch live state from /proposals/unscored-count
+      if (!hasInlinePayload) {
+        refreshUnscoredCount()
+        return
+      }
+
       const done = typeof detail.done === 'number'
         ? detail.done
         : typeof detail.processed === 'number'
@@ -2581,6 +2617,16 @@ export function Inbox({
       window.removeEventListener('nambox:proposals-progress', onProgress)
     }
   }, [mail, refreshUnscoredCount])
+
+  useEffect(() => {
+    if (!runningProposals) return
+    const timer = window.setInterval(() => {
+      refreshUnscoredCount()
+    }, 3000)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [runningProposals, refreshUnscoredCount])
 
   // R23/R25/R3-11: On-demand async 10–25 Proposal & Study batch runner prioritizing currently selected + visible page-1 mail
   async function handleRunProposalsNow(): Promise<void> {

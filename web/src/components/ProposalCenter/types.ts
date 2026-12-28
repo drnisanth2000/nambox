@@ -142,6 +142,7 @@ export interface EngineProposalOption {
   reply_draft?: string
   winning_engine?: ProposalEngineKey
   decode_mismatch?: boolean
+  unsubscribe_recommended?: boolean
   assistant_note?: string
 }
 

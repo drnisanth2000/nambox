@@ -142,7 +142,7 @@ export class LiveCodebook {
       if (uniqueTerms.length > 0) {
         uniqueTerms.sort((a, b) => b.length - a.length);
         const alternation = uniqueTerms.map(escapeRegExp).join('|');
-        const re = new RegExp(`(?<![\\p{L}\\p{N}])(?:${alternation})(?![\\p{L}\\p{N}])`, 'giu');
+        const re = new RegExp(`(?<![\\p{L}\\p{N}_\\[])(?:${alternation})(?![\\p{L}\\p{N}_\\]])`, 'giu');
         out = out.replace(re, (match) => this.getOrMint('C', match, 'custom'));
       }
     }

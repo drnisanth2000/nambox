@@ -630,4 +630,138 @@ describe('Round-3 Wave 2: R3-06..R3-11 & R3-21', () => {
     expect(feats.recipient_profile_id).toBe('rcpt_clinic');
     expect(toFeatureTokens(feats)).toContain('rcpt:rcpt_clinic');
   });
+
+  it('Adversarial fixes: Major #5/#6/#7 and Minor #9/#10/#11', async () => {
+    // Minor #9: 4-char hex-word custom term ('cafe') never corrupts a minted [NB_E_CAFE] token
+    const cb = new LiveCodebook({ customTerms: [{ term: 'cafe', token: '[CUSTOM-01]' }] });
+    const out = cb.encode('Meet at cafe and keep [NB_E_CAFE] intact', { preserveExistingTokens: true });
+    expect(out).toContain('[NB_E_CAFE]');
+    expect(out).not.toContain('at cafe ');
+    cb.wipe();
+
+    // Minor #11: reject path traversal / control chars in filing_subfolder and default_workspace
+    for (const badSub of ['../escape', 'Clinic\\Secret', '/absolute', 'bad\nline']) {
+      expect(() =>
+        validateTaxonomyConfig({
+          recipient_profiles: [{
+            id: 'p1',
+            email_addresses: ['desk@clinic.example.test'],
+            display_label: 'Clinic Desk',
+            ai_alias: 'CLINIC_DESK',
+            ai_role: 'Front desk',
+            filing_subfolder: badSub,
+          }],
+        }),
+      ).toThrow(/filing_subfolder/);
+    }
+    expect(() =>
+      validateTaxonomyConfig({
+        recipient_profiles: [{
+          id: 'p1',
+          email_addresses: ['desk@clinic.example.test'],
+          display_label: 'Clinic Desk',
+          ai_alias: 'CLINIC_DESK',
+          ai_role: 'Front desk',
+          default_workspace: 'Clinic\x07',
+        }],
+      }),
+    ).toThrow(/default_workspace/);
+
+    // Major #5, #6, #7 & Minor #10
+    const secrets = makeMemorySecrets();
+    const dnsLookup = vi.fn(async () => [{ address: '93.184.216.34', family: 4 }]);
+    const fetchMock = vi.fn<typeof fetch>(async (_u, init) => {
+      const p = JSON.parse(String(init?.body)) as { model: string };
+      // Primary fails with 500; Decision Model succeeds with confidence 0.78 (<0.85)
+      if (p.model === 'openai/gpt-4o') {
+        return new Response('upstream error', { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                plan_sentence: 'Decision model fallback plan',
+                summary: 'Summary',
+                retention: 'summary',
+                disposition: 'keep',
+                unsubscribe_recommended: false,
+                priority: 'medium',
+                workspaces: ['Clinic'],
+                email_labels: ['INBOX'],
+                nb_labels: [],
+                tags: [],
+                proposed_new_taxonomy: { tags: [], nb_labels: [] },
+                needs_reply: false,
+                reply_send_mode: 'leave_it',
+                reply_draft: null,
+                confidence: 0.78,
+              }),
+            },
+          }],
+        }),
+        { status: 200 },
+      );
+    });
+
+    const settingsConfig = new SettingsConfigService({ secrets, tenantId: TENANT_ID, fetchImpl: fetchMock, dnsLookup });
+    // Major #6: locally-scored mail (used_external: false) with all 3 suggestion fields must still be counted & queued
+    const localScoredRec = makeRecord({
+      id: 'rec-local-only-1',
+      fields: {
+        title: 'Clinic roster update',
+        ai_suggestion: JSON.stringify({ used_external: false, workspaces: ['Clinic'] }),
+        ml_suggestion: JSON.stringify({ confidence: 0.7 }),
+        rule_suggestion: JSON.stringify({ confidence: 0.7 }),
+      },
+    });
+    const records = makeMemoryRecords([localScoredRec]);
+    const app = createApiRouter({
+      settingsConfig,
+      tenantId: TENANT_ID,
+      liveAi: { secrets, records, fetchImpl: fetchMock, dnsLookup, shadowMode: false },
+    });
+
+    await postJson(app, '/settings/ai-providers', {
+      id: 'primary-fail',
+      nickname: 'Primary',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'openai/gpt-4o',
+      api_key: 'syn-1',
+      set_active: true,
+    });
+    await postJson(app, '/settings/ai-providers', {
+      id: 'decision-ok',
+      nickname: 'Decision',
+      preset: 'openrouter',
+      base_url: 'https://openrouter.ai/api/v1',
+      model: 'qwen/qwen-2.5-7b',
+      api_key: 'syn-2',
+      set_decision: true,
+    });
+
+    const cnt = (await (await app.request('/proposals/unscored-count')).json()) as { unscored_inbox: number };
+    expect(cnt.unscored_inbox).toBe(1);
+
+    const run = await postJson(app, '/proposals/run-now', { limit: 10 });
+    expect(run.status).toBe(200);
+    const runData = (await run.json()) as { processed: number; results: Array<{ winning_engine: string }> };
+    // Major #6: was queued & processed despite prior local-only suggestions
+    expect(runData.processed).toBe(1);
+    // Major #7: primary failed, decision succeeded -> winning_engine must be 'decision_model'
+    expect(runData.results[0]!.winning_engine).toBe('decision_model');
+    // Major #5: decision_suggestion facet persisted
+    const savedRec = records.store.get('rec-local-only-1')!;
+    expect(savedRec.current.fields.decision_suggestion).toBeTruthy();
+    expect(JSON.parse(savedRec.current.fields.decision_suggestion as string)).toMatchObject({
+      used_external: true,
+      model: 'qwen/qwen-2.5-7b',
+    });
+
+    // Minor #10: /ml/train-approved rejects invalid disposition, non-string-array tags, and empty labels with 422
+    expect((await postJson(app, '/ml/train-approved', { record_id: 'rec-local-only-1', disposition: 'bogus' })).status).toBe(422);
+    expect((await postJson(app, '/ml/train-approved', { record_id: 'rec-local-only-1', tags: [123] })).status).toBe(422);
+    expect((await postJson(app, '/ml/train-approved', { record_id: 'rec-local-only-1' })).status).toBe(422);
+  });
 });

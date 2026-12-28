@@ -1531,5 +1531,67 @@ describe('Inbox Staging QA (#1, #2, #11, #14, #15)', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('R3-11 (Critical #3): fetches live progress and completion from /proposals/unscored-count on strictly content-free proposals.progress SSE event', async () => {
+    window.history.replaceState({}, '', '/inbox')
+    let serverStatus: { unscored_inbox: number; running: boolean; processed: number; total: number } = {
+      unscored_inbox: 12,
+      running: false,
+      processed: 0,
+      total: 12,
+    }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/proposals/unscored-count' && method === 'GET') {
+        return new Response(JSON.stringify(serverStatus), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url === '/api/v1/proposals/run-now' && method === 'POST') {
+        serverStatus = { unscored_inbox: 12, running: true, processed: 0, total: 12 }
+        return new Response(JSON.stringify({ accepted: true, job_id: 'job-cf-1', total: 12, queued: 12 }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+      render(<ApiProvider api={api}><Inbox /></ApiProvider>)
+      await screen.findByText('Invoice for November')
+
+      const runBtn = await screen.findByTestId('run-proposals-now-btn')
+      await waitFor(() => {
+        expect(runBtn.textContent).toContain('Run AI proposals (12)')
+      })
+
+      fireEvent.click(runBtn)
+      expect((await screen.findByTestId('proposals-progress-indicator')).textContent).toContain('Scoring 0 / 12…')
+
+      // Strictly content-free SSE event ({ type, at } only) triggers GET /proposals/unscored-count -> updates to 7 / 12
+      serverStatus = { unscored_inbox: 5, running: true, processed: 7, total: 12 }
+      fireEvent(window, new CustomEvent('nambox:proposals-progress', {
+        detail: { type: 'proposals.progress', at: '2026-12-14T09:00:05Z' },
+      }))
+      await waitFor(() => {
+        expect(screen.getByTestId('proposals-progress-indicator').textContent).toContain('Scoring 7 / 12…')
+      })
+
+      // Second content-free SSE event sees running: false -> clears progress indicator & reports completion
+      serverStatus = { unscored_inbox: 0, running: false, processed: 12, total: 12 }
+      fireEvent(window, new CustomEvent('nambox:proposals-progress', {
+        detail: { type: 'proposals.progress', at: '2026-12-14T09:00:10Z' },
+      }))
+      await waitFor(() => {
+        expect(screen.queryByTestId('proposals-progress-indicator')).toBeNull()
+        expect(screen.getByTestId('inbox-action-status').textContent).toContain('Scored 12 mail(s)')
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 

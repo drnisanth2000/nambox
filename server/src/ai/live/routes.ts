@@ -29,7 +29,9 @@ import type { BudgetService } from '../../study/budget.js';
 import { checkLeak } from '../leak/leak.js';
 import {
   buildPatientCaseQuestion,
+  ownerViewToPatientMailInput,
   type Deidentifier,
+  type OwnerPatientView,
   type PatientMailInput,
 } from '../patient/index.js';
 import { LiveCodebook } from './liveCodebook.js';
@@ -91,6 +93,7 @@ export interface LiveAiRouteDeps {
   classifier?: StructuralClassifier;
   rules?: RulesEvaluator;
   deidentifier?: Deidentifier;
+  readPatientView?: (recordId: string) => Promise<OwnerPatientView>;
   shadowMode?: boolean;
   tenantId?: string;
   onRecordChanged?: (recordId?: string) => void;
@@ -452,7 +455,9 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       );
     }
 
-    const patientInput = recordToPatientMailInput(record);
+    const patientInput = deps.readPatientView
+      ? ownerViewToPatientMailInput(await deps.readPatientView(record.id))
+      : recordToPatientMailInput(record);
     const built = await buildPatientCaseQuestion(patientInput, { deidentifier: deps.deidentifier });
     if (!built.ok) {
       if (built.causes.includes('presidio_error')) {
@@ -710,24 +715,52 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       ...(matchedProfile ? { recipientProfileId: matchedProfile.profile.id } : {}),
     });
 
-    const rawDisp = typeof body.disposition === 'string' ? body.disposition.trim().toLowerCase() : null;
+    const allowedDispositions = new Set(['keep', 'archive', 'reply', 'bin', 'trash', 'unsubscribe']);
+    let rawDisp: string | null = null;
+    if (body.disposition !== undefined && body.disposition !== null) {
+      if (typeof body.disposition !== 'string') {
+        throw new ApiError(422, 'invalid_params', 'disposition must be a valid string');
+      }
+      const normalized = body.disposition.trim().toLowerCase();
+      if (!allowedDispositions.has(normalized)) {
+        throw new ApiError(
+          422,
+          'invalid_params',
+          'disposition must be one of keep, archive, reply, bin, trash, or unsubscribe',
+        );
+      }
+      rawDisp = normalized;
+    }
+
     const action: MailChoice['action'] =
       rawDisp === 'keep' ? 'keep'
         : rawDisp === 'archive' ? 'archive'
           : rawDisp === 'reply' ? 'reply'
-            : rawDisp === 'bin' || rawDisp === 'trash' ? 'trash'
+            : rawDisp === 'bin' || rawDisp === 'trash' || rawDisp === 'unsubscribe' ? 'trash'
               : null;
+
+    if (body.tags !== undefined && (!Array.isArray(body.tags) || body.tags.some((t) => typeof t !== 'string'))) {
+      throw new ApiError(422, 'invalid_params', 'tags must be an array of strings');
+    }
 
     const tags: string[] = [];
     if (typeof body.workspace === 'string' && body.workspace.trim()) {
       tags.push(body.workspace.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_'));
     }
     if (Array.isArray(body.tags)) {
-      for (const t of body.tags) {
-        if (typeof t === 'string' && t.trim()) {
+      for (const t of body.tags as string[]) {
+        if (t.trim()) {
           tags.push(t.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '_'));
         }
       }
+    }
+
+    if (tags.length === 0 && action === null) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'At least one workspace/tag or valid disposition is required to train Local ML',
+      );
     }
 
     classifier.train(features, { tags, action });
@@ -1395,6 +1428,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         }
       }
 
+      if (winningEngine !== 'generative_llm' && decisionAiRes?.used_external) {
+        winningEngine = 'decision_model';
+      }
+
       const activeStructured = winningEngine === 'decision_model' ? decisionParsed : (mainParsed ?? decisionParsed);
       const activeAiRes = winningEngine === 'decision_model' ? decisionAiRes : (mainAiRes ?? decisionAiRes);
 
@@ -1442,6 +1479,27 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         : Number(Math.max(0.55, local.confidence - 0.03).toFixed(2));
       const ruleConfidence = rulesMatched ? 0.95 : local.confidence;
 
+      const decisionSuggestionJson = (decisionAiRes || decisionParsed)
+        ? JSON.stringify({
+            workspaces: decisionParsed?.workspaces.length ? decisionParsed.workspaces : [finalWorkspace],
+            tags: decisionParsed?.tags ?? local.tags,
+            nb_labels: decisionParsed?.nb_labels ?? [],
+            disposition: decisionParsed?.disposition ?? finalDisposition,
+            plan_sentence: decisionParsed
+              ? decodeField(decisionParsed.plan_sentence)
+              : decodeField(decisionAiRes?.text || ''),
+            rationale: decisionParsed
+              ? decodeField(decisionParsed.plan_sentence)
+              : decodeField(decisionAiRes?.text || ''),
+            confidence: decisionParsed?.confidence ?? finalConfidence,
+            redactedPrompt: decisionAiRes?.redacted_prompt ?? finalRedactedPrompt,
+            rawResponse: decisionAiRes?.raw_response ?? JSON.stringify({ mode: 'decision_model' }),
+            provider: decisionAiRes?.provider ?? params.decisionProvider?.nickname ?? 'Decision Model',
+            model: decisionAiRes?.model ?? params.decisionProvider?.model ?? 'decision/unknown',
+            used_external: decisionAiRes?.used_external ?? false,
+          })
+        : undefined;
+
       await deps.records!.editRecord(
         rec.id,
         rec.current.id,
@@ -1475,6 +1533,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
               model: activeAiRes?.model ?? 'local/deterministic',
               used_external: activeAiRes?.used_external ?? false,
             }),
+            ...(decisionSuggestionJson !== undefined ? { decision_suggestion: decisionSuggestionJson } : {}),
             ml_suggestion: JSON.stringify({
               workspaces: mlPrediction?.choice.tags.length ? mlPrediction.choice.tags : [local.workspace],
               tags: local.tags,
@@ -1579,7 +1638,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }
             const disp = item.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-            if (!force && (isAlreadyScoredExternally(item.fields) || (item.fields.ai_suggestion && item.fields.ml_suggestion && item.fields.rule_suggestion))) {
+            if (!force && isAlreadyScoredExternally(item.fields)) {
               continue;
             }
             pushCandidateId(item.id);
@@ -1604,7 +1663,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
             }
             const disp = r.current.fields.disposition;
             if (disp === 'archive' || disp === 'bin' || disp === 'archived') continue;
-            if (!force && (isAlreadyScoredExternally(r.current.fields) || (r.current.fields.ai_suggestion && r.current.fields.ml_suggestion && r.current.fields.rule_suggestion))) {
+            if (!force && isAlreadyScoredExternally(r.current.fields)) {
               continue;
             }
             pushCandidateId(r.id);

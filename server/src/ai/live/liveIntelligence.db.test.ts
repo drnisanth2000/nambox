@@ -30,6 +30,7 @@ function postJson(path: string, body: unknown): Request {
 describe('PR 4 (R22–R26) real Postgres 17 HTTP integration', () => {
   let db: TestDatabase;
   let tenantId: string;
+  const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
 
   beforeAll(async () => {
     db = await startTestDatabase();
@@ -53,7 +54,6 @@ describe('PR 4 (R22–R26) real Postgres 17 HTTP integration', () => {
     const appSql = db.as('nambox_app');
     const clock = fixedClock('2026-12-27T12:00:00Z');
     const records = new ServerApi({ sql: appSql, tenantId, clock });
-    const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
     const secrets = new SecretStore(appSql, keyring);
     const settingsConfig = new SettingsConfigService({ secrets, tenantId });
     const app = createApp({
@@ -172,5 +172,72 @@ describe('PR 4 (R22–R26) real Postgres 17 HTTP integration', () => {
     const verifySql = db.as('nambox_verify');
     const chain = await withTenant(verifySql, tenantId, (tx) => verifyAuditChain(tx));
     expect(chain.ok).toBe(true);
+  }, 30_000);
+
+  it('Major #4: decrypts encrypted Patient/Classified record via readPatientView before V2-01 Presidio scrubbing', async () => {
+    const appSql = db.as('nambox_app');
+    const clock = fixedClock('2026-12-28T12:00:00Z');
+    const records = new ServerApi({ sql: appSql, tenantId, clock });
+    const secrets = new SecretStore(appSql, keyring);
+    const settingsConfig = new SettingsConfigService({ secrets, tenantId });
+
+    const encryptedPhiId = uuidv7();
+    await withTenant(appSql, tenantId, async (tx) => {
+      await createRecord(tx, tenantId, {
+        recordId: encryptedPhiId,
+        kind: 'mail',
+        actor: { id: null, kind: 'system' },
+        source: 'import',
+        action: 'mail.import',
+        content: {
+          fields: {
+            title: 'Patient Discharge Summary',
+            sender: 'Kavya Nair <kavya.nair@example.test>',
+          },
+          body: 'Kavya Nair is a 52 year old female presenting with persistent dry cough and mild fever for 4 days. Blood pressure 122/78.',
+          attachments: [],
+          trashed: false,
+        },
+      });
+    });
+
+    // Classify as Patient / Classified -> encrypts into fields_enc/body_enc and wipes plaintext body
+    const { togglePatientInDb } = await import('../patient/index.js');
+    await togglePatientInDb(appSql, tenantId, keyring, encryptedPhiId, { classified: true });
+
+    const rawAfterToggle = await records.getRecord(encryptedPhiId);
+    expect(rawAfterToggle.current.body).toBe('');
+
+    const mockDeidentifier = {
+      async deidentify(text: string) {
+        return {
+          text: text.replace(/Kavya Nair/g, '<PERSON>'),
+          detectedNames: ['Kavya Nair'],
+        };
+      },
+    };
+
+    const app = createApp({
+      records,
+      settingsConfig,
+      tenantId,
+      patient: {
+        sql: appSql,
+        tenantId,
+        keyring,
+        deidentifier: mockDeidentifier,
+      },
+      liveAi: { secrets },
+    });
+
+    const sumRes = await app.fetch(postJson('/api/v1/ai/resummarize', {
+      record_id: encryptedPhiId,
+      retention: 'summary',
+    }));
+    expect(sumRes.status).toBe(200);
+    const sumBody = (await sumRes.json()) as { summary: string; redacted_prompt: string };
+    expect(sumBody.redacted_prompt).toContain('cough');
+    expect(sumBody.redacted_prompt).not.toContain('Kavya Nair');
+    expect(sumBody.redacted_prompt).not.toContain('kavya.nair@example.test');
   }, 30_000);
 });

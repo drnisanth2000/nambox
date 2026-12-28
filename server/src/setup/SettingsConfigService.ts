@@ -1286,12 +1286,43 @@ export function validateRecipientProfiles(raw: unknown): RecipientProfile[] {
     }
     seenIds.add(finalId.toLowerCase());
 
-    const default_workspace = typeof obj.default_workspace === 'string' && obj.default_workspace.trim()
-      ? obj.default_workspace.trim().slice(0, 60)
-      : undefined;
-    const filing_subfolder = typeof obj.filing_subfolder === 'string' && obj.filing_subfolder.trim()
-      ? obj.filing_subfolder.trim().slice(0, 80)
-      : undefined;
+    let default_workspace: string | undefined;
+    if (obj.default_workspace !== undefined && obj.default_workspace !== null) {
+      if (typeof obj.default_workspace !== 'string') {
+        throw new ApiError(422, 'invalid_params', 'Recipient profile default_workspace must be a string');
+      }
+      const trimmedWs = obj.default_workspace.trim();
+      if (trimmedWs) {
+        if (trimmedWs.length > 60 || CONTROL_RE.test(trimmedWs)) {
+          throw new ApiError(422, 'invalid_params', 'Recipient profile default_workspace must be 1-60 printable characters');
+        }
+        default_workspace = trimmedWs;
+      }
+    }
+
+    let filing_subfolder: string | undefined;
+    if (obj.filing_subfolder !== undefined && obj.filing_subfolder !== null) {
+      if (typeof obj.filing_subfolder !== 'string') {
+        throw new ApiError(422, 'invalid_params', 'Recipient profile filing_subfolder must be a string');
+      }
+      const trimmedSub = obj.filing_subfolder.trim();
+      if (trimmedSub) {
+        if (
+          trimmedSub.length > 80
+          || CONTROL_RE.test(trimmedSub)
+          || trimmedSub.startsWith('/')
+          || trimmedSub.includes('\\')
+          || trimmedSub.includes('..')
+        ) {
+          throw new ApiError(
+            422,
+            'invalid_params',
+            'Recipient profile filing_subfolder must be a safe relative path without control characters, "..", "\\", or leading "/"',
+          );
+        }
+        filing_subfolder = trimmedSub;
+      }
+    }
     const archived = obj.archived === true;
 
     out.push({

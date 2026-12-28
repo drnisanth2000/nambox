@@ -896,4 +896,95 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect(screen.queryByTestId('presidio-scrubbed-badge')).toBeNull()
     expect((screen.getByTestId('ask-ai-revise-btn') as HTMLButtonElement).disabled).toBe(true)
   })
+
+  it('Major #5: normalizes real server enums (decision_model, summary, medium, unsubscribe) cleanly on hydration', () => {
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail({ id: 'mail-enum-norm' })}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Personal'],
+            tags: [],
+            disposition: 'keep',
+          },
+          {
+            engine: 'decision',
+            label: 'Decision',
+            status: 'ready',
+            workspaces: ['Personal'],
+            tags: ['Newsletters'],
+            // Real server enum spellings cast through unknown to mirror wire payloads
+            disposition: 'unsubscribe' as unknown as 'bin',
+            retention: 'summary' as unknown as 'summary_points',
+            priority: 'medium' as unknown as 'normal',
+            winning_engine: 'decision_model' as unknown as 'decision',
+            summary: 'Promo newsletter — recommend unsubscribing.',
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // winning_engine: 'decision_model' -> auto-selects Decision tab
+    expect(screen.getByTestId('engine-proposal-decision').getAttribute('aria-pressed')).toBe('true')
+    // retention: 'summary' -> Summary radio active
+    const retentionGroup = screen.getByRole('radiogroup', { name: 'Retention mode' })
+    expect(within(retentionGroup).getByRole('radio', { name: 'Summary' }).getAttribute('aria-checked')).toBe('true')
+    // disposition: 'unsubscribe' -> Bin radio active + unsubscribe-recommended-note shown
+    const dispGroup = screen.getByRole('radiogroup', { name: 'Email Disposition' })
+    expect(within(dispGroup).getByRole('radio', { name: 'Bin' }).getAttribute('aria-checked')).toBe('true')
+    expect(screen.getByTestId('unsubscribe-recommended-note')).toBeTruthy()
+    // priority: 'medium' -> Normal radio active
+    fireEvent.click(screen.getByTestId('categorisation-toggle'))
+    const prioGroup = screen.getByRole('radiogroup', { name: 'Priority' })
+    expect(within(prioGroup).getByRole('radio', { name: 'Normal' }).getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('Major #8: immediately downgrades reply_send_mode from send to save_draft when decode_mismatch is true and blocks Send', async () => {
+    const onCommit = vi.fn()
+    render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail({ id: 'mail-decode-downgrade' })}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: [],
+            disposition: 'keep',
+            needs_reply: true,
+            reply_draft: 'Hi [UNRESOLVED_NAME], thanks for the invoice.',
+            reply_send_mode: 'send',
+            decode_mismatch: true,
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Warning shown, Send radio disabled, and active mode downgraded immediately to Save Draft
+    expect(screen.getByTestId('decode-mismatch-warning')).toBeTruthy()
+    const sendRadio = screen.getByTestId('reply-send-mode-send') as HTMLButtonElement
+    const saveDraftRadio = screen.getByTestId('reply-send-mode-save_draft') as HTMLButtonElement
+    expect(sendRadio.disabled).toBe(true)
+    expect(saveDraftRadio.getAttribute('aria-checked')).toBe('true')
+
+    // Approving commits with save_draft (NEVER send)
+    fireEvent.click(screen.getByTestId('do-it-btn'))
+    expect(onCommit).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ replySendMode: 'save_draft' }),
+      undefined,
+    )
+  })
 })

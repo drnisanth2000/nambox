@@ -206,7 +206,7 @@ export interface TaxonomyItem {
 
 export interface RecipientProfile {
   id: string
-  addresses: string[]
+  email_addresses: string[]
   display_label: string
   ai_alias: string
   ai_role: string

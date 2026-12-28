@@ -97,6 +97,90 @@ export interface RunProposalsNowResponse {
 export interface UnscoredCountResponse {
   unscored_inbox: number
   total_inbox?: number
+  running?: boolean
+  processed?: number
+  total?: number
+  budget_paused?: boolean
+  skipped_phi?: number
+  status?: string
+}
+
+export function normalizeWinningEngine(raw: unknown): WinningEngine | undefined {
+  if (typeof raw !== 'string') return undefined
+  switch (raw.trim().toLowerCase()) {
+    case 'ai':
+    case 'generative_llm':
+      return 'ai'
+    case 'decision':
+    case 'decision_model':
+      return 'decision'
+    case 'ml':
+    case 'local_ml':
+      return 'ml'
+    case 'rules':
+    case 'plain_code':
+      return 'rules'
+    default:
+      return undefined
+  }
+}
+
+export function normalizeRetention(raw: unknown): 'ignore' | 'one_liner' | 'summary_points' | 'full_mail' | undefined {
+  if (typeof raw !== 'string') return undefined
+  switch (raw.trim().toLowerCase()) {
+    case 'ignore':
+      return 'ignore'
+    case 'expand':
+    case 'one_liner':
+      return 'one_liner'
+    case 'summary':
+    case 'summary_points':
+      return 'summary_points'
+    case 'full':
+    case 'full_mail':
+      return 'full_mail'
+    default:
+      return undefined
+  }
+}
+
+export function normalizePriority(raw: unknown): 'low' | 'normal' | 'high' | 'urgent' | undefined {
+  if (typeof raw !== 'string') return undefined
+  switch (raw.trim().toLowerCase()) {
+    case 'low':
+      return 'low'
+    case 'medium':
+    case 'normal':
+      return 'normal'
+    case 'high':
+      return 'high'
+    case 'urgent':
+      return 'urgent'
+    default:
+      return undefined
+  }
+}
+
+export function normalizeDisposition(raw: unknown): {
+  disposition?: 'keep' | 'archive' | 'bin' | 'spam'
+  unsubscribeRecommended?: boolean
+} {
+  if (typeof raw !== 'string') return {}
+  switch (raw.trim().toLowerCase()) {
+    case 'keep':
+      return { disposition: 'keep' }
+    case 'archive':
+      return { disposition: 'archive' }
+    case 'bin':
+    case 'trash':
+      return { disposition: 'bin' }
+    case 'spam':
+      return { disposition: 'spam' }
+    case 'unsubscribe':
+      return { disposition: 'bin', unsubscribeRecommended: true }
+    default:
+      return {}
+  }
 }
 
 export class AiApiError extends Error {

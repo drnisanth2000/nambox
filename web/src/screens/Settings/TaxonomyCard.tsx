@@ -51,6 +51,7 @@ export function TaxonomyCard() {
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [mergeTarget, setMergeTarget] = useState<Record<string, string>>({})
+  const [rawAddressDrafts, setRawAddressDrafts] = useState<Record<string, string>>({})
 
   useEffect(() => {
     let active = true
@@ -59,6 +60,7 @@ export function TaxonomyCard() {
       .then((loaded) => {
         if (active && loaded && Array.isArray(loaded.workspaces)) {
           setConfig(loaded)
+          setRawAddressDrafts({})
         }
       })
       .catch((err) => {
@@ -116,14 +118,31 @@ export function TaxonomyCard() {
     setNotice('Merged into target item. Click Save taxonomy to apply.')
   }
 
+  const parseEmailAddresses = (raw: string): string[] =>
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+
   const handleSave = async () => {
     if (loadError) return
     setBusy(true)
     setNotice(null)
     setError(null)
+    const normalizedProfiles = (config.recipient_profiles ?? []).map((p) => {
+      if (Object.prototype.hasOwnProperty.call(rawAddressDrafts, p.id)) {
+        return { ...p, email_addresses: parseEmailAddresses(rawAddressDrafts[p.id] ?? '') }
+      }
+      return p
+    })
+    const payload: TaxonomyConfig = {
+      ...config,
+      recipient_profiles: normalizedProfiles,
+    }
     try {
-      const saved = await saveTaxonomySettings(config)
+      const saved = await saveTaxonomySettings(payload)
       setConfig(saved)
+      setRawAddressDrafts({})
       notifyWrite()
       setNotice('Saved Workspaces, Labels & Tags.')
     } catch (e) {
@@ -275,7 +294,7 @@ export function TaxonomyCard() {
               const letter = String.fromCharCode(64 + ((idx - 1) % 26) + 1)
               const nextProfile: RecipientProfile = {
                 id: `rp-${Date.now()}-${idx}`,
-                addresses: [],
+                email_addresses: [],
                 display_label: '',
                 ai_alias: `MEMBER_${letter}`,
                 ai_role: '',
@@ -312,6 +331,9 @@ export function TaxonomyCard() {
                 setNotice(null)
                 setError(null)
               }
+              const addrDraftValue = Object.prototype.hasOwnProperty.call(rawAddressDrafts, profile.id)
+                ? rawAddressDrafts[profile.id]!
+                : (profile.email_addresses ?? []).join(', ')
               return (
                 <div
                   key={profile.id}
@@ -333,15 +355,21 @@ export function TaxonomyCard() {
                       className={css.input}
                       aria-label={`Profile ${idx + 1} email addresses`}
                       placeholder="e.g. member+school@example.test"
-                      value={profile.addresses.join(', ')}
-                      onChange={(e) =>
-                        updateProfile({
-                          addresses: e.target.value
-                            .split(',')
-                            .map((s) => s.trim())
-                            .filter(Boolean),
+                      value={addrDraftValue}
+                      onChange={(e) => {
+                        setRawAddressDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))
+                        setNotice(null)
+                        setError(null)
+                      }}
+                      onBlur={(e) => {
+                        const parsed = parseEmailAddresses(e.target.value)
+                        updateProfile({ email_addresses: parsed })
+                        setRawAddressDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[profile.id]
+                          return next
                         })
-                      }
+                      }}
                     />
                   </label>
                   <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 12 }}>
@@ -409,6 +437,11 @@ export function TaxonomyCard() {
                           ...prev,
                           recipient_profiles: (prev.recipient_profiles ?? []).filter((p) => p.id !== profile.id),
                         }))
+                        setRawAddressDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[profile.id]
+                          return next
+                        })
                         setNotice(null)
                       }}
                     >

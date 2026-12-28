@@ -10,7 +10,13 @@
 //   4. Pinned White Footer (flex-shrink: 0, zero overlap): Learn rule preview + Zero AI calls on approval + Do this for all N | Approve | Approve & Next
 // Strictly zero AI calls in the approval/commit path. Zero Gmail "delete attachment" actions.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { QuickReplyIntent } from '../../api/ai'
+import {
+  normalizeDisposition,
+  normalizePriority,
+  normalizeRetention,
+  normalizeWinningEngine,
+  type QuickReplyIntent,
+} from '../../api/ai'
 import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
 import { labelsOfMailRecord } from '../../api/mailV2'
 import { addTaxonomyItem } from '../../api/settings'
@@ -171,14 +177,12 @@ function detectWinningEngine(
   mail: RecordView,
   engines: readonly EngineProposalOption[],
 ): ProposalEngineKey | null {
-  const fromOption = engines.find((e) => e.winning_engine)?.winning_engine
-  const rawField = typeof mail.current.fields.winning_engine === 'string'
-    ? mail.current.fields.winning_engine.toLowerCase()
-    : ''
+  const fromOption = normalizeWinningEngine(engines.find((e) => e.winning_engine)?.winning_engine)
+  const fromField = normalizeWinningEngine(mail.current.fields.winning_engine)
   const aiField = mail.current.fields.ai_suggestion as { winning_engine?: unknown } | undefined
-  const fromAiField = typeof aiField?.winning_engine === 'string' ? aiField.winning_engine.toLowerCase() : ''
-  const candidate = (fromOption ?? (rawField || fromAiField)) as ProposalEngineKey | ''
-  if (candidate === 'ai' || candidate === 'decision' || candidate === 'ml' || candidate === 'rules') {
+  const fromAiField = normalizeWinningEngine(aiField?.winning_engine)
+  const candidate = fromOption ?? fromField ?? fromAiField
+  if (candidate) {
     const match = engines.find((e) => e.engine === candidate && e.status === 'ready')
     if (match) return match.engine
   }
@@ -429,6 +433,7 @@ export function ProposalCommandCenter({
   const [redrafting, setRedrafting] = useState(false)
   const [quickReplyPrompt, setQuickReplyPrompt] = useState('')
   const [decodeMismatch, setDecodeMismatch] = useState(false)
+  const [unsubscribeRecommended, setUnsubscribeRecommended] = useState(false)
   const [extraProposedTaxonomy, setExtraProposedTaxonomy] = useState<ProposedNewTaxonomy | null>(null)
   const [appliedProposedKeys, setAppliedProposedKeys] = useState<Set<string>>(() => new Set())
   const [creatingTaxonomyKey, setCreatingTaxonomyKey] = useState<string | null>(null)
@@ -467,33 +472,24 @@ export function ProposalCommandCenter({
         next.editableSummary = summaryVal
       }
 
-      const rawRet = rawPatch.retention
-      if (
-        (rawRet === 'ignore' || rawRet === 'one_liner' || rawRet === 'summary_points' || rawRet === 'full_mail')
-        && canSet('retention')
-      ) {
-        next.retention = rawRet
+      const normRet = normalizeRetention(rawPatch.retention)
+      if (normRet && canSet('retention')) {
+        next.retention = normRet
       }
 
-      const rawDisp = rawPatch.disposition
-      if (
-        (rawDisp === 'keep' || rawDisp === 'archive' || rawDisp === 'bin' || rawDisp === 'spam')
-        && canSet('disposition')
-      ) {
+      const normDisp = normalizeDisposition(rawPatch.disposition)
+      if (normDisp.disposition && canSet('disposition')) {
         if (next.retention === 'ignore') {
-          preIgnoreDispositionRef.current = rawDisp
+          preIgnoreDispositionRef.current = normDisp.disposition
           next.disposition = 'bin'
         } else {
-          next.disposition = rawDisp
+          next.disposition = normDisp.disposition
         }
       }
 
-      const rawPriority = rawPatch.priority
-      if (
-        (rawPriority === 'low' || rawPriority === 'normal' || rawPriority === 'high' || rawPriority === 'urgent')
-        && canSet('priority')
-      ) {
-        next.priority = rawPriority
+      const normPriority = normalizePriority(rawPatch.priority)
+      if (normPriority && canSet('priority')) {
+        next.priority = normPriority
       }
 
       if (isStringArray(rawPatch.workspaces) && rawPatch.workspaces.length > 0 && canSet('workspaces')) {
@@ -553,6 +549,10 @@ export function ProposalCommandCenter({
         ) {
           next.replySendMode = rawSendMode
         }
+        // Major #8: Never allow replySendMode === 'send' when decode_mismatch is flagged.
+        if (rawPatch.decode_mismatch === true && next.replySendMode === 'send') {
+          next.replySendMode = 'save_draft'
+        }
       }
 
       return next
@@ -586,6 +586,7 @@ export function ProposalCommandCenter({
     setRedrafting(false)
     setQuickReplyPrompt('')
     setDecodeMismatch(false)
+    setUnsubscribeRecommended(false)
     setExtraProposedTaxonomy(null)
     setAppliedProposedKeys(new Set())
     setCreatingTaxonomyKey(null)
@@ -616,6 +617,7 @@ export function ProposalCommandCenter({
     const targetEngine = resolvedEngines.find((e) => e.engine === selectedEngine && e.status === 'ready')
       ?? resolvedEngines.find((e) => e.status === 'ready')
     if (!targetEngine) return
+    const normDisp = normalizeDisposition(targetEngine.disposition)
     const hasStructured = Boolean(
       targetEngine.summary
       || targetEngine.retention
@@ -627,6 +629,8 @@ export function ProposalCommandCenter({
       || targetEngine.reply_send_mode
       || targetEngine.proposed_new_taxonomy
       || targetEngine.decode_mismatch
+      || targetEngine.unsubscribe_recommended
+      || normDisp.unsubscribeRecommended
       || targetEngine.plan_sentence,
     )
     if (!hasStructured) return
@@ -645,12 +649,16 @@ export function ProposalCommandCenter({
       reply_draft: targetEngine.reply_draft,
       reply_send_mode: targetEngine.reply_send_mode,
       decode_mismatch: targetEngine.decode_mismatch,
+      unsubscribe_recommended: targetEngine.unsubscribe_recommended,
       plan_sentence: targetEngine.plan_sentence,
     })
     if (lastHydratedSigRef.current === sig) return
     lastHydratedSigRef.current = sig
     if (targetEngine.decode_mismatch === true) {
       setDecodeMismatch(true)
+    }
+    if (targetEngine.unsubscribe_recommended === true || normDisp.unsubscribeRecommended) {
+      setUnsubscribeRecommended(true)
     }
     if (targetEngine.plan_sentence) {
       setAiPlanSentenceOverride(targetEngine.plan_sentence)
@@ -702,8 +710,12 @@ export function ProposalCommandCenter({
   function applyEngineProposal(opt: EngineProposalOption) {
     if (opt.status !== 'ready') return
     setSelectedEngine(opt.engine)
+    const normDisp = normalizeDisposition(opt.disposition)
     if (opt.decode_mismatch === true) {
       setDecodeMismatch(true)
+    }
+    if (opt.unsubscribe_recommended === true || normDisp.unsubscribeRecommended) {
+      setUnsubscribeRecommended(true)
     }
     if (opt.plan_sentence) {
       setAiPlanSentenceOverride(opt.plan_sentence)
@@ -793,15 +805,26 @@ export function ProposalCommandCenter({
     ),
   )
   const filingInvalid = draft.retention !== 'ignore' && hasSavedAttachment && draft.filingValid === false
+  const commitBlockedByDecodeMismatch = decodeMismatch && draft.replySendMode === 'send'
+  const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch
+
+  function handleCommitClick(opts?: { advanceNext?: boolean }) {
+    if (commitBlockedByDecodeMismatch) {
+      setAiDraftStatus('Cannot send reply while an unresolved Codebook placeholder token is present. Edit the reply or switch to Save Draft.')
+      return
+    }
+    if (filingInvalid) return
+    void onCommit(mail, draft, opts)
+  }
 
   useEffect(() => {
     if (commitTrigger > lastHandledTrigger.current) {
       lastHandledTrigger.current = commitTrigger
-      if (!filingInvalid) {
+      if (!commitBlocked) {
         void onCommit(mail, draft)
       }
     }
-  }, [commitTrigger, filingInvalid])
+  }, [commitTrigger, commitBlocked])
 
   const hasPasswordPdf = !masked && attachments.some((a) => a.passwordProtected)
   const isIgnoreMode = draft.retention === 'ignore'
@@ -1027,6 +1050,9 @@ export function ProposalCommandCenter({
       if (patch.decode_mismatch === true) {
         setDecodeMismatch(true)
       }
+      if (normalizeDisposition(patch.disposition).unsubscribeRecommended) {
+        setUnsubscribeRecommended(true)
+      }
       if (typeof patch.plan_sentence === 'string' && patch.plan_sentence.trim()) {
         setAiPlanSentenceOverride(patch.plan_sentence.trim())
       }
@@ -1090,13 +1116,15 @@ export function ProposalCommandCenter({
         const result = await onRedraft(mail, draft, opts)
         if (activeMailIdRef.current !== targetMailId) return
         const nextReply = typeof result === 'string' ? result : result.reply_text
-        if (typeof result === 'object' && result !== null && result.decode_mismatch === true) {
+        const hasMismatch = typeof result === 'object' && result !== null && result.decode_mismatch === true
+        if (hasMismatch) {
           setDecodeMismatch(true)
         }
         setDraft((prev) => ({
           ...prev,
           replyText: nextReply,
           includeFollowUp: true,
+          replySendMode: hasMismatch && prev.replySendMode === 'send' ? 'save_draft' : prev.replySendMode,
           followUps: prev.followUps.includes('reply_all') || prev.followUps.includes('draft')
             ? prev.followUps
             : [...prev.followUps, 'reply_all'],
@@ -2111,6 +2139,12 @@ export function ProposalCommandCenter({
                 </div>
               </div>
 
+              {unsubscribeRecommended ? (
+                <div className={css.aiDraftNotice} role="note" data-testid="unsubscribe-recommended-note">
+                  AI recommends unsubscribing from this sender — disposition set to Bin (30d).
+                </div>
+              ) : null}
+
               {showTrustedWarning ? (
                 <div className={css.warningBox} role="note" data-testid="trusted-sender-warning">
                   Trusted sender guard: verify this message has no transactional anchor before moving to {draft.disposition === 'spam' ? 'Spam' : 'Bin'}.
@@ -2349,6 +2383,12 @@ export function ProposalCommandCenter({
             <span>{draft.filingError || 'Fix the filing destination in Attachment before approving.'}</span>
           </div>
         ) : null}
+
+        {commitBlockedByDecodeMismatch ? (
+          <div className={css.retryBanner} role="alert" data-testid="decode-mismatch-commit-block">
+            <span>Resolve the unknown Codebook bracket token in Reply or switch to Save Draft before approving Send.</span>
+          </div>
+        ) : null}
       </div>
 
       {/* 4. Pinned Bottom White Footer (flex-shrink: 0 — NEVER overlaps middle content!) */}
@@ -2387,12 +2427,10 @@ export function ProposalCommandCenter({
           <button
             type="button"
             className={css.approveBtn}
-            disabled={filingInvalid}
+            disabled={commitBlocked}
             aria-label="Approve (Do it!)"
             data-testid="do-it-btn"
-            onClick={() => {
-              if (!filingInvalid) void onCommit(mail, draft)
-            }}
+            onClick={() => handleCommitClick()}
           >
             Approve
           </button>
@@ -2401,11 +2439,9 @@ export function ProposalCommandCenter({
             <button
               type="button"
               className={css.approveNextBtn}
-              disabled={filingInvalid}
+              disabled={commitBlocked}
               data-testid="approve-and-next-btn"
-              onClick={() => {
-                if (!filingInvalid) void onCommit(mail, draft, { advanceNext: true })
-              }}
+              onClick={() => handleCommitClick({ advanceNext: true })}
             >
               Approve &amp; Next <span className="nb-kbd-hint">⌘↵</span>
             </button>
@@ -2426,11 +2462,11 @@ export function ProposalCommandCenter({
                   type="button"
                   role="menuitem"
                   className={css.dropdownItem}
-                  disabled={filingInvalid}
+                  disabled={commitBlocked}
                   onClick={() => {
-                    if (filingInvalid) return
+                    if (commitBlocked) return
                     setMenuOpen(false)
-                    void onCommit(mail, draft, { advanceNext: true })
+                    handleCommitClick({ advanceNext: true })
                   }}
                 >
                   Approve &amp; Next

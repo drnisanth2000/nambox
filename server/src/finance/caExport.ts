@@ -15,7 +15,8 @@ const WORKSPACE_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9 &/_-]{0,63}$/;
 const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
 const LEADING_WS_FORMULA_RE = /^\s+[=+\-@]/;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-export const MAX_FINANCE_DB_RECORDS = 10_000;
+export const DEFAULT_FINANCE_DB_PAGE_SIZE = 2_000;
+export const MAX_FINANCE_DB_RECORDS = 50_000;
 
 export interface IndiaFyRange {
   label: string;
@@ -36,9 +37,15 @@ export interface CaExportRowRecord {
   attachments: unknown[];
   workspaces: string[];
   tags: string[];
+  created_at?: Date | string;
   source_date: Date | string | null;
   occurred_at: Date | string | null;
   version_created_at: Date | string;
+}
+
+export interface LoadedFinanceRecords {
+  records: CaExportRowRecord[];
+  truncated: boolean;
 }
 
 export interface PersonalUpiCsvRow {
@@ -121,6 +128,7 @@ export interface CaExportManifest {
   fy_end_date: string;
   workspace: string;
   generated_at: string;
+  truncated: boolean;
   row_counts: {
     personal_upi: number;
     company_netbanking: number;
@@ -647,11 +655,13 @@ export function buildCaExportPack(input: {
   workspace: string;
   records: readonly CaExportRowRecord[];
   generatedAt?: Date;
+  truncated?: boolean;
 }): CaExportPack {
   const fyRange = parseIndiaFy(input.fy);
   const workspace = validateCaWorkspace(input.workspace);
   const wsFamily = classifyWorkspaceFamily(workspace);
   const generatedAt = (input.generatedAt ?? new Date()).toISOString();
+  const truncated = input.truncated === true;
 
   const personalUpiRows: PersonalUpiCsvRow[] = [];
   const companyNetBankingRows: CompanyNetBankingCsvRow[] = [];
@@ -696,7 +706,9 @@ export function buildCaExportPack(input: {
           workspace,
         });
         isFinancialOrFiled = true;
-        fileIndexDate = isDateInIndiaFy(recDate, fyRange) ? recDate : renewalDate;
+        // Only index subscription attachments when the document's actual date falls in the FY;
+        // never substitute `next_renewal_date` as `document_date`.
+        fileIndexDate = isDateInIndiaFy(recDate, fyRange) ? recDate : null;
       }
     } else if (isDateInIndiaFy(recDate, fyRange) && recDate) {
       fileIndexDate = recDate;
@@ -958,6 +970,7 @@ export function buildCaExportPack(input: {
     fy_end_date: fyRange.endDate,
     workspace,
     generated_at: generatedAt,
+    truncated,
     row_counts: {
       personal_upi: personalUpiRows.length,
       company_netbanking: companyNetBankingRows.length,
@@ -1027,52 +1040,132 @@ export function buildCaExportZip(pack: CaExportPack): Buffer {
 /**
  * Loads non-PHI, non-vault canonical records from Postgres under `withTenant` (RLS-enforced).
  * Uses `v_current_records` (security_invoker = true) + explicit `fields_enc IS NULL AND body_enc IS NULL`,
- * held/classified/telemetry_excluded exclusions, and a bounded LIMIT.
+ * held/classified/telemetry_excluded exclusions, newest-first ordering (`created_at DESC, id DESC`),
+ * keyset pagination in batches, and `limit + 1` truncation detection.
  */
 export async function loadCanonicalFinanceRecordsFromDb(
   sql: Sql,
   tenantId: string,
-  limit: number = MAX_FINANCE_DB_RECORDS,
-): Promise<CaExportRowRecord[]> {
-  const safeLimit = Math.min(MAX_FINANCE_DB_RECORDS, Math.max(1, Math.trunc(limit)));
+  opts: { maxRecords?: number; pageSize?: number } = {},
+): Promise<LoadedFinanceRecords> {
+  const maxRecords = Math.min(
+    MAX_FINANCE_DB_RECORDS,
+    Math.max(1, Math.trunc(opts.maxRecords ?? MAX_FINANCE_DB_RECORDS)),
+  );
+  const pageSize = Math.min(
+    DEFAULT_FINANCE_DB_PAGE_SIZE,
+    Math.max(1, Math.trunc(opts.pageSize ?? DEFAULT_FINANCE_DB_PAGE_SIZE)),
+  );
+
+  type DbFinanceRow = CaExportRowRecord & { cursor_created_at: string };
+
   return withTenant(sql, tenantId, async (tx) => {
-    const rows = await tx<CaExportRowRecord[]>`
-      SELECT v.id,
-             v.kind,
-             v.record_kind,
-             v.sensitivity,
-             v.fields,
-             v.attachments,
-             v.workspaces,
-             v.tags,
-             v.source_date,
-             v.occurred_at,
-             v.version_created_at
-        FROM v_current_records v
-        JOIN record_versions rv
-          ON rv.id = v.current_version_id
-         AND rv.tenant_id = v.tenant_id
-       WHERE v.deleted_at IS NULL
-         AND NOT v.trashed
-         AND v.erased_at IS NULL
-         AND v.sensitivity NOT IN ('phi', 'vault')
-         AND rv.sensitivity NOT IN ('phi', 'vault')
-         AND rv.fields_enc IS NULL
-         AND rv.body_enc IS NULL
-         AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
-         AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
-         AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
-         AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
-         AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
-         AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
-         AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
-         AND lower(coalesce(v.kind, '')) NOT IN ('patient', 'vault', 'phi')
-         AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
-         AND NOT (v.kind = ANY(${INTERNAL_RECORD_KINDS_PG}::text[]))
-       ORDER BY coalesce(v.source_date::timestamptz, v.occurred_at, v.version_created_at) ASC, v.id ASC
-       LIMIT ${safeLimit}
-    `;
-    return rows;
+    const collected: CaExportRowRecord[] = [];
+    let truncated = false;
+    let cursorCreatedAt: string | null = null;
+    let cursorId: string | null = null;
+
+    while (collected.length < maxRecords) {
+      const remaining = maxRecords - collected.length;
+      const batchTarget = Math.min(pageSize, remaining);
+      const fetchLimit = batchTarget + 1;
+
+      const batch: DbFinanceRow[] = cursorCreatedAt !== null && cursorId !== null
+        ? await tx<DbFinanceRow[]>`
+            SELECT v.id,
+                   v.kind,
+                   v.record_kind,
+                   v.sensitivity,
+                   v.fields,
+                   v.attachments,
+                   v.workspaces,
+                   v.tags,
+                   v.created_at,
+                   to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
+                   v.source_date,
+                   v.occurred_at,
+                   v.version_created_at
+              FROM v_current_records v
+              JOIN record_versions rv
+                ON rv.id = v.current_version_id
+               AND rv.tenant_id = v.tenant_id
+             WHERE v.deleted_at IS NULL
+               AND NOT v.trashed
+               AND v.erased_at IS NULL
+               AND v.sensitivity NOT IN ('phi', 'vault')
+               AND rv.sensitivity NOT IN ('phi', 'vault')
+               AND rv.fields_enc IS NULL
+               AND rv.body_enc IS NULL
+               AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
+               AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
+               AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
+               AND lower(coalesce(v.kind, '')) NOT IN ('patient', 'vault', 'phi')
+               AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
+               AND NOT (v.kind = ANY(${INTERNAL_RECORD_KINDS_PG}::text[]))
+               AND (v.created_at, v.id) < (${cursorCreatedAt}::timestamptz, ${cursorId}::uuid)
+             ORDER BY v.created_at DESC, v.id DESC
+             LIMIT ${fetchLimit}
+          `
+        : await tx<DbFinanceRow[]>`
+            SELECT v.id,
+                   v.kind,
+                   v.record_kind,
+                   v.sensitivity,
+                   v.fields,
+                   v.attachments,
+                   v.workspaces,
+                   v.tags,
+                   v.created_at,
+                   to_char(v.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_created_at,
+                   v.source_date,
+                   v.occurred_at,
+                   v.version_created_at
+              FROM v_current_records v
+              JOIN record_versions rv
+                ON rv.id = v.current_version_id
+               AND rv.tenant_id = v.tenant_id
+             WHERE v.deleted_at IS NULL
+               AND NOT v.trashed
+               AND v.erased_at IS NULL
+               AND v.sensitivity NOT IN ('phi', 'vault')
+               AND rv.sensitivity NOT IN ('phi', 'vault')
+               AND rv.fields_enc IS NULL
+               AND rv.body_enc IS NULL
+               AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
+               AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
+               AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
+               AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
+               AND lower(coalesce(v.kind, '')) NOT IN ('patient', 'vault', 'phi')
+               AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
+               AND NOT (v.kind = ANY(${INTERNAL_RECORD_KINDS_PG}::text[]))
+             ORDER BY v.created_at DESC, v.id DESC
+             LIMIT ${fetchLimit}
+          `;
+
+      const hasMore = batch.length > batchTarget;
+      const page = hasMore ? batch.slice(0, batchTarget) : batch;
+      collected.push(...page);
+
+      if (!hasMore) {
+        break;
+      }
+      if (collected.length >= maxRecords) {
+        truncated = true;
+        break;
+      }
+      const last = page[page.length - 1]!;
+      cursorCreatedAt = last.cursor_created_at;
+      cursorId = last.id;
+    }
+
+    return { records: collected, truncated };
   });
 }
 
@@ -1089,11 +1182,12 @@ export async function generateCaExportPackFromDb(opts: {
   // Validate inputs before touching the database.
   parseIndiaFy(opts.fy);
   validateCaWorkspace(opts.workspace);
-  const records = await loadCanonicalFinanceRecordsFromDb(opts.sql, opts.tenantId);
+  const { records, truncated } = await loadCanonicalFinanceRecordsFromDb(opts.sql, opts.tenantId);
   return buildCaExportPack({
     fy: opts.fy,
     workspace: opts.workspace,
     records,
     generatedAt: opts.now ?? new Date(),
+    truncated,
   });
 }

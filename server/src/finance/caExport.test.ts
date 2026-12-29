@@ -18,6 +18,7 @@ import {
   crc32,
   formatCsvCell,
   isExcludedFromCaExport,
+  loadCanonicalFinanceRecordsFromDb,
   parseIndiaFy,
   rupeesToExactPaise,
   sumPaiseSafe,
@@ -1103,9 +1104,41 @@ describe('W2-3 Postgres 17 HTTP integration tests (/api/v1/finance/*)', () => {
     expect(reconRes.status).toBe(200);
     expect(reconRes.headers.get('cache-control')).toBe('no-store');
     expect(reconRes.headers.get('x-content-type-options')).toBe('nosniff');
-    const reconBody = (await reconRes.json()) as { matched: unknown[]; missing_receipt: Array<{ statement_row: { row_id: string } }> };
+    const reconBody = (await reconRes.json()) as {
+      matched: unknown[];
+      missing_receipt: Array<{ statement_row: { row_id: string } }>;
+      summary: { truncated: boolean };
+    };
     expect(reconBody.matched).toHaveLength(0);
     expect(reconBody.missing_receipt.map((x) => x.statement_row.row_id)).toEqual(['enc-check']);
+    expect(reconBody.summary.truncated).toBe(false);
+  });
+
+  it('paginates canonical finance records newest-first via keyset cursor and reports truncation cleanly', async () => {
+    const allFull = await loadCanonicalFinanceRecordsFromDb(appSql, TENANT_A);
+    expect(allFull.truncated).toBe(false);
+    expect(allFull.records.length).toBeGreaterThanOrEqual(5);
+
+    // Multi-page keyset pagination (pageSize: 2) returns the exact same complete newest-first set
+    const paginated = await loadCanonicalFinanceRecordsFromDb(appSql, TENANT_A, { pageSize: 2 });
+    expect(paginated.truncated).toBe(false);
+    expect(paginated.records.map((r) => r.id)).toEqual(allFull.records.map((r) => r.id));
+
+    // Truncation detection when maxRecords < total rows
+    const capped = await loadCanonicalFinanceRecordsFromDb(appSql, TENANT_A, { maxRecords: 2, pageSize: 2 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.records).toHaveLength(2);
+    expect(capped.records.map((r) => r.id)).toEqual(allFull.records.slice(0, 2).map((r) => r.id));
+
+    // Propagated into CA export manifest
+    const pack = buildCaExportPack({
+      fy: 'FY2026-27',
+      workspace: 'Personal',
+      records: capped.records,
+      generatedAt: FIXED_NOW,
+      truncated: capped.truncated,
+    });
+    expect(pack.manifest.truncated).toBe(true);
   });
 });
 
@@ -1346,7 +1379,7 @@ describe('W2-3 Review regression tests (security, file-index, reconciliation, pe
       ['bank-A', 'rec-alt'],
     ]);
 
-    // 5. Bounded top-K performance on 500 equal-amount same-day lines
+    // 5. Full 1-to-1 matching on 500 equal-amount same-day lines (unique descriptions AND identical descriptions)
     const manyStmt: BankStatementRow[] = Array.from({ length: 500 }, (_, i) => ({
       row_id: `perf-b-${i}`,
       date: '2026-10-01',
@@ -1374,8 +1407,195 @@ describe('W2-3 Review regression tests (security, file-index, reconciliation, pe
       recordedTransactions: manyRec,
     });
     const elapsedMs = performance.now() - t0;
-    expect(perfRes.matched.length).toBeGreaterThan(0);
-    expect(elapsedMs).toBeLessThan(2000);
+    expect(perfRes.matched.length).toBe(500);
+    expect(perfRes.missing_receipt.length).toBe(0);
+    expect(perfRes.unmatched_recorded.length).toBe(0);
+    expect(elapsedMs).toBeLessThan(1000);
+
+    // 5b. 500 completely identical-description same-day lines must also match 500/500 in O(N) time
+    const identStmt: BankStatementRow[] = Array.from({ length: 500 }, (_, i) => ({
+      row_id: `ident-b-${i}`,
+      date: '2026-10-02',
+      amount_paise: 10000,
+      direction: 'debit',
+      description: 'Synthetic Identical Cafe',
+      reference_no: null,
+    }));
+    const identRec: RecordedTransaction[] = Array.from({ length: 500 }, (_, i) => ({
+      record_id: `ident-r-${i}`,
+      date: '2026-10-02',
+      amount_paise: 10000,
+      direction: 'debit',
+      counterparty: 'Synthetic Identical Cafe',
+      reference_no: null,
+      record_kind: 'upi_transaction',
+      workspace: 'Personal',
+      title: 'Synthetic Identical Cafe',
+    }));
+    const t1 = performance.now();
+    const identRes = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      statementRows: identStmt,
+      recordedTransactions: identRec,
+    });
+    expect(identRes.matched.length).toBe(500);
+    expect(identRes.missing_receipt.length).toBe(0);
+    expect(identRes.unmatched_recorded.length).toBe(0);
+    expect(performance.now() - t1).toBeLessThan(1000);
+  });
+
+  it('does not substitute next_renewal_date as document_date for prior-FY subscription attachments', () => {
+    const records: CaExportRowRecord[] = [
+      {
+        id: '0190f000-0000-7000-8000-000000009301',
+        kind: 'mail',
+        record_kind: 'subscription',
+        sensitivity: 'normal',
+        fields: {
+          title: 'Synthetic Prior-Year Plan',
+          subscription_service: 'Synthetic Prior-Year Plan',
+          subscription_status: 'Active',
+          subscription_amount_paise: 99900,
+          subscription_currency: 'INR',
+          source_date: '2025-05-12',
+          next_renewal_date: '2026-05-12',
+        },
+        attachments: [{ name: 'receipt.pdf', sha256: 'f'.repeat(64) }],
+        workspaces: ['Company'],
+        tags: ['subscription'],
+        source_date: '2025-05-12',
+        occurred_at: '2025-05-12T10:00:00.000Z',
+        version_created_at: '2025-05-12T10:00:00.000Z',
+      },
+    ];
+
+    const pack = buildCaExportPack({
+      fy: 'FY2026-27',
+      workspace: 'Company',
+      records,
+      generatedAt: FIXED_NOW,
+    });
+    expect(pack.rows.subscriptions).toHaveLength(1);
+    expect(pack.rows.subscriptions[0]?.service_name).toBe('Synthetic Prior-Year Plan');
+    expect(pack.rows.file_index).toHaveLength(0);
+  });
+
+  it('preserves non-Latin (Devanagari) narrations and awards counterparty similarity bonus on non-Latin names', () => {
+    const res = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      statementRows: [
+        // Below-threshold debit with Devanagari narration and no matching record -> missing_receipt (NOT unexplained_debit!)
+        {
+          row_id: 'dev-unmatched',
+          date: '2026-06-15',
+          amount_paise: 35000,
+          direction: 'debit',
+          description: 'किराना दुकान',
+          reference_no: null,
+        },
+        // Matching Devanagari counterparty -> should receive +15 counterparty bonus (40 + 30 + 15 = 85)
+        {
+          row_id: 'dev-matched',
+          date: '2026-06-16',
+          amount_paise: 48000,
+          direction: 'debit',
+          description: 'किराना दुकान',
+          reference_no: null,
+        },
+      ],
+      recordedTransactions: [
+        {
+          record_id: 'rec-dev-1',
+          date: '2026-06-16',
+          amount_paise: 48000,
+          direction: 'debit',
+          counterparty: 'किराना दुकान',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'किराना दुकान',
+        },
+      ],
+    });
+
+    expect(res.unexplained_debit).toHaveLength(0);
+    expect(res.missing_receipt.map((m) => m.statement_row.row_id)).toEqual(['dev-unmatched']);
+    expect(res.matched).toHaveLength(1);
+    expect(res.matched[0]?.statement_row.row_id).toBe('dev-matched');
+    expect(res.matched[0]?.score).toBe(85);
+    expect(res.matched[0]?.reason).toContain('counterparty match');
+  });
+
+  it('matches FY-boundary bank line (2026-04-01) against adjacent-FY receipt (2026-03-31) without leaking unmatched prior-FY receipts', () => {
+    const extracted = extractRecordedTransactions({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      dateWindowDays: 3,
+      records: [
+        {
+          id: '0190f000-0000-7000-8000-000000009401',
+          kind: 'mail',
+          record_kind: 'upi_transaction',
+          sensitivity: 'normal',
+          fields: {
+            upi_merchant: 'Synthetic Boundary Cafe',
+            upi_amount_paise: 42000,
+            source_date: '2026-03-31',
+          },
+          attachments: [],
+          workspaces: ['Personal'],
+          tags: ['money'],
+          source_date: '2026-03-31',
+          occurred_at: '2026-03-31T15:00:00.000Z',
+          version_created_at: '2026-03-31T15:00:00.000Z',
+        },
+        {
+          id: '0190f000-0000-7000-8000-000000009402',
+          kind: 'mail',
+          record_kind: 'upi_transaction',
+          sensitivity: 'normal',
+          fields: {
+            upi_merchant: 'Unmatched Prior-FY Cafe',
+            upi_amount_paise: 19000,
+            source_date: '2026-03-30',
+          },
+          attachments: [],
+          workspaces: ['Personal'],
+          tags: ['money'],
+          source_date: '2026-03-30',
+          occurred_at: '2026-03-30T15:00:00.000Z',
+          version_created_at: '2026-03-30T15:00:00.000Z',
+        },
+      ],
+    });
+    expect(extracted).toHaveLength(2);
+
+    const res = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      dateWindowDays: 3,
+      statementRows: [
+        {
+          row_id: 'apr-1-line',
+          date: '2026-04-01',
+          amount_paise: 42000,
+          direction: 'debit',
+          description: 'UPI/Synthetic Boundary Cafe',
+          reference_no: null,
+        },
+      ],
+      recordedTransactions: extracted,
+    });
+
+    expect(res.matched).toHaveLength(1);
+    expect(res.matched[0]?.statement_row.row_id).toBe('apr-1-line');
+    expect(res.matched[0]?.recorded.date).toBe('2026-03-31');
+    expect(res.matched[0]?.date_diff_days).toBe(1);
+    // Unmatched 2026-03-30 receipt from prior FY must NOT leak into FY2026-27 unmatched_recorded
+    expect(res.unmatched_recorded).toHaveLength(0);
+    expect(res.missing_receipt).toHaveLength(0);
   });
 });
 

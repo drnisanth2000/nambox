@@ -1166,7 +1166,7 @@ export async function loadCanonicalFinanceRecordsFromDb(
     }
 
     return { records: collected, truncated };
-  });
+  }, { isolationLevel: 'REPEATABLE READ', readOnly: true });
 }
 
 /**

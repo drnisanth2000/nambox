@@ -1114,7 +1114,21 @@ describe('W2-3 Postgres 17 HTTP integration tests (/api/v1/finance/*)', () => {
     expect(reconBody.summary.truncated).toBe(false);
   });
 
-  it('paginates canonical finance records newest-first via keyset cursor and reports truncation cleanly', async () => {
+  it('paginates canonical finance records newest-first via keyset cursor in a REPEATABLE READ READ ONLY snapshot and reports truncation cleanly', async () => {
+    const txMeta = await withTenant(
+      appSql,
+      TENANT_A,
+      async (tx) => {
+        const [row] = await tx<{ iso: string; ro: string }[]>`
+          SELECT current_setting('transaction_isolation') AS iso,
+                 current_setting('transaction_read_only') AS ro
+        `;
+        return row!;
+      },
+      { isolationLevel: 'REPEATABLE READ', readOnly: true },
+    );
+    expect(txMeta).toEqual({ iso: 'repeatable read', ro: 'on' });
+
     const allFull = await loadCanonicalFinanceRecordsFromDb(appSql, TENANT_A);
     expect(allFull.truncated).toBe(false);
     expect(allFull.records.length).toBeGreaterThanOrEqual(5);
@@ -1596,6 +1610,161 @@ describe('W2-3 Review regression tests (security, file-index, reconciliation, pe
     // Unmatched 2026-03-30 receipt from prior FY must NOT leak into FY2026-27 unmatched_recorded
     expect(res.unmatched_recorded).toHaveLength(0);
     expect(res.missing_receipt).toHaveLength(0);
+  });
+
+  it('preserves strict score ordering in large buckets (>64 rows): same-day counterparty (85) beats +3d reference match (77)', () => {
+    // 70 rows in the same (debit, 50000) bucket -> 70 * 70 = 4900 > 4096 (triggers Case B large-bucket matcher)
+    const paddingStmt: BankStatementRow[] = Array.from({ length: 69 }, (_, i) => ({
+      row_id: `pad-b-${i}`,
+      date: '2026-07-01',
+      amount_paise: 50000,
+      direction: 'debit',
+      description: `Synthetic Filler Store ${i}`,
+      reference_no: null,
+    }));
+    const paddingRec: RecordedTransaction[] = Array.from({ length: 68 }, (_, i) => ({
+      record_id: `pad-r-${i}`,
+      date: '2026-07-01',
+      amount_paise: 50000,
+      direction: 'debit',
+      counterparty: `Synthetic Filler Store ${i}`,
+      reference_no: null,
+      record_kind: 'upi_transaction',
+      workspace: 'Personal',
+      title: `Synthetic Filler Store ${i}`,
+    }));
+
+    // Target Sept 5 statement has BOTH:
+    //  - rec-same-day-cp (Sept 5, same counterparty, null ref) -> score 85
+    //  - rec-sep8-ref    (Sept 8, +3d, matching ref, different counterparty) -> score 77
+    const res = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      dateWindowDays: 3,
+      statementRows: [
+        ...paddingStmt,
+        {
+          row_id: 'stmt-sep5-target',
+          date: '2026-09-05',
+          amount_paise: 50000,
+          direction: 'debit',
+          description: 'Synthetic Corner Bakery',
+          reference_no: 'REFSEP8MATCH99',
+        },
+      ],
+      recordedTransactions: [
+        ...paddingRec,
+        {
+          record_id: 'rec-sep8-ref',
+          date: '2026-09-08',
+          amount_paise: 50000,
+          direction: 'debit',
+          counterparty: 'Completely Different Vendor',
+          reference_no: 'REFSEP8MATCH99',
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Completely Different Vendor',
+        },
+        {
+          record_id: 'rec-same-day-cp',
+          date: '2026-09-05',
+          amount_paise: 50000,
+          direction: 'debit',
+          counterparty: 'Synthetic Corner Bakery',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Corner Bakery',
+        },
+      ],
+    });
+
+    const targetMatch = res.matched.find((m) => m.statement_row.row_id === 'stmt-sep5-target');
+    expect(targetMatch).toBeDefined();
+    expect(targetMatch?.recorded.record_id).toBe('rec-same-day-cp');
+    expect(targetMatch?.score).toBe(85);
+  });
+
+  it('preserves constrained-row priority in large buckets (>64 rows): Sept 5 before Sept 3 still matches both Sept 3<->Sept 4 and Sept 5<->Sept 7', () => {
+    // 70 rows in the same (debit, 30000) bucket -> 70 * 70 = 4900 > 4096 (triggers Case B large-bucket matcher)
+    const paddingStmt: BankStatementRow[] = Array.from({ length: 68 }, (_, i) => ({
+      row_id: `pad2-b-${i}`,
+      date: '2026-07-10',
+      amount_paise: 30000,
+      direction: 'debit',
+      description: `Synthetic Pad Shop ${i}`,
+      reference_no: null,
+    }));
+    const paddingRec: RecordedTransaction[] = Array.from({ length: 68 }, (_, i) => ({
+      record_id: `pad2-r-${i}`,
+      date: '2026-07-10',
+      amount_paise: 30000,
+      direction: 'debit',
+      counterparty: `Synthetic Pad Shop ${i}`,
+      reference_no: null,
+      record_kind: 'upi_transaction',
+      workspace: 'Personal',
+      title: `Synthetic Pad Shop ${i}`,
+    }));
+
+    // Sept 5 listed BEFORE Sept 3, with receipts on Sept 4 and Sept 7 (same amount & counterparty, null refs)
+    const res = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      dateWindowDays: 3,
+      statementRows: [
+        {
+          row_id: 'stmt-sep5',
+          date: '2026-09-05',
+          amount_paise: 30000,
+          direction: 'debit',
+          description: 'Synthetic Mart Alpha',
+          reference_no: null,
+        },
+        {
+          row_id: 'stmt-sep3',
+          date: '2026-09-03',
+          amount_paise: 30000,
+          direction: 'debit',
+          description: 'Synthetic Mart Alpha',
+          reference_no: null,
+        },
+        ...paddingStmt,
+      ],
+      recordedTransactions: [
+        {
+          record_id: 'rec-sep4',
+          date: '2026-09-04',
+          amount_paise: 30000,
+          direction: 'debit',
+          counterparty: 'Synthetic Mart Alpha',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Mart Alpha',
+        },
+        {
+          record_id: 'rec-sep7',
+          date: '2026-09-07',
+          amount_paise: 30000,
+          direction: 'debit',
+          counterparty: 'Synthetic Mart Alpha',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Mart Alpha',
+        },
+        ...paddingRec,
+      ],
+    });
+
+    expect(res.matched).toHaveLength(70);
+    expect(res.missing_receipt).toHaveLength(0);
+    expect(res.unmatched_recorded).toHaveLength(0);
+    const sep3Match = res.matched.find((m) => m.statement_row.row_id === 'stmt-sep3');
+    const sep5Match = res.matched.find((m) => m.statement_row.row_id === 'stmt-sep5');
+    expect(sep3Match?.recorded.record_id).toBe('rec-sep4');
+    expect(sep5Match?.recorded.record_id).toBe('rec-sep7');
   });
 });
 

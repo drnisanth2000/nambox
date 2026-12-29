@@ -664,58 +664,32 @@ export function reconcileBankStatement(opts: {
       continue;
     }
 
-    // Case B: Large bucket (B * R > 4096) — O((B + R) * dateWindowDays) tiered pointer-based matching.
-    // Pass 1: Exact normalized reference match (closest date first)
-    const recByRef = new Map<string, number[]>();
-    for (const r of recIndices) {
-      const ref = recRefNorm[r]!;
-      if (ref.length < 6) continue;
-      let list = recByRef.get(ref);
-      if (!list) {
-        list = [];
-        recByRef.set(ref, list);
-      }
-      list.push(r);
-    }
-    if (recByRef.size > 0) {
-      for (const b of bankIndices) {
-        const ref = bankRefNorm[b]!;
-        if (ref.length < 6) continue;
-        const candidates = recByRef.get(ref);
-        if (!candidates) continue;
-        const bDay = bankEpochDays[b]!;
-        let bestR = -1;
-        let bestDiff = dateWindowDays + 1;
-        for (const r of candidates) {
-          if (matchedRec.has(r)) continue;
-          const diff = Math.abs(bDay - recEpochDays[r]!);
-          if (diff <= dateWindowDays && diff < bestDiff) {
-            bestDiff = diff;
-            bestR = r;
-          }
-        }
-        if (bestR !== -1) {
-          recordMatch(b, bestR, bestDiff);
-        }
-      }
-    }
-
-    // Pass 2: Exact normalized counterparty token key + ascending date delta (0..dateWindowDays)
-    const recByKeyDay = new Map<string, { list: number[]; head: number }>();
-    for (const r of recIndices) {
-      if (matchedRec.has(r)) continue;
-      const tKey = recTokenKey[r]!;
-      if (!tKey) continue;
-      const kd = `${tKey}\0${recEpochDays[r]!}`;
-      let q = recByKeyDay.get(kd);
+    // Case B: Large bucket (B * R > 4096) — O(N log N) strict score-ordered matching with
+    // constrained-row (lowest available window degree, then earliest date) priority.
+    type BucketQueue = { list: number[]; head: number };
+    const pushQueue = <K>(map: Map<K, BucketQueue>, key: K, r: number) => {
+      let q = map.get(key);
       if (!q) {
         q = { list: [], head: 0 };
-        recByKeyDay.set(kd, q);
+        map.set(key, q);
       }
       q.list.push(r);
-    }
-
-    const popUnused = (q: { list: number[]; head: number } | undefined): number => {
+    };
+    const hasUnused = (q: BucketQueue | undefined): boolean => {
+      if (!q) return false;
+      while (q.head < q.list.length && matchedRec.has(q.list[q.head]!)) {
+        q.head += 1;
+      }
+      return q.head < q.list.length;
+    };
+    const remainingCount = (q: BucketQueue | undefined): number => {
+      if (!q) return 0;
+      while (q.head < q.list.length && matchedRec.has(q.list[q.head]!)) {
+        q.head += 1;
+      }
+      return q.list.length - q.head;
+    };
+    const popUnused = (q: BucketQueue | undefined): number => {
       if (!q) return -1;
       while (q.head < q.list.length) {
         const candidate = q.list[q.head]!;
@@ -725,45 +699,116 @@ export function reconcileBankStatement(opts: {
       return -1;
     };
 
-    for (let diff = 0; diff <= dateWindowDays; diff += 1) {
-      for (const b of bankIndices) {
-        if (matchedBank.has(b)) continue;
-        const tKey = bankTokenKey[b]!;
-        if (!tKey) continue;
-        const bDay = bankEpochDays[b]!;
-        let picked = popUnused(recByKeyDay.get(`${tKey}\0${bDay - diff}`));
-        if (picked === -1 && diff > 0) {
-          picked = popUnused(recByKeyDay.get(`${tKey}\0${bDay + diff}`));
-        }
-        if (picked !== -1) {
-          recordMatch(b, picked, diff);
-        }
-      }
-    }
+    // Build O(1) lookup indices for all 4 score classes:
+    //   1. ref + counterparty + day
+    //   2. ref + day
+    //   3. counterparty + day
+    //   4. day
+    const recByRefKeyDay = new Map<string, BucketQueue>();
+    const recByRefDay = new Map<string, BucketQueue>();
+    const recByKeyDay = new Map<string, BucketQueue>();
+    const recByDay = new Map<number, BucketQueue>();
 
-    // Pass 3: Remaining same-(direction, amount_paise) rows matched by ascending date delta (0..dateWindowDays)
-    const recByDay = new Map<number, { list: number[]; head: number }>();
     for (const r of recIndices) {
-      if (matchedRec.has(r)) continue;
       const day = recEpochDays[r]!;
-      let q = recByDay.get(day);
-      if (!q) {
-        q = { list: [], head: 0 };
-        recByDay.set(day, q);
+      const ref = recRefNorm[r]!;
+      const tKey = recTokenKey[r]!;
+      pushQueue(recByDay, day, r);
+      if (tKey) pushQueue(recByKeyDay, `${tKey}\0${day}`, r);
+      if (ref.length >= 6) {
+        pushQueue(recByRefDay, `${ref}\0${day}`, r);
+        if (tKey) pushQueue(recByRefKeyDay, `${ref}\0${tKey}\0${day}`, r);
       }
-      q.list.push(r);
     }
 
+    const dateBonus = (diff: number): number => {
+      if (diff === 0) return 30;
+      if (diff === 1) return 24;
+      if (diff === 2) return 18;
+      if (diff === 3) return 12;
+      return 6;
+    };
+
+    type TierKind = 'ref_and_cp' | 'ref_only' | 'cp_only' | 'date_only';
+    const kindRank: Record<TierKind, number> = {
+      ref_and_cp: 0,
+      ref_only: 1,
+      cp_only: 2,
+      date_only: 3,
+    };
+    const tiers: Array<{ kind: TierKind; diff: number; score: number }> = [];
     for (let diff = 0; diff <= dateWindowDays; diff += 1) {
+      const db = dateBonus(diff);
+      tiers.push({ kind: 'ref_and_cp', diff, score: Math.min(100, 40 + db + 25 + 15) });
+      tiers.push({ kind: 'ref_only', diff, score: Math.min(100, 40 + db + 25) });
+      tiers.push({ kind: 'cp_only', diff, score: Math.min(100, 40 + db + 15) });
+      tiers.push({ kind: 'date_only', diff, score: Math.min(100, 40 + db) });
+    }
+    // Strictly descending actual score, then closest date delta, then richer signal class
+    tiers.sort((a, x) => (x.score - a.score) || (a.diff - x.diff) || (kindRank[a.kind] - kindRank[x.kind]));
+
+    const lookupQueue = (kind: TierKind, b: number, day: number): BucketQueue | undefined => {
+      if (kind === 'ref_and_cp') {
+        const ref = bankRefNorm[b]!;
+        const tKey = bankTokenKey[b]!;
+        return ref.length >= 6 && tKey ? recByRefKeyDay.get(`${ref}\0${tKey}\0${day}`) : undefined;
+      }
+      if (kind === 'ref_only') {
+        const ref = bankRefNorm[b]!;
+        return ref.length >= 6 ? recByRefDay.get(`${ref}\0${day}`) : undefined;
+      }
+      if (kind === 'cp_only') {
+        const tKey = bankTokenKey[b]!;
+        return tKey ? recByKeyDay.get(`${tKey}\0${day}`) : undefined;
+      }
+      return recByDay.get(day);
+    };
+
+    const countAvailableInWindow = (kind: TierKind, b: number): number => {
+      const bDay = bankEpochDays[b]!;
+      let total = 0;
+      for (let d = bDay - dateWindowDays; d <= bDay + dateWindowDays; d += 1) {
+        total += remainingCount(lookupQueue(kind, b, d));
+      }
+      return total;
+    };
+
+    for (const tier of tiers) {
+      const active: number[] = [];
       for (const b of bankIndices) {
         if (matchedBank.has(b)) continue;
         const bDay = bankEpochDays[b]!;
-        let picked = popUnused(recByDay.get(bDay - diff));
-        if (picked === -1 && diff > 0) {
-          picked = popUnused(recByDay.get(bDay + diff));
+        if (
+          hasUnused(lookupQueue(tier.kind, b, bDay - tier.diff))
+          || (tier.diff > 0 && hasUnused(lookupQueue(tier.kind, b, bDay + tier.diff)))
+        ) {
+          active.push(b);
+        }
+      }
+      if (active.length === 0) continue;
+
+      if (active.length > 1) {
+        const avail = new Map<number, number>();
+        for (const b of active) {
+          avail.set(b, countAvailableInWindow(tier.kind, b));
+        }
+        // Constrained-row (lowest available window receipts) first, then earliest statement date, then input index
+        active.sort((a, x) =>
+          ((avail.get(a) ?? 0) - (avail.get(x) ?? 0))
+          || (bankEpochDays[a]! - bankEpochDays[x]!)
+          || (a - x),
+        );
+      }
+
+      for (const b of active) {
+        if (matchedBank.has(b)) continue;
+        const bDay = bankEpochDays[b]!;
+        let picked = popUnused(lookupQueue(tier.kind, b, bDay - tier.diff));
+        if (picked === -1 && tier.diff > 0) {
+          picked = popUnused(lookupQueue(tier.kind, b, bDay + tier.diff));
         }
         if (picked !== -1) {
-          recordMatch(b, picked, diff);
+          recordMatch(b, picked, tier.diff);
         }
       }
     }

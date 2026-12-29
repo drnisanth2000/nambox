@@ -80,6 +80,8 @@ export function mountCaFinanceRoutes(api: Hono, deps: CaFinanceRouteDeps = {}): 
       });
     }
 
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
     return c.json({
       manifest: pack.manifest,
       previews: {
@@ -154,6 +156,8 @@ export function mountCaFinanceRoutes(api: Hono, deps: CaFinanceRouteDeps = {}): 
       ...(unexplainedThresholdPaise !== undefined ? { unexplainedThresholdPaise } : {}),
     });
 
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
     return c.json(result);
   });
 }

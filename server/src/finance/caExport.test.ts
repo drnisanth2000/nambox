@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { AuthService } from '../auth/AuthService.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
-import { createRecord } from '../db/records.js';
+import { changeRecord, createRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import {
@@ -17,11 +17,14 @@ import {
   buildZipArchive,
   crc32,
   formatCsvCell,
+  isExcludedFromCaExport,
   parseIndiaFy,
   rupeesToExactPaise,
+  sumPaiseSafe,
   type CaExportRowRecord,
 } from './caExport.js';
 import {
+  extractRecordedTransactions,
   reconcileBankStatement,
   type BankStatementRow,
   type RecordedTransaction,
@@ -928,5 +931,451 @@ describe('W2-3 Postgres 17 HTTP integration tests (/api/v1/finance/*)', () => {
       }),
     });
     expect(crossWs.status).toBe(422);
+
+    // Malformed JSON -> 400
+    const badJson = await openApp.request('/api/v1/finance/reconcile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: '{not-valid-json',
+    });
+    expect(badJson.status).toBe(400);
+
+    // Unconfigured finance deps -> 501 not_built
+    const unconfiguredApp = createApp({ finance: {}, secureCookies: false });
+    const unconfExport = await unconfiguredApp.request('/api/v1/finance/ca-export?fy=FY2026-27&workspace=Personal');
+    expect(unconfExport.status).toBe(501);
+    const unconfRecon = await unconfiguredApp.request('/api/v1/finance/reconcile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: JSON.stringify({ workspace: 'Personal', statement_rows: [] }),
+    });
+    expect(unconfRecon.status).toBe(501);
+  });
+
+  it('sets no-store/nosniff headers on JSON responses and excludes held/classified/fields_enc records in Postgres', async () => {
+    // Seed records with held=true, patient_classified='true', telemetry_excluded=true, and fields_enc != NULL
+    const encBase = await withTenant(appSql, TENANT_A, async (tx) => {
+      await createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Held Boolean Record',
+            record_kind: 'upi_transaction',
+            workspaces: ['Personal'],
+            tags: ['money'],
+            held: true,
+            upi_merchant: 'Held Boolean Merchant',
+            upi_amount_paise: 31100,
+            source_date: '2026-06-01',
+          },
+          body: 'Synthetic held record',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      });
+
+      await createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Patient Classified Record',
+            record_kind: 'upi_transaction',
+            workspaces: ['Personal'],
+            tags: ['money'],
+            patient_classified: 'true',
+            upi_merchant: 'Patient Classified Merchant',
+            upi_amount_paise: 32200,
+            source_date: '2026-06-02',
+          },
+          body: 'Synthetic classified record',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      });
+
+      await createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Telemetry Excluded Record',
+            record_kind: 'upi_transaction',
+            workspaces: ['Personal'],
+            tags: ['money'],
+            telemetry_excluded: true,
+            upi_merchant: 'Telemetry Excluded Merchant',
+            upi_amount_paise: 33300,
+            source_date: '2026-06-03',
+          },
+          body: 'Synthetic telemetry-excluded record',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      });
+
+      // Record with fields_enc populated via changeRecord (even if sensitivity is 'normal')
+      return createRecord(tx, TENANT_A, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Encrypted Fields Record',
+            record_kind: 'upi_transaction',
+            workspaces: ['Personal'],
+            tags: ['money'],
+            upi_merchant: 'Encrypted Fields Merchant',
+            upi_amount_paise: 34400,
+            source_date: '2026-06-04',
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.import',
+      });
+    });
+
+    await withTenant(appSql, TENANT_A, async (tx) => {
+      await changeRecord(tx, TENANT_A, {
+        recordId: encBase.recordId,
+        baseVersionId: encBase.versionId,
+        content: {
+          fields: {
+            title: 'Encrypted Fields Record',
+            record_kind: 'upi_transaction',
+            workspaces: ['Personal'],
+            tags: ['money'],
+            upi_merchant: 'Encrypted Fields Merchant',
+            upi_amount_paise: 34400,
+            source_date: '2026-06-04',
+          },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        actor: SYSTEM,
+        source: 'import',
+        action: 'mail.encrypt',
+        encrypted: {
+          fieldsEnc: { v: 1, alg: 'aes-256-gcm', ct: 'synthetic-ciphertext' },
+          bodyEnc: Buffer.from('synthetic-encrypted-body'),
+          sensitivity: 'normal',
+        },
+      });
+    });
+
+    const app = createApp({
+      finance: { sql: appSql, tenantId: TENANT_A, clock: { now: () => FIXED_NOW } },
+      secureCookies: false,
+    });
+
+    const exportRes = await app.request('/api/v1/finance/ca-export?fy=FY2026-27&workspace=Personal&format=json');
+    expect(exportRes.status).toBe(200);
+    expect(exportRes.headers.get('cache-control')).toBe('no-store');
+    expect(exportRes.headers.get('x-content-type-options')).toBe('nosniff');
+    const exportBody = (await exportRes.json()) as { files: Record<string, string> };
+    const upiCsv = exportBody.files['personal-upi.csv'] ?? '';
+    expect(upiCsv).not.toContain('Held Boolean Merchant');
+    expect(upiCsv).not.toContain('Patient Classified Merchant');
+    expect(upiCsv).not.toContain('Telemetry Excluded Merchant');
+    expect(upiCsv).not.toContain('Encrypted Fields Merchant');
+
+    const reconRes = await app.request('/api/v1/finance/reconcile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+      body: JSON.stringify({
+        workspace: 'Personal',
+        fy: 'FY2026-27',
+        statement_rows: [
+          { row_id: 'enc-check', date: '2026-06-04', amount_paise: 34400, description: 'Encrypted Fields Merchant' },
+        ],
+      }),
+    });
+    expect(reconRes.status).toBe(200);
+    expect(reconRes.headers.get('cache-control')).toBe('no-store');
+    expect(reconRes.headers.get('x-content-type-options')).toBe('nosniff');
+    const reconBody = (await reconRes.json()) as { matched: unknown[]; missing_receipt: Array<{ statement_row: { row_id: string } }> };
+    expect(reconBody.matched).toHaveLength(0);
+    expect(reconBody.missing_receipt.map((x) => x.statement_row.row_id)).toEqual(['enc-check']);
   });
 });
+
+describe('W2-3 Review regression tests (security, file-index, reconciliation, performance)', () => {
+  it('excludes held/patient_classified/telemetry_excluded/classified/fields_enc in TS and enforces BigInt overflow protection', () => {
+    const base: CaExportRowRecord = {
+      id: '0190f000-0000-7000-8000-000000009001',
+      kind: 'mail',
+      record_kind: 'upi_transaction',
+      sensitivity: 'normal',
+      fields: {},
+      attachments: [],
+      workspaces: ['Personal'],
+      tags: ['money'],
+      source_date: '2026-05-01',
+      occurred_at: '2026-05-01T10:00:00.000Z',
+      version_created_at: '2026-05-01T10:00:00.000Z',
+    };
+    expect(isExcludedFromCaExport({ ...base, fields: { held: true } })).toBe(true);
+    expect(isExcludedFromCaExport({ ...base, fields: { patient_classified: true } })).toBe(true);
+    expect(isExcludedFromCaExport({ ...base, fields: { patient_classified: 'true' } })).toBe(true);
+    expect(isExcludedFromCaExport({ ...base, fields: { telemetry_excluded: 'true' } })).toBe(true);
+    expect(isExcludedFromCaExport({ ...base, fields: { classified: 'true' } })).toBe(true);
+    expect(isExcludedFromCaExport({ ...base, fields_enc: { ct: 'x' } })).toBe(true);
+    expect(isExcludedFromCaExport({ ...base, body_enc: Buffer.from('x') })).toBe(true);
+
+    expect(sumPaiseSafe([100, 250, -50])).toBe(300);
+    expect(() => sumPaiseSafe([Number.MAX_SAFE_INTEGER, 1])).toThrow(/safe integer range/);
+  });
+
+  it('includes subscription attachments in file-index, excludes arbitrary non-financial mail, skips nameless attachments, and handles lowercase cancelled subscriptions', () => {
+    const records: CaExportRowRecord[] = [
+      // In-FY subscription with attachment -> MUST appear in subscriptions.csv AND file-index.csv
+      {
+        id: '0190f000-0000-7000-8000-000000009101',
+        kind: 'mail',
+        record_kind: 'subscription',
+        sensitivity: 'normal',
+        fields: {
+          title: 'Synthetic Pro Suite',
+          subscription_service: 'Synthetic Pro Suite',
+          subscription_status: 'Active',
+          subscription_amount_paise: 120000,
+          subscription_currency: 'INR',
+          source_date: '2026-05-12',
+        },
+        attachments: [{ name: 'pro-suite-receipt.pdf', sha256: 'c'.repeat(64) }],
+        workspaces: ['Company'],
+        tags: ['subscription'],
+        source_date: '2026-05-12',
+        occurred_at: '2026-05-12T10:00:00.000Z',
+        version_created_at: '2026-05-12T10:00:00.000Z',
+      },
+      // Lowercase 'cancelled' subscription must NOT be added to subscriptions_inr_paise
+      {
+        id: '0190f000-0000-7000-8000-000000009102',
+        kind: 'mail',
+        record_kind: 'subscription',
+        sensitivity: 'normal',
+        fields: {
+          title: 'Synthetic Old Tool',
+          subscription_service: 'Synthetic Old Tool',
+          subscription_status: 'cancelled',
+          subscription_amount_paise: 50000,
+          subscription_currency: 'INR',
+          source_date: '2026-05-13',
+        },
+        attachments: [],
+        workspaces: ['Company'],
+        tags: ['subscription'],
+        source_date: '2026-05-13',
+        occurred_at: '2026-05-13T10:00:00.000Z',
+        version_created_at: '2026-05-13T10:00:00.000Z',
+      },
+      // Arbitrary non-financial mail with attachment -> MUST NOT appear in file-index.csv
+      {
+        id: '0190f000-0000-7000-8000-000000009103',
+        kind: 'mail',
+        record_kind: 'general',
+        sensitivity: 'normal',
+        fields: {
+          title: 'Synthetic Newsletter',
+          source_date: '2026-05-14',
+        },
+        attachments: [{ name: 'brochure.pdf', sha256: 'd'.repeat(64) }],
+        workspaces: ['Company'],
+        tags: ['newsletter'],
+        source_date: '2026-05-14',
+        occurred_at: '2026-05-14T10:00:00.000Z',
+        version_created_at: '2026-05-14T10:00:00.000Z',
+      },
+      // Financial record with nameless attachment (no name/filename/filed_filename) -> MUST NOT synthesize `${title}.pdf`
+      {
+        id: '0190f000-0000-7000-8000-000000009104',
+        kind: 'mail',
+        record_kind: 'company_netbanking',
+        sensitivity: 'normal',
+        fields: {
+          title: 'Nameless Bill',
+          counterparty: 'Synthetic Vendor Nameless',
+          netbanking_amount_paise: 100000,
+          source_date: '2026-05-15',
+        },
+        attachments: [{ attachment_id: 'att-nameless', blob_sha256: 'e'.repeat(64) }],
+        workspaces: ['Company'],
+        tags: ['money'],
+        source_date: '2026-05-15',
+        occurred_at: '2026-05-15T10:00:00.000Z',
+        version_created_at: '2026-05-15T10:00:00.000Z',
+      },
+    ];
+
+    const pack = buildCaExportPack({
+      fy: 'FY2026-27',
+      workspace: 'Company',
+      records,
+      generatedAt: FIXED_NOW,
+    });
+
+    expect(pack.manifest.totals_paise.subscriptions_inr_paise).toBe(120000);
+    expect(pack.rows.file_index.map((r) => r.filed_filename)).toEqual(['2026-05-12 pro-suite-receipt.pdf']);
+  });
+
+  it('scopes statement_rows to FY, prioritizes degree-1 rows on ties, flags generic narrations, handles empty upi_utr fallback, and stays fast on large equal-amount sets', () => {
+    // 1. Empty string upi_utr falls back to reference_no
+    const extracted = extractRecordedTransactions({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      records: [
+        {
+          id: '0190f000-0000-7000-8000-000000009201',
+          kind: 'mail',
+          record_kind: 'upi_transaction',
+          sensitivity: 'normal',
+          fields: {
+            upi_merchant: 'Synthetic Diner',
+            upi_amount_paise: 25000,
+            upi_utr: '   ',
+            reference_no: 'FALLBACKREF123',
+            source_date: '2026-06-10',
+          },
+          attachments: [],
+          workspaces: ['Personal'],
+          tags: ['money'],
+          source_date: '2026-06-10',
+          occurred_at: '2026-06-10T10:00:00.000Z',
+          version_created_at: '2026-06-10T10:00:00.000Z',
+        },
+      ],
+    });
+    expect(extracted[0]?.reference_no).toBe('FALLBACKREF123');
+
+    // 2. FY scoping skips out-of-FY statement rows + generic narrations land in unexplained_debit
+    // 3. Degree-1 tie-breaking: bank-multi matches rec-1 & rec-2 equally (same day, same amount),
+    //    while bank-single ONLY matches rec-1 -> bank-single must get rec-1 and bank-multi gets rec-2!
+    const res = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      statementRows: [
+        { row_id: 'out-of-fy', date: '2026-03-30', amount_paise: 10000, direction: 'debit', description: 'Prior Year Store', reference_no: null },
+        { row_id: 'bank-multi', date: '2026-08-10', amount_paise: 50000, direction: 'debit', description: 'Synthetic Shop', reference_no: null },
+        { row_id: 'bank-single', date: '2026-08-10', amount_paise: 50000, direction: 'debit', description: 'Synthetic Shop', reference_no: null },
+        { row_id: 'gen-1', date: '2026-08-12', amount_paise: 15000, direction: 'debit', description: 'Unknown debit', reference_no: null },
+        { row_id: 'gen-2', date: '2026-08-13', amount_paise: 15000, direction: 'debit', description: 'Misc transfer', reference_no: null },
+        { row_id: 'gen-3', date: '2026-08-14', amount_paise: 15000, direction: 'debit', description: 'POS purchase', reference_no: null },
+      ],
+      recordedTransactions: [
+        {
+          record_id: 'rec-1',
+          date: '2026-08-10',
+          amount_paise: 50000,
+          direction: 'debit',
+          counterparty: 'Synthetic Shop',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Shop',
+        },
+        {
+          record_id: 'rec-2',
+          date: '2026-08-13', // +3d from Aug 10
+          amount_paise: 50000,
+          direction: 'debit',
+          counterparty: 'Synthetic Shop',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Shop',
+        },
+      ],
+    });
+
+    expect(res.summary.skipped_out_of_fy_count).toBe(1);
+    expect(res.matched).toHaveLength(2);
+    expect(res.unexplained_debit.map((u) => u.statement_row.row_id)).toEqual(['gen-1', 'gen-2', 'gen-3']);
+    expect(res.missing_receipt).toHaveLength(0);
+
+    // 4. Degree-1 explicit starvation check:
+    //    rec-shared (Sep 04), rec-alt (Sep 07)
+    //    bank-A (Sep 05, idx 0) -> 1d from rec-shared & 2d from rec-alt (degree 2)
+    //    bank-B (Sep 03, idx 1) -> 1d from rec-shared & 4d from rec-alt (degree 1, outside ±3d)
+    //    Without degree-1 priority, bank-A would take rec-shared and starve bank-B!
+    const tieRes = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      dateWindowDays: 3,
+      statementRows: [
+        { row_id: 'bank-A', date: '2026-09-05', amount_paise: 30000, direction: 'debit', description: 'Synthetic Mart', reference_no: null },
+        { row_id: 'bank-B', date: '2026-09-03', amount_paise: 30000, direction: 'debit', description: 'Synthetic Mart', reference_no: null },
+      ],
+      recordedTransactions: [
+        {
+          record_id: 'rec-shared',
+          date: '2026-09-04',
+          amount_paise: 30000,
+          direction: 'debit',
+          counterparty: 'Synthetic Mart',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Mart',
+        },
+        {
+          record_id: 'rec-alt',
+          date: '2026-09-07',
+          amount_paise: 30000,
+          direction: 'debit',
+          counterparty: 'Synthetic Mart',
+          reference_no: null,
+          record_kind: 'upi_transaction',
+          workspace: 'Personal',
+          title: 'Synthetic Mart',
+        },
+      ],
+    });
+    expect(tieRes.matched.map((m) => [m.statement_row.row_id, m.recorded.record_id])).toEqual([
+      ['bank-B', 'rec-shared'],
+      ['bank-A', 'rec-alt'],
+    ]);
+
+    // 5. Bounded top-K performance on 500 equal-amount same-day lines
+    const manyStmt: BankStatementRow[] = Array.from({ length: 500 }, (_, i) => ({
+      row_id: `perf-b-${i}`,
+      date: '2026-10-01',
+      amount_paise: 10000,
+      direction: 'debit',
+      description: `Synthetic Coffee ${i}`,
+      reference_no: null,
+    }));
+    const manyRec: RecordedTransaction[] = Array.from({ length: 500 }, (_, i) => ({
+      record_id: `perf-r-${i}`,
+      date: '2026-10-01',
+      amount_paise: 10000,
+      direction: 'debit',
+      counterparty: `Synthetic Coffee ${i}`,
+      reference_no: null,
+      record_kind: 'upi_transaction',
+      workspace: 'Personal',
+      title: `Synthetic Coffee ${i}`,
+    }));
+    const t0 = performance.now();
+    const perfRes = reconcileBankStatement({
+      workspace: 'Personal',
+      fy: 'FY2026-27',
+      statementRows: manyStmt,
+      recordedTransactions: manyRec,
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(perfRes.matched.length).toBeGreaterThan(0);
+    expect(elapsedMs).toBeLessThan(2000);
+  });
+});
+

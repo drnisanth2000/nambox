@@ -15,10 +15,12 @@ import {
   parseIndiaFy,
   resolvePaiseField,
   resolveRecordIsoDate,
+  sumPaiseSafe,
   validateCaWorkspace,
 } from './caExport.js';
 
 export const MAX_RECONCILE_STATEMENT_ROWS = 2000;
+export const MAX_CANDIDATES_PER_ROW = 16;
 export const DEFAULT_DATE_WINDOW_DAYS = 3;
 export const MAX_DATE_WINDOW_DAYS = 30;
 /** Default threshold above which an unmatched bank debit is flagged as `unexplained_debit` (₹10,000.00). */
@@ -72,6 +74,7 @@ export interface ReconciliationSummary {
   date_window_days: number;
   unexplained_threshold_paise: number;
   statement_row_count: number;
+  skipped_out_of_fy_count: number;
   recorded_count: number;
   matched_count: number;
   matched_total_paise: number;
@@ -92,11 +95,26 @@ export interface ReconciliationResult {
   summary: ReconciliationSummary;
 }
 
-const GENERIC_NARRATION_RE = /^(?:debit|credit|cash\s*wdl|atm\s*wdl|withdrawal|transfer|misc|unknown|chq|cheque|neft|rtgs|imps|upi|pos|txn|payment)?$/i;
+const GENERIC_NARRATION_WORDS = new Set([
+  'debit', 'credit', 'cash', 'wdl', 'atm', 'withdrawal', 'transfer', 'misc',
+  'unknown', 'chq', 'cheque', 'neft', 'rtgs', 'imps', 'upi', 'pos', 'txn',
+  'payment', 'purchase', 'charge', 'fee', 'unverified', 'other', 'general',
+  'self', 'narration', 'entry', 'line', 'item', 'bank', 'card', 'online', 'dr', 'cr',
+]);
 const STOP_WORDS = new Set([
   'upi', 'neft', 'rtgs', 'imps', 'pos', 'txn', 'ref', 'utr', 'paid', 'to', 'from',
   'by', 'via', 'payment', 'transfer', 'debit', 'credit', 'bank', 'pvt', 'ltd', 'india',
 ]);
+
+function firstNonEmptyString(...values: unknown[]): string | null {
+  for (const v of values) {
+    if (typeof v === 'string') {
+      const trimmed = v.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return null;
+}
 
 function normalizeReference(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -198,13 +216,20 @@ function scoreMatchCandidate(
   };
 }
 
+function isGenericNarration(description: string): boolean {
+  const cleaned = description.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!cleaned) return true;
+  const words = cleaned.split(/\s+/).filter((w) => w.length >= 2);
+  if (words.length === 0) return true;
+  return words.every((w) => GENERIC_NARRATION_WORDS.has(w) || /^\d+$/.test(w));
+}
+
 function isUnexplainedBankDebit(row: BankStatementRow, thresholdPaise: number): { unexplained: boolean; reason: string } {
   if (row.direction !== 'debit') {
     return { unexplained: false, reason: '' };
   }
   const descTrimmed = row.description.trim();
-  const tokens = tokenizeCounterparty(descTrimmed);
-  if (!descTrimmed || GENERIC_NARRATION_RE.test(descTrimmed) || tokens.size === 0) {
+  if (!descTrimmed || isGenericNarration(descTrimmed)) {
     return {
       unexplained: true,
       reason: 'Unexplained bank debit with missing or generic narration and no matching record',
@@ -351,7 +376,7 @@ export function extractRecordedTransactions(opts: {
     if (!recDate) continue;
     if (fyRange && !isDateInIndiaFy(recDate, fyRange)) continue;
 
-    const recKind = (row.record_kind ?? (typeof fields.record_kind === 'string' ? fields.record_kind : '')).trim().toLowerCase();
+    const recKind = (firstNonEmptyString(row.record_kind, fields.record_kind) ?? '').toLowerCase();
     const tagsLower = new Set((row.tags ?? []).map((t) => String(t).trim().toLowerCase()));
 
     const isUpi = recKind === 'upi_transaction' || recKind === 'upi';
@@ -377,20 +402,24 @@ export function extractRecordedTransactions(opts: {
     );
     if (amountPaise <= 0) continue;
 
-    const rawDir = String(fields.upi_direction ?? fields.netbanking_direction ?? fields.direction ?? 'debit').toLowerCase();
+    const rawDir = (
+      firstNonEmptyString(fields.upi_direction, fields.netbanking_direction, fields.direction) ?? 'debit'
+    ).toLowerCase();
     const direction: TransactionDirection = rawDir === 'credit' ? 'credit' : 'debit';
 
-    const counterparty = String(
-      fields.upi_merchant
-      ?? fields.vendor
-      ?? fields.counterparty
-      ?? fields.title
-      ?? 'Unknown',
-    ).trim();
+    const counterparty = firstNonEmptyString(
+      fields.upi_merchant,
+      fields.vendor,
+      fields.counterparty,
+      fields.title,
+    ) ?? 'Unknown';
 
-    const refRaw = fields.upi_utr ?? fields.reference_no ?? fields.invoice_number;
-    const referenceNo = typeof refRaw === 'string' && refRaw.trim() ? refRaw.trim() : null;
-    const title = String(fields.title ?? fields.upi_display_label ?? counterparty).trim();
+    const referenceNo = firstNonEmptyString(
+      fields.upi_utr,
+      fields.reference_no,
+      fields.invoice_number,
+    );
+    const title = firstNonEmptyString(fields.title, fields.upi_display_label) ?? counterparty;
 
     out.push({
       record_id: row.id,
@@ -410,7 +439,8 @@ export function extractRecordedTransactions(opts: {
 
 /**
  * Pure 1-to-1 best-score greedy bipartite bank statement reconciliation engine.
- * Guarantees no receipt double-matches two bank debits and strict Personal vs Company isolation.
+ * Indexes recorded transactions by `amount_paise`, bounds per-row candidate edges to top-K,
+ * prioritizes degree-1 constrained rows on score ties, and enforces strict workspace isolation.
  */
 export function reconcileBankStatement(opts: {
   workspace: string;
@@ -421,7 +451,8 @@ export function reconcileBankStatement(opts: {
   unexplainedThresholdPaise?: number;
 }): ReconciliationResult {
   const workspace = validateCaWorkspace(opts.workspace);
-  const fyLabel = opts.fy ? parseIndiaFy(opts.fy).label : null;
+  const fyRange = opts.fy ? parseIndiaFy(opts.fy) : null;
+  const fyLabel = fyRange ? fyRange.label : null;
   const dateWindowDays = opts.dateWindowDays ?? DEFAULT_DATE_WINDOW_DAYS;
   if (!Number.isInteger(dateWindowDays) || dateWindowDays < 0 || dateWindowDays > MAX_DATE_WINDOW_DAYS) {
     throw new ApiError(
@@ -435,12 +466,55 @@ export function reconcileBankStatement(opts: {
     throw new ApiError(422, 'invalid_params', 'unexplained_threshold_paise must be a positive integer');
   }
 
+  // When `fy` is specified, scope statement rows to the requested India FY so cross-year lines
+  // do not become false `missing_receipt` items.
+  const scopedStatementRows = fyRange
+    ? opts.statementRows.filter((row) => isDateInIndiaFy(row.date, fyRange))
+    : opts.statementRows;
+  const skippedOutOfFyCount = opts.statementRows.length - scopedStatementRows.length;
+
   // Filter recorded transactions strictly to the requested workspace (defense-in-depth).
   const eligibleRecorded = opts.recordedTransactions.filter((rec) =>
-    matchesStrictWorkspace([rec.workspace], workspace),
+    matchesStrictWorkspace([rec.workspace], workspace)
+    && (!fyRange || isDateInIndiaFy(rec.date, fyRange)),
   );
 
-  // Build all valid candidate edges (exact integer paise, same direction, within ±dateWindowDays).
+  // Precompute per-row features once (O(N + M)) to avoid repeated date parsing & regex tokenization in inner loops.
+  const bankEpochDays = new Int32Array(scopedStatementRows.length);
+  const bankRefNorm: string[] = new Array(scopedStatementRows.length);
+  const bankDescNorm: string[] = new Array(scopedStatementRows.length);
+  const bankTokens: Array<readonly string[]> = new Array(scopedStatementRows.length);
+  for (let b = 0; b < scopedStatementRows.length; b += 1) {
+    const row = scopedStatementRows[b]!;
+    bankEpochDays[b] = isoDateToEpochDays(row.date);
+    bankRefNorm[b] = normalizeReference(row.reference_no);
+    bankDescNorm[b] = normalizeReference(row.description);
+    bankTokens[b] = [...tokenizeCounterparty(row.description)];
+  }
+
+  const recEpochDays = new Int32Array(eligibleRecorded.length);
+  const recRefNorm: string[] = new Array(eligibleRecorded.length);
+  const recTokenSets: Array<Set<string>> = new Array(eligibleRecorded.length);
+  const recTokenArrs: Array<readonly string[]> = new Array(eligibleRecorded.length);
+  // Index recorded transactions by exact integer `amount_paise` for O(1) bucket lookup.
+  const recordedByAmount = new Map<number, number[]>();
+  for (let r = 0; r < eligibleRecorded.length; r += 1) {
+    const rec = eligibleRecorded[r]!;
+    recEpochDays[r] = isoDateToEpochDays(rec.date);
+    recRefNorm[r] = normalizeReference(rec.reference_no);
+    const tSet = tokenizeCounterparty(`${rec.counterparty} ${rec.title}`);
+    recTokenSets[r] = tSet;
+    recTokenArrs[r] = [...tSet];
+
+    let bucket = recordedByAmount.get(rec.amount_paise);
+    if (!bucket) {
+      bucket = [];
+      recordedByAmount.set(rec.amount_paise, bucket);
+    }
+    bucket.push(r);
+  }
+
+  // Build bounded top-K candidate edges per statement row (exact integer paise, same direction, within ±dateWindowDays).
   interface Edge {
     bankIdx: number;
     recIdx: number;
@@ -449,26 +523,102 @@ export function reconcileBankStatement(opts: {
     reason: string;
   }
   const edges: Edge[] = [];
+  const bankDegree = new Int32Array(scopedStatementRows.length);
+  const recDegree = new Int32Array(eligibleRecorded.length);
 
-  for (let b = 0; b < opts.statementRows.length; b += 1) {
-    const bankRow = opts.statementRows[b]!;
-    for (let r = 0; r < eligibleRecorded.length; r += 1) {
+  for (let b = 0; b < scopedStatementRows.length; b += 1) {
+    const bankRow = scopedStatementRows[b]!;
+    const bucket = recordedByAmount.get(bankRow.amount_paise);
+    if (!bucket || bucket.length === 0) continue;
+
+    const bDay = bankEpochDays[b]!;
+    const bRef = bankRefNorm[b]!;
+    const bDescNorm = bankDescNorm[b]!;
+    const bToks = bankTokens[b]!;
+    const rowCandidates: Edge[] = [];
+
+    for (const r of bucket) {
       const rec = eligibleRecorded[r]!;
       if (bankRow.direction !== rec.direction) continue;
-      if (bankRow.amount_paise !== rec.amount_paise) continue;
 
-      const diff = calendarDaysDiff(bankRow.date, rec.date);
+      const diff = Math.abs(bDay - recEpochDays[r]!);
       if (diff > dateWindowDays) continue;
 
-      const { score, reason } = scoreMatchCandidate(bankRow, rec, diff);
-      edges.push({ bankIdx: b, recIdx: r, score, dateDiffDays: diff, reason });
+      // Fast precomputed scoring identical to scoreMatchCandidate
+      let score = 40;
+      if (diff === 0) score += 30;
+      else if (diff === 1) score += 24;
+      else if (diff === 2) score += 18;
+      else if (diff === 3) score += 12;
+      else score += 6;
+
+      const rRef = recRefNorm[r]!;
+      const exactRefMatch =
+        (bRef.length >= 6 && rRef.length >= 6 && (bRef === rRef || bRef.includes(rRef) || rRef.includes(bRef)))
+        || (rRef.length >= 6 && bDescNorm.includes(rRef));
+      if (exactRefMatch) score += 25;
+
+      const rTokSet = recTokenSets[r]!;
+      const rTokArr = recTokenArrs[r]!;
+      let cpSim = 0;
+      if (bToks.length > 0 && rTokArr.length > 0) {
+        let overlap = 0;
+        for (let i = 0; i < bToks.length; i += 1) {
+          const t = bToks[i]!;
+          if (rTokSet.has(t)) {
+            overlap += 1;
+          } else if (t.length >= 4) {
+            for (let j = 0; j < rTokArr.length; j += 1) {
+              const bt = rTokArr[j]!;
+              if (bt.includes(t) || (bt.length >= 4 && t.includes(bt))) {
+                overlap += 0.75;
+                break;
+              }
+            }
+          }
+        }
+        cpSim = Math.min(1, overlap / Math.min(bToks.length, rTokArr.length));
+      }
+      if (cpSim >= 0.6) score += 15;
+      else if (cpSim >= 0.25) score += 8;
+
+      const finalScore = Math.min(100, score);
+      rowCandidates.push({
+        bankIdx: b,
+        recIdx: r,
+        score: finalScore,
+        dateDiffDays: diff,
+        reason: '', // populated only for retained top-K edges below
+      });
+    }
+
+    if (rowCandidates.length > MAX_CANDIDATES_PER_ROW) {
+      rowCandidates.sort((a, x) =>
+        (x.score - a.score)
+        || (a.dateDiffDays - x.dateDiffDays)
+        || (a.recIdx - x.recIdx),
+      );
+      rowCandidates.length = MAX_CANDIDATES_PER_ROW;
+    }
+
+    bankDegree[b] = rowCandidates.length;
+    for (const edge of rowCandidates) {
+      const full = scoreMatchCandidate(bankRow, eligibleRecorded[edge.recIdx]!, edge.dateDiffDays);
+      edge.score = full.score;
+      edge.reason = full.reason;
+      recDegree[edge.recIdx] = (recDegree[edge.recIdx] ?? 0) + 1;
+      edges.push(edge);
     }
   }
 
   // Deterministic best-score greedy 1-to-1 bipartite matching.
+  // Prioritize constrained (lower-degree, especially degree-1) rows when scores and date deltas tie
+  // so a single-candidate bank line is never starved by a multi-candidate line.
   edges.sort((a, b) =>
     (b.score - a.score)
     || (a.dateDiffDays - b.dateDiffDays)
+    || ((bankDegree[a.bankIdx] ?? 0) - (bankDegree[b.bankIdx] ?? 0))
+    || ((recDegree[a.recIdx] ?? 0) - (recDegree[b.recIdx] ?? 0))
     || (a.bankIdx - b.bankIdx)
     || (a.recIdx - b.recIdx),
   );
@@ -482,7 +632,7 @@ export function reconcileBankStatement(opts: {
     matchedBank.add(edge.bankIdx);
     matchedRec.add(edge.recIdx);
     matched.push({
-      statement_row: opts.statementRows[edge.bankIdx]!,
+      statement_row: scopedStatementRows[edge.bankIdx]!,
       recorded: eligibleRecorded[edge.recIdx]!,
       score: edge.score,
       date_diff_days: edge.dateDiffDays,
@@ -493,9 +643,9 @@ export function reconcileBankStatement(opts: {
   const missingReceipt: UnmatchedStatementItem[] = [];
   const unexplainedDebit: UnmatchedStatementItem[] = [];
 
-  for (let b = 0; b < opts.statementRows.length; b += 1) {
+  for (let b = 0; b < scopedStatementRows.length; b += 1) {
     if (matchedBank.has(b)) continue;
-    const row = opts.statementRows[b]!;
+    const row = scopedStatementRows[b]!;
     const check = isUnexplainedBankDebit(row, unexplainedThresholdPaise);
     if (check.unexplained) {
       unexplainedDebit.push({ statement_row: row, reason: check.reason });
@@ -516,12 +666,12 @@ export function reconcileBankStatement(opts: {
     });
   }
 
-  // Exact integer paise totals (conservation: matched + missing_receipt + unexplained_debit === statement_total)
-  const matchedTotal = matched.reduce((acc, m) => acc + m.statement_row.amount_paise, 0);
-  const missingTotal = missingReceipt.reduce((acc, m) => acc + m.statement_row.amount_paise, 0);
-  const unexplainedTotal = unexplainedDebit.reduce((acc, m) => acc + m.statement_row.amount_paise, 0);
-  const unmatchedRecTotal = unmatchedRecorded.reduce((acc, m) => acc + m.recorded.amount_paise, 0);
-  const statementTotal = matchedTotal + missingTotal + unexplainedTotal;
+  // Exact integer paise totals (BigInt overflow-safe; conservation: matched + missing_receipt + unexplained_debit === statement_total)
+  const matchedTotal = sumPaiseSafe(matched.map((m) => m.statement_row.amount_paise));
+  const missingTotal = sumPaiseSafe(missingReceipt.map((m) => m.statement_row.amount_paise));
+  const unexplainedTotal = sumPaiseSafe(unexplainedDebit.map((m) => m.statement_row.amount_paise));
+  const unmatchedRecTotal = sumPaiseSafe(unmatchedRecorded.map((m) => m.recorded.amount_paise));
+  const statementTotal = sumPaiseSafe([matchedTotal, missingTotal, unexplainedTotal]);
 
   return {
     matched,
@@ -533,7 +683,8 @@ export function reconcileBankStatement(opts: {
       fy: fyLabel,
       date_window_days: dateWindowDays,
       unexplained_threshold_paise: unexplainedThresholdPaise,
-      statement_row_count: opts.statementRows.length,
+      statement_row_count: scopedStatementRows.length,
+      skipped_out_of_fy_count: skippedOutOfFyCount,
       recorded_count: eligibleRecorded.length,
       matched_count: matched.length,
       matched_total_paise: matchedTotal,

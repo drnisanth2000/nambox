@@ -15,6 +15,7 @@ const WORKSPACE_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9 &/_-]{0,63}$/;
 const FORMULA_TRIGGER_RE = /^[=+\-@\t\r]/;
 const LEADING_WS_FORMULA_RE = /^\s+[=+\-@]/;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+export const MAX_FINANCE_DB_RECORDS = 10_000;
 
 export interface IndiaFyRange {
   label: string;
@@ -30,6 +31,8 @@ export interface CaExportRowRecord {
   record_kind: string | null;
   sensitivity: string;
   fields: Record<string, unknown>;
+  fields_enc?: unknown;
+  body_enc?: unknown;
   attachments: unknown[];
   workspaces: string[];
   tags: string[];
@@ -333,9 +336,36 @@ export function resolvePaiseField(
 }
 
 /**
- * Defense-in-depth exclusion of PHI, Patient, Vault, Held, Classified, and Internal records.
+ * Sums exact integer paise values using BigInt and throws RangeError if the aggregate
+ * exceeds Number.MAX_SAFE_INTEGER / Number.MIN_SAFE_INTEGER.
+ */
+export function sumPaiseSafe(values: Iterable<number>): number {
+  let acc = 0n;
+  for (const v of values) {
+    if (!Number.isSafeInteger(v)) {
+      throw new RangeError(`Expected safe integer paise, got ${String(v)}`);
+    }
+    acc += BigInt(v);
+  }
+  if (acc > BigInt(Number.MAX_SAFE_INTEGER) || acc < BigInt(Number.MIN_SAFE_INTEGER)) {
+    throw new RangeError('Aggregate paise total exceeds safe integer range');
+  }
+  return Number(acc);
+}
+
+function isTruthyFlag(v: unknown): boolean {
+  if (v === true) return true;
+  if (typeof v === 'string' && v.trim().toLowerCase() === 'true') return true;
+  return false;
+}
+
+/**
+ * Defense-in-depth exclusion of PHI, Patient, Vault, Held, Classified, Encrypted, and Internal records.
  */
 export function isExcludedFromCaExport(row: CaExportRowRecord): boolean {
+  if (row.fields_enc !== undefined && row.fields_enc !== null) return true;
+  if (row.body_enc !== undefined && row.body_enc !== null) return true;
+
   const kind = (row.kind ?? '').trim().toLowerCase();
   const recKind = (row.record_kind ?? '').trim().toLowerCase();
   const sens = (row.sensitivity ?? 'normal').trim().toLowerCase();
@@ -348,8 +378,16 @@ export function isExcludedFromCaExport(row: CaExportRowRecord): boolean {
   const fields = row.fields && typeof row.fields === 'object' ? row.fields : {};
   const fieldSens = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : 'normal';
   if (fieldSens === 'phi' || fieldSens === 'vault') return true;
-  if (typeof fields.held === 'string' && fields.held.trim().length > 0) return true;
-  if (fields.patient_mode === true || fields.is_patient === true || fields.classified === true) return true;
+  if (fields.held === true || (typeof fields.held === 'string' && fields.held.trim().length > 0)) return true;
+  if (
+    isTruthyFlag(fields.patient_mode)
+    || isTruthyFlag(fields.is_patient)
+    || isTruthyFlag(fields.patient_classified)
+    || isTruthyFlag(fields.telemetry_excluded)
+    || isTruthyFlag(fields.classified)
+  ) {
+    return true;
+  }
 
   for (const t of row.tags ?? []) {
     if (typeof t !== 'string') continue;
@@ -633,6 +671,9 @@ export function buildCaExportPack(input: {
 
     // Subscriptions: include if active/trial/cancelled in workspace and either renewal date or record date is in FY.
     const isSubscription = recKind === 'subscription' || tagsLower.has('subscription') || tagsLower.has('subscriptions');
+    let isFinancialOrFiled = false;
+    let fileIndexDate: string | null = null;
+
     if (isSubscription) {
       const renewalDate = toIndiaIsoDate(fields.next_renewal_date as string | undefined);
       const inFy = isDateInIndiaFy(recDate, fyRange) || isDateInIndiaFy(renewalDate, fyRange);
@@ -654,123 +695,144 @@ export function buildCaExportPack(input: {
           manage_link: str(fields.manage_link),
           workspace,
         });
+        isFinancialOrFiled = true;
+        fileIndexDate = isDateInIndiaFy(recDate, fyRange) ? recDate : renewalDate;
       }
-      continue;
+    } else if (isDateInIndiaFy(recDate, fyRange) && recDate) {
+      fileIndexDate = recDate;
+
+      // 1. Canonical Accounting Deals (`kind = 'deal'` or `record_kind = 'deal'`)
+      if (kind === 'deal' || recKind === 'deal') {
+        const salePaise = resolvePaiseField(fields, ['sale_amount_paise'], ['sale_amount_inr']);
+        const costPaise = resolvePaiseField(fields, ['vendor_cost_paise'], ['vendor_cost_inr']);
+        const gstPaise = resolvePaiseField(fields, ['gst_fees_paise'], ['gst_fees_inr']);
+        const netMarginPaise = salePaise - costPaise - gstPaise;
+        const marginBps = salePaise > 0 ? Math.round((netMarginPaise * 10_000) / salePaise) : 0;
+
+        dealRows.push({
+          date: recDate,
+          title: str(fields.title, 'Deal'),
+          customer_name: str(fields.customer_name, 'Customer'),
+          stage: str(fields.deal_stage, 'payment_received'),
+          invoice_number: str(fields.invoice_number),
+          po_number: str(fields.po_number),
+          sale_amount_paise: salePaise,
+          sale_amount_inr: formatPaiseAsInr(salePaise),
+          vendor_cost_paise: costPaise,
+          vendor_cost_inr: formatPaiseAsInr(costPaise),
+          gst_fees_paise: gstPaise,
+          gst_fees_inr: formatPaiseAsInr(gstPaise),
+          net_margin_paise: netMarginPaise,
+          net_margin_inr: formatPaiseAsInr(netMarginPaise),
+          margin_percent_bps: marginBps,
+          zoho_filing_state: str(fields.zoho_filing_state, 'not_proposed'),
+          workspace,
+        });
+        isFinancialOrFiled = true;
+      }
+
+      // 2. Personal UPI (`personal-upi.csv`) — strictly Personal workspace family only!
+      const isUpi = recKind === 'upi_transaction' || recKind === 'upi';
+      if (isUpi && wsFamily === 'personal') {
+        const amountPaise = resolvePaiseField(
+          fields,
+          ['upi_amount_paise', 'amount_paise'],
+          ['upi_amount_inr', 'amount_inr'],
+        );
+        const direction = str(fields.upi_direction, 'debit').toLowerCase() === 'credit' ? 'credit' : 'debit';
+        personalUpiRows.push({
+          date: recDate,
+          merchant: str(fields.upi_merchant) || str(fields.counterparty) || str(fields.title, 'UPI Merchant'),
+          direction,
+          amount_paise: amountPaise,
+          amount_inr: formatPaiseAsInr(amountPaise),
+          category: str(fields.upi_category, 'Other'),
+          note: str(fields.upi_note) || str(fields.kept_summary),
+          vpa: str(fields.upi_vpa),
+          utr: str(fields.upi_utr) || str(fields.reference_no),
+          workspace,
+        });
+        isFinancialOrFiled = true;
+      }
+
+      // 3. Company NetBanking / Vendor Bills (`company-netbanking.csv`) — strictly Company workspace family only!
+      const isCompanyMoney =
+        !isUpi
+        && kind !== 'deal'
+        && recKind !== 'deal'
+        && (
+          recKind === 'company_netbanking'
+          || recKind === 'invoice'
+          || recKind === 'bill'
+          || recKind === 'receipt'
+          || recKind === 'payment'
+          || tagsLower.has('bank-and-gst')
+        );
+      if (isCompanyMoney && wsFamily === 'company') {
+        const amountPaise = resolvePaiseField(
+          fields,
+          ['netbanking_amount_paise', 'total_amount_paise', 'amount_paise'],
+          ['netbanking_amount_inr', 'total_amount_inr', 'amount_inr'],
+        );
+        const gstPaise = resolvePaiseField(
+          fields,
+          ['gst_paise', 'gst_amount_paise', 'tax_paise'],
+          ['gst_inr', 'gst_amount_inr', 'tax_inr'],
+        );
+        const explicitTaxable = resolvePaiseField(
+          fields,
+          ['taxable_paise', 'subtotal_paise'],
+          ['taxable_inr', 'subtotal_inr'],
+        );
+        const taxablePaise = explicitTaxable > 0
+          ? explicitTaxable
+          : Math.max(0, amountPaise - gstPaise);
+        const gstRateBps = typeof fields.gst_rate_bps === 'number' && Number.isSafeInteger(fields.gst_rate_bps)
+          ? fields.gst_rate_bps
+          : (taxablePaise > 0 && gstPaise > 0 ? Math.round((gstPaise * 10_000) / taxablePaise) : 0);
+        const direction = str(fields.netbanking_direction, 'debit').toLowerCase() === 'credit' ? 'credit' : 'debit';
+
+        companyNetBankingRows.push({
+          date: recDate,
+          vendor: str(fields.vendor) || str(fields.counterparty) || str(fields.title, 'Vendor'),
+          purpose: str(fields.purpose) || str(fields.kept_summary) || str(fields.title),
+          rail: str(fields.netbanking_rail, 'NETBANKING').toUpperCase(),
+          direction,
+          amount_paise: amountPaise,
+          amount_inr: formatPaiseAsInr(amountPaise),
+          taxable_paise: taxablePaise,
+          gst_paise: gstPaise,
+          gst_rate_bps: gstRateBps,
+          gstin: str(fields.vendor_gstin) || str(fields.gstin),
+          invoice_number: str(fields.invoice_number),
+          reference_no: str(fields.reference_no),
+          bank_name: str(fields.bank_name),
+          account_last4: str(fields.account_last4),
+          workspace,
+        });
+        isFinancialOrFiled = true;
+      }
+
+      // Also mark generic financial receipts/invoices/bills in any workspace as eligible for file-index
+      if (
+        !isFinancialOrFiled
+        && (
+          recKind === 'receipt'
+          || recKind === 'invoice'
+          || recKind === 'bill'
+          || recKind === 'payment'
+          || tagsLower.has('money')
+          || tagsLower.has('bank-and-gst')
+        )
+      ) {
+        isFinancialOrFiled = true;
+      }
     }
 
-    // All remaining financial rows must fall strictly inside the requested India FY.
-    if (!isDateInIndiaFy(recDate, fyRange) || !recDate) continue;
+    // 4. File Index (`file-index.csv`): `YYYY-MM-DD <MainWord>` index for financial or explicitly filed documents in FY
+    const explicitFiledName = str(fields.filed_filename) || str(fields.filing_path);
+    if (!fileIndexDate || (!isFinancialOrFiled && !explicitFiledName)) continue;
 
-    // 1. Canonical Accounting Deals (`kind = 'deal'` or `record_kind = 'deal'`)
-    if (kind === 'deal' || recKind === 'deal') {
-      const salePaise = resolvePaiseField(fields, ['sale_amount_paise'], ['sale_amount_inr']);
-      const costPaise = resolvePaiseField(fields, ['vendor_cost_paise'], ['vendor_cost_inr']);
-      const gstPaise = resolvePaiseField(fields, ['gst_fees_paise'], ['gst_fees_inr']);
-      const netMarginPaise = salePaise - costPaise - gstPaise;
-      const marginBps = salePaise > 0 ? Math.round((netMarginPaise * 10_000) / salePaise) : 0;
-
-      dealRows.push({
-        date: recDate,
-        title: str(fields.title, 'Deal'),
-        customer_name: str(fields.customer_name, 'Customer'),
-        stage: str(fields.deal_stage, 'payment_received'),
-        invoice_number: str(fields.invoice_number),
-        po_number: str(fields.po_number),
-        sale_amount_paise: salePaise,
-        sale_amount_inr: formatPaiseAsInr(salePaise),
-        vendor_cost_paise: costPaise,
-        vendor_cost_inr: formatPaiseAsInr(costPaise),
-        gst_fees_paise: gstPaise,
-        gst_fees_inr: formatPaiseAsInr(gstPaise),
-        net_margin_paise: netMarginPaise,
-        net_margin_inr: formatPaiseAsInr(netMarginPaise),
-        margin_percent_bps: marginBps,
-        zoho_filing_state: str(fields.zoho_filing_state, 'not_proposed'),
-        workspace,
-      });
-    }
-
-    // 2. Personal UPI (`personal-upi.csv`) — strictly Personal workspace family only!
-    const isUpi = recKind === 'upi_transaction' || recKind === 'upi';
-    if (isUpi && wsFamily === 'personal') {
-      const amountPaise = resolvePaiseField(
-        fields,
-        ['upi_amount_paise', 'amount_paise'],
-        ['upi_amount_inr', 'amount_inr'],
-      );
-      const direction = str(fields.upi_direction, 'debit').toLowerCase() === 'credit' ? 'credit' : 'debit';
-      personalUpiRows.push({
-        date: recDate,
-        merchant: str(fields.upi_merchant) || str(fields.counterparty) || str(fields.title, 'UPI Merchant'),
-        direction,
-        amount_paise: amountPaise,
-        amount_inr: formatPaiseAsInr(amountPaise),
-        category: str(fields.upi_category, 'Other'),
-        note: str(fields.upi_note) || str(fields.kept_summary),
-        vpa: str(fields.upi_vpa),
-        utr: str(fields.upi_utr) || str(fields.reference_no),
-        workspace,
-      });
-    }
-
-    // 3. Company NetBanking / Vendor Bills (`company-netbanking.csv`) — strictly Company workspace family only!
-    const isCompanyMoney =
-      !isUpi
-      && kind !== 'deal'
-      && recKind !== 'deal'
-      && (
-        recKind === 'company_netbanking'
-        || recKind === 'invoice'
-        || recKind === 'bill'
-        || recKind === 'receipt'
-        || recKind === 'payment'
-        || tagsLower.has('bank-and-gst')
-      );
-    if (isCompanyMoney && wsFamily === 'company') {
-      const amountPaise = resolvePaiseField(
-        fields,
-        ['netbanking_amount_paise', 'total_amount_paise', 'amount_paise'],
-        ['netbanking_amount_inr', 'total_amount_inr', 'amount_inr'],
-      );
-      const gstPaise = resolvePaiseField(
-        fields,
-        ['gst_paise', 'gst_amount_paise', 'tax_paise'],
-        ['gst_inr', 'gst_amount_inr', 'tax_inr'],
-      );
-      const explicitTaxable = resolvePaiseField(
-        fields,
-        ['taxable_paise', 'subtotal_paise'],
-        ['taxable_inr', 'subtotal_inr'],
-      );
-      const taxablePaise = explicitTaxable > 0
-        ? explicitTaxable
-        : Math.max(0, amountPaise - gstPaise);
-      const gstRateBps = typeof fields.gst_rate_bps === 'number' && Number.isSafeInteger(fields.gst_rate_bps)
-        ? fields.gst_rate_bps
-        : (taxablePaise > 0 && gstPaise > 0 ? Math.round((gstPaise * 10_000) / taxablePaise) : 0);
-      const direction = str(fields.netbanking_direction, 'debit').toLowerCase() === 'credit' ? 'credit' : 'debit';
-
-      companyNetBankingRows.push({
-        date: recDate,
-        vendor: str(fields.vendor) || str(fields.counterparty) || str(fields.title, 'Vendor'),
-        purpose: str(fields.purpose) || str(fields.kept_summary) || str(fields.title),
-        rail: str(fields.netbanking_rail, 'NETBANKING').toUpperCase(),
-        direction,
-        amount_paise: amountPaise,
-        amount_inr: formatPaiseAsInr(amountPaise),
-        taxable_paise: taxablePaise,
-        gst_paise: gstPaise,
-        gst_rate_bps: gstRateBps,
-        gstin: str(fields.vendor_gstin) || str(fields.gstin),
-        invoice_number: str(fields.invoice_number),
-        reference_no: str(fields.reference_no),
-        bank_name: str(fields.bank_name),
-        account_last4: str(fields.account_last4),
-        workspace,
-      });
-    }
-
-    // 4. File Index (`file-index.csv`): `YYYY-MM-DD <MainWord>` index for attached bills/receipts in FY
     const fieldAttachments = Array.isArray(fields.attachments) ? fields.attachments : [];
     const rowAttachments = Array.isArray(row.attachments) ? row.attachments : [];
     const attachments = fieldAttachments.length > 0 ? fieldAttachments : rowAttachments;
@@ -781,10 +843,12 @@ export function buildCaExportPack(input: {
       for (const att of attachments) {
         if (!att || typeof att !== 'object') continue;
         const a = att as Record<string, unknown>;
-        const rawName = str(a.filed_filename) || str(a.name) || str(a.filename) || str(fields.filed_filename) || `${sourceTitle}.pdf`;
-        const filedName = buildCanonicalFileIndexName(recDate, rawName, sourceTitle);
+        const rawName = str(a.filed_filename) || str(a.name) || str(a.filename) || explicitFiledName;
+        // Never synthesize a fictitious filename when an attachment has no actual name or filed_filename
+        if (!rawName) continue;
+        const filedName = buildCanonicalFileIndexName(fileIndexDate, rawName, sourceTitle);
         fileIndexRows.push({
-          document_date: recDate,
+          document_date: fileIndexDate,
           filed_filename: filedName,
           category,
           workspace,
@@ -792,10 +856,10 @@ export function buildCaExportPack(input: {
           sha256: str(a.blob_sha256) || str(a.sha256) || str(a.hash),
         });
       }
-    } else if (typeof fields.filed_filename === 'string' && fields.filed_filename.trim()) {
+    } else if (explicitFiledName) {
       fileIndexRows.push({
-        document_date: recDate,
-        filed_filename: buildCanonicalFileIndexName(recDate, fields.filed_filename, sourceTitle),
+        document_date: fileIndexDate,
+        filed_filename: buildCanonicalFileIndexName(fileIndexDate, explicitFiledName, sourceTitle),
         category,
         workspace,
         source_title: sourceTitle,
@@ -863,40 +927,29 @@ export function buildCaExportPack(input: {
     ]),
   );
 
-  // Exact integer paise totals
-  let personalUpiDebit = 0;
-  let personalUpiCredit = 0;
-  for (const r of personalUpiRows) {
-    if (r.direction === 'credit') personalUpiCredit += r.amount_paise;
-    else personalUpiDebit += r.amount_paise;
-  }
-
-  let companyDebit = 0;
-  let companyCredit = 0;
-  let companyGst = 0;
-  for (const r of companyNetBankingRows) {
-    if (r.direction === 'credit') companyCredit += r.amount_paise;
-    else companyDebit += r.amount_paise;
-    companyGst += r.gst_paise;
-  }
-
-  let subscriptionsInrPaise = 0;
-  for (const r of subscriptionRows) {
-    if (r.currency === 'INR' && r.status !== 'Cancelled') {
-      subscriptionsInrPaise += r.amount_paise;
-    }
-  }
-
-  let dealsSale = 0;
-  let dealsCost = 0;
-  let dealsGst = 0;
-  let dealsMargin = 0;
-  for (const r of dealRows) {
-    dealsSale += r.sale_amount_paise;
-    dealsCost += r.vendor_cost_paise;
-    dealsGst += r.gst_fees_paise;
-    dealsMargin += r.net_margin_paise;
-  }
+  // Exact integer paise totals (BigInt-backed overflow-safe aggregation)
+  const personalUpiDebit = sumPaiseSafe(
+    personalUpiRows.filter((r) => r.direction !== 'credit').map((r) => r.amount_paise),
+  );
+  const personalUpiCredit = sumPaiseSafe(
+    personalUpiRows.filter((r) => r.direction === 'credit').map((r) => r.amount_paise),
+  );
+  const companyDebit = sumPaiseSafe(
+    companyNetBankingRows.filter((r) => r.direction !== 'credit').map((r) => r.amount_paise),
+  );
+  const companyCredit = sumPaiseSafe(
+    companyNetBankingRows.filter((r) => r.direction === 'credit').map((r) => r.amount_paise),
+  );
+  const companyGst = sumPaiseSafe(companyNetBankingRows.map((r) => r.gst_paise));
+  const subscriptionsInrPaise = sumPaiseSafe(
+    subscriptionRows
+      .filter((r) => r.currency === 'INR' && r.status.toLowerCase() !== 'cancelled')
+      .map((r) => r.amount_paise),
+  );
+  const dealsSale = sumPaiseSafe(dealRows.map((r) => r.sale_amount_paise));
+  const dealsCost = sumPaiseSafe(dealRows.map((r) => r.vendor_cost_paise));
+  const dealsGst = sumPaiseSafe(dealRows.map((r) => r.gst_fees_paise));
+  const dealsMargin = sumPaiseSafe(dealRows.map((r) => r.net_margin_paise));
 
   const manifest: CaExportManifest = {
     schema_version: 1,
@@ -973,12 +1026,15 @@ export function buildCaExportZip(pack: CaExportPack): Buffer {
 
 /**
  * Loads non-PHI, non-vault canonical records from Postgres under `withTenant` (RLS-enforced).
- * Uses `v_current_records` (security_invoker = true) + explicit `fields_enc IS NULL AND body_enc IS NULL` guard.
+ * Uses `v_current_records` (security_invoker = true) + explicit `fields_enc IS NULL AND body_enc IS NULL`,
+ * held/classified/telemetry_excluded exclusions, and a bounded LIMIT.
  */
 export async function loadCanonicalFinanceRecordsFromDb(
   sql: Sql,
   tenantId: string,
+  limit: number = MAX_FINANCE_DB_RECORDS,
 ): Promise<CaExportRowRecord[]> {
+  const safeLimit = Math.min(MAX_FINANCE_DB_RECORDS, Math.max(1, Math.trunc(limit)));
   return withTenant(sql, tenantId, async (tx) => {
     const rows = await tx<CaExportRowRecord[]>`
       SELECT v.id,
@@ -1003,10 +1059,18 @@ export async function loadCanonicalFinanceRecordsFromDb(
          AND rv.sensitivity NOT IN ('phi', 'vault')
          AND rv.fields_enc IS NULL
          AND rv.body_enc IS NULL
+         AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
+         AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
+         AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
+         AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
+         AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
+         AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
+         AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
          AND lower(coalesce(v.kind, '')) NOT IN ('patient', 'vault', 'phi')
          AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
          AND NOT (v.kind = ANY(${INTERNAL_RECORD_KINDS_PG}::text[]))
        ORDER BY coalesce(v.source_date::timestamptz, v.occurred_at, v.version_created_at) ASC, v.id ASC
+       LIMIT ${safeLimit}
     `;
     return rows;
   });

@@ -64,6 +64,8 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.liveAi !== undefined
     || opts.rollingContext !== undefined
     || opts.calendar !== undefined
+    || opts.stories !== undefined
+    || opts.templateParser !== undefined
     || opts.stagedAttachments !== undefined
     || opts.fetchMailAttachment !== undefined
   ) {
@@ -102,6 +104,8 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.liveAi !== undefined ? { liveAi: opts.liveAi } : {}),
       ...(opts.rollingContext !== undefined ? { rollingContext: opts.rollingContext } : {}),
       ...(opts.calendar !== undefined ? { calendar: opts.calendar } : {}),
+      ...(opts.stories !== undefined ? { stories: opts.stories } : {}),
+      ...(opts.templateParser !== undefined ? { templateParser: opts.templateParser } : {}),
       ...(opts.stagedAttachments !== undefined ? { stagedAttachments: opts.stagedAttachments } : {}),
       ...(opts.fetchMailAttachment !== undefined ? { fetchMailAttachment: opts.fetchMailAttachment } : {}),
     }));

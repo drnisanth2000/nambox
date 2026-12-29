@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { SlimRecordItem } from '../api/contract'
 import { GMAIL_TABS, type WorkspaceOption } from '../api/mailV2'
+import { listStories, type LivingStoryItem } from '../api/wave5'
 import { useV2Api } from './ApiContext'
 import { Icon, type IconName } from './icons'
 import { navigate, workspacePath } from './router'
@@ -20,7 +21,7 @@ export interface CommandPaletteProps {
 interface PaletteItem {
   id: string
   label: string
-  group: 'Screens' | 'Workspaces' | 'Mail tabs' | 'Labels' | 'Records' | 'Actions'
+  group: 'Screens' | 'Workspaces' | 'Mail tabs' | 'Labels' | 'Living Stories' | 'Records' | 'Actions'
   keywords: string
   icon: IconName
   run: () => void
@@ -59,13 +60,14 @@ function OpenCommandPalette({
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [recordHits, setRecordHits] = useState<SlimRecordItem[]>([])
+  const [storyHits, setStoryHits] = useState<LivingStoryItem[]>([])
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const openerRef = useRef<HTMLElement | null>(null)
   const handedOffRef = useRef(false)
   const searchSeqRef = useRef(0)
 
-  // R5: Server-side slim-query search across all 1,000+ records (debounced 120ms, zero full-table scan).
+  // R5 + R3-20: Server-side slim-query search across records & Living Stories (debounced 120ms).
   useEffect(() => {
     const trimmed = query.trim()
     const seq = ++searchSeqRef.current
@@ -81,6 +83,13 @@ function OpenCommandPalette({
         })
         .catch(() => {
           if (seq === searchSeqRef.current) setRecordHits([])
+        })
+      void listStories(trimmed || undefined, { silent401: true, limit: 20 })
+        .then((res) => {
+          if (seq === searchSeqRef.current) setStoryHits(res.items)
+        })
+        .catch(() => {
+          if (seq === searchSeqRef.current) setStoryHits([])
         })
     }, delay)
     return () => clearTimeout(timer)
@@ -175,6 +184,29 @@ function OpenCommandPalette({
         },
       })
     }
+    for (const story of storyHits) {
+      const displayLabel = story.reference_no
+        ? `${story.title} (Ref ${story.reference_no})`
+        : story.title
+      const linkedKeywords = story.linked_mails
+        .map((m) => `${m.subject} ${m.sender} ${m.summary ?? ''}`)
+        .join(' ')
+        .toLowerCase()
+      all.push({
+        id: `story:${story.id}`,
+        label: displayLabel,
+        group: 'Living Stories',
+        keywords: `story living timeline ${story.title.toLowerCase()} ${(story.vendor ?? '').toLowerCase()} ${(story.reference_no ?? '').toLowerCase()} ${(story.summary ?? '').toLowerCase()} ${(story.filing_folder ?? '').toLowerCase()} ${linkedKeywords}`,
+        icon: 'memory',
+        run: () => {
+          navigate(`/mybox?story=${encodeURIComponent(story.id)}`)
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('nambox:open-story', { detail: { storyId: story.id } }))
+          }
+          onClose()
+        },
+      })
+    }
     for (const row of recordHits) {
       if (row.trashed) continue
       const held = row.sensitivity === 'phi' || row.sensitivity === 'vault' || typeof row.fields.held === 'string'
@@ -204,7 +236,7 @@ function OpenCommandPalette({
     const q = query.trim().toLowerCase()
     if (!q) return all.slice(0, 20)
     return all.filter((item) => item.label.toLowerCase().includes(q) || item.keywords.includes(q))
-  }, [labels, onClose, onOpenNew, query, recordHits, workspaces])
+  }, [labels, onClose, onOpenNew, query, recordHits, storyHits, workspaces])
 
   useEffect(() => {
     setActiveIndex(0)

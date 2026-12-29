@@ -47,6 +47,11 @@ import {
   type CalendarEventItem,
   type CreateCalendarEventInput,
 } from '../../api/wave4'
+import {
+  detectOverriddenParserTemplateId,
+  learnParserTemplate,
+  recordParserTemplateOverride,
+} from '../../api/wave5'
 import type { LiveEvent } from '../../api/contract'
 import { ApiError } from '../../api/errors'
 import { CF_REAUTH_EVENT, namboxFetch } from '../../api/http/transport'
@@ -2196,6 +2201,37 @@ export function Inbox({
       }).catch(() => {
         // Non-blocking ML feedback; never disrupts approval UX.
       })
+
+      // R3-22 (D19): Self-Improving TypeScript Template Parser learns from non-PHI owner approvals.
+      // When the owner overrides a `parser_template` suggestion (from `rule_suggestion` or fallback
+      // `ai_suggestion`), call ONLY `recordParserTemplateOverride(templateId)` so we never reset
+      // `consecutive_overrides` or race on `changeRecord`.
+      const overriddenTemplateId = detectOverriddenParserTemplateId(
+        target.current.fields,
+        draft.workspaces,
+        effectiveDisposition,
+        draft.tags,
+        draft.filingFolder,
+      )
+      if (overriddenTemplateId) {
+        void recordParserTemplateOverride(overriddenTemplateId, { silent401: true }).catch(() => {
+          // Non-blocking drift tracking; never disrupts approval UX.
+        })
+      } else if (draft.retention !== 'ignore') {
+        void learnParserTemplate(
+          {
+            record_id: target.id,
+            ...(draft.workspaces[0] ? { workspace: draft.workspaces[0] } : {}),
+            workspaces: draft.workspaces,
+            disposition: effectiveDisposition,
+            tags: draft.tags,
+            ...(draft.filingFolder.trim() ? { filing_folder: draft.filingFolder.trim() } : {}),
+          },
+          { silent401: true },
+        ).catch(() => {
+          // Non-blocking template parser feedback; never disrupts approval UX.
+        })
+      }
     }
 
     const learnAfter = async () => {

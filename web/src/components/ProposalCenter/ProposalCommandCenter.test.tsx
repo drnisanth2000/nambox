@@ -1333,5 +1333,169 @@ describe('ProposalCommandCenter (V2-36)', () => {
       expect(onDeleteStagedAttachment).toHaveBeenCalledWith('staged-first')
     })
   })
+
+  it('R3-20: shows 1-click Link to existing story banner without silent auto-merge, dispatches nambox:stories-updated on click, and hides on PHI mail', async () => {
+    const onSuggestStory = vi.fn(async () => ({
+      story_id: 'story-99',
+      title: 'Annual Health Policy Renewal',
+      vendor: 'ShieldCare',
+      reference_no: 'POL-9921',
+    }))
+    const onLinkStory = vi.fn(async () => ({ linked: true }))
+    const updatedSpy = vi.fn()
+    window.addEventListener('nambox:stories-updated', updatedSpy)
+
+    try {
+      const mail = makeSyntheticMail()
+      const { rerender } = render(
+        <ProposalCommandCenter
+          mail={mail}
+          tagOptions={TAG_OPTIONS}
+          onSuggestStory={onSuggestStory}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+
+      // Banner renders with matching story title and ref, and NEVER silently auto-merges
+      const banner = await screen.findByTestId('story-link-banner')
+      expect(banner.textContent).toContain('Matches open story:')
+      expect(banner.textContent).toContain('Annual Health Policy Renewal')
+      expect(banner.textContent).toContain('Ref POL-9921')
+      expect(onLinkStory).not.toHaveBeenCalled()
+
+      // Clicking Link to existing story links explicitly and dispatches nambox:stories-updated
+      fireEvent.click(screen.getByTestId('link-to-story-btn'))
+      await waitFor(() => {
+        expect(onLinkStory).toHaveBeenCalledWith(
+          'story-99',
+          expect.objectContaining({ mail_id: mail.id }),
+        )
+      })
+      expect(await screen.findByTestId('story-linked-confirmation')).toBeTruthy()
+      expect(screen.getByTestId('story-linked-confirmation').textContent).toBe(
+        'Linked to Annual Health Policy Renewal',
+      )
+      expect(updatedSpy).toHaveBeenCalledTimes(1)
+
+      // Strict PHI isolation: on Patient / Classified mail, never query suggestStory or render banner
+      const phiSuggestSpy = vi.fn(async () => ({
+        story_id: 'story-phi',
+        title: 'Should Never Appear',
+      }))
+      const phiMail = makeSyntheticMail({
+        story_link_suggestion: {
+          story_id: 'story-phi',
+          title: 'Should Never Appear',
+          reference_no: 'PHI-001',
+        },
+      })
+      rerender(
+        <ProposalCommandCenter
+          mail={phiMail}
+          tagOptions={TAG_OPTIONS}
+          isPatientClassified
+          onSuggestStory={phiSuggestSpy}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      expect(screen.queryByTestId('story-link-banner')).toBeNull()
+      expect(phiSuggestSpy).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('nambox:stories-updated', updatedSpy)
+    }
+  })
+
+  it('R3-20 (CR #29/#30): preserves dismissal on same-mail refresh and emits nambox:stories-updated even if user switches mail mid-link', async () => {
+    const updatedSpy = vi.fn()
+    window.addEventListener('nambox:stories-updated', updatedSpy)
+    const deferred: { resolve: (() => void) | null } = { resolve: null }
+    const onLinkStory = vi.fn(
+      () =>
+        new Promise<{ linked: boolean }>((res) => {
+          deferred.resolve = () => res({ linked: true })
+        }),
+    )
+
+    try {
+      const suggestionField = {
+        story_id: 'story-cr-1',
+        title: 'Fiber Upgrade Order',
+        reference_no: 'ORD-55',
+      }
+      const mailA1 = makeSyntheticMail({ story_link_suggestion: suggestionField })
+      const { rerender } = render(
+        <ProposalCommandCenter
+          mail={mailA1}
+          tagOptions={TAG_OPTIONS}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+
+      expect(await screen.findByTestId('story-link-banner')).toBeTruthy()
+      // Dismiss banner, then re-render with a fresh mail object reference for the SAME mail.id & story_id
+      fireEvent.click(screen.getByTestId('dismiss-story-link-btn'))
+      expect(screen.queryByTestId('story-link-banner')).toBeNull()
+
+      const mailA2 = makeSyntheticMail({ story_link_suggestion: { ...suggestionField } })
+      rerender(
+        <ProposalCommandCenter
+          mail={mailA2}
+          tagOptions={TAG_OPTIONS}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      expect(screen.queryByTestId('story-link-banner')).toBeNull()
+
+      // Switch to a different mail B, start linking, then switch to mail C before link resolves
+      const mailB: RecordView = {
+        ...makeSyntheticMail({ story_link_suggestion: suggestionField }),
+        id: 'mail-b',
+      }
+      const mailC: RecordView = {
+        ...makeSyntheticMail(),
+        id: 'mail-c',
+      }
+      rerender(
+        <ProposalCommandCenter
+          mail={mailB}
+          tagOptions={TAG_OPTIONS}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      fireEvent.click(await screen.findByTestId('link-to-story-btn'))
+      rerender(
+        <ProposalCommandCenter
+          mail={mailC}
+          tagOptions={TAG_OPTIONS}
+          onSuggestStory={vi.fn(async () => null)}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      deferred.resolve?.()
+      await waitFor(() => expect(updatedSpy).toHaveBeenCalledTimes(1))
+      // Mail C must NOT show mail B's linked confirmation
+      expect(screen.queryByTestId('story-linked-confirmation')).toBeNull()
+    } finally {
+      window.removeEventListener('nambox:stories-updated', updatedSpy)
+    }
+  })
 })
 

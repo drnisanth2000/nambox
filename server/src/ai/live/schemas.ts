@@ -31,6 +31,13 @@ export const CalendarSuggestionSchema = z.object({
   time: z.string().nullable().default(null),
 });
 
+export const StoryLinkSuggestionSchema = z.object({
+  suggested: z.boolean().default(false),
+  story_id: z.string().nullable().default(null),
+  story_title: z.string().nullable().default(null),
+  reason: z.string().nullable().default(null),
+});
+
 export const ProposedNewTaxonomySchema = z.object({
   tags: z.array(z.string()).default([]),
   nb_labels: z.array(z.string()).default([]),
@@ -53,6 +60,7 @@ export const StructuredProposalOutputSchema = z.object({
   reply_draft: z.string().nullable().default(null),
   snooze_suggestion: SnoozeSuggestionSchema.optional(),
   calendar_suggestion: CalendarSuggestionSchema.optional(),
+  story_link_suggestion: StoryLinkSuggestionSchema.optional(),
   confidence: z.number().min(0).max(1).default(0.75),
 });
 

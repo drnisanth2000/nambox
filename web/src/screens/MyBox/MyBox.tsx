@@ -17,6 +17,7 @@ import {
 } from '../../api/views'
 import { savePersonalUpiNote, type UpiNotePayload, type UpiNoteResponse } from '../../api/workflows'
 import { useApi, useSwrCache, useV2Api, useWriteCount } from '../../app/ApiContext'
+import { useLocationSearch } from '../../app/router'
 import { useApiData } from '../../app/useApiData'
 import { UpiNotePrompt } from '../../components/NewModal/UpiNotePrompt'
 import {
@@ -27,6 +28,7 @@ import {
   workspacesOfRecord,
 } from '../../components/UnifiedRecordPanel'
 import { ScreenHeader } from '../../ui/ScreenHeader'
+import { StoriesSection } from './StoriesSection'
 import css from './MyBox.module.css'
 
 export type MyBoxTab = 'lifemap' | 'everything' | 'notes'
@@ -131,6 +133,12 @@ export function MyBox({
   const api = useApi()
   const cache = useSwrCache()
   const writes = useWriteCount()
+  const locationSearch = useLocationSearch()
+  const highlightedStoryId = useMemo(() => {
+    const params = new URLSearchParams(locationSearch)
+    const id = params.get('story')?.trim()
+    return id ? id : null
+  }, [locationSearch])
 
   const viewsApi = useMemo<ViewsApi>(
     () => viewsApiProp ?? (useHttpViews ? createHttpViewsApi() : createStandInViewsApi(api, now)),
@@ -139,6 +147,29 @@ export function MyBox({
 
   const [activeTab, setActiveTab] = useState<MyBoxTab>('lifemap')
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>('')
+  const [openedStoryId, setOpenedStoryId] = useState<string | null>(null)
+  const effectiveHighlightedStoryId = openedStoryId ?? highlightedStoryId
+
+  useEffect(() => {
+    if (highlightedStoryId) {
+      setActiveTab('lifemap')
+      setSelectedWorkspace('')
+      setOpenedStoryId(highlightedStoryId)
+    }
+  }, [highlightedStoryId])
+
+  useEffect(() => {
+    const onOpenStory = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ storyId?: string }>).detail
+      const id = typeof detail?.storyId === 'string' && detail.storyId.trim() ? detail.storyId.trim() : null
+      if (!id) return
+      setActiveTab('lifemap')
+      setSelectedWorkspace('')
+      setOpenedStoryId(id)
+    }
+    window.addEventListener('nambox:open-story', onOpenStory)
+    return () => window.removeEventListener('nambox:open-story', onOpenStory)
+  }, [])
   const [historyQuery, setHistoryQuery] = useState<string>('')
   const [debouncedHistoryQuery, setDebouncedHistoryQuery] = useState<string>('')
   const [everythingQuery, setEverythingQuery] = useState<string>('')
@@ -822,6 +853,12 @@ export function MyBox({
               </span>
             </div>
           </div>
+
+          <StoriesSection
+            selectedWorkspace={selectedWorkspace}
+            highlightedStoryId={effectiveHighlightedStoryId}
+            refreshTick={refreshTick}
+          />
 
           {lifeMap && lifeMap.money.needs_note_items.length > 0 ? (
             <section

@@ -23,6 +23,7 @@ export const TRIAGE_SYSTEM_PROMPT = [
   '  "reply_draft": string | null,',
   '  "snooze_suggestion": { "suggested": boolean, "iso_date": string | null, "note": string | null },',
   '  "calendar_suggestion": { "suggested": boolean, "summary": string | null, "iso_date": string | null, "time": string | null },',
+  '  "story_link_suggestion": { "suggested": boolean, "story_id": string | null, "story_title": string | null, "reason": string | null },',
   '  "confidence": number (0 to 1)',
   '}',
 ].join('\n');
@@ -73,6 +74,7 @@ export function buildUntrustedEmailPrompt(opts: {
   redactedBody: string;
   recipientContextLine?: string | null;
   historicalContextBlock?: string | null;
+  openStoriesBlock?: string | null;
   taxonomyHint?: {
     workspaces: readonly string[];
     tags: readonly string[];
@@ -94,6 +96,9 @@ export function buildUntrustedEmailPrompt(opts: {
         ? [`Allowed Email Labels: ${opts.taxonomyHint.email_labels.join(', ')}`]
         : []),
     );
+  }
+  if (opts.openStoriesBlock && opts.openStoriesBlock.trim()) {
+    sections.push(opts.openStoriesBlock.trim());
   }
   if (opts.historicalContextBlock && opts.historicalContextBlock.trim()) {
     sections.push(opts.historicalContextBlock.trim());

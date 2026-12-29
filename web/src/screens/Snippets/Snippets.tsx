@@ -77,6 +77,7 @@ export function Snippets({
   const loadGenRef = useRef<number>(0)
   const authEpochRef = useRef<number>(0)
   const mutationGenRef = useRef<number>(0)
+  const reorderGenRef = useRef<number>(0)
   const editorSessionRef = useRef<number>(0)
   const createIdemKeyRef = useRef<string | null>(null)
   const clipboard = useSnippetClipboard(true)
@@ -92,6 +93,7 @@ export function Snippets({
       authEpochRef.current += 1
       loadGenRef.current += 1
       mutationGenRef.current += 1
+      reorderGenRef.current += 1
       editorSessionRef.current += 1
       createIdemKeyRef.current = null
       setItems([])
@@ -355,6 +357,7 @@ export function Snippets({
       const previous = items
       const epoch = authEpochRef.current
       const myMutationGen = ++mutationGenRef.current
+      const myReorderGen = ++reorderGenRef.current
       loadGenRef.current += 1
       setLoading(false)
       setItems(nextFullOrder.map((it, idx) => ({ ...it, order_index: idx })))
@@ -380,7 +383,7 @@ export function Snippets({
         }
         setError(err instanceof Error ? err.message : 'Could not save snippet order.')
       } finally {
-        if (mountedRef.current && epoch === authEpochRef.current && myMutationGen === mutationGenRef.current) {
+        if (mountedRef.current && epoch === authEpochRef.current && myReorderGen === reorderGenRef.current) {
           setReordering(false)
         }
       }

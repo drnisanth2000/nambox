@@ -488,6 +488,18 @@ describe('V2-28a Server: Multi-Line Snippets (unit + Postgres 17 integration)', 
       expect(page1.has_more).toBe(true);
       expect(page1.next_offset).toBe(1);
 
+      // Extreme offset (1e30) clamps cleanly and returns 200 empty page (never Postgres bigint overflow 500)
+      const hugeOffsetRes = await app.request('/api/v1/snippets?offset=1e30');
+      expect(hugeOffsetRes.status).toBe(200);
+      const hugeOffset = (await hugeOffsetRes.json()) as {
+        snippets: SnippetRecord[];
+        has_more: boolean;
+        next_offset: number | null;
+      };
+      expect(hugeOffset.snippets).toEqual([]);
+      expect(hugeOffset.has_more).toBe(false);
+      expect(hugeOffset.next_offset).toBeNull();
+
       // 4. Concurrent creates assign distinct order_index values
       const [cA, cB] = await Promise.all([
         snippetsA.create({ title: 'Concurrent A', body: 'Line A' }),

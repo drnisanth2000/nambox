@@ -34,6 +34,7 @@ export const MAX_SNIPPET_MEDIA_REF_LEN = 500;
 export const MAX_SNIPPET_TAGS = 20;
 export const MAX_SNIPPET_TAG_LEN = 64;
 export const MAX_SNIPPET_REORDER_IDS = 500;
+export const MAX_SNIPPET_OFFSET = 1_000_000;
 export const MAX_IDEMPOTENCY_KEY_LEN = 128;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -397,7 +398,7 @@ export class SnippetService {
     const requestedOffset = typeof opts.offset === 'number' && Number.isFinite(opts.offset)
       ? Math.trunc(opts.offset)
       : 0;
-    const boundedOffset = Math.max(0, requestedOffset);
+    const boundedOffset = requestedOffset <= 0 ? 0 : Math.min(requestedOffset, MAX_SNIPPET_OFFSET);
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const rows = await tx<StoredSnippetRow[]>`
@@ -434,7 +435,7 @@ export class SnippetService {
              OR COALESCE(v.fields->>'tags', '') ILIKE ${ilikePattern} ESCAPE '\'
            )
          ORDER BY CASE
-                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]{1,9}$'
                     THEN (v.fields->>'order_index')::int
                     ELSE 0
                   END ASC,
@@ -510,7 +511,7 @@ export class SnippetService {
         const [maxRow] = await tx<{ max_order: number | null }[]>`
           SELECT MAX(
                    CASE
-                     WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                     WHEN (v.fields->>'order_index') ~ '^-?[0-9]{1,9}$'
                      THEN (v.fields->>'order_index')::int
                      ELSE 0
                    END
@@ -777,7 +778,7 @@ export class SnippetService {
            AND v.fields_enc IS NULL
            AND v.body_enc IS NULL
          ORDER BY CASE
-                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]{1,9}$'
                     THEN (v.fields->>'order_index')::int
                     ELSE 0
                   END ASC,
@@ -863,7 +864,7 @@ export class SnippetService {
            AND v.fields_enc IS NULL
            AND v.body_enc IS NULL
          ORDER BY CASE
-                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]{1,9}$'
                     THEN (v.fields->>'order_index')::int
                     ELSE 0
                   END ASC,

@@ -227,6 +227,15 @@ export function useSnippetClipboard(initialAutoClear = true): ClipboardCopyState
       if (sharedActiveOwnerInstanceId === myId && sharedOwnedSensitive && sharedOwnedAutoClear) {
         const tokenAtUnmount = sharedOwnerToken
         stopCountdownTimer()
+        if (tokenAtUnmount === sharedOwnerToken) {
+          emitSnapshot({
+            copiedKey: null,
+            copiedLabel: null,
+            copyFailed: false,
+            isSensitive: false,
+            clearCountdownSec: null,
+          })
+        }
         void clearOwnedClipboard(tokenAtUnmount)
       }
     }

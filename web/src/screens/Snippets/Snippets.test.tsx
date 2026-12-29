@@ -613,4 +613,58 @@ describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert'
     const bodyEl = screen.getByLabelText('Message') as HTMLTextAreaElement
     expect(document.activeElement).toBe(bodyEl)
   })
+
+  it('re-enables Move Up/Down buttons when a delete completes while reorder is in flight', async () => {
+    const thirdSnippet: SnippetItem = {
+      ...SAMPLE_SNIPPETS[0]!,
+      id: '0190f200-0000-7000-8000-000000000003',
+      version_id: '0190f200-0000-7000-8000-000000000103',
+      title: 'Third Snippet',
+      order_index: 2,
+    }
+    const initial = [...SAMPLE_SNIPPETS, thirdSnippet]
+    let resolveReorder!: (res: Response) => void
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        return makeJsonResponse({ snippets: initial, total_count: initial.length })
+      }
+      if (method === 'POST' && url.endsWith('/api/v1/snippets/reorder')) {
+        return new Promise<Response>((resolve) => {
+          resolveReorder = resolve
+        })
+      }
+      if (method === 'DELETE' && url.includes('/api/v1/snippets/')) {
+        const id = url.split('/').pop()!
+        return makeJsonResponse({ id, trashed: true })
+      }
+      return makeJsonResponse({}, 404)
+    })
+
+    render(<Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />)
+    expect(await screen.findByText('Third Snippet')).toBeTruthy()
+
+    // Start reorder (Move Down on card 0)
+    fireEvent.click(screen.getByTestId(`snippet-move-down-${SAMPLE_SNIPPETS[0]!.id}`))
+    const moveDownBtnAfterStart = screen.getByTestId(`snippet-move-down-${SAMPLE_SNIPPETS[1]!.id}`) as HTMLButtonElement
+    expect(moveDownBtnAfterStart.disabled).toBe(true)
+
+    // Delete card 2 while reorder is still in flight (bumps mutationGenRef)
+    fireEvent.click(screen.getByTestId(`snippet-delete-${thirdSnippet.id}`))
+    await waitFor(() => {
+      expect(screen.queryByText('Third Snippet')).toBeNull()
+    })
+
+    // Resolve reorder -> Move buttons must re-enable cleanly AND deleted card must stay deleted
+    await act(async () => {
+      resolveReorder(makeJsonResponse({ snippets: initial, total_count: initial.length }))
+      await Promise.resolve()
+    })
+
+    expect(screen.queryByText('Third Snippet')).toBeNull()
+    const topMoveDownBtn = screen.getByTestId(`snippet-move-down-${SAMPLE_SNIPPETS[1]!.id}`) as HTMLButtonElement
+    expect(topMoveDownBtn.disabled).toBe(false)
+  })
 })

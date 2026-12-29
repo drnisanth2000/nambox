@@ -9,6 +9,7 @@
 import type { Context, Hono } from 'hono';
 import { RecordConflict } from '../db/records.js';
 import {
+  SnippetConflictError,
   SnippetNotFoundError,
   SnippetService,
   SnippetValidationError,
@@ -37,7 +38,7 @@ function handleSnippetError(c: Context, err: unknown) {
   if (err instanceof SnippetNotFoundError) {
     return c.json({ code: err.code, message: err.message }, 404);
   }
-  if (err instanceof RecordConflict) {
+  if (err instanceof SnippetConflictError || err instanceof RecordConflict) {
     return c.json({ code: 'conflict', message: err.message }, 409);
   }
   if (err instanceof SnippetValidationError) {
@@ -54,12 +55,15 @@ export function mountSnippetsRoutes(api: Hono, deps: SnippetsRouteDeps): void {
       const q = c.req.query('q');
       const rawLimit = c.req.query('limit');
       const parsedLimit = rawLimit !== undefined && rawLimit.trim() !== '' ? Number(rawLimit) : undefined;
-      const snippets = await deps.snippets.list({
+      const rawOffset = c.req.query('offset');
+      const parsedOffset = rawOffset !== undefined && rawOffset.trim() !== '' ? Number(rawOffset) : undefined;
+      const page = await deps.snippets.listPage({
         ...(workspace !== undefined ? { workspace } : {}),
         ...(q !== undefined ? { q } : {}),
         ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+        ...(parsedOffset !== undefined && Number.isFinite(parsedOffset) ? { offset: parsedOffset } : {}),
       });
-      return c.json({ snippets, total_count: snippets.length });
+      return c.json(page);
     } catch (err) {
       return handleSnippetError(c, err);
     }
@@ -103,7 +107,7 @@ export function mountSnippetsRoutes(api: Hono, deps: SnippetsRouteDeps): void {
     try {
       const snippets = await deps.snippets.reorder(rawIds as string[]);
       deps.onRecordChanged?.();
-      return c.json({ snippets, total_count: snippets.length });
+      return c.json({ snippets, total_count: snippets.length, has_more: false, next_offset: null });
     } catch (err) {
       return handleSnippetError(c, err);
     }

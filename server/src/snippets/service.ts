@@ -5,11 +5,13 @@
 // Invariants:
 // - Sensitivity is strictly `'ordinary' | 'sensitive'`. Vault/PHI/patient sensitivity or
 //   clinical/vault workspace tags are rejected with 422 (`SnippetValidationError`).
-// - `sensitive` snippets map to `record_versions.sensitivity = 'sensitive'` (never sent to AI);
-//   `ordinary` snippets map to `record_versions.sensitivity = 'normal'`.
+// - Canonical `record_versions.sensitivity` is authoritative (`'sensitive'` -> `'sensitive'`,
+//   everything else -> `'ordinary'`), and `lines` are always derived from canonical `body`.
+// - Protected/encrypted (`phi`/`vault`/`fields_enc`/`body_enc`) rows are excluded from all
+//   list and mutation paths.
 // - All writes go through canonical `createRecord` / `changeRecord` under `withTenant` with
-//   `FOR NO KEY UPDATE OF r` row locking on mutations.
-// - Deletes are soft-trash (`trashed: true`), preserving version and audit history.
+//   `FOR NO KEY UPDATE OF r` row locking and per-tenant advisory locks on order_index mutations.
+// - Deletes are soft-trash (`trashed: true`), preserving version, audit, and idempotency history.
 import type { Sql } from 'postgres';
 import type { Json } from '../db/canonical.js';
 import {
@@ -32,6 +34,7 @@ export const MAX_SNIPPET_MEDIA_REF_LEN = 500;
 export const MAX_SNIPPET_TAGS = 20;
 export const MAX_SNIPPET_TAG_LEN = 64;
 export const MAX_SNIPPET_REORDER_IDS = 500;
+export const MAX_IDEMPOTENCY_KEY_LEN = 128;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FORBIDDEN_PHI_OR_VAULT_RE = /(?:^|[^a-z0-9])(patient|patients|clinical|clinic|medical|vault|phi)(?:$|[^a-z0-9])/;
@@ -45,6 +48,15 @@ export class SnippetNotFoundError extends Error {
   constructor(message = 'Snippet not found') {
     super(message);
     this.name = 'SnippetNotFoundError';
+  }
+}
+
+export class SnippetConflictError extends Error {
+  readonly status = 409 as const;
+  readonly code = 'conflict' as const;
+  constructor(message = 'Snippet conflict') {
+    super(message);
+    this.name = 'SnippetConflictError';
   }
 }
 
@@ -76,6 +88,14 @@ export interface ListSnippetsOptions {
   workspace?: string;
   q?: string;
   limit?: number;
+  offset?: number;
+}
+
+export interface ListSnippetsPage {
+  snippets: SnippetRecord[];
+  total_count: number;
+  has_more: boolean;
+  next_offset: number | null;
 }
 
 export interface CreateSnippetInput {
@@ -116,6 +136,7 @@ interface StoredSnippetRow {
   trashed: boolean;
   created_at: Date | string;
   record_created_at: Date | string;
+  total_count?: string | number;
 }
 
 function assertUuid(id: string, label = 'id'): void {
@@ -126,6 +147,10 @@ function assertUuid(id: string, label = 'id'): void {
 
 function normalizeToken(raw: string): string {
   return raw.normalize('NFKC').replace(STRIP_CTRL_AND_FORMAT_RE, '').trim().toLowerCase();
+}
+
+function escapeIlikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
 }
 
 export function validateSnippetSensitivity(raw: unknown): SnippetSensitivity {
@@ -255,6 +280,19 @@ function validateOrderIndex(raw: unknown): number {
   return raw;
 }
 
+function validateIdempotencyKey(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new SnippetValidationError('Idempotency-Key must be a string');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_IDEMPOTENCY_KEY_LEN) {
+    throw new SnippetValidationError(`Idempotency-Key must not exceed ${MAX_IDEMPOTENCY_KEY_LEN} characters`);
+  }
+  return trimmed;
+}
+
 function toIsoString(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : String(value);
 }
@@ -263,9 +301,8 @@ function rowToSnippet(row: StoredSnippetRow): SnippetRecord {
   const f = row.fields ?? {};
   const title = typeof f.title === 'string' && f.title.trim() ? f.title.trim() : 'Untitled snippet';
   const body = typeof row.body === 'string' ? row.body : '';
-  const storedLines = Array.isArray(f.lines) && f.lines.every((l) => typeof l === 'string')
-    ? (f.lines as string[])
-    : body.replace(/\r\n/g, '\n').split('\n');
+  // Always derive lines from canonical body so whole-card and per-line views never diverge.
+  const lines = body.replace(/\r\n/g, '\n').split('\n');
   const workspace = typeof f.workspace === 'string' && f.workspace.trim()
     ? f.workspace.trim()
     : (Array.isArray(f.workspaces) && typeof f.workspaces[0] === 'string' && f.workspaces[0].trim()
@@ -275,10 +312,8 @@ function rowToSnippet(row: StoredSnippetRow): SnippetRecord {
   const orderIndex = typeof rawOrder === 'number' && Number.isFinite(rawOrder)
     ? Math.max(0, Math.trunc(rawOrder))
     : 0;
-  const rawSens = typeof f.snippet_sensitivity === 'string'
-    ? f.snippet_sensitivity
-    : (row.sensitivity === 'sensitive' ? 'sensitive' : 'ordinary');
-  const sensitivity: SnippetSensitivity = rawSens === 'sensitive' ? 'sensitive' : 'ordinary';
+  // Canonical `record_versions.sensitivity` column is authoritative.
+  const sensitivity: SnippetSensitivity = row.sensitivity === 'sensitive' ? 'sensitive' : 'ordinary';
   const mediaRef = typeof f.media_ref === 'string' && f.media_ref.trim() ? f.media_ref.trim() : null;
   const tags = Array.isArray(f.tags)
     ? f.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).map((t) => t.trim())
@@ -289,7 +324,7 @@ function rowToSnippet(row: StoredSnippetRow): SnippetRecord {
     version_id: row.version_id,
     title,
     body,
-    lines: storedLines,
+    lines,
     workspace,
     order_index: orderIndex,
     sensitivity,
@@ -345,17 +380,24 @@ export class SnippetService {
     this.actor = opts.actor ?? { id: opts.tenantId, kind: 'owner' };
   }
 
-  async list(opts: ListSnippetsOptions = {}): Promise<SnippetRecord[]> {
+  async listPage(opts: ListSnippetsOptions = {}): Promise<ListSnippetsPage> {
     const workspaceFilter = typeof opts.workspace === 'string' && opts.workspace.trim()
       ? opts.workspace.trim().toLowerCase()
       : null;
     const queryFilter = typeof opts.q === 'string' && opts.q.trim()
-      ? opts.q.trim().toLowerCase()
+      ? opts.q.trim()
       : null;
+    const ilikePattern = queryFilter ? `%${escapeIlikePattern(queryFilter)}%` : null;
+
     const requestedLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit)
       ? Math.trunc(opts.limit)
       : 200;
     const boundedLimit = Math.max(1, Math.min(requestedLimit, 500));
+
+    const requestedOffset = typeof opts.offset === 'number' && Number.isFinite(opts.offset)
+      ? Math.trunc(opts.offset)
+      : 0;
+    const boundedOffset = Math.max(0, requestedOffset);
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const rows = await tx<StoredSnippetRow[]>`
@@ -366,7 +408,8 @@ export class SnippetService {
                v.sensitivity,
                v.trashed,
                v.created_at,
-               r.created_at AS record_created_at
+               r.created_at AS record_created_at,
+               COUNT(*) OVER() AS total_count
           FROM records r
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.kind = ${SNIPPET_KIND}
@@ -374,35 +417,48 @@ export class SnippetService {
            AND v.sensitivity NOT IN ('phi', 'vault')
            AND v.fields_enc IS NULL
            AND v.body_enc IS NULL
-         ORDER BY COALESCE((v.fields->>'order_index')::int, 0) ASC,
+           AND (
+             ${workspaceFilter}::text IS NULL
+             OR LOWER(COALESCE(
+               NULLIF(BTRIM(v.fields->>'workspace'), ''),
+               NULLIF(BTRIM(v.fields->'workspaces'->>0), ''),
+               ''
+             )) = ${workspaceFilter}
+           )
+           AND (
+             ${ilikePattern}::text IS NULL
+             OR COALESCE(v.fields->>'title', '') ILIKE ${ilikePattern} ESCAPE '\'
+             OR COALESCE(v.body, '') ILIKE ${ilikePattern} ESCAPE '\'
+             OR COALESCE(v.fields->>'workspace', '') ILIKE ${ilikePattern} ESCAPE '\'
+             OR COALESCE(v.fields->>'media_ref', '') ILIKE ${ilikePattern} ESCAPE '\'
+             OR COALESCE(v.fields->>'tags', '') ILIKE ${ilikePattern} ESCAPE '\'
+           )
+         ORDER BY CASE
+                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                    THEN (v.fields->>'order_index')::int
+                    ELSE 0
+                  END ASC,
                   r.created_at ASC,
                   r.id ASC
-         LIMIT 500
+         LIMIT ${boundedLimit}
+        OFFSET ${boundedOffset}
       `;
 
-      let items = rows.map(rowToSnippet);
-
-      if (workspaceFilter) {
-        items = items.filter((item) => item.workspace?.toLowerCase() === workspaceFilter);
-      }
-
-      if (queryFilter) {
-        items = items.filter((item) => {
-          const haystack = [
-            item.title,
-            item.body,
-            item.workspace ?? '',
-            item.media_ref ?? '',
-            ...item.tags,
-          ]
-            .join(' ')
-            .toLowerCase();
-          return haystack.includes(queryFilter);
-        });
-      }
-
-      return items.slice(0, boundedLimit);
+      const snippets = rows.map(rowToSnippet);
+      const totalCount = rows.length > 0 ? Number(rows[0]!.total_count ?? rows.length) : 0;
+      const hasMore = boundedOffset + snippets.length < totalCount;
+      return {
+        snippets,
+        total_count: totalCount,
+        has_more: hasMore,
+        next_offset: hasMore ? boundedOffset + snippets.length : null,
+      };
     });
+  }
+
+  async list(opts: ListSnippetsOptions = {}): Promise<SnippetRecord[]> {
+    const page = await this.listPage(opts);
+    return page.snippets;
   }
 
   async create(input: CreateSnippetInput): Promise<{ snippet: SnippetRecord; created: boolean }> {
@@ -413,9 +469,7 @@ export class SnippetService {
     const mediaRef = validateMediaRef(input.media_ref);
     const tags = validateTags(input.tags);
     const explicitOrder = input.order_index !== undefined ? validateOrderIndex(input.order_index) : null;
-    const idempotencyKey = typeof input.idempotency_key === 'string' && input.idempotency_key.trim()
-      ? input.idempotency_key.trim().slice(0, 128)
-      : null;
+    const idempotencyKey = validateIdempotencyKey(input.idempotency_key);
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
       if (idempotencyKey) {
@@ -432,25 +486,42 @@ export class SnippetService {
             FROM records r
             JOIN record_versions v ON v.id = r.current_version_id
            WHERE r.kind = ${SNIPPET_KIND}
-             AND v.trashed = false
+             AND v.sensitivity NOT IN ('phi', 'vault')
+             AND v.fields_enc IS NULL
+             AND v.body_enc IS NULL
              AND v.fields->>'idempotency_key' = ${idempotencyKey}
            LIMIT 1
         `;
         if (existing) {
+          if (existing.trashed) {
+            throw new SnippetConflictError('A snippet created with this Idempotency-Key was already deleted');
+          }
           return { snippet: rowToSnippet(existing), created: false };
         }
       }
+
+      // Serialize order_index assignment against concurrent creates and reorders (lock 72531).
+      await tx`SELECT pg_advisory_xact_lock(72531, hashtext(${this.tenantId}))`;
 
       let orderIndex: number;
       if (explicitOrder !== null) {
         orderIndex = explicitOrder;
       } else {
         const [maxRow] = await tx<{ max_order: number | null }[]>`
-          SELECT MAX(COALESCE((v.fields->>'order_index')::int, 0)) AS max_order
+          SELECT MAX(
+                   CASE
+                     WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                     THEN (v.fields->>'order_index')::int
+                     ELSE 0
+                   END
+                 ) AS max_order
             FROM records r
             JOIN record_versions v ON v.id = r.current_version_id
            WHERE r.kind = ${SNIPPET_KIND}
              AND v.trashed = false
+             AND v.sensitivity NOT IN ('phi', 'vault')
+             AND v.fields_enc IS NULL
+             AND v.body_enc IS NULL
         `;
         orderIndex = maxRow?.max_order !== null && maxRow?.max_order !== undefined
           ? maxRow.max_order + 1
@@ -542,6 +613,9 @@ export class SnippetService {
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.id = ${id}
            AND r.kind = ${SNIPPET_KIND}
+           AND v.sensitivity NOT IN ('phi', 'vault')
+           AND v.fields_enc IS NULL
+           AND v.body_enc IS NULL
            FOR NO KEY UPDATE OF r
       `;
       if (!existingRow || existingRow.trashed) {
@@ -618,6 +692,9 @@ export class SnippetService {
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.id = ${id}
            AND r.kind = ${SNIPPET_KIND}
+           AND v.sensitivity NOT IN ('phi', 'vault')
+           AND v.fields_enc IS NULL
+           AND v.body_enc IS NULL
            FOR NO KEY UPDATE OF r
       `;
       if (!existingRow || existingRow.trashed) {
@@ -625,6 +702,10 @@ export class SnippetService {
       }
 
       const current = rowToSnippet(existingRow);
+      const preservedIdempotencyKey = typeof existingRow.fields?.idempotency_key === 'string'
+        ? existingRow.fields.idempotency_key
+        : null;
+
       const content = buildSnippetContent({
         title: current.title,
         body: current.body,
@@ -634,6 +715,7 @@ export class SnippetService {
         sensitivity: current.sensitivity,
         mediaRef: current.media_ref,
         tags: current.tags,
+        idempotencyKey: preservedIdempotencyKey,
         trashed: true,
       });
 
@@ -691,7 +773,14 @@ export class SnippetService {
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.kind = ${SNIPPET_KIND}
            AND v.trashed = false
-         ORDER BY COALESCE((v.fields->>'order_index')::int, 0) ASC,
+           AND v.sensitivity NOT IN ('phi', 'vault')
+           AND v.fields_enc IS NULL
+           AND v.body_enc IS NULL
+         ORDER BY CASE
+                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                    THEN (v.fields->>'order_index')::int
+                    ELSE 0
+                  END ASC,
                   r.created_at ASC,
                   r.id ASC
            FOR NO KEY UPDATE OF r
@@ -770,7 +859,14 @@ export class SnippetService {
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.kind = ${SNIPPET_KIND}
            AND v.trashed = false
-         ORDER BY COALESCE((v.fields->>'order_index')::int, 0) ASC,
+           AND v.sensitivity NOT IN ('phi', 'vault')
+           AND v.fields_enc IS NULL
+           AND v.body_enc IS NULL
+         ORDER BY CASE
+                    WHEN (v.fields->>'order_index') ~ '^-?[0-9]+$'
+                    THEN (v.fields->>'order_index')::int
+                    ELSE 0
+                  END ASC,
                   r.created_at ASC,
                   r.id ASC
       `;

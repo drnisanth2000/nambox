@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../app.js';
 import { AuthService } from '../auth/index.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY, ensureRegistryFacets } from '../db/bootstrap.js';
+import { changeRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import {
@@ -437,6 +438,129 @@ describe('V2-28a Server: Multi-Line Snippets (unit + Postgres 17 integration)', 
         }),
       });
       expect(safeHttpsRes.status).toBe(201);
+    });
+
+    it('rejects oversized Idempotency-Key (422), preserves deleted idempotency identity (409), handles pagination, safe order_index, canonical sensitivity/body, and excludes protected snippets', async () => {
+      const app = createApp({ snippets: snippetsA, tenantId: tenantA });
+
+      // 1. Oversized Idempotency-Key (>128 chars) rejected with 422
+      const longKeyRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': 'k'.repeat(129) },
+        body: JSON.stringify({ title: 'Long Key Test', body: 'Line 1' }),
+      });
+      expect(longKeyRes.status).toBe(422);
+
+      // 2. Preserve idempotency identity after soft-deletion (retry returns 409, no duplicate created)
+      const createDelKey = 'snip-idem-deleted-check-1';
+      const createDelRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': createDelKey },
+        body: JSON.stringify({ title: 'To Be Deleted', body: 'Temp line' }),
+      });
+      expect(createDelRes.status).toBe(201);
+      const createdDel = (await createDelRes.json()) as { snippet: SnippetRecord };
+
+      const delRes = await app.request(`/api/v1/snippets/${createdDel.snippet.id}`, {
+        method: 'DELETE',
+        headers: JSON_HEADERS,
+      });
+      expect(delRes.status).toBe(200);
+
+      const retryAfterDelRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': createDelKey },
+        body: JSON.stringify({ title: 'To Be Deleted', body: 'Temp line' }),
+      });
+      expect(retryAfterDelRes.status).toBe(409);
+
+      // 3. Pagination with limit & offset before SQL cutoff
+      const page1Res = await app.request('/api/v1/snippets?limit=1&offset=0');
+      expect(page1Res.status).toBe(200);
+      const page1 = (await page1Res.json()) as {
+        snippets: SnippetRecord[];
+        total_count: number;
+        has_more: boolean;
+        next_offset: number | null;
+      };
+      expect(page1.snippets.length).toBe(1);
+      expect(page1.total_count).toBeGreaterThanOrEqual(2);
+      expect(page1.has_more).toBe(true);
+      expect(page1.next_offset).toBe(1);
+
+      // 4. Concurrent creates assign distinct order_index values
+      const [cA, cB] = await Promise.all([
+        snippetsA.create({ title: 'Concurrent A', body: 'Line A' }),
+        snippetsA.create({ title: 'Concurrent B', body: 'Line B' }),
+      ]);
+      expect(cA.snippet.order_index).not.toBe(cB.snippet.order_index);
+
+      // 5. Simulate generic append-only edit writing non-integer order_index + stale fields.lines + canonical sensitivity override
+      await withTenant(sql, tenantA, async (tx) => {
+        await changeRecord(tx, tenantA, {
+          recordId: cA.snippet.id,
+          baseVersionId: cA.snippet.version_id,
+          content: {
+            fields: {
+              title: cA.snippet.title,
+              order_index: 1.5,
+              lines: ['Stale Old Line'],
+              sensitivity: 'sensitive',
+              snippet_sensitivity: 'ordinary',
+            },
+            body: 'Canonical Line 1\nCanonical Line 2',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: tenantA, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'record.edit',
+        });
+      });
+
+      const listAfterDrift = await snippetsA.list();
+      const drifted = listAfterDrift.find((s) => s.id === cA.snippet.id)!;
+      expect(drifted.lines).toEqual(['Canonical Line 1', 'Canonical Line 2']);
+      expect(drifted.sensitivity).toBe('sensitive');
+
+      // Title-only update preserves canonical sensitivity = 'sensitive'
+      const updatedDrifted = await snippetsA.update(cA.snippet.id, { title: 'Concurrent A Updated' });
+      expect(updatedDrifted.sensitivity).toBe('sensitive');
+
+      // 6. Protected (phi/vault) snippet is excluded from list, update, delete, and reorder
+      await withTenant(sql, tenantA, async (tx) => {
+        await changeRecord(tx, tenantA, {
+          recordId: cB.snippet.id,
+          baseVersionId: cB.snippet.version_id,
+          content: {
+            fields: {
+              title: cB.snippet.title,
+              sensitivity: 'phi',
+            },
+            body: cB.snippet.body,
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: tenantA, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'patient.classify',
+        });
+      });
+      const listExcludingPhi = await snippetsA.list();
+      expect(listExcludingPhi.some((s) => s.id === cB.snippet.id)).toBe(false);
+
+      const phiPatch = await app.request(`/api/v1/snippets/${cB.snippet.id}`, {
+        method: 'PATCH',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ title: 'Should Fail' }),
+      });
+      expect(phiPatch.status).toBe(404);
+
+      const phiDelete = await app.request(`/api/v1/snippets/${cB.snippet.id}`, {
+        method: 'DELETE',
+        headers: JSON_HEADERS,
+      });
+      expect(phiDelete.status).toBe(404);
     });
   });
 });

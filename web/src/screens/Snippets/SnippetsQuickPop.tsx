@@ -3,7 +3,7 @@
 // deterministic wipe on logout/401/CF re-auth, focus restoration, and Tab focus trapping.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { CF_REAUTH_EVENT } from '../../api/http/transport'
-import { listSnippets, type SnippetItem } from '../../api/snippets'
+import { listAllSnippets, type SnippetItem } from '../../api/snippets'
 import { Icon } from '../../app/icons'
 import { navigate } from '../../app/router'
 import { useSnippetClipboard } from './useSnippetClipboard'
@@ -69,7 +69,7 @@ export function SnippetsQuickPop({
     let cancelled = false
     setLoading(true)
     setError(null)
-    listSnippets({}, { ...(fetchImpl ? { fetchImpl } : {}) })
+    listAllSnippets({}, { ...(fetchImpl ? { fetchImpl } : {}) })
       .then((res) => {
         if (!cancelled) setItems(res.snippets)
       })

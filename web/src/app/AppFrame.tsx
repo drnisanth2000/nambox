@@ -1045,7 +1045,6 @@ function AuthenticatedShell({
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault()
         setPaletteOpen(false)
-        setNewDialogOpen(false)
         setSnippetsQuickPopOpen((open) => !open)
       } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
@@ -1362,7 +1361,14 @@ function AuthenticatedShell({
 
       <SnippetsQuickPop
         open={snippetsQuickPopOpen}
-        activeWorkspace={matchWorkspaceRoute(route, search)}
+        activeWorkspace={(() => {
+          const activeWs = matchWorkspaceRoute(route, search)
+          if (!activeWs) return null
+          const activeWsOpt = workspaces.find(
+            (w) => w.key.toLowerCase() === activeWs.toLowerCase() || w.label.toLowerCase() === activeWs.toLowerCase(),
+          )
+          return activeWsOpt?.label ?? activeWs
+        })()}
         {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         onClose={closeSnippetsQuickPop}
       />

@@ -22,6 +22,8 @@ export interface SnippetItem {
 export interface SnippetsListResponse {
   snippets: SnippetItem[]
   total_count: number
+  has_more?: boolean
+  next_offset?: number | null
 }
 
 export interface CreateSnippetInput {
@@ -89,13 +91,16 @@ async function parseSnippetResponse<T>(res: Response): Promise<T> {
 }
 
 export async function listSnippets(
-  params: { workspace?: string; q?: string; limit?: number } = {},
+  params: { workspace?: string; q?: string; limit?: number; offset?: number } = {},
   opts: SnippetRequestOptions = {},
 ): Promise<SnippetsListResponse> {
   const qs = new URLSearchParams()
   if (params.workspace && params.workspace.trim()) qs.set('workspace', params.workspace.trim())
   if (params.q && params.q.trim()) qs.set('q', params.q.trim())
   if (typeof params.limit === 'number' && Number.isFinite(params.limit)) qs.set('limit', String(params.limit))
+  if (typeof params.offset === 'number' && Number.isFinite(params.offset) && params.offset > 0) {
+    qs.set('offset', String(params.offset))
+  }
   const suffix = qs.toString() ? `?${qs.toString()}` : ''
   const res = await namboxFetch(
     resolveUrl(`/api/v1/snippets${suffix}`, opts.baseUrl),
@@ -103,6 +108,46 @@ export async function listSnippets(
     { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) },
   )
   return parseSnippetResponse<SnippetsListResponse>(res)
+}
+
+/** Fetches the complete snippet collection across pages (`limit=500`, bounded at 20 pages) so >200 snippets are never silently dropped. */
+export async function listAllSnippets(
+  params: { workspace?: string; q?: string } = {},
+  opts: SnippetRequestOptions = {},
+): Promise<SnippetsListResponse> {
+  const PAGE_SIZE = 500
+  const MAX_PAGES = 20
+  const all: SnippetItem[] = []
+  const seenIds = new Set<string>()
+  let offset = 0
+  let totalCount = 0
+  let hasMore = false
+
+  for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx += 1) {
+    const page = await listSnippets({ ...params, limit: PAGE_SIZE, offset }, opts)
+    totalCount = page.total_count
+    for (const item of page.snippets) {
+      if (!seenIds.has(item.id)) {
+        seenIds.add(item.id)
+        all.push(item)
+      }
+    }
+    if (!page.has_more || page.snippets.length === 0) {
+      hasMore = false
+      break
+    }
+    hasMore = true
+    offset = typeof page.next_offset === 'number' && page.next_offset > offset
+      ? page.next_offset
+      : offset + page.snippets.length
+  }
+
+  return {
+    snippets: all,
+    total_count: Math.max(totalCount, all.length),
+    has_more: hasMore,
+    next_offset: hasMore ? offset : null,
+  }
 }
 
 export async function createSnippet(

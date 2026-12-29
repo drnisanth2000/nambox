@@ -11,7 +11,7 @@ import {
   type EmailRetentionChoice,
   type VerifiedSendAsIdentity,
 } from '../../api/workflows'
-import { listSnippets, type SnippetItem } from '../../api/snippets'
+import { listAllSnippets, type SnippetItem } from '../../api/snippets'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import './NewModal.css'
@@ -67,6 +67,7 @@ export function EmailTab({
   const [loadingSnippets, setLoadingSnippets] = useState<boolean>(false)
   const [snippetLoadError, setSnippetLoadError] = useState<string | null>(null)
   const snippetsFetchedRef = useRef<boolean>(false)
+  const bodyRef = useRef<HTMLTextAreaElement | null>(null)
 
   const retryLoadSendAs = useCallback(() => {
     setLoadError(null)
@@ -359,7 +360,7 @@ export function EmailTab({
                 snippetsFetchedRef.current = true
                 setLoadingSnippets(true)
                 setSnippetLoadError(null)
-                listSnippets()
+                listAllSnippets()
                   .then((res) => {
                     setLoadedSnippets(res.snippets)
                   })
@@ -384,7 +385,7 @@ export function EmailTab({
             style={{
               border: '1px solid var(--hairline, #DCE5F2)',
               borderRadius: '10px',
-              background: '#F8FAFD',
+              background: 'var(--ground, #EEF3FA)',
               padding: '8px',
               display: 'flex',
               flexDirection: 'column',
@@ -396,7 +397,7 @@ export function EmailTab({
             {loadingSnippets ? (
               <span style={{ fontSize: '12px', color: 'var(--text-3, #7488A0)' }}>Loading snippets…</span>
             ) : snippetLoadError ? (
-              <span style={{ fontSize: '12px', color: '#B91C1C' }}>{snippetLoadError}</span>
+              <span style={{ fontSize: '12px', color: 'var(--danger, #DC2626)' }}>{snippetLoadError}</span>
             ) : (() => {
               const allSnippets = providedSnippets ?? loadedSnippets
               const wsLower = workspace.trim().toLowerCase()
@@ -421,13 +422,14 @@ export function EmailTab({
                   onClick={() => {
                     setBody((prev) => (prev.trim() ? `${prev.replace(/\s+$/, '')}\n\n${snip.body}` : snip.body))
                     setSnippetMenuOpen(false)
+                    bodyRef.current?.focus()
                   }}
                   style={{
                     textAlign: 'left',
                     padding: '6px 8px',
                     borderRadius: '8px',
-                    border: '1px solid #DCE5F2',
-                    background: '#FFFFFF',
+                    border: '1px solid var(--hairline, #DCE5F2)',
+                    background: 'var(--window, #FFFFFF)',
                     cursor: 'pointer',
                     display: 'flex',
                     flexDirection: 'column',
@@ -456,6 +458,7 @@ export function EmailTab({
         )}
 
         <textarea
+          ref={bodyRef}
           id="nb-email-body"
           placeholder="Write your email…"
           value={body}

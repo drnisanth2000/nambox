@@ -10,6 +10,7 @@ import { AppFrame } from '../../app/AppFrame'
 import { EmailTab } from '../../components/NewModal/EmailTab'
 import { Snippets } from './Snippets'
 import { SnippetsQuickPop } from './SnippetsQuickPop'
+import { _resetSharedSnippetClipboardForTests } from './useSnippetClipboard'
 
 const SAMPLE_SNIPPETS: SnippetItem[] = [
   {
@@ -53,6 +54,7 @@ describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert'
   let clipboardWriteMock: ReturnType<typeof vi.fn>
 
   beforeEach(() => {
+    _resetSharedSnippetClipboardForTests()
     window.localStorage.clear()
     clipboardWriteMock = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {
@@ -422,11 +424,13 @@ describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert'
       expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
 
       const dialog = screen.getByTestId('snippets-quickpop')
+      const closeBtn = screen.getByRole('button', { name: 'Close snippets quick-pop' })
       const manageBtn = screen.getByTestId('snippets-quickpop-manage')
       manageBtn.focus()
-      fireEvent.keyDown(dialog, { key: 'Tab' })
+      const notCanceled = fireEvent.keyDown(dialog, { key: 'Tab' })
+      expect(notCanceled).toBe(false)
       // Wrapped around to first focusable inside dialog (Close button)
-      expect(dialog.contains(document.activeElement)).toBe(true)
+      expect(document.activeElement).toBe(closeBtn)
 
       rerender(
         <SnippetsQuickPop
@@ -480,5 +484,133 @@ describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert'
     expect(seenKeys.length).toBe(2)
     expect(seenKeys[0]).toBeTruthy()
     expect(seenKeys[1]).toBe(seenKeys[0])
+  })
+
+  it('syncs workspace filter on initialWorkspace prop change, omits clinical/vault workspaces from form, and ignores post-wipe create completion', async () => {
+    let resolveCreate!: (res: Response) => void
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        return makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 })
+      }
+      if (method === 'POST' && String(input).endsWith('/api/v1/snippets')) {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve
+        })
+      }
+      return makeJsonResponse({}, 404)
+    })
+
+    const { rerender } = render(
+      <Snippets
+        workspaces={[
+          { key: 'company', label: 'Company' },
+          { key: 'personal', label: 'Personal' },
+          { key: 'clinic', label: 'Clinic' },
+        ]}
+        initialWorkspace="Company"
+        fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+      />,
+    )
+
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+    expect(screen.queryByText('Synthetic Bank Transfer')).toBeNull()
+
+    // Route query param change updates workspaceFilter while mounted
+    rerender(
+      <Snippets
+        workspaces={[
+          { key: 'company', label: 'Company' },
+          { key: 'personal', label: 'Personal' },
+          { key: 'clinic', label: 'Clinic' },
+        ]}
+        initialWorkspace="Personal"
+        fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+      />,
+    )
+    expect(screen.getByText('Synthetic Bank Transfer')).toBeTruthy()
+    expect(screen.queryByText('Synthetic Office Address')).toBeNull()
+
+    // Clinic workspace is excluded from snippet workspace choices
+    const wsSelect = screen.getByTestId('snippets-workspace-filter') as HTMLSelectElement
+    const optionValues = Array.from(wsSelect.options).map((o) => o.value)
+    expect(optionValues).toContain('Company')
+    expect(optionValues).toContain('Personal')
+    expect(optionValues).not.toContain('Clinic')
+
+    // Start create, then fire CF_REAUTH_EVENT before create resolves -> stale completion must NOT restore items
+    fireEvent.click(screen.getByTestId('snippets-new-btn'))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Delayed Create' } })
+    fireEvent.change(screen.getByLabelText(/Lines/), { target: { value: 'Line 1' } })
+    fireEvent.click(screen.getByTestId('snippets-save-btn'))
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+    })
+
+    await act(async () => {
+      resolveCreate(makeJsonResponse({ snippet: SAMPLE_SNIPPETS[0]! }, 201))
+      await Promise.resolve()
+    })
+    expect(screen.queryByText('Synthetic Office Address')).toBeNull()
+  })
+
+  it('preserves sensitive clipboard on unmount when auto-clear is off, and keeps sensitive ownership when clear fails', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+    const { unmount } = render(
+      <Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />,
+    )
+    expect(await screen.findByText('Synthetic Bank Transfer')).toBeTruthy()
+
+    // Disable auto-clear, copy sensitive line, then unmount -> should NOT wipe clipboard
+    fireEvent.click(screen.getByTestId('snippets-autoclear-toggle'))
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[1]!.id}-1`))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('IFSC: DEMO0001234')
+    })
+    clipboardWriteMock.mockClear()
+    unmount()
+    expect(clipboardWriteMock).not.toHaveBeenCalledWith('')
+
+    // On auth logout, sensitive clipboard IS wiped; if clear fails once, ownership is retained for retry
+    clipboardWriteMock.mockRejectedValueOnce(new Error('denied'))
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('')
+    })
+
+    clipboardWriteMock.mockClear()
+    clipboardWriteMock.mockResolvedValueOnce(undefined)
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('')
+    })
+  })
+
+  it('moves focus to Message textarea after inserting a snippet in EmailTab', async () => {
+    render(
+      <EmailTab
+        workspaces={['Company']}
+        initialWorkspace="Company"
+        sendAsIdentities={[
+          {
+            workspace: 'Company',
+            address: 'desk@synthetic-company.test',
+            display_name: 'Synthetic Desk',
+            verified: true,
+          },
+        ]}
+        snippets={SAMPLE_SNIPPETS}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('email-insert-snippet-btn'))
+    fireEvent.click(screen.getByTestId(`email-snippet-option-${SAMPLE_SNIPPETS[0]!.id}`))
+    const bodyEl = screen.getByLabelText('Message') as HTMLTextAreaElement
+    expect(document.activeElement).toBe(bodyEl)
   })
 })

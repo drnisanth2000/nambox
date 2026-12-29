@@ -7,7 +7,7 @@ import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import {
   createSnippet,
   deleteSnippet,
-  listSnippets,
+  listAllSnippets,
   reorderSnippets,
   updateSnippet,
   type SnippetItem,
@@ -18,6 +18,14 @@ import { Icon } from '../../app/icons'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import { useSnippetClipboard } from './useSnippetClipboard'
 import css from './Snippets.module.css'
+
+const FORBIDDEN_SNIPPET_WORKSPACE_RE =
+  /(?:^|[^a-z0-9])(patient|patients|clinical|clinic|medical|vault|phi)(?:$|[^a-z0-9])/i
+
+function isAllowedSnippetWorkspace(label: string): boolean {
+  const norm = label.normalize('NFKC').replace(/[\u0000-\u001f\u007f\p{Cf}]+/gu, '').trim().toLowerCase()
+  return Boolean(norm) && !FORBIDDEN_SNIPPET_WORKSPACE_RE.test(norm)
+}
 
 export interface SnippetsProps {
   workspaces?: readonly WorkspaceOption[]
@@ -67,19 +75,33 @@ export function Snippets({
   const searchRef = useRef<HTMLInputElement | null>(null)
   const mountedRef = useRef<boolean>(true)
   const loadGenRef = useRef<number>(0)
+  const authEpochRef = useRef<number>(0)
+  const mutationGenRef = useRef<number>(0)
+  const editorSessionRef = useRef<number>(0)
   const createIdemKeyRef = useRef<string | null>(null)
   const clipboard = useSnippetClipboard(true)
+
+  // Keep workspaceFilter synced when route query param (`initialWorkspace`) changes while mounted.
+  useEffect(() => {
+    setWorkspaceFilter(initialWorkspace ?? '')
+  }, [initialWorkspace])
 
   useEffect(() => {
     mountedRef.current = true
     const wipeState = () => {
+      authEpochRef.current += 1
       loadGenRef.current += 1
+      mutationGenRef.current += 1
+      editorSessionRef.current += 1
       createIdemKeyRef.current = null
       setItems([])
+      setLoading(false)
       setSearchQuery('')
       setError(null)
       setFormOpen(false)
       setEditingId(null)
+      setSaving(false)
+      setReordering(false)
       setFormError(null)
     }
     window.addEventListener('nambox:unauthorized', wipeState)
@@ -104,13 +126,13 @@ export function Snippets({
     const list: string[] = []
     for (const ws of workspaces) {
       const label = ws.label.trim()
-      if (label && !seen.has(label.toLowerCase())) {
+      if (label && isAllowedSnippetWorkspace(label) && !seen.has(label.toLowerCase())) {
         seen.add(label.toLowerCase())
         list.push(label)
       }
     }
     for (const item of items) {
-      if (item.workspace && !seen.has(item.workspace.toLowerCase())) {
+      if (item.workspace && isAllowedSnippetWorkspace(item.workspace) && !seen.has(item.workspace.toLowerCase())) {
         seen.add(item.workspace.toLowerCase())
         list.push(item.workspace)
       }
@@ -120,17 +142,18 @@ export function Snippets({
 
   const loadSnippets = useCallback(async () => {
     const gen = ++loadGenRef.current
+    const epoch = authEpochRef.current
     setLoading(true)
     setError(null)
     try {
-      const res = await listSnippets({}, { ...(fetchImpl ? { fetchImpl } : {}) })
-      if (!mountedRef.current || gen !== loadGenRef.current) return
+      const res = await listAllSnippets({}, { ...(fetchImpl ? { fetchImpl } : {}) })
+      if (!mountedRef.current || epoch !== authEpochRef.current || gen !== loadGenRef.current) return
       setItems(res.snippets)
     } catch (err) {
-      if (!mountedRef.current || gen !== loadGenRef.current) return
+      if (!mountedRef.current || epoch !== authEpochRef.current || gen !== loadGenRef.current) return
       setError(err instanceof Error ? err.message : 'Could not load snippets.')
     } finally {
-      if (mountedRef.current && gen === loadGenRef.current) {
+      if (mountedRef.current && epoch === authEpochRef.current && gen === loadGenRef.current) {
         setLoading(false)
       }
     }
@@ -140,13 +163,19 @@ export function Snippets({
     void loadSnippets()
   }, [loadSnippets, refreshTick])
 
-  // `/` keyboard shortcut focuses the search box when not typing in an input/textarea
+  // `/` keyboard shortcut focuses the search box when not typing in an input/textarea or inside a modal
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
       const target = e.target as HTMLElement | null
       const tag = target?.tagName?.toLowerCase()
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return
+      }
+      if (
+        (typeof target?.closest === 'function' && target.closest('[role="dialog"], [aria-modal="true"]'))
+        || document.querySelector('[role="dialog"][aria-modal="true"]')
+      ) {
         return
       }
       e.preventDefault()
@@ -180,19 +209,22 @@ export function Snippets({
   }, [items, workspaceFilter, searchQuery])
 
   const openCreateForm = () => {
+    editorSessionRef.current += 1
     createIdemKeyRef.current = null
     setEditingId(null)
     setTitle('')
     setBody('')
-    setFormWorkspace(workspaceFilter)
+    setFormWorkspace(isAllowedSnippetWorkspace(workspaceFilter) ? workspaceFilter : '')
     setSensitivity('ordinary')
     setMediaRef('')
     setTagsInput('')
     setFormError(null)
+    setSaving(false)
     setFormOpen(true)
   }
 
   const openEditForm = (snippet: SnippetItem) => {
+    editorSessionRef.current += 1
     createIdemKeyRef.current = null
     setEditingId(snippet.id)
     setTitle(snippet.title)
@@ -202,13 +234,16 @@ export function Snippets({
     setMediaRef(snippet.media_ref ?? '')
     setTagsInput(snippet.tags.join(', '))
     setFormError(null)
+    setSaving(false)
     setFormOpen(true)
   }
 
   const closeForm = () => {
+    editorSessionRef.current += 1
     createIdemKeyRef.current = null
     setFormOpen(false)
     setEditingId(null)
+    setSaving(false)
     setFormError(null)
   }
 
@@ -230,11 +265,15 @@ export function Snippets({
       .map((t) => t.trim())
       .filter(Boolean)
 
+    const epoch = authEpochRef.current
+    const editorSession = editorSessionRef.current
+    const targetEditId = editingId
+
     setSaving(true)
     try {
-      if (editingId) {
+      if (targetEditId) {
         const updated = await updateSnippet(
-          editingId,
+          targetEditId,
           {
             title: cleanTitle,
             body: normalizedLines.join('\n'),
@@ -245,8 +284,10 @@ export function Snippets({
           },
           { ...(fetchImpl ? { fetchImpl } : {}) },
         )
-        if (!mountedRef.current) return
+        if (!mountedRef.current || epoch !== authEpochRef.current) return
         loadGenRef.current += 1
+        mutationGenRef.current += 1
+        setLoading(false)
         setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
       } else {
         const idempotencyKey = createIdemKeyRef.current ?? makeSnippetIdempotencyKey()
@@ -265,33 +306,44 @@ export function Snippets({
             idempotencyKey,
           },
         )
-        if (!mountedRef.current) return
-        createIdemKeyRef.current = null
+        if (!mountedRef.current || epoch !== authEpochRef.current) return
+        if (editorSession === editorSessionRef.current) {
+          createIdemKeyRef.current = null
+        }
         loadGenRef.current += 1
+        mutationGenRef.current += 1
+        setLoading(false)
         setItems((prev) => (prev.some((it) => it.id === created.id) ? prev : [...prev, created]))
       }
       onMutated?.()
-      closeForm()
+      if (editorSession === editorSessionRef.current) {
+        closeForm()
+      }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && epoch === authEpochRef.current && editorSession === editorSessionRef.current) {
         setFormError(err instanceof Error ? err.message : 'Could not save snippet.')
       }
     } finally {
-      if (mountedRef.current) setSaving(false)
+      if (mountedRef.current && epoch === authEpochRef.current && editorSession === editorSessionRef.current) {
+        setSaving(false)
+      }
     }
   }
 
   const handleDelete = async (snippet: SnippetItem) => {
+    const epoch = authEpochRef.current
     setError(null)
     try {
       await deleteSnippet(snippet.id, { ...(fetchImpl ? { fetchImpl } : {}) })
-      if (!mountedRef.current) return
+      if (!mountedRef.current || epoch !== authEpochRef.current) return
       loadGenRef.current += 1
+      mutationGenRef.current += 1
+      setLoading(false)
       setItems((prev) => prev.filter((it) => it.id !== snippet.id))
       if (editingId === snippet.id) closeForm()
       onMutated?.()
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && epoch === authEpochRef.current) {
         setError(err instanceof Error ? err.message : 'Could not delete snippet.')
       }
     }
@@ -299,8 +351,12 @@ export function Snippets({
 
   const persistOrder = useCallback(
     async (nextFullOrder: SnippetItem[]) => {
+      if (reordering) return
       const previous = items
+      const epoch = authEpochRef.current
+      const myMutationGen = ++mutationGenRef.current
       loadGenRef.current += 1
+      setLoading(false)
       setItems(nextFullOrder.map((it, idx) => ({ ...it, order_index: idx })))
       setReordering(true)
       setError(null)
@@ -309,22 +365,31 @@ export function Snippets({
           nextFullOrder.map((it) => it.id),
           { ...(fetchImpl ? { fetchImpl } : {}) },
         )
-        if (!mountedRef.current) return
-        loadGenRef.current += 1
-        setItems(res.snippets)
+        if (!mountedRef.current || epoch !== authEpochRef.current) return
+        if (myMutationGen === mutationGenRef.current) {
+          loadGenRef.current += 1
+          setItems(res.snippets)
+        }
         onMutated?.()
       } catch (err) {
-        if (!mountedRef.current) return
-        setItems(previous)
+        if (!mountedRef.current || epoch !== authEpochRef.current) return
+        if (myMutationGen === mutationGenRef.current) {
+          setItems(previous)
+        } else {
+          void loadSnippets()
+        }
         setError(err instanceof Error ? err.message : 'Could not save snippet order.')
       } finally {
-        if (mountedRef.current) setReordering(false)
+        if (mountedRef.current && epoch === authEpochRef.current && myMutationGen === mutationGenRef.current) {
+          setReordering(false)
+        }
       }
     },
-    [fetchImpl, items, onMutated],
+    [fetchImpl, items, loadSnippets, onMutated, reordering],
   )
 
   const handleMove = (id: string, direction: -1 | 1) => {
+    if (reordering) return
     const visibleIds = visibleItems.map((it) => it.id)
     const visIdx = visibleIds.indexOf(id)
     const targetVisIdx = visIdx + direction
@@ -340,12 +405,17 @@ export function Snippets({
   }
 
   const handleDragStart = (e: DragEvent<HTMLElement>, id: string) => {
+    if (reordering) {
+      e.preventDefault()
+      return
+    }
     setDraggingId(id)
     e.dataTransfer.effectAllowed = 'move'
     e.dataTransfer.setData('text/plain', id)
   }
 
   const handleDragOver = (e: DragEvent<HTMLElement>, id: string) => {
+    if (reordering) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'move'
     if (dragOverId !== id) setDragOverId(id)
@@ -353,6 +423,11 @@ export function Snippets({
 
   const handleDrop = (e: DragEvent<HTMLElement>, targetId: string) => {
     e.preventDefault()
+    if (reordering) {
+      setDraggingId(null)
+      setDragOverId(null)
+      return
+    }
     const sourceId = draggingId || e.dataTransfer.getData('text/plain')
     setDraggingId(null)
     setDragOverId(null)

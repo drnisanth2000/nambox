@@ -182,7 +182,7 @@ class PdfUnlockHandler(BaseHTTPRequestHandler):
             status, result = unlock_and_extract_in_memory(
                 pdf_base64=payload.get("pdf_base64", ""),
                 password=payload.get("password"),
-                return_unlocked_pdf=bool(payload.get("return_unlocked_pdf", False)),
+                return_unlocked_pdf=(payload.get("return_unlocked_pdf") is True),
                 fitz_module=self.fitz_module,
             )
             self._send_json(status, result)

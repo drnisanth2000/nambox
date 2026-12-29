@@ -15,9 +15,11 @@ import { type Json, uuidv7 } from '../../db/canonical.js';
 import {
   changeRecord,
   createRecord,
+  RecordConflict,
   type Actor,
 } from '../../db/records.js';
 import { withTenant } from '../../db/tenant.js';
+import { ParsedInvoiceSchema } from '../../finance/parserSlot.js';
 import { isStoredRecordPhiOrProtected } from '../../stories/storyService.js';
 import {
   DRIFT_CONSECUTIVE_TRIGGER,
@@ -151,6 +153,7 @@ export interface ImprintRecipeStore {
   saveRecipe(recipe: ImprintPdfRecipe, now: Date): Promise<StoredImprintRecipe>;
   updateRecipe(
     id: string,
+    expectedVersionId: string,
     patch: {
       status?: ImprintRecipeStatus;
       consecutive_overrides?: number;
@@ -161,7 +164,6 @@ export interface ImprintRecipeStore {
   ): Promise<StoredImprintRecipe>;
 }
 
-const OWNER_ACTOR: Actor = { kind: 'owner', id: null };
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function rowToStoredRecipe(row: {
@@ -203,6 +205,7 @@ function rowToStoredRecipe(row: {
  * `fields.subtype = 'imprint_pdf_recipe'`) under tenant RLS — zero new tables or migrations.
  */
 export function createPgImprintRecipeStore(sql: Sql, tenantId: string): ImprintRecipeStore {
+  const ownerActor: Actor = { kind: 'owner', id: tenantId };
   return {
     async listRecipes(): Promise<StoredImprintRecipe[]> {
       return withTenant(sql, tenantId, async (tx) => {
@@ -215,13 +218,13 @@ export function createPgImprintRecipeStore(sql: Sql, tenantId: string): ImprintR
             fields: Record<string, unknown>;
           }>
         >`
-          SELECT r.id, r.current_version_id AS version_id, r.created_at, r.updated_at, rv.fields
+          SELECT r.id, r.current_version_id AS version_id, r.created_at, rv.created_at AS updated_at, rv.fields
           FROM records r
           JOIN record_versions rv ON rv.id = r.current_version_id
           WHERE r.kind = ${PARSER_TEMPLATE_KIND}
-            AND r.archived = false
+            AND rv.trashed = false
             AND rv.fields->>'subtype' = ${IMPRINT_RECIPE_SUBTYPE}
-          ORDER BY r.updated_at DESC
+          ORDER BY rv.created_at DESC, r.id DESC
         `;
         return rows
           .map((row) => rowToStoredRecipe(row))
@@ -241,12 +244,12 @@ export function createPgImprintRecipeStore(sql: Sql, tenantId: string): ImprintR
             fields: Record<string, unknown>;
           }>
         >`
-          SELECT r.id, r.current_version_id AS version_id, r.created_at, r.updated_at, rv.fields
+          SELECT r.id, r.current_version_id AS version_id, r.created_at, rv.created_at AS updated_at, rv.fields
           FROM records r
           JOIN record_versions rv ON rv.id = r.current_version_id
           WHERE r.id = ${id}::uuid
             AND r.kind = ${PARSER_TEMPLATE_KIND}
-            AND r.archived = false
+            AND rv.trashed = false
             AND rv.fields->>'subtype' = ${IMPRINT_RECIPE_SUBTYPE}
           LIMIT 1
         `;
@@ -268,7 +271,7 @@ export function createPgImprintRecipeStore(sql: Sql, tenantId: string): ImprintR
       const created = await withTenant(sql, tenantId, (tx) =>
         createRecord(tx, tenantId, {
           kind: PARSER_TEMPLATE_KIND,
-          actor: OWNER_ACTOR,
+          actor: ownerActor,
           source: 'owner_edit',
           action: 'record.create',
           content: {
@@ -295,10 +298,13 @@ export function createPgImprintRecipeStore(sql: Sql, tenantId: string): ImprintR
       };
     },
 
-    async updateRecipe(id, patch, now): Promise<StoredImprintRecipe> {
+    async updateRecipe(id, expectedVersionId, patch, now): Promise<StoredImprintRecipe> {
       if (!UUID_RE.test(id)) throw new ImprintNotFoundError();
       const existing = await this.getRecipe(id);
       if (!existing) throw new ImprintNotFoundError();
+      if (existing.version_id !== expectedVersionId) {
+        throw new RecordConflict(existing.version_id);
+      }
 
       const nextStatus = patch.status ?? existing.status;
       const nextOverrides = patch.consecutive_overrides ?? existing.consecutive_overrides;
@@ -323,8 +329,8 @@ export function createPgImprintRecipeStore(sql: Sql, tenantId: string): ImprintR
       const changed = await withTenant(sql, tenantId, (tx) =>
         changeRecord(tx, tenantId, {
           recordId: existing.id,
-          baseVersionId: existing.version_id,
-          actor: OWNER_ACTOR,
+          baseVersionId: expectedVersionId,
+          actor: ownerActor,
           source: 'owner_edit',
           action: 'record.edit',
           content: {
@@ -382,9 +388,12 @@ export function createMemoryImprintRecipeStore(): ImprintRecipeStore {
       items.set(id, stored);
       return { ...stored, recipe: structuredClone(stored.recipe) };
     },
-    async updateRecipe(id, patch, now): Promise<StoredImprintRecipe> {
+    async updateRecipe(id, expectedVersionId, patch, now): Promise<StoredImprintRecipe> {
       const existing = items.get(id);
       if (!existing) throw new ImprintNotFoundError();
+      if (existing.version_id !== expectedVersionId) {
+        throw new RecordConflict(existing.version_id);
+      }
       const updated: StoredImprintRecipe = {
         ...existing,
         version_id: uuidv7(),
@@ -524,6 +533,15 @@ export class ImprintRecipeService {
     }
     const recipe = parsedRecipe.data;
 
+    const parsedTranscription = ParsedInvoiceSchema.safeParse(llmTranscription);
+    if (!parsedTranscription.success) {
+      const firstIssue = parsedTranscription.error.issues[0];
+      throw new ImprintValidationError(
+        `Invalid llm_transcription invoice payload: ${firstIssue?.message ?? 'schema validation failed'}`,
+      );
+    }
+    const validatedTranscription = parsedTranscription.data as ParsedInvoice;
+
     // Re-parse THAT exact PDF in pure TS using the candidate recipe.
     const pureTsResult = runImprintRecipe(recipe, input.pdf_pages_text);
     if (!pureTsResult.matched || !pureTsResult.invoice) {
@@ -536,7 +554,7 @@ export class ImprintRecipeService {
     }
 
     // Fail-closed Arithmetic Linker + exact field agreement check.
-    const linker = verifyImprintArithmeticAndAgreement(llmTranscription, pureTsResult.invoice);
+    const linker = verifyImprintArithmeticAndAgreement(validatedTranscription, pureTsResult.invoice);
     if (!linker.ok) {
       throw new ImprintLinkerError(linker.failures);
     }
@@ -610,6 +628,7 @@ export class ImprintRecipeService {
     const now = this.now();
     const updated = await this.store.updateRecipe(
       id,
+      existing.version_id,
       {
         consecutive_overrides: nextOverrides,
         last_override_reason: opts.reason?.trim().slice(0, 200) || 'owner_override',
@@ -631,6 +650,7 @@ export class ImprintRecipeService {
     const now = this.now();
     return this.store.updateRecipe(
       id,
+      existing.version_id,
       {
         status: 'demoted',
         last_override_reason: reason.trim().slice(0, 200) || 'owner_demoted',

@@ -59,7 +59,7 @@ export function verifyImprintArithmetic(invoice: ParsedInvoice): ImprintLinkerRe
   const checks: string[] = [];
   const failures: string[] = [];
 
-  if (!Array.isArray(invoice.line_items) || invoice.line_items.length === 0) {
+  if (!invoice || typeof invoice !== 'object' || !Array.isArray(invoice.line_items) || invoice.line_items.length === 0) {
     failures.push('line_items_empty');
     return { ok: false, checks, failures };
   }
@@ -200,7 +200,9 @@ export function verifyImprintArithmeticAndAgreement(
     checks.push('grand_total_agreement_ok');
   }
 
-  if (llmTranscription.line_items.length !== recipeParse.line_items.length) {
+  const llmCount = Array.isArray(llmTranscription?.line_items) ? llmTranscription.line_items.length : -1;
+  const recipeCount = Array.isArray(recipeParse?.line_items) ? recipeParse.line_items.length : -1;
+  if (llmCount < 0 || recipeCount < 0 || llmCount !== recipeCount) {
     failures.push('line_item_count_mismatch');
   } else {
     checks.push('line_item_count_agreement_ok');

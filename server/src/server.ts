@@ -53,7 +53,12 @@ import { SetupService } from './setup/SetupService.js';
 import { SettingsConfigService } from './setup/SettingsConfigService.js';
 import { TaxonomyService } from './setup/TaxonomyService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
-import { TemplateParserService } from './parser/index.js';
+import {
+  createPgImprintRecipeStore,
+  ImprintRecipeService,
+  TemplateParserService,
+} from './parser/index.js';
+import { createHttpServerPdfUnlocker } from './filing/index.js';
 import { StoryService } from './stories/index.js';
 import { ViewsService } from './views/index.js';
 import {
@@ -208,6 +213,11 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.calendar = { sql, tenantId };
       appOpts.stories = new StoryService({ sql, tenantId });
       appOpts.templateParser = new TemplateParserService({ sql, tenantId });
+      appOpts.imprintAndAccounting = {
+        imprint: new ImprintRecipeService({
+          store: createPgImprintRecipeStore(sql, tenantId),
+        }),
+      };
       appOpts.stagedAttachments = stagedAttachments;
       const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();
       let validatedDecisionModel: string | undefined;
@@ -264,12 +274,20 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const devicesForFiling = appOpts.devices;
       const gdriveClientId = env.NAMBOX_GDRIVE_CLIENT_ID?.trim() || undefined;
       const gdriveRedirectUri = env.NAMBOX_GDRIVE_REDIRECT_URI?.trim() || undefined;
+      const pdfUnlockUrl = env.PDF_UNLOCK_URL?.trim() || undefined;
       appOpts.filing = {
         secretStore: secrets,
         tenantId,
         macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
+        ...(pdfUnlockUrl
+          ? {
+              serverPdfUnlocker: createHttpServerPdfUnlocker({ baseUrl: pdfUnlockUrl }),
+              allowServerPdfUnlock: async () =>
+                (await settingsConfig.getPdfUnlockSettings()).allow_server_pdf_unlock,
+            }
+          : {}),
       };
       const setupForWorkflows = appOpts.setup as SetupService;
       appOpts.workflows = {

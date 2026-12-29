@@ -8,11 +8,11 @@ export const MAX_RECIPE_ANCHOR_LENGTH = 120;
 export const MAX_RECIPE_MUST_CONTAIN = 10;
 
 // Rejects classic catastrophic-backtracking constructs:
-// - nested quantifiers like `(a+)+`, `(a*)*`, `(a+)*`, `(a{1,5})+`, `(.+?)+`
+// - stacked quantifiers like `a++`, `a**`, `a{1,5}+`
 // - backreferences `\1`..`\9`
 // - lookbehind `(?<=` / `(?<!`
-const NESTED_QUANTIFIER_RE = /\([^()]*[+*?\}][^()]*\)[+*{]/;
-const REPEATED_QUANTIFIER_RE = /[+*]{2,}|\{\d+,\d*\}[+*]/;
+// - any group containing a quantifier or alternation (`|`) when that group or an enclosing group is quantified
+const REPEATED_QUANTIFIER_RE = /[+*]{2,}|\{\d+(?:,\d*)?\}[+*]/;
 const BACKREFERENCE_RE = /\\[1-9]/;
 const LOOKBEHIND_RE = /\(\?<[=!]/;
 
@@ -22,6 +22,83 @@ export class ImprintRegexUnsafeError extends Error {
     super(message);
     this.name = 'ImprintRegexUnsafeError';
   }
+}
+
+/**
+ * Linear O(n) paren-stack scanner rejecting any group that contains a quantifier
+ * (`+`, `*`, `{...}`) or alternation (`|`) when that group (or any enclosing group)
+ * is itself quantified (`+`, `*`, `{...}`). Respects `\` escapes and `[...]` char classes.
+ */
+function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [
+    { hasQuantifier: false, hasAlternation: false },
+  ];
+  let inCharClass = false;
+  let i = 0;
+
+  const isQuantifierAt = (idx: number): boolean => {
+    if (idx >= pattern.length) return false;
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') return true;
+    if (ch === '{') {
+      const slice = pattern.slice(idx);
+      return /^\{\d+(?:,\d*)?\}/.test(slice);
+    }
+    return false;
+  };
+
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      i += 2;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (stack.length <= 1) {
+        i += 1;
+        continue;
+      }
+      const popped = stack.pop()!;
+      const quantified = isQuantifierAt(i + 1);
+      if (quantified && (popped.hasQuantifier || popped.hasAlternation)) {
+        return true;
+      }
+      const parent = stack[stack.length - 1]!;
+      if (popped.hasQuantifier || quantified) {
+        parent.hasQuantifier = true;
+      }
+      if (popped.hasAlternation) {
+        parent.hasAlternation = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      stack[stack.length - 1]!.hasAlternation = true;
+      i += 1;
+      continue;
+    }
+    if (isQuantifierAt(i)) {
+      stack[stack.length - 1]!.hasQuantifier = true;
+    }
+    i += 1;
+  }
+  return false;
 }
 
 /**
@@ -40,9 +117,9 @@ export function assertSafeImprintRegex(pattern: string, fieldName = 'pattern'): 
   if (/[\u0000]/.test(pattern)) {
     throw new ImprintRegexUnsafeError(`${fieldName} contains NUL byte`);
   }
-  if (NESTED_QUANTIFIER_RE.test(pattern) || REPEATED_QUANTIFIER_RE.test(pattern)) {
+  if (REPEATED_QUANTIFIER_RE.test(pattern) || hasNestedQuantifierOrQuantifiedAlternation(pattern)) {
     throw new ImprintRegexUnsafeError(
-      `${fieldName} contains nested or stacked quantifiers (ReDoS risk)`,
+      `${fieldName} contains nested quantifiers or quantified alternation (ReDoS risk)`,
     );
   }
   if (BACKREFERENCE_RE.test(pattern)) {

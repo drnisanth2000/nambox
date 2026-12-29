@@ -2,6 +2,8 @@ import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import type { ParsedInvoice } from '../../accounting/types.js';
 import { PhiLocalOnlyError } from '../../ai/live/liveIntelligence.js';
+import { createApp } from '../../app.js';
+import { RecordConflict } from '../../db/records.js';
 import { createApiRouter } from '../../web/routes.js';
 import {
   ImprintLeakBlockedError,
@@ -11,6 +13,7 @@ import {
   assertSafeImprintRegex,
   createMemoryImprintRecipeStore,
   mountImprintAndAccountingRoutes,
+  normalizeInvoiceDate,
   parseInrToPaise,
   runImprintRecipe,
   verifyImprintArithmeticAndAgreement,
@@ -121,12 +124,23 @@ const SYNTHETIC_LLM_TRANSCRIPTION: ParsedInvoice = {
 };
 
 describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
-  it('blocks ReDoS nested quantifiers, backreferences, and lookbehinds', () => {
+  it('blocks ReDoS nested quantifiers, quantified alternations, backreferences, and lookbehinds', () => {
     expect(() => assertSafeImprintRegex('(a+)+$')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('((a+))+$')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('(a|a)+$')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('((a|b)+)*')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('([a-z]+)*')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('(foo)\\1')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('(?<=foo)bar')).toThrow(ImprintRegexUnsafeError);
     expect(assertSafeImprintRegex('^INV-[0-9]{4}$')).toBeInstanceOf(RegExp);
+  });
+
+  it('rejects impossible calendar dates in normalizeInvoiceDate', () => {
+    expect(normalizeInvoiceDate('2026-02-31')).toBeNull();
+    expect(normalizeInvoiceDate('31-04-2026')).toBeNull();
+    expect(normalizeInvoiceDate('29 Feb 2026')).toBeNull();
+    expect(normalizeInvoiceDate('29 Feb 2028')).toBe('2028-02-29');
+    expect(normalizeInvoiceDate('14-05-2026')).toBe('2026-05-14');
   });
 
   it('converts INR strings to exact integer paise with zero floating-point drift', () => {
@@ -296,5 +310,54 @@ describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
     expect(unauth1.status).toBe(401);
     const unauth2 = await authedApi.request('/api/v1/accounting/connectors');
     expect(unauth2.status).toBe(401);
+
+    // Malformed llm_transcription: {} MUST return 422 (never crash with 500)
+    const badTranscriptionRes = await app.request('/finance/imprint/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: SYNTHETIC_RECIPE,
+        llm_transcription: {},
+      }),
+    });
+    expect(badTranscriptionRes.status).toBe(422);
+
+    // Non-object JSON body on /demote MUST return 400 invalid_json
+    const compiled = (await compileRes.json()) as { recipe: { id: string } };
+    for (const rawBody of ['[]', '"str"', '123']) {
+      const badDemote = await app.request(`/finance/imprint/recipes/${compiled.recipe.id}/demote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: rawBody,
+      });
+      expect(badDemote.status).toBe(400);
+    }
+
+    // createApp forwards imprintAndAccounting so GET /api/v1/finance/imprint/recipes returns 200 (not 501)
+    const fullApp = createApp({ imprintAndAccounting: { imprint } });
+    const appRes = await fullApp.request('/api/v1/finance/imprint/recipes');
+    expect(appRes.status).toBe(200);
+    const appBody = (await appRes.json()) as { recipes: unknown[] };
+    expect(appBody.recipes).toHaveLength(1);
+  });
+
+  it('enforces optimistic concurrency (RecordConflict) on stale expectedVersionId', async () => {
+    const store = createMemoryImprintRecipeStore();
+    const saved = await store.saveRecipe(SYNTHETIC_RECIPE, new Date('2026-05-14T10:00:00Z'));
+    await store.updateRecipe(
+      saved.id,
+      saved.version_id,
+      { consecutive_overrides: 1 },
+      new Date('2026-05-14T10:01:00Z'),
+    );
+    await expect(
+      store.updateRecipe(
+        saved.id,
+        saved.version_id,
+        { consecutive_overrides: 2 },
+        new Date('2026-05-14T10:02:00Z'),
+      ),
+    ).rejects.toBeInstanceOf(RecordConflict);
   });
 });

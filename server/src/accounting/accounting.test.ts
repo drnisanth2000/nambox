@@ -127,7 +127,7 @@ describe('AccountingConnectorRegistry & providers (W2-D2)', () => {
         aboutRecordId: string | null,
       ): Promise<ActionProposal> {
         const created: ActionProposal = {
-          id: '01950000-0000-7000-8000-000000000101',
+          id: `01950000-0000-7000-8000-00000000010${proposals.length + 1}`,
           action_type: actionType,
           params,
           action_hash: 'hash-1',
@@ -231,5 +231,60 @@ describe('AccountingConnectorRegistry & providers (W2-D2)', () => {
     expect(accounts.length).toBeGreaterThan(0);
     const billPreview = zoho.buildBillPayload(SYNTHETIC_INVOICE);
     expect(billPreview.provider_fields.formatted_total_inr).toBe('₹11,800.00');
+
+    // Re-submitting an already-filed deal MUST fail closed (409 invalid_stage)
+    await expect(
+      zoho.submitApprovedAction({
+        approved_action_proposal_id: pendingProp.id,
+        record_id: deal.record_id,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'invalid_stage' });
+
+    // Expired approved proposal MUST fail closed (409 proposal_expired)
+    const deal2 = await store.createDeal(
+      {
+        customer_name: 'Contoso Clinic',
+        sale_amount_paise: 1_500_000,
+        vendor_cost_paise: 1_000_000,
+        gst_fees_paise: 180_000,
+        invoice_number: 'INV-2026-0043',
+      },
+      now,
+    );
+    const d2v = await store.updateDeal(deal2.record_id, deal2.version_id, {
+      stage: 'vendor_purchase',
+      margin: deal2.margin,
+      invoice_number: deal2.invoice_number,
+      po_number: deal2.po_number,
+      phone_context_note: deal2.phone_context_note,
+      zoho_filing_proposal_id: null,
+      zoho_filing_state: 'not_proposed',
+      zoho_filing_receipt: null,
+      completed_at: null,
+      notes: deal2.notes,
+      action: 'deal.stage_advanced',
+    });
+    const d2c = await store.updateDeal(deal2.record_id, d2v.version_id, {
+      stage: 'cost_receipt',
+      margin: d2v.margin,
+      invoice_number: d2v.invoice_number,
+      po_number: d2v.po_number,
+      phone_context_note: d2v.phone_context_note,
+      zoho_filing_proposal_id: null,
+      zoho_filing_state: 'not_proposed',
+      zoho_filing_receipt: null,
+      completed_at: null,
+      notes: d2v.notes,
+      action: 'deal.stage_advanced',
+    });
+    const expProp = await zoho.proposeDealFiling({ deal: d2c });
+    expProp.state = 'approved';
+    expProp.expires_at = new Date(Date.now() - 60_000).toISOString();
+    await expect(
+      zoho.submitApprovedAction({
+        approved_action_proposal_id: expProp.id,
+        record_id: deal2.record_id,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'proposal_expired' });
   });
 });

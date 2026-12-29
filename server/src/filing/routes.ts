@@ -20,6 +20,7 @@ import {
   FilingPathError,
 } from './indiaFy.js';
 import { proposeUnifiedFiling } from './orchestrator.js';
+import type { ServerPdfUnlocker } from './serverPdfUnlock.js';
 
 export interface FilingRouteDeps {
   records?: Pick<NamBoxApi, 'createActionProposal'>;
@@ -31,6 +32,10 @@ export interface FilingRouteDeps {
   rootFolderName?: string;
   /** Whether a Mac helper device is available/paired. */
   macAvailable?: boolean | (() => boolean | Promise<boolean>);
+  /** W2-D4 opt-in flag for server-side in-memory PDF unlock (default false). */
+  allowServerPdfUnlock?: boolean | (() => Promise<boolean>);
+  /** W2-D4 optional in-memory PyMuPDF unlock client (only used when opted in). */
+  serverPdfUnlocker?: ServerPdfUnlocker;
   /** Called with generated PKCE verifier (never returned in HTTP response). */
   onPkceCreated?: (state: string, codeVerifier: string) => void | Promise<void>;
   /** Called after token removal and cache flush on disconnect. */

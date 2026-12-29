@@ -53,41 +53,42 @@ export function parseInrToPaise(raw: string): number | null {
   return Number.isSafeInteger(total) ? total : null;
 }
 
+function formatValidCalendarDate(y: number, m: number, d: number): string | null {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+  if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y
+    || dt.getUTCMonth() !== m - 1
+    || dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
 /**
- * Normalizes common Indian invoice date formats into ISO YYYY-MM-DD.
+ * Normalizes common Indian invoice date formats into ISO YYYY-MM-DD,
+ * rejecting impossible calendar dates (e.g. 2026-02-31).
  */
 export function normalizeInvoiceDate(raw: string): string | null {
   const s = raw.trim();
   // YYYY-MM-DD or YYYY/MM/DD
   const iso = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(s);
   if (iso) {
-    const y = Number(iso[1]);
-    const m = Number(iso[2]);
-    const d = Number(iso[3]);
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    }
-    return null;
+    return formatValidCalendarDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
   }
   // DD-MM-YYYY or DD/MM/YYYY
   const dmy = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.exec(s);
   if (dmy) {
-    const d = Number(dmy[1]);
-    const m = Number(dmy[2]);
-    const y = Number(dmy[3]);
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
-      return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    }
-    return null;
+    return formatValidCalendarDate(Number(dmy[3]), Number(dmy[2]), Number(dmy[1]));
   }
   // DD MMM YYYY (e.g. 14 May 2026)
   const textDate = /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s,-]+(\d{4})$/.exec(s);
   if (textDate) {
-    const d = Number(textDate[1]);
-    const m = MONTHS[textDate[2]!.toLowerCase()];
-    const y = Number(textDate[3]);
-    if (m && d >= 1 && d <= 31) {
-      return `${String(y).padStart(4, '0')}-${m}-${String(d).padStart(2, '0')}`;
+    const mStr = MONTHS[textDate[2]!.toLowerCase()];
+    if (mStr) {
+      return formatValidCalendarDate(Number(textDate[3]), Number(mStr), Number(textDate[1]));
     }
   }
   return null;

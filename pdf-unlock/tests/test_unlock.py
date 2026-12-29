@@ -147,6 +147,16 @@ class PdfUnlockTests(unittest.TestCase):
         self.assertEqual(status, 422)
         self.assertEqual(body["code"], "invalid_base64")
 
+    def test_string_false_return_unlocked_pdf_is_not_truthy(self) -> None:
+        b64 = base64.b64encode(b"%PDF-1.4\nPLAIN\n%%EOF").decode("ascii")
+        status, body = self._post(
+            "/unlock-extract",
+            {"pdf_base64": b64, "return_unlocked_pdf": "false"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        self.assertNotIn("unlocked_pdf_base64", body)
+
 
 if __name__ == "__main__":
     unittest.main()

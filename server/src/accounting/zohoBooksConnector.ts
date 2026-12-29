@@ -195,6 +195,13 @@ export class ZohoBooksConnector implements AccountingConnector {
     if (!deal) {
       throw new AccountingConnectorError(404, 'not_found', `Deal record not found: ${recordId}`);
     }
+    if (deal.stage !== 'cost_receipt') {
+      throw new AccountingConnectorError(
+        409,
+        'invalid_stage',
+        `Deal must be in "cost_receipt" stage before Zoho Books filing (currently "${deal.stage}")`,
+      );
+    }
 
     try {
       const verifiedProposalId = await assertApprovedZohoProposal({
@@ -211,6 +218,18 @@ export class ZohoBooksConnector implements AccountingConnector {
         verifier: this.approvalVerifier,
       });
 
+      const proposalMeta = await this.approvalVerifier?.getActionProposal(verifiedProposalId);
+      if (proposalMeta?.expires_at) {
+        const expMs = Date.parse(proposalMeta.expires_at);
+        if (!Number.isNaN(expMs) && expMs <= this.now().getTime()) {
+          throw new AccountingConnectorError(
+            409,
+            'proposal_expired',
+            'The approved Zoho filing proposal has expired; request a fresh approval before filing',
+          );
+        }
+      }
+
       const filedAt = this.now().toISOString();
       const receipt: Record<string, unknown> = {
         provider: this.provider,
@@ -221,25 +240,23 @@ export class ZohoBooksConnector implements AccountingConnector {
         currency: 'INR',
       };
 
-      if (deal.stage === 'cost_receipt') {
-        await this.store.updateDeal(deal.record_id, deal.version_id, {
-          stage: 'approved_zoho_filing',
-          margin: deal.margin,
-          invoice_number: deal.invoice_number,
-          po_number: deal.po_number,
-          phone_context_note: deal.phone_context_note,
-          zoho_filing_proposal_id: verifiedProposalId,
-          zoho_filing_state: 'approved_filed',
-          zoho_filing_receipt: `zoho_books:${verifiedProposalId}`,
-          completed_at: filedAt,
-          notes: deal.notes,
-          action: 'deal.stage_advanced',
-          auditDetail: {
-            provider: this.provider,
-            approved_action_proposal_id: verifiedProposalId,
-          },
-        });
-      }
+      await this.store.updateDeal(deal.record_id, deal.version_id, {
+        stage: 'approved_zoho_filing',
+        margin: deal.margin,
+        invoice_number: deal.invoice_number,
+        po_number: deal.po_number,
+        phone_context_note: deal.phone_context_note,
+        zoho_filing_proposal_id: verifiedProposalId,
+        zoho_filing_state: 'approved_filed',
+        zoho_filing_receipt: `zoho_books:${verifiedProposalId}`,
+        completed_at: filedAt,
+        notes: deal.notes,
+        action: 'deal.stage_advanced',
+        auditDetail: {
+          provider: this.provider,
+          approved_action_proposal_id: verifiedProposalId,
+        },
+      });
 
       if (this.settleApprovedAction) {
         await this.settleApprovedAction(verifiedProposalId, receipt);

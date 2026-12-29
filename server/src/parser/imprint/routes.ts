@@ -149,11 +149,12 @@ export function mountImprintAndAccountingRoutes(
     if (rawText.trim() !== '') {
       try {
         const parsed: unknown = JSON.parse(rawText);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const obj = parsed as Record<string, unknown>;
-          if (typeof obj.reason === 'string' && obj.reason.trim()) {
-            reason = obj.reason.trim();
-          }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return c.json({ code: 'invalid_json', message: 'Request body must be a valid JSON object' }, 400);
+        }
+        const obj = parsed as Record<string, unknown>;
+        if (typeof obj.reason === 'string' && obj.reason.trim()) {
+          reason = obj.reason.trim();
         }
       } catch {
         return c.json({ code: 'invalid_json', message: 'Request body must be a valid JSON object' }, 400);

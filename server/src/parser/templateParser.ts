@@ -604,6 +604,7 @@ export class TemplateParserService {
        WHERE r.id = ${id}
          AND r.kind = ${PARSER_TEMPLATE_KIND}
          AND v.trashed = false
+         AND coalesce(v.fields->>'subtype', '') <> 'imprint_pdf_recipe'
     `;
     return row ?? null;
   }
@@ -699,6 +700,7 @@ export class TemplateParserService {
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.kind = ${PARSER_TEMPLATE_KIND}
            AND v.trashed = false
+           AND coalesce(v.fields->>'subtype', '') <> 'imprint_pdf_recipe'
          ORDER BY v.created_at DESC, r.id DESC
       `;
       return rows.map(rowToTemplateRecord);
@@ -725,6 +727,7 @@ export class TemplateParserService {
          WHERE r.kind = ${PARSER_TEMPLATE_KIND}
            AND v.trashed = false
            AND v.fields->>'status' = 'active'
+           AND coalesce(v.fields->>'subtype', '') <> 'imprint_pdf_recipe'
          ORDER BY v.created_at DESC, r.id DESC
       `;
       return rows.map(rowToTemplateRecord);
@@ -1067,6 +1070,7 @@ export class TemplateParserService {
           JOIN record_versions v ON v.id = r.current_version_id
          WHERE r.kind = ${PARSER_TEMPLATE_KIND}
            AND v.trashed = false
+           AND coalesce(v.fields->>'subtype', '') <> 'imprint_pdf_recipe'
       `;
 
       let purgedCount = 0;

@@ -176,16 +176,29 @@ export class ZohoBooksConnector implements AccountingConnector {
 
   /**
    * Executes an approved §11 `zoho.file_deal` proposal against the canonical deal store.
-   * Fails closed if the proposal is missing, unapproved, expired, or payload-mismatched.
+   * - Fails closed if the proposal is missing, unapproved, expired, or payload-mismatched.
+   * - Requires a confirmed `external_filing_ref` (approval alone does not file externally;
+   *   zero fabricated local receipts).
+   * - Retryable settlement: if `updateDeal` already committed `approved_zoho_filing` for the
+   *   exact same `approved_action_proposal_id` and `settleApprovedAction` previously failed,
+   *   re-running resumes settlement cleanly without failing the stage guard.
    */
   async submitApprovedAction(input: ApprovedActionSubmission): Promise<ApprovedActionResult> {
     const proposalId = input.approved_action_proposal_id?.trim() ?? '';
     const recordId = input.record_id?.trim() ?? '';
+    const externalRef = input.external_filing_ref?.trim() ?? '';
     if (!proposalId || !recordId) {
       throw new AccountingConnectorError(
         409,
         'not_approved',
         'Zoho Books submission requires both approved_action_proposal_id and record_id',
+      );
+    }
+    if (!externalRef || externalRef.length > 120 || /[\u0000-\u001f\u007f]/.test(externalRef)) {
+      throw new AccountingConnectorError(
+        422,
+        'missing_external_filing_ref',
+        'Zoho Books filing requires a confirmed external_filing_ref (1-120 printable chars); approval alone does not file externally',
       );
     }
     if (!this.store) {
@@ -195,7 +208,12 @@ export class ZohoBooksConnector implements AccountingConnector {
     if (!deal) {
       throw new AccountingConnectorError(404, 'not_found', `Deal record not found: ${recordId}`);
     }
-    if (deal.stage !== 'cost_receipt') {
+
+    const isSettlementRetry =
+      deal.stage === 'approved_zoho_filing'
+      && deal.zoho_filing_proposal_id === proposalId;
+
+    if (deal.stage !== 'cost_receipt' && !isSettlementRetry) {
       throw new AccountingConnectorError(
         409,
         'invalid_stage',
@@ -230,33 +248,43 @@ export class ZohoBooksConnector implements AccountingConnector {
         }
       }
 
-      const filedAt = this.now().toISOString();
+      const confirmedRef = isSettlementRetry && deal.zoho_filing_receipt
+        ? deal.zoho_filing_receipt
+        : externalRef;
+      const filedAt = isSettlementRetry && deal.completed_at
+        ? deal.completed_at
+        : this.now().toISOString();
+
       const receipt: Record<string, unknown> = {
         provider: this.provider,
         deal_record_id: deal.record_id,
         approved_action_proposal_id: verifiedProposalId,
+        external_filing_ref: confirmedRef,
         filed_at: filedAt,
         net_margin_paise: deal.margin.net_margin_paise,
         currency: 'INR',
       };
 
-      await this.store.updateDeal(deal.record_id, deal.version_id, {
-        stage: 'approved_zoho_filing',
-        margin: deal.margin,
-        invoice_number: deal.invoice_number,
-        po_number: deal.po_number,
-        phone_context_note: deal.phone_context_note,
-        zoho_filing_proposal_id: verifiedProposalId,
-        zoho_filing_state: 'approved_filed',
-        zoho_filing_receipt: `zoho_books:${verifiedProposalId}`,
-        completed_at: filedAt,
-        notes: deal.notes,
-        action: 'deal.stage_advanced',
-        auditDetail: {
-          provider: this.provider,
-          approved_action_proposal_id: verifiedProposalId,
-        },
-      });
+      if (!isSettlementRetry) {
+        await this.store.updateDeal(deal.record_id, deal.version_id, {
+          stage: 'approved_zoho_filing',
+          margin: deal.margin,
+          invoice_number: deal.invoice_number,
+          po_number: deal.po_number,
+          phone_context_note: deal.phone_context_note,
+          zoho_filing_proposal_id: verifiedProposalId,
+          zoho_filing_state: 'approved_filed',
+          zoho_filing_receipt: confirmedRef,
+          completed_at: filedAt,
+          notes: deal.notes,
+          action: 'deal.stage_advanced',
+          auditDetail: {
+            provider: this.provider,
+            approved_action_proposal_id: verifiedProposalId,
+            external_filing_ref: confirmedRef,
+          },
+        });
+      }
 
       if (this.settleApprovedAction) {
         await this.settleApprovedAction(verifiedProposalId, receipt);

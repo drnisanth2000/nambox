@@ -429,22 +429,42 @@ function assertNotPhiProtected(input: {
     );
   }
   const sens = (input.sensitivity ?? '').trim().toLowerCase();
-  if (sens === 'vault' || sens === 'patient' || sens === 'classified') {
+  if (sens === 'vault' || sens === 'patient' || sens === 'classified' || sens === 'phi') {
     throw new PhiLocalOnlyError(
-      'Vault / Patient / Classified PDFs are hard-blocked from Imprint external LLM compilation.',
+      'Vault / Patient / Classified / PHI PDFs are hard-blocked from Imprint external LLM compilation.',
     );
   }
   if (
-    input.record_fields
-    && isStoredRecordPhiOrProtected({
+    isStoredRecordPhiOrProtected({
       ...(input.sensitivity !== undefined ? { sensitivity: input.sensitivity } : {}),
-      fields: input.record_fields,
+      ...(input.record_fields !== undefined ? { fields: input.record_fields } : {}),
     })
   ) {
     throw new PhiLocalOnlyError(
       'PHI-protected records are hard-blocked from Imprint external LLM compilation.',
     );
   }
+}
+
+/**
+ * Unescapes common regex punctuation escapes (`\.`, `\-`, `\_`, `\@`, `\+`) across a JSON
+ * value so regex literals like `alice@example\.com` cannot bypass the strict C3 PII leak check.
+ */
+function unescapeRegexLiteralsForLeakCheck(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value.replace(/\\([.\-_@+])/g, '$1');
+  }
+  if (Array.isArray(value)) {
+    return value.map(unescapeRegexLiteralsForLeakCheck);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = unescapeRegexLiteralsForLeakCheck(v);
+    }
+    return out;
+  }
+  return value;
 }
 
 export class ImprintRecipeService {
@@ -559,16 +579,25 @@ export class ImprintRecipeService {
       throw new ImprintLinkerError(linker.failures);
     }
 
-    // Strict C3 PII leak check on the recipe JSON BEFORE persistence.
-    const recipeLeak = checkLeak(recipe, {
+    // Strict C3 PII leak check on BOTH raw recipe JSON and regex-unescaped literals BEFORE persistence
+    // (blocks escaped domain-dot bypasses like `alice@example\.com`).
+    const leakCtx = {
       strict: true,
       names: input.known_names ?? [],
       addresses: input.known_addresses ?? [],
-    });
+    };
+    const recipeLeak = checkLeak(recipe, leakCtx);
     if (!recipeLeak.ok) {
       throw new ImprintLeakBlockedError(
         recipeLeak.hits,
         'Compiled Imprint recipe failed strict C3 PII leak check and was not saved.',
+      );
+    }
+    const unescapedLeak = checkLeak(unescapeRegexLiteralsForLeakCheck(recipe), leakCtx);
+    if (!unescapedLeak.ok) {
+      throw new ImprintLeakBlockedError(
+        unescapedLeak.hits,
+        'Compiled Imprint recipe failed strict C3 PII leak check (escaped regex literal) and was not saved.',
       );
     }
 

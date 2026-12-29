@@ -121,8 +121,8 @@ function extractField(
   const m = re.exec(searchSpace);
   if (!m) return null;
   const groupIdx = rule.group ?? 1;
-  const captured = m[groupIdx] ?? m[1] ?? m[0];
-  return captured ? captured.trim() : null;
+  const captured = m[groupIdx];
+  return typeof captured === 'string' && captured.trim() ? captured.trim() : null;
 }
 
 function extractLineItems(
@@ -268,6 +268,17 @@ export function runImprintRecipe(
   const lineItems = extractLineItems(recipe, combined);
   if (lineItems.length === 0) missing.push('line_items');
 
+  const cgstRaw = fx.cgst ? extractField(fx.cgst, pdfPagesText, combined) : null;
+  const sgstRaw = fx.sgst ? extractField(fx.sgst, pdfPagesText, combined) : null;
+  const igstRaw = fx.igst ? extractField(fx.igst, pdfPagesText, combined) : null;
+  const cgstPaise = fx.cgst ? (cgstRaw ? parseInrToPaise(cgstRaw) : null) : null;
+  const sgstPaise = fx.sgst ? (sgstRaw ? parseInrToPaise(sgstRaw) : null) : null;
+  const igstPaise = fx.igst ? (igstRaw ? parseInrToPaise(igstRaw) : null) : null;
+
+  if (fx.cgst && (cgstPaise === null || cgstPaise < 0)) missing.push('cgst');
+  if (fx.sgst && (sgstPaise === null || sgstPaise < 0)) missing.push('sgst');
+  if (fx.igst && (igstPaise === null || igstPaise < 0)) missing.push('igst');
+
   if (missing.length > 0) {
     return {
       matched: true,
@@ -281,13 +292,6 @@ export function runImprintRecipe(
   const vendorGstin = extractField(fx.vendor_gstin, pdfPagesText, combined)?.toUpperCase() ?? null;
   const poNumber = extractField(fx.po_number, pdfPagesText, combined) ?? null;
 
-  const cgstRaw = extractField(fx.cgst, pdfPagesText, combined);
-  const sgstRaw = extractField(fx.sgst, pdfPagesText, combined);
-  const igstRaw = extractField(fx.igst, pdfPagesText, combined);
-  const cgstPaise = cgstRaw ? parseInrToPaise(cgstRaw) : null;
-  const sgstPaise = sgstRaw ? parseInrToPaise(sgstRaw) : null;
-  const igstPaise = igstRaw ? parseInrToPaise(igstRaw) : null;
-
   const invoice: ParsedInvoice = {
     vendor_name: recipe.vendor_fingerprint.vendor_name,
     ...(vendorGstin ? { vendor_gstin: vendorGstin } : {}),
@@ -298,9 +302,9 @@ export function runImprintRecipe(
     currency: 'INR',
     line_items: lineItems,
     subtotal_paise: subtotalPaise!,
-    ...(cgstPaise !== null && cgstPaise >= 0 ? { cgst_paise: cgstPaise } : {}),
-    ...(sgstPaise !== null && sgstPaise >= 0 ? { sgst_paise: sgstPaise } : {}),
-    ...(igstPaise !== null && igstPaise >= 0 ? { igst_paise: igstPaise } : {}),
+    ...(fx.cgst && cgstPaise !== null ? { cgst_paise: cgstPaise } : {}),
+    ...(fx.sgst && sgstPaise !== null ? { sgst_paise: sgstPaise } : {}),
+    ...(fx.igst && igstPaise !== null ? { igst_paise: igstPaise } : {}),
     total_tax_paise: totalTaxPaise!,
     grand_total_paise: grandTotalPaise!,
   };

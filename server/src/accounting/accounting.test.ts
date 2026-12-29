@@ -204,11 +204,20 @@ describe('AccountingConnectorRegistry & providers (W2-D2)', () => {
     const pendingProp = await zoho.proposeDealFiling({ deal: costStage });
     expect(pendingProp.state).toBe('pending');
 
+    // Missing external_filing_ref MUST fail closed (422)
+    await expect(
+      zoho.submitApprovedAction({
+        approved_action_proposal_id: pendingProp.id,
+        record_id: deal.record_id,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'missing_external_filing_ref' });
+
     // Submitting while pending MUST fail closed (409 not_approved)
     await expect(
       zoho.submitApprovedAction({
         approved_action_proposal_id: pendingProp.id,
         record_id: deal.record_id,
+        external_filing_ref: 'ZB-BILL-9001',
       }),
     ).rejects.toMatchObject({ status: 409, code: 'not_approved' });
 
@@ -218,12 +227,15 @@ describe('AccountingConnectorRegistry & providers (W2-D2)', () => {
     const result = await zoho.submitApprovedAction({
       approved_action_proposal_id: pendingProp.id,
       record_id: deal.record_id,
+      external_filing_ref: 'ZB-BILL-9001',
     });
     expect(result.status).toBe('filed');
     expect(result.provider).toBe('zoho_books');
+    expect(result.receipt.external_filing_ref).toBe('ZB-BILL-9001');
     expect(settledReceipt).toMatchObject({
       provider: 'zoho_books',
       deal_record_id: deal.record_id,
+      external_filing_ref: 'ZB-BILL-9001',
       net_margin_paise: 320_000,
     });
 
@@ -232,13 +244,78 @@ describe('AccountingConnectorRegistry & providers (W2-D2)', () => {
     const billPreview = zoho.buildBillPayload(SYNTHETIC_INVOICE);
     expect(billPreview.provider_fields.formatted_total_inr).toBe('₹11,800.00');
 
-    // Re-submitting an already-filed deal MUST fail closed (409 invalid_stage)
+    // Re-submitting an already-filed deal with a DIFFERENT proposal MUST fail closed (409 invalid_stage)
     await expect(
       zoho.submitApprovedAction({
-        approved_action_proposal_id: pendingProp.id,
+        approved_action_proposal_id: '01950000-0000-7000-8000-000000009999',
         record_id: deal.record_id,
+        external_filing_ref: 'ZB-BILL-9002',
       }),
     ).rejects.toMatchObject({ status: 409, code: 'invalid_stage' });
+
+    // Retryable settlement: if settleApprovedAction fails transiently after updateDeal, retry resumes cleanly
+    let settleAttempts = 0;
+    const retryConnector = new ZohoBooksConnector({
+      store,
+      records: fakeRecords,
+      settleApprovedAction: async (_id, receipt) => {
+        settleAttempts += 1;
+        if (settleAttempts === 1) throw new Error('transient_settlement_db_error');
+        settledReceipt = receipt;
+      },
+    });
+    const dealRetry = await store.createDeal(
+      {
+        customer_name: 'Contoso Clinic',
+        sale_amount_paise: 1_500_000,
+        vendor_cost_paise: 1_000_000,
+        gst_fees_paise: 180_000,
+        invoice_number: 'INV-2026-0044',
+      },
+      now,
+    );
+    const drv = await store.updateDeal(dealRetry.record_id, dealRetry.version_id, {
+      stage: 'vendor_purchase',
+      margin: dealRetry.margin,
+      invoice_number: dealRetry.invoice_number,
+      po_number: dealRetry.po_number,
+      phone_context_note: dealRetry.phone_context_note,
+      zoho_filing_proposal_id: null,
+      zoho_filing_state: 'not_proposed',
+      zoho_filing_receipt: null,
+      completed_at: null,
+      notes: dealRetry.notes,
+      action: 'deal.stage_advanced',
+    });
+    const drc = await store.updateDeal(dealRetry.record_id, drv.version_id, {
+      stage: 'cost_receipt',
+      margin: drv.margin,
+      invoice_number: drv.invoice_number,
+      po_number: drv.po_number,
+      phone_context_note: drv.phone_context_note,
+      zoho_filing_proposal_id: null,
+      zoho_filing_state: 'not_proposed',
+      zoho_filing_receipt: null,
+      completed_at: null,
+      notes: drv.notes,
+      action: 'deal.stage_advanced',
+    });
+    const retryProp = await retryConnector.proposeDealFiling({ deal: drc });
+    retryProp.state = 'approved';
+    await expect(
+      retryConnector.submitApprovedAction({
+        approved_action_proposal_id: retryProp.id,
+        record_id: dealRetry.record_id,
+        external_filing_ref: 'ZB-BILL-RETRY-1',
+      }),
+    ).rejects.toThrow('transient_settlement_db_error');
+    const retryOk = await retryConnector.submitApprovedAction({
+      approved_action_proposal_id: retryProp.id,
+      record_id: dealRetry.record_id,
+      external_filing_ref: 'ZB-BILL-RETRY-1',
+    });
+    expect(retryOk.status).toBe('filed');
+    expect(settleAttempts).toBe(2);
 
     // Expired approved proposal MUST fail closed (409 proposal_expired)
     const deal2 = await store.createDeal(
@@ -284,6 +361,7 @@ describe('AccountingConnectorRegistry & providers (W2-D2)', () => {
       zoho.submitApprovedAction({
         approved_action_proposal_id: expProp.id,
         record_id: deal2.record_id,
+        external_filing_ref: 'ZB-BILL-9003',
       }),
     ).rejects.toMatchObject({ status: 409, code: 'proposal_expired' });
   });

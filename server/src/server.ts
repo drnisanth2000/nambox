@@ -58,7 +58,13 @@ import {
   ImprintRecipeService,
   TemplateParserService,
 } from './parser/index.js';
-import { createHttpServerPdfUnlocker } from './filing/index.js';
+import {
+  createDbFilingStore,
+  createHttpServerPdfUnlocker,
+  executeApprovedFiling,
+  HttpGDriveClient,
+  loadGDriveToken,
+} from './filing/index.js';
 import { StoryService } from './stories/index.js';
 import { ViewsService } from './views/index.js';
 import {
@@ -275,19 +281,85 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const gdriveClientId = env.NAMBOX_GDRIVE_CLIENT_ID?.trim() || undefined;
       const gdriveRedirectUri = env.NAMBOX_GDRIVE_REDIRECT_URI?.trim() || undefined;
       const pdfUnlockUrl = env.PDF_UNLOCK_URL?.trim() || undefined;
+      const serverPdfUnlocker = pdfUnlockUrl
+        ? createHttpServerPdfUnlocker({ baseUrl: pdfUnlockUrl })
+        : undefined;
+      const allowServerPdfUnlock = async () =>
+        (await settingsConfig.getPdfUnlockSettings()).allow_server_pdf_unlock;
+      const resolvePdfPassword = async (proposal: { params: Record<string, unknown> }) => {
+        const hash = typeof proposal.params.attachment_hash === 'string'
+          ? proposal.params.attachment_hash.trim().toLowerCase()
+          : '';
+        if (/^[0-9a-f]{16,}$/.test(hash)) {
+          const perDoc = await settingsConfig.getSealedPdfPassword(`att_${hash.slice(0, 16)}`);
+          if (perDoc) return perDoc;
+        }
+        return settingsConfig.getSealedPdfPassword('default');
+      };
+      const filingStore = createDbFilingStore(sql, tenantId, appOpts.records as ServerApi);
+      const gdriveClient = new HttpGDriveClient({
+        getAccessToken: async () => {
+          const token = await loadGDriveToken(secrets, tenantId);
+          if (!token?.access_token) {
+            throw new Error('Google Drive is not connected for this tenant.');
+          }
+          return token.access_token;
+        },
+      });
       appOpts.filing = {
         secretStore: secrets,
         tenantId,
+        gdrive: gdriveClient,
         macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
-        ...(pdfUnlockUrl
+        ...(serverPdfUnlocker
           ? {
-              serverPdfUnlocker: createHttpServerPdfUnlocker({ baseUrl: pdfUnlockUrl }),
-              allowServerPdfUnlock: async () =>
-                (await settingsConfig.getPdfUnlockSettings()).allow_server_pdf_unlock,
+              serverPdfUnlocker,
+              allowServerPdfUnlock,
+              resolvePdfPassword,
             }
           : {}),
+        executeProposal: async (proposalId: string) =>
+          executeApprovedFiling(
+            {
+              store: filingStore,
+              gdrive: gdriveClient,
+              ...(serverPdfUnlocker
+                ? {
+                    allowServerPdfUnlock,
+                    serverPdfUnlocker,
+                    resolvePdfPassword,
+                  }
+                : {}),
+              fetchPdfBytes: async (proposal) => {
+                const mailId = typeof proposal.params.mail_id === 'string' ? proposal.params.mail_id : '';
+                const attachmentHash = typeof proposal.params.attachment_hash === 'string'
+                  ? proposal.params.attachment_hash
+                  : '';
+                if (!appOpts.fetchJobAttachment) {
+                  throw new Error('Gmail attachment fetcher is not configured for server filing.');
+                }
+                const bytes = await appOpts.fetchJobAttachment({
+                  job: {
+                    id: proposal.id,
+                    action_type: 'pdf.file',
+                    params: proposal.params,
+                    about_record_id: proposal.about_record_id,
+                    action_hash: proposal.action_hash,
+                    expires_at: proposal.expires_at,
+                  } as never,
+                  mailId,
+                  attachmentHash,
+                });
+                if (!bytes) {
+                  throw new Error('Attachment bytes could not be retrieved from Gmail.');
+                }
+                return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+              },
+            },
+            proposalId,
+          ),
       };
       const setupForWorkflows = appOpts.setup as SetupService;
       appOpts.workflows = {

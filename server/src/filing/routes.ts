@@ -19,7 +19,10 @@ import {
   DEFAULT_FILING_ROOT,
   FilingPathError,
 } from './indiaFy.js';
-import { proposeUnifiedFiling } from './orchestrator.js';
+import {
+  proposeUnifiedFiling,
+  type ExecuteFilingOutcome,
+} from './orchestrator.js';
 import type { ServerPdfUnlocker } from './serverPdfUnlock.js';
 
 export interface FilingRouteDeps {
@@ -36,6 +39,10 @@ export interface FilingRouteDeps {
   allowServerPdfUnlock?: boolean | (() => Promise<boolean>);
   /** W2-D4 optional in-memory PyMuPDF unlock client (only used when opted in). */
   serverPdfUnlocker?: ServerPdfUnlocker;
+  /** W2-D4 optional sealed password resolver (only invoked when allowServerPdfUnlock === true). */
+  resolvePdfPassword?: (proposal: import('../../../web/src/api/contract.js').ActionProposal) => Promise<string | null>;
+  /** Optional approved pdf.file proposal executor (executes via executeApprovedFiling). */
+  executeProposal?: (proposalId: string) => Promise<ExecuteFilingOutcome>;
   /** Called with generated PKCE verifier (never returned in HTTP response). */
   onPkceCreated?: (state: string, codeVerifier: string) => void | Promise<void>;
   /** Called after token removal and cache flush on disconnect. */
@@ -254,7 +261,13 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         422,
       );
     }
-    if (body.target === 'gdrive' && body.password_protected === true) {
+    const serverUnlockAllowed = Boolean(
+      deps.serverPdfUnlocker
+      && (typeof deps.allowServerPdfUnlock === 'function'
+        ? await deps.allowServerPdfUnlock()
+        : deps.allowServerPdfUnlock === true),
+    );
+    if (body.target === 'gdrive' && body.password_protected === true && !serverUnlockAllowed) {
       return c.json(
         { code: 'invalid_params', message: 'Password-protected PDFs must target mac or both so your Mac helper can unlock them first.' },
         422,
@@ -304,6 +317,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
           ...(typeof body.folder === 'string' ? { folder: body.folder } : {}),
           fileName: typeof body.file_name === 'string' ? body.file_name : null,
           passwordProtected: body.password_protected === true,
+          ...(serverUnlockAllowed ? { allowServerPdfUnlock: true } : {}),
           ...(typeof body.rationale === 'string' ? { rationale: body.rationale } : {}),
           aboutRecordId: typeof body.about_record_id === 'string' ? body.about_record_id : null,
           idempotencyKey,
@@ -314,6 +328,38 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     } catch (err) {
       if (err instanceof FilingPathError) {
         return c.json({ code: 'invalid_filing_path', message: err.message }, 422);
+      }
+      if (err instanceof ApiError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  api.post('/filing/execute/:id', async (c) => {
+    if (!deps.executeProposal) {
+      return c.json({ code: 'not_built', message: 'Filing execution is not configured.' }, 501);
+    }
+    const proposalId = c.req.param('id')?.trim() ?? '';
+    if (!proposalId) {
+      return c.json({ code: 'invalid_params', message: 'Proposal id is required.' }, 422);
+    }
+    try {
+      const outcome = await deps.executeProposal(proposalId);
+      deps.onProposalCreated?.();
+      return c.json(outcome, 200);
+    } catch (err) {
+      if (err instanceof FilingPathError) {
+        return c.json({ code: 'invalid_filing_path', message: err.message }, 422);
+      }
+      if (err instanceof ApiError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      if (err instanceof Error && /not found/i.test(err.message)) {
+        return c.json({ code: 'not_found', message: err.message }, 404);
+      }
+      if (err instanceof Error && (/approved action proposal/i.test(err.message) || /kill switch/i.test(err.message))) {
+        return c.json({ code: 'not_approved', message: err.message }, 409);
       }
       throw err;
     }

@@ -26,7 +26,7 @@ import {
   FilingPathError,
   sanitizeDirectPdfFileName,
 } from './indiaFy.js';
-import type { ServerPdfUnlocker } from './serverPdfUnlock.js';
+import { ServerPdfUnlockError, type ServerPdfUnlocker } from './serverPdfUnlock.js';
 
 export type DestinationStatus = 'pending' | 'done' | 'failed';
 export type FilingAuditAction =
@@ -45,7 +45,10 @@ export type FilingErrorCode =
   | 'mac_dispatch_failed'
   | 'mac_pending_retry'
   | 'kill_switch_on'
-  | 'password_unlock_required';
+  | 'password_unlock_required'
+  | 'pdf_unlock_invalid_password'
+  | 'pdf_unlock_payload_too_large'
+  | 'pdf_unlock_failed';
 
 export interface UnifiedFilingReceipt {
   target: FilingTarget;
@@ -412,6 +415,8 @@ export interface ProposeUnifiedFilingInput {
   /** Direct filename override (strictly validated: YYYY-MM-DD prefix, non-hidden .pdf, no UUIDs/controls/reserved names, <= 255 UTF-8 bytes). */
   fileName?: string | null;
   passwordProtected?: boolean;
+  /** W2-D4 opt-in: when true for password-protected gdrive-only proposals, allows canonical filename generation. */
+  allowServerPdfUnlock?: boolean;
   rationale?: string;
   aboutRecordId?: string | null;
   idempotencyKey: string;
@@ -458,6 +463,11 @@ function isSafeDirectPdfUnderFolder(savedPath: string, approvedFolder: string): 
 }
 
 function classifyGDriveError(err: unknown): FilingErrorCode {
+  if (err instanceof ServerPdfUnlockError) {
+    if (err.code === 'invalid_password') return 'pdf_unlock_invalid_password';
+    if (err.code === 'payload_too_large' || err.status === 413) return 'pdf_unlock_payload_too_large';
+    return 'pdf_unlock_failed';
+  }
   if (err instanceof GDriveApiError && err.status === 401) return 'gdrive_unauthorized';
   if (err instanceof Error && /hash mismatch/i.test(err.message)) return 'hash_mismatch';
   return 'gdrive_upload_failed';
@@ -512,7 +522,7 @@ export async function proposeUnifiedFiling(
 
   let resolvedFileName: string | null;
   if (passwordProtected) {
-    // Password-protected PDFs are unlocked and named strictly on the Mac helper (Decision A2).
+    // Password-protected PDFs are named AFTER they are unlocked (Decision A2 / checkActionParams).
     resolvedFileName = null;
   } else if (input.entity && input.docType) {
     if (input.extension !== undefined) {
@@ -544,7 +554,7 @@ export async function proposeUnifiedFiling(
 
   const rationale = input.rationale?.trim()
     || (passwordProtected
-      ? `File password-protected PDF (${input.attachmentName}) to "${folder}" on ${targetLabel} after unlock.`
+      ? `File password-protected PDF (${resolvedFileName ?? input.attachmentName}) to "${folder}" on ${targetLabel} after unlock.`
       : `File ${resolvedFileName} to "${folder}" on ${targetLabel}.`);
 
   return store.createActionProposal(
@@ -812,9 +822,20 @@ async function runExecuteApprovedFiling(
         } else if (!isPasswordProtected && expectedHash && actualSha256 !== expectedHash) {
           throw new Error('Attachment SHA-256 hash mismatch before Google Drive upload.');
         }
+        const uploadFileName = useServerInMemoryUnlock && !proposal.params.file_name
+          ? buildDocumentFileName({
+              documentDate: nowIso().slice(0, 10),
+              entity: typeof proposal.params.workspace === 'string' && proposal.params.workspace.trim()
+                ? proposal.params.workspace.trim()
+                : 'Document',
+              docType: typeof proposal.params.category === 'string' && proposal.params.category.trim()
+                ? proposal.params.category.trim()
+                : fileName.replace(/\.pdf$/i, '') || 'PDF',
+            })
+          : fileName;
         const uploaded = await deps.gdrive.uploadPdf({
           folderPath: safeFolder,
-          fileName,
+          fileName: uploadFileName,
           bytes,
           sha256: actualSha256,
         });
@@ -847,8 +868,12 @@ async function runExecuteApprovedFiling(
           },
           error_code: code,
         };
-        // Only seal outcome = 'failed' on terminal hash_mismatch for gdrive-only; keep transient/401/5xx retryable!
-        const isTerminalFailure = target === 'gdrive' && code === 'hash_mismatch';
+        // Seal outcome = 'failed' on terminal hash_mismatch or permanent server PDF unlock failures; keep transient/401/5xx retryable!
+        const isTerminalFailure = target === 'gdrive' && (
+          code === 'hash_mismatch'
+          || code === 'pdf_unlock_invalid_password'
+          || code === 'pdf_unlock_payload_too_large'
+        );
         if (isTerminalFailure) {
           currentProposal = await deps.store.finalizeActionOutcome({
             proposalId: proposal.id,

@@ -247,6 +247,10 @@ export interface ApiRouterDeps {
     | 'deleteAiProvider'
     | 'testSavedAiProvider'
     | 'resolveActiveProviderCredentials'
+    | 'getPdfUnlockSettings'
+    | 'savePdfUnlockSettings'
+    | 'saveSealedPdfPassword'
+    | 'removeSealedPdfPassword'
   >>;
   /** Optional canonical Postgres-backed tenant TaxonomyService (R3-04, D1, D2). */
   taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig' | 'saveTaxonomyConfig' | 'addTaxonomyItem'>
@@ -1379,6 +1383,33 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json({ identities });
   });
 
+  api.get('/settings/pdf-unlock', async (c) => {
+    if (!deps.settingsConfig?.getPdfUnlockSettings) return notBuiltResponse(c);
+    return c.json(await deps.settingsConfig.getPdfUnlockSettings());
+  });
+
+  api.post('/settings/pdf-unlock', async (c) => {
+    if (!deps.settingsConfig?.savePdfUnlockSettings) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.settingsConfig.savePdfUnlockSettings(body));
+  });
+
+  api.post('/settings/pdf-unlock/passwords', async (c) => {
+    if (!deps.settingsConfig?.saveSealedPdfPassword) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const keyId = typeof body.key_id === 'string' ? body.key_id : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    await deps.settingsConfig.saveSealedPdfPassword(keyId, password);
+    return c.json({ ok: true, key_id: keyId.trim().toLowerCase() }, 200);
+  });
+
+  api.delete('/settings/pdf-unlock/passwords/:keyId', async (c) => {
+    if (!deps.settingsConfig?.removeSealedPdfPassword) return notBuiltResponse(c);
+    const keyId = c.req.param('keyId');
+    const removed = await deps.settingsConfig.removeSealedPdfPassword(keyId);
+    return c.json({ ok: true, key_id: keyId.trim().toLowerCase(), removed });
+  });
+
   api.get('/settings/ai-provider', async (c) => {
     if (!deps.settingsConfig) return notBuiltResponse(c);
     return c.json(await deps.settingsConfig.getAiProviderConfig());
@@ -1706,6 +1737,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   mountImprintAndAccountingRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     ...deps.imprintAndAccounting,
   });

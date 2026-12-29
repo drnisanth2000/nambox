@@ -132,5 +132,33 @@ describe('finance/parserSlot.ts (JSON v2 + v1 backward compatibility)', () => {
     });
     expect(fromEnv.parserCmd).toBe(FINANCE_STUB);
     expect(fromEnv.timeoutMs).toBe(5000);
+
+    // Must NOT fall back to v1 NAMBOX_ZOHO_PARSER_CMD; empty finance timeout must fall back to legacy timeout
+    const noZohoCmdFallback = financeParserConfigFromEnv({
+      NAMBOX_ZOHO_PARSER_CMD: ZOHO_STUB,
+      NAMBOX_FINANCE_PARSER_TIMEOUT_MS: '',
+      NAMBOX_ZOHO_PARSER_TIMEOUT_MS: '30000',
+    });
+    expect(noZohoCmdFallback.parserCmd).toBeUndefined();
+    expect(noZohoCmdFallback.timeoutMs).toBe(30000);
+  });
+
+  it('rejects impossible calendar dates like 2026-02-31 in JSON v2 output', async () => {
+    const res = await runFinanceParserSlot(
+      {
+        subject: 'Invoice',
+        body: '',
+        pdf_pages_text: [
+          [
+            'Vendor: Northwind Supplies Pvt Ltd',
+            'Invoice No: INV-2026-0099',
+            'Invoice Date: 2026-02-31',
+            'Grand Total: 1000.00',
+          ].join('\n'),
+        ],
+      },
+      { parserCmd: FINANCE_STUB },
+    );
+    expect(res).toMatchObject({ ok: false, code: 'parser_invalid_output' });
   });
 });

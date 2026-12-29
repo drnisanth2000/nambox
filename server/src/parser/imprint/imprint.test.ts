@@ -124,12 +124,16 @@ const SYNTHETIC_LLM_TRANSCRIPTION: ParsedInvoice = {
 };
 
 describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
-  it('blocks ReDoS nested quantifiers, quantified alternations, backreferences, and lookbehinds', () => {
+  it('blocks ReDoS nested quantifiers, optional quantifiers in groups, adjacent quantifiers, backreferences, and lookbehinds', () => {
     expect(() => assertSafeImprintRegex('(a+)+$')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('((a+))+$')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('(a|a)+$')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('((a|b)+)*')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('([a-z]+)*')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('(\\d?\\d?)+$')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('(\\s?,?)*x')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('^a*a*a*b$')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('\\s*\\s*\\s*x')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('(foo)\\1')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('(?<=foo)bar')).toThrow(ImprintRegexUnsafeError);
     expect(assertSafeImprintRegex('^INV-[0-9]{4}$')).toBeInstanceOf(RegExp);
@@ -359,5 +363,135 @@ describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
         new Date('2026-05-14T10:02:00Z'),
       ),
     ).rejects.toBeInstanceOf(RecordConflict);
+  });
+
+  it('rejects missing capture groups, failed configured GST extractors, rounded quantities, mismatched items, sensitivity=phi, escaped PII regexes, and server-side PHI record_id', async () => {
+    // 1. Missing capture group does not fall back to group 1 or full match
+    const badGroupRecipe: ImprintPdfRecipe = {
+      ...SYNTHETIC_RECIPE,
+      field_extractors: {
+        ...SYNTHETIC_RECIPE.field_extractors,
+        invoice_number: { mode: 'regex', pattern: 'Invoice No:\\s*([A-Z0-9-]+)', group: 3 },
+      },
+    };
+    const badGroupRun = runImprintRecipe(badGroupRecipe, SYNTHETIC_PDF_PAGES);
+    expect(badGroupRun.invoice).toBeNull();
+    expect(badGroupRun.missing_fields).toContain('invoice_number');
+
+    // 2. Configured cgst/sgst returning non-numeric fails parse instead of omitting tax components
+    const brokenGstPages = [
+      SYNTHETIC_PDF_PAGES[0]!
+        .replace('CGST: ₹981.00', 'CGST: not-a-number')
+        .replace('SGST: ₹981.00', 'SGST: not-a-number'),
+    ];
+    const brokenGstRun = runImprintRecipe(SYNTHETIC_RECIPE, brokenGstPages);
+    expect(brokenGstRun.invoice).toBeNull();
+    expect(brokenGstRun.missing_fields).toContain('cgst');
+    expect(brokenGstRun.missing_fields).toContain('sgst');
+
+    // 3. Quantity requiring rounding (1.0000000005) MUST be rejected
+    const roundedQty = verifyImprintArithmeticAndAgreement(
+      {
+        ...SYNTHETIC_LLM_TRANSCRIPTION,
+        line_items: [
+          {
+            description: 'Modular Rack Unit',
+            quantity: 1.0000000005,
+            unit_price_paise: 2_000_000_000,
+            discount_paise: 0,
+            line_net_paise: 2_000_000_000,
+          },
+        ],
+        subtotal_paise: 2_000_000_000,
+        cgst_paise: 0,
+        sgst_paise: 0,
+        total_tax_paise: 0,
+        grand_total_paise: 2_000_000_000,
+      },
+      {
+        ...SYNTHETIC_LLM_TRANSCRIPTION,
+        line_items: [
+          {
+            description: 'Modular Rack Unit',
+            quantity: 1.0000000005,
+            unit_price_paise: 2_000_000_000,
+            discount_paise: 0,
+            line_net_paise: 2_000_000_000,
+          },
+        ],
+        subtotal_paise: 2_000_000_000,
+        cgst_paise: 0,
+        sgst_paise: 0,
+        total_tax_paise: 0,
+        grand_total_paise: 2_000_000_000,
+      },
+    );
+    expect(roundedQty.ok).toBe(false);
+
+    // 4. Different line item description with same totals MUST fail agreement
+    const diffDesc = verifyImprintArithmeticAndAgreement(
+      {
+        ...SYNTHETIC_LLM_TRANSCRIPTION,
+        line_items: [
+          { ...SYNTHETIC_LLM_TRANSCRIPTION.line_items[0]!, description: 'Completely Different Item' },
+          SYNTHETIC_LLM_TRANSCRIPTION.line_items[1]!,
+        ],
+      },
+      SYNTHETIC_LLM_TRANSCRIPTION,
+    );
+    expect(diffDesc.ok).toBe(false);
+    expect(diffDesc.failures).toContain('line_item_0_agreement_mismatch');
+
+    // 5. sensitivity: 'phi' without record_fields MUST be hard-blocked with 403 PhiLocalOnlyError
+    const service = new ImprintRecipeService({ store: createMemoryImprintRecipeStore() });
+    await expect(
+      service.compileFromPdf({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: SYNTHETIC_RECIPE,
+        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+        sensitivity: 'phi',
+      }),
+    ).rejects.toBeInstanceOf(PhiLocalOnlyError);
+
+    // 6. Escaped regex literal `billing@example\.test` MUST fail strict C3 leak check
+    await expect(
+      service.compileFromPdf({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: {
+          ...SYNTHETIC_RECIPE,
+          field_extractors: {
+            ...SYNTHETIC_RECIPE.field_extractors,
+            po_number: { mode: 'regex', pattern: '(billing@example\\.test)' },
+          },
+        },
+        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+      }),
+    ).rejects.toBeInstanceOf(ImprintLeakBlockedError);
+
+    // 7. Route derives PHI from stored record_id server-side even when caller omits sensitivity
+    const app = new Hono();
+    mountImprintAndAccountingRoutes(app, {
+      imprint: service,
+      records: {
+        getRecord: async () =>
+          ({
+            id: '01950000-0000-7000-8000-000000000777',
+            kind: 'mail',
+            sensitivity: 'phi',
+            current: { fields: { sensitivity: 'phi', patient_classified: true } },
+          }) as never,
+      },
+    });
+    const phiRecRes = await app.request('/finance/imprint/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        record_id: '01950000-0000-7000-8000-000000000777',
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: SYNTHETIC_RECIPE,
+        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+      }),
+    });
+    expect(phiRecRes.status).toBe(403);
   });
 });

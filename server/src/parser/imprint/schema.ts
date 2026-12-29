@@ -25,24 +25,44 @@ export class ImprintRegexUnsafeError extends Error {
 }
 
 /**
- * Linear O(n) paren-stack scanner rejecting any group that contains a quantifier
- * (`+`, `*`, `{...}`) or alternation (`|`) when that group (or any enclosing group)
- * is itself quantified (`+`, `*`, `{...}`). Respects `\` escapes and `[...]` char classes.
+ * Linear O(n) paren-stack scanner rejecting:
+ * 1. Any group containing a quantifier (`+`, `*`, `?`, `{...}`) or alternation (`|`)
+ *    when that group (or any enclosing group) is itself quantified (`+`, `*`, `{...}`).
+ * 2. Adjacent quantified atoms in the same sequence (e.g. `a*a*a*b`, `\s*\s*x`, `\d+\d+`)
+ *    which can cause polynomial/exponential backtracking on long inputs.
+ * Respects `\` escapes and `[...]` char classes.
  */
 function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
-  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [
-    { hasQuantifier: false, hasAlternation: false },
+  const stack: Array<{
+    hasQuantifier: boolean;
+    hasAlternation: boolean;
+    prevAtomQuantified: boolean;
+  }> = [
+    { hasQuantifier: false, hasAlternation: false, prevAtomQuantified: false },
   ];
   let inCharClass = false;
   let i = 0;
 
-  const isQuantifierAt = (idx: number): boolean => {
+  const quantifierLengthAt = (idx: number): number => {
+    if (idx >= pattern.length) return 0;
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*' || ch === '?') {
+      // Consume optional lazy modifier `?` immediately following `+`, `*`, `?`
+      return pattern[idx + 1] === '?' ? 2 : 1;
+    }
+    if (ch === '{') {
+      const m = /^\{\d+(?:,\d*)?\}\??/.exec(pattern.slice(idx));
+      return m ? m[0].length : 0;
+    }
+    return 0;
+  };
+
+  const isRepeatingQuantifierAt = (idx: number): boolean => {
     if (idx >= pattern.length) return false;
     const ch = pattern[idx];
     if (ch === '+' || ch === '*') return true;
     if (ch === '{') {
-      const slice = pattern.slice(idx);
-      return /^\{\d+(?:,\d*)?\}/.test(slice);
+      return /^\{\d+(?:,\d*)?\}/.test(pattern.slice(idx));
     }
     return false;
   };
@@ -50,11 +70,34 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
   while (i < pattern.length) {
     const ch = pattern[i]!;
     if (ch === '\\') {
-      i += 2;
+      const nextIdx = i + 2;
+      const qLen = quantifierLengthAt(nextIdx);
+      const top = stack[stack.length - 1]!;
+      if (qLen > 0) {
+        if (top.prevAtomQuantified) return true;
+        top.hasQuantifier = true;
+        top.prevAtomQuantified = true;
+        i = nextIdx + qLen;
+      } else {
+        top.prevAtomQuantified = false;
+        i = nextIdx;
+      }
       continue;
     }
     if (inCharClass) {
-      if (ch === ']') inCharClass = false;
+      if (ch === ']') {
+        inCharClass = false;
+        const qLen = quantifierLengthAt(i + 1);
+        const top = stack[stack.length - 1]!;
+        if (qLen > 0) {
+          if (top.prevAtomQuantified) return true;
+          top.hasQuantifier = true;
+          top.prevAtomQuantified = true;
+          i = i + 1 + qLen;
+          continue;
+        }
+        top.prevAtomQuantified = false;
+      }
       i += 1;
       continue;
     }
@@ -64,8 +107,16 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
       continue;
     }
     if (ch === '(') {
-      stack.push({ hasQuantifier: false, hasAlternation: false });
-      i += 1;
+      stack.push({ hasQuantifier: false, hasAlternation: false, prevAtomQuantified: false });
+      // Skip non-capturing/lookahead prefix `(?...` so `?` is not misread as a quantifier
+      if (pattern[i + 1] === '?') {
+        i += 2;
+        if (pattern[i] === ':' || pattern[i] === '=' || pattern[i] === '!') {
+          i += 1;
+        }
+      } else {
+        i += 1;
+      }
       continue;
     }
     if (ch === ')') {
@@ -74,29 +125,52 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
         continue;
       }
       const popped = stack.pop()!;
-      const quantified = isQuantifierAt(i + 1);
-      if (quantified && (popped.hasQuantifier || popped.hasAlternation)) {
+      const repeating = isRepeatingQuantifierAt(i + 1);
+      const qLen = quantifierLengthAt(i + 1);
+      if (repeating && (popped.hasQuantifier || popped.hasAlternation)) {
         return true;
       }
       const parent = stack[stack.length - 1]!;
-      if (popped.hasQuantifier || quantified) {
+      if (qLen > 0) {
+        if (parent.prevAtomQuantified) return true;
+        parent.hasQuantifier = true;
+        parent.prevAtomQuantified = true;
+      } else {
+        parent.prevAtomQuantified = false;
+      }
+      if (popped.hasQuantifier) {
         parent.hasQuantifier = true;
       }
       if (popped.hasAlternation) {
         parent.hasAlternation = true;
       }
-      i += 1;
+      i = i + 1 + qLen;
       continue;
     }
     if (ch === '|') {
-      stack[stack.length - 1]!.hasAlternation = true;
+      const top = stack[stack.length - 1]!;
+      top.hasAlternation = true;
+      top.prevAtomQuantified = false;
       i += 1;
       continue;
     }
-    if (isQuantifierAt(i)) {
-      stack[stack.length - 1]!.hasQuantifier = true;
+    // Anchors reset adjacent-atom tracking
+    if (ch === '^' || ch === '$') {
+      stack[stack.length - 1]!.prevAtomQuantified = false;
+      i += 1;
+      continue;
     }
-    i += 1;
+    const qLen = quantifierLengthAt(i + 1);
+    const top = stack[stack.length - 1]!;
+    if (qLen > 0) {
+      if (top.prevAtomQuantified) return true;
+      top.hasQuantifier = true;
+      top.prevAtomQuantified = true;
+      i = i + 1 + qLen;
+    } else {
+      top.prevAtomQuantified = false;
+      i += 1;
+    }
   }
   return false;
 }

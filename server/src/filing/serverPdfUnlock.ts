@@ -59,10 +59,12 @@ export function createHttpServerPdfUnlocker(
             : {}),
         };
         bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+        // Zero-copy view over bodyBuf so wipeBuffer(bodyBuf) in finally zeroes the transmitted bytes.
+        const bodyView = new Uint8Array(bodyBuf.buffer, bodyBuf.byteOffset, bodyBuf.byteLength);
         const res = await fetchFn(`${baseUrl}/unlock-extract`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: new Uint8Array(bodyBuf),
+          body: bodyView,
           signal: controller.signal,
         });
         const data = (await res.json().catch(() => null)) as Record<string, unknown> | null;

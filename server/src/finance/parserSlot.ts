@@ -27,7 +27,22 @@ export const MAX_FINANCE_PARSER_PDF_PAGES = 200;
 export const MAX_FINANCE_PARSER_TEXT_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 const UNSAFE_CMD_CHARS = /[;&|`$<>()\r\n\u0000]/;
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function isValidIsoCalendarDate(value: string): boolean {
+  const m = ISO_DATE_RE.exec(value);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+const IsoCalendarDateSchema = z.string().refine(isValidIsoCalendarDate, {
+  message: 'Date must be a valid calendar date in YYYY-MM-DD format',
+});
 
 const NonNegativePaiseSchema = z.number().int().min(0).refine(Number.isSafeInteger, {
   message: 'Amount must be a safe non-negative integer in paise',
@@ -54,8 +69,8 @@ export const ParsedInvoiceSchema = z.object({
   buyer_name: z.string().max(160).nullable().optional(),
   buyer_gstin: z.string().max(32).nullable().optional(),
   invoice_number: z.string().min(1).max(80),
-  invoice_date: z.string().regex(ISO_DATE_RE),
-  due_date: z.string().regex(ISO_DATE_RE).nullable().optional(),
+  invoice_date: IsoCalendarDateSchema,
+  due_date: IsoCalendarDateSchema.nullable().optional(),
   po_number: z.string().max(80).nullable().optional(),
   currency: z.literal('INR'),
   line_items: z.array(ParsedInvoiceLineItemSchema).max(500),
@@ -69,7 +84,7 @@ export const ParsedInvoiceSchema = z.object({
 });
 
 export const ParsedStatementRowSchema = z.object({
-  date: z.string().regex(ISO_DATE_RE),
+  date: IsoCalendarDateSchema,
   description: z.string().min(1).max(400),
   reference: z.string().max(120).nullable().optional(),
   debit_paise: NonNegativePaiseSchema,
@@ -81,8 +96,8 @@ export const ParsedStatementSchema = z.object({
   bank_name: z.string().min(1).max(160),
   account_mask: z.string().max(32).nullable().optional(),
   currency: z.literal('INR'),
-  period_start: z.string().regex(ISO_DATE_RE),
-  period_end: z.string().regex(ISO_DATE_RE),
+  period_start: IsoCalendarDateSchema,
+  period_end: IsoCalendarDateSchema,
   opening_balance_paise: SignedPaiseSchema,
   closing_balance_paise: SignedPaiseSchema,
   total_debit_paise: NonNegativePaiseSchema,
@@ -151,10 +166,13 @@ function parseTimeoutMs(raw: string | number | undefined): number {
 export function financeParserConfigFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): FinanceParserSlotConfig {
-  const cmd = env.NAMBOX_FINANCE_PARSER_CMD?.trim() || env.NAMBOX_ZOHO_PARSER_CMD?.trim();
-  const timeoutMs = parseTimeoutMs(
-    env.NAMBOX_FINANCE_PARSER_TIMEOUT_MS ?? env.NAMBOX_ZOHO_PARSER_TIMEOUT_MS,
-  );
+  // Do NOT fall back to v1 NAMBOX_ZOHO_PARSER_CMD (v1 workers emit {deal_hint} and fail v2 schema).
+  const cmd = env.NAMBOX_FINANCE_PARSER_CMD?.trim();
+  const rawTimeout =
+    env.NAMBOX_FINANCE_PARSER_TIMEOUT_MS?.trim()
+    || env.NAMBOX_ZOHO_PARSER_TIMEOUT_MS?.trim()
+    || undefined;
+  const timeoutMs = parseTimeoutMs(rawTimeout);
   return {
     ...(cmd ? { parserCmd: cmd } : {}),
     timeoutMs,

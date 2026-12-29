@@ -19,7 +19,11 @@ import sys
 from typing import Any, Dict, List, Optional
 
 
-INV_RE = re.compile(r"\b(?:INVOICE(?:\s*NO\.?)?|INV)[-#:\s]+([A-Z0-9][A-Z0-9/-]{2,32})\b", re.IGNORECASE)
+EXPLICIT_INV_RE = re.compile(
+    r"\b(?:INVOICE[ \t]*(?:NO\.?|NUMBER|#)|INV[ \t]*(?:NO\.?|#))[ \t]*[:#-]?[ \t]*([A-Z0-9][A-Z0-9/-]{2,32})\b",
+    re.IGNORECASE,
+)
+INV_RE = re.compile(r"\b(?:INVOICE|INV)(?:[-#:]|[ \t]+)(?:INV-)?([A-Z0-9][A-Z0-9/-]{2,32})\b", re.IGNORECASE)
 PO_RE = re.compile(r"\b(?:P\.O\.|PO)[-#:\s]+(?:PO-)?([A-Z0-9-]{3,32})\b", re.IGNORECASE)
 INR_RE = re.compile(r"(?:₹|INR|Rs\.?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", re.IGNORECASE)
 CUST_RE = re.compile(r"(?:Customer|Client|Buyer)\s*:\s*([^\r\n]{2,80})", re.IGNORECASE)
@@ -55,6 +59,16 @@ def to_paise(raw_amount: str) -> int:
     return int((dec * Decimal(100)).to_integral_value(rounding=ROUND_HALF_UP))
 
 
+def _find_invoice_number(text: str) -> Optional[str]:
+    explicit = EXPLICIT_INV_RE.search(text)
+    if explicit:
+        return explicit.group(1).strip()
+    fallback = INV_RE.search(text)
+    if fallback:
+        return fallback.group(1).strip()
+    return None
+
+
 def handle_v1(payload: Dict[str, Any]) -> Dict[str, Any]:
     subject = str(payload.get("subject", "") or "")
     body = str(payload.get("body", "") or "")
@@ -65,9 +79,8 @@ def handle_v1(payload: Dict[str, Any]) -> Dict[str, Any]:
     if cust:
         hint["customer_name"] = cust.group(1).strip()
 
-    inv = INV_RE.search(combined)
-    if inv:
-        raw_inv = inv.group(1).strip()
+    raw_inv = _find_invoice_number(combined)
+    if raw_inv:
         hint["invoice_number"] = raw_inv if raw_inv.upper().startswith("INV-") else f"INV-{raw_inv}"
 
     po = PO_RE.search(combined)
@@ -92,10 +105,10 @@ def handle_v1(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def parse_invoice_v2(combined: str) -> Optional[Dict[str, Any]]:
-    inv_m = INV_RE.search(combined)
+    inv_num = _find_invoice_number(combined)
     vendor_m = VENDOR_RE.search(combined)
     date_m = ISO_DATE_RE.search(combined)
-    if not (inv_m and vendor_m and date_m):
+    if not (inv_num and vendor_m and date_m):
         return None
 
     line_items: List[Dict[str, Any]] = []
@@ -112,12 +125,15 @@ def parse_invoice_v2(combined: str) -> Optional[Dict[str, Any]]:
     tax_m = TAX_RE.search(combined)
     grand_m = GRAND_TOTAL_RE.search(combined)
 
+    has_financial_data = bool(line_items or sub_m is not None or grand_m is not None)
     subtotal_paise = to_paise(sub_m.group(1)) if sub_m else sum(i["line_net_paise"] for i in line_items)
     total_tax_paise = to_paise(tax_m.group(1)) if tax_m else 0
     grand_total_paise = to_paise(grand_m.group(1)) if grand_m else subtotal_paise + total_tax_paise
 
     checks: List[str] = []
-    passed = True
+    passed = has_financial_data
+    if not has_financial_data:
+        checks.append("missing_financial_amounts")
     if line_items:
         lines_ok = all(
             (i["unit_price_paise"] - i["discount_paise"]) * i["quantity"] == i["line_net_paise"]
@@ -130,9 +146,10 @@ def parse_invoice_v2(combined: str) -> Optional[Dict[str, Any]]:
         checks.append("subtotal_sum_ok" if sum_ok else "subtotal_sum_mismatch")
         passed = passed and sum_ok
 
-    grand_ok = subtotal_paise + total_tax_paise == grand_total_paise
-    checks.append("grand_total_ok" if grand_ok else "grand_total_mismatch")
-    passed = passed and grand_ok
+    if has_financial_data:
+        grand_ok = subtotal_paise + total_tax_paise == grand_total_paise
+        checks.append("grand_total_ok" if grand_ok else "grand_total_mismatch")
+        passed = passed and grand_ok
 
     v_gstin = VENDOR_GSTIN_RE.search(combined)
     b_gstin = BUYER_GSTIN_RE.search(combined)
@@ -140,7 +157,7 @@ def parse_invoice_v2(combined: str) -> Optional[Dict[str, Any]]:
 
     invoice_hint: Dict[str, Any] = {
         "vendor_name": vendor_m.group(1).strip(),
-        "invoice_number": inv_m.group(1).strip(),
+        "invoice_number": inv_num,
         "invoice_date": date_m.group(1).strip(),
         "currency": "INR",
         "line_items": line_items,

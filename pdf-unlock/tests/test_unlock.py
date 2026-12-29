@@ -50,16 +50,26 @@ class _FakeDoc:
         self.closed = True
 
 
+class _FakeTools:
+    def __init__(self) -> None:
+        self.display_errors_calls = []
+
+    def mupdf_display_errors(self, value: bool) -> None:
+        self.display_errors_calls.append(value)
+
+
 class _FakeFitz:
     PDF_ENCRYPT_NONE = 0
 
     def __init__(self) -> None:
         self.last_doc = None
+        self.TOOLS = _FakeTools()
 
-    def open(self, stream: bytes, filetype: str = "pdf") -> _FakeDoc:
-        if not stream.startswith(b"%PDF-"):
+    def open(self, stream, filetype: str = "pdf") -> _FakeDoc:
+        raw = bytes(stream)
+        if not raw.startswith(b"%PDF-"):
             raise ValueError("not a pdf")
-        encrypted = b"ENCRYPTED" in stream
+        encrypted = b"ENCRYPTED" in raw
         doc = _FakeDoc(
             pages=["TAX INVOICE\nVendor: Northwind Supplies Pvt Ltd\nGrand Total: 11800.00"],
             encrypted=encrypted,
@@ -156,6 +166,7 @@ class PdfUnlockTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
         self.assertNotIn("unlocked_pdf_base64", body)
+        self.assertIn(False, self.fake_fitz.TOOLS.display_errors_calls)
 
 
 if __name__ == "__main__":

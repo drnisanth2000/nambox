@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import { SettingsConfigService } from '../setup/SettingsConfigService.js';
-import type { ServerPdfUnlocker } from './serverPdfUnlock.js';
+import {
+  createHttpServerPdfUnlocker,
+  ServerPdfUnlockError,
+  type ServerPdfUnlocker,
+} from './serverPdfUnlock.js';
+import { mountFilingRoutes } from './routes.js';
 import type { ActionProposal, ActionType, KillSwitchState } from '../../../web/src/api/contract.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { createGmailAttachmentFetcher } from '../pdf/propose.js';
@@ -792,5 +798,146 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     });
     expect(await settings.getSealedPdfPassword('hdfc_stmt')).toBe('synth-pw-42');
     expect(await settings.removeSealedPdfPassword('hdfc_stmt')).toBe(true);
+  });
+
+  it('W2-D4: uses canonical filename, seals terminal invalid_password, wipes HTTP body buffer, and gates /filing/propose opt-in', async () => {
+    const { store, proposals } = makeMemoryFilingStore();
+    const gdrive = new FakeGDriveClient();
+    const encryptedPdf = Buffer.from('%PDF-1.4\n%SYNTHETIC-ENCRYPTED\n%%EOF', 'utf8');
+    const encryptedHash = hashPdfBytes(encryptedPdf);
+
+    // 1. Decision A2: file_name is null at propose time, and named canonically after server unlock
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-pw-canon',
+      attachmentName: 'scan.pdf',
+      attachmentHash: encryptedHash,
+      target: 'gdrive',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-05-14',
+      passwordProtected: true,
+      allowServerPdfUnlock: true,
+      idempotencyKey: 'w2-d4-canon-1',
+    });
+    expect(proposed.params.file_name).toBeNull();
+    proposals.set(proposed.id, { ...proposed, state: 'approved' });
+
+    // Verify canonical YYYY-MM-DD filename is used on GDrive upload after server unlock
+    const gdriveCanon = new FakeGDriveClient();
+    const okUnlocker: ServerPdfUnlocker = {
+      async unlockInMemory() {
+        return {
+          pagesText: ['Bank: Synthetic Metro Bank'],
+          unlockedPdfBytes: Buffer.from('%PDF-1.4\n%UNLOCKED\n%%EOF', 'utf8'),
+        };
+      },
+    };
+    const okProp = await proposeUnifiedFiling(store, {
+      mailId: 'mail-pw-canon-ok',
+      attachmentName: 'scan.pdf',
+      attachmentHash: encryptedHash,
+      target: 'gdrive',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-05-14',
+      passwordProtected: true,
+      allowServerPdfUnlock: true,
+      idempotencyKey: 'w2-d4-canon-ok-1',
+    });
+    proposals.set(okProp.id, { ...okProp, state: 'approved' });
+    await executeApprovedFiling(
+      {
+        store,
+        gdrive: gdriveCanon,
+        allowServerPdfUnlock: true,
+        serverPdfUnlocker: okUnlocker,
+        resolvePdfPassword: async () => 'synth-pw',
+        fetchPdfBytes: async () => Buffer.from(encryptedPdf),
+        now: () => new Date('2026-05-14T10:00:00Z'),
+      },
+      okProp.id,
+    );
+    expect([...gdriveCanon.files.values()][0]?.name).toBe('2026-05-14 Personal Bank Statements.pdf');
+
+    // 2. Permanent invalid_password error seals outcome='failed' with pdf_unlock_invalid_password
+    const badPwUnlocker: ServerPdfUnlocker = {
+      async unlockInMemory() {
+        throw new ServerPdfUnlockError(422, 'invalid_password', 'PDF password is incorrect');
+      },
+    };
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          allowServerPdfUnlock: true,
+          serverPdfUnlocker: badPwUnlocker,
+          resolvePdfPassword: async () => 'wrong-pw',
+          fetchPdfBytes: async () => Buffer.from(encryptedPdf),
+        },
+        proposed.id,
+      ),
+    ).rejects.toBeInstanceOf(ServerPdfUnlockError);
+    const failedProp = proposals.get(proposed.id);
+    expect(failedProp?.outcome).toBe('failed');
+    expect((failedProp?.receipt as { error_code?: string })?.error_code).toBe('pdf_unlock_invalid_password');
+
+    // 3. createHttpServerPdfUnlocker wipes the transmitted Uint8Array body buffer in finally
+    let capturedBody: Uint8Array | null = null;
+    const httpUnlocker = createHttpServerPdfUnlocker({
+      baseUrl: 'http://pdf-unlock.internal:5002',
+      fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+        capturedBody = init?.body as Uint8Array;
+        return new Response(JSON.stringify({ ok: true, page_count: 1, pages_text: ['Hello'] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    await httpUnlocker.unlockInMemory({
+      encryptedBytes: Buffer.from(encryptedPdf),
+      password: 'synth-secret-password',
+    });
+    expect(capturedBody).not.toBeNull();
+    expect(capturedBody!.every((b) => b === 0)).toBe(true);
+
+    // 4. /filing/propose allows protected gdrive when opt-in + unlocker configured, and rejects when disabled
+    const appDisabled = new Hono();
+    mountFilingRoutes(appDisabled, { records: store, allowServerPdfUnlock: false, serverPdfUnlocker: badPwUnlocker });
+    const resDisabled = await appDisabled.request('/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'k-dis-1' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'scan.pdf',
+        attachment_hash: encryptedHash,
+        target: 'gdrive',
+        workspace: 'Personal',
+        category: 'Bank Statements',
+        document_date: '2026-05-14',
+        password_protected: true,
+      }),
+    });
+    expect(resDisabled.status).toBe(422);
+
+    const appEnabled = new Hono();
+    mountFilingRoutes(appEnabled, { records: store, allowServerPdfUnlock: true, serverPdfUnlocker: badPwUnlocker });
+    const resEnabled = await appEnabled.request('/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'k-en-1' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'scan.pdf',
+        attachment_hash: encryptedHash,
+        target: 'gdrive',
+        workspace: 'Personal',
+        category: 'Bank Statements',
+        document_date: '2026-05-14',
+        password_protected: true,
+      }),
+    });
+    expect(resEnabled.status).toBe(201);
+    const createdProp = (await resEnabled.json()) as { params: Record<string, unknown> };
+    expect(createdProp.params.file_name).toBeNull();
   });
 });

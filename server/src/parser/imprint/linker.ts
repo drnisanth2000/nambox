@@ -44,10 +44,12 @@ function lineNetMatchesExactly(
     return netUnit * BigInt(quantity) === BigInt(expectedNetPaise);
   }
 
-  // Exact decimal scaling (up to 3 fractional digits, zero rounding tolerance)
-  const qtyMilli = Math.round(quantity * 1000);
-  if (Math.abs(qtyMilli / 1000 - quantity) > 1e-9) return false;
-  const scaled = netUnit * BigInt(qtyMilli);
+  // Require exact decimal representability at up to 3 fractional digits (zero rounding tolerance).
+  const qtyStr = String(quantity);
+  const decMatch = /^(\d+)\.(\d{1,3})$/.exec(qtyStr);
+  if (!decMatch) return false;
+  const qtyMilli = BigInt(decMatch[1]!) * 1000n + BigInt(decMatch[2]!.padEnd(3, '0'));
+  const scaled = netUnit * qtyMilli;
   if (scaled % 1000n !== 0n) return false;
   return scaled / 1000n === BigInt(expectedNetPaise);
 }
@@ -206,6 +208,25 @@ export function verifyImprintArithmeticAndAgreement(
     failures.push('line_item_count_mismatch');
   } else {
     checks.push('line_item_count_agreement_ok');
+    const normDesc = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    let allItemsMatch = true;
+    for (let i = 0; i < llmCount; i += 1) {
+      const a = llmTranscription.line_items[i]!;
+      const b = recipeParse.line_items[i]!;
+      if (
+        normDesc(a.description) !== normDesc(b.description)
+        || a.quantity !== b.quantity
+        || a.unit_price_paise !== b.unit_price_paise
+        || a.discount_paise !== b.discount_paise
+        || a.line_net_paise !== b.line_net_paise
+      ) {
+        failures.push(`line_item_${i}_agreement_mismatch`);
+        allItemsMatch = false;
+      }
+    }
+    if (allItemsMatch) {
+      checks.push('line_items_fields_agreement_ok');
+    }
   }
 
   return { ok: failures.length === 0, checks, failures };

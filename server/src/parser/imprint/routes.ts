@@ -7,6 +7,7 @@
 //   POST /api/v1/finance/imprint/recipes/:id/override
 //   GET  /api/v1/accounting/connectors
 import type { Context, Hono } from 'hono';
+import type { NamBoxApi } from '../../../../web/src/api/contract.js';
 import {
   listAccountingConnectors,
   type AccountingConnectorRegistry,
@@ -25,6 +26,7 @@ import {
 export interface ImprintAndAccountingRouteDeps {
   imprint?: ImprintRecipeService;
   accountingRegistry?: AccountingConnectorRegistry;
+  records?: Pick<NamBoxApi, 'getRecord'>;
   onRecordChanged?: (recordId?: string) => void;
 }
 
@@ -98,6 +100,35 @@ export function mountImprintAndAccountingRoutes(
       const redactedPages = Array.isArray(body.redacted_pages_text)
         ? body.redacted_pages_text.filter((p): p is string => typeof p === 'string')
         : undefined;
+      let derivedSensitivity = typeof body.sensitivity === 'string' ? body.sensitivity : undefined;
+      let derivedPhiFlag = body.is_patient_or_classified === true;
+      let derivedRecordFields =
+        body.record_fields && typeof body.record_fields === 'object' && !Array.isArray(body.record_fields)
+          ? (body.record_fields as Record<string, unknown>)
+          : undefined;
+      if (typeof body.record_id === 'string' && body.record_id.trim()) {
+        if (!deps.records) {
+          return c.json({ code: 'not_built', message: 'Record store is not configured for record_id lookup' }, 501);
+        }
+        const storedRec = await deps.records.getRecord(body.record_id.trim());
+        if (!storedRec) {
+          throw new ImprintNotFoundError(`Source record not found: ${body.record_id.trim()}`);
+        }
+        const storedFields = (storedRec.current?.fields ?? {}) as Record<string, unknown>;
+        derivedRecordFields = { ...derivedRecordFields, ...storedFields };
+        if (storedRec.has_encrypted_fields) {
+          derivedPhiFlag = true;
+        }
+        const recSens =
+          (typeof storedRec.sensitivity === 'string' && storedRec.sensitivity.trim()
+            ? storedRec.sensitivity.trim()
+            : undefined)
+          ?? (typeof storedFields.sensitivity === 'string' && storedFields.sensitivity.trim()
+            ? storedFields.sensitivity.trim()
+            : undefined);
+        if (recSens) derivedSensitivity = recSens;
+      }
+
       const result = await deps.imprint.compileFromPdf({
         pdf_pages_text: pdfPages,
         ...(redactedPages ? { redacted_pages_text: redactedPages } : {}),
@@ -106,10 +137,9 @@ export function mountImprintAndAccountingRoutes(
           ? { llm_transcription: body.llm_transcription as ParsedInvoice }
           : {}),
         ...(typeof body.vendor_hint === 'string' ? { vendor_hint: body.vendor_hint } : {}),
-        ...(typeof body.is_patient_or_classified === 'boolean'
-          ? { is_patient_or_classified: body.is_patient_or_classified }
-          : {}),
-        ...(typeof body.sensitivity === 'string' ? { sensitivity: body.sensitivity } : {}),
+        ...(derivedPhiFlag ? { is_patient_or_classified: true } : {}),
+        ...(derivedSensitivity !== undefined ? { sensitivity: derivedSensitivity } : {}),
+        ...(derivedRecordFields !== undefined ? { record_fields: derivedRecordFields } : {}),
         ...(Array.isArray(body.known_names)
           ? { known_names: body.known_names.filter((v): v is string => typeof v === 'string') }
           : {}),

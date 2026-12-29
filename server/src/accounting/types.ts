@@ -136,6 +136,8 @@ export interface ApprovedActionSubmission {
   approved_action_proposal_id: string;
   /** Canonical deal or record UUID bound to the approved proposal. */
   record_id: string;
+  /** Confirmed external accounting reference (e.g. Zoho Books bill/deal ID); required before marking filed. */
+  external_filing_ref?: string;
   /** Optional provider-specific payload preview already bound to the approved proposal. */
   payload?: AccountingBillPayload | AccountingStatementPayload;
 }

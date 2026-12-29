@@ -87,6 +87,37 @@ class FinanceWorkerStubTests(unittest.TestCase):
         self.assertTrue(out["reconciliation"]["passed"])
         self.assertEqual(out["statement_hint"]["closing_balance_paise"], 4820000)
 
+    def test_v2_prefers_explicit_invoice_no_over_heading_next_line(self) -> None:
+        out = self._run(
+            {
+                "version": 2,
+                "subject": "Monthly document",
+                "body": "",
+                "pdf_pages_text": [
+                    "TAX INVOICE\nVendor: Northwind Supplies Pvt Ltd\nInvoice No: INV-2026-0042\nInvoice Date: 2026-05-14\nGrand Total: 1000.00"
+                ],
+            }
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["doc_type"], "invoice")
+        self.assertEqual(out["invoice_hint"]["invoice_number"], "INV-2026-0042")
+
+    def test_v2_missing_financial_amounts_fails_reconciliation(self) -> None:
+        out = self._run(
+            {
+                "version": 2,
+                "subject": "Doc",
+                "body": "",
+                "pdf_pages_text": [
+                    "Vendor: Northwind Supplies Pvt Ltd\nInvoice No: INV-2026-0042\nInvoice Date: 2026-05-14"
+                ],
+            }
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["doc_type"], "invoice")
+        self.assertFalse(out["reconciliation"]["passed"])
+        self.assertIn("missing_financial_amounts", out["reconciliation"]["checks"])
+
 
 if __name__ == "__main__":
     unittest.main()

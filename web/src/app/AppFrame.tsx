@@ -989,6 +989,7 @@ function AuthenticatedShell({
       setSyncErrorBaselineAt(undefined)
       setSyncErrorSinceGen(null)
       setPaletteOpen(false)
+      setSnippetsQuickPopOpen(false)
       setNewDialogOpen(false)
       setExpandedWhileCompact(false)
     }

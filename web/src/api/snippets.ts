@@ -73,6 +73,9 @@ async function parseSnippetResponse<T>(res: Response): Promise<T> {
   if (res.ok) {
     return (await res.json()) as T
   }
+  if (res.status === 401 && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+  }
   let code = `http_${res.status}`
   let message = `Request failed (${res.status})`
   try {

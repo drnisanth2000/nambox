@@ -1,6 +1,8 @@
 // V2-28a: Compact Quick-Pop Snippets overlay (`Cmd+Shift+S` / `Ctrl+Shift+S`).
-// Accessible from anywhere in NamBox (Esc to close) with 1-click copy-card and copy-line.
-import { useEffect, useMemo, useRef, useState } from 'react'
+// Accessible from anywhere in NamBox (Esc to close) with 1-click copy-card and copy-line,
+// deterministic wipe on logout/401/CF re-auth, focus restoration, and Tab focus trapping.
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { listSnippets, type SnippetItem } from '../../api/snippets'
 import { Icon } from '../../app/icons'
 import { navigate } from '../../app/router'
@@ -14,6 +16,9 @@ export interface SnippetsQuickPopProps {
   onClose: () => void
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
 export function SnippetsQuickPop({
   open,
   activeWorkspace = null,
@@ -25,7 +30,39 @@ export function SnippetsQuickPop({
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const searchRef = useRef<HTMLInputElement | null>(null)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
   const clipboard = useSnippetClipboard(true)
+
+  // Wipe local snippet state immediately on logout, 401, or CF Access re-auth expiry (`V2-25`).
+  useEffect(() => {
+    const wipeState = () => {
+      setItems([])
+      setQuery('')
+      setError(null)
+    }
+    window.addEventListener('nambox:unauthorized', wipeState)
+    window.addEventListener('nambox:logout', wipeState)
+    window.addEventListener(CF_REAUTH_EVENT, wipeState)
+    return () => {
+      window.removeEventListener('nambox:unauthorized', wipeState)
+      window.removeEventListener('nambox:logout', wipeState)
+      window.removeEventListener(CF_REAUTH_EVENT, wipeState)
+    }
+  }, [])
+
+  // Restore previously focused element when Quick-Pop closes.
+  useEffect(() => {
+    if (open) {
+      previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    } else if (previousFocusRef.current) {
+      const prev = previousFocusRef.current
+      previousFocusRef.current = null
+      if (typeof prev.focus === 'function') {
+        prev.focus()
+      }
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
@@ -44,11 +81,36 @@ export function SnippetsQuickPop({
       .finally(() => {
         if (!cancelled) setLoading(false)
       })
-    setTimeout(() => searchRef.current?.focus(), 0)
+    const focusTimer = setTimeout(() => {
+      if (!cancelled) searchRef.current?.focus()
+    }, 0)
     return () => {
       cancelled = true
+      clearTimeout(focusTimer)
     }
   }, [open, fetchImpl])
+
+  const handleDialogKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Tab') return
+    const dialog = dialogRef.current
+    if (!dialog) return
+    const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+      (el) => el.tabIndex !== -1,
+    )
+    if (focusables.length === 0) return
+    const first = focusables[0]!
+    const last = focusables[focusables.length - 1]!
+    const active = document.activeElement as HTMLElement | null
+    if (e.shiftKey) {
+      if (!active || active === first || !dialog.contains(active)) {
+        e.preventDefault()
+        last.focus()
+      }
+    } else if (!active || active === last || !dialog.contains(active)) {
+      e.preventDefault()
+      first.focus()
+    }
+  }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -82,11 +144,13 @@ export function SnippetsQuickPop({
       }}
     >
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Snippets Quick-Pop"
         className={css.quickDialog}
         data-testid="snippets-quickpop"
+        onKeyDown={handleDialogKeyDown}
       >
         <div className={css.quickHeader}>
           <h2 className={css.quickTitle}>
@@ -122,9 +186,13 @@ export function SnippetsQuickPop({
 
           {clipboard.copiedLabel ? (
             <div
-              role="status"
+              role={clipboard.copyFailed ? 'alert' : 'status'}
               aria-live="polite"
-              className={`${css.banner} ${clipboard.isSensitive ? css.sensitiveBanner : ''}`}
+              className={
+                clipboard.copyFailed
+                  ? css.errorBanner
+                  : `${css.banner} ${clipboard.isSensitive ? css.sensitiveBanner : ''}`
+              }
               data-testid="snippets-quickpop-status"
             >
               <span>

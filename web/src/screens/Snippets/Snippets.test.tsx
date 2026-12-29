@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { SnippetItem } from '../../api/snippets'
+import { listSnippets, SnippetApiError, type SnippetItem } from '../../api/snippets'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { fixedClock } from '../../api/clock'
 import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
@@ -297,5 +298,187 @@ describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert'
     await waitFor(() => {
       expect(clipboardWriteMock).toHaveBeenCalledWith('Suite 402, Harbor View Plaza')
     })
+  })
+
+  it('dispatches nambox:unauthorized on HTTP 401 in snippets API client before throwing SnippetApiError', async () => {
+    const unauthorizedListener = vi.fn()
+    window.addEventListener('nambox:unauthorized', unauthorizedListener)
+    try {
+      const fetchMock = vi.fn(async () =>
+        makeJsonResponse({ code: 'unauthorized', message: 'Session expired' }, 401),
+      )
+      await expect(
+        listSnippets({}, { fetchImpl: fetchMock as unknown as typeof globalThis.fetch }),
+      ).rejects.toBeInstanceOf(SnippetApiError)
+      expect(unauthorizedListener).toHaveBeenCalledTimes(1)
+    } finally {
+      window.removeEventListener('nambox:unauthorized', unauthorizedListener)
+    }
+  })
+
+  it('wipes sensitive clipboard on unmount and auth events, and reports clipboard write failure honestly', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+    const { unmount } = render(
+      <Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />,
+    )
+
+    expect(await screen.findByText('Synthetic Bank Transfer')).toBeTruthy()
+
+    // Copy sensitive line -> triggers unmount wipe
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[1]!.id}-1`))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('IFSC: DEMO0001234')
+    })
+
+    // Logout event immediately wipes sensitive clipboard
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('')
+    })
+    unmount()
+
+    // Failed clipboard write reports honest error without claiming Copied or starting countdown
+    clipboardWriteMock.mockRejectedValueOnce(new Error('Clipboard permission denied'))
+    const { unmount: unmount2 } = render(
+      <Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />,
+    )
+    expect(await screen.findByText('Synthetic Bank Transfer')).toBeTruthy()
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[1]!.id}-1`))
+    const banner = await screen.findByTestId('snippets-copy-banner')
+    expect(banner.textContent).toBe('Could not copy to clipboard')
+    expect(banner.textContent).not.toContain('Copied')
+    expect(banner.textContent).not.toContain('clearing')
+    expect(banner.getAttribute('role')).toBe('alert')
+    unmount2()
+  })
+
+  it('wipes Snippets and SnippetsQuickPop state on auth expiry/logout events', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+    render(<Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />)
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+
+    const searchInput = screen.getByTestId('snippets-search-input') as HTMLInputElement
+    fireEvent.change(searchInput, { target: { value: 'marina' } })
+    expect(searchInput.value).toBe('marina')
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+    })
+    await waitFor(() => {
+      expect(screen.queryByText('Synthetic Office Address')).toBeNull()
+      expect(searchInput.value).toBe('')
+    })
+  })
+
+  it('ignores stale out-of-order loadSnippets response when newer load completes first', async () => {
+    let resolveFirst!: (res: Response) => void
+    let callCount = 0
+    const fetchMock = vi.fn(() => {
+      callCount += 1
+      if (callCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve
+        })
+      }
+      return Promise.resolve(makeJsonResponse({ snippets: [SAMPLE_SNIPPETS[1]!], total_count: 1 }))
+    })
+
+    const { rerender } = render(
+      <Snippets refreshTick={0} fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />,
+    )
+
+    // Trigger second load while first is still in flight
+    rerender(<Snippets refreshTick={1} fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />)
+    expect(await screen.findByText('Synthetic Bank Transfer')).toBeTruthy()
+    expect(screen.queryByText('Synthetic Office Address')).toBeNull()
+
+    // Now resolve the older first request — it must NOT overwrite newer state
+    await act(async () => {
+      resolveFirst(makeJsonResponse({ snippets: [SAMPLE_SNIPPETS[0]!], total_count: 1 }))
+      await Promise.resolve()
+    })
+    expect(screen.getByText('Synthetic Bank Transfer')).toBeTruthy()
+    expect(screen.queryByText('Synthetic Office Address')).toBeNull()
+  })
+
+  it('traps Tab focus inside SnippetsQuickPop and restores previous focus on close', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+    const triggerBtn = document.createElement('button')
+    triggerBtn.textContent = 'Trigger'
+    document.body.appendChild(triggerBtn)
+    triggerBtn.focus()
+    expect(document.activeElement).toBe(triggerBtn)
+
+    try {
+      const { rerender } = render(
+        <SnippetsQuickPop
+          open
+          fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+          onClose={() => {}}
+        />,
+      )
+      expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+
+      const dialog = screen.getByTestId('snippets-quickpop')
+      const manageBtn = screen.getByTestId('snippets-quickpop-manage')
+      manageBtn.focus()
+      fireEvent.keyDown(dialog, { key: 'Tab' })
+      // Wrapped around to first focusable inside dialog (Close button)
+      expect(dialog.contains(document.activeElement)).toBe(true)
+
+      rerender(
+        <SnippetsQuickPop
+          open={false}
+          fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+          onClose={() => {}}
+        />,
+      )
+      expect(document.activeElement).toBe(triggerBtn)
+    } finally {
+      triggerBtn.remove()
+    }
+  })
+
+  it('reuses the same Idempotency-Key across retries of the same create intent', async () => {
+    const seenKeys: string[] = []
+    let postAttempt = 0
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        return makeJsonResponse({ snippets: [], total_count: 0 })
+      }
+      if (method === 'POST' && String(input).endsWith('/api/v1/snippets')) {
+        postAttempt += 1
+        const headers = new Headers(init?.headers)
+        const key = headers.get('idempotency-key') ?? ''
+        seenKeys.push(key)
+        if (postAttempt === 1) {
+          return makeJsonResponse({ code: 'temp_error', message: 'Temporary failure' }, 500)
+        }
+        return makeJsonResponse({ snippet: SAMPLE_SNIPPETS[0]! }, 201)
+      }
+      return makeJsonResponse({}, 404)
+    })
+
+    render(<Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />)
+    await screen.findByTestId('snippets-empty')
+
+    fireEvent.click(screen.getByTestId('snippets-new-btn'))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Retry Test' } })
+    fireEvent.change(screen.getByLabelText(/Lines/), { target: { value: 'Line 1' } })
+
+    // First attempt fails
+    fireEvent.click(screen.getByTestId('snippets-save-btn'))
+    expect(await screen.findByTestId('snippets-form-error')).toBeTruthy()
+
+    // Retry without editing inputs -> must reuse identical Idempotency-Key
+    fireEvent.click(screen.getByTestId('snippets-save-btn'))
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+
+    expect(seenKeys.length).toBe(2)
+    expect(seenKeys[0]).toBeTruthy()
+    expect(seenKeys[1]).toBe(seenKeys[0])
   })
 })

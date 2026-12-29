@@ -3,6 +3,7 @@
 // auto-clear, never vault/PHI), draggable & keyboard-accessible card reordering persisted via
 // POST /api/v1/snippets/reorder, top-icon full-card copy, and per-line single-line copy.
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from 'react'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import {
   createSnippet,
   deleteSnippet,
@@ -64,7 +65,39 @@ export function Snippets({
   const [reordering, setReordering] = useState<boolean>(false)
 
   const searchRef = useRef<HTMLInputElement | null>(null)
+  const mountedRef = useRef<boolean>(true)
+  const loadGenRef = useRef<number>(0)
+  const createIdemKeyRef = useRef<string | null>(null)
   const clipboard = useSnippetClipboard(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    const wipeState = () => {
+      loadGenRef.current += 1
+      createIdemKeyRef.current = null
+      setItems([])
+      setSearchQuery('')
+      setError(null)
+      setFormOpen(false)
+      setEditingId(null)
+      setFormError(null)
+    }
+    window.addEventListener('nambox:unauthorized', wipeState)
+    window.addEventListener('nambox:logout', wipeState)
+    window.addEventListener(CF_REAUTH_EVENT, wipeState)
+    return () => {
+      mountedRef.current = false
+      loadGenRef.current += 1
+      window.removeEventListener('nambox:unauthorized', wipeState)
+      window.removeEventListener('nambox:logout', wipeState)
+      window.removeEventListener(CF_REAUTH_EVENT, wipeState)
+    }
+  }, [])
+
+  // Reset per-intent idempotency key whenever create form inputs change.
+  useEffect(() => {
+    createIdemKeyRef.current = null
+  }, [editingId, title, body, formWorkspace, sensitivity, mediaRef, tagsInput])
 
   const workspaceChoices = useMemo(() => {
     const seen = new Set<string>()
@@ -86,15 +119,20 @@ export function Snippets({
   }, [workspaces, items])
 
   const loadSnippets = useCallback(async () => {
+    const gen = ++loadGenRef.current
     setLoading(true)
     setError(null)
     try {
       const res = await listSnippets({}, { ...(fetchImpl ? { fetchImpl } : {}) })
+      if (!mountedRef.current || gen !== loadGenRef.current) return
       setItems(res.snippets)
     } catch (err) {
+      if (!mountedRef.current || gen !== loadGenRef.current) return
       setError(err instanceof Error ? err.message : 'Could not load snippets.')
     } finally {
-      setLoading(false)
+      if (mountedRef.current && gen === loadGenRef.current) {
+        setLoading(false)
+      }
     }
   }, [fetchImpl])
 
@@ -142,6 +180,7 @@ export function Snippets({
   }, [items, workspaceFilter, searchQuery])
 
   const openCreateForm = () => {
+    createIdemKeyRef.current = null
     setEditingId(null)
     setTitle('')
     setBody('')
@@ -154,6 +193,7 @@ export function Snippets({
   }
 
   const openEditForm = (snippet: SnippetItem) => {
+    createIdemKeyRef.current = null
     setEditingId(snippet.id)
     setTitle(snippet.title)
     setBody(snippet.body)
@@ -166,6 +206,7 @@ export function Snippets({
   }
 
   const closeForm = () => {
+    createIdemKeyRef.current = null
     setFormOpen(false)
     setEditingId(null)
     setFormError(null)
@@ -204,8 +245,12 @@ export function Snippets({
           },
           { ...(fetchImpl ? { fetchImpl } : {}) },
         )
+        if (!mountedRef.current) return
+        loadGenRef.current += 1
         setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
       } else {
+        const idempotencyKey = createIdemKeyRef.current ?? makeSnippetIdempotencyKey()
+        createIdemKeyRef.current = idempotencyKey
         const created = await createSnippet(
           {
             title: cleanTitle,
@@ -217,17 +262,22 @@ export function Snippets({
           },
           {
             ...(fetchImpl ? { fetchImpl } : {}),
-            idempotencyKey: makeSnippetIdempotencyKey(),
+            idempotencyKey,
           },
         )
-        setItems((prev) => [...prev, created])
+        if (!mountedRef.current) return
+        createIdemKeyRef.current = null
+        loadGenRef.current += 1
+        setItems((prev) => (prev.some((it) => it.id === created.id) ? prev : [...prev, created]))
       }
       onMutated?.()
       closeForm()
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Could not save snippet.')
+      if (mountedRef.current) {
+        setFormError(err instanceof Error ? err.message : 'Could not save snippet.')
+      }
     } finally {
-      setSaving(false)
+      if (mountedRef.current) setSaving(false)
     }
   }
 
@@ -235,17 +285,22 @@ export function Snippets({
     setError(null)
     try {
       await deleteSnippet(snippet.id, { ...(fetchImpl ? { fetchImpl } : {}) })
+      if (!mountedRef.current) return
+      loadGenRef.current += 1
       setItems((prev) => prev.filter((it) => it.id !== snippet.id))
       if (editingId === snippet.id) closeForm()
       onMutated?.()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not delete snippet.')
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not delete snippet.')
+      }
     }
   }
 
   const persistOrder = useCallback(
     async (nextFullOrder: SnippetItem[]) => {
       const previous = items
+      loadGenRef.current += 1
       setItems(nextFullOrder.map((it, idx) => ({ ...it, order_index: idx })))
       setReordering(true)
       setError(null)
@@ -254,13 +309,16 @@ export function Snippets({
           nextFullOrder.map((it) => it.id),
           { ...(fetchImpl ? { fetchImpl } : {}) },
         )
+        if (!mountedRef.current) return
+        loadGenRef.current += 1
         setItems(res.snippets)
         onMutated?.()
       } catch (err) {
+        if (!mountedRef.current) return
         setItems(previous)
         setError(err instanceof Error ? err.message : 'Could not save snippet order.')
       } finally {
-        setReordering(false)
+        if (mountedRef.current) setReordering(false)
       }
     },
     [fetchImpl, items, onMutated],
@@ -380,10 +438,14 @@ export function Snippets({
 
       {clipboard.copiedLabel ? (
         <div
-          role="status"
+          role={clipboard.copyFailed ? 'alert' : 'status'}
           aria-live="polite"
           data-testid="snippets-copy-banner"
-          className={`${css.banner} ${clipboard.isSensitive ? css.sensitiveBanner : ''}`}
+          className={
+            clipboard.copyFailed
+              ? css.errorBanner
+              : `${css.banner} ${clipboard.isSensitive ? css.sensitiveBanner : ''}`
+          }
         >
           <span>
             {clipboard.copiedLabel}

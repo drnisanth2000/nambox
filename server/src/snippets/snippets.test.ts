@@ -367,4 +367,76 @@ describe('V2-28a Server: Multi-Line Snippets (unit + Postgres 17 integration)', 
       }
     });
   });
+
+  describe('adversarial hardening regressions (media_ref schemes & obfuscated PHI/vault tokens)', () => {
+    it('rejects unsafe/obfuscated media_ref schemes and underscore/Unicode PHI/vault workspaces & tags with 422', async () => {
+      const app = createApp({ snippets: snippetsA, tenantId: tenantA });
+
+      const unsafeMediaRefs = [
+        'file:///etc/passwd',
+        '\u200Bjavascript:alert(1)',
+        'java\tscript:alert(1)',
+        'blob:https://example.test/123',
+        'about:blank',
+        'data:text/html,<script>alert(1)</script>',
+        'vbscript:msgbox(1)',
+      ];
+      for (const media_ref of unsafeMediaRefs) {
+        const res = await app.request('/api/v1/snippets', {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({
+            title: 'Unsafe Media Ref Test',
+            body: 'Line 1',
+            media_ref,
+          }),
+        });
+        expect(res.status).toBe(422);
+      }
+
+      const forbiddenTokens = [
+        'patient_records',
+        'vault_keys',
+        'ｖａｕｌｔ',
+        'pa\u200Btient',
+        'clinical_notes',
+        'phi_export',
+      ];
+      for (const token of forbiddenTokens) {
+        const wsRes = await app.request('/api/v1/snippets', {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({
+            title: 'Forbidden Workspace Test',
+            body: 'Line 1',
+            workspace: token,
+          }),
+        });
+        expect(wsRes.status).toBe(422);
+
+        const tagRes = await app.request('/api/v1/snippets', {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({
+            title: 'Forbidden Tag Test',
+            body: 'Line 1',
+            tags: [token],
+          }),
+        });
+        expect(tagRes.status).toBe(422);
+      }
+
+      // Safe https URL and scheme-less relative path remain allowed
+      const safeHttpsRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Safe HTTPS Media Ref',
+          body: 'Line 1',
+          media_ref: 'https://assets.example.test/cards/office-map.png',
+        }),
+      });
+      expect(safeHttpsRes.status).toBe(201);
+    });
+  });
 });

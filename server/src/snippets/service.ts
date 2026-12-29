@@ -34,8 +34,10 @@ export const MAX_SNIPPET_TAG_LEN = 64;
 export const MAX_SNIPPET_REORDER_IDS = 500;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const FORBIDDEN_PHI_OR_VAULT_RE = /\b(patient|patients|clinical|clinic|medical|vault|phi)\b/i;
-const UNSAFE_MEDIA_SCHEME_RE = /^\s*(?:javascript|vbscript|data):/i;
+const FORBIDDEN_PHI_OR_VAULT_RE = /(?:^|[^a-z0-9])(patient|patients|clinical|clinic|medical|vault|phi)(?:$|[^a-z0-9])/;
+const STRIP_CTRL_AND_FORMAT_RE = /[\u0000-\u001f\u007f\p{Cf}]+/gu;
+const URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+const SAFE_HTTPS_URL_RE = /^https:\/\/[^\s]+$/i;
 
 export class SnippetNotFoundError extends Error {
   readonly status = 404 as const;
@@ -123,7 +125,7 @@ function assertUuid(id: string, label = 'id'): void {
 }
 
 function normalizeToken(raw: string): string {
-  return raw.normalize('NFKC').replace(/\p{Cf}/gu, '').trim().toLowerCase();
+  return raw.normalize('NFKC').replace(STRIP_CTRL_AND_FORMAT_RE, '').trim().toLowerCase();
 }
 
 export function validateSnippetSensitivity(raw: unknown): SnippetSensitivity {
@@ -194,7 +196,7 @@ function validateWorkspace(raw: unknown): string | null {
   if (trimmed.length > MAX_SNIPPET_WORKSPACE_LEN) {
     throw new SnippetValidationError(`workspace cannot exceed ${MAX_SNIPPET_WORKSPACE_LEN} characters`);
   }
-  if (FORBIDDEN_PHI_OR_VAULT_RE.test(trimmed)) {
+  if (FORBIDDEN_PHI_OR_VAULT_RE.test(normalizeToken(trimmed))) {
     throw new SnippetValidationError('Snippets cannot belong to a patient, clinical, PHI, or vault workspace');
   }
   return trimmed;
@@ -205,15 +207,17 @@ function validateMediaRef(raw: unknown): string | null {
   if (typeof raw !== 'string') {
     throw new SnippetValidationError('media_ref must be a string or null');
   }
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (trimmed.length > MAX_SNIPPET_MEDIA_REF_LEN) {
+  const cleaned = raw.replace(STRIP_CTRL_AND_FORMAT_RE, '').trim();
+  if (!cleaned) return null;
+  if (cleaned.length > MAX_SNIPPET_MEDIA_REF_LEN) {
     throw new SnippetValidationError(`media_ref cannot exceed ${MAX_SNIPPET_MEDIA_REF_LEN} characters`);
   }
-  if (UNSAFE_MEDIA_SCHEME_RE.test(trimmed)) {
-    throw new SnippetValidationError('media_ref uses an unsupported URI scheme');
+  if (URI_SCHEME_RE.test(cleaned)) {
+    if (!SAFE_HTTPS_URL_RE.test(cleaned)) {
+      throw new SnippetValidationError('media_ref uses an unsupported URI scheme');
+    }
   }
-  return trimmed;
+  return cleaned;
 }
 
 function validateTags(raw: unknown): string[] {
@@ -229,12 +233,12 @@ function validateTags(raw: unknown): string[] {
     if (trimmed.length > MAX_SNIPPET_TAG_LEN) {
       throw new SnippetValidationError(`Each tag cannot exceed ${MAX_SNIPPET_TAG_LEN} characters`);
     }
-    if (FORBIDDEN_PHI_OR_VAULT_RE.test(trimmed)) {
+    const normalized = normalizeToken(trimmed);
+    if (FORBIDDEN_PHI_OR_VAULT_RE.test(normalized)) {
       throw new SnippetValidationError('Snippets cannot use patient, clinical, PHI, or vault tags');
     }
-    const key = trimmed.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
       out.push(trimmed);
     }
   }

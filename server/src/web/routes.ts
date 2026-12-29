@@ -259,6 +259,7 @@ export interface ApiRouterDeps {
     gmailId: string;
     attachmentHash?: string;
     attachmentName?: string;
+    attachmentIndex?: number;
   }) => Promise<Buffer | Uint8Array | null>;
 }
 
@@ -360,13 +361,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     await next();
   });
 
-  const collectApprovedAttachmentIds = async (): Promise<Set<string>> => {
+  const collectProtectedAttachmentIds = async (): Promise<Set<string> | null> => {
     const keep = new Set<string>();
     if (!deps.records?.listActionProposals) return keep;
     try {
       const actions = await deps.records.listActionProposals({ include: 'all' });
       for (const act of actions) {
-        if (act.state !== 'approved' || act.outcome !== null) continue;
+        // Protect both approved (queued/in-progress) AND pending proposals so an approval racing
+        // with logout/401 or a queued Outbox send never loses its staged attachment.
+        if ((act.state !== 'approved' && act.state !== 'pending') || act.outcome !== null) continue;
         const atts = act.params?.attachments;
         if (!Array.isArray(atts)) continue;
         for (const item of atts) {
@@ -375,18 +378,23 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           }
         }
       }
+      return keep;
     } catch {
-      // Fail open on read error only for preservation list; never block logout/auth paths.
+      // Fail safe: on DB read error, abort destructive staged-attachment cleanup rather than
+      // falling back to an empty set and wiping approved Outbox attachments.
+      return null;
     }
-    return keep;
   };
 
   const wipeStagedForTenant = () => {
     if (!deps.stagedAttachments) return;
     const store = deps.stagedAttachments;
     const tid = deps.tenantId ?? 'default-tenant';
-    void collectApprovedAttachmentIds()
-      .then((preserveIds) => store.wipeAllForTenant(tid, preserveIds))
+    void collectProtectedAttachmentIds()
+      .then((preserveIds) => {
+        if (preserveIds === null) return;
+        return store.wipeAllForTenant(tid, preserveIds);
+      })
       .catch(() => {});
   };
 
@@ -394,8 +402,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!deps.stagedAttachments) return;
     const store = deps.stagedAttachments;
     const tid = deps.tenantId ?? 'default-tenant';
-    void collectApprovedAttachmentIds()
-      .then((preserveIds) => store.wipeBySourceRecord(tid, recordId, preserveIds))
+    void collectProtectedAttachmentIds()
+      .then((preserveIds) => {
+        if (preserveIds === null) return;
+        return store.wipeBySourceRecord(tid, recordId, preserveIds);
+      })
       .catch(() => {});
   };
 
@@ -439,7 +450,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
               const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
               workflowsDigestCache.flushAll();
               deps.guards?.clearSpamCache?.();
-              if (evicted || hadExpiredCachedSession) wipeStagedForTenant();
+              const dbExpired = evicted || hadExpiredCachedSession
+                ? true
+                : Boolean(await auth.hasExpiredSession?.(token).catch(() => false));
+              if (dbExpired) wipeStagedForTenant();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
@@ -455,7 +469,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!session) {
         const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
         workflowsDigestCache.flushAll();
-        if (evicted || hadExpiredCachedSession) wipeStagedForTenant();
+        const dbExpired = evicted || hadExpiredCachedSession
+          ? true
+          : Boolean(await auth.hasExpiredSession?.(token).catch(() => false));
+        if (dbExpired) wipeStagedForTenant();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -1560,7 +1577,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     const gmailRef = fields.gmail as { gmail_id?: string | null } | undefined;
     const gmailId = typeof gmailRef?.gmail_id === 'string' ? gmailRef.gmail_id.trim() : '';
     const rawAttachments = Array.isArray(fields.attachments) ? fields.attachments : [];
-    const matched = rawAttachments.find((item, idx) => {
+    const matchedIndex = rawAttachments.findIndex((item, idx) => {
       if (!item || typeof item !== 'object') return false;
       const obj = item as Record<string, unknown>;
       return (
@@ -1571,7 +1588,8 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
         || obj.filename === attachmentRef
         || String(idx) === attachmentRef
       );
-    }) as Record<string, unknown> | undefined;
+    });
+    const matched = matchedIndex >= 0 ? (rawAttachments[matchedIndex] as Record<string, unknown>) : undefined;
 
     if (!matched) {
       return c.json({ code: 'attachment_not_found', message: 'Attachment not found on source mail' }, 404);
@@ -1591,6 +1609,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const rawBytes = await deps.fetchMailAttachment({
         mailId: record.id,
         gmailId,
+        attachmentIndex: matchedIndex,
         ...(attachmentHash ? { attachmentHash } : {}),
         attachmentName: filename,
       });

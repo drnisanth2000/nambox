@@ -49,12 +49,17 @@ export async function fetchGmailAttachment(opts: {
   gmailId: string;
   attachmentHash?: string;
   attachmentName?: string;
+  attachmentIndex?: number;
 }): Promise<Buffer | null> {
   const rawHash = typeof opts.attachmentHash === 'string' ? opts.attachmentHash.trim().toLowerCase() : '';
   const targetHash = rawHash ? (SHA256_HEX.test(rawHash) ? rawHash : null) : undefined;
   const targetName = typeof opts.attachmentName === 'string' ? opts.attachmentName.trim().toLowerCase() : '';
+  const targetIndex =
+    typeof opts.attachmentIndex === 'number' && Number.isInteger(opts.attachmentIndex) && opts.attachmentIndex >= 0
+      ? opts.attachmentIndex
+      : undefined;
   const gmailId = opts.gmailId.trim();
-  if (!gmailId || targetHash === null || (!targetHash && !targetName)) {
+  if (!gmailId || targetHash === null || (!targetHash && !targetName && targetIndex === undefined)) {
     return null;
   }
 
@@ -119,7 +124,26 @@ export async function fetchGmailAttachment(opts: {
     if (!rawSource) return null;
 
     const parsed = await simpleParser(rawSource);
-    for (const att of parsed.attachments ?? []) {
+    const attachments = parsed.attachments ?? [];
+
+    // Prefer exact index match first when provided, verifying hash/name against that exact attachment.
+    if (targetIndex !== undefined && targetIndex < attachments.length) {
+      const indexed = attachments[targetIndex]!;
+      const bytes = Buffer.isBuffer(indexed.content) ? indexed.content : Buffer.from(indexed.content);
+      if (bytes.byteLength <= MAX_ATTACHMENT_BYTES) {
+        const indexedName = (indexed.filename ?? '').trim().toLowerCase();
+        const hashOk = !targetHash || sha256Hex(bytes) === targetHash;
+        const nameOk = !targetName || (indexedName !== '' && indexedName === targetName);
+        if (hashOk && nameOk) {
+          return bytes;
+        }
+      }
+      // If an explicit index was requested without a hash and didn't match, fail closed rather than
+      // returning a different duplicate-named attachment.
+      if (!targetHash) return null;
+    }
+
+    for (const att of attachments) {
       const bytes = Buffer.isBuffer(att.content) ? att.content : Buffer.from(att.content);
       if (bytes.byteLength > MAX_ATTACHMENT_BYTES) continue;
       if (targetHash) {

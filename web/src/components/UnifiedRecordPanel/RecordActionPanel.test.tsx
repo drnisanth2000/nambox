@@ -447,7 +447,7 @@ describe('RecordActionPanel (PR E unified panel)', () => {
       }
       if (url.includes('/api/v1/mail/attachments/stage')) {
         return new Response(JSON.stringify({
-          attachment_id: 'staged-urp-99',
+          attachment_id: '33333333-4444-4555-8666-777777777777',
           filename: 'signed-receipt.pdf',
           mime: 'application/pdf',
           size_bytes: 2048,
@@ -470,7 +470,7 @@ describe('RecordActionPanel (PR E unified panel)', () => {
       const file = new File(['pdf'], 'signed-receipt.pdf', { type: 'application/pdf' })
       fireEvent.change(fileInput, { target: { files: [file] } })
 
-      expect(await within(panel).findByTestId('staged-reply-att-staged-urp-99')).toBeTruthy()
+      expect(await within(panel).findByTestId('staged-reply-att-33333333-4444-4555-8666-777777777777')).toBeTruthy()
       fireEvent.click(within(panel).getByTestId('do-it-btn'))
 
       await waitFor(() => {
@@ -480,7 +480,7 @@ describe('RecordActionPanel (PR E unified panel)', () => {
             mail_id: 'mail-urp-att-1',
             attachments: [
               expect.objectContaining({
-                id: 'staged-urp-99',
+                id: '33333333-4444-4555-8666-777777777777',
                 filename: 'signed-receipt.pdf',
                 sha256: 'c'.repeat(64),
                 size_bytes: 2048,
@@ -493,6 +493,8 @@ describe('RecordActionPanel (PR E unified panel)', () => {
           expect.any(String),
         )
       })
+      const status = await within(panel).findByTestId('unified-panel-status')
+      expect(status.textContent).toBeTruthy()
     } finally {
       fetchSpy.mockRestore()
     }

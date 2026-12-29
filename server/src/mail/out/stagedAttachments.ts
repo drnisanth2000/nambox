@@ -249,7 +249,7 @@ export class StagedAttachmentStore {
   }
 
   private keyFor(tenantId: string, attachmentId: string): string {
-    return `${tenantId}:${attachmentId}`;
+    return `${tenantId}:${attachmentId.trim().toLowerCase()}`;
   }
 
   private tenantDir(tenantId: string): string {
@@ -366,8 +366,16 @@ export class StagedAttachmentStore {
       expires_at: expiresAt,
       ...(sourceRecordId ? { source_record_id: sourceRecordId } : {}),
     };
-    await writeFile(this.encPath(tenantId, attachmentId), sealed, { mode: 0o600 });
-    await writeFile(this.metaPath(tenantId, attachmentId), JSON.stringify(record), { mode: 0o600 });
+    const encFile = this.encPath(tenantId, attachmentId);
+    const metaFile = this.metaPath(tenantId, attachmentId);
+    try {
+      await writeFile(encFile, sealed, { mode: 0o600 });
+      await writeFile(metaFile, JSON.stringify(record), { mode: 0o600 });
+    } catch (err) {
+      await unlink(encFile).catch(() => {});
+      await unlink(metaFile).catch(() => {});
+      throw err;
+    }
     this.metaIndex.set(this.keyFor(tenantId, attachmentId), record);
 
     return {
@@ -381,13 +389,14 @@ export class StagedAttachmentStore {
   }
 
   private async loadMeta(tenantId: string, attachmentId: string): Promise<StoredAttachmentRecord | null> {
-    const cached = this.metaIndex.get(this.keyFor(tenantId, attachmentId));
+    const normId = attachmentId.trim().toLowerCase();
+    const cached = this.metaIndex.get(this.keyFor(tenantId, normId));
     if (cached) return cached;
     try {
-      const raw = await readFile(this.metaPath(tenantId, attachmentId), 'utf8');
+      const raw = await readFile(this.metaPath(tenantId, normId), 'utf8');
       const parsed = JSON.parse(raw) as StoredAttachmentRecord;
-      if (parsed.tenant_id !== tenantId || parsed.attachment_id !== attachmentId) return null;
-      this.metaIndex.set(this.keyFor(tenantId, attachmentId), parsed);
+      if (parsed.tenant_id !== tenantId || parsed.attachment_id.trim().toLowerCase() !== normId) return null;
+      this.metaIndex.set(this.keyFor(tenantId, normId), parsed);
       return parsed;
     } catch {
       return null;
@@ -402,15 +411,16 @@ export class StagedAttachmentStore {
     attachmentId: string,
     expectedSha256: string,
   ): Promise<VerifiedAttachmentPayload> {
-    if (!UUID_RE.test(attachmentId) || !SHA256_RE.test(expectedSha256)) {
+    const normId = attachmentId.trim().toLowerCase();
+    if (!UUID_RE.test(normId) || !SHA256_RE.test(expectedSha256)) {
       throw new StagedAttachmentError(422, 'attachment_hash_mismatch', 'Invalid attachment reference or hash');
     }
-    const meta = await this.loadMeta(tenantId, attachmentId);
+    const meta = await this.loadMeta(tenantId, normId);
     if (!meta) {
       throw new StagedAttachmentError(404, 'attachment_not_found', 'Staged attachment not found');
     }
     if (Date.parse(meta.expires_at) <= this.now().getTime()) {
-      await this.wipe(tenantId, [attachmentId]);
+      await this.wipe(tenantId, [normId]);
       throw new StagedAttachmentError(422, 'attachment_expired', 'Staged attachment has expired');
     }
 
@@ -422,9 +432,9 @@ export class StagedAttachmentStore {
 
     let blob: Buffer;
     try {
-      blob = await readFile(this.encPath(tenantId, attachmentId));
+      blob = await readFile(this.encPath(tenantId, normId));
     } catch {
-      this.metaIndex.delete(this.keyFor(tenantId, attachmentId));
+      this.metaIndex.delete(this.keyFor(tenantId, normId));
       throw new StagedAttachmentError(404, 'attachment_not_found', 'Staged attachment file missing');
     }
 

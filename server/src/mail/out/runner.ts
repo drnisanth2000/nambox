@@ -314,6 +314,17 @@ export class MailActionRunner {
       let totalBytes = 0;
       for (const ref of stagedRefs) {
         const payload = await this.o.stagedAttachments.readAndVerify(this.o.tenantId, ref.id, ref.sha256);
+        if (
+          payload.filename !== ref.filename
+          || payload.mime !== ref.mime
+          || payload.size_bytes !== ref.size_bytes
+        ) {
+          throw new StagedAttachmentError(
+            422,
+            'attachment_hash_mismatch',
+            'Staged attachment metadata does not match approved proposal',
+          );
+        }
         totalBytes += payload.size_bytes;
         if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
           throw new StagedAttachmentError(413, 'attachment_too_large', 'Total attachment size exceeds 18 MiB limit');
@@ -752,7 +763,29 @@ export class MailActionRunner {
       return settledOutcome;
     } finally {
       if (stagedIds.length > 0 && this.o.stagedAttachments && (settledOutcome === 'committed' || settledOutcome === 'failed')) {
-        await this.o.stagedAttachments.wipe(this.o.tenantId, stagedIds).catch(() => {});
+        try {
+          const stillReferenced = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+            const rows = await tx<{ att_id: string }[]>`
+              SELECT DISTINCT lower(elem->>'id') AS att_id
+              FROM action_proposals a,
+                   jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(a.params->'attachments') = 'array'
+                          THEN a.params->'attachments'
+                          ELSE '[]'::jsonb END
+                   ) AS elem
+              WHERE a.id <> ${prep.a.id}::uuid
+                AND a.state IN ('pending', 'approved')
+                AND a.outcome IS NULL
+                AND elem->>'id' IS NOT NULL`;
+            return new Set(rows.map((r) => r.att_id));
+          });
+          const unreferencedIds = stagedIds.filter((sid) => !stillReferenced.has(sid.trim().toLowerCase()));
+          if (unreferencedIds.length > 0) {
+            await this.o.stagedAttachments.wipe(this.o.tenantId, unreferencedIds).catch(() => {});
+          }
+        } catch {
+          // If DB lookup fails, skip destructive wipe rather than risking deletion of another live proposal's attachment.
+        }
       }
     }
   }

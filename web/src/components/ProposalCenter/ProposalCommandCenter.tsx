@@ -927,15 +927,26 @@ export function ProposalCommandCenter({
   const commitBlockedByDecodeMismatch = decodeMismatch && draft.replySendMode === 'send'
   const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch || stagingReplyAtt
 
+  function markCommittedReplyAttachmentsIfUsed() {
+    const submitsReplyWithAttachments = !isCapture
+      && !isPatientClassified
+      && draft.includeFollowUp !== false
+      && draft.replySendMode !== 'leave_it'
+      && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
+      && draft.replyText.trim().length > 0
+    if (!submitsReplyWithAttachments) return
+    for (const att of stagedReplyAttachments) {
+      if (att.id) committedAttachmentIdsRef.current.add(att.id)
+    }
+  }
+
   function handleCommitClick(opts?: { advanceNext?: boolean }) {
     if (commitBlockedByDecodeMismatch) {
       setAiDraftStatus('Cannot send reply while an unresolved Codebook placeholder token is present. Edit the reply or switch to Save Draft.')
       return
     }
     if (filingInvalid || stagingReplyAtt) return
-    for (const att of stagedReplyAttachments) {
-      if (att.id) committedAttachmentIdsRef.current.add(att.id)
-    }
+    markCommittedReplyAttachmentsIfUsed()
     const nextDraft: ProposalDraftState = stagedReplyAttachments.length > 0
       ? { ...draft, replyAttachments: stagedReplyAttachments }
       : draft
@@ -946,9 +957,7 @@ export function ProposalCommandCenter({
     if (commitTrigger > lastHandledTrigger.current) {
       lastHandledTrigger.current = commitTrigger
       if (!commitBlocked) {
-        for (const att of stagedReplyAttachments) {
-          if (att.id) committedAttachmentIdsRef.current.add(att.id)
-        }
+        markCommittedReplyAttachmentsIfUsed()
         const nextDraft: ProposalDraftState = stagedReplyAttachments.length > 0
           ? { ...draft, replyAttachments: stagedReplyAttachments }
           : draft
@@ -1494,7 +1503,7 @@ export function ProposalCommandCenter({
     }
 
     setStagingReplyAtt(true)
-    const stageFn = onStageReplyFile ?? stageReplyAttachmentFile
+    const stageFn = onStageReplyFile ?? ((f: File) => stageReplyAttachmentFile(f, { sourceRecordId: mail.id }))
     const added: StagedReplyAttachment[] = []
     try {
       for (const file of files) {

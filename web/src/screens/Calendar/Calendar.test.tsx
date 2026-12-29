@@ -4,11 +4,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildNonPhiGCalDeepLink, calendarEventIcsUrl, type CalendarEventItem } from '../../api/wave4'
 import { Calendar } from './Calendar'
 
+const FUTURE_START_1 = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+const FUTURE_END_1 = new Date(Date.now() + 25 * 60 * 60 * 1000).toISOString()
+const FUTURE_START_2 = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString()
+const FUTURE_END_2 = new Date(Date.now() + 49 * 60 * 60 * 1000).toISOString()
+
 const NON_PHI_EVENT: CalendarEventItem = {
   id: 'cal-101',
   title: 'Quarterly CA Tax Review',
-  start_at: '2026-12-30T04:30:00Z',
-  end_at: '2026-12-30T05:30:00Z',
+  start_at: FUTURE_START_1,
+  end_at: FUTURE_END_1,
   location: 'Conference Room B',
   notes: 'Review FY2026-27 advance tax schedule',
   is_phi: false,
@@ -17,8 +22,8 @@ const NON_PHI_EVENT: CalendarEventItem = {
 const PHI_EVENT: CalendarEventItem = {
   id: 'cal-phi-202',
   title: 'Clinical Case Follow-Up',
-  start_at: '2026-12-31T06:00:00Z',
-  end_at: '2026-12-31T06:30:00Z',
+  start_at: FUTURE_START_2,
+  end_at: FUTURE_END_2,
   location: 'OPD Room 2',
   notes: 'Synthetic confidential clinical review',
   is_phi: true,
@@ -73,8 +78,8 @@ describe('Calendar screen (R3-17)', () => {
     const createdEvent: CalendarEventItem = {
       id: 'cal-new-303',
       title: 'Vendor Renewal Call',
-      start_at: '2026-12-30T09:00:00Z',
-      end_at: '2026-12-30T10:00:00Z',
+      start_at: new Date(Date.now() + 36 * 60 * 60 * 1000).toISOString(),
+      end_at: new Date(Date.now() + 37 * 60 * 60 * 1000).toISOString(),
       location: 'Video Call',
       notes: 'Annual contract check',
       is_phi: false,
@@ -138,7 +143,7 @@ describe('Calendar screen (R3-17)', () => {
     const pastEvent: CalendarEventItem = {
       id: 'cal-past-1',
       title: 'Last Month Audit',
-      start_at: '2025-01-10T09:00:00Z',
+      start_at: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString(),
       is_phi: false,
     }
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({

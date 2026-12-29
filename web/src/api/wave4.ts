@@ -581,11 +581,14 @@ export function buildNonPhiGCalDeepLink(event: Pick<CalendarEventItem, 'title' |
 
 export async function stageReplyAttachmentFile(
   file: File,
-  opts: Wave4RequestOptions = {},
+  opts: Wave4RequestOptions & { sourceRecordId?: string } = {},
 ): Promise<StagedReplyAttachment> {
   const baseUrl = (opts.baseUrl ?? '').replace(/\/+$/, '')
   const form = new FormData()
   form.append('file', file, file.name)
+  if (opts.sourceRecordId?.trim()) {
+    form.append('source_record_id', opts.sourceRecordId.trim())
+  }
 
   const headers: Record<string, string> = {
     'Sec-Fetch-Site': 'same-origin',

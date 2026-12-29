@@ -430,13 +430,14 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           if (!gmailId) return null;
           return fetchGmailAttachment({ login, gmailId, attachmentHash });
         };
-        appOpts.fetchMailAttachment = async ({ gmailId, attachmentHash, attachmentName }) => {
+        appOpts.fetchMailAttachment = async ({ gmailId, attachmentHash, attachmentName, attachmentIndex }) => {
           if (!gmailId) return null;
           return fetchGmailAttachment({
             login,
             gmailId,
             ...(attachmentHash ? { attachmentHash } : {}),
             ...(attachmentName ? { attachmentName } : {}),
+            ...(attachmentIndex !== undefined ? { attachmentIndex } : {}),
           });
         };
         let lastMailWorkerErr = '';

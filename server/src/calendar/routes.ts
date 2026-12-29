@@ -45,6 +45,10 @@ interface StoredEventRow {
   fields: Record<string, unknown>;
   sensitivity: string;
   created_at: Date | string;
+  src_sensitivity?: string | null;
+  src_fields?: Record<string, unknown> | null;
+  src_has_fields_enc?: boolean | null;
+  src_has_body_enc?: boolean | null;
 }
 
 interface SourceMailCheckRow {
@@ -59,9 +63,9 @@ function notBuilt(c: Context) {
   return c.json({ code: 'not_built', message: 'Calendar persistence is not configured' }, 501);
 }
 
-function rowToCalendarEvent(row: StoredEventRow): CalendarEventView {
+function rowToCalendarEvent(row: StoredEventRow, sourceProtected = false): CalendarEventView {
   const f = row.fields;
-  const isPhi = row.sensitivity === 'phi' || f.is_phi === true;
+  const isPhi = sourceProtected || row.sensitivity === 'phi' || row.sensitivity === 'vault' || f.is_phi === true;
   const createdAt = row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
   return {
     id: row.record_id,
@@ -76,6 +80,19 @@ function rowToCalendarEvent(row: StoredEventRow): CalendarEventView {
     gcal_disabled: isPhi || f.gcal_disabled === true,
     created_at: createdAt,
   };
+}
+
+function isJoinedSourceProtected(row: StoredEventRow): boolean {
+  if (!row.src_fields && !row.src_sensitivity && !row.src_has_fields_enc && !row.src_has_body_enc) {
+    return false;
+  }
+  return isSourceMailPhiOrProtected({
+    id: typeof row.fields.source_mail_id === 'string' ? row.fields.source_mail_id : '',
+    sensitivity: row.src_sensitivity ?? 'normal',
+    fields: row.src_fields ?? {},
+    has_fields_enc: row.src_has_fields_enc === true,
+    has_body_enc: row.src_has_body_enc === true,
+  });
 }
 
 function isSourceMailPhiOrProtected(row: SourceMailCheckRow): boolean {
@@ -112,7 +129,8 @@ function parseIsoTimestamp(raw: unknown): string | null {
     const month = Number(match[2]);
     const day = Number(match[3]);
     if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-    const probe = new Date(Date.UTC(year, month - 1, day));
+    const probe = new Date(0);
+    probe.setUTCFullYear(year, month - 1, day);
     if (
       probe.getUTCFullYear() !== year
       || probe.getUTCMonth() + 1 !== month
@@ -134,13 +152,21 @@ export function mountCalendarRoutes(api: Hono, deps: CalendarRouteDeps): void {
     const nowIso = nowFn().toISOString();
     const events = await withTenant(deps.sql, deps.tenantId, async (tx) => {
       const rows = await tx<StoredEventRow[]>`
-        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.sensitivity, v.created_at
+        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.sensitivity, v.created_at,
+               sv.sensitivity AS src_sensitivity,
+               sv.fields AS src_fields,
+               (sv.fields_enc IS NOT NULL) AS src_has_fields_enc,
+               (sv.body_enc IS NOT NULL) AS src_has_body_enc
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
+        LEFT JOIN records sr
+          ON (v.fields->>'source_mail_id') ~ '^[0-9a-fA-F-]{36}$'
+         AND sr.id = (v.fields->>'source_mail_id')::uuid
+        LEFT JOIN record_versions sv ON sv.id = sr.current_version_id
         WHERE r.kind = ${CALENDAR_EVENT_KIND}
           AND v.trashed = false
         ORDER BY (v.fields->>'event_start_at')::timestamptz ASC, r.id ASC`;
-      return rows.map(rowToCalendarEvent);
+      return rows.map((row) => rowToCalendarEvent(row, isJoinedSourceProtected(row)));
     });
     const upcomingCount = events.filter((e) => e.event_start_at >= nowIso).length;
     return c.json({ events, upcoming_count: upcomingCount });
@@ -300,9 +326,17 @@ export function mountCalendarRoutes(api: Hono, deps: CalendarRouteDeps): void {
     }
     const row = await withTenant(deps.sql, deps.tenantId, async (tx) => {
       const [found] = await tx<StoredEventRow[]>`
-        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.sensitivity, v.created_at
+        SELECT r.id AS record_id, v.id AS version_id, v.fields, v.sensitivity, v.created_at,
+               sv.sensitivity AS src_sensitivity,
+               sv.fields AS src_fields,
+               (sv.fields_enc IS NOT NULL) AS src_has_fields_enc,
+               (sv.body_enc IS NOT NULL) AS src_has_body_enc
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
+        LEFT JOIN records sr
+          ON (v.fields->>'source_mail_id') ~ '^[0-9a-fA-F-]{36}$'
+         AND sr.id = (v.fields->>'source_mail_id')::uuid
+        LEFT JOIN record_versions sv ON sv.id = sr.current_version_id
         WHERE r.id = ${id}::uuid
           AND r.kind = ${CALENDAR_EVENT_KIND}
           AND v.trashed = false
@@ -312,7 +346,7 @@ export function mountCalendarRoutes(api: Hono, deps: CalendarRouteDeps): void {
     if (!row) {
       return c.json({ code: 'not_found', message: 'Calendar event not found' }, 404);
     }
-    const event = rowToCalendarEvent(row);
+    const event = rowToCalendarEvent(row, isJoinedSourceProtected(row));
     const ics = buildCalendarIcs(event, nowFn());
     return new Response(ics, {
       status: 200,

@@ -17,7 +17,7 @@ import { LiveCodebook } from '../ai/live/liveCodebook.js';
 import type { AuthService } from '../auth/index.js';
 import { buildCalendarIcs, formatIcsUtcTimestamp } from '../calendar/ics.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
-import { createRecord } from '../db/records.js';
+import { changeRecord, createRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import {
@@ -1493,6 +1493,232 @@ describe('Wave 4 Server: R3-16 Rolling Context, R3-17 Calendar/.ics, R3-18 Stage
       await expect(stat(join(stagedDir, tenantId, `${otherStaged.attachment_id}.enc`))).rejects.toThrow();
       await expect(stat(join(stagedDir, tenantId, `${approvedStaged.attachment_id}.enc`))).resolves.toBeTruthy();
       await stagedAttachments.wipe(tenantId, [approvedStaged.attachment_id]);
+    });
+
+    it('PR #190 re-review hardening: reclassified PHI source mail redacts calendar/ics (M#1), DB error aborts wipe (M#2), stage-from-mail passes attachmentIndex (M#3), runner preserves shared attachments (m#5), and DB-expired session evicted from cache triggers cleanup (m#7)', async () => {
+      const ownerActor = { id: tenantId, kind: 'owner' as const };
+      // 1. Create a normal mail & calendar event, then reclassify the source mail to PHI
+      const { reclassMailId, reclassVersionId } = await withTenant(sql, tenantId, async (tx) => {
+        const m = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: { title: 'Initial normal mail', sender: 'desk@synth.example' },
+            body: 'Appointment tomorrow.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        return { reclassMailId: m.recordId, reclassVersionId: m.versionId };
+      });
+
+      let capturedIndexArgs: { attachmentIndex?: number; attachmentName?: string } | null = null;
+      const app = createApp({
+        tenantId,
+        records,
+        calendar: { sql, tenantId, now: () => fixedNow },
+        stagedAttachments,
+        fetchMailAttachment: async (req) => {
+          capturedIndexArgs = {
+            ...(req.attachmentIndex !== undefined ? { attachmentIndex: req.attachmentIndex } : {}),
+            ...(req.attachmentName ? { attachmentName: req.attachmentName } : {}),
+          };
+          return VALID_PDF;
+        },
+      });
+
+      const calCreate = await app.request('/api/v1/calendar/events', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Follow-up Meeting',
+          event_start_at: '2027-03-10T09:00:00Z',
+          event_location: 'Clinic Wing B',
+          event_notes: 'Discuss lab follow-up',
+          source_mail_id: reclassMailId,
+        }),
+      });
+      expect(calCreate.status).toBe(201);
+      const createdCal = await calCreate.json() as { id: string; is_phi: boolean };
+      expect(createdCal.is_phi).toBe(false);
+
+      // Reclassify source mail to PHI via new version (mirrors Patient toggle)
+      await withTenant(sql, tenantId, async (tx) => {
+        await changeRecord(tx, tenantId, {
+          recordId: reclassMailId,
+          baseVersionId: reclassVersionId,
+          actor: ownerActor,
+          source: 'owner_edit',
+          action: 'patient.classified',
+          content: {
+            fields: {
+              title: 'Initial normal mail',
+              sender: 'desk@synth.example',
+              sensitivity: 'phi',
+              patient_classified: true,
+            },
+            body: '',
+            attachments: [],
+            trashed: false,
+          },
+        });
+      });
+
+      // GET /calendar/events and GET /calendar/events/:id/ics MUST now redact & disable GCal!
+      const listedAfter = await app.request('/api/v1/calendar/events');
+      const listedBody = await listedAfter.json() as {
+        events: Array<{ id: string; is_phi: boolean; gcal_disabled: boolean; title: string; event_notes: string; event_location: string | null }>;
+      };
+      const foundEv = listedBody.events.find((e) => e.id === createdCal.id);
+      expect(foundEv?.is_phi).toBe(true);
+      expect(foundEv?.gcal_disabled).toBe(true);
+      expect(foundEv?.title).toBe('Private Appointment');
+      expect(foundEv?.event_notes).toBe('');
+      expect(foundEv?.event_location).toBeNull();
+
+      const icsAfter = await app.request(`/api/v1/calendar/events/${createdCal.id}/ics`);
+      expect(icsAfter.status).toBe(200);
+      const icsText = await icsAfter.text();
+      expect(icsText).toContain('SUMMARY:Private Appointment\r\n');
+      expect(icsText).toContain('DESCRIPTION:\r\n');
+      expect(icsText).not.toContain('Follow-up Meeting');
+      expect(icsText).not.toContain('Clinic Wing B');
+
+      // 2. stage-from-mail preserves exact attachmentIndex for duplicate filenames (Major #3)
+      const dupMailId = await withTenant(sql, tenantId, async (tx) => {
+        const m = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          actor: ownerActor,
+          source: 'import',
+          action: 'mail.import',
+          content: {
+            fields: {
+              title: 'Two invoices with same filename',
+              sender: 'billing@synth.example',
+              gmail: { gmail_id: 'gm-dup-att' },
+              attachments: [
+                { name: 'invoice.pdf', size: 100, type: 'application/pdf' },
+                { name: 'invoice.pdf', size: 200, type: 'application/pdf' },
+              ],
+            },
+            body: 'Two invoices attached.',
+            attachments: [],
+            trashed: false,
+          },
+        });
+        return m.recordId;
+      });
+      const dupStageRes = await app.request('/api/v1/mail/attachments/stage-from-mail', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ mail_id: dupMailId, attachment_id: '1' }),
+      });
+      expect(dupStageRes.status).toBe(201);
+      expect(capturedIndexArgs).toEqual({ attachmentIndex: 1, attachmentName: 'invoice.pdf' });
+      const dupStaged = await dupStageRes.json() as { attachment_id: string };
+
+      // 3. DB error in listActionProposals aborts destructive wipe on logout/401 (Major #2)
+      const failingRecords = {
+        ...records,
+        listActionProposals: async () => {
+          throw new Error('transient DB error');
+        },
+      } as unknown as ServerApi;
+      const failSafeApp = createApp({
+        tenantId,
+        records: failingRecords,
+        auth: {
+          verifySession: async () => null,
+          hasExpiredSession: async () => true,
+        } as unknown as AuthService,
+        stagedAttachments,
+      });
+      const dbErrRes = await failSafeApp.request('/api/v1/account', {
+        headers: { cookie: 'nambox_session=evicted-expired-token' },
+      });
+      expect(dbErrRes.status).toBe(401);
+      await new Promise((r) => setTimeout(r, 50));
+      // Staged file MUST NOT be wiped when DB lookup failed!
+      await expect(stat(join(stagedDir, tenantId, `${dupStaged.attachment_id}.enc`))).resolves.toBeTruthy();
+
+      // 4. DB-expired session evicted from SessionCache DOES trigger cleanup when DB succeeds (Minor #7)
+      const dbExpiredApp = createApp({
+        tenantId,
+        records,
+        auth: {
+          verifySession: async () => null,
+          hasExpiredSession: async (tok: string | null) => tok === 'evicted-expired-token',
+        } as unknown as AuthService,
+        stagedAttachments,
+      });
+      const okExpRes = await dbExpiredApp.request('/api/v1/account', {
+        headers: { cookie: 'nambox_session=evicted-expired-token' },
+      });
+      expect(okExpRes.status).toBe(401);
+      await new Promise((r) => setTimeout(r, 50));
+      await expect(stat(join(stagedDir, tenantId, `${dupStaged.attachment_id}.enc`))).rejects.toThrow();
+
+      // 5. MailActionRunner preserves a staged attachment still referenced by another pending/approved proposal (Minor #5)
+      const sharedStaged = await stagedAttachments.stage(tenantId, {
+        filename: 'shared.pdf',
+        bytes: VALID_PDF,
+      });
+      const attParam = {
+        id: sharedStaged.attachment_id,
+        filename: sharedStaged.filename,
+        sha256: sharedStaged.sha256,
+        size_bytes: sharedStaged.size_bytes,
+        mime: sharedStaged.mime,
+      };
+      const p1 = await records.createActionProposal(
+        'mail.reply',
+        {
+          mail_id: dupMailId,
+          from_address: 'owner@clinic-synth.example',
+          to: ['billing@synth.example'],
+          subject: 'Re: Shared 1',
+          body: 'Copy 1.',
+          attachments: [attParam],
+        },
+        'Reply 1 with shared attachment',
+        dupMailId,
+        'idem-shared-att-1',
+      );
+      await records.approveAction(p1.id, p1.action_hash, 'idem-shared-att-1-ok');
+      // Second pending proposal referencing the same staged attachment
+      await records.createActionProposal(
+        'mail.reply',
+        {
+          mail_id: dupMailId,
+          from_address: 'owner@clinic-synth.example',
+          to: ['billing@synth.example'],
+          subject: 'Re: Shared 2',
+          body: 'Copy 2.',
+          attachments: [attParam],
+        },
+        'Reply 2 with shared attachment',
+        dupMailId,
+        'idem-shared-att-2',
+      );
+
+      const runner = new MailActionRunner({
+        sql,
+        tenantId,
+        writer: { apply: async () => {} },
+        sender: {
+          isSendAsVerified: () => true,
+          send: async (msg) => ({ messageId: msg.messageId ?? '<shared-1@nambox.local>', accepted: msg.to }),
+          findSentCopy: async () => null,
+        },
+        stagedAttachments,
+        now: () => fixedNow,
+      });
+      await runner.runApproved();
+      // Shared attachment MUST still exist because p2 is still pending!
+      await expect(stat(join(stagedDir, tenantId, `${sharedStaged.attachment_id}.enc`))).resolves.toBeTruthy();
+      await stagedAttachments.wipe(tenantId, [sharedStaged.attachment_id]);
     });
   });
 });

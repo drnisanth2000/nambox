@@ -549,6 +549,26 @@ export class AuthService {
     return withTenant(this.o.sql, this.o.tenantId, (tx) => this._verifySessionTx(tx, rawToken));
   }
 
+  /**
+   * Returns true if `rawToken` matches a real session row in `auth_sessions` that has expired
+   * or been revoked (returns false for unknown/bogus tokens).
+   */
+  async hasExpiredSession(rawToken: string | null): Promise<boolean> {
+    if (!rawToken) return false;
+    const now = this.now();
+    const tokenHash = sha256Hex(rawToken);
+    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+      const [row] = await tx<{ exists: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM auth_sessions
+          WHERE token_hash = ${tokenHash}
+            AND (revoked_at IS NOT NULL OR expires_at <= ${now})
+        ) AS exists`;
+      return row?.exists === true;
+    });
+  }
+
   /** Revokes the caller's current session immediately. */
   async logout(rawToken: string | null): Promise<void> {
     if (!rawToken) return;

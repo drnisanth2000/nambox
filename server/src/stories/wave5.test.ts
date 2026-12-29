@@ -16,6 +16,7 @@ import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import {
   DRIFT_CONSECUTIVE_TRIGGER,
+  MAX_TEMPLATE_EXAMPLES,
   TemplateParserService,
   generalizeStructure,
   matchTemplate,
@@ -54,6 +55,7 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
     fields?: Record<string, unknown>;
     sensitivity?: 'normal' | 'sensitive' | 'phi' | 'vault';
     occurred_at?: string;
+    approved?: boolean;
   }): Promise<string> {
     return withTenant(sql, tenantId, async (tx) => {
       const created = await createRecord(tx, tenantId, {
@@ -64,6 +66,7 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
             sender: opts.sender,
             occurred_at: opts.occurred_at ?? fixedNow.toISOString(),
             ...(opts.sensitivity ? { sensitivity: opts.sensitivity } : {}),
+            ...(opts.approved ? { inbox_state: 'triaged', owner_approved: true } : {}),
             ...(opts.fields ?? {}),
           },
           body: opts.body,
@@ -71,8 +74,8 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
           trashed: false,
         },
         actor: { id: null, kind: 'system' },
-        source: 'import',
-        action: 'mail.import',
+        source: opts.approved ? 'owner_edit' : 'import',
+        action: opts.approved ? 'mail.triage' : 'mail.import',
       });
       return created.recordId;
     });
@@ -349,6 +352,9 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
         is_active: true,
       });
 
+      const openStoriesList = await stories.listOpenStoryHints(10);
+      const offeredStoryId = openStoriesList.find((s) => s.title === 'Motor Policy Renewal 2026')!.id;
+
       const fakeFetch: typeof fetch = async (_input, init) => {
         const payload = JSON.parse(String(init?.body ?? '{}')) as {
           messages?: Array<{ role: string; content: string }>;
@@ -372,7 +378,7 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
                     email_labels: [],
                     story_link_suggestion: {
                       suggested: true,
-                      story_id: 'story-hint-1',
+                      story_id: offeredStoryId,
                       story_title: 'Motor Policy Renewal 2026',
                       reason: 'Matches reference POL-2026-8841',
                     },
@@ -417,9 +423,10 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
 
       const updated = await records.getRecord(mailId);
       const aiSuggestion = JSON.parse(String(updated.current.fields.ai_suggestion ?? '{}')) as {
-        story_link_suggestion?: { suggested: boolean; story_title: string };
+        story_link_suggestion?: { suggested: boolean; story_id: string; story_title: string };
       };
       expect(aiSuggestion.story_link_suggestion?.suggested).toBe(true);
+      expect(aiSuggestion.story_link_suggestion?.story_id).toBe(offeredStoryId);
       expect(aiSuggestion.story_link_suggestion?.story_title).toBe('Motor Policy Renewal 2026');
     });
   });
@@ -476,12 +483,14 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
         sender: 'CloudHost Billing <billing@cloudhost.example>',
         body: 'Invoice INV-2026-1001 amount Rs 2,400 due 10 Nov 2026.',
         fields: { has_pdf_attachment: true },
+        approved: true,
       });
       const inv2Id = await seedMail({
         title: 'CloudHost Tax Invoice INV-2026-1002 for Rs 2,650 due 10 Dec 2026',
         sender: 'CloudHost Billing <billing@cloudhost.example>',
         body: 'Invoice INV-2026-1002 amount Rs 2,650 due 10 Dec 2026.',
         fields: { has_pdf_attachment: true },
+        approved: true,
       });
       const inv3UnseenId = await seedMail({
         title: 'CloudHost Tax Invoice INV-2026-1003 for Rs 2,900 due 10 Jan 2027',
@@ -537,11 +546,13 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
         title: 'Vendor Notice N-101 on 01 Dec 2026',
         sender: 'Vendor Ops <ops@vendor-conflict.example>',
         body: 'Routine vendor notice N-101.',
+        approved: true,
       });
       const conflictMail2 = await seedMail({
         title: 'Vendor Notice N-102 on 05 Dec 2026',
         sender: 'Vendor Ops <ops@vendor-conflict.example>',
         body: 'Routine vendor notice N-102.',
+        approved: true,
       });
       const c1 = await app.request('/api/v1/parser/templates/learn', {
         method: 'POST',
@@ -884,11 +895,13 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
         title: 'Fiber Bill F-101 for Rs 999 due 01 Dec 2026',
         sender: 'FiberNet <billing@fibernet.example>',
         body: 'Bill F-101 Rs 999.',
+        approved: true,
       });
       const m2 = await seedMail({
         title: 'Fiber Bill F-102 for Rs 999 due 01 Jan 2027',
         sender: 'FiberNet <billing@fibernet.example>',
         body: 'Bill F-102 Rs 999.',
+        approved: true,
       });
       await app.request('/api/v1/parser/templates/learn', {
         method: 'POST',
@@ -971,6 +984,344 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
         fields: { sensitivity: 'phi', patient_classified: true },
       });
       expect(phiMatch).toBeNull();
+    });
+  });
+
+  // =========================================================================
+  // PR #191 CodeRabbit & Qodo Review Fixes (#1–#7)
+  // =========================================================================
+  describe('PR #191 CodeRabbit & Qodo Fixes', () => {
+    it('#1: owner plain-code rules ALWAYS take precedence over learned parser templates in /proposals/run-now', async () => {
+      // Train an active template for PowerCo bills -> disposition: 'archive', workspace: 'Home'
+      const p1 = await seedMail({
+        title: 'PowerCo Bill B-101 for Rs 1,200 due 01 Nov 2026',
+        sender: 'PowerCo <billing@powerco.example>',
+        body: 'Monthly electricity bill B-101 Rs 1,200.',
+        approved: true,
+      });
+      const p2 = await seedMail({
+        title: 'PowerCo Bill B-102 for Rs 1,350 due 01 Dec 2026',
+        sender: 'PowerCo <billing@powerco.example>',
+        body: 'Monthly electricity bill B-102 Rs 1,350.',
+        approved: true,
+      });
+      await templateParser.learnFromApprovedExample({ record_id: p1, workspace: 'Home', disposition: 'archive' });
+      const trained = await templateParser.learnFromApprovedExample({ record_id: p2, workspace: 'Home', disposition: 'archive' });
+      expect(trained.synthesized).toBe(true);
+
+      const p3 = await seedMail({
+        title: 'PowerCo Bill B-103 for Rs 1,400 due 01 Jan 2027',
+        sender: 'PowerCo <billing@powerco.example>',
+        body: 'Monthly electricity bill B-103 Rs 1,400.',
+      });
+
+      const app = createApp({
+        records,
+        templateParser,
+        liveAi: {
+          rules: {
+            evaluateMail: async () => ({
+              choice: { tags: ['OwnerRuleWorkspace'], action: 'keep' },
+              tags_authority: null,
+              action_authority: null,
+              suggestions: [],
+              suppressed: [],
+            }),
+          },
+          shadowMode: false,
+        },
+        tenantId,
+      });
+
+      const runRes = await app.request('/api/v1/proposals/run-now', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_ids: [p3] }),
+      });
+      expect(runRes.status).toBe(200);
+      const runData = (await runRes.json()) as {
+        results: Array<{ workspace: string; disposition: string; winning_engine: string }>;
+      };
+      // Owner rule ('OwnerRuleWorkspace' / 'keep') MUST beat learned template ('Home' / 'archive')
+      expect(runData.results[0]!.winning_engine).toBe('plain_code');
+      expect(runData.results[0]!.workspace).toBe('OwnerRuleWorkspace');
+      expect(runData.results[0]!.disposition).toBe('keep');
+    });
+
+    it('#3: drops hallucinated story_link_suggestion.story_id and decodes codebook tokens in story_title/reason', async () => {
+      const story = await stories.createStory({
+        title: 'Office Lease Renewal',
+        vendor: 'Metro Properties',
+        reference_no: 'LEASE-2026-44',
+      });
+
+      let callNum = 0;
+      const fakeFetch: typeof fetch = async (_input, init) => {
+        callNum += 1;
+        const payload = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const userMsg = payload.messages?.find((m) => m.role === 'user')?.content ?? '';
+        const emailToken = /\[NB_E_[A-F0-9]+\]/.exec(userMsg)?.[0] ?? '';
+
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    plan_sentence: 'Review lease renewal.',
+                    summary: 'Lease update.',
+                    retention: 'summary',
+                    disposition: 'keep',
+                    priority: 'medium',
+                    workspaces: ['Personal'],
+                    tags: [],
+                    nb_labels: [],
+                    email_labels: [],
+                    story_link_suggestion: callNum === 1
+                      ? {
+                          suggested: true,
+                          story_id: '0190e000-0000-7000-8000-999999999999', // hallucinated, not offered!
+                          story_title: 'Hallucinated Story',
+                          reason: 'Invented',
+                        }
+                      : {
+                          suggested: true,
+                          story_id: story.id,
+                          story_title: 'Office Lease Renewal',
+                          reason: `Sent by ${emailToken} for LEASE-2026-44`,
+                        },
+                    confidence: 0.9,
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const app = createApp({
+        records,
+        stories,
+        settingsConfig,
+        liveAi: {
+          fetchImpl: fakeFetch,
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+          shadowMode: false,
+        },
+        tenantId,
+      });
+
+      const m1 = await seedMail({
+        title: 'Lease addendum LEASE-2026-44',
+        sender: 'Metro Properties <lease@metroprop.example>',
+        body: 'Attached lease addendum for LEASE-2026-44.',
+      });
+      await app.request('/api/v1/proposals/run-now', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_ids: [m1], force: true }),
+      });
+      const rec1 = await records.getRecord(m1);
+      const sug1 = JSON.parse(String(rec1.current.fields.ai_suggestion ?? '{}')) as {
+        story_link_suggestion?: unknown;
+      };
+      // Hallucinated story_id MUST be dropped
+      expect(sug1.story_link_suggestion).toBeUndefined();
+
+      const m2 = await seedMail({
+        title: 'Signed lease LEASE-2026-44',
+        sender: 'Metro Properties <lease@metroprop.example>',
+        body: 'Signed copy for LEASE-2026-44.',
+      });
+      await app.request('/api/v1/proposals/run-now', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_ids: [m2], force: true }),
+      });
+      const rec2 = await records.getRecord(m2);
+      const sug2 = JSON.parse(String(rec2.current.fields.ai_suggestion ?? '{}')) as {
+        story_link_suggestion?: { story_id: string; reason: string };
+      };
+      expect(sug2.story_link_suggestion?.story_id).toBe(story.id);
+      // Codebook token MUST be decoded back to owner-visible email
+      expect(sug2.story_link_suggestion?.reason).toContain('lease@metroprop.example');
+      expect(sug2.story_link_suggestion?.reason).not.toContain('[NB_E_');
+    });
+
+    it('#4 & #5: rejects unapproved mail, honors Idempotency-Key on override, normalizes calendar dates in fingerprint, checks fields.attachments & body similarity, serializes concurrent learn, and caps examples at 10', async () => {
+      const app = createApp({
+        records,
+        templateParser,
+        tenantId,
+      });
+
+      // Unapproved/untriaged mail (source: 'import') MUST be rejected with 422
+      const unapprovedId = await seedMail({
+        title: 'Untriaged Statement for 01 Dec 2026',
+        sender: 'Bank <alerts@bank-untriaged.example>',
+        body: 'Your monthly statement is ready.',
+      });
+      const unapprovedRes = await app.request('/api/v1/parser/templates/learn', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: unapprovedId, workspace: 'Finance', disposition: 'archive' }),
+      });
+      expect(unapprovedRes.status).toBe(422);
+
+      // Date-normalized fingerprint: "01 Dec 2026" and "02 Jan 2027" synthesize into ONE active template!
+      const s1 = await seedMail({
+        title: 'Statement for 01 Dec 2026',
+        sender: 'AlphaBank <statements@alphabank.example>',
+        body: 'Monthly account statement for period ending 01 Dec 2026.',
+        approved: true,
+      });
+      const s2 = await seedMail({
+        title: 'Statement for 02 Jan 2027',
+        sender: 'AlphaBank <statements@alphabank.example>',
+        body: 'Monthly account statement for period ending 02 Jan 2027.',
+        approved: true,
+      });
+      // Fire concurrently to verify pg_advisory_xact_lock prevents duplicate templates!
+      const [r1, r2] = await Promise.all([
+        templateParser.learnFromApprovedExample({ record_id: s1, workspace: 'Finance', disposition: 'archive' }),
+        templateParser.learnFromApprovedExample({ record_id: s2, workspace: 'Finance', disposition: 'archive' }),
+      ]);
+      expect(r1.template.id).toBe(r2.template.id);
+      const activeTpl = (await templateParser.listTemplates()).find((t) => t.id === r1.template.id)!;
+      expect(activeTpl.status).toBe('active');
+
+      // Attachment guard: imported mail with fields.attachments PDF MUST NOT match bare-mail template
+      const attMismatch = await templateParser.matchMail({
+        sender: 'AlphaBank <statements@alphabank.example>',
+        subject: 'Statement for 03 Feb 2027',
+        body: 'Monthly account statement for period ending 03 Feb 2027.',
+        fields: { attachments: [{ name: 'statement.pdf', mime: 'application/pdf' }] },
+      });
+      expect(attMismatch).toBeNull();
+
+      // Body similarity guard: same subject but totally different body MUST NOT match
+      const bodyMismatch = await templateParser.matchMail({
+        sender: 'AlphaBank <statements@alphabank.example>',
+        subject: 'Statement for 03 Feb 2027',
+        body: 'Urgent wire transfer verification required immediately for branch audit.',
+      });
+      expect(bodyMismatch).toBeNull();
+
+      // Idempotency-Key on override prevents double-increment / premature demotion
+      const ovKey = 'idem-override-retry-1';
+      const ovA = await app.request(`/api/v1/parser/templates/${activeTpl.id}/override`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': ovKey },
+        body: JSON.stringify({ reason: 'Changed once' }),
+      });
+      expect(ovA.status).toBe(200);
+      expect(((await ovA.json()) as { template: { consecutive_overrides: number }; demoted: boolean })).toMatchObject({
+        demoted: false,
+        template: { consecutive_overrides: 1 },
+      });
+
+      const ovRetry = await app.request(`/api/v1/parser/templates/${activeTpl.id}/override`, {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': ovKey },
+        body: JSON.stringify({ reason: 'Changed once' }),
+      });
+      expect(ovRetry.status).toBe(200);
+      const ovRetryData = (await ovRetry.json()) as {
+        deduplicated: boolean;
+        demoted: boolean;
+        template: { consecutive_overrides: number; status: string };
+      };
+      expect(ovRetryData.deduplicated).toBe(true);
+      expect(ovRetryData.demoted).toBe(false);
+      expect(ovRetryData.template.consecutive_overrides).toBe(1);
+      expect(ovRetryData.template.status).toBe('active');
+
+      // Bounded sliding window: learning 12 examples caps examples.length to MAX_TEMPLATE_EXAMPLES (10)
+      let lastTplId = '';
+      for (let i = 1; i <= 12; i += 1) {
+        const mid = await seedMail({
+          title: `Hosting Receipt R-${100 + i} for Rs ${500 + i}`,
+          sender: 'HostCap <billing@hostcap.example>',
+          body: `Receipt R-${100 + i} paid Rs ${500 + i}.`,
+          approved: true,
+        });
+        const res = await templateParser.learnFromApprovedExample({
+          record_id: mid,
+          workspace: 'Finance',
+          disposition: 'archive',
+        });
+        lastTplId = res.template.id;
+      }
+      const capped = (await templateParser.listTemplates()).find((t) => t.id === lastTplId)!;
+      expect(capped.examples.length).toBe(MAX_TEMPLATE_EXAMPLES);
+      expect(capped.example_count).toBe(MAX_TEMPLATE_EXAMPLES);
+    });
+
+    it('#2, #6 & #7: Story Idempotency-Key, workspace persistence, bounded ?limit=, and non-destructive repeat summary_update', async () => {
+      const app = createApp({
+        records,
+        stories,
+        tenantId,
+      });
+
+      // #6: POST /api/v1/stories deduplicates by Idempotency-Key and persists workspace
+      const idemKey = 'story-create-idem-1';
+      const c1 = await app.request('/api/v1/stories', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': idemKey },
+        body: JSON.stringify({
+          title: 'Solar Panel Installation',
+          workspace: 'Home & Bills',
+          vendor: 'SunGrid Energy',
+          story_summary: 'Site survey completed.',
+        }),
+      });
+      expect(c1.status).toBe(201);
+      const s1 = ((await c1.json()) as { story: { id: string; workspace: string | null } }).story;
+      expect(s1.workspace).toBe('Home & Bills');
+
+      const c2 = await app.request('/api/v1/stories', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': idemKey },
+        body: JSON.stringify({
+          title: 'Solar Panel Installation',
+          workspace: 'Home & Bills',
+          vendor: 'SunGrid Energy',
+          story_summary: 'Site survey completed.',
+        }),
+      });
+      expect(c2.status).toBe(201);
+      const s2 = ((await c2.json()) as { story: { id: string } }).story;
+      expect(s2.id).toBe(s1.id);
+
+      // #7: Bounded ?limit=1 on GET /api/v1/stories
+      const limitedRes = await app.request('/api/v1/stories?limit=1');
+      expect(limitedRes.status).toBe(200);
+      const limitedBody = (await limitedRes.json()) as { stories: unknown[] };
+      expect(limitedBody.stories).toHaveLength(1);
+
+      // #7: Repeat summary_update already contained in story_summary MUST preserve full summary
+      const m1 = await seedMail({
+        title: 'Solar quote received',
+        sender: 'SunGrid <sales@sungrid.example>',
+        body: 'Quote for Rs 1,20,000.',
+      });
+      const link1 = await stories.linkMailToStory(s1.id, {
+        mail_id: m1,
+        summary_update: 'Quote received Rs 1,20,000.',
+      });
+      expect(link1.story.story_summary).toBe('Site survey completed.\nQuote received Rs 1,20,000.');
+
+      const link2 = await stories.linkMailToStory(s1.id, {
+        mail_id: m1,
+        summary_update: 'Quote received Rs 1,20,000.',
+      });
+      expect(link2.already_linked).toBe(true);
+      // MUST still contain BOTH lines, never overwritten with only summary_update!
+      expect(link2.story.story_summary).toBe('Site survey completed.\nQuote received Rs 1,20,000.');
     });
   });
 });

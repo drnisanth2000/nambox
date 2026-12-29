@@ -242,9 +242,117 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+export const MAX_TEMPLATE_EXAMPLES = 10;
+const MAX_OVERRIDE_IDEMPOTENCY_KEYS = 50;
+const APPROVED_INBOX_STATES = new Set(['triaged', 'archived', 'done', 'filed', 'binned']);
+
+function tokenizeStructure(text: string): Set<string> {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9<>]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length > 0);
+  return new Set(tokens);
+}
+
 /**
- * Pure-TS strict C3 leak check for a synthesized template payload.
- * Runs `checkLeak(..., { strict: true })` on the generalized patterns and template metadata.
+ * Pure-TS structural body compatibility check: requires exact match or >= 60% token Jaccard
+ * similarity on generalized body structure so same-subject mails with unrelated bodies never match.
+ */
+export function bodyStructuresCompatible(patternA: string, patternB: string): boolean {
+  const a = patternA.trim();
+  const b = patternB.trim();
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const setA = tokenizeStructure(a);
+  const setB = tokenizeStructure(b);
+  if (setA.size === 0 || setB.size === 0) return setA.size === setB.size;
+  let intersection = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) intersection += 1;
+  }
+  const union = setA.size + setB.size - intersection;
+  return union > 0 && intersection / union >= 0.6;
+}
+
+/**
+ * Derives attachment presence and normalized extensions from BOTH boolean flags
+ * (`has_attachment`, `has_pdf`, `has_pdf_attachment`) AND `fields.attachments` arrays
+ * so imported mail with attachments never matches bare-mail templates.
+ */
+export function deriveAttachmentSignals(
+  fields: Record<string, unknown> = {},
+  explicit: {
+    attachments?: ReadonlyArray<CompositeAttachmentLike | string>;
+    has_attachment?: boolean;
+    attachment_exts?: readonly string[];
+  } = {},
+): {
+  attachments: CompositeAttachmentLike[];
+  has_attachment: boolean;
+  attachment_exts: string[];
+} {
+  const attachments: CompositeAttachmentLike[] = [];
+  const exts = new Set<string>();
+
+  for (const att of explicit.attachments ?? []) {
+    if (typeof att === 'string') {
+      if (att.trim()) attachments.push({ name: att.trim() });
+    } else if (att && typeof att === 'object') {
+      attachments.push(att);
+    }
+  }
+
+  if (Array.isArray(fields.attachments)) {
+    for (const raw of fields.attachments) {
+      if (typeof raw === 'string' && raw.trim()) {
+        attachments.push({ name: raw.trim() });
+      } else if (raw && typeof raw === 'object') {
+        const o = raw as Record<string, unknown>;
+        const name = typeof o.name === 'string'
+          ? o.name
+          : (typeof o.filename === 'string' ? o.filename : '');
+        const type = typeof o.type === 'string'
+          ? o.type
+          : (typeof o.mime === 'string'
+            ? o.mime
+            : (typeof o.contentType === 'string' ? o.contentType : ''));
+        if (name || type) {
+          attachments.push({ name, type });
+        }
+        if (/\.pdf$/i.test(name) || /pdf/i.test(type)) {
+          exts.add('pdf');
+        }
+      }
+    }
+  }
+
+  for (const rawExt of explicit.attachment_exts ?? []) {
+    const norm = rawExt.trim().replace(/^\./, '').toLowerCase();
+    if (norm) exts.add(norm);
+  }
+
+  const hasPdf = fields.has_pdf_attachment === true || fields.has_pdf === true || exts.has('pdf');
+  if (hasPdf) exts.add('pdf');
+
+  const hasAttachment =
+    explicit.has_attachment === true
+    || hasPdf
+    || fields.has_attachment === true
+    || attachments.length > 0
+    || exts.size > 0;
+
+  return {
+    attachments,
+    has_attachment: hasAttachment,
+    attachment_exts: [...exts].sort(),
+  };
+}
+
+/**
+ * Pure-TS strict C3 leak check for a synthesized template payload (CWE-212).
+ * Runs `checkLeak(..., { strict: true })` on ALL persisted template fields including examples.
  */
 export function checkTemplatePayloadLeak(
   payload: {
@@ -254,6 +362,7 @@ export function checkTemplatePayloadLeak(
     workspaces: readonly string[];
     tags: readonly string[];
     disposition: string;
+    examples?: readonly StoredTemplateExample[];
   },
   knownNames: readonly string[] = [],
 ): { ok: true } | { ok: false; hits: HitKind[] } {
@@ -265,6 +374,14 @@ export function checkTemplatePayloadLeak(
       workspaces: payload.workspaces,
       tags: payload.tags,
       disposition: payload.disposition,
+      examples: (payload.examples ?? []).map((ex) => ({
+        generalized_subject: ex.generalized_subject,
+        generalized_body: ex.generalized_body,
+        disposition: ex.disposition,
+        workspaces: ex.workspaces,
+        tags: ex.tags,
+        filing_folder_pattern: ex.filing_folder_pattern ?? '',
+      })),
     },
     {
       names: knownNames,
@@ -276,12 +393,13 @@ export function checkTemplatePayloadLeak(
 
 /**
  * Pure-TS back-test gate: verifies 100% of prior approved examples in the cluster match
- * the candidate template's structural subject pattern and agree on disposition, workspaces,
- * tags, and filing folder.
+ * the candidate template's structural subject AND body patterns and agree on disposition,
+ * workspaces, tags, and filing folder.
  */
 export function backTestTemplateCluster(
   candidate: {
     subject_pattern: string;
+    body_pattern?: string;
     disposition: TemplateDisposition;
     workspaces: readonly string[];
     tags: readonly string[];
@@ -292,6 +410,9 @@ export function backTestTemplateCluster(
   if (examples.length < MIN_EXAMPLES_TO_SYNTHESIZE) return false;
   for (const ex of examples) {
     if (ex.generalized_subject !== candidate.subject_pattern) return false;
+    if (candidate.body_pattern !== undefined && !bodyStructuresCompatible(candidate.body_pattern, ex.generalized_body)) {
+      return false;
+    }
     if (ex.disposition !== candidate.disposition) return false;
     if (!sameStringSet(ex.workspaces, candidate.workspaces)) return false;
     if (!sameStringSet(ex.tags, candidate.tags)) return false;
@@ -302,8 +423,8 @@ export function backTestTemplateCluster(
 
 /**
  * Pure-TS runtime matcher (<1 ms, $0, zero external calls).
- * Matches a non-PHI mail against active templates using composite 3-signal fingerprint
- * + generalized structural subject pattern + D16 destructive hard-breakout guard.
+ * Matches a non-PHI mail against active templates using date-normalized composite 3-signal fingerprint
+ * + generalized structural subject & body patterns + D16 destructive hard-breakout guard.
  */
 export function matchTemplate(
   mail: TemplateMailInput,
@@ -311,22 +432,32 @@ export function matchTemplate(
   now: Date = new Date(),
 ): TemplateMatchResult | null {
   if (templates.length === 0) return null;
-  const fp = computeCompositeFingerprint({
-    sender: mail.sender,
-    subject: mail.subject,
-    body_text: mail.body,
-    ...(mail.list_id !== undefined ? { list_id: mail.list_id } : {}),
-    ...(mail.list_unsubscribe !== undefined ? { list_unsubscribe: mail.list_unsubscribe } : {}),
+  const generalizedSubject = generalizeStructure(mail.subject);
+  const generalizedBody = generalizeStructure(mail.body, 240);
+  const attSignals = deriveAttachmentSignals(mail.fields ?? {}, {
     ...(mail.attachments !== undefined ? { attachments: mail.attachments } : {}),
     ...(mail.has_attachment !== undefined ? { has_attachment: mail.has_attachment } : {}),
     ...(mail.attachment_exts !== undefined ? { attachment_exts: mail.attachment_exts } : {}),
   });
-  const generalizedSubject = generalizeStructure(mail.subject);
+
+  // Pass date/amount/id-generalized subject so calendar date variants (e.g. "01 Dec 2026" vs "02 Jan 2027")
+  // always produce the exact same composite fingerprint key.
+  const fp = computeCompositeFingerprint({
+    sender: mail.sender,
+    subject: generalizedSubject,
+    body_text: mail.body,
+    ...(mail.list_id !== undefined ? { list_id: mail.list_id } : {}),
+    ...(mail.list_unsubscribe !== undefined ? { list_unsubscribe: mail.list_unsubscribe } : {}),
+    attachments: attSignals.attachments,
+    has_attachment: attSignals.has_attachment,
+    attachment_exts: attSignals.attachment_exts,
+  });
 
   for (const tpl of templates) {
     if (tpl.status !== 'active') continue;
     if (tpl.fingerprint_key !== fp.fingerprint_key) continue;
     if (tpl.subject_pattern !== generalizedSubject) continue;
+    if (!bodyStructuresCompatible(tpl.body_pattern, generalizedBody)) continue;
 
     // D16 hard breakout guard: never let a destructive template match a protected doc or transactional mail
     // unless the template itself was explicitly learned on that transactional/document category.
@@ -471,13 +602,17 @@ export class TemplateParserService {
     return row ?? null;
   }
 
-  private async loadMailRow(tx: TransactionSql, id: string): Promise<StoredRow | null> {
-    const [row] = await tx<StoredRow[]>`
+  private async loadMailRow(
+    tx: TransactionSql,
+    id: string,
+  ): Promise<(StoredRow & { version_source: string }) | null> {
+    const [row] = await tx<(StoredRow & { version_source: string })[]>`
       SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body,
              v.sensitivity,
              (v.fields_enc IS NOT NULL) AS has_fields_enc,
              (v.body_enc IS NOT NULL) AS has_body_enc,
-             v.trashed, v.occurred_at, v.created_at
+             v.trashed, v.occurred_at, v.created_at,
+             v.source AS version_source
         FROM records r
         JOIN record_versions v ON v.id = r.current_version_id
        WHERE r.id = ${id}
@@ -485,6 +620,37 @@ export class TemplateParserService {
          AND v.trashed = false
     `;
     return row ?? null;
+  }
+
+  private async isMailApprovedOrTriaged(
+    tx: TransactionSql,
+    mailRow: StoredRow & { version_source: string },
+  ): Promise<boolean> {
+    if (mailRow.version_source === 'approval' || mailRow.version_source === 'owner_edit') {
+      return true;
+    }
+    const f = mailRow.fields ?? {};
+    if (f.owner_approved === true || f.triage_status === 'approved') return true;
+    if (typeof f.inbox_state === 'string' && APPROVED_INBOX_STATES.has(f.inbox_state.trim().toLowerCase())) {
+      return true;
+    }
+    const [approvedProposal] = await tx<{ found: number }[]>`
+      SELECT 1 AS found
+        FROM proposal_items pi
+        JOIN proposals p ON p.id = pi.proposal_id
+       WHERE pi.record_id = ${mailRow.record_id}
+         AND p.state = 'approved'
+       LIMIT 1
+    `;
+    if (approvedProposal) return true;
+    const [approvedAction] = await tx<{ found: number }[]>`
+      SELECT 1 AS found
+        FROM action_proposals ap
+       WHERE ap.about_record_id = ${mailRow.record_id}
+         AND ap.state = 'approved'
+       LIMIT 1
+    `;
+    return Boolean(approvedAction);
   }
 
   async listTemplates(): Promise<ParserTemplateRecord[]> {
@@ -534,8 +700,11 @@ export class TemplateParserService {
 
   /**
    * Records an owner-approved non-PHI example.
+   * - Rejects unapproved/untriaged mail with 422 TemplateValidationError.
    * - Rejects PHI/vault/held/encrypted mail with 403 PhiLocalOnlyError.
-   * - Runs strict C3 `checkLeak(..., { strict: true })` fail-closed before saving.
+   * - Serializes per `(tenantId, fingerprint_key)` via `pg_advisory_xact_lock`.
+   * - Caps `examples` to a bounded sliding window (`MAX_TEMPLATE_EXAMPLES = 10`).
+   * - Runs strict C3 `checkLeak(..., { strict: true })` on ALL persisted fields including `examples`.
    * - Synthesizes and activates (`status: 'active'`) only when >= 2 examples pass 100% back-test.
    */
   async learnFromApprovedExample(input: LearnTemplateExampleInput): Promise<LearnTemplateResult> {
@@ -563,47 +732,35 @@ export class TemplateParserService {
       if (isStoredRecordPhiOrProtected(mailRow)) {
         throw new PhiLocalOnlyError('Patient / Classified or protected mail cannot be used for template learning.');
       }
+      const approved = await this.isMailApprovedOrTriaged(tx, mailRow);
+      if (!approved) {
+        throw new TemplateValidationError('Only owner-approved or triaged mail can train the template parser');
+      }
 
       const subject = typeof mailRow.fields.title === 'string' ? mailRow.fields.title : '';
       const sender = typeof mailRow.fields.sender === 'string'
         ? mailRow.fields.sender
         : (typeof mailRow.fields.from === 'string' ? mailRow.fields.from : '');
       const body = mailRow.body ?? '';
-      const hasPdf = mailRow.fields.has_pdf_attachment === true || mailRow.fields.has_pdf === true;
-      const hasAttachment = hasPdf || mailRow.fields.has_attachment === true;
+      const generalizedSubject = generalizeStructure(subject);
+      const generalizedBody = generalizeStructure(body, 240);
+      const attSignals = deriveAttachmentSignals(mailRow.fields);
       const listId = typeof mailRow.fields.list_id === 'string' ? mailRow.fields.list_id : null;
       const listUnsubscribe = Boolean(
         mailRow.fields.list_unsubscribe_url || mailRow.fields.list_unsubscribe_mailto,
       );
 
+      // Use date-generalized subject so calendar date variants map to the same composite fingerprint
       const fp = computeCompositeFingerprint({
         sender,
-        subject,
+        subject: generalizedSubject,
         body_text: body,
         list_id: listId,
         list_unsubscribe: listUnsubscribe,
-        has_attachment: hasAttachment,
-        ...(hasPdf ? { attachment_exts: ['pdf'] } : {}),
+        attachments: attSignals.attachments,
+        has_attachment: attSignals.has_attachment,
+        attachment_exts: attSignals.attachment_exts,
       });
-
-      const generalizedSubject = generalizeStructure(subject);
-      const generalizedBody = generalizeStructure(body, 240);
-
-      // Fail-closed strict C3 leak check BEFORE storing or activating any template!
-      const leakCheck = checkTemplatePayloadLeak(
-        {
-          subject_pattern: generalizedSubject,
-          body_pattern: generalizedBody,
-          filing_folder: filingFolderPattern,
-          workspaces: uniqueWorkspaces,
-          tags: uniqueTags,
-          disposition: input.disposition,
-        },
-        knownNames,
-      );
-      if (!leakCheck.ok) {
-        throw new TemplateLeakBlockedError(leakCheck.hits);
-      }
 
       const newExample: StoredTemplateExample = {
         record_id: mailRow.record_id,
@@ -614,6 +771,9 @@ export class TemplateParserService {
         tags: uniqueTags,
         filing_folder_pattern: filingFolderPattern,
       };
+
+      // Serialize first-template creation / cluster updates per (tenantId, fingerprint_key)
+      await tx`SELECT pg_advisory_xact_lock(72519, hashtext(${`${this.tenantId}:${fp.fingerprint_key}`}))`;
 
       // Check for an existing non-trashed template for this composite fingerprint
       const [existingRow] = await tx<StoredRow[]>`
@@ -639,13 +799,31 @@ export class TemplateParserService {
         examples = [
           ...priorExamples.filter((ex) => ex.record_id !== newExample.record_id),
           newExample,
-        ];
+        ].slice(-MAX_TEMPLATE_EXAMPLES);
       } else {
         examples = [newExample];
       }
 
+      // Fail-closed strict C3 leak check across ALL persisted fields including bounded `examples` (CWE-212)
+      const leakCheck = checkTemplatePayloadLeak(
+        {
+          subject_pattern: generalizedSubject,
+          body_pattern: generalizedBody,
+          filing_folder: filingFolderPattern,
+          workspaces: uniqueWorkspaces,
+          tags: uniqueTags,
+          disposition: input.disposition,
+          examples,
+        },
+        knownNames,
+      );
+      if (!leakCheck.ok) {
+        throw new TemplateLeakBlockedError(leakCheck.hits);
+      }
+
       const candidate = {
         subject_pattern: generalizedSubject,
+        body_pattern: generalizedBody,
         disposition: input.disposition,
         workspaces: uniqueWorkspaces,
         tags: uniqueTags,
@@ -718,30 +896,52 @@ export class TemplateParserService {
   }
 
   /**
-   * Records an owner override on a template.
+   * Records an owner override on a template (deduplicated by `idempotency_key` if provided).
    * Increments `consecutive_overrides`; at `>= DRIFT_CONSECUTIVE_TRIGGER` (2) or on
    * `extraction_mismatch: true`, automatically demotes `status: 'demoted'` via audited `changeRecord`.
    */
   async recordTemplateOverride(
     templateId: string,
-    opts: { reason?: string; extraction_mismatch?: boolean } = {},
-  ): Promise<{ template: ParserTemplateRecord; demoted: boolean }> {
+    opts: { reason?: string; extraction_mismatch?: boolean; idempotency_key?: string | null } = {},
+  ): Promise<{ template: ParserTemplateRecord; demoted: boolean; deduplicated?: boolean }> {
     assertUuid(templateId, 'template_id');
     const nowIso = this.nowFn().toISOString();
+    const idempotencyKey = typeof opts.idempotency_key === 'string' && opts.idempotency_key.trim()
+      ? opts.idempotency_key.trim().slice(0, 128)
+      : null;
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      await tx`
+        SELECT id
+          FROM records
+         WHERE id = ${templateId}
+         FOR NO KEY UPDATE
+      `;
       const row = await this.loadTemplateRow(tx, templateId);
       if (!row) throw new TemplateNotFoundError('Template not found');
 
       const parsed = rowToTemplateRecord(row);
+      const prevKeys = parseStringArray(row.fields.override_idempotency_keys);
+      if (idempotencyKey && prevKeys.includes(idempotencyKey)) {
+        return {
+          template: parsed,
+          demoted: parsed.status === 'demoted',
+          deduplicated: true,
+        };
+      }
+
       const nextOverrides = parsed.consecutive_overrides + 1;
       const shouldDemote =
         opts.extraction_mismatch === true || nextOverrides >= DRIFT_CONSECUTIVE_TRIGGER;
+      const nextKeys = idempotencyKey
+        ? [...prevKeys, idempotencyKey].slice(-MAX_OVERRIDE_IDEMPOTENCY_KEYS)
+        : prevKeys;
 
       const nextFields: Record<string, Json> = {
         ...(row.fields as Record<string, Json>),
         consecutive_overrides: nextOverrides,
         status: shouldDemote ? 'demoted' : parsed.status,
+        ...(nextKeys.length > 0 ? { override_idempotency_keys: nextKeys } : {}),
         ...(shouldDemote ? { demoted_at: nowIso, backtest_passed: false } : {}),
       };
 
@@ -763,6 +963,7 @@ export class TemplateParserService {
             demoted: shouldDemote,
             ...(opts.extraction_mismatch ? { extraction_mismatch: true } : {}),
             ...(opts.reason ? { reason: opts.reason } : {}),
+            ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
           },
         },
       });

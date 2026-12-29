@@ -1410,4 +1410,92 @@ describe('ProposalCommandCenter (V2-36)', () => {
       window.removeEventListener('nambox:stories-updated', updatedSpy)
     }
   })
+
+  it('R3-20 (CR #29/#30): preserves dismissal on same-mail refresh and emits nambox:stories-updated even if user switches mail mid-link', async () => {
+    const updatedSpy = vi.fn()
+    window.addEventListener('nambox:stories-updated', updatedSpy)
+    const deferred: { resolve: (() => void) | null } = { resolve: null }
+    const onLinkStory = vi.fn(
+      () =>
+        new Promise<{ linked: boolean }>((res) => {
+          deferred.resolve = () => res({ linked: true })
+        }),
+    )
+
+    try {
+      const suggestionField = {
+        story_id: 'story-cr-1',
+        title: 'Fiber Upgrade Order',
+        reference_no: 'ORD-55',
+      }
+      const mailA1 = makeSyntheticMail({ story_link_suggestion: suggestionField })
+      const { rerender } = render(
+        <ProposalCommandCenter
+          mail={mailA1}
+          tagOptions={TAG_OPTIONS}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+
+      expect(await screen.findByTestId('story-link-banner')).toBeTruthy()
+      // Dismiss banner, then re-render with a fresh mail object reference for the SAME mail.id & story_id
+      fireEvent.click(screen.getByTestId('dismiss-story-link-btn'))
+      expect(screen.queryByTestId('story-link-banner')).toBeNull()
+
+      const mailA2 = makeSyntheticMail({ story_link_suggestion: { ...suggestionField } })
+      rerender(
+        <ProposalCommandCenter
+          mail={mailA2}
+          tagOptions={TAG_OPTIONS}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      expect(screen.queryByTestId('story-link-banner')).toBeNull()
+
+      // Switch to a different mail B, start linking, then switch to mail C before link resolves
+      const mailB: RecordView = {
+        ...makeSyntheticMail({ story_link_suggestion: suggestionField }),
+        id: 'mail-b',
+      }
+      const mailC: RecordView = {
+        ...makeSyntheticMail(),
+        id: 'mail-c',
+      }
+      rerender(
+        <ProposalCommandCenter
+          mail={mailB}
+          tagOptions={TAG_OPTIONS}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      fireEvent.click(await screen.findByTestId('link-to-story-btn'))
+      rerender(
+        <ProposalCommandCenter
+          mail={mailC}
+          tagOptions={TAG_OPTIONS}
+          onSuggestStory={vi.fn(async () => null)}
+          onLinkStory={onLinkStory}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+      deferred.resolve?.()
+      await waitFor(() => expect(updatedSpy).toHaveBeenCalledTimes(1))
+      // Mail C must NOT show mail B's linked confirmation
+      expect(screen.queryByTestId('story-linked-confirmation')).toBeNull()
+    } finally {
+      window.removeEventListener('nambox:stories-updated', updatedSpy)
+    }
+  })
 })
+

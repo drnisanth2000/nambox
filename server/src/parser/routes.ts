@@ -109,12 +109,14 @@ export function mountParserTemplateRoutes(api: Hono, deps: ParserTemplateRouteDe
         return c.json({ code: 'invalid_json', message: 'Request body must be a valid JSON object' }, 400);
       }
     }
+    const idempotencyKey = c.req.header('idempotency-key')?.trim() || null;
     try {
       const result = await deps.templateParser.recordTemplateOverride(id, {
         ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
         ...(typeof body.extraction_mismatch === 'boolean'
           ? { extraction_mismatch: body.extraction_mismatch }
           : {}),
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       });
       deps.onRecordChanged?.(id);
       return c.json(result);

@@ -84,7 +84,7 @@ function OpenCommandPalette({
         .catch(() => {
           if (seq === searchSeqRef.current) setRecordHits([])
         })
-      void listStories(trimmed || undefined, { silent401: true })
+      void listStories(trimmed || undefined, { silent401: true, limit: 20 })
         .then((res) => {
           if (seq === searchSeqRef.current) setStoryHits(res.items)
         })
@@ -188,14 +188,21 @@ function OpenCommandPalette({
       const displayLabel = story.reference_no
         ? `${story.title} (Ref ${story.reference_no})`
         : story.title
+      const linkedKeywords = story.linked_mails
+        .map((m) => `${m.subject} ${m.sender} ${m.summary ?? ''}`)
+        .join(' ')
+        .toLowerCase()
       all.push({
         id: `story:${story.id}`,
         label: displayLabel,
         group: 'Living Stories',
-        keywords: `story living timeline ${story.title.toLowerCase()} ${(story.vendor ?? '').toLowerCase()} ${(story.reference_no ?? '').toLowerCase()} ${(story.summary ?? '').toLowerCase()} ${(story.filing_folder ?? '').toLowerCase()}`,
+        keywords: `story living timeline ${story.title.toLowerCase()} ${(story.vendor ?? '').toLowerCase()} ${(story.reference_no ?? '').toLowerCase()} ${(story.summary ?? '').toLowerCase()} ${(story.filing_folder ?? '').toLowerCase()} ${linkedKeywords}`,
         icon: 'memory',
         run: () => {
           navigate(`/mybox?story=${encodeURIComponent(story.id)}`)
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('nambox:open-story', { detail: { storyId: story.id } }))
+          }
           onClose()
         },
       })

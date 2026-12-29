@@ -470,6 +470,12 @@ export function ProposalCommandCenter({
     () => (isPhiMailForStory ? null : extractEmbeddedStorySuggestion(mail.current.fields)),
     [isPhiMailForStory, mail.current.fields],
   )
+  const embeddedStoryId = embeddedStorySuggestion?.story_id ?? ''
+  const propStoryKey = storySuggestionProp === undefined
+    ? '__undef__'
+    : storySuggestionProp === null
+      ? '__null__'
+      : storySuggestionProp.story_id
   const activeMailIdRef = useRef(mail.id)
   activeMailIdRef.current = mail.id
   const [fetchedStorySuggestion, setFetchedStorySuggestion] = useState<StorySuggestion | null>(null)
@@ -485,7 +491,7 @@ export function ProposalCommandCenter({
     setStoryLinkError(null)
     setFetchedStorySuggestion(null)
     if (isPhiMailForStory || isCapture) return
-    if (storySuggestionProp !== undefined || embeddedStorySuggestion) return
+    if (propStoryKey !== '__undef__' || embeddedStoryId) return
     let cancelled = false
     const loader = onSuggestStory
       ? () => onSuggestStory(mail.id)
@@ -500,7 +506,7 @@ export function ProposalCommandCenter({
     return () => {
       cancelled = true
     }
-  }, [embeddedStorySuggestion, isCapture, isPhiMailForStory, mail.id, onSuggestStory, storySuggestionProp])
+  }, [embeddedStoryId, isCapture, isPhiMailForStory, mail.id, onSuggestStory, propStoryKey])
 
   const activeStorySuggestion: StorySuggestion | null = isPhiMailForStory || isCapture
     ? null
@@ -552,8 +558,6 @@ export function ProposalCommandCenter({
       } else {
         await linkMailToStory(targetStory.story_id, payload)
       }
-      if (activeMailIdRef.current !== targetMailId) return
-      setStoryLinkedTitle(targetStory.title)
       if (typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent('nambox:stories-updated', {
@@ -561,6 +565,8 @@ export function ProposalCommandCenter({
           }),
         )
       }
+      if (activeMailIdRef.current !== targetMailId) return
+      setStoryLinkedTitle(targetStory.title)
     } catch (err) {
       if (activeMailIdRef.current !== targetMailId) return
       setStoryLinkError(err instanceof Error ? err.message : 'Could not link mail to story.')

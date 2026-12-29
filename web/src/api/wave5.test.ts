@@ -349,17 +349,76 @@ describe('wave5 API client helpers (R3-19, R3-20, R3-22 exact server contracts)'
     })
     expect(suppressed).toBeNull()
 
-    // rule_suggestion JSON string with template_id -> overridden workspace returns template_id
+    // rule_suggestion JSON string with template_id -> compares full workspaces set, tags set, filing_folder, and disposition
     const fieldsWithRule = {
       rule_suggestion: JSON.stringify({
         template_id: 'tpl-abc',
-        workspaces: ['Company'],
+        workspaces: ['Company', 'Clinic'],
+        tags: ['invoice', 'gst'],
+        filing_folder: 'Company/FY2026-27/Invoices',
         disposition: 'archive',
       }),
     }
-    expect(detectOverriddenParserTemplateId(fieldsWithRule, ['Personal'], 'archive')).toBe('tpl-abc')
-    expect(detectOverriddenParserTemplateId(fieldsWithRule, ['Company'], 'bin')).toBe('tpl-abc')
-    // Matching workspace & disposition -> NOT overridden
-    expect(detectOverriddenParserTemplateId(fieldsWithRule, ['Company'], 'archive')).toBeNull()
+    // Identical sets (different order & casing) -> NOT overridden
+    expect(
+      detectOverriddenParserTemplateId(
+        fieldsWithRule,
+        ['clinic', 'Company'],
+        'archive',
+        ['GST', 'invoice'],
+        'company/fy2026-27/invoices',
+      ),
+    ).toBeNull()
+    // Adding/removing a second workspace -> overridden
+    expect(
+      detectOverriddenParserTemplateId(fieldsWithRule, ['Company'], 'archive', ['invoice', 'gst'], 'Company/FY2026-27/Invoices'),
+    ).toBe('tpl-abc')
+    // Changing tags -> overridden
+    expect(
+      detectOverriddenParserTemplateId(fieldsWithRule, ['Company', 'Clinic'], 'archive', ['invoice'], 'Company/FY2026-27/Invoices'),
+    ).toBe('tpl-abc')
+    // Changing filing_folder -> overridden
+    expect(
+      detectOverriddenParserTemplateId(fieldsWithRule, ['Company', 'Clinic'], 'archive', ['invoice', 'gst'], 'Company/FY2026-27/Other'),
+    ).toBe('tpl-abc')
+    // Changing disposition -> overridden
+    expect(
+      detectOverriddenParserTemplateId(fieldsWithRule, ['Company', 'Clinic'], 'bin', ['invoice', 'gst'], 'Company/FY2026-27/Invoices'),
+    ).toBe('tpl-abc')
+  })
+
+  it('forwards workspace in createStory and passes bounded limit in listStories', async () => {
+    const seen: Array<{ url: string; body?: unknown }> = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      seen.push({ url, body })
+      if (url.startsWith('/api/v1/stories?')) {
+        return new Response(
+          JSON.stringify({
+            stories: [
+              { id: 's-1', title: 'Server Story', story_status: 'open', workspace: 'Clinic', items: [] },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          story: { id: 's-2', title: 'New Story', story_status: 'open', workspace: 'Clinic', items: [] },
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const opts = { fetchImpl: fetchMock as unknown as typeof fetch }
+    const listed = await listStories('fiber', { ...opts, limit: 20 })
+    expect(seen[0]?.url).toBe('/api/v1/stories?q=fiber&limit=20')
+    expect(listed.items[0]?.workspace).toBe('Clinic')
+
+    const created = await createStory({ title: 'New Story', workspace: 'Clinic' }, opts)
+    expect(seen[1]?.body).toEqual({ title: 'New Story', workspace: 'Clinic' })
+    expect(created.workspace).toBe('Clinic')
   })
 })
+

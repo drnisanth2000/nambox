@@ -147,6 +147,27 @@ export function MyBox({
 
   const [activeTab, setActiveTab] = useState<MyBoxTab>('lifemap')
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>('')
+  const [openedStoryId, setOpenedStoryId] = useState<string | null>(null)
+  const effectiveHighlightedStoryId = openedStoryId ?? highlightedStoryId
+
+  useEffect(() => {
+    if (highlightedStoryId) {
+      setActiveTab('lifemap')
+      setOpenedStoryId(highlightedStoryId)
+    }
+  }, [highlightedStoryId])
+
+  useEffect(() => {
+    const onOpenStory = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ storyId?: string }>).detail
+      const id = typeof detail?.storyId === 'string' && detail.storyId.trim() ? detail.storyId.trim() : null
+      if (!id) return
+      setActiveTab('lifemap')
+      setOpenedStoryId(id)
+    }
+    window.addEventListener('nambox:open-story', onOpenStory)
+    return () => window.removeEventListener('nambox:open-story', onOpenStory)
+  }, [])
   const [historyQuery, setHistoryQuery] = useState<string>('')
   const [debouncedHistoryQuery, setDebouncedHistoryQuery] = useState<string>('')
   const [everythingQuery, setEverythingQuery] = useState<string>('')
@@ -833,7 +854,7 @@ export function MyBox({
 
           <StoriesSection
             selectedWorkspace={selectedWorkspace}
-            highlightedStoryId={highlightedStoryId}
+            highlightedStoryId={effectiveHighlightedStoryId}
             refreshTick={refreshTick}
           />
 

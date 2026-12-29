@@ -11,6 +11,7 @@ import {
   type LivingStoryItem,
   type MergeStoriesResponse,
 } from '../../api/wave5'
+import { useOptionalWriteCount } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
 import { formatLocalTime } from '../../ui/formatTime'
 import css from './StoriesSection.module.css'
@@ -32,6 +33,7 @@ export function StoriesSection({
   onCreateStory,
   onMergeStories,
 }: StoriesSectionProps) {
+  const writeCount = useOptionalWriteCount()
   const [stories, setStories] = useState<LivingStoryItem[]>([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
@@ -64,9 +66,11 @@ export function StoriesSection({
     return () => clearTimeout(timer)
   }, [query])
 
-  // Auto-expand a deep-linked story from ⌘K (/mybox?story=<id>)
+  // Auto-expand a deep-linked story from ⌘K (/mybox?story=<id>) and clear any conflicting search query
   useEffect(() => {
     if (!highlightedStoryId) return
+    setQuery('')
+    setDebouncedQuery('')
     setExpandedIds((prev) => ({ ...prev, [highlightedStoryId]: true }))
   }, [highlightedStoryId])
 
@@ -91,11 +95,11 @@ export function StoriesSection({
 
   useEffect(() => {
     void loadStories(debouncedQuery)
-  }, [debouncedQuery, loadStories, refreshTick, reloadTick])
+  }, [debouncedQuery, loadStories, refreshTick, reloadTick, writeCount])
 
   useEffect(() => {
     const onUpdated = () => setReloadTick((n) => n + 1)
-    const onClear = () => {
+    const onErased = () => {
       reqSeqRef.current += 1
       setStories([])
       setExpandedIds({})
@@ -103,23 +107,44 @@ export function StoriesSection({
       setMergeTargetId('')
       setStatusMessage(null)
       setErrorMessage(null)
+      setReloadTick((n) => n + 1)
+    }
+    const onClear = () => {
+      reqSeqRef.current += 1
+      setStories([])
+      setLoading(false)
+      setExpandedIds({})
+      setMergeSourceId(null)
+      setMergeTargetId('')
+      setStatusMessage(null)
+      setErrorMessage(null)
+    }
+    const onOpenStory = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ storyId?: string }>).detail
+      const id = typeof detail?.storyId === 'string' && detail.storyId.trim() ? detail.storyId.trim() : null
+      if (!id) return
+      setQuery('')
+      setDebouncedQuery('')
+      setExpandedIds((prev) => ({ ...prev, [id]: true }))
     }
     window.addEventListener('nambox:stories-updated', onUpdated)
-    window.addEventListener('nambox:record-erased', onUpdated)
+    window.addEventListener('nambox:record-erased', onErased)
     window.addEventListener('nambox:unauthorized', onClear)
     window.addEventListener('nambox:logout', onClear)
+    window.addEventListener('nambox:open-story', onOpenStory)
     return () => {
       window.removeEventListener('nambox:stories-updated', onUpdated)
-      window.removeEventListener('nambox:record-erased', onUpdated)
+      window.removeEventListener('nambox:record-erased', onErased)
       window.removeEventListener('nambox:unauthorized', onClear)
       window.removeEventListener('nambox:logout', onClear)
+      window.removeEventListener('nambox:open-story', onOpenStory)
     }
   }, [])
 
   const visibleStories = useMemo(() => {
     const ws = selectedWorkspace.trim().toLowerCase()
     if (!ws) return stories
-    return stories.filter((s) => !s.workspace || s.workspace.trim().toLowerCase() === ws)
+    return stories.filter((s) => Boolean(s.workspace && s.workspace.trim().toLowerCase() === ws))
   }, [selectedWorkspace, stories])
 
   function toggleExpanded(storyId: string) {
@@ -143,6 +168,8 @@ export function StoriesSection({
         ...(selectedWorkspace.trim() ? { workspace: selectedWorkspace.trim() } : {}),
       }
       const created = onCreateStory ? await onCreateStory(input) : await createStory(input)
+      reqSeqRef.current += 1
+      setLoading(false)
       setStories((prev) => [created, ...prev.filter((s) => s.id !== created.id)])
       setExpandedIds((prev) => ({ ...prev, [created.id]: true }))
       setNewTitle('')
@@ -169,6 +196,8 @@ export function StoriesSection({
       const res = onMergeStories
         ? await onMergeStories(mergeTargetId, sourceStory.id)
         : await mergeStories(mergeTargetId, sourceStory.id)
+      reqSeqRef.current += 1
+      setLoading(false)
       setStories((prev) => {
         const remaining = prev.filter((s) => s.id !== sourceStory.id)
         if (res.story) {

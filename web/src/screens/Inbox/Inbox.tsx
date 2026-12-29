@@ -2210,6 +2210,8 @@ export function Inbox({
         target.current.fields,
         draft.workspaces,
         effectiveDisposition,
+        draft.tags,
+        draft.filingFolder,
       )
       if (overriddenTemplateId) {
         void recordParserTemplateOverride(overriddenTemplateId, { silent401: true }).catch(() => {

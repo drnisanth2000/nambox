@@ -72,6 +72,12 @@
   outline: none;
 }
 
+.searchInput:focus-visible {
+  outline: 2px solid var(--accent, #1E63E9);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
 .primaryBtn {
   display: inline-flex;
   align-items: center;

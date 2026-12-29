@@ -136,5 +136,62 @@ describe('StoriesSection (R3-20 Living Timeline Story Cards)', () => {
     expect(alert.textContent).toContain('Stories service temporarily unavailable')
     expect(screen.queryByText(/No living stories yet/i)).toBeNull()
   })
+
+  it('handles nambox:open-story (clearing search), strict workspace filter, logout loading reset, and record-erased immediate wipe', async () => {
+    const storiesWithUncat: LivingStoryItem[] = [
+      ...SYNTHETIC_STORIES,
+      {
+        id: 'story-uncat',
+        title: 'Uncategorized Saga',
+        status: 'open',
+        workspace: null,
+        linked_mails: [],
+      },
+    ]
+    const deferred: { resolve: ((v: { items: LivingStoryItem[]; total_count: number }) => void) | null } = { resolve: null }
+    let callCount = 0
+    const onListStories = vi.fn(async () => {
+      callCount += 1
+      if (callCount === 2) {
+        return new Promise<{ items: LivingStoryItem[]; total_count: number }>((res) => {
+          deferred.resolve = res
+        })
+      }
+      return { items: storiesWithUncat, total_count: storiesWithUncat.length }
+    })
+
+    const { rerender } = render(
+      <StoriesSection selectedWorkspace="Personal" onListStories={onListStories} />,
+    )
+
+    // Strict workspace filter: uncategorized story is hidden when Personal is selected
+    expect(await screen.findByTestId('living-story-card-story-alpha')).toBeTruthy()
+    expect(screen.queryByTestId('living-story-card-story-uncat')).toBeNull()
+
+    // Typing a search query then receiving nambox:open-story clears search and expands story-alpha
+    const searchInput = screen.getByLabelText('Search living stories') as HTMLInputElement
+    fireEvent.change(searchInput, { target: { value: 'something-else' } })
+    expect(searchInput.value).toBe('something-else')
+    fireEvent(window, new CustomEvent('nambox:open-story', { detail: { storyId: 'story-alpha' } }))
+    await waitFor(() => expect(searchInput.value).toBe(''))
+    expect(screen.getByTestId('story-timeline-story-alpha')).toBeTruthy()
+
+    // nambox:record-erased immediately clears rendered stories while reload is in flight
+    fireEvent(window, new CustomEvent('nambox:record-erased'))
+    await waitFor(() => expect(screen.queryByTestId('living-story-card-story-alpha')).toBeNull())
+
+    // nambox:logout clears stories and sets loading=false (never stuck on "Loading living stories…")
+    fireEvent(window, new CustomEvent('nambox:logout'))
+    await waitFor(() => expect(screen.queryByText(/Loading living stories/i)).toBeNull())
+
+    // Resolving stale in-flight reload after logout is ignored
+    deferred.resolve?.({ items: storiesWithUncat, total_count: storiesWithUncat.length })
+    await Promise.resolve()
+    expect(screen.queryByTestId('living-story-card-story-alpha')).toBeNull()
+
+    // Fresh reload with "All Workspaces" displays uncategorized stories
+    rerender(<StoriesSection selectedWorkspace="" refreshTick={1} onListStories={onListStories} />)
+    expect(await screen.findByTestId('living-story-card-story-uncat')).toBeTruthy()
+  })
 })
 

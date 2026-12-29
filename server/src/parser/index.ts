@@ -1,5 +1,6 @@
 export {
   DRIFT_CONSECUTIVE_TRIGGER,
+  MAX_TEMPLATE_EXAMPLES,
   MIN_EXAMPLES_TO_SYNTHESIZE,
   PARSER_TEMPLATE_KIND,
   TEMPLATE_MATCH_CONFIDENCE,
@@ -8,7 +9,9 @@ export {
   TemplateParserService,
   TemplateValidationError,
   backTestTemplateCluster,
+  bodyStructuresCompatible,
   checkTemplatePayloadLeak,
+  deriveAttachmentSignals,
   formatIndiaFy,
   generalizeStructure,
   matchTemplate,

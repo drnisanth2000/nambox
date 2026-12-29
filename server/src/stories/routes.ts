@@ -54,7 +54,12 @@ export function mountStoriesRoutes(api: Hono, deps: StoriesRouteDeps): void {
     if (!deps.stories) return notBuilt(c);
     try {
       const q = c.req.query('q');
-      const stories = await deps.stories.listStories(q !== undefined ? { q } : {});
+      const rawLimit = c.req.query('limit');
+      const parsedLimit = rawLimit !== undefined && rawLimit.trim() !== '' ? Number(rawLimit) : undefined;
+      const stories = await deps.stories.listStories({
+        ...(q !== undefined ? { q } : {}),
+        ...(parsedLimit !== undefined && Number.isFinite(parsedLimit) ? { limit: parsedLimit } : {}),
+      });
       return c.json({ stories });
     } catch (err) {
       return handleStoryError(c, err);
@@ -81,15 +86,18 @@ export function mountStoriesRoutes(api: Hono, deps: StoriesRouteDeps): void {
     if (!body) {
       return c.json({ code: 'invalid_json', message: 'Request body must be a valid JSON object' }, 400);
     }
+    const idempotencyKey = c.req.header('idempotency-key')?.trim() || null;
     try {
       const story = await deps.stories.createStory({
         title: typeof body.title === 'string' ? body.title : '',
+        workspace: typeof body.workspace === 'string' ? body.workspace : null,
         vendor: typeof body.vendor === 'string' ? body.vendor : null,
         reference_no: typeof body.reference_no === 'string' ? body.reference_no : null,
         story_summary: typeof body.story_summary === 'string' ? body.story_summary : null,
         filing_folder: typeof body.filing_folder === 'string' ? body.filing_folder : null,
         amount_inr: typeof body.amount_inr === 'number' ? body.amount_inr : null,
         initial_mail_id: typeof body.initial_mail_id === 'string' ? body.initial_mail_id : null,
+        idempotency_key: idempotencyKey,
       });
       deps.onRecordChanged?.(story.id);
       return c.json({ story }, 201);

@@ -339,7 +339,8 @@ export function normalizeLivingStory(raw: unknown): LivingStoryItem | null {
     ?? nonEmptyString(r.summary)
     ?? nonEmptyString(r.kept_summary)
   const status = nonEmptyString(r.story_status) ?? nonEmptyString(r.status) ?? 'open'
-  const workspace = nonEmptyString(r.workspace)
+  const rawWorkspaces = normalizeStringArray(r.workspaces)
+  const workspace = nonEmptyString(r.workspace) ?? rawWorkspaces[0] ?? null
   const filingFolder = nonEmptyString(r.filing_folder) ?? nonEmptyString(r.folder_path) ?? nonEmptyString(r.drive_folder)
   const amountInr = typeof r.amount_inr === 'number' && Number.isFinite(r.amount_inr) ? r.amount_inr : null
 
@@ -417,15 +418,29 @@ export function extractEmbeddedStorySuggestion(fields: Record<string, unknown>):
   return null
 }
 
+function sortedNormalizedSetEquals(a: readonly string[], b: readonly string[]): boolean {
+  const norm = (arr: readonly string[]) =>
+    Array.from(new Set(arr.map((s) => s.trim().toLowerCase()).filter(Boolean))).sort()
+  const na = norm(a)
+  const nb = norm(b)
+  if (na.length !== nb.length) return false
+  for (let i = 0; i < na.length; i += 1) {
+    if (na[i] !== nb[i]) return false
+  }
+  return true
+}
+
 /**
- * R3-22 (D19): Detects whether the owner's approved workspace or disposition overrides a
- * `parser_template` suggestion stored in `fields.rule_suggestion` (or fallback `fields.ai_suggestion`).
- * Returns the overridden `template_id`, or `null` when no template was overridden.
+ * R3-22 (D19): Detects whether the owner's approved workspaces, tags, filing folder, or disposition
+ * overrides a `parser_template` suggestion stored in `fields.rule_suggestion` (or fallback
+ * `fields.ai_suggestion`). Returns the overridden `template_id`, or `null` when unchanged.
  */
 export function detectOverriddenParserTemplateId(
   fields: Record<string, unknown>,
   approvedWorkspaces: readonly string[],
   effectiveDisposition: ParserTemplateDisposition,
+  approvedTags?: readonly string[],
+  approvedFilingFolder?: string | null,
 ): string | null {
   const ruleObj = parseJsonObject(fields.rule_suggestion)
   const aiObj = parseJsonObject(fields.ai_suggestion)
@@ -452,17 +467,27 @@ export function detectOverriddenParserTemplateId(
     matchedSuggestion = candidates[0]!
   }
 
-  const suggestedWorkspaces = matchedSuggestion ? normalizeStringArray(matchedSuggestion.workspaces) : []
-  const suggestedWs = suggestedWorkspaces[0] ?? (matchedSuggestion ? nonEmptyString(matchedSuggestion.workspace) ?? '' : '')
+  const rawSuggestedWorkspaces = matchedSuggestion ? normalizeStringArray(matchedSuggestion.workspaces) : []
+  const singleSuggestedWs = matchedSuggestion ? nonEmptyString(matchedSuggestion.workspace) : null
+  const suggestedWorkspaces = rawSuggestedWorkspaces.length > 0
+    ? rawSuggestedWorkspaces
+    : (singleSuggestedWs ? [singleSuggestedWs] : [])
   const suggestedDisp = matchedSuggestion ? (nonEmptyString(matchedSuggestion.disposition)?.toLowerCase() ?? '') : ''
+  const hasSuggestedTags = Boolean(matchedSuggestion && Array.isArray(matchedSuggestion.tags))
+  const suggestedTags = matchedSuggestion ? normalizeStringArray(matchedSuggestion.tags) : []
+  const suggestedFolder = matchedSuggestion ? (nonEmptyString(matchedSuggestion.filing_folder) ?? '') : ''
 
-  const approvedWs = (approvedWorkspaces[0] ?? '').trim()
-  const wsOverridden = Boolean(
-    suggestedWs && (!approvedWs || suggestedWs.toLowerCase() !== approvedWs.toLowerCase()),
-  )
+  const wsOverridden = suggestedWorkspaces.length > 0
+    && !sortedNormalizedSetEquals(suggestedWorkspaces, approvedWorkspaces)
   const dispOverridden = Boolean(suggestedDisp && suggestedDisp !== effectiveDisposition)
+  const tagsOverridden = approvedTags !== undefined
+    && (hasSuggestedTags || suggestedTags.length > 0)
+    && !sortedNormalizedSetEquals(suggestedTags, approvedTags)
+  const folderOverridden = approvedFilingFolder !== undefined
+    && Boolean(suggestedFolder)
+    && (approvedFilingFolder ?? '').trim().toLowerCase() !== suggestedFolder.toLowerCase()
 
-  return wsOverridden || dispOverridden ? templateId : null
+  return wsOverridden || dispOverridden || tagsOverridden || folderOverridden ? templateId : null
 }
 
 function normalizeParserTemplate(raw: unknown): ParserTemplateItem | null {
@@ -513,10 +538,16 @@ function normalizeParserTemplate(raw: unknown): ParserTemplateItem | null {
 
 export async function listStories(
   q?: string,
-  opts: Wave5RequestOptions = {},
+  opts: Wave5RequestOptions & { limit?: number } = {},
 ): Promise<ListStoriesResponse> {
+  const params = new URLSearchParams()
   const trimmed = typeof q === 'string' ? q.trim() : ''
-  const path = trimmed ? `/api/v1/stories?q=${encodeURIComponent(trimmed)}` : '/api/v1/stories'
+  if (trimmed) params.set('q', trimmed)
+  if (typeof opts.limit === 'number' && Number.isFinite(opts.limit) && opts.limit > 0) {
+    params.set('limit', String(Math.floor(opts.limit)))
+  }
+  const qs = params.toString()
+  const path = qs ? `/api/v1/stories?${qs}` : '/api/v1/stories'
   const raw = await requestWave5Json<Record<string, unknown>>('GET', path, undefined, opts)
   const listRaw = Array.isArray(raw.stories)
     ? raw.stories
@@ -555,11 +586,13 @@ export async function createStory(
 ): Promise<LivingStoryItem> {
   const storySummary = input.story_summary ?? input.summary
   const initialMailId = input.initial_mail_id ?? input.mail_id
+  const workspace = typeof input.workspace === 'string' ? input.workspace.trim() : ''
   const payload: Record<string, unknown> = {
     title: input.title,
     ...(input.vendor ? { vendor: input.vendor } : {}),
     ...(input.reference_no ? { reference_no: input.reference_no } : {}),
     ...(storySummary ? { story_summary: storySummary } : {}),
+    ...(workspace ? { workspace } : {}),
     ...(input.filing_folder ? { filing_folder: input.filing_folder } : {}),
     ...(typeof input.amount_inr === 'number' ? { amount_inr: input.amount_inr } : {}),
     ...(initialMailId ? { initial_mail_id: initialMailId } : {}),

@@ -82,6 +82,7 @@ export interface StorySummary {
   version_id: string;
   title: string;
   story_status: 'open' | 'closed';
+  workspace: string | null;
   vendor: string | null;
   reference_no: string | null;
   filing_folder: string | null;
@@ -108,12 +109,14 @@ export interface OpenStoryHint {
 
 export interface CreateStoryInput {
   title: string;
+  workspace?: string | null;
   vendor?: string | null;
   reference_no?: string | null;
   story_summary?: string | null;
   filing_folder?: string | null;
   amount_inr?: number | null;
   initial_mail_id?: string | null;
+  idempotency_key?: string | null;
 }
 
 export interface LinkMailToStoryInput {
@@ -349,11 +352,17 @@ function rowToStorySummary(row: StoredRecordRow, items: StoryTimelineItem[]): St
     typeof amountRaw === 'number' && Number.isFinite(amountRaw) && amountRaw > 0
       ? amountRaw
       : null;
+  const workspaceRaw = typeof f.workspace === 'string' && f.workspace.trim()
+    ? f.workspace.trim()
+    : (Array.isArray(f.workspaces) && typeof f.workspaces[0] === 'string' && f.workspaces[0].trim()
+      ? f.workspaces[0].trim()
+      : null);
   return {
     id: row.record_id,
     version_id: row.version_id,
     title: typeof f.title === 'string' && f.title.trim() ? f.title.trim() : 'Untitled Story',
     story_status: status,
+    workspace: workspaceRaw,
     vendor: typeof f.vendor === 'string' && f.vendor.trim() ? f.vendor.trim() : null,
     reference_no: typeof f.reference_no === 'string' && f.reference_no.trim() ? f.reference_no.trim() : null,
     filing_folder: typeof f.filing_folder === 'string' && f.filing_folder.trim() ? f.filing_folder.trim() : null,
@@ -458,8 +467,14 @@ export class StoryService {
     return byStory;
   }
 
-  async listStories(opts: { q?: string } = {}): Promise<StorySummary[]> {
+  async listStories(opts: { q?: string; limit?: number } = {}): Promise<StorySummary[]> {
     const q = opts.q?.trim().toLowerCase() ?? '';
+    const requestedLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit)
+      ? Math.trunc(opts.limit)
+      : 50;
+    const boundedLimit = Math.max(1, Math.min(requestedLimit, 200));
+    const sqlLimit = q ? 200 : boundedLimit;
+
     return withTenant(this.sql, this.tenantId, async (tx) => {
       const storyRows = await tx<StoredRecordRow[]>`
         SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body,
@@ -475,6 +490,7 @@ export class StoryService {
            AND v.fields_enc IS NULL
            AND v.body_enc IS NULL
          ORDER BY v.created_at DESC, r.id DESC
+         LIMIT ${sqlLimit}
       `;
 
       const safeRows = storyRows.filter((r) => !isStoredRecordPhiOrProtected(r));
@@ -487,26 +503,29 @@ export class StoryService {
         rowToStorySummary(row, (linkedMap.get(row.record_id) ?? []).map(rowToTimelineItem)),
       );
 
-      if (!q) return summaries;
-      return summaries.filter((s) => {
-        const haystack = [
-          s.title,
-          s.vendor ?? '',
-          s.reference_no ?? '',
-          s.story_summary,
-          s.filing_folder ?? '',
-          ...s.items.flatMap((i) => [i.title, i.sender, i.kept_summary]),
-        ]
-          .join(' ')
-          .toLowerCase();
-        return haystack.includes(q);
-      });
+      if (!q) return summaries.slice(0, boundedLimit);
+      return summaries
+        .filter((s) => {
+          const haystack = [
+            s.title,
+            s.workspace ?? '',
+            s.vendor ?? '',
+            s.reference_no ?? '',
+            s.story_summary,
+            s.filing_folder ?? '',
+            ...s.items.flatMap((i) => [i.title, i.sender, i.kept_summary]),
+          ]
+            .join(' ')
+            .toLowerCase();
+          return haystack.includes(q);
+        })
+        .slice(0, boundedLimit);
     });
   }
 
   /**
    * Returns compact 30-day active open story hints (titles + ref numbers + vendor only, strictly non-PHI)
-   * for injection into AI triage prompts.
+   * for injection into AI triage prompts. Recency uses GREATEST(story version created_at, latest linked mail).
    */
   async listOpenStoryHints(limit = 15): Promise<OpenStoryHint[]> {
     const cutoff = new Date(this.nowFn().getTime() - STORY_ACTIVE_WINDOW_DAYS * 86_400_000);
@@ -525,8 +544,26 @@ export class StoryService {
            AND v.fields_enc IS NULL
            AND v.body_enc IS NULL
            AND COALESCE(v.fields->>'story_status', 'open') <> 'closed'
-           AND v.created_at >= ${cutoff}
-         ORDER BY v.created_at DESC, r.id DESC
+           AND GREATEST(
+             v.created_at,
+             COALESCE(
+               (SELECT MAX(rr.created_at)
+                  FROM record_relations rr
+                 WHERE rr.to_record_id = r.id
+                   AND rr.relation_type = ${STORY_RELATION_TYPE}),
+               v.created_at
+             )
+           ) >= ${cutoff}
+         ORDER BY GREATEST(
+             v.created_at,
+             COALESCE(
+               (SELECT MAX(rr.created_at)
+                  FROM record_relations rr
+                 WHERE rr.to_record_id = r.id
+                   AND rr.relation_type = ${STORY_RELATION_TYPE}),
+               v.created_at
+             )
+           ) DESC, r.id DESC
          LIMIT ${Math.max(1, Math.min(limit, 30))}
       `;
       return rows
@@ -596,8 +633,26 @@ export class StoryService {
            AND v.fields_enc IS NULL
            AND v.body_enc IS NULL
            AND COALESCE(v.fields->>'story_status', 'open') <> 'closed'
-           AND v.created_at >= ${cutoff}
-         ORDER BY v.created_at DESC, r.id DESC
+           AND GREATEST(
+             v.created_at,
+             COALESCE(
+               (SELECT MAX(rr.created_at)
+                  FROM record_relations rr
+                 WHERE rr.to_record_id = r.id
+                   AND rr.relation_type = ${STORY_RELATION_TYPE}),
+               v.created_at
+             )
+           ) >= ${cutoff}
+         ORDER BY GREATEST(
+             v.created_at,
+             COALESCE(
+               (SELECT MAX(rr.created_at)
+                  FROM record_relations rr
+                 WHERE rr.to_record_id = r.id
+                   AND rr.relation_type = ${STORY_RELATION_TYPE}),
+               v.created_at
+             )
+           ) DESC, r.id DESC
          LIMIT 50
       `;
 
@@ -744,10 +799,44 @@ export class StoryService {
     if (input.initial_mail_id) {
       assertUuid(input.initial_mail_id, 'initial_mail_id');
     }
+    const workspace = typeof input.workspace === 'string' && input.workspace.trim()
+      ? input.workspace.trim()
+      : null;
+    if (workspace && CLINICAL_PHI_TAG_RE.test(workspace)) {
+      throw new PhiLocalOnlyError('Protected clinical/vault workspaces cannot create external stories.');
+    }
+    const idempotencyKey = typeof input.idempotency_key === 'string' && input.idempotency_key.trim()
+      ? input.idempotency_key.trim().slice(0, 128)
+      : null;
 
     const nowIso = this.nowFn().toISOString();
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      if (idempotencyKey) {
+        await tx`SELECT pg_advisory_xact_lock(72517, hashtext(${`${this.tenantId}:${idempotencyKey}`}))`;
+        const [existingByKey] = await tx<StoredRecordRow[]>`
+          SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body,
+                 v.sensitivity,
+                 (v.fields_enc IS NOT NULL) AS has_fields_enc,
+                 (v.body_enc IS NOT NULL) AS has_body_enc,
+                 v.trashed, v.occurred_at, v.created_at
+            FROM records r
+            JOIN record_versions v ON v.id = r.current_version_id
+           WHERE r.kind = ${STORY_KIND}
+             AND v.trashed = false
+             AND v.fields->>'idempotency_key' = ${idempotencyKey}
+           ORDER BY v.created_at DESC
+           LIMIT 1
+        `;
+        if (existingByKey) {
+          const linkedMap = await this.loadLinkedItemsByStory(tx, [existingByKey.record_id]);
+          return rowToStorySummary(
+            existingByKey,
+            (linkedMap.get(existingByKey.record_id) ?? []).map(rowToTimelineItem),
+          );
+        }
+      }
+
       let initialMail: StoredRecordRow | null = null;
       if (input.initial_mail_id) {
         initialMail = await this.loadMailRow(tx, input.initial_mail_id);
@@ -787,10 +876,12 @@ export class StoryService {
         story_status: 'open',
         story_summary: storySummary,
         story_created_at: nowIso,
+        ...(workspace ? { workspace, workspaces: [workspace] } : {}),
         ...(vendor ? { vendor } : {}),
         ...(referenceNo ? { reference_no: referenceNo } : {}),
         ...(filingFolder ? { filing_folder: filingFolder } : {}),
         ...(amountInr !== null ? { amount_inr: amountInr } : {}),
+        ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
       };
 
       const content: VersionContent = {
@@ -828,6 +919,8 @@ export class StoryService {
 
   /**
    * Owner-confirmed 1-click link of a non-PHI mail into a story (idempotent if already linked).
+   * Locks target story row (`FOR NO KEY UPDATE`) before reading relations or inserting edges
+   * so concurrent merges cannot lose newly linked items.
    * Updates `story_summary` / `filing_folder` via audited `changeRecord` when provided.
    */
   async linkMailToStory(
@@ -838,6 +931,15 @@ export class StoryService {
     assertUuid(input.mail_id, 'mail_id');
 
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      // Lock story record before reading relations or inserting link (ordered consistently with mergeStories).
+      await tx`
+        SELECT id
+          FROM records
+         WHERE id = ANY(${[storyId]}::uuid[])
+         ORDER BY id ASC
+         FOR NO KEY UPDATE
+      `;
+
       const storyRow = await this.loadStoryRow(tx, storyId);
       if (!storyRow) throw new StoryNotFoundError('Story not found');
       if (isStoredRecordPhiOrProtected(storyRow)) {
@@ -886,10 +988,14 @@ export class StoryService {
       let needsUpdate = false;
       if (summaryUpdate) {
         const prevSummary = typeof nextFields.story_summary === 'string' ? nextFields.story_summary.trim() : '';
-        nextFields.story_summary = prevSummary && !prevSummary.includes(summaryUpdate)
-          ? `${prevSummary}\n${summaryUpdate}`
-          : summaryUpdate;
-        needsUpdate = true;
+        if (!prevSummary) {
+          nextFields.story_summary = summaryUpdate;
+          needsUpdate = true;
+        } else if (!prevSummary.includes(summaryUpdate)) {
+          nextFields.story_summary = `${prevSummary}\n${summaryUpdate}`;
+          needsUpdate = true;
+        }
+        // If prevSummary already contains summaryUpdate, preserve full prevSummary unchanged.
       }
       if (folderUpdate && nextFields.filing_folder !== folderUpdate) {
         nextFields.filing_folder = folderUpdate;
@@ -925,9 +1031,9 @@ export class StoryService {
   }
 
   /**
-   * Owner-confirmed manual merge: moves all linked mail relations from `sourceStoryId` into
-   * `targetStoryId` (inserting new append-only `part_of` edges for items not already linked)
-   * and soft-trashes `sourceStoryId` via audited `changeRecord`.
+   * Owner-confirmed manual merge: locks both target and source story records (`FOR NO KEY UPDATE`,
+   * ordered by `id` to prevent deadlocks), moves all linked mail relations from `sourceStoryId`
+   * into `targetStoryId`, and soft-trashes `sourceStoryId` via audited `changeRecord`.
    */
   async mergeStories(
     targetStoryId: string,
@@ -939,7 +1045,18 @@ export class StoryService {
       throw new StoryValidationError('Cannot merge a story into itself');
     }
 
+    const lockIds = [targetStoryId, sourceStoryId].sort();
+
     return withTenant(this.sql, this.tenantId, async (tx) => {
+      // Lock both story rows in deterministic id order before reading relations to prevent lost links or deadlocks.
+      await tx`
+        SELECT id
+          FROM records
+         WHERE id = ANY(${lockIds}::uuid[])
+         ORDER BY id ASC
+         FOR NO KEY UPDATE
+      `;
+
       const targetRow = await this.loadStoryRow(tx, targetStoryId);
       if (!targetRow) throw new StoryNotFoundError('Target story not found');
       if (isStoredRecordPhiOrProtected(targetRow)) {
@@ -993,6 +1110,11 @@ export class StoryService {
       const nextTargetFields: Record<string, Json> = { ...(targetRow.fields as Record<string, Json>) };
       const srcFields = sourceRow.fields;
       let targetChanged = false;
+      if (!nextTargetFields.workspace && typeof srcFields.workspace === 'string' && srcFields.workspace.trim()) {
+        nextTargetFields.workspace = srcFields.workspace.trim();
+        nextTargetFields.workspaces = [srcFields.workspace.trim()];
+        targetChanged = true;
+      }
       if (!nextTargetFields.vendor && typeof srcFields.vendor === 'string' && srcFields.vendor.trim()) {
         nextTargetFields.vendor = srcFields.vendor.trim();
         targetChanged = true;

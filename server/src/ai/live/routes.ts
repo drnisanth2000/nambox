@@ -1379,42 +1379,14 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const local = classifyRecordLocally(rec);
     const shadowMode = deps.shadowMode === true;
 
-    // Tier 1: Plain Code rules + Self-Improving TypeScript Template Parser (R3-22, <1ms, $0, proposal-only)
+    // Tier 1: Owner Plain-Code Rules FIRST (always take precedence over learned templates),
+    // then Self-Improving TypeScript Template Parser (R3-22, <1ms, $0, proposal-only).
     let rulesMatched = false;
     let rulesWorkspace = matchedProfile?.default_workspace ?? local.workspace;
     let rulesDisposition: 'keep' | 'archive' | 'bin' | 'unsubscribe' = local.disposition;
     let templateMatch: TemplateMatchResult | null = null;
-    if (deps.templateParser) {
-      try {
-        const listIdVal = typeof rec.current.fields.list_id === 'string' ? rec.current.fields.list_id : null;
-        const listUnsub = Boolean(
-          rec.current.fields.list_unsubscribe_url || rec.current.fields.list_unsubscribe_mailto,
-        );
-        const occurredAtVal = typeof rec.current.fields.occurred_at === 'string'
-          ? rec.current.fields.occurred_at
-          : null;
-        templateMatch = await deps.templateParser.matchMail({
-          sender: mail.sender,
-          subject: mail.title,
-          body: mail.body,
-          fields: rec.current.fields,
-          list_id: listIdVal,
-          list_unsubscribe: listUnsub,
-          has_attachment: mail.hasPdf || rec.current.fields.has_attachment === true,
-          ...(mail.hasPdf ? { attachment_exts: ['pdf'] } : {}),
-          occurred_at: occurredAtVal,
-        });
-        if (templateMatch) {
-          rulesMatched = true;
-          if (templateMatch.workspaces.length > 0) rulesWorkspace = templateMatch.workspaces[0]!;
-          rulesDisposition = templateMatch.disposition;
-        }
-      } catch {
-        // Ignore template match error and fall through to rules/ML/AI
-      }
-    }
 
-    if (!templateMatch && deps.rules) {
+    if (deps.rules) {
       try {
         const evalRes = await deps.rules.evaluateMail(
           buildRuleMailInput(rec, { recipientProfile: matchedProfile?.profile.id ?? null }),
@@ -1430,6 +1402,47 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         }
       } catch {
         // Ignore rule eval error and continue down tiers
+      }
+    }
+
+    if (!rulesMatched && deps.templateParser) {
+      try {
+        const listIdVal = typeof rec.current.fields.list_id === 'string' ? rec.current.fields.list_id : null;
+        const listUnsub = Boolean(
+          rec.current.fields.list_unsubscribe_url || rec.current.fields.list_unsubscribe_mailto,
+        );
+        const occurredAtVal = typeof rec.current.fields.occurred_at === 'string'
+          ? rec.current.fields.occurred_at
+          : null;
+        const rawAttachments = Array.isArray(rec.current.fields.attachments)
+          ? (rec.current.fields.attachments as Array<{ name?: string; filename?: string; type?: string; mime?: string }>)
+              .map((a) => ({
+                name: String(a?.name ?? a?.filename ?? ''),
+                type: String(a?.type ?? a?.mime ?? ''),
+              }))
+              .filter((a) => a.name.length > 0 || a.type.length > 0)
+          : undefined;
+        templateMatch = await deps.templateParser.matchMail({
+          sender: mail.sender,
+          subject: mail.title,
+          body: mail.body,
+          fields: rec.current.fields,
+          list_id: listIdVal,
+          list_unsubscribe: listUnsub,
+          ...(rawAttachments && rawAttachments.length > 0 ? { attachments: rawAttachments } : {}),
+          has_attachment: mail.hasPdf
+            || rec.current.fields.has_attachment === true
+            || (rawAttachments !== undefined && rawAttachments.length > 0),
+          ...(mail.hasPdf ? { attachment_exts: ['pdf'] } : {}),
+          occurred_at: occurredAtVal,
+        });
+        if (templateMatch) {
+          rulesMatched = true;
+          if (templateMatch.workspaces.length > 0) rulesWorkspace = templateMatch.workspaces[0]!;
+          rulesDisposition = templateMatch.disposition;
+        }
+      } catch {
+        // Ignore template match error and fall through to ML/AI
       }
     }
 
@@ -1498,18 +1511,34 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         contextLayersUsed = [...rolling.layersUsed];
       }
 
-      // Compact 30-day active Open Stories hint (titles + ref numbers only, non-PHI, Codebook-encoded)
+      // Compact 30-day active Open Stories hint (titles + ref numbers only, non-PHI, Codebook-encoded + leak-checked)
       let openStoriesBlock = '';
+      const offeredStoryIds = new Set<string>();
+      const offeredStoryTitles = new Map<string, string>();
       if (deps.stories) {
         try {
           const hints = await deps.stories.listOpenStoryHints(15);
-          if (hints.length > 0) {
-            const lines = hints.map((h) => {
-              const titleSafe = codebook.encode(h.title);
-              const refPart = h.reference_no ? ` [ref: ${codebook.encode(h.reference_no)}]` : '';
-              return `- ${h.id}: ${titleSafe}${refPart}`;
-            });
-            openStoriesBlock = `<OPEN_STORIES_HINT>\n${lines.join('\n')}\n</OPEN_STORIES_HINT>`;
+          const safeLines: string[] = [];
+          const tracked = codebook.getTrackedLeakSeed();
+          for (const h of hints) {
+            const titleSafe = codebook.encode(h.title);
+            const refSafe = h.reference_no ? codebook.encode(h.reference_no) : '';
+            const hintLeak = checkLeak(
+              { title: titleSafe, ref: refSafe },
+              { names: tracked.names, addresses: tracked.addresses, strict: false },
+            );
+            if (!hintLeak.ok) continue;
+            // Also block clinical/doctor markers in story hints
+            if (/\b(?:abha|uhid|mrn|patient[\s._-]*id|dr\.?\s+\p{L}|mbbs)\b/iu.test(`${titleSafe} ${refSafe}`)) {
+              continue;
+            }
+            offeredStoryIds.add(h.id);
+            offeredStoryTitles.set(h.id, h.title);
+            const refPart = refSafe ? ` [ref: ${refSafe}]` : '';
+            safeLines.push(`- ${h.id}: ${titleSafe}${refPart}`);
+          }
+          if (safeLines.length > 0) {
+            openStoriesBlock = `<OPEN_STORIES_HINT>\n${safeLines.join('\n')}\n</OPEN_STORIES_HINT>`;
           }
         } catch {
           // Ignore story hint lookup failure and continue triage
@@ -1757,6 +1786,23 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           })
         : undefined;
 
+      const rawStoryLink = activeStructured?.story_link_suggestion;
+      const validatedStoryLinkSuggestion =
+        rawStoryLink
+        && rawStoryLink.suggested === true
+        && typeof rawStoryLink.story_id === 'string'
+        && offeredStoryIds.has(rawStoryLink.story_id)
+          ? {
+              suggested: true,
+              story_id: rawStoryLink.story_id,
+              story_title:
+                (rawStoryLink.story_title ? decodeField(rawStoryLink.story_title) : '')
+                || offeredStoryTitles.get(rawStoryLink.story_id)
+                || null,
+              reason: rawStoryLink.reason ? decodeField(rawStoryLink.reason) : null,
+            }
+          : undefined;
+
       await deps.records!.editRecord(
         rec.id,
         rec.current.id,
@@ -1780,8 +1826,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
               reply_draft: replyDraft,
               ...(activeStructured?.snooze_suggestion ? { snooze_suggestion: activeStructured.snooze_suggestion } : {}),
               ...(activeStructured?.calendar_suggestion ? { calendar_suggestion: activeStructured.calendar_suggestion } : {}),
-              ...(activeStructured?.story_link_suggestion
-                ? { story_link_suggestion: activeStructured.story_link_suggestion }
+              ...(validatedStoryLinkSuggestion
+                ? { story_link_suggestion: validatedStoryLinkSuggestion }
                 : {}),
               ...(templateMatch
                 ? {

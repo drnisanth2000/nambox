@@ -8,6 +8,12 @@ import nodemailer from 'nodemailer';
 import type { ActionProposal, NamBoxApi, RecordView } from '../../../../web/src/api/contract.js';
 import type { MailLogin } from '../login/index.js';
 
+export interface OutgoingAttachment {
+  filename: string;
+  content: Buffer;
+  contentType?: string;
+}
+
 export interface OutgoingMessage {
   messageId?: string;
   from: string;
@@ -17,6 +23,7 @@ export interface OutgoingMessage {
   text: string;
   inReplyTo?: string;
   references?: string[];
+  attachments?: OutgoingAttachment[];
 }
 
 export interface SentCopy {
@@ -141,6 +148,7 @@ export function createGmailSender(o: GmailSenderOptions): MailSender {
           messageId,
           ...(inReplyTo ? { inReplyTo } : {}),
           ...(references.length > 0 ? { references } : {}),
+          ...(message.attachments && message.attachments.length > 0 ? { attachments: message.attachments } : {}),
         });
         const toAddrList = (list: unknown): string[] =>
           Array.isArray(list)

@@ -1070,4 +1070,268 @@ describe('ProposalCommandCenter (V2-36)', () => {
     expect((screen.getByTestId('confirm-snooze-btn') as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByTestId('snooze-unavailable-note')).toBeTruthy()
   })
+
+  it('R3-16: renders Rolling Context badge for normal vs PHI mail and toggles include_rolling_context on re-run', async () => {
+    const onRevise = vi.fn(async () => ({ assistant_note: 'Revised without rolling context.' }))
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        rollingContextLayers={['Workspace', 'Person', 'Last 5']}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+        onReviseDraftWithAi={onRevise}
+      />,
+    )
+
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: Workspace · Person · Last 5')
+
+    // Open Transparency accordion and uncheck Include rolling context
+    fireEvent.click(screen.getByTestId('llm-transparency-toggle'))
+    const checkbox = screen.getByTestId('include-rolling-context-checkbox') as HTMLInputElement
+    expect(checkbox.checked).toBe(true)
+    fireEvent.click(checkbox)
+    expect(checkbox.checked).toBe(false)
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: Off')
+
+    fireEvent.click(screen.getByTestId('rerun-ai-redaction-btn'))
+    await waitFor(() => {
+      expect(onRevise).toHaveBeenCalledWith(
+        expect.any(Object),
+        expect.any(Object),
+        'Re-run proposal with edited prompt',
+        expect.objectContaining({ include_rolling_context: false }),
+      )
+    })
+
+    // On PHI mail, badge strictly reads Context: Off (Patient / Classified)
+    rerender(
+      <ProposalCommandCenter
+        mail={{ ...makeSyntheticMail(), id: 'mail-rc-phi' }}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: Off (Patient / Classified)')
+
+    // Server context_layers_used ['A'] maps cleanly to Context: Workspace
+    rerender(
+      <ProposalCommandCenter
+        mail={{
+          ...makeSyntheticMail({ ai_suggestion: { context_layers_used: ['A'] } }),
+          id: 'mail-rc-layer-a',
+        }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: Workspace')
+
+    // Empty context_layers_used [] renders Context: None (never claims layers that were not used)
+    rerender(
+      <ProposalCommandCenter
+        mail={{
+          ...makeSyntheticMail({ ai_suggestion: { context_layers_used: [] } }),
+          id: 'mail-rc-empty',
+        }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: None')
+  })
+
+  it('R3-17: Prime Action Calendar Save Event calls onQuickCalendar and shows 1-click .ics download toast', async () => {
+    const onQuickCalendar = vi.fn(async () => ({
+      id: 'cal-saved-9',
+      title: 'April Invoice Review',
+      start_at: '2026-12-30T04:30:00Z',
+    }))
+
+    render(
+      <ProposalCommandCenter
+        mail={{ ...makeSyntheticMail(), id: 'mail-cal-1' }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onQuickCalendar={onQuickCalendar}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('prime-action-calendar'))
+    expect(screen.getByTestId('prime-calendar-popover')).toBeTruthy()
+    fireEvent.change(screen.getByLabelText('Calendar date'), { target: { value: '2026-12-30' } })
+    fireEvent.change(screen.getByLabelText('Calendar time'), { target: { value: '10:00' } })
+    fireEvent.click(screen.getByTestId('confirm-calendar-btn'))
+
+    await waitFor(() => {
+      expect(onQuickCalendar).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'mail-cal-1' }),
+        expect.objectContaining({ source_mail_id: 'mail-cal-1' }),
+      )
+    })
+    expect(await screen.findByTestId('calendar-saved-toast')).toBeTruthy()
+    expect(screen.getByTestId('calendar-saved-toast-ics').getAttribute('href')).toBe('/api/v1/calendar/events/cal-saved-9/ics')
+  })
+
+  it('R3-18: stages reply file upload, attaches from original email, removes staged chip, passes replyAttachments on Approve, and clears on cf-reauth', async () => {
+    const onStageReplyFile = vi.fn(async (file: File) => ({
+      id: 'staged-upload-1',
+      filename: file.name,
+      mime: file.type || 'application/pdf',
+      size_bytes: file.size,
+      source: 'upload' as const,
+    }))
+    const onStageAttachmentFromMail = vi.fn(async () => ({
+      id: 'staged-orig-1',
+      filename: '2026-11-01 CoastalBank Statement.pdf',
+      mime: 'application/pdf',
+      size_bytes: 48200,
+      source: 'original_mail' as const,
+    }))
+    const onDeleteStagedAttachment = vi.fn(async () => {})
+    const onCommit = vi.fn()
+
+    render(
+      <ProposalCommandCenter
+        mail={{ ...makeSyntheticMail(), id: 'mail-att-1' }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onStageReplyFile={onStageReplyFile}
+        onStageAttachmentFromMail={onStageAttachmentFromMail}
+        onDeleteStagedAttachment={onDeleteStagedAttachment}
+        onCommit={onCommit}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Expand Reply/All microform
+    fireEvent.click(screen.getByTestId('followup-reply_all'))
+    expect(screen.getByTestId('reply-attachments-section')).toBeTruthy()
+
+    // Upload a file via file input
+    const fileInput = screen.getByTestId('reply-attach-file-input') as HTMLInputElement
+    const smallFile = new File(['hello pdf'], 'receipt.pdf', { type: 'application/pdf' })
+    fireEvent.change(fileInput, { target: { files: [smallFile] } })
+
+    expect(await screen.findByTestId('staged-reply-att-staged-upload-1')).toBeTruthy()
+    expect(onStageReplyFile).toHaveBeenCalledTimes(1)
+
+    // Attach from original email passes real sourceRef (filename when no id/sha256)
+    const origBtn = screen.getByTestId('attach-original-mail-att-1-att-0')
+    fireEvent.click(origBtn)
+    expect(await screen.findByTestId('staged-reply-att-staged-orig-1')).toBeTruthy()
+    expect(onStageAttachmentFromMail).toHaveBeenCalledWith('mail-att-1', '2026-11-01 CoastalBank Statement.pdf')
+
+    // Remove the uploaded chip
+    fireEvent.click(screen.getByTestId('remove-staged-att-staged-upload-1'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('staged-reply-att-staged-upload-1')).toBeNull()
+    })
+    expect(onDeleteStagedAttachment).toHaveBeenCalledWith('staged-upload-1')
+
+    // Approve passes remaining staged replyAttachments into draft
+    fireEvent.click(screen.getByTestId('do-it-btn'))
+    expect(onCommit).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({
+        replyAttachments: [expect.objectContaining({ id: 'staged-orig-1', filename: '2026-11-01 CoastalBank Statement.pdf' })],
+      }),
+      undefined,
+    )
+
+    // Dispatching nambox:cf-reauth clears staged attachments deterministically
+    window.dispatchEvent(new CustomEvent('nambox:cf-reauth'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('staged-reply-attachments')).toBeNull()
+    })
+  })
+
+  it('R3-18 guards: disables Approve while staging, retains file 1 when file 2 fails, cleans up abandoned files on mail switch, and honors explicit empty context_layers_used', async () => {
+    let resolveFirst: ((v: { id: string; filename: string; mime: string; size_bytes: number; source: 'upload' }) => void) | null = null
+    let callCount = 0
+    const onStageReplyFile = vi.fn((file: File) => {
+      callCount += 1
+      if (callCount === 1) {
+        return new Promise<{ id: string; filename: string; mime: string; size_bytes: number; source: 'upload' }>((resolve) => {
+          resolveFirst = resolve
+        })
+      }
+      return Promise.reject(new Error(`Rejected ${file.name}`))
+    })
+    const onDeleteStagedAttachment = vi.fn(async () => {})
+    const sha = 'a'.repeat(64)
+    const mailWithSha = makeSyntheticMail({
+      attachments: [{ name: 'statement.pdf', mime: 'application/pdf', size_bytes: 1024, sha256: sha }],
+      ai_suggestion: { context_layers_used: ['A', 'B'] },
+    })
+
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={mailWithSha}
+        tagOptions={TAG_OPTIONS}
+        engineProposals={[
+          {
+            engine: 'ai',
+            label: 'AI',
+            status: 'ready',
+            workspaces: ['Company'],
+            tags: [],
+            disposition: 'archive',
+            context_layers_used: [],
+          },
+        ]}
+        onIgnoreAndBin={vi.fn()}
+        onStageReplyFile={onStageReplyFile}
+        onDeleteStagedAttachment={onDeleteStagedAttachment}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    // Explicit context_layers_used: [] on selected engine is authoritative (never falls back to ai_suggestion ['A', 'B'])
+    expect(screen.getByTestId('rolling-context-badge').textContent).toContain('Context: None')
+
+    // Expand reply form and start multi-file upload where file 1 succeeds and file 2 fails
+    fireEvent.click(screen.getByTestId('followup-reply_all'))
+    const fileInput = screen.getByTestId('reply-attach-file-input') as HTMLInputElement
+    const file1 = new File(['one'], 'first.pdf', { type: 'application/pdf' })
+    const file2 = new File(['two'], 'second.pdf', { type: 'application/pdf' })
+    fireEvent.change(fileInput, { target: { files: [file1, file2] } })
+
+    // While upload is in flight, Approve button is disabled
+    expect((screen.getByTestId('do-it-btn') as HTMLButtonElement).disabled).toBe(true)
+
+    resolveFirst!({ id: 'staged-first', filename: 'first.pdf', mime: 'application/pdf', size_bytes: 3, source: 'upload' })
+
+    // File 1 is retained in UI state even though file 2 failed
+    expect(await screen.findByTestId('staged-reply-att-staged-first')).toBeTruthy()
+    expect(await screen.findByTestId('reply-attach-error')).toBeTruthy()
+    expect((screen.getByTestId('do-it-btn') as HTMLButtonElement).disabled).toBe(false)
+
+    // Switching mails without approving best-effort deletes the abandoned staged attachment
+    rerender(
+      <ProposalCommandCenter
+        mail={{ ...makeSyntheticMail(), id: 'mail-other-2' }}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onDeleteStagedAttachment={onDeleteStagedAttachment}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect(onDeleteStagedAttachment).toHaveBeenCalledWith('staged-first')
+    })
+  })
 })
+

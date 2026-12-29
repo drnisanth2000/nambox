@@ -46,6 +46,8 @@ export interface LiveAiReviseResponse extends Partial<StructuredAiProposal> {
   provider: string
   model: string
   used_external: boolean
+  context_layers_used?: string[]
+  rolling_context_layers?: string[]
   record_version_id?: string
   record_content_hash?: string
 }
@@ -272,6 +274,7 @@ export async function reviseDraftWithAi(input: {
   current_draft?: Record<string, unknown>
   edited_prompt?: string
   force?: boolean
+  include_rolling_context?: boolean
 }): Promise<LiveAiReviseResponse> {
   return requestAiJson<LiveAiReviseResponse>('POST', '/api/v1/ai/revise', input)
 }

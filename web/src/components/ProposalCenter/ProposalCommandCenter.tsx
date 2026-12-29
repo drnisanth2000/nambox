@@ -18,9 +18,24 @@ import {
   type QuickReplyIntent,
 } from '../../api/ai'
 import type { FacetOption, FilingTarget, RecordView } from '../../api/contract'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { labelsOfMailRecord } from '../../api/mailV2'
 import { addTaxonomyItem } from '../../api/settings'
 import { detectUnsubscribePlan, type UnsubscribePlanInfo } from '../../api/wave3'
+import {
+  calendarEventIcsUrl,
+  createCalendarEvent,
+  deleteStagedAttachment,
+  REPLY_ATTACHMENT_ACCEPT,
+  REPLY_ATTACHMENT_MAX_COUNT,
+  REPLY_ATTACHMENT_MAX_FILE_BYTES,
+  REPLY_ATTACHMENT_MAX_TOTAL_BYTES,
+  stageAttachmentFromMail,
+  stageReplyAttachmentFile,
+  type CalendarEventItem,
+  type CreateCalendarEventInput,
+  type StagedReplyAttachment,
+} from '../../api/wave4'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import { formatLocalTime } from '../../ui/formatTime'
@@ -68,6 +83,8 @@ export interface ProposalCommandCenterProps {
   masked?: boolean
   trustedSender?: boolean
   customCodebookTerms?: readonly CustomCodebookRule[]
+  /** R3-16: Optional explicit rolling context layers shown in TransparencyAccordion badge. */
+  rollingContextLayers?: readonly string[]
   onAddCustomCodebookTerm?: (term: string, token: string) => void | Promise<void>
   onDeleteCustomCodebookTerm?: (idOrToken: string) => void | Promise<void>
   onTogglePatient?: (classified: boolean) => void | Promise<void>
@@ -80,6 +97,12 @@ export interface ProposalCommandCenterProps {
   onQuickUnsubscribe?: (mail: RecordView, plan: UnsubscribePlanInfo) => void | Promise<void>
   /** R3-12/R3-15: Direct Snooze action calling POST /api/v1/mail/:id/snooze with 5s Undo toast. */
   onQuickSnooze?: (mail: RecordView, snoozedUntilIso: string, snoozeNote?: string) => void | Promise<void>
+  /** R3-17: Direct Calendar event save calling POST /api/v1/calendar/events with 1-click .ics confirmation. */
+  onQuickCalendar?: (mail: RecordView, input: CreateCalendarEventInput) => Promise<CalendarEventItem | void> | void
+  /** R3-18: Optional overrides for staging/deleting reply attachments (defaults to wave4 client helpers). */
+  onStageReplyFile?: (file: File) => Promise<StagedReplyAttachment>
+  onStageAttachmentFromMail?: (mailId: string, attachmentId: string) => Promise<StagedReplyAttachment>
+  onDeleteStagedAttachment?: (id: string) => Promise<void>
   onCommit: (mail: RecordView, draft: ProposalDraftState, opts?: { advanceNext?: boolean }) => void | Promise<void>
   onApplySimilar?: (refs: SimilarMailRef[], draft: ProposalDraftState) => void | Promise<void>
   onSaveDraft?: (mail: RecordView, draft: ProposalDraftState) => void | Promise<void>
@@ -89,7 +112,7 @@ export interface ProposalCommandCenterProps {
     mail: RecordView,
     draft: ProposalDraftState,
     instruction: string,
-    opts?: { edited_prompt?: string; force?: boolean },
+    opts?: { edited_prompt?: string; force?: boolean; include_rolling_context?: boolean },
   ) => Promise<Partial<ProposalDraftState> & Record<string, unknown>>
   /** Optional Re-summarize handler — strictly returns summary text only, never executes. */
   onResummarize?: (mail: RecordView, draft: ProposalDraftState) => Promise<string>
@@ -389,6 +412,7 @@ export function ProposalCommandCenter({
   masked = false,
   trustedSender = false,
   customCodebookTerms,
+  rollingContextLayers,
   onAddCustomCodebookTerm,
   onDeleteCustomCodebookTerm,
   onTogglePatient,
@@ -397,6 +421,10 @@ export function ProposalCommandCenter({
   onQuickUnread,
   onQuickUnsubscribe,
   onQuickSnooze,
+  onQuickCalendar,
+  onStageReplyFile,
+  onStageAttachmentFromMail,
+  onDeleteStagedAttachment,
   onCommit,
   onApplySimilar,
   onSaveDraft,
@@ -431,6 +459,19 @@ export function ProposalCommandCenter({
   const [deleteModalOpen, setDeleteModalOpen] = useState(false)
   const [primePopover, setPrimePopover] = useState<'snooze' | 'calendar' | 'unsubscribe' | null>(null)
   const [primeNotice, setPrimeNotice] = useState<string | null>(null)
+  const [savingCalendar, setSavingCalendar] = useState(false)
+  const [savedCalendarToast, setSavedCalendarToast] = useState<{ id: string; title: string; startAt: string } | null>(null)
+  const [includeRollingContext, setIncludeRollingContext] = useState(true)
+  const [stagedReplyAttachments, setStagedReplyAttachments] = useState<StagedReplyAttachment[]>([])
+  const [stagingReplyAtt, setStagingReplyAtt] = useState(false)
+  const [replyAttachError, setReplyAttachError] = useState<string | null>(null)
+  const replyFileInputRef = useRef<HTMLInputElement | null>(null)
+  const stagingGenRef = useRef(0)
+  const stagedReplyAttachmentsRef = useRef<StagedReplyAttachment[]>([])
+  stagedReplyAttachmentsRef.current = stagedReplyAttachments
+  const committedAttachmentIdsRef = useRef<Set<string>>(new Set())
+  const onDeleteStagedAttachmentRef = useRef(onDeleteStagedAttachment)
+  onDeleteStagedAttachmentRef.current = onDeleteStagedAttachment
   const unsubscribePlan = useMemo(() => detectUnsubscribePlan(mail), [mail])
   // Frozen mockup defaults: Edit path & Categorisation start COLLAPSED for clean progressive disclosure!
   const [editPathOpen, setEditPathOpen] = useState(false)
@@ -575,7 +616,24 @@ export function ProposalCommandCenter({
     [isCapture, isPatientClassified],
   )
 
+  const cleanupAbandonedStagedAttachments = useCallback(() => {
+    const abandoned = stagedReplyAttachmentsRef.current.filter(
+      (att) => att.id && !committedAttachmentIdsRef.current.has(att.id),
+    )
+    stagedReplyAttachmentsRef.current = []
+    committedAttachmentIdsRef.current.clear()
+    if (abandoned.length === 0) return
+    const deleteFn = onDeleteStagedAttachmentRef.current ?? deleteStagedAttachment
+    for (const att of abandoned) {
+      void Promise.resolve(deleteFn(att.id)).catch(() => {
+        // Best-effort server cleanup of abandoned staged draft attachments.
+      })
+    }
+  }, [])
+
   useEffect(() => {
+    stagingGenRef.current += 1
+    cleanupAbandonedStagedAttachments()
     const nextDraft = initialDraftFor(mail, isPatientClassified, masked, sendAsAddresses)
     dirtyFieldsRef.current = new Set()
     userSelectedEngineRef.current = false
@@ -591,6 +649,12 @@ export function ProposalCommandCenter({
     setDeleteModalOpen(false)
     setPrimePopover(null)
     setPrimeNotice(null)
+    setSavingCalendar(false)
+    setSavedCalendarToast(null)
+    setIncludeRollingContext(true)
+    setStagedReplyAttachments([])
+    setStagingReplyAtt(false)
+    setReplyAttachError(null)
     setEditPathOpen(false)
     setCategorisationExpanded(false)
     setReviseOpen(false)
@@ -607,7 +671,7 @@ export function ProposalCommandCenter({
     setAppliedProposedKeys(new Set())
     setCreatingTaxonomyKey(null)
     setAiPlanSentenceOverride(null)
-  }, [mail.id])
+  }, [mail.id, cleanupAbandonedStagedAttachments])
 
   // CR #5067388395: Keep draft.replyFrom in sync when sendAsAddresses finishes loading asynchronously.
   useEffect(() => {
@@ -729,21 +793,32 @@ export function ProposalCommandCenter({
     prevMaskedRef.current = masked
   }, [masked, mail, isPatientClassified, sendAsAddresses])
 
-  // V2-25: Deterministically wipe in-memory PDF password AND custom Codebook terms on logout/401/unmount.
+  // V2-25 & R3-18: Deterministically wipe in-memory PDF password, custom Codebook terms, and staged reply attachments on logout/401/cf-reauth/unmount.
   useEffect(() => {
     const wipeSensitive = () => {
+      stagingGenRef.current += 1
+      stagedReplyAttachmentsRef.current = []
+      committedAttachmentIdsRef.current.clear()
       setLocalPdfPassword('')
       setShowPdfPassword(false)
       setLocalCodebookTerms([])
+      setStagedReplyAttachments([])
+      setStagingReplyAtt(false)
+      setReplyAttachError(null)
+      setDraft((prev) => (prev.replyAttachments?.length ? { ...prev, replyAttachments: [] } : prev))
     }
     window.addEventListener('nambox:logout', wipeSensitive)
     window.addEventListener('nambox:unauthorized', wipeSensitive)
+    window.addEventListener(CF_REAUTH_EVENT, wipeSensitive)
     return () => {
+      stagingGenRef.current += 1
+      cleanupAbandonedStagedAttachments()
       wipeSensitive()
       window.removeEventListener('nambox:logout', wipeSensitive)
       window.removeEventListener('nambox:unauthorized', wipeSensitive)
+      window.removeEventListener(CF_REAUTH_EVENT, wipeSensitive)
     }
-  }, [])
+  }, [cleanupAbandonedStagedAttachments])
 
   const effectiveCodebookTerms = useMemo(
     () => [...(customCodebookTerms ?? []), ...localCodebookTerms],
@@ -850,22 +925,43 @@ export function ProposalCommandCenter({
   )
   const filingInvalid = draft.retention !== 'ignore' && hasSavedAttachment && draft.filingValid === false
   const commitBlockedByDecodeMismatch = decodeMismatch && draft.replySendMode === 'send'
-  const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch
+  const commitBlocked = filingInvalid || commitBlockedByDecodeMismatch || stagingReplyAtt
+
+  function markCommittedReplyAttachmentsIfUsed() {
+    const submitsReplyWithAttachments = !isCapture
+      && !isPatientClassified
+      && draft.includeFollowUp !== false
+      && draft.replySendMode !== 'leave_it'
+      && (draft.followUps.includes('reply_all') || draft.followUps.includes('draft'))
+      && draft.replyText.trim().length > 0
+    if (!submitsReplyWithAttachments) return
+    for (const att of stagedReplyAttachments) {
+      if (att.id) committedAttachmentIdsRef.current.add(att.id)
+    }
+  }
 
   function handleCommitClick(opts?: { advanceNext?: boolean }) {
     if (commitBlockedByDecodeMismatch) {
       setAiDraftStatus('Cannot send reply while an unresolved Codebook placeholder token is present. Edit the reply or switch to Save Draft.')
       return
     }
-    if (filingInvalid) return
-    void onCommit(mail, draft, opts)
+    if (filingInvalid || stagingReplyAtt) return
+    markCommittedReplyAttachmentsIfUsed()
+    const nextDraft: ProposalDraftState = stagedReplyAttachments.length > 0
+      ? { ...draft, replyAttachments: stagedReplyAttachments }
+      : draft
+    void onCommit(mail, nextDraft, opts)
   }
 
   useEffect(() => {
     if (commitTrigger > lastHandledTrigger.current) {
       lastHandledTrigger.current = commitTrigger
       if (!commitBlocked) {
-        void onCommit(mail, draft)
+        markCommittedReplyAttachmentsIfUsed()
+        const nextDraft: ProposalDraftState = stagedReplyAttachments.length > 0
+          ? { ...draft, replyAttachments: stagedReplyAttachments }
+          : draft
+        void onCommit(mail, nextDraft)
       }
     }
   }, [commitTrigger, commitBlocked])
@@ -1074,13 +1170,16 @@ export function ProposalCommandCenter({
     try {
       let patch: Record<string, unknown>
       if (onReviseDraftWithAi) {
+        const reviseOpts: { edited_prompt?: string; force?: boolean; include_rolling_context?: boolean } = {
+          ...(opts?.edited_prompt ? { edited_prompt: opts.edited_prompt } : {}),
+          ...(opts?.force ? { force: true } : {}),
+          ...(!isPatientClassified && !includeRollingContext ? { include_rolling_context: false } : {}),
+        }
         patch = await onReviseDraftWithAi(
           mail,
           draft,
           instruction,
-          opts?.edited_prompt || opts?.force
-            ? { ...(opts.edited_prompt ? { edited_prompt: opts.edited_prompt } : {}), ...(opts.force ? { force: true } : {}) }
-            : undefined,
+          Object.keys(reviseOpts).length > 0 ? reviseOpts : undefined,
         )
         if (activeMailIdRef.current !== targetMailId) return
       } else {
@@ -1301,6 +1400,216 @@ export function ProposalCommandCenter({
     </div>
   ) : null
 
+  const resolvedRollingContextLayers = useMemo<readonly string[] | undefined>(() => {
+    if (rollingContextLayers !== undefined) return rollingContextLayers
+    if (activeEngineOption && Array.isArray(activeEngineOption.context_layers_used)) {
+      return activeEngineOption.context_layers_used
+    }
+    if (activeEngineOption && Array.isArray(activeEngineOption.rolling_context_layers)) {
+      return activeEngineOption.rolling_context_layers
+    }
+    const aiField = mail.current.fields.ai_suggestion as {
+      context_layers_used?: unknown
+      rolling_context_layers?: unknown
+    } | undefined
+    const rawLayers = Array.isArray(aiField?.context_layers_used)
+      ? aiField.context_layers_used
+      : Array.isArray(aiField?.rolling_context_layers)
+        ? aiField.rolling_context_layers
+        : undefined
+    if (rawLayers) {
+      return rawLayers.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    }
+    return undefined
+  }, [activeEngineOption, mail.current.fields.ai_suggestion, rollingContextLayers])
+
+  async function handleSaveCalendarEvent() {
+    if (savingCalendar) return
+    const summaryText = (draft.calendarSummary || title).trim()
+    if (!summaryText) {
+      setPrimeNotice('Enter a short summary for the calendar event.')
+      return
+    }
+    if (!draft.calendarDate) {
+      setPrimeNotice('Choose a date for the calendar event.')
+      return
+    }
+    const localStart = new Date(`${draft.calendarDate}T${draft.calendarTime || '10:00'}:00`)
+    if (!Number.isFinite(localStart.getTime())) {
+      setPrimeNotice('Choose a valid date and time for the calendar event.')
+      return
+    }
+    const startIso = localStart.toISOString()
+    const endIso = new Date(localStart.getTime() + 60 * 60 * 1000).toISOString()
+    const input: CreateCalendarEventInput = {
+      title: summaryText,
+      start_at: startIso,
+      end_at: endIso,
+      source_mail_id: mail.id,
+      ...(isPatientClassified ? { is_phi: true } : {}),
+      ...(draft.workspaces[0] ? { workspace: draft.workspaces[0] } : {}),
+    }
+    const targetMailId = mail.id
+    setSavingCalendar(true)
+    setPrimeNotice(null)
+    try {
+      const created = onQuickCalendar
+        ? await onQuickCalendar(mail, input)
+        : await createCalendarEvent(input)
+      if (activeMailIdRef.current !== targetMailId) return
+      setPrimePopover(null)
+      if (!onQuickCalendar) {
+        window.dispatchEvent(new CustomEvent('nambox:calendar-updated'))
+      }
+      if (created && created.id) {
+        setSavedCalendarToast({ id: created.id, title: created.title, startAt: created.start_at })
+      } else {
+        setPrimeNotice(`Saved calendar event "${summaryText}" for ${formatLocalTime(startIso)}.`)
+      }
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId) {
+        setPrimeNotice(err instanceof Error ? err.message : 'Could not save calendar event.')
+      }
+    } finally {
+      if (activeMailIdRef.current === targetMailId) {
+        setSavingCalendar(false)
+      }
+    }
+  }
+
+  async function handleStageReplyFiles(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0 || stagingReplyAtt) return
+    const files = Array.from(fileList)
+    const targetMailId = mail.id
+    const gen = stagingGenRef.current
+    setReplyAttachError(null)
+
+    if (stagedReplyAttachments.length + files.length > REPLY_ATTACHMENT_MAX_COUNT) {
+      setReplyAttachError(`You can attach up to ${REPLY_ATTACHMENT_MAX_COUNT} files per reply.`)
+      return
+    }
+    const currentTotal = stagedReplyAttachments.reduce((acc, a) => acc + a.size_bytes, 0)
+    let runningTotal = currentTotal
+    for (const file of files) {
+      if (file.size > REPLY_ATTACHMENT_MAX_FILE_BYTES) {
+        setReplyAttachError(`"${file.name}" exceeds the 10 MiB per-file limit.`)
+        return
+      }
+      runningTotal += file.size
+      if (runningTotal > REPLY_ATTACHMENT_MAX_TOTAL_BYTES) {
+        setReplyAttachError('Total reply attachments cannot exceed 18 MiB.')
+        return
+      }
+    }
+
+    setStagingReplyAtt(true)
+    const stageFn = onStageReplyFile ?? ((f: File) => stageReplyAttachmentFile(f, { sourceRecordId: mail.id }))
+    const added: StagedReplyAttachment[] = []
+    try {
+      for (const file of files) {
+        const staged = await stageFn(file)
+        if (activeMailIdRef.current !== targetMailId || stagingGenRef.current !== gen) {
+          // Stale completion after mail switch / logout / CF re-auth: best-effort clean up if we switched mails.
+          if (staged.id && activeMailIdRef.current !== targetMailId) {
+            const deleteFn = onDeleteStagedAttachmentRef.current ?? deleteStagedAttachment
+            void Promise.resolve(deleteFn(staged.id)).catch(() => {})
+          }
+          return
+        }
+        added.push(staged)
+      }
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        setReplyAttachError(err instanceof Error ? err.message : 'Could not stage reply attachment.')
+      }
+    } finally {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        // Retain any files that already succeeded before a subsequent file failed so none are orphaned.
+        if (added.length > 0) {
+          setStagedReplyAttachments((prev) => {
+            const next = [...prev, ...added]
+            setDraft((d) => ({ ...d, replyAttachments: next }))
+            return next
+          })
+        }
+        setStagingReplyAtt(false)
+        if (replyFileInputRef.current) replyFileInputRef.current.value = ''
+      }
+    }
+  }
+
+  async function handleStageOriginalAttachment(attSourceRef: string, attSizeBytes: number) {
+    if (stagingReplyAtt) return
+    const targetMailId = mail.id
+    const gen = stagingGenRef.current
+    setReplyAttachError(null)
+    if (stagedReplyAttachments.length + 1 > REPLY_ATTACHMENT_MAX_COUNT) {
+      setReplyAttachError(`You can attach up to ${REPLY_ATTACHMENT_MAX_COUNT} files per reply.`)
+      return
+    }
+    if (attSizeBytes > REPLY_ATTACHMENT_MAX_FILE_BYTES) {
+      setReplyAttachError('Attachment exceeds the 10 MiB per-file limit.')
+      return
+    }
+    const currentTotal = stagedReplyAttachments.reduce((acc, a) => acc + a.size_bytes, 0)
+    if (currentTotal + attSizeBytes > REPLY_ATTACHMENT_MAX_TOTAL_BYTES) {
+      setReplyAttachError('Total reply attachments cannot exceed 18 MiB.')
+      return
+    }
+    setStagingReplyAtt(true)
+    const stageFromMailFn = onStageAttachmentFromMail ?? stageAttachmentFromMail
+    try {
+      const staged = await stageFromMailFn(mail.id, attSourceRef)
+      if (activeMailIdRef.current !== targetMailId || stagingGenRef.current !== gen) {
+        if (staged.id && activeMailIdRef.current !== targetMailId) {
+          const deleteFn = onDeleteStagedAttachmentRef.current ?? deleteStagedAttachment
+          void Promise.resolve(deleteFn(staged.id)).catch(() => {})
+        }
+        return
+      }
+      setStagedReplyAttachments((prev) => {
+        if (prev.some((x) => x.id === staged.id)) return prev
+        const next = [...prev, staged]
+        setDraft((d) => ({ ...d, replyAttachments: next }))
+        return next
+      })
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        setReplyAttachError(err instanceof Error ? err.message : 'Could not attach file from original email.')
+      }
+    } finally {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        setStagingReplyAtt(false)
+      }
+    }
+  }
+
+  async function handleRemoveStagedReplyAttachment(id: string) {
+    if (stagingReplyAtt) return
+    const targetMailId = mail.id
+    const gen = stagingGenRef.current
+    setReplyAttachError(null)
+    setStagingReplyAtt(true)
+    const deleteFn = onDeleteStagedAttachment ?? deleteStagedAttachment
+    try {
+      await deleteFn(id)
+      if (activeMailIdRef.current !== targetMailId || stagingGenRef.current !== gen) return
+      setStagedReplyAttachments((prev) => {
+        const next = prev.filter((a) => a.id !== id)
+        setDraft((d) => ({ ...d, replyAttachments: next }))
+        return next
+      })
+    } catch (err) {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        setReplyAttachError(err instanceof Error ? err.message : 'Could not remove staged attachment.')
+      }
+    } finally {
+      if (activeMailIdRef.current === targetMailId && stagingGenRef.current === gen) {
+        setStagingReplyAtt(false)
+      }
+    }
+  }
+
   const transparencyNode = (
     <TransparencyAccordion
       mailId={mail.id}
@@ -1310,6 +1619,9 @@ export function ProposalCommandCenter({
       redactedPrompt={redactedPromptText}
       rawResponse={rawResponseText}
       customTerms={effectiveCodebookTerms}
+      {...(resolvedRollingContextLayers ? { rollingContextLayers: resolvedRollingContextLayers } : {})}
+      includeRollingContext={includeRollingContext}
+      onToggleIncludeRollingContext={setIncludeRollingContext}
       onAddCustomTerm={handleAddCodebookTerm}
       onDeleteCustomTerm={handleDeleteCodebookTerm}
       onRerunWithNewRedaction={handleRerunWithEditedPrompt}
@@ -1439,7 +1751,24 @@ export function ProposalCommandCenter({
               className={css.primeIconBtn}
               aria-pressed={primePopover === 'calendar'}
               data-testid="prime-action-calendar"
-              onClick={() => setPrimePopover((p) => (p === 'calendar' ? null : 'calendar'))}
+              onClick={() => {
+                setPrimePopover((p) => {
+                  const next = p === 'calendar' ? null : 'calendar'
+                  if (next === 'calendar' && !draft.calendarDate) {
+                    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
+                    const y = tomorrow.getFullYear()
+                    const m = String(tomorrow.getMonth() + 1).padStart(2, '0')
+                    const d = String(tomorrow.getDate()).padStart(2, '0')
+                    const defaultDate = `${y}-${m}-${d}`
+                    setDraft((prev) => ({
+                      ...prev,
+                      calendarDate: prev.calendarDate || defaultDate,
+                      calendarSummary: prev.calendarSummary || title,
+                    }))
+                  }
+                  return next
+                })
+              }}
             >
               <span className={`${css.primeTile} ${css.tileGreen}`}><Icon name="calendar" size={14} /></span>
               <span className={`${css.primeLabel} ${css.primeLabelGreen}`}>Calendar</span>
@@ -1565,7 +1894,7 @@ export function ProposalCommandCenter({
 
       {primePopover === 'calendar' ? (
         <div className={css.primePopoverBar} data-testid="prime-calendar-popover">
-          <div className={css.zoneLabel}>Calendar event draft (approval-gated)</div>
+          <div className={css.zoneLabel}>Save Calendar event</div>
           <div className={css.inlineRow}>
             <input
               type="text"
@@ -1589,7 +1918,18 @@ export function ProposalCommandCenter({
               value={draft.calendarTime ?? '10:00'}
               onChange={(e) => setDraft((prev) => ({ ...prev, calendarTime: e.target.value }))}
             />
-            <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>Done</button>
+            <button
+              type="button"
+              className={css.primaryBtn}
+              disabled={savingCalendar || !draft.calendarDate}
+              data-testid="confirm-calendar-btn"
+              onClick={() => void handleSaveCalendarEvent()}
+            >
+              {savingCalendar ? 'Saving…' : 'Save Event'}
+            </button>
+            <button type="button" className={css.secondaryBtn} onClick={() => setPrimePopover(null)}>
+              Cancel
+            </button>
           </div>
         </div>
       ) : null}
@@ -1644,6 +1984,22 @@ export function ProposalCommandCenter({
 
       {/* 3. Scrollable #EEF3FA Body */}
       <div className={css.scrollBody}>
+        {savedCalendarToast ? (
+          <div className={css.statusBanner} role="status" data-testid="calendar-saved-toast">
+            <span>
+              Saved event &ldquo;{savedCalendarToast.title}&rdquo; ({formatLocalTime(savedCalendarToast.startAt)}).
+            </span>
+            <a
+              href={calendarEventIcsUrl(savedCalendarToast.id)}
+              download
+              className={css.calendarToastLink}
+              data-testid="calendar-saved-toast-ics"
+            >
+              <Icon name="download" size={12} />
+              <span>Download .ics</span>
+            </a>
+          </div>
+        ) : null}
         {primeNotice ? (
           <div className={css.statusBanner} role="status">{primeNotice}</div>
         ) : null}
@@ -2229,6 +2585,90 @@ export function ProposalCommandCenter({
                       }
                     }}
                   />
+
+                  {/* R3-18: Reply Attachments UI (+ Attach file, Attach from original email, staged chips) */}
+                  {!isPatientClassified && !masked ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }} data-testid="reply-attachments-section">
+                      <div className={css.replyAttachBar}>
+                        <input
+                          ref={replyFileInputRef}
+                          type="file"
+                          multiple
+                          accept={REPLY_ATTACHMENT_ACCEPT}
+                          className={css.replyAttachHiddenInput}
+                          aria-label="Attach files to reply"
+                          data-testid="reply-attach-file-input"
+                          onChange={(e) => void handleStageReplyFiles(e.target.files)}
+                        />
+                        <button
+                          type="button"
+                          className={css.secondaryBtn}
+                          disabled={stagingReplyAtt || stagedReplyAttachments.length >= REPLY_ATTACHMENT_MAX_COUNT}
+                          data-testid="reply-attach-file-btn"
+                          onClick={() => replyFileInputRef.current?.click()}
+                        >
+                          <Icon name="paperclip" size={12} />
+                          <span>{stagingReplyAtt ? 'Staging…' : '+ Attach file'}</span>
+                        </button>
+
+                        {attachments.filter((a) => !a.quarantined).length > 0 ? (
+                          <div className={css.replyAttachOriginalWrap} data-testid="attach-from-original-wrap">
+                            <span className={css.attMeta}>Attach from original email:</span>
+                            {attachments.filter((a) => !a.quarantined).map((origAtt) => {
+                              const alreadyStaged = stagedReplyAttachments.some(
+                                (s) => s.filename.toLowerCase() === origAtt.name.toLowerCase() && s.source === 'original_mail',
+                              )
+                              return (
+                                <button
+                                  key={origAtt.id}
+                                  type="button"
+                                  className={css.quickReplyPill}
+                                  disabled={stagingReplyAtt || alreadyStaged || stagedReplyAttachments.length >= REPLY_ATTACHMENT_MAX_COUNT}
+                                  data-testid={`attach-original-${origAtt.id}`}
+                                  onClick={() => void handleStageOriginalAttachment(origAtt.sourceRef, origAtt.sizeBytes)}
+                                >
+                                  + {origAtt.name}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {replyAttachError ? (
+                        <div className={css.retryBanner} role="alert" data-testid="reply-attach-error">
+                          <Icon name="alert" size={13} />
+                          <span>{replyAttachError}</span>
+                        </div>
+                      ) : null}
+
+                      {stagedReplyAttachments.length > 0 ? (
+                        <div className={css.stagedAttStrip} data-testid="staged-reply-attachments">
+                          {stagedReplyAttachments.map((att) => (
+                            <span
+                              key={att.id}
+                              className={css.stagedAttChip}
+                              data-testid={`staged-reply-att-${att.id}`}
+                            >
+                              <Icon name="paperclip" size={11} />
+                              <span>{att.filename}</span>
+                              <span className={css.attMeta}>({formatBytes(att.size_bytes)})</span>
+                              <button
+                                type="button"
+                                className={css.stagedAttRemoveBtn}
+                                aria-label={`Remove ${att.filename}`}
+                                disabled={stagingReplyAtt}
+                                data-testid={`remove-staged-att-${att.id}`}
+                                onClick={() => void handleRemoveStagedReplyAttachment(att.id)}
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 

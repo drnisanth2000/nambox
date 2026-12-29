@@ -4,12 +4,16 @@ import type { AddressInfo } from 'node:net';
 import type { Hono } from 'hono';
 
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
+export const STAGED_ATTACHMENT_STAGE_PATH = '/api/v1/mail/attachments/stage';
+export const STAGED_ATTACHMENT_MAX_BODY_BYTES = 22 * 1024 * 1024; // 22 MiB (path-scoped C1)
 
 export interface ListenOptions {
   host?: string;
   port?: number;
   /** Maximum request body size in bytes before returning 413. Defaults to 1 MiB. */
   maxBodyBytes?: number;
+  /** Path-scoped max body bytes for POST /api/v1/mail/attachments/stage. Defaults to 22 MiB. */
+  attachmentStageMaxBodyBytes?: number;
   /** Optional allowlist of Host header hostnames (without port) to prevent DNS rebinding. */
   allowedHosts?: readonly string[];
   /** Optional server-side error logger (never logs request bodies or secrets). */
@@ -97,10 +101,24 @@ function readBoundedBody(req: IncomingMessage, maxBytes: number): Promise<Buffer
   });
 }
 
+function hasSessionCookie(rawCookieHeader: string | string[] | undefined, cookieName = 'nambox_session'): boolean {
+  if (!rawCookieHeader) return false;
+  const combined = Array.isArray(rawCookieHeader) ? rawCookieHeader.join('; ') : rawCookieHeader;
+  for (const part of combined.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const name = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (name === cookieName && val.length > 0) return true;
+  }
+  return false;
+}
+
 async function toWebRequest(
   req: IncomingMessage,
   allowedHostnames: ReadonlySet<string>,
   maxBodyBytes: number,
+  attachmentStageMaxBodyBytes: number,
   signal: AbortSignal,
 ): Promise<Request> {
   const rawHost = req.headers.host ?? '127.0.0.1';
@@ -122,7 +140,12 @@ async function toWebRequest(
   const hasBody = method !== 'GET' && method !== 'HEAD';
   const init: RequestInit = { method, headers, signal };
   if (hasBody) {
-    const body = await readBoundedBody(req, maxBodyBytes);
+    const isAuthenticatedStage =
+      method === 'POST'
+      && url.pathname === STAGED_ATTACHMENT_STAGE_PATH
+      && hasSessionCookie(req.headers.cookie);
+    const effectiveLimit = isAuthenticatedStage ? attachmentStageMaxBodyBytes : maxBodyBytes;
+    const body = await readBoundedBody(req, effectiveLimit);
     init.body = new Uint8Array(body);
   }
   return new Request(url, init);
@@ -194,6 +217,10 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
   if (!Number.isInteger(maxBodyBytes) || maxBodyBytes <= 0) {
     throw new RangeError('maxBodyBytes must be a positive integer');
   }
+  const attachmentStageMaxBodyBytes = opts.attachmentStageMaxBodyBytes ?? STAGED_ATTACHMENT_MAX_BODY_BYTES;
+  if (!Number.isInteger(attachmentStageMaxBodyBytes) || attachmentStageMaxBodyBytes <= 0) {
+    throw new RangeError('attachmentStageMaxBodyBytes must be a positive integer');
+  }
 
   // Always derive a non-empty Host allowlist so DNS rebinding is blocked on every bind address.
   const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
@@ -214,7 +241,13 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
     res.once('close', onResClose);
     void (async () => {
       try {
-        const webReq = await toWebRequest(req, allowedHostnames, maxBodyBytes, ac.signal);
+        const webReq = await toWebRequest(
+          req,
+          allowedHostnames,
+          maxBodyBytes,
+          attachmentStageMaxBodyBytes,
+          ac.signal,
+        );
         const webRes = await app.fetch(webReq);
         await writeWebResponse(res, webRes, ac.signal);
       } catch (err) {

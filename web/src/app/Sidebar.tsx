@@ -17,11 +17,12 @@ const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
 }
 const THEME_ICON: Record<UiPreferences['theme'], IconName> = { light: 'sun', dark: 'moon', system: 'half' }
 
-export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' | 'snoozed' }> = [
+export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' | 'snoozed' | 'calendar' }> = [
   { to: '/inbox', icon: 'inbox', label: 'Inbox', countKey: 'inbox' },
   { to: '/outbox', icon: 'out', label: 'Outbox', countKey: 'outbox' },
   { to: '/mybox', icon: 'box', label: 'MyBox', countKey: 'mybox' },
   { to: '/snoozed', icon: 'clock', label: 'Snoozed', countKey: 'snoozed' },
+  { to: '/calendar', icon: 'calendar', label: 'Calendar', countKey: 'calendar' },
 ]
 
 export interface TaxonomyOption {
@@ -40,6 +41,7 @@ export interface SidebarCounts {
   outbox?: number
   mybox?: number
   snoozed?: number
+  calendar?: number
 }
 
 const HONORIFICS = new Set(['dr', 'dr.', 'mr', 'mr.', 'mrs', 'mrs.', 'ms', 'ms.', 'prof', 'prof.'])
@@ -472,9 +474,12 @@ export function Sidebar({
   )
 }
 
-/** Compact 4-item bottom tab bar rendered on Phone viewports (<768px) per V2-33. */
+/** Compact 5-item bottom tab bar rendered on Phone viewports (<768px) per V2-33 (max 5 tabs for 390px width). */
 const MOBILE_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
-  ...PRIMARY_NAV,
+  { to: '/inbox', icon: 'inbox', label: 'Inbox' },
+  { to: '/outbox', icon: 'out', label: 'Outbox' },
+  { to: '/mybox', icon: 'box', label: 'MyBox' },
+  { to: '/calendar', icon: 'calendar', label: 'Calendar' },
   { to: '/settings', icon: 'gear', label: 'Settings' },
 ]
 

@@ -422,5 +422,82 @@ describe('RecordActionPanel (PR E unified panel)', () => {
       )
     })
   })
+
+  it('forwards staged replyAttachments into mail.save_draft proposal from RecordActionPanel (Wave 4 Finding #1)', async () => {
+    const api = await StandInApi.create({ clock: fixedClock(FIXED_NOW) })
+    const targetMail = makeRecord({
+      id: 'mail-urp-att-1',
+      kind: 'mail',
+      fields: {
+        title: 'Synthetic Invoice Request',
+        sender: 'accounts@vendor.example',
+        workspace_tags: ['Company'],
+        workspaces: ['Company'],
+        attachments: [],
+      },
+      body: 'Please reply with the signed receipt.',
+    })
+    const createActionSpy = vi.spyOn(api, 'createActionProposal')
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/api/v1/workflows/send-as')) {
+        return new Response(JSON.stringify({
+          identities: [{ workspace: 'Company', address: 'owner@company.example', verified: true }],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/v1/mail/attachments/stage')) {
+        return new Response(JSON.stringify({
+          attachment_id: '33333333-4444-4555-8666-777777777777',
+          filename: 'signed-receipt.pdf',
+          mime: 'application/pdf',
+          size_bytes: 2048,
+          sha256: 'c'.repeat(64),
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      render(
+        <ApiProvider api={api}>
+          <RecordActionPanel record={targetMail} onClose={vi.fn()} />
+        </ApiProvider>,
+      )
+
+      const panel = await screen.findByTestId('unified-action-panel')
+      fireEvent.click(within(panel).getByTestId('followup-reply_all'))
+      fireEvent.change(within(panel).getByLabelText('Reply draft'), { target: { value: 'Attached the signed receipt.' } })
+      const fileInput = within(panel).getByTestId('reply-attach-file-input') as HTMLInputElement
+      const file = new File(['pdf'], 'signed-receipt.pdf', { type: 'application/pdf' })
+      fireEvent.change(fileInput, { target: { files: [file] } })
+
+      expect(await within(panel).findByTestId('staged-reply-att-33333333-4444-4555-8666-777777777777')).toBeTruthy()
+      fireEvent.click(within(panel).getByTestId('do-it-btn'))
+
+      await waitFor(() => {
+        expect(createActionSpy).toHaveBeenCalledWith(
+          'mail.save_draft',
+          expect.objectContaining({
+            mail_id: 'mail-urp-att-1',
+            attachments: [
+              expect.objectContaining({
+                id: '33333333-4444-4555-8666-777777777777',
+                filename: 'signed-receipt.pdf',
+                sha256: 'c'.repeat(64),
+                size_bytes: 2048,
+                mime: 'application/pdf',
+              }),
+            ],
+          }),
+          expect.any(String),
+          'mail-urp-att-1',
+          expect.any(String),
+        )
+      })
+      const status = await within(panel).findByTestId('unified-panel-status')
+      expect(status.textContent).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 

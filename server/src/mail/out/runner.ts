@@ -24,6 +24,12 @@ import {
   executeUnsubscribe, type DnsLookupFn, type UnsubscribeExecutionResult, type UnsubscribeMailContext,
 } from './unsubscribe.js';
 import {
+  MAX_ATTACHMENTS_PER_PROPOSAL,
+  MAX_TOTAL_ATTACHMENT_BYTES,
+  StagedAttachmentError,
+  type StagedAttachmentStore,
+} from './stagedAttachments.js';
+import {
   GmailRefused, type DraftMessage, type DraftSaved, type GmailChange, type GmailWriter,
 } from './writer.js';
 
@@ -69,6 +75,39 @@ interface MailRow {
 const SYSTEM = { id: null, kind: 'system' } as const;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+interface StagedAttachmentParamRef {
+  id: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  mime: string;
+}
+
+function parseStagedAttachmentRefs(raw: unknown): StagedAttachmentParamRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: StagedAttachmentParamRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    if (
+      typeof obj.id === 'string'
+      && typeof obj.filename === 'string'
+      && typeof obj.sha256 === 'string'
+      && typeof obj.size_bytes === 'number'
+      && typeof obj.mime === 'string'
+    ) {
+      out.push({
+        id: obj.id,
+        filename: obj.filename,
+        sha256: obj.sha256,
+        size_bytes: obj.size_bytes,
+        mime: obj.mime,
+      });
+    }
+  }
+  return out;
+}
+
 export class MailActionRunner {
   constructor(
     private readonly o: {
@@ -76,6 +115,7 @@ export class MailActionRunner {
       tenantId: string;
       writer: GmailWriter;
       sender?: MailSender;
+      stagedAttachments?: StagedAttachmentStore;
       fetchImpl?: typeof fetch;
       dnsLookup?: DnsLookupFn;
       blockedHosts?: readonly string[];
@@ -255,6 +295,48 @@ export class MailActionRunner {
     let sent: { messageId: string; copy: SentCopy | null; rejected?: string[] } | undefined;
     let draftSaved: DraftSaved | undefined;
     let unsubscribed: UnsubscribeExecutionResult | undefined;
+    const stagedRefs = parseStagedAttachmentRefs(prep.a.params.attachments);
+    const stagedIds = stagedRefs.map((r) => r.id);
+
+    const resolveVerifiedAttachments = async () => {
+      if (stagedRefs.length === 0) return [];
+      if (stagedRefs.length > MAX_ATTACHMENTS_PER_PROPOSAL) {
+        throw new StagedAttachmentError(
+          422,
+          'invalid_attachment_type',
+          `At most ${MAX_ATTACHMENTS_PER_PROPOSAL} attachments are allowed per email`,
+        );
+      }
+      if (!this.o.stagedAttachments) {
+        throw new StagedAttachmentError(422, 'attachment_not_found', 'Staged attachment store is not configured');
+      }
+      const verified: Array<{ filename: string; content: Buffer; contentType: string }> = [];
+      let totalBytes = 0;
+      for (const ref of stagedRefs) {
+        const payload = await this.o.stagedAttachments.readAndVerify(this.o.tenantId, ref.id, ref.sha256);
+        if (
+          payload.filename !== ref.filename
+          || payload.mime !== ref.mime
+          || payload.size_bytes !== ref.size_bytes
+        ) {
+          throw new StagedAttachmentError(
+            422,
+            'attachment_hash_mismatch',
+            'Staged attachment metadata does not match approved proposal',
+          );
+        }
+        totalBytes += payload.size_bytes;
+        if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+          throw new StagedAttachmentError(413, 'attachment_too_large', 'Total attachment size exceeds 18 MiB limit');
+        }
+        verified.push({
+          filename: payload.filename,
+          content: payload.content,
+          contentType: payload.mime,
+        });
+      }
+      return verified;
+    };
 
     if (error === null) {
       try {
@@ -277,13 +359,17 @@ export class MailActionRunner {
             if (!(await this.o.sender!.isSendAsVerified(prep.message.from))) {
               throw new SmtpRefused('send_as_unverified');
             }
-            // Re-check the kill switch immediately before SMTP dispatch so a toggle during lookup holds the send.
+            const verifiedAttachments = await resolveVerifiedAttachments();
+            // Re-check the kill switch immediately before SMTP dispatch so a toggle during lookup/decrypt holds the send.
             const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
               const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
               return Boolean(kill?.is_on);
             });
             if (heldNow) return 'heldByKillSwitch';
-            const res = await this.o.sender!.send(prep.message);
+            const messageToSend: OutgoingMessage = verifiedAttachments.length > 0
+              ? { ...prep.message, attachments: verifiedAttachments }
+              : prep.message;
+            const res = await this.o.sender!.send(messageToSend);
             const copy = await this.o.sender!.findSentCopy(res.messageId).catch(() => null);
             sent = {
               messageId: res.messageId,
@@ -292,12 +378,16 @@ export class MailActionRunner {
             };
           }
         } else if (prep.kind === 'draft') {
+          const verifiedAttachments = await resolveVerifiedAttachments();
           const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
             const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
             return Boolean(kill?.is_on);
           });
           if (heldNow) return 'heldByKillSwitch';
-          draftSaved = await this.o.writer.saveDraft!(prep.draft);
+          const draftToSave: DraftMessage = verifiedAttachments.length > 0
+            ? { ...prep.draft, attachments: verifiedAttachments }
+            : prep.draft;
+          draftSaved = await this.o.writer.saveDraft!(draftToSave);
         } else if (prep.kind === 'unsubscribe') {
           const heldNow = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
             const [kill] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
@@ -322,7 +412,7 @@ export class MailActionRunner {
           // Leave unsettled so the next worker tick retries and reconciles idempotently.
           return null;
         }
-        if (e instanceof GmailRefused || e instanceof SmtpRefused) {
+        if (e instanceof GmailRefused || e instanceof SmtpRefused || e instanceof StagedAttachmentError) {
           error = e.message;
         } else {
           error = prep.kind === 'send'
@@ -337,9 +427,11 @@ export class MailActionRunner {
     // 3. Write the result once. Retry once on transient serialization/deadlock so a completed write is not lost.
     const recordId = typeof prep.a.params.mail_id === 'string' && UUID.test(prep.a.params.mail_id)
       ? prep.a.params.mail_id : null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        return await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    let settledOutcome: keyof RunReport | null = null;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          settledOutcome = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
           // Canonical lock order: records -> audit_heads -> action_proposals (matches changeRecord & ServerApi).
           if (recordId && error === null && (isGmailChange(prep.a.action_type) || isMailUnsubscribe(prep.a.action_type))) {
             await tx`SELECT 1 FROM records WHERE id = ${recordId} FOR NO KEY UPDATE`;
@@ -660,14 +752,42 @@ export class MailActionRunner {
           }
 
           return null;
-        });
-      } catch (err) {
-        const pgCode = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined;
-        if (attempt === 0 && (pgCode === '40P01' || pgCode === '40001')) continue;
-        throw err;
+          });
+          break;
+        } catch (err) {
+          const pgCode = err && typeof err === 'object' && 'code' in err ? (err as { code?: string }).code : undefined;
+          if (attempt === 0 && (pgCode === '40P01' || pgCode === '40001')) continue;
+          throw err;
+        }
+      }
+      return settledOutcome;
+    } finally {
+      if (stagedIds.length > 0 && this.o.stagedAttachments && (settledOutcome === 'committed' || settledOutcome === 'failed')) {
+        try {
+          const stillReferenced = await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+            const rows = await tx<{ att_id: string }[]>`
+              SELECT DISTINCT lower(elem->>'id') AS att_id
+              FROM action_proposals a,
+                   jsonb_array_elements(
+                     CASE WHEN jsonb_typeof(a.params->'attachments') = 'array'
+                          THEN a.params->'attachments'
+                          ELSE '[]'::jsonb END
+                   ) AS elem
+              WHERE a.id <> ${prep.a.id}::uuid
+                AND a.state IN ('pending', 'approved')
+                AND a.outcome IS NULL
+                AND elem->>'id' IS NOT NULL`;
+            return new Set(rows.map((r) => r.att_id));
+          });
+          const unreferencedIds = stagedIds.filter((sid) => !stillReferenced.has(sid.trim().toLowerCase()));
+          if (unreferencedIds.length > 0) {
+            await this.o.stagedAttachments.wipe(this.o.tenantId, unreferencedIds).catch(() => {});
+          }
+        } catch {
+          // If DB lookup fails, skip destructive wipe rather than risking deletion of another live proposal's attachment.
+        }
       }
     }
-    return null;
   }
 
   private async action(tx: TransactionSql, id: string): Promise<ActionRow | undefined> {

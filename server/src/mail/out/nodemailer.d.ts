@@ -13,6 +13,11 @@ declare module 'nodemailer' {
     logger?: boolean;
     debug?: boolean;
   }
+  export interface MailAttachment {
+    filename: string;
+    content: Buffer;
+    contentType?: string;
+  }
   export interface SendMailOptions {
     from?: string;
     to?: string | string[];
@@ -22,6 +27,7 @@ declare module 'nodemailer' {
     messageId?: string;
     inReplyTo?: string;
     references?: string | string[];
+    attachments?: MailAttachment[];
   }
   export interface SentMessageInfo {
     messageId: string;
@@ -48,6 +54,7 @@ declare module 'nodemailer/lib/mail-composer' {
     messageId?: string;
     inReplyTo?: string;
     references?: string | string[];
+    attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>;
   }
   export default class MailComposer {
     constructor(mail: ComposerMailOptions);

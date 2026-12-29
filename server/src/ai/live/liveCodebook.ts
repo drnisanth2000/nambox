@@ -90,6 +90,13 @@ export class LiveCodebook {
     return token;
   }
 
+  /** Mints or reuses a tracked `[NB_C_XXXX]` token for an explicit sensitive label (e.g. collaborator name). */
+  encodeTerm(rawValue: string): string {
+    const trimmed = rawValue.trim();
+    if (!trimmed) return '';
+    return this.getOrMint('C', trimmed, 'custom');
+  }
+
   /**
    * Neutralizes any incoming `[NB_...]` (and matched recipient `[ALIAS]`) bracket lookalikes in
    * untrusted email text BEFORE encoding so an attacker cannot spoof tokens.

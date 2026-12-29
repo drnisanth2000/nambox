@@ -596,11 +596,16 @@ export function RecordActionPanel({
           return
         }
         const rawSender = targetSafe.sender
-        const recipientEmail = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
+        const fallbackRecipient = rawSender.match(/<([^>]+)>/)?.[1]?.trim() ?? rawSender.trim()
+        const recipientEmail = draft.replyTo?.trim() || fallbackRecipient
         try {
           const identities = await fetchVerifiedSendAs()
           const primaryWs = (draft.workspaces[0] ?? '').toLowerCase()
-          const matched = identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
+          const requestedFrom = draft.replyFrom?.trim().toLowerCase()
+          const matched = (requestedFrom
+            ? identities.find((id) => id.verified && id.address.toLowerCase() === requestedFrom)
+            : undefined)
+            ?? identities.find((id) => id.verified && id.workspace.toLowerCase() === primaryWs)
             ?? identities.find((id) => id.verified)
           const fromAddress = matched?.address?.trim() ?? ''
           if (!fromAddress) {
@@ -627,19 +632,46 @@ export function RecordActionPanel({
             })
             return
           }
-          await api.createActionProposal(
-            'mail.save_draft',
-            {
-              mail_id: target.id,
-              from_address: fromAddress,
-              to: [recipientEmail],
-              subject: `Re: ${targetSafe.title}`,
-              body: draft.replyText.trim(),
-            },
-            'Save approval-gated reply draft from Record Action Panel.',
-            target.id,
-            draftKey,
-          )
+          const stagedAttachments = draft.replyAttachments && draft.replyAttachments.length > 0
+            ? draft.replyAttachments.map((a) => ({
+              id: a.id,
+              filename: a.filename,
+              sha256: a.sha256 ?? '',
+              size_bytes: a.size_bytes,
+              mime: a.mime,
+            }))
+            : undefined
+          if (draft.replySendMode === 'send') {
+            await api.createActionProposal(
+              'mail.reply',
+              {
+                mail_id: target.id,
+                from_address: fromAddress,
+                to: [recipientEmail],
+                subject: `Re: ${targetSafe.title}`,
+                body: draft.replyText.trim(),
+                ...(stagedAttachments ? { attachments: stagedAttachments } : {}),
+              },
+              'Send approval-gated reply from Record Action Panel (queued for Outbox approval).',
+              target.id,
+              draftKey,
+            )
+          } else {
+            await api.createActionProposal(
+              'mail.save_draft',
+              {
+                mail_id: target.id,
+                from_address: fromAddress,
+                to: [recipientEmail],
+                subject: `Re: ${targetSafe.title}`,
+                body: draft.replyText.trim(),
+                ...(stagedAttachments ? { attachments: stagedAttachments } : {}),
+              },
+              'Save approval-gated reply draft from Record Action Panel.',
+              target.id,
+              draftKey,
+            )
+          }
           queuedOutbox = true
           wroteServer = true
         } catch (err) {

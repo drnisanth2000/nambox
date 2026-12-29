@@ -35,19 +35,23 @@ export class SessionCache {
     return this.generation;
   }
 
-  get(rawToken: string): AuthSession | null {
+  getWithStatus(rawToken: string): { session: AuthSession | null; expired: boolean } {
     const key = hashSessionToken(rawToken);
     const entry = this.entries.get(key);
-    if (!entry) return null;
+    if (!entry) return { session: null, expired: false };
     const nowMs = this.now();
     if (entry.expiresAtMs <= nowMs || Date.parse(entry.session.expiresAt) <= nowMs) {
       this.entries.delete(key);
-      return null;
+      return { session: null, expired: true };
     }
     // Refresh insertion order for lightweight LRU behavior.
     this.entries.delete(key);
     this.entries.set(key, entry);
-    return entry.session;
+    return { session: entry.session, expired: false };
+  }
+
+  get(rawToken: string): AuthSession | null {
+    return this.getWithStatus(rawToken).session;
   }
 
   set(rawToken: string, session: AuthSession): boolean {

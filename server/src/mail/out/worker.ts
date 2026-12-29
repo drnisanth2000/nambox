@@ -11,6 +11,7 @@ import { withTenant } from '../../db/tenant.js';
 import { MailCleanupRunner, type CleanupRunReport } from './cleanup.js';
 import { MailActionRunner, type RunReport } from './runner.js';
 import type { MailSender } from './send.js';
+import type { StagedAttachmentStore } from './stagedAttachments.js';
 import type { DraftMessage, DraftSaved, GmailWriter } from './writer.js';
 
 export type ManagedGmailWriter = GmailWriter & {
@@ -25,6 +26,8 @@ export interface MailWorkerOptions {
   connectWriter: () => Promise<ManagedGmailWriter>;
   /** Optional SMTP sender for mail.reply / mail.new / mail.forward. */
   sender?: MailSender;
+  /** Optional encrypted staged attachment store for outgoing mail attachments (R3-18). */
+  stagedAttachments?: StagedAttachmentStore;
   /** Poll interval in milliseconds (default 5,000 ms). */
   pollIntervalMs?: number;
   now?: () => Date;
@@ -116,6 +119,9 @@ export class MailWorker {
   }
 
   private async runOnce(): Promise<MailWorkerTickResult> {
+    if (this.o.stagedAttachments) {
+      await this.o.stagedAttachments.sweepExpired(this.now()).catch(() => {});
+    }
     if (!(await this.hasReadyWork())) {
       return { ran: false };
     }
@@ -126,6 +132,7 @@ export class MailWorker {
         tenantId: this.o.tenantId,
         writer,
         ...(this.o.sender ? { sender: this.o.sender } : {}),
+        ...(this.o.stagedAttachments ? { stagedAttachments: this.o.stagedAttachments } : {}),
         ...(this.o.now ? { now: this.o.now } : {}),
       });
       const cleanupRunner = new MailCleanupRunner({

@@ -14,6 +14,8 @@ import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { listSnoozedMail, Wave3ApiError } from '../api/wave3'
+import { listCalendarEvents, Wave4ApiError } from '../api/wave4'
+import { Calendar } from '../screens/Calendar/Calendar'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { MyBox } from '../screens/MyBox/MyBox'
@@ -458,6 +460,7 @@ function Screen({
   refreshTick,
   useHttpViews,
   onSnoozedMutated,
+  onCalendarMutated,
   authFetchImpl,
 }: {
   route: string
@@ -471,6 +474,7 @@ function Screen({
   refreshTick: number
   useHttpViews: boolean
   onSnoozedMutated?: () => void
+  onCalendarMutated?: () => void
   authFetchImpl?: typeof fetch
 }) {
   const workspaceTag = matchWorkspaceRoute(route, search)
@@ -504,6 +508,14 @@ function Screen({
         <Snoozed
           refreshTick={refreshTick}
           {...(onSnoozedMutated ? { onMutated: onSnoozedMutated } : {})}
+          {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        />
+      )
+    case '/calendar':
+      return (
+        <Calendar
+          refreshTick={refreshTick}
+          {...(onCalendarMutated ? { onMutated: onCalendarMutated } : {})}
           {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         />
       )
@@ -756,6 +768,7 @@ function AuthenticatedShell({
   }, [taxonomyState.data])
 
   const [snoozedRefreshTick, setSnoozedRefreshTick] = useState(0)
+  const [calendarRefreshTick, setCalendarRefreshTick] = useState(0)
 
   const handleSnoozedMutated = useCallback(() => {
     cache.invalidate('shell:snoozed-count')
@@ -763,9 +776,15 @@ function AuthenticatedShell({
     setSnoozedRefreshTick((n) => n + 1)
   }, [cache])
 
+  const handleCalendarMutated = useCallback(() => {
+    cache.invalidate('shell:calendar-count')
+    cache.invalidate('shell:bootstrap')
+    setCalendarRefreshTick((n) => n + 1)
+  }, [cache])
+
   const bootstrapState = useApiData(
     () => v2Api.getBootstrap(),
-    [v2Api, writes, syncRefreshTick, snoozedRefreshTick],
+    [v2Api, writes, syncRefreshTick, snoozedRefreshTick, calendarRefreshTick],
     { cacheKey: 'shell:bootstrap' },
   )
 
@@ -813,13 +832,60 @@ function AuthenticatedShell({
     return () => window.clearTimeout(timer)
   }, [cache, earliestSnoozeWakeMs, notifyWrite])
 
+  const calendarCountState = useApiData(
+    async () => {
+      try {
+        const res = await listCalendarEvents({
+          ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}),
+          silent401: true,
+        })
+        const now = Date.now()
+        let earliestUpcomingMs: number | null = null
+        for (const ev of res.items) {
+          const ms = Date.parse(ev.start_at)
+          if (Number.isFinite(ms) && ms > now && (earliestUpcomingMs === null || ms < earliestUpcomingMs)) {
+            earliestUpcomingMs = ms
+          }
+        }
+        return { totalCount: res.total_count, earliestUpcomingMs }
+      } catch (err) {
+        // Stand-in / unauthenticated harnesses without /calendar/events return 404;
+        // let transient 500s/network errors propagate so useApiData preserves the last known count.
+        if (err instanceof Wave4ApiError && err.status === 404) {
+          return { totalCount: 0, earliestUpcomingMs: null }
+        }
+        throw err
+      }
+    },
+    [writes, syncRefreshTick, calendarRefreshTick, authFetchImpl],
+    { cacheKey: 'shell:calendar-count' },
+  )
+
+  // Schedule a bounded refresh timer for the next upcoming calendar event's start_at so the badge updates when it starts.
+  const earliestUpcomingEventMs = calendarCountState.data?.earliestUpcomingMs ?? null
+  useEffect(() => {
+    if (earliestUpcomingEventMs === null) return
+    const now = Date.now()
+    if (earliestUpcomingEventMs <= now) return
+    const delayMs = Math.max(1000, Math.min(earliestUpcomingEventMs - now + 1000, 2_147_000_000))
+    const timer = window.setTimeout(() => {
+      cache.invalidate('shell:calendar-count')
+      setCalendarRefreshTick((n) => n + 1)
+    }, delayMs)
+    return () => window.clearTimeout(timer)
+  }, [cache, earliestUpcomingEventMs])
+
   const navCounts = useMemo<SidebarCounts | undefined>(() => {
     const c = bootstrapState.data?.counts
     const rawSnoozed = snoozedCountState.data?.totalCount
     const snoozedCount = typeof rawSnoozed === 'number' && rawSnoozed > 0
       ? rawSnoozed
       : undefined
-    if (!c && snoozedCount === undefined) return undefined
+    const rawCalendar = calendarCountState.data?.totalCount
+    const calendarCount = typeof rawCalendar === 'number' && rawCalendar > 0
+      ? rawCalendar
+      : undefined
+    if (!c && snoozedCount === undefined && calendarCount === undefined) return undefined
     const inbox = typeof c?.inbox === 'number' ? c.inbox : undefined
     const pendingActions = typeof c?.pending_actions === 'number' ? c.pending_actions : 0
     const pendingProposals = typeof c?.pending_proposals === 'number' ? c.pending_proposals : 0
@@ -849,8 +915,9 @@ function AuthenticatedShell({
       ...(outbox !== undefined ? { outbox } : {}),
       ...(mybox !== undefined ? { mybox } : {}),
       ...(snoozedCount !== undefined ? { snoozed: snoozedCount } : {}),
+      ...(calendarCount !== undefined ? { calendar: calendarCount } : {}),
     }
-  }, [bootstrapState.data, snoozedCountState.data])
+  }, [bootstrapState.data, snoozedCountState.data, calendarCountState.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -922,17 +989,24 @@ function AuthenticatedShell({
       cache.invalidate('shell:bootstrap')
       setSnoozedRefreshTick((n) => n + 1)
     }
+    const onCalendarUpdated = () => {
+      cache.invalidate('shell:calendar-count')
+      cache.invalidate('shell:bootstrap')
+      setCalendarRefreshTick((n) => n + 1)
+    }
     window.addEventListener('nambox:unauthorized', clearShellState)
     window.addEventListener('nambox:logout', clearShellState)
     window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
     window.addEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
     window.addEventListener('nambox:snoozed-updated', onSnoozedUpdated)
+    window.addEventListener('nambox:calendar-updated', onCalendarUpdated)
     return () => {
       window.removeEventListener('nambox:unauthorized', clearShellState)
       window.removeEventListener('nambox:logout', clearShellState)
       window.removeEventListener(CF_REAUTH_EVENT, onCfReauth)
       window.removeEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
       window.removeEventListener('nambox:snoozed-updated', onSnoozedUpdated)
+      window.removeEventListener('nambox:calendar-updated', onCalendarUpdated)
     }
   }, [cache])
 
@@ -1232,6 +1306,7 @@ function AuthenticatedShell({
               refreshTick={syncRefreshTick}
               useHttpViews={requireAuth}
               onSnoozedMutated={handleSnoozedMutated}
+              onCalendarMutated={handleCalendarMutated}
               {...(authFetchImpl ? { authFetchImpl } : {})}
             />
           )}

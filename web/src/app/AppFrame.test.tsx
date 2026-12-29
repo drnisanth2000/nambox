@@ -41,13 +41,14 @@ describe('AppFrame', () => {
     expect(await screen.findByRole('heading', { name: /Inbox/ })).toBeTruthy()
   })
 
-  it('sidebar lists the V2-33 primary places in order including Snoozed', async () => {
+  it('sidebar lists the V2-33 primary places in order including Snoozed and Calendar', async () => {
     await renderAt('/inbox')
     const nav = screen.getByRole('navigation', { name: 'Places' })
     const ordered = Array.from(nav.querySelectorAll('a, button')).map((el) => el.getAttribute('aria-label') ?? el.textContent)
-    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox', 'Snoozed'])
+    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox', 'Snoozed', 'Calendar'])
     expect(within(nav).getByRole('link', { name: 'Inbox' }).getAttribute('aria-current')).toBe('page')
     expect(screen.getByTestId('nav-snoozed').getAttribute('href')).toBe('/snoozed')
+    expect(screen.getByTestId('nav-calendar').getAttribute('href')).toBe('/calendar')
   })
 
   it('Snoozed sidebar link navigates to /snoozed and displays live badge count', async () => {
@@ -75,6 +76,37 @@ describe('AppFrame', () => {
       fireEvent.click(screen.getByTestId('nav-snoozed'))
       expect(window.location.pathname).toBe('/snoozed')
       expect(await screen.findByRole('heading', { name: 'Snoozed' })).toBeTruthy()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('Calendar sidebar link navigates to /calendar and displays live badge count', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/v1/calendar/events')) {
+        return new Response(JSON.stringify({
+          total_count: 3,
+          items: [
+            {
+              id: 'cal-1',
+              title: 'Quarterly Tax Review',
+              start_at: '2026-12-30T09:00:00Z',
+              is_phi: false,
+            },
+          ],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      await renderAt('/inbox')
+      expect(await screen.findByTestId('nav-badge-calendar')).toBeTruthy()
+      expect(screen.getByTestId('nav-badge-calendar').textContent).toBe('3')
+      fireEvent.click(screen.getByTestId('nav-calendar'))
+      expect(window.location.pathname).toBe('/calendar')
+      expect(await screen.findByRole('heading', { name: 'Calendar' })).toBeTruthy()
+      const mobileNav = screen.getByRole('navigation', { name: 'Mobile navigation' })
+      expect(within(mobileNav).getAllByRole('link').length).toBeLessThanOrEqual(5)
     } finally {
       fetchSpy.mockRestore()
     }

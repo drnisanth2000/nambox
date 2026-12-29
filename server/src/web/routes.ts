@@ -44,7 +44,13 @@ import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js
 import { mountViewsRoutes, type ViewsRouteDeps } from '../views/routes.js';
 import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
 import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
-import { PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
+import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
+import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
+import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
+import {
+  StagedAttachmentError,
+  type StagedAttachmentStore,
+} from '../mail/out/stagedAttachments.js';
 import { EventBus } from './events.js';
 import { SessionCache } from './sessionCache.js';
 
@@ -241,6 +247,20 @@ export interface ApiRouterDeps {
     & Partial<Pick<TaxonomyService, 'syncSetupWorkspaces'>>;
   /** Optional R22-R26 live contextual AI, multi-provider, custom Codebook & 3-engine runner deps. */
   liveAi?: LiveAiRouteDeps;
+  /** Optional R3-16 4-Layer Rolling Context service (Person & Topic Context Cards + assembly). */
+  rollingContext?: RollingContextService;
+  /** Optional R3-17 Calendar persistence & RFC 5545 .ics export dependencies. */
+  calendar?: CalendarRouteDeps;
+  /** Optional R3-18 Encrypted staged attachment store for outgoing replies/sends/drafts. */
+  stagedAttachments?: StagedAttachmentStore;
+  /** Optional on-demand attachment fetcher for POST /api/v1/mail/attachments/stage-from-mail. */
+  fetchMailAttachment?: (req: {
+    mailId: string;
+    gmailId: string;
+    attachmentHash?: string;
+    attachmentName?: string;
+    attachmentIndex?: number;
+  }) => Promise<Buffer | Uint8Array | null>;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -332,12 +352,63 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       const contentType = c.req.header('content-type') ?? '';
       const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase();
-      if (mediaType !== 'application/json') {
+      const normPath = normalizeApiPath(c.req.path);
+      const allowsMultipart = c.req.method === 'POST' && normPath === '/mail/attachments/stage';
+      if (mediaType !== 'application/json' && !(allowsMultipart && mediaType === 'multipart/form-data')) {
         return c.json({ code: 'unsupported_media_type', message: 'Requests must send JSON' }, 415);
       }
     }
     await next();
   });
+
+  const collectProtectedAttachmentIds = async (): Promise<Set<string> | null> => {
+    const keep = new Set<string>();
+    if (!deps.records?.listActionProposals) return keep;
+    try {
+      const actions = await deps.records.listActionProposals({ include: 'all' });
+      for (const act of actions) {
+        // Protect both approved (queued/in-progress) AND pending proposals so an approval racing
+        // with logout/401 or a queued Outbox send never loses its staged attachment.
+        if ((act.state !== 'approved' && act.state !== 'pending') || act.outcome !== null) continue;
+        const atts = act.params?.attachments;
+        if (!Array.isArray(atts)) continue;
+        for (const item of atts) {
+          if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+            keep.add((item as { id: string }).id.trim().toLowerCase());
+          }
+        }
+      }
+      return keep;
+    } catch {
+      // Fail safe: on DB read error, abort destructive staged-attachment cleanup rather than
+      // falling back to an empty set and wiping approved Outbox attachments.
+      return null;
+    }
+  };
+
+  const wipeStagedForTenant = () => {
+    if (!deps.stagedAttachments) return;
+    const store = deps.stagedAttachments;
+    const tid = deps.tenantId ?? 'default-tenant';
+    void collectProtectedAttachmentIds()
+      .then((preserveIds) => {
+        if (preserveIds === null) return;
+        return store.wipeAllForTenant(tid, preserveIds);
+      })
+      .catch(() => {});
+  };
+
+  const wipeStagedForRecord = (recordId: string) => {
+    if (!deps.stagedAttachments) return;
+    const store = deps.stagedAttachments;
+    const tid = deps.tenantId ?? 'default-tenant';
+    void collectProtectedAttachmentIds()
+      .then((preserveIds) => {
+        if (preserveIds === null) return;
+        return store.wipeBySourceRecord(tid, recordId, preserveIds);
+      })
+      .catch(() => {});
+  };
 
   // A5: every browser API route except public passkey login/bootstrap endpoints requires an active session.
   // Helper routes (/helper/*) and bearer POST /capture use their own scoped Bearer token authentication.
@@ -356,7 +427,9 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       if (!token) {
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
-      let session = sessionCache.get(token);
+      const cached = sessionCache.getWithStatus(token);
+      let session = cached.session;
+      const hadExpiredCachedSession = cached.expired;
       if (!session) {
         const gen = sessionCache.captureGeneration();
         session = await auth.verifySession(token);
@@ -365,6 +438,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
           if (put === 'expired') {
             workflowsDigestCache.flushAll();
             deps.guards?.clearSpamCache?.();
+            wipeStagedForTenant();
             return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
           }
           if (put === 'stale_generation') {
@@ -373,23 +447,32 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
             const gen2 = sessionCache.captureGeneration();
             session = await auth.verifySession(token);
             if (!session) {
-              sessionCache.deleteByToken(token, { onlyIfPresent: true });
+              const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
               workflowsDigestCache.flushAll();
               deps.guards?.clearSpamCache?.();
+              const dbExpired = evicted || hadExpiredCachedSession
+                ? true
+                : Boolean(await auth.hasExpiredSession?.(token).catch(() => false));
+              if (dbExpired) wipeStagedForTenant();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
             const put2 = sessionCache.setIfGeneration(token, session, gen2);
             if (put2 !== 'stored') {
               workflowsDigestCache.flushAll();
               deps.guards?.clearSpamCache?.();
+              if (put2 === 'expired') wipeStagedForTenant();
               return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
             }
           }
         }
       }
       if (!session) {
-        sessionCache.deleteByToken(token, { onlyIfPresent: true });
+        const evicted = sessionCache.deleteByToken(token, { onlyIfPresent: true });
         workflowsDigestCache.flushAll();
+        const dbExpired = evicted || hadExpiredCachedSession
+          ? true
+          : Boolean(await auth.hasExpiredSession?.(token).catch(() => false));
+        if (dbExpired) wipeStagedForTenant();
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       authSessions.set(c.req.raw, session);
@@ -730,6 +813,18 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json(out);
   });
 
+  const wipeAttachmentsOfProposal = (params: Record<string, unknown> | undefined) => {
+    if (!deps.stagedAttachments || !params || !Array.isArray(params.attachments)) return;
+    const ids = params.attachments
+      .map((item) => (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string'
+        ? (item as { id: string }).id
+        : ''))
+      .filter(Boolean);
+    if (ids.length > 0) {
+      void deps.stagedAttachments.wipe(deps.tenantId ?? 'default-tenant', ids).catch(() => {});
+    }
+  };
+
   api.post('/actions/:id/refuse', async (c) => {
     const body = await readJsonObject(c);
     if (typeof body.reason !== 'string' || !REFUSAL_REASONS.has(body.reason as RefusalReason)
@@ -742,6 +837,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       body.note,
       idempotencyKey(c),
     );
+    wipeAttachmentsOfProposal(out.params);
     eventBus.publish('actions.changed', undefined, deps.tenantId);
     return c.json(out);
   });
@@ -756,6 +852,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       note,
       idempotencyKey(c),
     );
+    wipeAttachmentsOfProposal(out.params);
     eventBus.publish('actions.changed', undefined, deps.tenantId);
     eventBus.publish('records.changed', out.about_record_id ?? undefined, deps.tenantId);
     return c.json(out);
@@ -929,6 +1026,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       sessionCache.deleteByToken(token);
       workflowsDigestCache.flushAll();
       deps.guards?.clearSpamCache?.();
+      wipeStagedForTenant();
       if (cachedSession) eventBus.disconnectBySession(cachedSession.id, deps.tenantId);
     }
     c.header('Set-Cookie', clearSessionCookie({ secure: secureCookies }));
@@ -980,12 +1078,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       const revokedDevice = await deps.devices.revokeDevice(id, key);
       workflowsDigestCache.flushAll();
       deps.guards?.clearSpamCache?.();
+      wipeStagedForTenant();
       return c.json(revokedDevice);
     }
     const revoked = await deps.auth.revokeDevice(id, key);
     sessionCache.invalidateByPasskey(revoked.id);
     workflowsDigestCache.flushAll();
     deps.guards?.clearSpamCache?.();
+    wipeStagedForTenant();
     eventBus.disconnectByPasskey(revoked.id, deps.tenantId);
     return c.json(revoked);
   });
@@ -1362,6 +1462,7 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(liveBudgets ? { budgets: liveBudgets } : {}),
     ...(deps.patient?.deidentifier ? { deidentifier: deps.patient.deidentifier } : {}),
     ...(liveReadPatientView ? { readPatientView: liveReadPatientView } : {}),
+    ...(deps.rollingContext ? { rollingContext: deps.rollingContext } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     onProposalsProgress: () => eventBus.publish('proposals.progress', undefined, deps.tenantId),
@@ -1372,10 +1473,173 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     (ev) => {
       if (ev.type === 'record.erased' && ev.record_id) {
         workflowsDigestCache.flushRecord(deps.tenantId ?? 'default-tenant', ev.record_id);
+        wipeStagedForRecord(ev.record_id);
       }
     },
     ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),
   );
+
+  mountRollingContextRoutes(api, {
+    ...(deps.rollingContext ? { rollingContext: deps.rollingContext } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+  });
+
+  mountCalendarRoutes(api, {
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    ...deps.calendar,
+  });
+
+  // --- R3-18: Encrypted Staged Reply Attachments ---
+
+  api.post('/mail/attachments/stage', async (c) => {
+    if (!deps.stagedAttachments) return notBuiltResponse(c);
+    const tenantId = deps.tenantId ?? 'default-tenant';
+    const contentType = (c.req.header('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase();
+    try {
+      let filename = '';
+      let bytes: Buffer;
+      let expiresAt: string | undefined;
+      let sourceRecordId: string | undefined;
+
+      if (contentType === 'multipart/form-data') {
+        let form: FormData;
+        try {
+          form = await c.req.formData();
+        } catch {
+          return c.json({ code: 'invalid_multipart', message: 'Malformed multipart/form-data payload' }, 400);
+        }
+        const fileEntry = form.get('file');
+        if (!fileEntry || typeof fileEntry === 'string') {
+          return c.json({ code: 'invalid_params', message: 'multipart field "file" is required' }, 422);
+        }
+        const customName = form.get('filename');
+        filename = typeof customName === 'string' && customName.trim() ? customName.trim() : fileEntry.name;
+        const exp = form.get('expires_at');
+        if (typeof exp === 'string' && exp.trim()) expiresAt = exp.trim();
+        const srcRec = form.get('source_record_id');
+        if (typeof srcRec === 'string' && srcRec.trim()) sourceRecordId = srcRec.trim();
+        bytes = Buffer.from(await fileEntry.arrayBuffer());
+      } else {
+        const body = await readJsonObject(c);
+        filename = typeof body.filename === 'string' ? body.filename : '';
+        const b64 = typeof body.content_base64 === 'string' ? body.content_base64.trim() : '';
+        if (!filename || !b64) {
+          return c.json({ code: 'invalid_params', message: 'filename and content_base64 are required' }, 422);
+        }
+        if (typeof body.expires_at === 'string' && body.expires_at.trim()) {
+          expiresAt = body.expires_at.trim();
+        }
+        if (typeof body.source_record_id === 'string' && body.source_record_id.trim()) {
+          sourceRecordId = body.source_record_id.trim();
+        }
+        bytes = Buffer.from(b64, 'base64');
+      }
+
+      const staged = await deps.stagedAttachments.stage(tenantId, {
+        filename,
+        bytes,
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(sourceRecordId ? { sourceRecordId } : {}),
+      });
+      return c.json(staged, 201);
+    } catch (err) {
+      if (err instanceof StagedAttachmentError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      throw err;
+    }
+  });
+
+  api.post('/mail/attachments/stage-from-mail', async (c) => {
+    if (!deps.stagedAttachments || !deps.records || !deps.fetchMailAttachment) {
+      return notBuiltResponse(c);
+    }
+    const tenantId = deps.tenantId ?? 'default-tenant';
+    const body = await readJsonObject(c);
+    const mailId = typeof body.mail_id === 'string' ? body.mail_id.trim() : '';
+    const attachmentRef = typeof body.attachment_id === 'string' ? body.attachment_id.trim() : '';
+    if (!mailId || !attachmentRef) {
+      return c.json({ code: 'invalid_params', message: 'mail_id and attachment_id are required' }, 422);
+    }
+
+    const record = await deps.records.getRecord(mailId);
+    if (record.kind !== 'mail') {
+      return c.json({ code: 'not_found', message: 'Mail record not found' }, 404);
+    }
+    if (isPhiOrProtectedRecord(record)) {
+      return c.json(
+        { code: 'phi_local_only', message: 'Attachments from Patient / Classified or protected mail cannot be staged for external reply' },
+        403,
+      );
+    }
+    const fields = record.current.fields;
+    const gmailRef = fields.gmail as { gmail_id?: string | null } | undefined;
+    const gmailId = typeof gmailRef?.gmail_id === 'string' ? gmailRef.gmail_id.trim() : '';
+    const rawAttachments = Array.isArray(fields.attachments) ? fields.attachments : [];
+    const matchedIndex = rawAttachments.findIndex((item, idx) => {
+      if (!item || typeof item !== 'object') return false;
+      const obj = item as Record<string, unknown>;
+      return (
+        obj.id === attachmentRef
+        || obj.sha256 === attachmentRef
+        || obj.hash === attachmentRef
+        || obj.name === attachmentRef
+        || obj.filename === attachmentRef
+        || String(idx) === attachmentRef
+      );
+    });
+    const matched = matchedIndex >= 0 ? (rawAttachments[matchedIndex] as Record<string, unknown>) : undefined;
+
+    if (!matched) {
+      return c.json({ code: 'attachment_not_found', message: 'Attachment not found on source mail' }, 404);
+    }
+    const sha256HexRe = /^[0-9a-f]{64}$/i;
+    const candidateHash =
+      (typeof matched.sha256 === 'string' && matched.sha256.trim())
+      || (typeof matched.hash === 'string' && matched.hash.trim())
+      || (sha256HexRe.test(attachmentRef) ? attachmentRef : '');
+    const attachmentHash = sha256HexRe.test(candidateHash) ? candidateHash.toLowerCase() : undefined;
+    const filename =
+      (typeof matched.name === 'string' && matched.name.trim())
+      || (typeof matched.filename === 'string' && matched.filename.trim())
+      || 'attachment.pdf';
+
+    try {
+      const rawBytes = await deps.fetchMailAttachment({
+        mailId: record.id,
+        gmailId,
+        attachmentIndex: matchedIndex,
+        ...(attachmentHash ? { attachmentHash } : {}),
+        attachmentName: filename,
+      });
+      if (!rawBytes) {
+        return c.json({ code: 'attachment_not_found', message: 'Attachment bytes could not be retrieved from mail' }, 404);
+      }
+      const staged = await deps.stagedAttachments.stage(tenantId, {
+        filename,
+        bytes: rawBytes,
+        sourceRecordId: record.id,
+      });
+      return c.json(staged, 201);
+    } catch (err) {
+      if (err instanceof StagedAttachmentError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      if (err instanceof AttachmentTooLargeError) {
+        return c.json({ code: 'attachment_too_large', message: err.message }, 413);
+      }
+      throw err;
+    }
+  });
+
+  api.delete('/mail/attachments/:id', async (c) => {
+    if (!deps.stagedAttachments) return notBuiltResponse(c);
+    const tenantId = deps.tenantId ?? 'default-tenant';
+    const id = c.req.param('id');
+    await deps.stagedAttachments.wipe(tenantId, [id]);
+    return c.json({ ok: true, attachment_id: id });
+  });
 
   mountGuardRoutes(api, {
     onActionChanged: () => eventBus.publish('actions.changed', undefined, deps.tenantId),

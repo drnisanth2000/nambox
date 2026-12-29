@@ -26,6 +26,7 @@ import {
   type TaxonomyConfig,
 } from '../../setup/SettingsConfigService.js';
 import type { TaxonomyService } from '../../setup/TaxonomyService.js';
+import type { RollingContextService } from '../../context/rollingContext.js';
 import type { BudgetService } from '../../study/budget.js';
 import { checkLeak } from '../leak/leak.js';
 import {
@@ -95,6 +96,7 @@ export interface LiveAiRouteDeps {
   rules?: RulesEvaluator;
   deidentifier?: Deidentifier;
   readPatientView?: (recordId: string) => Promise<OwnerPatientView>;
+  rollingContext?: Pick<RollingContextService, 'buildForMail'>;
   shadowMode?: boolean;
   tenantId?: string;
   onRecordChanged?: (recordId?: string) => void;
@@ -299,6 +301,25 @@ function buildDeterministicRedraft(
   };
 }
 
+const HISTORICAL_CONTEXT_BLOCK_RE = /<HISTORICAL_CONTEXT_DATA>[\s\S]*?<\/HISTORICAL_CONTEXT_DATA>\s*/gi;
+
+function stripHistoricalContextBlock(prompt: string): string {
+  return prompt.replace(HISTORICAL_CONTEXT_BLOCK_RE, '').trim();
+}
+
+function detectContextLayersInPrompt(prompt: string): string[] {
+  const match = /<HISTORICAL_CONTEXT_DATA>([\s\S]*?)<\/HISTORICAL_CONTEXT_DATA>/i.exec(prompt);
+  if (!match?.[1]) return [];
+  const inner = match[1];
+  const layers: string[] = [];
+  for (const layer of ['A', 'B', 'C', 'D'] as const) {
+    if (inner.includes(`[Layer ${layer} -`)) {
+      layers.push(layer);
+    }
+  }
+  return layers;
+}
+
 async function persistRedactedTransparency(
   records: Pick<NamBoxApi, 'getRecord' | 'editRecord'>,
   record: RecordView,
@@ -309,6 +330,7 @@ async function persistRedactedTransparency(
     provider: string;
     model: string;
     used_external: boolean;
+    context_layers_used?: string[];
   },
 ): Promise<{ id: string; content_hash: string }> {
   const writeOnce = async (target: RecordView) => {
@@ -321,6 +343,7 @@ async function persistRedactedTransparency(
       model: transparency.model,
       used_external: transparency.used_external,
       last_action: transparency.kind,
+      context_layers_used: transparency.context_layers_used ?? [],
     };
     const updated = await records.editRecord(
       target.id,
@@ -851,6 +874,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const recordId = requireStringField(body, 'record_id', 120);
     const instruction = requireStringField(body, 'instruction', 1000);
     const editedPrompt = parseOptionalEditedPrompt(body);
+    const includeRollingContext = body.include_rolling_context !== false;
     const record = await deps.records.getRecord(recordId);
 
     if (isHardBlockedVaultOrHeldRecord(record)) {
@@ -876,24 +900,37 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       const redactedBody = codebook.encode(mail.body);
       const redactedInstruction = codebook.encode(instruction);
 
+      let historicalContextBlock = '';
+      let contextLayersUsed: string[] = [];
+      if (includeRollingContext && deps.rollingContext) {
+        const rolling = await deps.rollingContext.buildForMail({ mailRecord: record, codebook });
+        historicalContextBlock = rolling.contextBlock;
+        contextLayersUsed = [...rolling.layersUsed];
+      }
+
       const defaultPrompt = buildUntrustedEmailPrompt({
         redactedTitle,
         redactedSender,
         redactedBody,
         recipientContextLine: codebook.getRecipientContextLine(),
+        ...(historicalContextBlock ? { historicalContextBlock } : {}),
         extraLines: [`Owner instruction: ${redactedInstruction}`],
       });
 
       let finalRedactedPrompt: string;
       if (editedPrompt !== undefined) {
+        const candidatePrompt = includeRollingContext
+          ? editedPrompt
+          : stripHistoricalContextBlock(editedPrompt);
         try {
-          finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, editedPrompt, mail.sender);
+          finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, candidatePrompt, mail.sender);
         } catch (err) {
           if (err instanceof LeakBlockedError) {
             return c.json({ code: err.code, message: err.message }, 422);
           }
           throw err;
         }
+        contextLayersUsed = includeRollingContext ? detectContextLayersInPrompt(finalRedactedPrompt) : [];
       } else {
         finalRedactedPrompt = defaultPrompt;
       }
@@ -958,6 +995,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         provider: aiRes.provider,
         model: aiRes.model,
         used_external: aiRes.used_external,
+        context_layers_used: contextLayersUsed,
       });
       deps.onRecordChanged?.(record.id);
 
@@ -969,6 +1007,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         redacted_prompt: aiRes.redacted_prompt,
         raw_response: aiRes.raw_response,
         decode_mismatch: decodeMismatch,
+        context_layers_used: contextLayersUsed,
         provider: aiRes.provider,
         model: aiRes.model,
         used_external: aiRes.used_external,
@@ -1295,6 +1334,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     decisionProvider: ResolvedAiProviderCredentials | null;
     forceSingle: boolean;
     editedPrompt?: string | undefined;
+    includeRollingContext?: boolean;
     budgetPausedRef: { paused: boolean };
   }): Promise<
     | { status: 'skipped_phi' }
@@ -1309,6 +1349,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           confidence: number;
           used_external: boolean;
           winning_engine: WinningEngine;
+          context_layers_used: string[];
         };
       }
   > => {
@@ -1413,17 +1454,35 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           }
         : undefined;
 
+      let historicalContextBlock = '';
+      let contextLayersUsed: string[] = [];
+      if (params.includeRollingContext !== false && deps.rollingContext) {
+        const rolling = await deps.rollingContext.buildForMail({ mailRecord: rec, codebook });
+        historicalContextBlock = rolling.contextBlock;
+        contextLayersUsed = [...rolling.layersUsed];
+      }
+
       const defaultPrompt = buildUntrustedEmailPrompt({
         redactedTitle,
         redactedSender,
         redactedBody,
         recipientContextLine: codebook.getRecipientContextLine(),
+        ...(historicalContextBlock ? { historicalContextBlock } : {}),
         ...(taxonomyHint ? { taxonomyHint } : {}),
       });
 
-      const finalRedactedPrompt = params.editedPrompt !== undefined
-        ? verifyEditedPromptOrThrow(codebook, params.editedPrompt, mail.sender)
-        : defaultPrompt;
+      let finalRedactedPrompt: string;
+      if (params.editedPrompt !== undefined) {
+        const candidatePrompt = params.includeRollingContext !== false
+          ? params.editedPrompt
+          : stripHistoricalContextBlock(params.editedPrompt);
+        finalRedactedPrompt = verifyEditedPromptOrThrow(codebook, candidatePrompt, mail.sender);
+        contextLayersUsed = params.includeRollingContext !== false
+          ? detectContextLayersInPrompt(finalRedactedPrompt)
+          : [];
+      } else {
+        finalRedactedPrompt = defaultPrompt;
+      }
 
       const checkBudget = async (prov: ResolvedAiProviderCredentials, engine: 'decision_model' | 'generative'): Promise<boolean> => {
         if (!deps.budgets) return true;
@@ -1665,6 +1724,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
               confidence: finalConfidence,
               winning_engine: winningEngine,
               decode_mismatch: decodeMismatch,
+              context_layers_used: contextLayersUsed,
               redactedPrompt: activeAiRes?.redacted_prompt ?? finalRedactedPrompt,
               rawResponse: activeAiRes?.raw_response ?? JSON.stringify({ mode: winningEngine }),
               provider: activeAiRes?.provider ?? 'Local deterministic fallback',
@@ -1704,6 +1764,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           confidence: finalConfidence,
           used_external: activeAiRes?.used_external ?? false,
           winning_engine: winningEngine,
+          context_layers_used: contextLayersUsed,
         },
       };
     } finally {
@@ -1723,6 +1784,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     const force = body.force === true;
     const isAsync = body.async === true;
     const editedPrompt = parseOptionalEditedPrompt(body);
+    const includeRollingContext = body.include_rolling_context !== false;
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
     const taxonomy = await loadTaxonomy();
@@ -1880,6 +1942,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
                 primaryProvider,
                 decisionProvider,
                 forceSingle: false,
+                includeRollingContext,
                 budgetPausedRef,
               });
               if (out.status === 'scored') {
@@ -1917,6 +1980,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       confidence: number;
       used_external: boolean;
       winning_engine: WinningEngine;
+      context_layers_used: string[];
     }> = [];
     const budgetPausedRef = { paused: false };
 
@@ -1929,6 +1993,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           primaryProvider,
           decisionProvider,
           forceSingle,
+          includeRollingContext,
           ...(editedPrompt !== undefined ? { editedPrompt } : {}),
           budgetPausedRef,
         });

@@ -184,17 +184,26 @@ test.describe('GB5 FilingPicker in Inbox Right Action Panel', () => {
     await folderInput.fill('')
     await expect(applyBtn).toBeEnabled()
 
-    // Permanent folder toggle.
+    // Permanent folder toggle + Apply to filing draft sync check.
     await filingBox.getByLabel(/Permanent folder/i).check()
     await expect(filingBox.getByTestId('filing-fy-badge')).toHaveText('Permanent')
     await expect(filingBox.getByTestId('filing-path-preview')).toContainText('/Permanent/')
+    await applyBtn.click()
+    await expect(pathRow).toContainText('Company/Permanent')
+
+    // Ensure no horizontal page overflow while FilingPicker is expanded across Desktop, Tablet, and Phone.
+    const expandedOverflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }))
+    expect(expandedOverflow.scrollWidth).toBeLessThanOrEqual(expandedOverflow.innerWidth + 1)
 
     // Collapse editor back via inline toggle.
     await editPathBtn.click()
     await expect(editPathBtn).toHaveText('Edit path')
     await expect(filingBox).toBeHidden()
 
-    // Ensure no horizontal page overflow at Desktop (1440x900), Tablet (834x1120), or Phone (390x844).
+    // Ensure no horizontal page overflow while collapsed at Desktop (1440x900), Tablet (834x1120), or Phone (390x844).
     const overflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       innerWidth: window.innerWidth,

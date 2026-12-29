@@ -56,7 +56,6 @@ services:
       # the one-shot role bootstrap + migration step before startup).
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in untracked .env}
       PRESIDIO_URL: ${PRESIDIO_URL:-http://presidio:5001}
-      PRESIDIO_IDLE_TIMEOUT_MS: ${PRESIDIO_IDLE_TIMEOUT_MS:-60000}
       # Oracle Vault secret OCID/name and in-memory keyring read at startup (F2).
       NAMBOX_VAULT_SECRET_ID: ${NAMBOX_VAULT_SECRET_ID:-}
       NAMBOX_SECRET_KEYS: ${NAMBOX_SECRET_KEYS:?fetch NAMBOX_SECRET_KEYS from Oracle Vault at start-up}
@@ -104,16 +103,14 @@ services:
 
   presidio:
     # Python Presidio analyzer + Indian ID detectors (C2); Arm64 build checked in F2.
-    # On-demand only: started by the server's single-instance queue when needed and
-    # stopped after an idle spell, so a burst of mail never launches a second copy.
+    # Always-on (matching deploy/compose.staging.yml) so V2-01 Patient scrubbing stays
+    # available across host reboots and container restarts.
     # Isolated on nambox_presidio so ONLY the NamBox server can reach it (spec §9).
     image: ${PRESIDIO_IMAGE:-nambox-presidio:local}
     build:
       context: ../presidio
       dockerfile: Dockerfile
-    profiles:
-      - on-demand
-    restart: "no"
+    restart: unless-stopped
     environment:
       PRESIDIO_PORT: ${PRESIDIO_PORT:-5001}
     networks:

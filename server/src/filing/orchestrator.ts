@@ -26,6 +26,7 @@ import {
   FilingPathError,
   sanitizeDirectPdfFileName,
 } from './indiaFy.js';
+import type { ServerPdfUnlocker } from './serverPdfUnlock.js';
 
 export type DestinationStatus = 'pending' | 'done' | 'failed';
 export type FilingAuditAction =
@@ -579,6 +580,12 @@ export interface ExecuteFilingDeps {
   fetchPdfBytes?: (proposal: ActionProposal) => Promise<Buffer>;
   /** Required for password-protected `target: 'both'` after Mac unlock (never reuses encrypted Gmail bytes). */
   fetchUnlockedPdfBytes?: (proposal: ActionProposal) => Promise<Buffer>;
+  /** W2-D4 opt-in flag (defaults to false — Mac-only qpdf remains default). */
+  allowServerPdfUnlock?: boolean | (() => Promise<boolean>);
+  /** W2-D4 optional in-memory PyMuPDF unlock client (only used when allowServerPdfUnlock === true). */
+  serverPdfUnlocker?: ServerPdfUnlocker;
+  /** W2-D4 optional sealed password resolver (only invoked when allowServerPdfUnlock === true). */
+  resolvePdfPassword?: (proposal: ActionProposal) => Promise<string | null>;
   enqueueMacFiling?: (proposal: ActionProposal) => Promise<MacEnqueueOutcome>;
   now?: () => Date;
 }
@@ -725,15 +732,24 @@ async function runExecuteApprovedFiling(
       if (!deps.gdrive) {
         throw new Error('Google Drive filing requires a configured gdrive client.');
       }
-      if (isPasswordProtected && target === 'gdrive') {
+      const serverUnlockAllowed = typeof deps.allowServerPdfUnlock === 'function'
+        ? await deps.allowServerPdfUnlock()
+        : deps.allowServerPdfUnlock === true;
+      const useServerInMemoryUnlock = Boolean(
+        isPasswordProtected
+        && target === 'gdrive'
+        && serverUnlockAllowed
+        && deps.serverPdfUnlocker,
+      );
+      if (isPasswordProtected && target === 'gdrive' && !useServerInMemoryUnlock) {
         throw new Error('Password-protected PDFs must be unlocked on your Mac helper first (no server-side qpdf).');
       }
-      const byteFetcher = isPasswordProtected
+      const byteFetcher = isPasswordProtected && !useServerInMemoryUnlock
         ? deps.fetchUnlockedPdfBytes
         : deps.fetchPdfBytes;
       if (!byteFetcher) {
         throw new Error(
-          isPasswordProtected
+          isPasswordProtected && !useServerInMemoryUnlock
             ? 'Password-protected target="both" filing requires explicit fetchUnlockedPdfBytes after Mac unlock.'
             : 'Google Drive filing requires fetchPdfBytes.',
         );
@@ -743,7 +759,31 @@ async function runExecuteApprovedFiling(
       let gdriveUploaded = false;
       let abortedByKillSwitch = false;
       try {
-        bytes = await byteFetcher(proposal);
+        if (useServerInMemoryUnlock) {
+          let encryptedBytes: Buffer | null = null;
+          try {
+            encryptedBytes = await byteFetcher(proposal);
+            if (expectedHash && hashPdfBytes(encryptedBytes) !== expectedHash) {
+              throw new Error('Attachment SHA-256 hash mismatch before server-side PDF unlock.');
+            }
+            const password = deps.resolvePdfPassword
+              ? await deps.resolvePdfPassword(proposal)
+              : null;
+            const unlocked = await deps.serverPdfUnlocker!.unlockInMemory({
+              encryptedBytes,
+              password,
+              returnUnlockedPdf: true,
+            });
+            if (!unlocked.unlockedPdfBytes || unlocked.unlockedPdfBytes.length === 0) {
+              throw new Error('Server-side PDF unlock did not produce unlocked PDF bytes.');
+            }
+            bytes = unlocked.unlockedPdfBytes;
+          } finally {
+            if (encryptedBytes) wipeBuffer(encryptedBytes);
+          }
+        } else {
+          bytes = await byteFetcher(proposal);
+        }
         // Recheck kill switch AFTER awaiting byte fetch, immediately before creating Drive folders / uploading.
         if ((await deps.store.getKillSwitch()).on) {
           abortedByKillSwitch = true;

@@ -28,3 +28,4 @@ export {
   type TemplateStatus,
 } from './templateParser.js';
 export { mountParserTemplateRoutes, type ParserTemplateRouteDeps } from './routes.js';
+export * from './imprint/index.js';

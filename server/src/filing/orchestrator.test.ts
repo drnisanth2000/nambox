@@ -2,10 +2,12 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { SettingsConfigService } from '../setup/SettingsConfigService.js';
+import type { ServerPdfUnlocker } from './serverPdfUnlock.js';
 import type { ActionProposal, ActionType, KillSwitchState } from '../../../web/src/api/contract.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { createGmailAttachmentFetcher } from '../pdf/propose.js';
-import { FakeGDriveClient } from './gdrive.js';
+import { FakeGDriveClient, hashPdfBytes } from './gdrive.js';
 import {
   executeApprovedFiling,
   proposeUnifiedFiling,
@@ -686,5 +688,109 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     expect(extracted.equals(samplePdf)).toBe(true);
     expect(rawMail.every((b) => b === 0)).toBe(true);
     extracted.fill(0);
+  });
+
+  it('W2-D4: preserves Mac-only qpdf default when allowServerPdfUnlock is false and unlocks in RAM when opted in', async () => {
+    const { store, proposals } = makeMemoryFilingStore();
+    const gdrive = new FakeGDriveClient();
+    const encryptedPdf = Buffer.from('%PDF-1.4\n%SYNTHETIC-ENCRYPTED\n%%EOF', 'utf8');
+    const encryptedHash = hashPdfBytes(encryptedPdf);
+    const unlockedPdf = Buffer.from('%PDF-1.4\n%SYNTHETIC-UNLOCKED\n%%EOF', 'utf8');
+
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-pw-optin',
+      attachmentName: 'statement.pdf',
+      attachmentHash: encryptedHash,
+      target: 'gdrive',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-05-14',
+      passwordProtected: true,
+      idempotencyKey: 'w2-d4-pw-1',
+    });
+    proposals.set(proposed.id, { ...proposed, state: 'approved' });
+
+    const unlockSpy = vi.fn(async () => ({
+      pagesText: ['Bank: Synthetic Metro Bank'],
+      unlockedPdfBytes: Buffer.from(unlockedPdf),
+    }));
+    const unlocker: ServerPdfUnlocker = { unlockInMemory: unlockSpy };
+
+    // 1. Default (allowServerPdfUnlock omitted / false) MUST preserve Mac-only rejection
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchPdfBytes: async () => Buffer.from(encryptedPdf),
+          serverPdfUnlocker: unlocker,
+        },
+        proposed.id,
+      ),
+    ).rejects.toThrow(/Mac helper first/i);
+    expect(unlockSpy).not.toHaveBeenCalled();
+
+    // 2. Opt-in (allowServerPdfUnlock: true) unlocks in RAM, wipes encrypted buffer, uploads unlocked PDF
+    let fetchedEncryptedRef: Buffer | null = null;
+    let returnedUnlockedRef: Buffer | null = null;
+    const optInUnlocker: ServerPdfUnlocker = {
+      async unlockInMemory(req) {
+        expect(req.password).toBe('synth-pw-42');
+        returnedUnlockedRef = Buffer.from(unlockedPdf);
+        return {
+          pagesText: ['Bank: Synthetic Metro Bank'],
+          unlockedPdfBytes: returnedUnlockedRef,
+        };
+      },
+    };
+
+    const outcome = await executeApprovedFiling(
+      {
+        store,
+        gdrive,
+        allowServerPdfUnlock: true,
+        serverPdfUnlocker: optInUnlocker,
+        resolvePdfPassword: async () => 'synth-pw-42',
+        fetchPdfBytes: async () => {
+          fetchedEncryptedRef = Buffer.from(encryptedPdf);
+          return fetchedEncryptedRef;
+        },
+      },
+      proposed.id,
+    );
+
+    expect(outcome.proposal.outcome).toBe('committed');
+    expect(outcome.receipt.destinations.gdrive).toBe('done');
+    expect(gdrive.uploadCalls).toBe(1);
+    expect(fetchedEncryptedRef!.every((b) => b === 0)).toBe(true);
+    expect(returnedUnlockedRef!.every((b) => b === 0)).toBe(true);
+  });
+
+  it('W2-D4: SettingsConfigService defaults allow_server_pdf_unlock to false and gates sealed password retrieval', async () => {
+    const map = new Map<string, string>();
+    const settings = new SettingsConfigService({
+      tenantId: '00000000-0000-0000-0000-000000000001',
+      secrets: {
+        async get(_t, name) { return map.get(name) ?? null; },
+        async put(_t, name, value) { map.set(name, value); },
+        async remove(_t, name) { return map.delete(name); },
+      },
+    });
+
+    expect(await settings.getPdfUnlockSettings()).toEqual({ allow_server_pdf_unlock: false });
+    await settings.saveSealedPdfPassword('hdfc_stmt', 'synth-pw-42');
+
+    // Fails closed with 403 while opt-in is false
+    await expect(settings.getSealedPdfPassword('hdfc_stmt')).rejects.toMatchObject({
+      status: 403,
+      code: 'server_pdf_unlock_disabled',
+    });
+
+    // Succeeds once explicitly opted in
+    expect(await settings.savePdfUnlockSettings({ allow_server_pdf_unlock: true })).toEqual({
+      allow_server_pdf_unlock: true,
+    });
+    expect(await settings.getSealedPdfPassword('hdfc_stmt')).toBe('synth-pw-42');
+    expect(await settings.removeSealedPdfPassword('hdfc_stmt')).toBe(true);
   });
 });

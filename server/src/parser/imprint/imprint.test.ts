@@ -1,0 +1,300 @@
+import { Hono } from 'hono';
+import { describe, expect, it, vi } from 'vitest';
+import type { ParsedInvoice } from '../../accounting/types.js';
+import { PhiLocalOnlyError } from '../../ai/live/liveIntelligence.js';
+import { createApiRouter } from '../../web/routes.js';
+import {
+  ImprintLeakBlockedError,
+  ImprintLinkerError,
+  ImprintRecipeService,
+  ImprintRegexUnsafeError,
+  assertSafeImprintRegex,
+  createMemoryImprintRecipeStore,
+  mountImprintAndAccountingRoutes,
+  parseInrToPaise,
+  runImprintRecipe,
+  verifyImprintArithmeticAndAgreement,
+  type ImprintPdfRecipe,
+} from './index.js';
+
+const SYNTHETIC_PDF_PAGES = [
+  [
+    'TAX INVOICE',
+    'Northwind Supplies Pvt Ltd',
+    'Vendor GSTIN: 29AAACN0001A1Z5',
+    'Buyer GSTIN: 29AABCB0002B1Z9',
+    'Invoice No: INV-2026-0042',
+    'Invoice Date: 14-05-2026',
+    '--- LINE ITEMS ---',
+    'ITEM | Modular Rack Unit | 2 | 5000.00 | 0.00 | 10000.00',
+    'ITEM | Patch Cable Pack | 5 | 200.00 | 20.00 | 900.00',
+    '--- TOTALS ---',
+    'Subtotal: ₹10,900.00',
+    'CGST: ₹981.00',
+    'SGST: ₹981.00',
+    'Total Tax: ₹1,962.00',
+    'Grand Total: ₹12,862.00',
+  ].join('\n'),
+];
+
+const SYNTHETIC_REDACTED_PAGES = [
+  [
+    'TAX INVOICE',
+    'Northwind Supplies Pvt Ltd',
+    'Vendor GSTIN: [GSTIN_1]',
+    'Buyer GSTIN: [GSTIN_2]',
+    'Invoice No: [INV_1]',
+    'Invoice Date: [DATE_1]',
+    '--- LINE ITEMS ---',
+    'ITEM | Modular Rack Unit | 2 | [AMT_1] | [AMT_2] | [AMT_3]',
+    'ITEM | Patch Cable Pack | 5 | [AMT_4] | [AMT_5] | [AMT_6]',
+    '--- TOTALS ---',
+    'Subtotal: [AMT_7]',
+    'CGST: [AMT_8]',
+    'SGST: [AMT_9]',
+    'Total Tax: [AMT_10]',
+    'Grand Total: [AMT_11]',
+  ].join('\n'),
+];
+
+const SYNTHETIC_RECIPE: ImprintPdfRecipe = {
+  schema_version: 1,
+  recipe_name: 'Northwind Supplies Tax Invoice',
+  currency: 'INR',
+  vendor_fingerprint: {
+    vendor_name: 'Northwind Supplies Pvt Ltd',
+    must_contain: ['TAX INVOICE', 'Northwind Supplies Pvt Ltd'],
+  },
+  field_extractors: {
+    invoice_number: { mode: 'prefix', pattern: 'Invoice No:' },
+    invoice_date: { mode: 'prefix', pattern: 'Invoice Date:' },
+    buyer_gstin: { mode: 'prefix', pattern: 'Buyer GSTIN:' },
+    vendor_gstin: { mode: 'prefix', pattern: 'Vendor GSTIN:' },
+    subtotal: { mode: 'prefix', pattern: 'Subtotal:' },
+    cgst: { mode: 'prefix', pattern: 'CGST:' },
+    sgst: { mode: 'prefix', pattern: 'SGST:' },
+    total_tax: { mode: 'prefix', pattern: 'Total Tax:' },
+    grand_total: { mode: 'prefix', pattern: 'Grand Total:' },
+  },
+  line_items_rule: {
+    start_anchor: '--- LINE ITEMS ---',
+    end_anchor: '--- TOTALS ---',
+    row_regex: '^ITEM\\s*\\|\\s*([^|]+?)\\s*\\|\\s*(\\d+)\\s*\\|\\s*([0-9,.]+)\\s*\\|\\s*([0-9,.]+)\\s*\\|\\s*([0-9,.]+)$',
+    columns: {
+      description: 1,
+      quantity: 2,
+      unit_price: 3,
+      discount: 4,
+      line_net: 5,
+    },
+  },
+};
+
+const SYNTHETIC_LLM_TRANSCRIPTION: ParsedInvoice = {
+  vendor_name: 'Northwind Supplies Pvt Ltd',
+  vendor_gstin: '29AAACN0001A1Z5',
+  buyer_gstin: '29AABCB0002B1Z9',
+  invoice_number: 'INV-2026-0042',
+  invoice_date: '2026-05-14',
+  currency: 'INR',
+  line_items: [
+    {
+      description: 'Modular Rack Unit',
+      quantity: 2,
+      unit_price_paise: 500_000,
+      discount_paise: 0,
+      line_net_paise: 1_000_000,
+    },
+    {
+      description: 'Patch Cable Pack',
+      quantity: 5,
+      unit_price_paise: 20_000,
+      discount_paise: 2_000,
+      line_net_paise: 90_000,
+    },
+  ],
+  subtotal_paise: 1_090_000,
+  cgst_paise: 98_100,
+  sgst_paise: 98_100,
+  total_tax_paise: 196_200,
+  grand_total_paise: 1_286_200,
+};
+
+describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
+  it('blocks ReDoS nested quantifiers, backreferences, and lookbehinds', () => {
+    expect(() => assertSafeImprintRegex('(a+)+$')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('([a-z]+)*')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('(foo)\\1')).toThrow(ImprintRegexUnsafeError);
+    expect(() => assertSafeImprintRegex('(?<=foo)bar')).toThrow(ImprintRegexUnsafeError);
+    expect(assertSafeImprintRegex('^INV-[0-9]{4}$')).toBeInstanceOf(RegExp);
+  });
+
+  it('converts INR strings to exact integer paise with zero floating-point drift', () => {
+    expect(parseInrToPaise('₹19.99')).toBe(1999);
+    expect(parseInrToPaise('INR 1,25,000.5')).toBe(12_500_050);
+    expect(parseInrToPaise('Rs. 10,900.00')).toBe(1_090_000);
+    expect(parseInrToPaise('not-a-number')).toBeNull();
+  });
+
+  it('runs pure-TS recipe and passes fail-closed Arithmetic Linker with 0-paise tolerance', () => {
+    const run = runImprintRecipe(SYNTHETIC_RECIPE, SYNTHETIC_PDF_PAGES);
+    expect(run.matched).toBe(true);
+    expect(run.invoice).not.toBeNull();
+    expect(run.invoice?.grand_total_paise).toBe(1_286_200);
+    expect(run.invoice?.line_items).toHaveLength(2);
+
+    const linked = verifyImprintArithmeticAndAgreement(SYNTHETIC_LLM_TRANSCRIPTION, run.invoice!);
+    expect(linked.ok).toBe(true);
+
+    // 1-paise drift MUST fail closed
+    const drift1Paise = verifyImprintArithmeticAndAgreement(
+      SYNTHETIC_LLM_TRANSCRIPTION,
+      { ...run.invoice!, grand_total_paise: 1_286_201 },
+    );
+    expect(drift1Paise.ok).toBe(false);
+    expect(drift1Paise.failures).toContain('recipe:grand_total_arithmetic_mismatch');
+
+    // buyer_gstin mismatch MUST fail closed
+    const gstinMismatch = verifyImprintArithmeticAndAgreement(
+      { ...SYNTHETIC_LLM_TRANSCRIPTION, buyer_gstin: '27ZZZZZ9999Z1Z1' },
+      run.invoice!,
+    );
+    expect(gstinMismatch.ok).toBe(false);
+    expect(gstinMismatch.failures).toContain('buyer_gstin_mismatch');
+  });
+
+  it('compiles once via Codebook-redacted LLM, parses future PDFs in pure TS, and demotes at 2 overrides', async () => {
+    const compileSpy = vi.fn(async () => ({
+      recipe: SYNTHETIC_RECIPE,
+      transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+    }));
+    const service = new ImprintRecipeService({
+      store: createMemoryImprintRecipeStore(),
+      compiler: { compile: compileSpy },
+    });
+
+    const compiled = await service.compileFromPdf({
+      pdf_pages_text: SYNTHETIC_PDF_PAGES,
+      redacted_pages_text: SYNTHETIC_REDACTED_PAGES,
+      vendor_hint: 'Northwind Supplies',
+    });
+    expect(compileSpy).toHaveBeenCalledTimes(1);
+    expect(compiled.recipe.status).toBe('active');
+    expect(compiled.recipe.subtype).toBe('imprint_pdf_recipe');
+
+    // Future invoice runs in pure TS with zero LLM calls
+    const nextPdf = [
+      SYNTHETIC_PDF_PAGES[0]!
+        .replace('INV-2026-0042', 'INV-2026-0099')
+        .replace('14-05-2026', '21-05-2026'),
+    ];
+    const parsed = await service.parsePdf(nextPdf);
+    expect(parsed.matched).toBe(true);
+    expect(parsed.invoice?.invoice_number).toBe('INV-2026-0099');
+    expect(parsed.invoice?.invoice_date).toBe('2026-05-21');
+    expect(compileSpy).toHaveBeenCalledTimes(1);
+
+    // Self-healing drift demotion at DRIFT_CONSECUTIVE_TRIGGER = 2
+    const ov1 = await service.recordOverride(compiled.recipe.id, { reason: 'layout_shift_1' });
+    expect(ov1.demoted).toBe(false);
+    expect(ov1.recipe.status).toBe('active');
+
+    const ov2 = await service.recordOverride(compiled.recipe.id, { reason: 'layout_shift_2' });
+    expect(ov2.demoted).toBe(true);
+    expect(ov2.recipe.status).toBe('demoted');
+
+    // Demoted recipe is no longer matched by parsePdf
+    const afterDemote = await service.parsePdf(nextPdf);
+    expect(afterDemote.matched).toBe(false);
+  });
+
+  it('hard-blocks Patient/Classified/Vault PDFs (403) and strict C3 PII leaks before LLM & persistence', async () => {
+    const compileSpy = vi.fn(async () => ({
+      recipe: SYNTHETIC_RECIPE,
+      transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+    }));
+    const service = new ImprintRecipeService({
+      store: createMemoryImprintRecipeStore(),
+      compiler: { compile: compileSpy },
+    });
+
+    await expect(
+      service.compileFromPdf({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        redacted_pages_text: SYNTHETIC_REDACTED_PAGES,
+        is_patient_or_classified: true,
+      }),
+    ).rejects.toBeInstanceOf(PhiLocalOnlyError);
+    expect(compileSpy).not.toHaveBeenCalled();
+
+    // Unredacted email in redacted_pages_text MUST fail C3 strict leak check before LLM call
+    await expect(
+      service.compileFromPdf({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        redacted_pages_text: ['Contact: billing@example.test for invoice'],
+      }),
+    ).rejects.toBeInstanceOf(ImprintLeakBlockedError);
+    expect(compileSpy).not.toHaveBeenCalled();
+
+    // Linker mismatch MUST fail closed and never save
+    await expect(
+      service.compileFromPdf({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: SYNTHETIC_RECIPE,
+        llm_transcription: {
+          ...SYNTHETIC_LLM_TRANSCRIPTION,
+          invoice_number: 'INV-WRONG',
+        },
+      }),
+    ).rejects.toBeInstanceOf(ImprintLinkerError);
+    expect(await service.listRecipes()).toHaveLength(0);
+
+    // Recipe embedding a PII email MUST fail C3 strict leak check before persistence
+    await expect(
+      service.compileFromPdf({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: {
+          ...SYNTHETIC_RECIPE,
+          recipe_name: 'Invoice for billing@example.test',
+        },
+        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+      }),
+    ).rejects.toBeInstanceOf(ImprintLeakBlockedError);
+    expect(await service.listRecipes()).toHaveLength(0);
+  });
+
+  it('serves auth-gated Imprint & Accounting HTTP routes and rejects unauthenticated requests with 401', async () => {
+    const imprint = new ImprintRecipeService({ store: createMemoryImprintRecipeStore() });
+    const app = new Hono();
+    mountImprintAndAccountingRoutes(app, { imprint });
+
+    const connRes = await app.request('/accounting/connectors');
+    expect(connRes.status).toBe(200);
+    const connBody = (await connRes.json()) as { connectors: Array<{ provider: string }> };
+    expect(connBody.connectors.map((c) => c.provider)).toEqual(['zoho_books', 'odoo', 'tally_prime']);
+
+    const compileRes = await app.request('/finance/imprint/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: SYNTHETIC_RECIPE,
+        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+      }),
+    });
+    expect(compileRes.status).toBe(200);
+
+    // Auth gate check via full createApiRouter with auth enabled
+    const authedApi = createApiRouter({
+      auth: {
+        verifySession: async () => null,
+        hasExpiredSession: async () => false,
+      } as never,
+      imprintAndAccounting: { imprint },
+    });
+    const unauth1 = await authedApi.request('/api/v1/finance/imprint/recipes');
+    expect(unauth1.status).toBe(401);
+    const unauth2 = await authedApi.request('/api/v1/accounting/connectors');
+    expect(unauth2.status).toBe(401);
+  });
+});

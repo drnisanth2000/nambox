@@ -14,6 +14,13 @@ export const AI_PROVIDER_API_KEY_SECRET_KEY = 'ai_provider_api_key';
 export const AI_PROVIDERS_LIST_SECRET_KEY = 'ai_providers_list';
 export const OPENROUTER_API_KEY_SECRET_KEY = 'openrouter_api_key';
 export const TAXONOMY_CONFIG_SECRET_KEY = 'taxonomy_config';
+export const PDF_UNLOCK_SETTINGS_SECRET_KEY = 'pdf_unlock_settings';
+export const PDF_UNLOCK_PASSWORD_KEY_PREFIX = 'pdf_unlock_pw_';
+
+export interface PdfUnlockSettingsPublic {
+  /** W2-D4 opt-in flag (default `false` — Mac-only qpdf remains default). */
+  allow_server_pdf_unlock: boolean;
+}
 
 export const OPENROUTER_DEFAULT_BASE_URL = 'https://openrouter.ai/api/v1';
 export const MAX_AI_PROVIDERS = 5;
@@ -1137,6 +1144,91 @@ export class SettingsConfigService {
       ...target,
       api_key: apiKey,
     };
+  }
+
+  private sealedPdfPasswordKeyName(keyId: string): string {
+    const clean = typeof keyId === 'string' ? keyId.trim().toLowerCase() : '';
+    if (!/^[a-z0-9_]{1,48}$/.test(clean)) {
+      throw new ApiError(
+        422,
+        'invalid_params',
+        'PDF password key id must match ^[a-z0-9_]{1,48}$',
+      );
+    }
+    return `${PDF_UNLOCK_PASSWORD_KEY_PREFIX}${clean}`;
+  }
+
+  /** W2-D4: Returns tenant opt-in flag for server-side in-memory PDF unlock (default `false`). */
+  async getPdfUnlockSettings(): Promise<PdfUnlockSettingsPublic> {
+    const raw = await this.secrets.get(this.tenantId, PDF_UNLOCK_SETTINGS_SECRET_KEY);
+    if (!raw) return { allow_server_pdf_unlock: false };
+    try {
+      const parsed = JSON.parse(raw) as { allow_server_pdf_unlock?: unknown };
+      return { allow_server_pdf_unlock: parsed.allow_server_pdf_unlock === true };
+    } catch {
+      return { allow_server_pdf_unlock: false };
+    }
+  }
+
+  /** W2-D4: Persists tenant opt-in flag for server-side in-memory PDF unlock. */
+  async savePdfUnlockSettings(raw: unknown): Promise<PdfUnlockSettingsPublic> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ApiError(422, 'invalid_params', 'PDF unlock settings must be a JSON object');
+    }
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.allow_server_pdf_unlock !== 'boolean') {
+      throw new ApiError(422, 'invalid_params', 'allow_server_pdf_unlock must be a boolean');
+    }
+    const next: PdfUnlockSettingsPublic = {
+      allow_server_pdf_unlock: obj.allow_server_pdf_unlock,
+    };
+    await this.secrets.put(
+      this.tenantId,
+      PDF_UNLOCK_SETTINGS_SECRET_KEY,
+      JSON.stringify(next),
+      this.ownerActor,
+    );
+    return next;
+  }
+
+  /** W2-D4: Seals a PDF unlock password in tenant SecretStore (Oracle Vault key). */
+  async saveSealedPdfPassword(keyId: string, password: string): Promise<void> {
+    const secretName = this.sealedPdfPasswordKeyName(keyId);
+    if (typeof password !== 'string' || password.length === 0 || password.length > 256) {
+      throw new ApiError(422, 'invalid_params', 'PDF password must be 1-256 characters');
+    }
+    await this.secrets.put(this.tenantId, secretName, password, this.ownerActor);
+  }
+
+  /** W2-D4: Removes a sealed PDF unlock password from tenant SecretStore. */
+  async removeSealedPdfPassword(keyId: string): Promise<boolean> {
+    const secretName = this.sealedPdfPasswordKeyName(keyId);
+    return this.secrets.remove(this.tenantId, secretName, this.ownerActor);
+  }
+
+  /**
+   * W2-D4: Retrieves a sealed PDF password ONLY when tenant opt-in `allow_server_pdf_unlock` is true.
+   * Fails closed with 403 when disabled so Mac-only `qpdf` remains the strict default.
+   */
+  async getSealedPdfPassword(keyId: string): Promise<string | null> {
+    const settings = await this.getPdfUnlockSettings();
+    if (!settings.allow_server_pdf_unlock) {
+      throw new PdfUnlockDisabledError();
+    }
+    const secretName = this.sealedPdfPasswordKeyName(keyId);
+    return this.secrets.get(this.tenantId, secretName);
+  }
+}
+
+export class PdfUnlockDisabledError extends Error {
+  readonly status = 403 as const;
+  readonly code = 'server_pdf_unlock_disabled' as const;
+
+  constructor(
+    message = 'Server-side in-memory PDF unlock is disabled (opt-in allow_server_pdf_unlock is false)',
+  ) {
+    super(message);
+    this.name = 'PdfUnlockDisabledError';
   }
 }
 

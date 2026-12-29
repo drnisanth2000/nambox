@@ -48,6 +48,10 @@ import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntell
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
 import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
 import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
+import {
+  mountImprintAndAccountingRoutes,
+  type ImprintAndAccountingRouteDeps,
+} from '../parser/imprint/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import {
   StagedAttachmentError,
@@ -257,6 +261,8 @@ export interface ApiRouterDeps {
   stories?: StoryService;
   /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
   templateParser?: TemplateParserService;
+  /** Optional W2-D2/W2-D5 Imprint PDF recipe engine & Accounting Connector routes. */
+  imprintAndAccounting?: ImprintAndAccountingRouteDeps;
   /** Optional R3-18 Encrypted staged attachment store for outgoing replies/sends/drafts. */
   stagedAttachments?: StagedAttachmentStore;
   /** Optional on-demand attachment fetcher for POST /api/v1/mail/attachments/stage-from-mail. */
@@ -1697,6 +1703,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.zoho,
+  });
+
+  mountImprintAndAccountingRoutes(api, {
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    ...deps.imprintAndAccounting,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

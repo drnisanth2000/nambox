@@ -43,41 +43,44 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
   let inCharClass = false;
   let i = 0;
 
-  const quantifierLengthAt = (idx: number): number => {
-    if (idx >= pattern.length) return 0;
+  const quantifierInfoAt = (idx: number): { len: number; variable: boolean; repeating: boolean } => {
+    if (idx >= pattern.length) return { len: 0, variable: false, repeating: false };
     const ch = pattern[idx];
-    if (ch === '+' || ch === '*' || ch === '?') {
-      // Consume optional lazy modifier `?` immediately following `+`, `*`, `?`
-      return pattern[idx + 1] === '?' ? 2 : 1;
+    if (ch === '+' || ch === '*') {
+      const len = pattern[idx + 1] === '?' ? 2 : 1;
+      return { len, variable: true, repeating: true };
+    }
+    if (ch === '?') {
+      const len = pattern[idx + 1] === '?' ? 2 : 1;
+      return { len, variable: true, repeating: false };
     }
     if (ch === '{') {
-      const m = /^\{\d+(?:,\d*)?\}\??/.exec(pattern.slice(idx));
-      return m ? m[0].length : 0;
+      const m = /^\{(\d+)(?:,(\d*))?\}\??/.exec(pattern.slice(idx));
+      if (!m) return { len: 0, variable: false, repeating: false };
+      const min = Number(m[1]);
+      const hasComma = m[0].includes(',');
+      const max = m[2] !== undefined && m[2] !== '' ? Number(m[2]) : undefined;
+      const isFixed = !hasComma || (max !== undefined && max === min);
+      return { len: m[0].length, variable: !isFixed, repeating: true };
     }
-    return 0;
-  };
-
-  const isRepeatingQuantifierAt = (idx: number): boolean => {
-    if (idx >= pattern.length) return false;
-    const ch = pattern[idx];
-    if (ch === '+' || ch === '*') return true;
-    if (ch === '{') {
-      return /^\{\d+(?:,\d*)?\}/.test(pattern.slice(idx));
-    }
-    return false;
+    return { len: 0, variable: false, repeating: false };
   };
 
   while (i < pattern.length) {
     const ch = pattern[i]!;
     if (ch === '\\') {
       const nextIdx = i + 2;
-      const qLen = quantifierLengthAt(nextIdx);
+      const q = quantifierInfoAt(nextIdx);
       const top = stack[stack.length - 1]!;
-      if (qLen > 0) {
-        if (top.prevAtomQuantified) return true;
-        top.hasQuantifier = true;
-        top.prevAtomQuantified = true;
-        i = nextIdx + qLen;
+      if (q.len > 0) {
+        if (q.variable) {
+          if (top.prevAtomQuantified) return true;
+          top.hasQuantifier = true;
+          top.prevAtomQuantified = true;
+        } else {
+          top.prevAtomQuantified = false;
+        }
+        i = nextIdx + q.len;
       } else {
         top.prevAtomQuantified = false;
         i = nextIdx;
@@ -87,13 +90,17 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
     if (inCharClass) {
       if (ch === ']') {
         inCharClass = false;
-        const qLen = quantifierLengthAt(i + 1);
+        const q = quantifierInfoAt(i + 1);
         const top = stack[stack.length - 1]!;
-        if (qLen > 0) {
-          if (top.prevAtomQuantified) return true;
-          top.hasQuantifier = true;
-          top.prevAtomQuantified = true;
-          i = i + 1 + qLen;
+        if (q.len > 0) {
+          if (q.variable) {
+            if (top.prevAtomQuantified) return true;
+            top.hasQuantifier = true;
+            top.prevAtomQuantified = true;
+          } else {
+            top.prevAtomQuantified = false;
+          }
+          i = i + 1 + q.len;
           continue;
         }
         top.prevAtomQuantified = false;
@@ -125,13 +132,12 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
         continue;
       }
       const popped = stack.pop()!;
-      const repeating = isRepeatingQuantifierAt(i + 1);
-      const qLen = quantifierLengthAt(i + 1);
-      if (repeating && (popped.hasQuantifier || popped.hasAlternation)) {
+      const q = quantifierInfoAt(i + 1);
+      if (q.repeating && (popped.hasQuantifier || popped.hasAlternation)) {
         return true;
       }
       const parent = stack[stack.length - 1]!;
-      if (qLen > 0) {
+      if (q.len > 0 && q.variable) {
         if (parent.prevAtomQuantified) return true;
         parent.hasQuantifier = true;
         parent.prevAtomQuantified = true;
@@ -144,7 +150,7 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
       if (popped.hasAlternation) {
         parent.hasAlternation = true;
       }
-      i = i + 1 + qLen;
+      i = i + 1 + q.len;
       continue;
     }
     if (ch === '|') {
@@ -160,13 +166,17 @@ function hasNestedQuantifierOrQuantifiedAlternation(pattern: string): boolean {
       i += 1;
       continue;
     }
-    const qLen = quantifierLengthAt(i + 1);
+    const q = quantifierInfoAt(i + 1);
     const top = stack[stack.length - 1]!;
-    if (qLen > 0) {
-      if (top.prevAtomQuantified) return true;
-      top.hasQuantifier = true;
-      top.prevAtomQuantified = true;
-      i = i + 1 + qLen;
+    if (q.len > 0) {
+      if (q.variable) {
+        if (top.prevAtomQuantified) return true;
+        top.hasQuantifier = true;
+        top.prevAtomQuantified = true;
+      } else {
+        top.prevAtomQuantified = false;
+      }
+      i = i + 1 + q.len;
     } else {
       top.prevAtomQuantified = false;
       i += 1;

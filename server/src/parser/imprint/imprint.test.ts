@@ -137,6 +137,8 @@ describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
     expect(() => assertSafeImprintRegex('(foo)\\1')).toThrow(ImprintRegexUnsafeError);
     expect(() => assertSafeImprintRegex('(?<=foo)bar')).toThrow(ImprintRegexUnsafeError);
     expect(assertSafeImprintRegex('^INV-[0-9]{4}$')).toBeInstanceOf(RegExp);
+    expect(assertSafeImprintRegex('^([A-Z]{2}[0-9]{4})$')).toBeInstanceOf(RegExp);
+    expect(assertSafeImprintRegex('^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$')).toBeInstanceOf(RegExp);
   });
 
   it('rejects impossible calendar dates in normalizeInvoiceDate', () => {
@@ -453,33 +455,46 @@ describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
       }),
     ).rejects.toBeInstanceOf(PhiLocalOnlyError);
 
-    // 6. Escaped regex literal `billing@example\.test` MUST fail strict C3 leak check
-    await expect(
-      service.compileFromPdf({
-        pdf_pages_text: SYNTHETIC_PDF_PAGES,
-        candidate_recipe: {
-          ...SYNTHETIC_RECIPE,
-          field_extractors: {
-            ...SYNTHETIC_RECIPE.field_extractors,
-            po_number: { mode: 'regex', pattern: '(billing@example\\.test)' },
+    // 6. Encoded regex literals (`\.`, `[.]`, `\x2e`) MUST fail strict C3 leak check
+    for (const encodedEmail of [
+      '(billing@example\\.test)',
+      '(billing@example[.]test)',
+      '(billing@example\\x2etest)',
+    ]) {
+      await expect(
+        service.compileFromPdf({
+          pdf_pages_text: SYNTHETIC_PDF_PAGES,
+          candidate_recipe: {
+            ...SYNTHETIC_RECIPE,
+            field_extractors: {
+              ...SYNTHETIC_RECIPE.field_extractors,
+              po_number: { mode: 'regex', pattern: encodedEmail },
+            },
           },
-        },
-        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
-      }),
-    ).rejects.toBeInstanceOf(ImprintLeakBlockedError);
+          llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+        }),
+      ).rejects.toBeInstanceOf(ImprintLeakBlockedError);
+    }
 
-    // 7. Route derives PHI from stored record_id server-side even when caller omits sensitivity
+    // 7. Route derives PHI from stored record_id server-side AND never downgrades caller sensitivity='vault'
     const app = new Hono();
     mountImprintAndAccountingRoutes(app, {
       imprint: service,
       records: {
-        getRecord: async () =>
-          ({
-            id: '01950000-0000-7000-8000-000000000777',
-            kind: 'mail',
-            sensitivity: 'phi',
-            current: { fields: { sensitivity: 'phi', patient_classified: true } },
-          }) as never,
+        getRecord: async (id: string) =>
+          (id.endsWith('777')
+            ? {
+                id,
+                kind: 'mail',
+                sensitivity: 'phi',
+                current: { fields: { sensitivity: 'phi', patient_classified: true } },
+              }
+            : {
+                id,
+                kind: 'mail',
+                sensitivity: 'sensitive',
+                current: { fields: { sensitivity: 'sensitive' } },
+              }) as never,
       },
     });
     const phiRecRes = await app.request('/finance/imprint/compile', {
@@ -493,5 +508,18 @@ describe('Imprint PDF JSON Recipe Engine (W2-D5)', () => {
       }),
     });
     expect(phiRecRes.status).toBe(403);
+
+    const vaultNotDowngradedRes = await app.request('/finance/imprint/compile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        record_id: '01950000-0000-7000-8000-000000000888',
+        sensitivity: 'vault',
+        pdf_pages_text: SYNTHETIC_PDF_PAGES,
+        candidate_recipe: SYNTHETIC_RECIPE,
+        llm_transcription: SYNTHETIC_LLM_TRANSCRIPTION,
+      }),
+    });
+    expect(vaultNotDowngradedRes.status).toBe(403);
   });
 });

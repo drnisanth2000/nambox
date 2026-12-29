@@ -100,8 +100,12 @@ export function mountImprintAndAccountingRoutes(
       const redactedPages = Array.isArray(body.redacted_pages_text)
         ? body.redacted_pages_text.filter((p): p is string => typeof p === 'string')
         : undefined;
-      let derivedSensitivity = typeof body.sensitivity === 'string' ? body.sensitivity : undefined;
-      let derivedPhiFlag = body.is_patient_or_classified === true;
+      const PROTECTED_SENS = new Set(['vault', 'patient', 'classified', 'phi']);
+      const callerSensitivity = typeof body.sensitivity === 'string' ? body.sensitivity.trim() : undefined;
+      let derivedSensitivity = callerSensitivity;
+      let derivedPhiFlag =
+        body.is_patient_or_classified === true
+        || Boolean(callerSensitivity && PROTECTED_SENS.has(callerSensitivity.toLowerCase()));
       let derivedRecordFields =
         body.record_fields && typeof body.record_fields === 'object' && !Array.isArray(body.record_fields)
           ? (body.record_fields as Record<string, unknown>)
@@ -126,7 +130,14 @@ export function mountImprintAndAccountingRoutes(
           ?? (typeof storedFields.sensitivity === 'string' && storedFields.sensitivity.trim()
             ? storedFields.sensitivity.trim()
             : undefined);
-        if (recSens) derivedSensitivity = recSens;
+        if (recSens) {
+          if (PROTECTED_SENS.has(recSens.toLowerCase())) {
+            derivedPhiFlag = true;
+            derivedSensitivity = recSens;
+          } else if (!derivedSensitivity) {
+            derivedSensitivity = recSens;
+          }
+        }
       }
 
       const result = await deps.imprint.compileFromPdf({

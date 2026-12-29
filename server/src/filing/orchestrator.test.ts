@@ -939,5 +939,37 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     expect(resEnabled.status).toBe(201);
     const createdProp = (await resEnabled.json()) as { params: Record<string, unknown> };
     expect(createdProp.params.file_name).toBeNull();
+
+    // 5. POST /filing/execute/:id returns structured 422 on invalid_password and forwards/wipes unlocked_pdf_base64
+    let handoffBufRef: Buffer | undefined;
+    const appExec = new Hono();
+    mountFilingRoutes(appExec, {
+      executeProposal: async (id, opts) => {
+        if (id === 'bad-pw') {
+          throw new ServerPdfUnlockError(422, 'invalid_password', 'PDF password is incorrect');
+        }
+        handoffBufRef = opts?.unlockedPdfBytes;
+        return {
+          proposal: okProp,
+          receipt: { target: 'both', destinations: { gdrive: 'done', mac: 'done' } },
+          skippedGDrive: false,
+          skippedMac: true,
+        };
+      },
+    });
+    const badPwRes = await appExec.request('/filing/execute/bad-pw', { method: 'POST' });
+    expect(badPwRes.status).toBe(422);
+    expect(await badPwRes.json()).toMatchObject({ code: 'pdf_unlock_invalid_password' });
+
+    const handoffRes = await appExec.request('/filing/execute/ok-both', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unlocked_pdf_base64: Buffer.from('%PDF-1.4\n%UNLOCKED\n%%EOF', 'utf8').toString('base64'),
+      }),
+    });
+    expect(handoffRes.status).toBe(200);
+    expect(handoffBufRef).toBeDefined();
+    expect(handoffBufRef!.every((b) => b === 0)).toBe(true);
   });
 });

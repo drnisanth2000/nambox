@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 
 
 EXPLICIT_INV_RE = re.compile(
-    r"\b(?:INVOICE[ \t]*(?:NO\.?|NUMBER|#)|INV[ \t]*(?:NO\.?|#))[ \t]*[:#-]?[ \t]*([A-Z0-9][A-Z0-9/-]{2,32})\b",
+    r"\b(?:INVOICE[ \t]*(?:NO\.?\b|NUMBER\b|#)|INV[ \t]*(?:NO\.?\b|#))[ \t]*[:#-]?[ \t]*([A-Z0-9][A-Z0-9/-]{2,32})\b",
     re.IGNORECASE,
 )
 INV_RE = re.compile(r"\b(?:INVOICE|INV)(?:[-#:]|[ \t]+)(?:INV-)?([A-Z0-9][A-Z0-9/-]{2,32})\b", re.IGNORECASE)

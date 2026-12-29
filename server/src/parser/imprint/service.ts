@@ -447,12 +447,21 @@ function assertNotPhiProtected(input: {
 }
 
 /**
- * Unescapes common regex punctuation escapes (`\.`, `\-`, `\_`, `\@`, `\+`) across a JSON
- * value so regex literals like `alice@example\.com` cannot bypass the strict C3 PII leak check.
+ * Decodes common regex literal encodings (`\.`, `[.]`, `\x2e`, `\u002e`, `\u{2e}`, etc.)
+ * across a JSON value so encoded email/PII literals like `billing@example\.test`,
+ * `billing@example[.]test`, or `billing@example\x2etest` cannot bypass the strict C3 PII leak check.
  */
 function unescapeRegexLiteralsForLeakCheck(value: unknown): unknown {
   if (typeof value === 'string') {
-    return value.replace(/\\([.\-_@+])/g, '$1');
+    return value
+      .replace(/\\x([0-9a-fA-F]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, hex: string) => {
+        const cp = parseInt(hex, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/\\([.\-_@+])/g, '$1')
+      .replace(/\[([.\-_@+])\]/g, '$1');
   }
   if (Array.isArray(value)) {
     return value.map(unescapeRegexLiteralsForLeakCheck);

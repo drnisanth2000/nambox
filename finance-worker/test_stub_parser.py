@@ -118,6 +118,21 @@ class FinanceWorkerStubTests(unittest.TestCase):
         self.assertFalse(out["reconciliation"]["passed"])
         self.assertIn("missing_financial_amounts", out["reconciliation"]["checks"])
 
+    def test_v2_invoice_notes_does_not_match_invoice_no_label(self) -> None:
+        out = self._run(
+            {
+                "version": 2,
+                "subject": "Invoice INV-2026-0042",
+                "body": "Invoice Notes: annual charges",
+                "pdf_pages_text": [
+                    "Vendor: Northwind Supplies Pvt Ltd\nInvoice No: INV-2026-0042\nInvoice Date: 2026-05-14\nGrand Total: 1000.00"
+                ],
+            }
+        )
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["doc_type"], "invoice")
+        self.assertEqual(out["invoice_hint"]["invoice_number"], "INV-2026-0042")
+
 
 if __name__ == "__main__":
     unittest.main()

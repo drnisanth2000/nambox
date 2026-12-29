@@ -62,8 +62,10 @@ import {
   createDbFilingStore,
   createHttpServerPdfUnlocker,
   executeApprovedFiling,
+  GDriveApiError,
   HttpGDriveClient,
   loadGDriveToken,
+  saveGDriveToken,
 } from './filing/index.js';
 import { StoryService } from './stories/index.js';
 import { ViewsService } from './views/index.js';
@@ -279,6 +281,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.devices = new DevicePairingService({ sql, tenantId });
       const devicesForFiling = appOpts.devices;
       const gdriveClientId = env.NAMBOX_GDRIVE_CLIENT_ID?.trim() || undefined;
+      const gdriveClientSecret = env.NAMBOX_GDRIVE_CLIENT_SECRET?.trim() || undefined;
       const gdriveRedirectUri = env.NAMBOX_GDRIVE_REDIRECT_URI?.trim() || undefined;
       const pdfUnlockUrl = env.PDF_UNLOCK_URL?.trim() || undefined;
       const serverPdfUnlocker = pdfUnlockUrl
@@ -301,9 +304,61 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         getAccessToken: async () => {
           const token = await loadGDriveToken(secrets, tenantId);
           if (!token?.access_token) {
-            throw new Error('Google Drive is not connected for this tenant.');
+            throw new GDriveApiError('Google Drive is not connected for this tenant.', 401);
           }
-          return token.access_token;
+          const expMs = token.expires_at ? Date.parse(token.expires_at) : Number.NaN;
+          const needsRefresh = !Number.isNaN(expMs) && expMs <= Date.now() + 60_000;
+          if (!needsRefresh) {
+            return token.access_token;
+          }
+          if (!token.refresh_token || !gdriveClientId || !gdriveClientSecret) {
+            throw new GDriveApiError(
+              'Google Drive access token expired; please reconnect Google Drive in Settings.',
+              401,
+            );
+          }
+          const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: gdriveClientId,
+              client_secret: gdriveClientSecret,
+              refresh_token: token.refresh_token,
+              grant_type: 'refresh_token',
+            }).toString(),
+          });
+          if (!refreshRes.ok) {
+            throw new GDriveApiError(
+              'Google Drive token refresh failed; please reconnect Google Drive in Settings.',
+              401,
+            );
+          }
+          const refreshed = (await refreshRes.json()) as {
+            access_token?: string;
+            expires_in?: number;
+            scope?: string;
+          };
+          if (!refreshed.access_token) {
+            throw new GDriveApiError(
+              'Google Drive token refresh returned no access token; please reconnect Google Drive.',
+              401,
+            );
+          }
+          const nextExpiresAt = typeof refreshed.expires_in === 'number' && refreshed.expires_in > 0
+            ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
+            : token.expires_at;
+          await saveGDriveToken(
+            secrets,
+            tenantId,
+            {
+              ...token,
+              access_token: refreshed.access_token,
+              ...(nextExpiresAt ? { expires_at: nextExpiresAt } : {}),
+              ...(refreshed.scope ? { scope: refreshed.scope } : {}),
+            },
+            { kind: 'system', id: null },
+          );
+          return refreshed.access_token;
         },
       });
       appOpts.filing = {
@@ -320,7 +375,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
               resolvePdfPassword,
             }
           : {}),
-        executeProposal: async (proposalId: string) =>
+        executeProposal: async (proposalId: string, opts?: { unlockedPdfBytes?: Buffer }) =>
           executeApprovedFiling(
             {
               store: filingStore,
@@ -332,6 +387,16 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
                     resolvePdfPassword,
                   }
                 : {}),
+              fetchUnlockedPdfBytes: async () => {
+                if (!opts?.unlockedPdfBytes || opts.unlockedPdfBytes.length === 0) {
+                  throw new ApiError(
+                    422,
+                    'invalid_params',
+                    'Password-protected target="both" Drive completion requires unlocked_pdf_base64 from your Mac helper.',
+                  );
+                }
+                return Buffer.from(opts.unlockedPdfBytes);
+              },
               fetchPdfBytes: async (proposal) => {
                 const mailId = typeof proposal.params.mail_id === 'string' ? proposal.params.mail_id : '';
                 const attachmentHash = typeof proposal.params.attachment_hash === 'string'

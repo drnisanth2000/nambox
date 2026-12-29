@@ -124,6 +124,40 @@ const ML_SHORT_CIRCUIT_THRESHOLD = 0.85;
 const DM_SHORT_CIRCUIT_THRESHOLD = 0.85;
 const CLOUD_CALL_ESTIMATE_USD = 0.002;
 
+const SAFE_STORY_DOMAIN_NOUNS = new Set([
+  'motor', 'policy', 'renewal', 'office', 'lease', 'tax', 'filing', 'story', 'solar', 'panel',
+  'installation', 'home', 'loan', 'car', 'vehicle', 'insurance', 'claim', 'invoice', 'receipt',
+  'order', 'delivery', 'shipment', 'travel', 'flight', 'hotel', 'booking', 'visa', 'passport',
+  'school', 'college', 'tuition', 'fee', 'fees', 'bank', 'account', 'statement', 'credit', 'card',
+  'utility', 'electricity', 'power', 'water', 'internet', 'broadband', 'fiber', 'mobile', 'phone',
+  'rent', 'maintenance', 'repair', 'service', 'warranty', 'refund', 'subscription', 'membership',
+  'annual', 'monthly', 'quarterly', 'billing', 'payment', 'transfer', 'vendor', 'contract',
+  'agreement', 'quote', 'estimate', 'project', 'proposal', 'deal', 'license', 'registration',
+  'certificate', 'endorsement', 'update', 'notice', 'follow', 'up', 'general', 'energy',
+  'properties', 'logistics', 'portal', 'concurrent', 'link', 'normal', 'protected', 'hosting',
+  'cloud', 'server', 'domain', 'support', 'ticket', 'case', 'audit', 'compliance', 'return',
+  'gst', 'tds', 'itr', 'fy', 'bills', 'personal', 'finance', 'operations', 'education', 'business',
+  'apex', 'metro', 'sungrid', 'acme', 'cloudhost', 'powerco', 'fibernet', 'alphabank', 'hostcap', 'zoho',
+]);
+
+const HONORIFIC_NAME_RE = /\b(?:mr|mrs|ms|miss|shri|smt|dr|prof)\.?\s+[A-Z][a-z]{1,24}\b/;
+const TITLE_CASE_PAIR_RE = /\b([A-Z][a-z]{1,24})\s+([A-Z][a-z]{1,24})\b/g;
+
+function containsLikelyPersonalName(text: string): boolean {
+  if (!text) return false;
+  if (HONORIFIC_NAME_RE.test(text)) return true;
+  TITLE_CASE_PAIR_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = TITLE_CASE_PAIR_RE.exec(text)) !== null) {
+    const w1 = m[1]!.toLowerCase();
+    const w2 = m[2]!.toLowerCase();
+    if (!SAFE_STORY_DOMAIN_NOUNS.has(w1) || !SAFE_STORY_DOMAIN_NOUNS.has(w2)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
   let raw: unknown;
   try {
@@ -1511,7 +1545,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         contextLayersUsed = [...rolling.layersUsed];
       }
 
-      // Compact 30-day active Open Stories hint (titles + ref numbers only, non-PHI, Codebook-encoded + leak-checked)
+      // Compact 30-day active Open Stories hint (non-PHI, Presidio/name-scrubbed + Codebook-encoded + leak-checked)
       let openStoriesBlock = '';
       const offeredStoryIds = new Set<string>();
       const offeredStoryTitles = new Map<string, string>();
@@ -1520,12 +1554,44 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           const hints = await deps.stories.listOpenStoryHints(15);
           const safeLines: string[] = [];
           const tracked = codebook.getTrackedLeakSeed();
+          let storyIdx = 0;
           for (const h of hints) {
-            const titleSafe = codebook.encode(h.title);
+            storyIdx += 1;
+            const detectedNames: string[] = [];
+            let workingTitle = h.title;
+            let presidioUsed = false;
+
+            if (deps.deidentifier) {
+              try {
+                const deid = await deps.deidentifier.deidentify(workingTitle);
+                workingTitle = deid.text;
+                if (Array.isArray(deid.detectedNames)) {
+                  detectedNames.push(...deid.detectedNames);
+                }
+                presidioUsed = true;
+              } catch {
+                // Fail-closed to safe fallback label below
+                workingTitle = `[STORY-${storyIdx}]`;
+              }
+            }
+
+            // Conservative personal-name guard (even when Presidio is unavailable or misses a name):
+            // replace raw free-text title with `[STORY-N]` if any likely personal name remains.
+            if (!presidioUsed || containsLikelyPersonalName(workingTitle)) {
+              if (containsLikelyPersonalName(workingTitle)) {
+                workingTitle = `[STORY-${storyIdx}]`;
+              }
+            }
+
+            const titleSafe = codebook.encode(workingTitle);
             const refSafe = h.reference_no ? codebook.encode(h.reference_no) : '';
             const hintLeak = checkLeak(
               { title: titleSafe, ref: refSafe },
-              { names: tracked.names, addresses: tracked.addresses, strict: false },
+              {
+                names: [...tracked.names, ...detectedNames],
+                addresses: tracked.addresses,
+                strict: false,
+              },
             );
             if (!hintLeak.ok) continue;
             // Also block clinical/doctor markers in story hints

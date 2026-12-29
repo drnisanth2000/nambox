@@ -244,7 +244,13 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
 
 export const MAX_TEMPLATE_EXAMPLES = 10;
 const MAX_OVERRIDE_IDEMPOTENCY_KEYS = 50;
-const APPROVED_INBOX_STATES = new Set(['triaged', 'archived', 'done', 'filed', 'binned']);
+const ERASURE_OR_TRASH_ACTION_TYPES = [
+  'mail.ignore_and_bin',
+  'mail.delete_forever',
+  'mail.trash',
+  'trash.move',
+  'record.erase',
+] as const;
 
 function tokenizeStructure(text: string): Set<string> {
   const tokens = text
@@ -617,11 +623,14 @@ export class TemplateParserService {
         JOIN record_versions v ON v.id = r.current_version_id
        WHERE r.id = ${id}
          AND r.kind = 'mail'
-         AND v.trashed = false
     `;
     return row ?? null;
   }
 
+  /**
+   * Requires explicit owner approval/edit — NEVER treats automated scoring
+   * (`version_source = 'system'` or `'ai'`) or unverified `inbox_state` as owner approval.
+   */
   private async isMailApprovedOrTriaged(
     tx: TransactionSql,
     mailRow: StoredRow & { version_source: string },
@@ -630,10 +639,7 @@ export class TemplateParserService {
       return true;
     }
     const f = mailRow.fields ?? {};
-    if (f.owner_approved === true || f.triage_status === 'approved') return true;
-    if (typeof f.inbox_state === 'string' && APPROVED_INBOX_STATES.has(f.inbox_state.trim().toLowerCase())) {
-      return true;
-    }
+    if (f.owner_approved === true) return true;
     const [approvedProposal] = await tx<{ found: number }[]>`
       SELECT 1 AS found
         FROM proposal_items pi
@@ -651,6 +657,34 @@ export class TemplateParserService {
        LIMIT 1
     `;
     return Boolean(approvedAction);
+  }
+
+  private async hasErasureOrTrashAction(
+    tx: TransactionSql,
+    mailRow: StoredRow,
+  ): Promise<boolean> {
+    if (mailRow.trashed) return true;
+    const f = mailRow.fields ?? {};
+    if (f.retention_choice === 'ignore_and_bin' || f.disposition === 'ignore_and_bin') {
+      return true;
+    }
+    const [actionRow] = await tx<{ found: number }[]>`
+      SELECT 1 AS found
+        FROM action_proposals ap
+       WHERE ap.about_record_id = ${mailRow.record_id}
+         AND ap.action_type = ANY(${[...ERASURE_OR_TRASH_ACTION_TYPES]}::text[])
+         AND ap.state IN ('pending', 'approved')
+       LIMIT 1
+    `;
+    if (actionRow) return true;
+    const [erasedAudit] = await tx<{ found: number }[]>`
+      SELECT 1 AS found
+        FROM audit_events ae
+       WHERE ae.record_id = ${mailRow.record_id}
+         AND ae.action = 'record.erase'
+       LIMIT 1
+    `;
+    return Boolean(erasedAudit);
   }
 
   async listTemplates(): Promise<ParserTemplateRecord[]> {
@@ -700,7 +734,8 @@ export class TemplateParserService {
 
   /**
    * Records an owner-approved non-PHI example.
-   * - Rejects unapproved/untriaged mail with 422 TemplateValidationError.
+   * - Rejects `ignore_and_bin`, trashed/erased mail, or mail with pending/approved trash/erasure actions (422).
+   * - Rejects unapproved/automated-only mail (422 TemplateValidationError).
    * - Rejects PHI/vault/held/encrypted mail with 403 PhiLocalOnlyError.
    * - Serializes per `(tenantId, fingerprint_key)` via `pg_advisory_xact_lock`.
    * - Caps `examples` to a bounded sliding window (`MAX_TEMPLATE_EXAMPLES = 10`).
@@ -709,6 +744,9 @@ export class TemplateParserService {
    */
   async learnFromApprovedExample(input: LearnTemplateExampleInput): Promise<LearnTemplateResult> {
     assertUuid(input.record_id, 'record_id');
+    if (String(input.disposition) === 'ignore_and_bin') {
+      throw new TemplateValidationError('ignore_and_bin mail cannot train the template parser');
+    }
     if (!ALLOWED_DISPOSITIONS.has(input.disposition)) {
       throw new TemplateValidationError('disposition must be one of keep, archive, bin, unsubscribe');
     }
@@ -732,9 +770,12 @@ export class TemplateParserService {
       if (isStoredRecordPhiOrProtected(mailRow)) {
         throw new PhiLocalOnlyError('Patient / Classified or protected mail cannot be used for template learning.');
       }
+      if (await this.hasErasureOrTrashAction(tx, mailRow)) {
+        throw new TemplateValidationError('Trashed, erased, or ignore_and_bin mail cannot train the template parser');
+      }
       const approved = await this.isMailApprovedOrTriaged(tx, mailRow);
       if (!approved) {
-        throw new TemplateValidationError('Only owner-approved or triaged mail can train the template parser');
+        throw new TemplateValidationError('Only owner-approved or owner-edited mail can train the template parser');
       }
 
       const subject = typeof mailRow.fields.title === 'string' ? mailRow.fields.title : '';
@@ -997,6 +1038,134 @@ export class TemplateParserService {
         action: 'parser_template.delete',
       });
       return { deleted: true, id: templateId };
+    });
+  }
+
+  /**
+   * Purges an erased mail record from all `parser_template` records for the tenant (`record.erase`).
+   * Removes any `examples` referencing `erasedRecordId`; if remaining examples < MIN_EXAMPLES_TO_SYNTHESIZE (2),
+   * clears `subject_pattern`, `body_pattern`, `examples`, and marks the template `demoted` + trashed
+   * so zero mail-derived template content survives erasure.
+   */
+  async purgeMailFromTemplates(
+    tenantId: string,
+    erasedRecordId: string,
+  ): Promise<{ purged_templates: number }> {
+    if (tenantId !== this.tenantId || !UUID_RE.test(erasedRecordId)) {
+      return { purged_templates: 0 };
+    }
+    const nowIso = this.nowFn().toISOString();
+
+    return withTenant(this.sql, this.tenantId, async (tx) => {
+      const rows = await tx<StoredRow[]>`
+        SELECT r.id AS record_id, v.id AS version_id, r.kind, v.fields, v.body,
+               v.sensitivity,
+               (v.fields_enc IS NOT NULL) AS has_fields_enc,
+               (v.body_enc IS NOT NULL) AS has_body_enc,
+               v.trashed, v.occurred_at, v.created_at
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id
+         WHERE r.kind = ${PARSER_TEMPLATE_KIND}
+           AND v.trashed = false
+      `;
+
+      let purgedCount = 0;
+      for (const candidateRow of rows) {
+        const parsed = rowToTemplateRecord(candidateRow);
+        if (!parsed.examples.some((ex) => ex.record_id === erasedRecordId)) continue;
+
+        await tx`
+          SELECT id
+            FROM records
+           WHERE id = ${candidateRow.record_id}
+           FOR NO KEY UPDATE
+        `;
+        const freshRow = await this.loadTemplateRow(tx, candidateRow.record_id);
+        if (!freshRow) continue;
+        const freshParsed = rowToTemplateRecord(freshRow);
+        const remaining = freshParsed.examples.filter((ex) => ex.record_id !== erasedRecordId);
+        if (remaining.length === freshParsed.examples.length) continue;
+
+        const insufficient = remaining.length < MIN_EXAMPLES_TO_SYNTHESIZE;
+        if (insufficient) {
+          const clearedFields: Record<string, Json> = {
+            ...(freshRow.fields as Record<string, Json>),
+            status: 'demoted',
+            subject_pattern: '',
+            body_pattern: '',
+            example_count: 0,
+            examples: [],
+            backtest_passed: false,
+            demoted_at: nowIso,
+          };
+          delete clearedFields.filing_folder;
+
+          await changeRecord(tx, this.tenantId, {
+            recordId: freshRow.record_id,
+            baseVersionId: freshRow.version_id,
+            content: {
+              fields: clearedFields,
+              body: '',
+              attachments: [],
+              trashed: true,
+            },
+            actor: { id: null, kind: 'system' },
+            source: 'system',
+            action: 'parser_template.erasure_purge',
+            audit: {
+              detail: {
+                erased_record_id: erasedRecordId,
+                remaining_examples: 0,
+                cleared_and_trashed: true,
+              },
+            },
+          });
+        } else {
+          const backtestPassed = backTestTemplateCluster(
+            {
+              subject_pattern: freshParsed.subject_pattern,
+              body_pattern: freshParsed.body_pattern,
+              disposition: freshParsed.disposition,
+              workspaces: freshParsed.workspaces,
+              tags: freshParsed.tags,
+              filing_folder: freshParsed.filing_folder,
+            },
+            remaining,
+          );
+          const nextStatus: TemplateStatus = backtestPassed ? freshParsed.status : 'demoted';
+          const updatedFields: Record<string, Json> = {
+            ...(freshRow.fields as Record<string, Json>),
+            status: nextStatus,
+            example_count: remaining.length,
+            examples: remaining as unknown as Json,
+            backtest_passed: backtestPassed,
+            ...(!backtestPassed ? { demoted_at: nowIso } : {}),
+          };
+          await changeRecord(tx, this.tenantId, {
+            recordId: freshRow.record_id,
+            baseVersionId: freshRow.version_id,
+            content: {
+              fields: updatedFields,
+              body: freshRow.body,
+              attachments: [],
+              trashed: false,
+            },
+            actor: { id: null, kind: 'system' },
+            source: 'system',
+            action: 'parser_template.erasure_purge',
+            audit: {
+              detail: {
+                erased_record_id: erasedRecordId,
+                remaining_examples: remaining.length,
+                cleared_and_trashed: false,
+              },
+            },
+          });
+        }
+        purgedCount += 1;
+      }
+
+      return { purged_templates: purgedCount };
     });
   }
 }

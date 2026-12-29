@@ -1480,8 +1480,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   eventBus.onInternal(
     (ev) => {
       if (ev.type === 'record.erased' && ev.record_id) {
-        workflowsDigestCache.flushRecord(deps.tenantId ?? 'default-tenant', ev.record_id);
+        const tid = deps.tenantId ?? 'default-tenant';
+        workflowsDigestCache.flushRecord(tid, ev.record_id);
         wipeStagedForRecord(ev.record_id);
+        void deps.templateParser?.purgeMailFromTemplates(tid, ev.record_id).catch(() => {
+          // Best-effort async purge on record.erased
+        });
       }
     },
     ...(deps.tenantId !== undefined ? [{ tenantId: deps.tenantId }] : []),

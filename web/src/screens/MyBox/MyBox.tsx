@@ -153,6 +153,7 @@ export function MyBox({
   useEffect(() => {
     if (highlightedStoryId) {
       setActiveTab('lifemap')
+      setSelectedWorkspace('')
       setOpenedStoryId(highlightedStoryId)
     }
   }, [highlightedStoryId])
@@ -163,6 +164,7 @@ export function MyBox({
       const id = typeof detail?.storyId === 'string' && detail.storyId.trim() ? detail.storyId.trim() : null
       if (!id) return
       setActiveTab('lifemap')
+      setSelectedWorkspace('')
       setOpenedStoryId(id)
     }
     window.addEventListener('nambox:open-story', onOpenStory)

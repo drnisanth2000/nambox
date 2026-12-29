@@ -38,6 +38,7 @@ import {
 } from '../../api/wave4'
 import {
   extractEmbeddedStorySuggestion,
+  extractSuggestedFilingFolder,
   linkMailToStory,
   suggestStoryForMail,
   type LinkMailToStoryInput,
@@ -304,6 +305,7 @@ function initialDraftFor(
   if (initialReply.trim().length > 0 && !isPatientClassified) initialFollowUps.push('reply_all')
   const senderAddr = masked ? '' : (typeof mail.current.fields.sender === 'string' ? mail.current.fields.sender : '')
   const hasInitialPasswordPdf = attachments.some((a) => a.passwordProtected)
+  const suggestedFilingFolder = masked ? null : extractSuggestedFilingFolder(mail.current.fields)
 
   return {
     retention: 'summary_points',
@@ -313,7 +315,7 @@ function initialDraftFor(
     attachmentRenames: {},
     includeAttachment: attachments.length > 0,
     filingTarget: hasInitialPasswordPdf ? 'mac' : 'both',
-    filingFolder: `${existingWorkspaces[0] || 'Personal'}/${fy}/Invoices & Receipts`,
+    filingFolder: suggestedFilingFolder ?? `${existingWorkspaces[0] || 'Personal'}/${fy}/Invoices & Receipts`,
     separateLocalPath: false,
     localFilingFolder: '',
     includeCategorisation: true,

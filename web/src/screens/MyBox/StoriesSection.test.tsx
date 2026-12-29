@@ -148,14 +148,19 @@ describe('StoriesSection (R3-20 Living Timeline Story Cards)', () => {
         linked_mails: [],
       },
     ]
-    const deferred: { resolve: ((v: { items: LivingStoryItem[]; total_count: number }) => void) | null } = { resolve: null }
+    const deferred: {
+      resolve: ((v: { items: LivingStoryItem[]; total_count: number }) => void) | null
+      promise: Promise<{ items: LivingStoryItem[]; total_count: number }> | null
+    } = { resolve: null, promise: null }
     let callCount = 0
     const onListStories = vi.fn(async () => {
       callCount += 1
       if (callCount === 2) {
-        return new Promise<{ items: LivingStoryItem[]; total_count: number }>((res) => {
+        const p = new Promise<{ items: LivingStoryItem[]; total_count: number }>((res) => {
           deferred.resolve = res
         })
+        deferred.promise = p
+        return p
       }
       return { items: storiesWithUncat, total_count: storiesWithUncat.length }
     })
@@ -179,15 +184,19 @@ describe('StoriesSection (R3-20 Living Timeline Story Cards)', () => {
     // nambox:record-erased immediately clears rendered stories while reload is in flight
     fireEvent(window, new CustomEvent('nambox:record-erased'))
     await waitFor(() => expect(screen.queryByTestId('living-story-card-story-alpha')).toBeNull())
+    await waitFor(() => expect(deferred.promise).not.toBeNull())
 
     // nambox:logout clears stories and sets loading=false (never stuck on "Loading living stories…")
     fireEvent(window, new CustomEvent('nambox:logout'))
     await waitFor(() => expect(screen.queryByText(/Loading living stories/i)).toBeNull())
 
-    // Resolving stale in-flight reload after logout is ignored
+    // Deterministically await the stale in-flight reload promise resolving and verify it was discarded
     deferred.resolve?.({ items: storiesWithUncat, total_count: storiesWithUncat.length })
-    await Promise.resolve()
-    expect(screen.queryByTestId('living-story-card-story-alpha')).toBeNull()
+    await deferred.promise
+    await waitFor(() => {
+      expect(screen.queryByTestId('living-story-card-story-alpha')).toBeNull()
+      expect(screen.queryByTestId('living-story-card-story-uncat')).toBeNull()
+    })
 
     // Fresh reload with "All Workspaces" displays uncategorized stories
     rerender(<StoriesSection selectedWorkspace="" refreshTick={1} onListStories={onListStories} />)

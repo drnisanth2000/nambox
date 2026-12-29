@@ -418,6 +418,16 @@ export function extractEmbeddedStorySuggestion(fields: Record<string, unknown>):
   return null
 }
 
+export function extractSuggestedFilingFolder(fields: Record<string, unknown>): string | null {
+  for (const raw of [fields.rule_suggestion, fields.ai_suggestion, fields.parser_template_suggestion, fields.ai_proposal]) {
+    const obj = parseJsonObject(raw)
+    if (!obj) continue
+    const folder = nonEmptyString(obj.filing_folder)
+    if (folder) return folder
+  }
+  return null
+}
+
 function sortedNormalizedSetEquals(a: readonly string[], b: readonly string[]): boolean {
   const norm = (arr: readonly string[]) =>
     Array.from(new Set(arr.map((s) => s.trim().toLowerCase()).filter(Boolean))).sort()

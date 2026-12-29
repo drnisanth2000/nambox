@@ -2217,7 +2217,7 @@ export function Inbox({
         void recordParserTemplateOverride(overriddenTemplateId, { silent401: true }).catch(() => {
           // Non-blocking drift tracking; never disrupts approval UX.
         })
-      } else {
+      } else if (draft.retention !== 'ignore') {
         void learnParserTemplate(
           {
             record_id: target.id,

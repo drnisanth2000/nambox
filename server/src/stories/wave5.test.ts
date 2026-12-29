@@ -1324,4 +1324,228 @@ describe('Wave 5 Server: R3-19/R3-20 Stories & R3-22 Self-Improving TS Template 
       expect(link2.story.story_summary).toBe('Site survey completed.\nQuote received Rs 1,20,000.');
     });
   });
+
+  // =========================================================================
+  // PR #191 CodeRabbit Re-Review Hardening (3 Findings)
+  // =========================================================================
+  describe('PR #191 CodeRabbit Re-Review Hardening', () => {
+    it('CWE-212: never leaks personal names like "Ananya Nair" in <OPEN_STORIES_HINT> (with or without Presidio)', async () => {
+      const personalStory = await stories.createStory({
+        title: 'Reimbursement for Ananya Nair',
+        vendor: 'TravelDesk',
+        reference_no: 'CLAIM-7788',
+      });
+
+      const promptsWithoutPresidio: string[] = [];
+      const promptsWithPresidio: string[] = [];
+
+      const makeFakeFetch = (bucket: string[]): typeof fetch => async (_input, init) => {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        bucket.push(payload.messages?.find((m) => m.role === 'user')?.content ?? '');
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    plan_sentence: 'Review reimbursement claim.',
+                    summary: 'Claim update.',
+                    retention: 'summary',
+                    disposition: 'keep',
+                    priority: 'medium',
+                    workspaces: ['Personal'],
+                    tags: [],
+                    nb_labels: [],
+                    email_labels: [],
+                    confidence: 0.85,
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      };
+
+      const mailId = await seedMail({
+        title: 'Claim CLAIM-7788 status update',
+        sender: 'TravelDesk <claims@traveldesk.example>',
+        body: 'Your claim CLAIM-7788 is under review.',
+      });
+
+      // 1. Without Presidio (fallback conservative guard -> [STORY-N], raw name NEVER sent!)
+      const appNoPresidio = createApp({
+        records,
+        stories,
+        settingsConfig,
+        liveAi: {
+          fetchImpl: makeFakeFetch(promptsWithoutPresidio),
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+          shadowMode: false,
+        },
+        tenantId,
+      });
+      const r1 = await appNoPresidio.request('/api/v1/proposals/run-now', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_ids: [mailId], force: true }),
+      });
+      expect(r1.status).toBe(200);
+      expect(promptsWithoutPresidio[0]).toContain(personalStory.id);
+      expect(promptsWithoutPresidio[0]).not.toContain('Ananya');
+      expect(promptsWithoutPresidio[0]).not.toContain('Nair');
+
+      // 2. With Presidio deidentifier -> scrubs name and still offers story ID
+      const appWithPresidio = createApp({
+        records,
+        stories,
+        settingsConfig,
+        liveAi: {
+          deidentifier: {
+            deidentify: async (text: string) => ({
+              text: text.replace(/Ananya Nair/g, '[PERSON]'),
+              detectedNames: text.includes('Ananya Nair') ? ['Ananya Nair'] : [],
+            }),
+          },
+          fetchImpl: makeFakeFetch(promptsWithPresidio),
+          dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+          shadowMode: false,
+        },
+        tenantId,
+      });
+      const r2 = await appWithPresidio.request('/api/v1/proposals/run-now', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_ids: [mailId], force: true }),
+      });
+      expect(r2.status).toBe(200);
+      expect(promptsWithPresidio[0]).toContain(personalStory.id);
+      expect(promptsWithPresidio[0]).not.toContain('Ananya');
+      expect(promptsWithPresidio[0]).not.toContain('Nair');
+    });
+
+    it('rejects automated system-scored mail (version_source = system) and ignore_and_bin/trashed mail from template learning', async () => {
+      const app = createApp({
+        records,
+        templateParser,
+        tenantId,
+      });
+
+      // Mail with version_source = 'system' and inbox_state = 'triaged' (NO owner approval/edit)
+      const systemMailId = await withTenant(sql, tenantId, async (tx) => {
+        const created = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          content: {
+            fields: {
+              title: 'Auto-scored Statement 01 Dec 2026',
+              sender: 'AutoBank <alerts@autobank.example>',
+              inbox_state: 'triaged',
+              triage_status: 'approved',
+            },
+            body: 'Automated triage only.',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: null, kind: 'system' },
+          source: 'system',
+          action: 'mail.auto_triage',
+        });
+        return created.recordId;
+      });
+
+      const sysRes = await app.request('/api/v1/parser/templates/learn', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: systemMailId, workspace: 'Finance', disposition: 'archive' }),
+      });
+      expect(sysRes.status).toBe(422);
+
+      // Approved mail but disposition = 'ignore_and_bin' MUST be rejected with 422
+      const approvedId = await seedMail({
+        title: 'Promo Digest 01 Dec 2026',
+        sender: 'Promo <news@promo-ignore.example>',
+        body: 'Weekly deals.',
+        approved: true,
+      });
+      const ignoreBinRes = await app.request('/api/v1/parser/templates/learn', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: approvedId, workspace: 'Personal', disposition: 'ignore_and_bin' }),
+      });
+      expect(ignoreBinRes.status).toBe(422);
+
+      // Trashed mail MUST be rejected with 422
+      const trashedMailId = await withTenant(sql, tenantId, async (tx) => {
+        const created = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          content: {
+            fields: {
+              title: 'Trashed Notice 01 Dec 2026',
+              sender: 'TrashSender <no@trash.example>',
+              owner_approved: true,
+            },
+            body: 'Already trashed.',
+            attachments: [],
+            trashed: true,
+          },
+          actor: { id: null, kind: 'system' },
+          source: 'owner_edit',
+          action: 'mail.trash',
+        });
+        return created.recordId;
+      });
+      const trashedRes = await app.request('/api/v1/parser/templates/learn', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ record_id: trashedMailId, workspace: 'Personal', disposition: 'archive' }),
+      });
+      expect(trashedRes.status).toBe(422);
+    });
+
+    it('purgeMailFromTemplates clears patterns and trashes template when erased mail drops examples < 2', async () => {
+      const e1 = await seedMail({
+        title: 'Erasable Receipt ER-101 for Rs 750 on 01 Dec 2026',
+        sender: 'EraseShop <billing@eraseshop.example>',
+        body: 'Receipt ER-101 paid Rs 750.',
+        approved: true,
+      });
+      const e2 = await seedMail({
+        title: 'Erasable Receipt ER-102 for Rs 820 on 05 Dec 2026',
+        sender: 'EraseShop <billing@eraseshop.example>',
+        body: 'Receipt ER-102 paid Rs 820.',
+        approved: true,
+      });
+
+      await templateParser.learnFromApprovedExample({ record_id: e1, workspace: 'Finance', disposition: 'archive' });
+      const active = await templateParser.learnFromApprovedExample({ record_id: e2, workspace: 'Finance', disposition: 'archive' });
+      expect(active.synthesized).toBe(true);
+      const tplId = active.template.id;
+
+      // Purge e1 -> remaining examples drop to 1 (< 2) -> template MUST be cleared, demoted, and trashed!
+      const purgeRes = await templateParser.purgeMailFromTemplates(tenantId, e1);
+      expect(purgeRes.purged_templates).toBe(1);
+
+      // No longer listed as active/non-trashed
+      const remainingList = await templateParser.listTemplates();
+      expect(remainingList.find((t) => t.id === tplId)).toBeUndefined();
+
+      // Verify DB current version has cleared subject_pattern, body_pattern, examples, and trashed = true
+      const [dbRow] = await withTenant(sql, tenantId, (tx) => tx<{
+        trashed: boolean;
+        fields: Record<string, unknown>;
+      }[]>`
+        SELECT v.trashed, v.fields
+          FROM records r
+          JOIN record_versions v ON v.id = r.current_version_id
+         WHERE r.id = ${tplId}
+      `);
+      expect(dbRow?.trashed).toBe(true);
+      expect(dbRow?.fields.status).toBe('demoted');
+      expect(dbRow?.fields.subject_pattern).toBe('');
+      expect(dbRow?.fields.body_pattern).toBe('');
+      expect(dbRow?.fields.examples).toEqual([]);
+    });
+  });
 });

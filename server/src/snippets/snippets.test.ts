@@ -573,6 +573,56 @@ describe('V2-28a Server: Multi-Line Snippets (unit + Postgres 17 integration)', 
         headers: JSON_HEADERS,
       });
       expect(phiDelete.status).toBe(404);
+
+      // 7. Empty offset page preserves true matching total_count (while has_more: false, next_offset: null)
+      const emptyPageRes = await app.request('/api/v1/snippets?limit=1&offset=999');
+      expect(emptyPageRes.status).toBe(200);
+      const emptyPage = (await emptyPageRes.json()) as {
+        snippets: SnippetRecord[];
+        total_count: number;
+        has_more: boolean;
+        next_offset: number | null;
+      };
+      expect(emptyPage.snippets).toEqual([]);
+      expect(emptyPage.total_count).toBeGreaterThanOrEqual(2);
+      expect(emptyPage.has_more).toBe(false);
+      expect(emptyPage.next_offset).toBeNull();
+
+      // 8. Literal ILIKE search for _, %, and backslash characters + workspaces[] fallback search
+      const special = await snippetsA.create({
+        title: 'invoice_2026 50% C:\\docs\\tax',
+        body: 'Special char test body',
+        workspace: 'FallbackWs',
+      });
+      // Simulate generic edit that unsets fields.workspace while keeping workspaces: ["FallbackWs"]
+      await withTenant(sql, tenantA, async (tx) => {
+        await changeRecord(tx, tenantA, {
+          recordId: special.snippet.id,
+          baseVersionId: special.snippet.version_id,
+          content: {
+            fields: {
+              title: special.snippet.title,
+              workspaces: ['FallbackWs'],
+              order_index: special.snippet.order_index,
+              sensitivity: 'normal',
+            },
+            body: special.snippet.body,
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: tenantA, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'record.edit',
+        });
+      });
+
+      for (const literalQuery of ['invoice_2026', '50%', 'C:\\docs\\tax', 'FallbackWs']) {
+        const res = await snippetsA.list({ q: literalQuery });
+        expect(res.some((s) => s.id === special.snippet.id)).toBe(true);
+      }
+      // Underscore must NOT act as wildcard matching 'invoiceX2026'
+      const nonMatch = await snippetsA.list({ q: 'invoiceX2026' });
+      expect(nonMatch.some((s) => s.id === special.snippet.id)).toBe(false);
     });
   });
 });

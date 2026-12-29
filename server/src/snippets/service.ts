@@ -33,7 +33,7 @@ export const MAX_SNIPPET_WORKSPACE_LEN = 100;
 export const MAX_SNIPPET_MEDIA_REF_LEN = 500;
 export const MAX_SNIPPET_TAGS = 20;
 export const MAX_SNIPPET_TAG_LEN = 64;
-export const MAX_SNIPPET_REORDER_IDS = 500;
+export const MAX_SNIPPET_REORDER_IDS = 10_000;
 export const MAX_SNIPPET_OFFSET = 1_000_000;
 export const MAX_IDEMPOTENCY_KEY_LEN = 128;
 
@@ -428,11 +428,15 @@ export class SnippetService {
            )
            AND (
              ${ilikePattern}::text IS NULL
-             OR COALESCE(v.fields->>'title', '') ILIKE ${ilikePattern} ESCAPE '\'
-             OR COALESCE(v.body, '') ILIKE ${ilikePattern} ESCAPE '\'
-             OR COALESCE(v.fields->>'workspace', '') ILIKE ${ilikePattern} ESCAPE '\'
-             OR COALESCE(v.fields->>'media_ref', '') ILIKE ${ilikePattern} ESCAPE '\'
-             OR COALESCE(v.fields->>'tags', '') ILIKE ${ilikePattern} ESCAPE '\'
+             OR COALESCE(v.fields->>'title', '') ILIKE ${ilikePattern} ESCAPE '\\'
+             OR COALESCE(v.body, '') ILIKE ${ilikePattern} ESCAPE '\\'
+             OR COALESCE(
+               NULLIF(BTRIM(v.fields->>'workspace'), ''),
+               NULLIF(BTRIM(v.fields->'workspaces'->>0), ''),
+               ''
+             ) ILIKE ${ilikePattern} ESCAPE '\\'
+             OR COALESCE(v.fields->>'media_ref', '') ILIKE ${ilikePattern} ESCAPE '\\'
+             OR COALESCE(v.fields->>'tags', '') ILIKE ${ilikePattern} ESCAPE '\\'
            )
          ORDER BY CASE
                     WHEN (v.fields->>'order_index') ~ '^-?[0-9]{1,9}$'
@@ -446,8 +450,46 @@ export class SnippetService {
       `;
 
       const snippets = rows.map(rowToSnippet);
-      const totalCount = rows.length > 0 ? Number(rows[0]!.total_count ?? rows.length) : 0;
-      const hasMore = boundedOffset + snippets.length < totalCount;
+      let totalCount: number;
+      if (rows.length > 0) {
+        totalCount = Number(rows[0]!.total_count ?? rows.length);
+      } else if (boundedOffset > 0) {
+        const [countRow] = await tx<{ total_count: number }[]>`
+          SELECT COUNT(*)::int AS total_count
+            FROM records r
+            JOIN record_versions v ON v.id = r.current_version_id
+           WHERE r.kind = ${SNIPPET_KIND}
+             AND v.trashed = false
+             AND v.sensitivity NOT IN ('phi', 'vault')
+             AND v.fields_enc IS NULL
+             AND v.body_enc IS NULL
+             AND (
+               ${workspaceFilter}::text IS NULL
+               OR LOWER(COALESCE(
+                 NULLIF(BTRIM(v.fields->>'workspace'), ''),
+                 NULLIF(BTRIM(v.fields->'workspaces'->>0), ''),
+                 ''
+               )) = ${workspaceFilter}
+             )
+             AND (
+               ${ilikePattern}::text IS NULL
+               OR COALESCE(v.fields->>'title', '') ILIKE ${ilikePattern} ESCAPE '\\'
+               OR COALESCE(v.body, '') ILIKE ${ilikePattern} ESCAPE '\\'
+               OR COALESCE(
+                 NULLIF(BTRIM(v.fields->>'workspace'), ''),
+                 NULLIF(BTRIM(v.fields->'workspaces'->>0), ''),
+                 ''
+               ) ILIKE ${ilikePattern} ESCAPE '\\'
+               OR COALESCE(v.fields->>'media_ref', '') ILIKE ${ilikePattern} ESCAPE '\\'
+               OR COALESCE(v.fields->>'tags', '') ILIKE ${ilikePattern} ESCAPE '\\'
+             )
+        `;
+        totalCount = Number(countRow?.total_count ?? 0);
+      } else {
+        totalCount = 0;
+      }
+
+      const hasMore = snippets.length > 0 && boundedOffset + snippets.length < totalCount;
       return {
         snippets,
         total_count: totalCount,

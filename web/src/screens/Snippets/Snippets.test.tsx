@@ -667,4 +667,98 @@ describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert'
     const topMoveDownBtn = screen.getByTestId(`snippet-move-down-${SAMPLE_SNIPPETS[1]!.id}`) as HTMLButtonElement
     expect(topMoveDownBtn.disabled).toBe(false)
   })
+
+  it('preserves sensitive clipboard ownership and countdown when ordinary copy A overlaps with later sensitive copy B settling A then B', async () => {
+    let resolveA!: () => void
+    let resolveB!: () => void
+    let writeCall = 0
+    clipboardWriteMock.mockImplementation(() => {
+      writeCall += 1
+      if (writeCall === 1) {
+        return new Promise<void>((resolve) => { resolveA = resolve })
+      }
+      if (writeCall === 2) {
+        return new Promise<void>((resolve) => { resolveB = resolve })
+      }
+      return Promise.resolve()
+    })
+
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+    render(<Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />)
+    expect(await screen.findByText('Synthetic Bank Transfer')).toBeTruthy()
+
+    // Start ordinary copy A, then sensitive copy B before A settles
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[0]!.id}-0`))
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[1]!.id}-1`))
+
+    // Settle A first, then B
+    await act(async () => {
+      resolveA()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      resolveB()
+      await Promise.resolve()
+    })
+
+    // B must own the clipboard with active 30s countdown and clear on logout
+    const banner = await screen.findByTestId('snippets-copy-banner')
+    expect(banner.textContent).toContain('clearing clipboard in 30s')
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('')
+    })
+  })
+
+  it('rejects an older save response for the same snippet when a newer save already committed', async () => {
+    let resolveFirstSave!: (res: Response) => void
+    let resolveSecondSave!: (res: Response) => void
+    let patchCount = 0
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        return makeJsonResponse({ snippets: [SAMPLE_SNIPPETS[0]!], total_count: 1 })
+      }
+      if (method === 'PATCH') {
+        patchCount += 1
+        return new Promise<Response>((resolve) => {
+          if (patchCount === 1) resolveFirstSave = resolve
+          else resolveSecondSave = resolve
+        })
+      }
+      return makeJsonResponse({}, 404)
+    })
+
+    render(<Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />)
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+
+    // Start save A
+    fireEvent.click(screen.getByTestId(`snippet-edit-${SAMPLE_SNIPPETS[0]!.id}`))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Title A (Older)' } })
+    fireEvent.click(screen.getByTestId('snippets-save-btn'))
+
+    // Reopen editor while save A is pending and start save B
+    fireEvent.click(screen.getByTestId(`snippet-edit-${SAMPLE_SNIPPETS[0]!.id}`))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Title B (Newer)' } })
+    fireEvent.click(screen.getByTestId('snippets-save-btn'))
+
+    // Resolve B first, then A
+    await act(async () => {
+      resolveSecondSave(makeJsonResponse({ snippet: { ...SAMPLE_SNIPPETS[0]!, title: 'Title B (Newer)' } }))
+      await Promise.resolve()
+    })
+    expect(await screen.findByText('Title B (Newer)')).toBeTruthy()
+
+    await act(async () => {
+      resolveFirstSave(makeJsonResponse({ snippet: { ...SAMPLE_SNIPPETS[0]!, title: 'Title A (Older)' } }))
+      await Promise.resolve()
+    })
+    // Newer Title B must remain intact; older Title A must not overwrite it
+    expect(screen.getByText('Title B (Newer)')).toBeTruthy()
+    expect(screen.queryByText('Title A (Older)')).toBeNull()
+  })
 })

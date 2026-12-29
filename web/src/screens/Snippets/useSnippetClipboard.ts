@@ -56,6 +56,8 @@ interface SharedClipboardSnapshot {
 }
 
 let sharedOwnerToken = 0
+let sharedIssuedSeq = 0
+let sharedLatestCompletedSeq = 0
 let sharedAuthEpoch = 0
 let sharedActiveOwnerInstanceId: number | null = null
 let sharedOwnedSensitive = false
@@ -190,6 +192,8 @@ export function _resetSharedSnippetClipboardForTests(): void {
   stopBadgeTimer()
   stopCountdownTimer()
   sharedOwnerToken = 0
+  sharedIssuedSeq = 0
+  sharedLatestCompletedSeq = 0
   sharedAuthEpoch = 0
   sharedActiveOwnerInstanceId = null
   sharedOwnedSensitive = false
@@ -276,22 +280,23 @@ export function useSnippetClipboard(initialAutoClear = true): ClipboardCopyState
   const copyText = useCallback(
     async (text: string, opts: { key: string; label: string; sensitivity: SnippetSensitivity }) => {
       const myInstanceId = instanceIdRef.current
+      const mySeq = ++sharedIssuedSeq
       const startAuthEpoch = sharedAuthEpoch
-      const startOwnerToken = sharedOwnerToken
       const isSensitiveCopy = opts.sensitivity === 'sensitive'
       const wantsAutoClear = isSensitiveCopy && autoClearSensitive
 
       // Do NOT stop an existing sensitive countdown before the replacement write succeeds!
       const ok = await writeToClipboard(text)
 
-      // Check if this copy was invalidated while in flight (auth loss, unmount with auto-clear, or newer copy won).
+      // Check if this copy was invalidated while in flight (auth loss, unmount with auto-clear, or a later-issued copy already settled).
       const authChanged = startAuthEpoch !== sharedAuthEpoch
-      const superseded = startOwnerToken !== sharedOwnerToken
+      const supersededByLaterCopy = mySeq < sharedLatestCompletedSeq
       const unmountedSensitiveAutoClear = !mountedRef.current && wantsAutoClear
 
       if (authChanged || unmountedSensitiveAutoClear) {
-        // If our sensitive write actually succeeded and no newer copy took ownership, clean it up now!
-        if (ok && isSensitiveCopy && !superseded) {
+        // If our sensitive write actually succeeded and no later-issued copy took ownership, clean it up now!
+        if (ok && isSensitiveCopy && !supersededByLaterCopy) {
+          sharedLatestCompletedSeq = mySeq
           const cleanupToken = ++sharedOwnerToken
           sharedOwnedSensitive = true
           sharedOwnedAutoClear = wantsAutoClear
@@ -302,8 +307,8 @@ export function useSnippetClipboard(initialAutoClear = true): ClipboardCopyState
         return ok
       }
 
-      if (superseded) {
-        // A newer copy already succeeded; do not clobber its ownership or UI state.
+      if (supersededByLaterCopy) {
+        // A later-issued copy already succeeded; do not clobber its ownership or UI state.
         return ok
       }
 
@@ -329,6 +334,7 @@ export function useSnippetClipboard(initialAutoClear = true): ClipboardCopyState
       }
 
       // Replacement write succeeded — now safely transfer ownership and replace any old timers.
+      sharedLatestCompletedSeq = mySeq
       stopBadgeTimer()
       stopCountdownTimer()
       const myToken = ++sharedOwnerToken

@@ -79,6 +79,7 @@ export function Snippets({
   const mutationGenRef = useRef<number>(0)
   const reorderGenRef = useRef<number>(0)
   const editorSessionRef = useRef<number>(0)
+  const saveGenByIdRef = useRef<Map<string, number>>(new Map())
   const createIdemKeyRef = useRef<string | null>(null)
   const clipboard = useSnippetClipboard(true)
 
@@ -95,6 +96,7 @@ export function Snippets({
       mutationGenRef.current += 1
       reorderGenRef.current += 1
       editorSessionRef.current += 1
+      saveGenByIdRef.current.clear()
       createIdemKeyRef.current = null
       setItems([])
       setLoading(false)
@@ -274,6 +276,8 @@ export function Snippets({
     setSaving(true)
     try {
       if (targetEditId) {
+        const mySaveGen = (saveGenByIdRef.current.get(targetEditId) ?? 0) + 1
+        saveGenByIdRef.current.set(targetEditId, mySaveGen)
         const updated = await updateSnippet(
           targetEditId,
           {
@@ -287,10 +291,12 @@ export function Snippets({
           { ...(fetchImpl ? { fetchImpl } : {}) },
         )
         if (!mountedRef.current || epoch !== authEpochRef.current) return
-        loadGenRef.current += 1
-        mutationGenRef.current += 1
-        setLoading(false)
-        setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+        if (saveGenByIdRef.current.get(targetEditId) === mySaveGen) {
+          loadGenRef.current += 1
+          mutationGenRef.current += 1
+          setLoading(false)
+          setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)))
+        }
       } else {
         const idempotencyKey = createIdemKeyRef.current ?? makeSnippetIdempotencyKey()
         createIdemKeyRef.current = idempotencyKey
@@ -338,6 +344,7 @@ export function Snippets({
     try {
       await deleteSnippet(snippet.id, { ...(fetchImpl ? { fetchImpl } : {}) })
       if (!mountedRef.current || epoch !== authEpochRef.current) return
+      saveGenByIdRef.current.set(snippet.id, (saveGenByIdRef.current.get(snippet.id) ?? 0) + 1)
       loadGenRef.current += 1
       mutationGenRef.current += 1
       setLoading(false)

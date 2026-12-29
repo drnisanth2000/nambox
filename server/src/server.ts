@@ -54,6 +54,7 @@ import { SettingsConfigService } from './setup/SettingsConfigService.js';
 import { TaxonomyService } from './setup/TaxonomyService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
 import { TemplateParserService } from './parser/index.js';
+import { SnippetService } from './snippets/index.js';
 import { StoryService } from './stories/index.js';
 import { ViewsService } from './views/index.js';
 import {
@@ -207,6 +208,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.rollingContext = rollingContext;
       appOpts.calendar = { sql, tenantId };
       appOpts.stories = new StoryService({ sql, tenantId });
+      appOpts.snippets = new SnippetService({ sql, tenantId });
       appOpts.templateParser = new TemplateParserService({ sql, tenantId });
       appOpts.stagedAttachments = stagedAttachments;
       const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();

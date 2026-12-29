@@ -8,7 +8,8 @@ export type IconName =
   | 'close' | 'menu' | 'audit' | 'device'
   | 'paperclip' | 'lock' | 'file' | 'mail' | 'clock' | 'calendar' | 'alert' | 'sparkle'
   | 'eye' | 'eyeOff' | 'download' | 'share' | 'printer' | 'edit' | 'check'
-  | 'chevronRight' | 'chevronLeft' | 'unsubscribe';
+  | 'chevronRight' | 'chevronLeft' | 'unsubscribe'
+  | 'copy' | 'grip' | 'arrowUp' | 'arrowDown' | 'image' | 'snippet';
 
 const PATHS: Record<IconName, ReactNode> = {
   collapse: (
@@ -287,6 +288,45 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <circle cx="12" cy="12" r="8.5" />
       <path d="m6.5 6.5 11 11" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
+  grip: (
+    <>
+      <circle cx="9" cy="6.5" r="1.1" />
+      <circle cx="15" cy="6.5" r="1.1" />
+      <circle cx="9" cy="12" r="1.1" />
+      <circle cx="15" cy="12" r="1.1" />
+      <circle cx="9" cy="17.5" r="1.1" />
+      <circle cx="15" cy="17.5" r="1.1" />
+    </>
+  ),
+  arrowUp: (
+    <>
+      <path d="M12 19V5m0 0-5 5m5-5 5 5" />
+    </>
+  ),
+  arrowDown: (
+    <>
+      <path d="M12 5v14m0 0-5-5m5 5 5-5" />
+    </>
+  ),
+  image: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2" />
+      <circle cx="9" cy="9.5" r="1.5" />
+      <path d="m20.5 15.5-5-5L6 19.5" />
+    </>
+  ),
+  snippet: (
+    <>
+      <rect x="4" y="4" width="16" height="16" rx="2.5" />
+      <path d="M8 9h8M8 13h8M8 17h5" />
     </>
   ),
 }

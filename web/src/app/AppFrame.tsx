@@ -22,6 +22,8 @@ import { MyBox } from '../screens/MyBox/MyBox'
 import { Outbox } from '../screens/Outbox/Outbox'
 import { Settings } from '../screens/Settings/Settings'
 import { Setup } from '../screens/Setup/Setup'
+import { Snippets } from '../screens/Snippets/Snippets'
+import { SnippetsQuickPop } from '../screens/Snippets/SnippetsQuickPop'
 import { Snoozed } from '../screens/Snoozed/Snoozed'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
@@ -519,6 +521,18 @@ function Screen({
           {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         />
       )
+    case '/snippets': {
+      const params = new URLSearchParams(search)
+      const initialWs = params.get('workspace')
+      return (
+        <Snippets
+          workspaces={workspaces}
+          initialWorkspace={initialWs}
+          refreshTick={refreshTick}
+          {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        />
+      )
+    }
     case '/settings':
       return <Settings preferences={preferences} onPreferences={onPreferences} />
     case '/devices':
@@ -670,6 +684,7 @@ function AuthenticatedShell({
     }
   }, [])
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [snippetsQuickPopOpen, setSnippetsQuickPopOpen] = useState(false)
   const [newDialogOpen, setNewDialogOpen] = useState(false)
   const [cfReauthExpired, setCfReauthExpired] = useState(false)
   const [taxonomyRefreshTick, setTaxonomyRefreshTick] = useState(0)
@@ -685,6 +700,7 @@ function AuthenticatedShell({
   const newDialogCloseBtnRef = useRef<HTMLButtonElement | null>(null)
   const newDialogOpenerRef = useRef<HTMLElement | null>(null)
   const closePalette = useCallback(() => setPaletteOpen(false), [])
+  const closeSnippetsQuickPop = useCallback(() => setSnippetsQuickPopOpen(false), [])
 
   const openNewDialog = useCallback((opener?: HTMLElement | null) => {
     const validOpener = opener instanceof HTMLElement
@@ -1025,12 +1041,21 @@ function AuthenticatedShell({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        setPaletteOpen(false)
+        setNewDialogOpen(false)
+        setSnippetsQuickPopOpen((open) => !open)
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         setNewDialogOpen(false)
+        setSnippetsQuickPopOpen(false)
         setPaletteOpen((open) => !open)
       } else if (e.key === 'Escape') {
-        if (newDialogOpen) {
+        if (snippetsQuickPopOpen) {
+          e.preventDefault()
+          closeSnippetsQuickPop()
+        } else if (newDialogOpen) {
           e.preventDefault()
           closeNewDialog()
         } else if (expandedWhileCompact && (compact || laptopCompact)) {
@@ -1041,7 +1066,7 @@ function AuthenticatedShell({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [closeNewDialog, compact, expandedWhileCompact, laptopCompact, newDialogOpen])
+  }, [closeNewDialog, closeSnippetsQuickPop, compact, expandedWhileCompact, laptopCompact, newDialogOpen, snippetsQuickPopOpen])
 
   const latest = useRef(preferences)
 
@@ -1270,6 +1295,17 @@ function AuthenticatedShell({
           </div>
 
           <div className={css.topbarRight}>
+            <button
+              type="button"
+              className={css.refreshBtn}
+              aria-label="Open snippets (Cmd+Shift+S)"
+              title="Snippets Quick-Pop (⇧⌘S)"
+              data-testid="topbar-snippets-btn"
+              onClick={() => setSnippetsQuickPopOpen((open) => !open)}
+            >
+              <Icon name="snippet" size={13} />
+              <span>Snippets</span>
+            </button>
             <span
               role="status"
               aria-live="polite"
@@ -1321,6 +1357,13 @@ function AuthenticatedShell({
         labels={labels}
         onClose={closePalette}
         onOpenNew={openNewDialog}
+      />
+
+      <SnippetsQuickPop
+        open={snippetsQuickPopOpen}
+        activeWorkspace={matchWorkspaceRoute(route, search)}
+        {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        onClose={closeSnippetsQuickPop}
       />
 
       <NewModal

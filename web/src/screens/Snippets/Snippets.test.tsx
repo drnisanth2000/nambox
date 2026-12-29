@@ -1,0 +1,301 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import type { SnippetItem } from '../../api/snippets'
+import { fixedClock } from '../../api/clock'
+import { StandInApi } from '../../api/standin/StandInApi'
+import { ApiProvider } from '../../app/ApiContext'
+import { AppFrame } from '../../app/AppFrame'
+import { EmailTab } from '../../components/NewModal/EmailTab'
+import { Snippets } from './Snippets'
+import { SnippetsQuickPop } from './SnippetsQuickPop'
+
+const SAMPLE_SNIPPETS: SnippetItem[] = [
+  {
+    id: '0190f200-0000-7000-8000-000000000001',
+    version_id: '0190f200-0000-7000-8000-000000000101',
+    title: 'Synthetic Office Address',
+    body: 'Suite 402, Harbor View Plaza\n120 Marina Road\nKochi 682011',
+    lines: ['Suite 402, Harbor View Plaza', '120 Marina Road', 'Kochi 682011'],
+    workspace: 'Company',
+    order_index: 0,
+    sensitivity: 'ordinary',
+    media_ref: 'office-map-card.png',
+    tags: ['address', 'shipping'],
+    created_at: '2026-12-28T09:00:00Z',
+    updated_at: '2026-12-28T09:00:00Z',
+  },
+  {
+    id: '0190f200-0000-7000-8000-000000000002',
+    version_id: '0190f200-0000-7000-8000-000000000102',
+    title: 'Synthetic Bank Transfer',
+    body: 'Synthetic Demo Corp\nIFSC: DEMO0001234',
+    lines: ['Synthetic Demo Corp', 'IFSC: DEMO0001234'],
+    workspace: 'Personal',
+    order_index: 1,
+    sensitivity: 'sensitive',
+    media_ref: null,
+    tags: ['finance'],
+    created_at: '2026-12-28T09:05:00Z',
+    updated_at: '2026-12-28T09:05:00Z',
+  },
+]
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+describe('V2-28a Web: Multi-Line Snippets screen, Quick-Pop, and Compose insert', () => {
+  let clipboardWriteMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    clipboardWriteMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: clipboardWriteMock },
+      configurable: true,
+    })
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }))
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('copies full card with top copy icon and single Enter-delimited line with per-line icon', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+
+    render(
+      <Snippets
+        workspaces={[{ key: 'company', label: 'Company' }, { key: 'personal', label: 'Personal' }]}
+        fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+      />,
+    )
+
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+    expect(screen.getByTestId(`snippet-media-badge-${SAMPLE_SNIPPETS[0]!.id}`).textContent).toContain('office-map-card.png')
+    expect(screen.getByTestId(`snippet-sensitive-badge-${SAMPLE_SNIPPETS[1]!.id}`)).toBeTruthy()
+
+    // Full card copy
+    fireEvent.click(screen.getByTestId(`snippet-copy-card-${SAMPLE_SNIPPETS[0]!.id}`))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith(SAMPLE_SNIPPETS[0]!.body)
+    })
+
+    // Per-line copy (line 2 only: "120 Marina Road")
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[0]!.id}-1`))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('120 Marina Road')
+    })
+  })
+
+  it('triggers 30s clipboard auto-clear countdown on sensitive snippet copy and supports Clear now', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+
+    render(
+      <Snippets fetchImpl={fetchMock as unknown as typeof globalThis.fetch} />,
+    )
+
+    expect(await screen.findByText('Synthetic Bank Transfer')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId(`snippet-copy-line-${SAMPLE_SNIPPETS[1]!.id}-1`))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('IFSC: DEMO0001234')
+    })
+
+    const banner = await screen.findByTestId('snippets-copy-banner')
+    expect(banner.textContent).toContain('clearing clipboard in 30s')
+
+    fireEvent.click(screen.getByTestId('snippets-clear-clipboard-now'))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('')
+    })
+  })
+
+  it('filters by workspace and `/` search query, and creates/reorders/deletes snippets', async () => {
+    let store = [...SAMPLE_SNIPPETS]
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && url.includes('/api/v1/snippets')) {
+        return makeJsonResponse({ snippets: store, total_count: store.length })
+      }
+      if (method === 'POST' && url.endsWith('/api/v1/snippets/reorder')) {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as { ids: string[] }
+        store = payload.ids
+          .map((id, idx) => {
+            const found = store.find((s) => s.id === id)
+            return found ? { ...found, order_index: idx } : null
+          })
+          .filter((x): x is SnippetItem => x !== null)
+        return makeJsonResponse({ snippets: store, total_count: store.length })
+      }
+      if (method === 'POST' && url.endsWith('/api/v1/snippets')) {
+        const payload = JSON.parse(String(init?.body ?? '{}')) as {
+          title: string
+          body: string
+          workspace?: string | null
+          sensitivity?: 'ordinary' | 'sensitive'
+          media_ref?: string | null
+          tags?: string[]
+        }
+        const created: SnippetItem = {
+          id: '0190f200-0000-7000-8000-000000000003',
+          version_id: '0190f200-0000-7000-8000-000000000103',
+          title: payload.title,
+          body: payload.body,
+          lines: payload.body.split('\n'),
+          workspace: payload.workspace ?? null,
+          order_index: store.length,
+          sensitivity: payload.sensitivity ?? 'ordinary',
+          media_ref: payload.media_ref ?? null,
+          tags: payload.tags ?? [],
+          created_at: '2026-12-28T10:00:00Z',
+          updated_at: '2026-12-28T10:00:00Z',
+        }
+        store = [...store, created]
+        return makeJsonResponse({ snippet: created }, 201)
+      }
+      if (method === 'DELETE' && url.includes('/api/v1/snippets/')) {
+        const id = url.split('/').pop()!
+        store = store.filter((s) => s.id !== id)
+        return makeJsonResponse({ id, trashed: true })
+      }
+      return makeJsonResponse({}, 404)
+    })
+
+    render(
+      <Snippets
+        workspaces={[{ key: 'company', label: 'Company' }, { key: 'personal', label: 'Personal' }]}
+        fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+      />,
+    )
+
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+
+    // Filter by workspace
+    fireEvent.change(screen.getByTestId('snippets-workspace-filter'), { target: { value: 'Personal' } })
+    expect(screen.queryByText('Synthetic Office Address')).toBeNull()
+    expect(screen.getByText('Synthetic Bank Transfer')).toBeTruthy()
+
+    // Reset workspace filter and test `/` shortcut + search
+    fireEvent.change(screen.getByTestId('snippets-workspace-filter'), { target: { value: '' } })
+    fireEvent.keyDown(window, { key: '/' })
+    const searchInput = screen.getByTestId('snippets-search-input') as HTMLInputElement
+    expect(document.activeElement).toBe(searchInput)
+    fireEvent.change(searchInput, { target: { value: 'marina' } })
+    expect(screen.getByText('Synthetic Office Address')).toBeTruthy()
+    expect(screen.queryByText('Synthetic Bank Transfer')).toBeNull()
+    fireEvent.change(searchInput, { target: { value: '' } })
+
+    // Reorder via Move Down on card 0
+    fireEvent.click(screen.getByTestId(`snippet-move-down-${SAMPLE_SNIPPETS[0]!.id}`))
+    await waitFor(() => {
+      const cards = screen.getAllByTestId(/^snippet-card-/)
+      expect(cards[0]?.getAttribute('data-testid')).toBe(`snippet-card-${SAMPLE_SNIPPETS[1]!.id}`)
+    })
+
+    // Create a new snippet
+    fireEvent.click(screen.getByTestId('snippets-new-btn'))
+    fireEvent.change(screen.getByLabelText('Title'), { target: { value: 'Synthetic Greeting' } })
+    fireEvent.change(screen.getByLabelText(/Lines/), { target: { value: 'Hello there,\nThanks for reaching out.' } })
+    fireEvent.click(screen.getByTestId('snippets-save-btn'))
+    expect(await screen.findByText('Synthetic Greeting')).toBeTruthy()
+
+    // Delete the newly created snippet
+    fireEvent.click(screen.getByTestId('snippet-delete-0190f200-0000-7000-8000-000000000003'))
+    await waitFor(() => {
+      expect(screen.queryByText('Synthetic Greeting')).toBeNull()
+    })
+  })
+
+  it('opens SnippetsQuickPop via Cmd+Shift+S in AppFrame and closes on Escape', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/v1/snippets')) {
+        return makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 })
+      }
+      return makeJsonResponse({}, 404)
+    })
+
+    try {
+      window.history.replaceState({}, '', '/inbox')
+      const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+      render(
+        <ApiProvider api={api}>
+          <AppFrame />
+        </ApiProvider>,
+      )
+
+      expect(await screen.findByRole('heading', { name: /Inbox/ })).toBeTruthy()
+
+      // Cmd+Shift+S opens Quick-Pop
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'S', metaKey: true, shiftKey: true })
+      })
+      expect(await screen.findByTestId('snippets-quickpop')).toBeTruthy()
+      expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+
+      // Escape closes Quick-Pop
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'Escape' })
+      })
+      expect(screen.queryByTestId('snippets-quickpop')).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('supports 1-click snippet insertion inside + New -> Email (EmailTab)', async () => {
+    render(
+      <EmailTab
+        workspaces={['Company', 'Personal']}
+        initialWorkspace="Company"
+        sendAsIdentities={[
+          {
+            workspace: 'Company',
+            address: 'desk@synthetic-company.test',
+            display_name: 'Synthetic Desk',
+            verified: true,
+          },
+        ]}
+        snippets={SAMPLE_SNIPPETS}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('email-insert-snippet-btn'))
+    expect(screen.getByTestId('email-snippet-picker')).toBeTruthy()
+
+    fireEvent.click(screen.getByTestId(`email-snippet-option-${SAMPLE_SNIPPETS[0]!.id}`))
+    const bodyEl = screen.getByLabelText('Message') as HTMLTextAreaElement
+    expect(bodyEl.value).toBe(SAMPLE_SNIPPETS[0]!.body)
+  })
+
+  it('SnippetsQuickPop copies a single line with 1 click', async () => {
+    const fetchMock = vi.fn(async () => makeJsonResponse({ snippets: SAMPLE_SNIPPETS, total_count: 2 }))
+    const onClose = vi.fn()
+
+    render(
+      <SnippetsQuickPop
+        open
+        fetchImpl={fetchMock as unknown as typeof globalThis.fetch}
+        onClose={onClose}
+      />,
+    )
+
+    expect(await screen.findByText('Synthetic Office Address')).toBeTruthy()
+    fireEvent.click(screen.getByTestId(`quickpop-copy-line-${SAMPLE_SNIPPETS[0]!.id}-0`))
+    await waitFor(() => {
+      expect(clipboardWriteMock).toHaveBeenCalledWith('Suite 402, Harbor View Plaza')
+    })
+  })
+})

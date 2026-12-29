@@ -11,6 +11,8 @@ import {
   type EmailRetentionChoice,
   type VerifiedSendAsIdentity,
 } from '../../api/workflows'
+import { listSnippets, type SnippetItem } from '../../api/snippets'
+import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
 import './NewModal.css'
 
@@ -23,6 +25,8 @@ export interface EmailTabProps {
   initialSubject?: string
   /** Verified send-as identities. When omitted, EmailTab loads them from `/api/v1/workflows/send-as` (failing closed to `[]`). */
   sendAsIdentities?: readonly VerifiedSendAsIdentity[]
+  /** Optional preloaded snippets for 1-click compose insertion (when omitted, loaded lazily on button click). */
+  snippets?: readonly SnippetItem[]
   onPropose?: (payload: ComposeEmailPayload, idempotencyKey?: string) => Promise<ComposeEmailResponse>
   onNavigateSettings?: () => void
 }
@@ -49,6 +53,7 @@ export function EmailTab({
   initialTo = '',
   initialSubject = '',
   sendAsIdentities,
+  snippets: providedSnippets,
   onPropose,
   onNavigateSettings,
 }: EmailTabProps) {
@@ -56,6 +61,12 @@ export function EmailTab({
   const [loadingSendAs, setLoadingSendAs] = useState<boolean>(sendAsIdentities === undefined)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState<number>(0)
+
+  const [snippetMenuOpen, setSnippetMenuOpen] = useState<boolean>(false)
+  const [loadedSnippets, setLoadedSnippets] = useState<readonly SnippetItem[]>([])
+  const [loadingSnippets, setLoadingSnippets] = useState<boolean>(false)
+  const [snippetLoadError, setSnippetLoadError] = useState<string | null>(null)
+  const snippetsFetchedRef = useRef<boolean>(false)
 
   const retryLoadSendAs = useCallback(() => {
     setLoadError(null)
@@ -333,7 +344,117 @@ export function EmailTab({
       </div>
 
       <div className="nb-field">
-        <label htmlFor="nb-email-body">Message</label>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+          <label htmlFor="nb-email-body">Message</label>
+          <button
+            type="button"
+            className="nb-btn-secondary"
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', padding: '4px 9px', fontSize: '12px' }}
+            aria-expanded={snippetMenuOpen}
+            data-testid="email-insert-snippet-btn"
+            onClick={() => {
+              const nextOpen = !snippetMenuOpen
+              setSnippetMenuOpen(nextOpen)
+              if (nextOpen && providedSnippets === undefined && !snippetsFetchedRef.current) {
+                snippetsFetchedRef.current = true
+                setLoadingSnippets(true)
+                setSnippetLoadError(null)
+                listSnippets()
+                  .then((res) => {
+                    setLoadedSnippets(res.snippets)
+                  })
+                  .catch((err) => {
+                    snippetsFetchedRef.current = false
+                    setSnippetLoadError(err instanceof Error ? err.message : 'Could not load snippets.')
+                  })
+                  .finally(() => {
+                    setLoadingSnippets(false)
+                  })
+              }
+            }}
+          >
+            <Icon name="snippet" size={13} />
+            <span>Insert snippet</span>
+          </button>
+        </div>
+
+        {snippetMenuOpen && (
+          <div
+            data-testid="email-snippet-picker"
+            style={{
+              border: '1px solid var(--hairline, #DCE5F2)',
+              borderRadius: '10px',
+              background: '#F8FAFD',
+              padding: '8px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '6px',
+              maxHeight: '180px',
+              overflowY: 'auto',
+            }}
+          >
+            {loadingSnippets ? (
+              <span style={{ fontSize: '12px', color: 'var(--text-3, #7488A0)' }}>Loading snippets…</span>
+            ) : snippetLoadError ? (
+              <span style={{ fontSize: '12px', color: '#B91C1C' }}>{snippetLoadError}</span>
+            ) : (() => {
+              const allSnippets = providedSnippets ?? loadedSnippets
+              const wsLower = workspace.trim().toLowerCase()
+              const sorted = [...allSnippets].sort((a, b) => {
+                const aMatch = wsLower && (a.workspace ?? '').toLowerCase() === wsLower ? 0 : (a.workspace ? 2 : 1)
+                const bMatch = wsLower && (b.workspace ?? '').toLowerCase() === wsLower ? 0 : (b.workspace ? 2 : 1)
+                if (aMatch !== bMatch) return aMatch - bMatch
+                return a.order_index - b.order_index
+              })
+              if (sorted.length === 0) {
+                return (
+                  <span style={{ fontSize: '12px', color: 'var(--text-3, #7488A0)' }}>
+                    No snippets saved yet.
+                  </span>
+                )
+              }
+              return sorted.map((snip) => (
+                <button
+                  key={snip.id}
+                  type="button"
+                  data-testid={`email-snippet-option-${snip.id}`}
+                  onClick={() => {
+                    setBody((prev) => (prev.trim() ? `${prev.replace(/\s+$/, '')}\n\n${snip.body}` : snip.body))
+                    setSnippetMenuOpen(false)
+                  }}
+                  style={{
+                    textAlign: 'left',
+                    padding: '6px 8px',
+                    borderRadius: '8px',
+                    border: '1px solid #DCE5F2',
+                    background: '#FFFFFF',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '2px',
+                  }}
+                >
+                  <span style={{ fontSize: '12.5px', fontWeight: 600, color: 'var(--text, #102A43)' }}>
+                    {snip.title}
+                    {snip.workspace ? ` · ${snip.workspace}` : ''}
+                  </span>
+                  <span
+                    style={{
+                      fontSize: '11.5px',
+                      color: 'var(--text-3, #7488A0)',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {snip.lines[0] ?? snip.body}
+                  </span>
+                </button>
+              ))
+            })()}
+          </div>
+        )}
+
         <textarea
           id="nb-email-body"
           placeholder="Write your email…"

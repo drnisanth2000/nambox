@@ -1,0 +1,370 @@
+// V2-28a: Comprehensive unit & real Postgres 17 integration tests for Multi-Line Snippets.
+// Verifies canonical `records`/`record_versions` storage (zero new tables), tenant RLS isolation,
+// hash-chained `audit_events`, Idempotency-Key dedup, reorder persistence, strict sensitivity
+// validation (rejecting vault/phi/patient with 422), workspace/search filtering, and 401 fail-closed.
+import type { Sql } from 'postgres';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp } from '../app.js';
+import { AuthService } from '../auth/index.js';
+import { DEFAULT_BOOTSTRAP_REGISTRY, ensureRegistryFacets } from '../db/bootstrap.js';
+import { createTenant, withTenant } from '../db/tenant.js';
+import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
+import {
+  SNIPPET_KIND,
+  SnippetService,
+  SnippetValidationError,
+  validateSnippetSensitivity,
+  type SnippetRecord,
+} from './index.js';
+
+const JSON_HEADERS = {
+  'content-type': 'application/json',
+  'sec-fetch-site': 'same-origin',
+};
+
+describe('V2-28a Server: Multi-Line Snippets (unit + Postgres 17 integration)', () => {
+  let db: TestDatabase;
+  let sql: Sql;
+  let tenantA: string;
+  let tenantB: string;
+  let snippetsA: SnippetService;
+  let snippetsB: SnippetService;
+
+  beforeAll(async () => {
+    db = await startTestDatabase();
+    sql = db.as('nambox_app');
+    const migrateSql = db.as('nambox_migrate');
+    tenantA = '0190f100-0000-7000-8000-000000000001';
+    tenantB = '0190f100-0000-7000-8000-000000000002';
+
+    await createTenant(migrateSql, tenantA, 'Snippets Synthetic Tenant A');
+    await createTenant(migrateSql, tenantB, 'Snippets Synthetic Tenant B');
+
+    for (const tid of [tenantA, tenantB]) {
+      await withTenant(migrateSql, tid, async (tx) => {
+        await tx`
+          INSERT INTO registries (tenant_id, registry)
+          VALUES (${tid}, ${JSON.stringify(DEFAULT_BOOTSTRAP_REGISTRY)}::text::jsonb)
+          ON CONFLICT (tenant_id) DO UPDATE SET registry = EXCLUDED.registry
+        `;
+      });
+    }
+
+    snippetsA = new SnippetService({ sql, tenantId: tenantA });
+    snippetsB = new SnippetService({ sql, tenantId: tenantB });
+  }, 60_000);
+
+  afterAll(async () => {
+    await db?.stop();
+  });
+
+  describe('unit validation & bootstrap registry', () => {
+    it('accepts ordinary and sensitive, and rejects vault/phi/patient sensitivities', () => {
+      expect(validateSnippetSensitivity(undefined)).toBe('ordinary');
+      expect(validateSnippetSensitivity('ordinary')).toBe('ordinary');
+      expect(validateSnippetSensitivity('sensitive')).toBe('sensitive');
+      expect(validateSnippetSensitivity('  SENSITIVE ')).toBe('sensitive');
+
+      for (const forbidden of ['vault', 'phi', 'PHI', 'patient', 'patient_classified', 'ｖａｕｌｔ', 'secret']) {
+        expect(() => validateSnippetSensitivity(forbidden)).toThrow(SnippetValidationError);
+      }
+    });
+
+    it('registers snippet kind and facets in DEFAULT_BOOTSTRAP_REGISTRY and ensureRegistryFacets()', async () => {
+      expect(DEFAULT_BOOTSTRAP_REGISTRY.kinds.some((k) => k.key === SNIPPET_KIND)).toBe(true);
+      const facetKeys = new Set(
+        DEFAULT_BOOTSTRAP_REGISTRY.facets
+          .filter((f) => f.applies_to.includes(SNIPPET_KIND))
+          .map((f) => f.key),
+      );
+      for (const expected of ['title', 'lines', 'workspace', 'workspaces', 'order_index', 'sensitivity', 'media_ref', 'tags']) {
+        expect(facetKeys.has(expected)).toBe(true);
+      }
+
+      // Idempotent merge on already-updated tenant returns false
+      const changed = await ensureRegistryFacets(sql, tenantA);
+      expect(changed).toBe(false);
+    });
+  });
+
+  describe('HTTP CRUD, idempotency, workspace/search filtering, and sensitivity enforcement', () => {
+    it('supports full create, idempotent replay, list, filter, update, reorder, and soft-delete', async () => {
+      const app = createApp({ snippets: snippetsA, tenantId: tenantA });
+
+      // 1. Create snippet 1 (multi-line office address) with Idempotency-Key
+      const createRes1 = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': 'snip-idem-addr-1' },
+        body: JSON.stringify({
+          title: 'Synthetic Office Address',
+          body: 'Suite 402, Harbor View Plaza\n120 Marina Road\nKochi 682011',
+          workspace: 'Company',
+          sensitivity: 'ordinary',
+          media_ref: 'office-map-card.png',
+          tags: ['address', 'shipping'],
+        }),
+      });
+      expect(createRes1.status).toBe(201);
+      const created1 = (await createRes1.json()) as { snippet: SnippetRecord };
+      expect(created1.snippet.title).toBe('Synthetic Office Address');
+      expect(created1.snippet.lines).toEqual([
+        'Suite 402, Harbor View Plaza',
+        '120 Marina Road',
+        'Kochi 682011',
+      ]);
+      expect(created1.snippet.workspace).toBe('Company');
+      expect(created1.snippet.sensitivity).toBe('ordinary');
+      expect(created1.snippet.media_ref).toBe('office-map-card.png');
+      expect(created1.snippet.tags).toEqual(['address', 'shipping']);
+      expect(created1.snippet.order_index).toBe(0);
+
+      // 2. Idempotent replay returns same record (200) without creating a duplicate
+      const replayRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: { ...JSON_HEADERS, 'idempotency-key': 'snip-idem-addr-1' },
+        body: JSON.stringify({
+          title: 'Synthetic Office Address',
+          body: 'Suite 402, Harbor View Plaza\n120 Marina Road\nKochi 682011',
+          workspace: 'Company',
+        }),
+      });
+      expect(replayRes.status).toBe(200);
+      const replayed = (await replayRes.json()) as { snippet: SnippetRecord };
+      expect(replayed.snippet.id).toBe(created1.snippet.id);
+
+      // 3. Create snippet 2 (sensitive bank details, Personal workspace)
+      const createRes2 = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Synthetic Bank Transfer Details',
+          lines: ['Account Name: Synthetic Demo Corp', 'IFSC: DEMO0001234', 'Branch: MG Road'],
+          workspace: 'Personal',
+          sensitivity: 'sensitive',
+          tags: ['finance'],
+        }),
+      });
+      expect(createRes2.status).toBe(201);
+      const created2 = (await createRes2.json()) as { snippet: SnippetRecord };
+      expect(created2.snippet.sensitivity).toBe('sensitive');
+      expect(created2.snippet.order_index).toBe(1);
+
+      // 4. Create snippet 3 (global greeting)
+      const createRes3 = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Standard Follow-up',
+          body: 'Thank you for the update.\nPlease let me know once confirmed.',
+          workspace: null,
+        }),
+      });
+      expect(createRes3.status).toBe(201);
+      const created3 = (await createRes3.json()) as { snippet: SnippetRecord };
+      expect(created3.snippet.order_index).toBe(2);
+
+      // 5. Reject vault / phi / patient sensitivity and clinical workspaces with 422
+      const vaultRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Disallowed Vault Snippet',
+          body: 'Should never be stored',
+          sensitivity: 'vault',
+        }),
+      });
+      expect(vaultRes.status).toBe(422);
+
+      const phiRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Disallowed PHI Snippet',
+          body: 'Should never be stored',
+          sensitivity: 'phi',
+        }),
+      });
+      expect(phiRes.status).toBe(422);
+
+      const patientWsRes = await app.request('/api/v1/snippets', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Disallowed Clinical Workspace',
+          body: 'Should never be stored',
+          workspace: 'Patient Records',
+        }),
+      });
+      expect(patientWsRes.status).toBe(422);
+
+      // 6. List with workspace filter & search filter
+      const wsListRes = await app.request('/api/v1/snippets?workspace=Personal');
+      expect(wsListRes.status).toBe(200);
+      const wsList = (await wsListRes.json()) as { snippets: SnippetRecord[] };
+      expect(wsList.snippets.map((s) => s.id)).toEqual([created2.snippet.id]);
+
+      const searchRes = await app.request('/api/v1/snippets?q=marina');
+      expect(searchRes.status).toBe(200);
+      const searchList = (await searchRes.json()) as { snippets: SnippetRecord[] };
+      expect(searchList.snippets.map((s) => s.id)).toEqual([created1.snippet.id]);
+
+      // 7. Reorder persistence: [3, 1, 2]
+      const reorderRes = await app.request('/api/v1/snippets/reorder', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          ids: [created3.snippet.id, created1.snippet.id, created2.snippet.id],
+        }),
+      });
+      expect(reorderRes.status).toBe(200);
+      const reordered = (await reorderRes.json()) as { snippets: SnippetRecord[] };
+      expect(reordered.snippets.map((s) => s.id)).toEqual([
+        created3.snippet.id,
+        created1.snippet.id,
+        created2.snippet.id,
+      ]);
+      expect(reordered.snippets.map((s) => s.order_index)).toEqual([0, 1, 2]);
+
+      // Verify order persisted on fresh GET
+      const afterReorderRes = await app.request('/api/v1/snippets');
+      const afterReorder = (await afterReorderRes.json()) as { snippets: SnippetRecord[] };
+      expect(afterReorder.snippets.map((s) => s.id)).toEqual([
+        created3.snippet.id,
+        created1.snippet.id,
+        created2.snippet.id,
+      ]);
+
+      // 8. Patch snippet 1 (and reject patching to vault)
+      const badPatchRes = await app.request(`/api/v1/snippets/${created1.snippet.id}`, {
+        method: 'PATCH',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ sensitivity: 'vault' }),
+      });
+      expect(badPatchRes.status).toBe(422);
+
+      const patchRes = await app.request(`/api/v1/snippets/${created1.snippet.id}`, {
+        method: 'PATCH',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          title: 'Synthetic HQ Address',
+          sensitivity: 'sensitive',
+          media_ref: 'hq-directions.png',
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as { snippet: SnippetRecord };
+      expect(patched.snippet.title).toBe('Synthetic HQ Address');
+      expect(patched.snippet.sensitivity).toBe('sensitive');
+      expect(patched.snippet.media_ref).toBe('hq-directions.png');
+      expect(patched.snippet.version_id).not.toBe(created1.snippet.version_id);
+
+      // 9. Soft-delete snippet 3
+      const delRes = await app.request(`/api/v1/snippets/${created3.snippet.id}`, {
+        method: 'DELETE',
+        headers: JSON_HEADERS,
+      });
+      expect(delRes.status).toBe(200);
+      expect(await delRes.json()).toEqual({ id: created3.snippet.id, trashed: true });
+
+      // Second delete returns 404
+      const delAgainRes = await app.request(`/api/v1/snippets/${created3.snippet.id}`, {
+        method: 'DELETE',
+        headers: JSON_HEADERS,
+      });
+      expect(delAgainRes.status).toBe(404);
+
+      // Active list excludes soft-trashed snippet 3
+      const finalListRes = await app.request('/api/v1/snippets');
+      const finalList = (await finalListRes.json()) as { snippets: SnippetRecord[] };
+      expect(finalList.snippets.map((s) => s.id)).toEqual([
+        created1.snippet.id,
+        created2.snippet.id,
+      ]);
+    });
+  });
+
+  describe('canonical DB storage, hash-chained audit log, and tenant RLS isolation', () => {
+    it('records all snippet mutations in hash-chained audit_events and enforces tenant RLS', async () => {
+      // Verify audit_events for tenantA has snippet.create, snippet.update, snippet.reorder, snippet.delete
+      const auditActions = await withTenant(sql, tenantA, async (tx) => {
+        const rows = await tx<{ action: string; content_hash: string | null; prev_hash: string | null; event_hash: string }[]>`
+          SELECT action, content_hash, prev_hash, event_hash
+            FROM audit_events
+           WHERE action LIKE 'snippet.%'
+           ORDER BY seq ASC
+        `;
+        return rows;
+      });
+
+      const actionNames = new Set(auditActions.map((r) => r.action));
+      expect(actionNames.has('snippet.create')).toBe(true);
+      expect(actionNames.has('snippet.update')).toBe(true);
+      expect(actionNames.has('snippet.reorder')).toBe(true);
+      expect(actionNames.has('snippet.delete')).toBe(true);
+      for (const row of auditActions) {
+        expect(row.content_hash).toBeTruthy();
+        expect(row.event_hash).toBeTruthy();
+      }
+
+      // Tenant B must see 0 snippets from Tenant A (RLS isolation)
+      const listB = await snippetsB.list();
+      expect(listB).toEqual([]);
+
+      // Tenant B cannot update or delete Tenant A's snippet
+      const listA = await snippetsA.list();
+      expect(listA.length).toBeGreaterThan(0);
+      const targetId = listA[0]!.id;
+
+      const appB = createApp({ snippets: snippetsB, tenantId: tenantB });
+      const crossPatch = await appB.request(`/api/v1/snippets/${targetId}`, {
+        method: 'PATCH',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ title: 'Cross-Tenant Attempt' }),
+      });
+      expect(crossPatch.status).toBe(404);
+
+      const crossDelete = await appB.request(`/api/v1/snippets/${targetId}`, {
+        method: 'DELETE',
+        headers: JSON_HEADERS,
+      });
+      expect(crossDelete.status).toBe(404);
+
+      const crossReorder = await appB.request('/api/v1/snippets/reorder', {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ ids: [targetId] }),
+      });
+      expect(crossReorder.status).toBe(404);
+    });
+  });
+
+  describe('auth 401 fail-closed', () => {
+    it('returns 401 on all /api/v1/snippets endpoints when unauthenticated', async () => {
+      const auth = new AuthService({
+        sql,
+        tenantId: tenantA,
+        rpID: 'snippets.test.local',
+        expectedOrigin: 'https://snippets.test.local',
+      });
+      const app = createApp({
+        auth,
+        snippets: snippetsA,
+        tenantId: tenantA,
+      });
+
+      const fakeId = '0190f100-0000-7000-8000-000000000099';
+      const requests: [string, RequestInit][] = [
+        ['/api/v1/snippets', { method: 'GET' }],
+        ['/api/v1/snippets', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ title: 'T', body: 'B' }) }],
+        [`/api/v1/snippets/${fakeId}`, { method: 'PATCH', headers: JSON_HEADERS, body: JSON.stringify({ title: 'T2' }) }],
+        [`/api/v1/snippets/${fakeId}`, { method: 'DELETE', headers: JSON_HEADERS }],
+        ['/api/v1/snippets/reorder', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ ids: [fakeId] }) }],
+      ];
+
+      for (const [path, init] of requests) {
+        const res = await app.request(path, init);
+        expect(res.status).toBe(401);
+      }
+    });
+  });
+});

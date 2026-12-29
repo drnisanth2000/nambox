@@ -140,12 +140,14 @@ NAMBOX_TENANT_NAME='NamBox Staging (Synthetic)' \
     -e NAMBOX_VERIFY_PASSWORD -e NAMBOX_PURGE_PASSWORD -e NAMBOX_TENANT_NAME \
     nambox_staging node server/dist/server/src/db/bootstrap.js
 unset POSTGRES_ADMIN_URL NAMBOX_MIGRATE_PASSWORD NAMBOX_APP_PASSWORD NAMBOX_VERIFY_PASSWORD NAMBOX_PURGE_PASSWORD
-# 3. Start the staging server, wait until healthy, and seed 1,000 synthetic @example.test emails.
-docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --wait nambox_staging \
+# 3. Start the staging server + Presidio PII/HIPAA-18 service (plus persistent nambox_staged_attachments
+#    volume mounted at /data/staged_attachments), wait until healthy, and seed 1,000 synthetic @example.test emails.
+docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml up -d --build --wait nambox_staging presidio_staging \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml exec -T nambox_staging \
     env NAMBOX_STAGING=true node server/dist/server/scripts/seed-staging.js \
   && docker compose --env-file deploy/.env.staging -f deploy/compose.staging.yml --profile tunnel up -d cloudflared_staging
 # Omit the final `&& ... --profile tunnel ...` line if STAGING_CLOUDFLARE_TUNNEL_TOKEN is not set.
+# `presidio_staging` listens on internal port 3000 (`PRESIDIO_URL=http://presidio_staging:3000`) on `nambox_staging_db` with zero host ports published.
 ```
 
 ---
@@ -192,6 +194,8 @@ NAMBOX_STUDY_START=<study-start-iso-utc>
 > - `NAMBOX_TRUSTED_SENDERS` (optional) accepts a comma-separated list of trusted sender email addresses or domains added to the Mixed-Sender Protection and Spam Rescue Watchdog allowlist (`server/src/guards/`).
 > - `NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES` (optional) sets the Spam Rescue Watchdog background scan interval in minutes (defaults to `20`, clamped to `15`–`30` minutes in `server/src/server.ts`); background scans only run when `NAMBOX_INBOUND_MAIL_SYNC=true` (and `NAMBOX_GMAIL_ADDRESS` is set).
 > - `NAMBOX_ZOHO_PARSER_CMD` and `NAMBOX_ZOHO_PARSER_TIMEOUT_MS` (optional, forwarded in `deploy/compose.yml`) configure the isolated Zoho reseller parser worker slot (`V2-27`, `server/src/zoho/parserSlot.ts`). When `NAMBOX_ZOHO_PARSER_CMD` is unset, NamBox fails closed (`503 parser_not_configured`) and never spawns a subprocess; `NAMBOX_ZOHO_PARSER_TIMEOUT_MS` defaults to `10000` ms (values `< 500` fall back to `10000`, capped at `30000` ms). Because `deploy/Dockerfile` ships a minimal Node.js image without Python or `zoho-worker/` baked in, see [`zoho-worker/README.md`](../zoho-worker/README.md) for container-side read-only mount setup (`../zoho-worker:/opt/nambox/zoho-worker:ro`) and supplying either a standalone Linux Arm64 executable or a thin `python3` overlay image.
+> - **Encrypted reply attachment staging (`NAMBOX_STAGED_ATTACHMENTS_DIR`):** Both `deploy/compose.yml` and `deploy/compose.staging.yml` mount a persistent Docker volume (`nambox_staged_attachments`) at `/data/staged_attachments` (`node:node`-owned via `deploy/Dockerfile`) for AES-256-GCM staged reply attachments (`D9`, wiped deterministically on send/draft/cancel/expiry/logout/`401`/erase).
+> - **Live Presidio PII/HIPAA-18 scrubbing (`V2-01`, `D12`):** `deploy/compose.yml` wires `PRESIDIO_URL=http://presidio:5001` against the internal `presidio` service (`--profile on-demand`, `PRESIDIO_PORT=5001`, zero published host ports); start it with `--profile on-demand` when enabling live `V2-01` Patient cloud scrubbing.
 > - **PWA manifest & iPhone Shortcuts behind Cloudflare Zero Trust:** `/manifest.webmanifest` is served same-origin with `Content-Type: application/manifest+json; charset=utf-8` (`server/src/web/static.ts`) for adaptive Tablet/Phone installability. When hosting behind Cloudflare Zero Trust, iPhone Apple Shortcuts posting to `POST /api/v1/capture` with a scoped NamBox capture bearer token can include optional `CF-Access-Client-Id` and `CF-Access-Client-Secret` service token headers (see `server/src/capture/tokens.ts`) so requests pass Cloudflare Access cleanly.
 > - Before approved Gmail actions can run on a fresh install, once `nambox` is running (`docker compose -f deploy/compose.yml up -d`), save your Gmail App Password into NamBox's sealed `SecretStore` via stdin (never in `.env`, tracked files, or command arguments):
 >
@@ -254,6 +258,7 @@ NAMBOX_SECRET_KEYS="$(oci secrets secret-bundle get \
 test -n "$NAMBOX_SECRET_KEYS"
 NAMBOX_SECRET_KEYS="$NAMBOX_SECRET_KEYS" \
   docker compose -f deploy/compose.yml up -d nambox cloudflared
+# Add `--profile on-demand` (and `presidio`) if enabling live V2-01 Patient scrubbing on production.
 ```
 
 ---

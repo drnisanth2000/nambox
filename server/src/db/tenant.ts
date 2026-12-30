@@ -2,18 +2,35 @@ import type { Sql, TransactionSql } from 'postgres';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+export interface WithTenantOptions {
+  isolationLevel?: 'REPEATABLE READ';
+  readOnly?: boolean;
+}
+
 /**
  * The one way to open a transaction for a tenant (§11.5). The tenant is set
  * with set_config(..., true), which is SET LOCAL: it dies with the
  * transaction, so a pooled connection never carries it to the next request.
+ * When `opts.isolationLevel` or `opts.readOnly` is provided, `SET TRANSACTION`
+ * runs as the very first statement before `set_config` as required by Postgres.
  */
 export async function withTenant<T>(
   sql: Sql,
   tenantId: string,
   work: (tx: TransactionSql) => Promise<T>,
+  opts?: WithTenantOptions,
 ): Promise<T> {
   if (!UUID.test(tenantId)) throw new Error('a tenant id must be a lowercase uuid');
   return (await sql.begin(async (tx) => {
+    if (opts?.isolationLevel === 'REPEATABLE READ') {
+      if (opts.readOnly) {
+        await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`;
+      } else {
+        await tx`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`;
+      }
+    } else if (opts?.readOnly) {
+      await tx`SET TRANSACTION READ ONLY`;
+    }
     await tx`SELECT set_config('app.tenant_id', ${tenantId}, true)`;
     return work(tx);
   })) as T;

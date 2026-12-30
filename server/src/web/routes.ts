@@ -52,7 +52,9 @@ import {
   mountImprintAndAccountingRoutes,
   type ImprintAndAccountingRouteDeps,
 } from '../parser/imprint/index.js';
+import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
+import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
 import {
   StagedAttachmentError,
   type StagedAttachmentStore,
@@ -263,6 +265,8 @@ export interface ApiRouterDeps {
   calendar?: CalendarRouteDeps;
   /** Optional R3-19/R3-20 Canonical Stories & Multi-Sender Matcher service. */
   stories?: StoryService;
+  /** Optional V2-28a Multi-Line Snippets service. */
+  snippets?: SnippetService;
   /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
   templateParser?: TemplateParserService;
   /** Optional W2-D2/W2-D5 Imprint PDF recipe engine & Accounting Connector routes. */
@@ -277,6 +281,8 @@ export interface ApiRouterDeps {
     attachmentName?: string;
     attachmentIndex?: number;
   }) => Promise<Buffer | Uint8Array | null>;
+  /** Optional W2-3 CA FY Zip/CSV Export & Bank Reconciliation route dependencies. */
+  finance?: CaFinanceRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1544,6 +1550,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
   });
 
+  mountSnippetsRoutes(api, {
+    ...(deps.snippets ? { snippets: deps.snippets } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+  });
+
   mountParserTemplateRoutes(api, {
     ...(deps.templateParser ? { templateParser: deps.templateParser } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
@@ -1740,6 +1751,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.records ? { records: deps.records } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     ...deps.imprintAndAccounting,
+  });
+
+  mountCaFinanceRoutes(api, {
+    ...deps.finance,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

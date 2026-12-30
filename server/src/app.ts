@@ -65,10 +65,12 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.rollingContext !== undefined
     || opts.calendar !== undefined
     || opts.stories !== undefined
+    || opts.snippets !== undefined
     || opts.templateParser !== undefined
     || opts.imprintAndAccounting !== undefined
     || opts.stagedAttachments !== undefined
     || opts.fetchMailAttachment !== undefined
+    || opts.finance !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -106,12 +108,14 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.rollingContext !== undefined ? { rollingContext: opts.rollingContext } : {}),
       ...(opts.calendar !== undefined ? { calendar: opts.calendar } : {}),
       ...(opts.stories !== undefined ? { stories: opts.stories } : {}),
+      ...(opts.snippets !== undefined ? { snippets: opts.snippets } : {}),
       ...(opts.templateParser !== undefined ? { templateParser: opts.templateParser } : {}),
       ...(opts.imprintAndAccounting !== undefined
         ? { imprintAndAccounting: opts.imprintAndAccounting }
         : {}),
       ...(opts.stagedAttachments !== undefined ? { stagedAttachments: opts.stagedAttachments } : {}),
       ...(opts.fetchMailAttachment !== undefined ? { fetchMailAttachment: opts.fetchMailAttachment } : {}),
+      ...(opts.finance !== undefined ? { finance: opts.finance } : {}),
     }));
   }
 

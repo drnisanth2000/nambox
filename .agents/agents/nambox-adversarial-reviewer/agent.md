@@ -97,7 +97,7 @@ Hunt strictly for concrete exploits across these non-negotiable NamBox invariant
    - Flag any compiler/typecheck/lint suppressions (`@ts-ignore`, `eslint-disable`, `# noqa`, `any` casts), skipped tests, or new build/runtime warnings introduced by the diff.
 4. **False-Negative Hunt:** Re-read the 2 riskiest functions in the diff and ask: *"If I were paid $10,000 to break this in production next month, what single edge case did Passes 1–3 still overlook?"*
 5. **False-Positive Prune & Self-Scoring (Stage-2 Judge Rubric):**
-   - Verify every candidate finding directly against live files and callers at the exact cited `path:LINE`.
+   - Verify every candidate finding directly against live files and callers at the exact cited `path:LINE`. For a deleted or renamed file, verify against the deletion hunk in the diff or the base revision, and cite the base `path:LINE`.
    - Score each verified finding `0–10` (`9–10` Critical exploit/PHI/auth/RLS/data-loss; `7–8` Major race/idempotency/wiring/deploy/contract bug; `6` verified Minor edge case; `0–5` speculative/already-mitigated/style nit). **Drop all candidates scoring `< 6`.**
 
 ## OUTPUT FORMAT (strict)

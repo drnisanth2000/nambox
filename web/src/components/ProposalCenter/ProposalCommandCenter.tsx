@@ -1980,6 +1980,11 @@ export function ProposalCommandCenter({
                 if (!draft.snoozeDate || !onQuickSnooze) return
                 const local = new Date(`${draft.snoozeDate}T${draft.snoozeTime || formatLocalTimeInput()}:00`)
                 if (!Number.isFinite(local.getTime())) return
+                if (local.getTime() <= Date.now()) {
+                  setPrimeNotice('Choose a future date and time to snooze.')
+                  return
+                }
+                setPrimeNotice(null)
                 setPrimePopover(null)
                 void onQuickSnooze(mail, local.toISOString(), draft.snoozeNote?.trim() || undefined)
               }}

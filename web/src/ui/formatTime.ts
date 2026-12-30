@@ -200,9 +200,14 @@ export function formatLocalTimeInput(date: Date = new Date()): string {
  * Returns "" when adding `hours` crosses midnight so an optional end-time input never precedes start time.
  */
 export function addHoursSameDayLocalTimeInput(date: Date = new Date(), hours: number = 1): string {
+  if (!Number.isFinite(hours) || hours <= 0) return ''
   const safe = Number.isFinite(date.getTime()) ? date : new Date()
   const shifted = new Date(safe.getTime() + hours * 60 * 60 * 1000)
+  if (!Number.isFinite(shifted.getTime())) return ''
   if (formatLocalDateInput(shifted) !== formatLocalDateInput(safe)) return ''
-  return formatLocalTimeInput(shifted)
+  const startTime = formatLocalTimeInput(safe)
+  const shiftedTime = formatLocalTimeInput(shifted)
+  if (shiftedTime <= startTime) return ''
+  return shiftedTime
 }
 

@@ -1501,12 +1501,13 @@ describe('ProposalCommandCenter (V2-36)', () => {
   it('defaults Snooze and Calendar prime popovers to current local date and time', () => {
     vi.useFakeTimers()
     try {
-      vi.setSystemTime(new Date(2026, 11, 30, 14, 25, 0))
+      vi.setSystemTime(new Date(2026, 11, 30, 14, 25, 30))
+      const onQuickSnooze = vi.fn(async () => {})
       render(
         <ProposalCommandCenter
           mail={makeSyntheticMail()}
           tagOptions={TAG_OPTIONS}
-          onQuickSnooze={vi.fn(async () => {})}
+          onQuickSnooze={onQuickSnooze}
           onIgnoreAndBin={vi.fn()}
           onCommit={vi.fn()}
           onDeleteForever={vi.fn()}
@@ -1516,6 +1517,12 @@ describe('ProposalCommandCenter (V2-36)', () => {
       fireEvent.click(screen.getByTestId('prime-action-snooze'))
       expect((screen.getByLabelText('Snooze date') as HTMLInputElement).value).toBe('2026-12-30')
       expect((screen.getByLabelText('Snooze time') as HTMLInputElement).value).toBe('14:25')
+
+      // Clicking Snooze immediately at current minute keeps popover open with notice instead of hitting server 422
+      fireEvent.click(screen.getByTestId('confirm-snooze-btn'))
+      expect(onQuickSnooze).not.toHaveBeenCalled()
+      expect(screen.getByTestId('prime-snooze-popover')).toBeTruthy()
+      expect(screen.getByText(/Choose a future date and time to snooze/i)).toBeTruthy()
 
       fireEvent.click(screen.getByTestId('prime-action-calendar'))
       expect((screen.getByLabelText('Calendar date') as HTMLInputElement).value).toBe('2026-12-30')

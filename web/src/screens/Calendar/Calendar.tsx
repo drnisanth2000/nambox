@@ -13,7 +13,12 @@ import {
   type CalendarEventsResponse,
 } from '../../api/wave4'
 import { Icon } from '../../app/icons'
-import { formatLocalTime } from '../../ui/formatTime'
+import {
+  addHoursSameDayLocalTimeInput,
+  formatLocalDateInput,
+  formatLocalTime,
+  formatLocalTimeInput,
+} from '../../ui/formatTime'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import css from './Calendar.module.css'
 
@@ -26,18 +31,9 @@ export interface CalendarProps {
   fetchImpl?: typeof globalThis.fetch
 }
 
-function defaultTomorrowDateStr(): string {
-  const d = new Date()
-  d.setDate(d.getDate() + 1)
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
 function combineLocalDateTimeToIso(dateStr: string, timeStr: string): string | null {
   if (!dateStr) return null
-  const safeTime = timeStr || '10:00'
+  const safeTime = timeStr || formatLocalTimeInput()
   const local = new Date(`${dateStr}T${safeTime}:00`)
   if (!Number.isFinite(local.getTime())) return null
   return local.toISOString()
@@ -51,12 +47,12 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
   const [busyId, setBusyId] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
 
-  // + New Event inline form state
+  // + New Event inline form state (defaults to current local date & time)
   const [formOpen, setFormOpen] = useState(false)
   const [title, setTitle] = useState('')
-  const [dateStr, setDateStr] = useState(() => defaultTomorrowDateStr())
-  const [startTime, setStartTime] = useState('10:00')
-  const [endTime, setEndTime] = useState('11:00')
+  const [dateStr, setDateStr] = useState(() => formatLocalDateInput())
+  const [startTime, setStartTime] = useState(() => formatLocalTimeInput())
+  const [endTime, setEndTime] = useState(() => addHoursSameDayLocalTimeInput(new Date(), 1))
   const [location, setLocation] = useState('')
   const [notes, setNotes] = useState('')
 
@@ -133,7 +129,11 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
       if (!mountedRef.current) return
       requestGenRef.current += 1
       setItems((prev) => [created, ...prev])
+      const now = new Date()
       setTitle('')
+      setDateStr(formatLocalDateInput(now))
+      setStartTime(formatLocalTimeInput(now))
+      setEndTime(addHoursSameDayLocalTimeInput(now, 1))
       setLocation('')
       setNotes('')
       setFormOpen(false)
@@ -184,7 +184,14 @@ export function Calendar({ refreshTick = 0, onMutated, loadEvents, fetchImpl }: 
           className={css.primaryBtn}
           data-testid="calendar-new-event-toggle"
           onClick={() => {
-            setFormOpen((v) => !v)
+            const nextOpen = !formOpen
+            if (nextOpen) {
+              const now = new Date()
+              setDateStr(formatLocalDateInput(now))
+              setStartTime(formatLocalTimeInput(now))
+              setEndTime(addHoursSameDayLocalTimeInput(now, 1))
+            }
+            setFormOpen(nextOpen)
             setError(null)
           }}
         >

@@ -160,4 +160,36 @@ describe('Calendar screen (R3-17)', () => {
     const pastList = screen.getByTestId('calendar-past-list')
     expect(pastList.textContent).toContain('Last Month Audit')
   })
+
+  it('defaults + New Event date and start/end times to current local date and time', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const fixedNow = new Date(2026, 11, 30, 14, 25, 0)
+      vi.setSystemTime(fixedNow)
+
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+        total_count: 0,
+        items: [],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+
+      render(<Calendar fetchImpl={fetchMock as unknown as typeof fetch} />)
+      await screen.findByTestId('calendar-screen')
+
+      fireEvent.click(screen.getByTestId('calendar-new-event-toggle'))
+      expect((screen.getByLabelText('Event date') as HTMLInputElement).value).toBe('2026-12-30')
+      expect((screen.getByLabelText('Start time') as HTMLInputElement).value).toBe('14:25')
+      expect((screen.getByLabelText('End time') as HTMLInputElement).value).toBe('15:25')
+
+      // Re-opening near midnight keeps current local date/time and omits end time rather than wrapping backward
+      fireEvent.click(screen.getByTestId('calendar-new-event-toggle'))
+      vi.setSystemTime(new Date(2026, 11, 30, 23, 30, 0))
+      fireEvent.click(screen.getByTestId('calendar-new-event-toggle'))
+      expect((screen.getByLabelText('Event date') as HTMLInputElement).value).toBe('2026-12-30')
+      expect((screen.getByLabelText('Start time') as HTMLInputElement).value).toBe('23:30')
+      expect((screen.getByLabelText('End time') as HTMLInputElement).value).toBe('')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
+

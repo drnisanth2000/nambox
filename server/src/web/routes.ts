@@ -48,6 +48,7 @@ import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntell
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
 import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
 import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
+import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import {
   StagedAttachmentError,
@@ -255,6 +256,8 @@ export interface ApiRouterDeps {
   calendar?: CalendarRouteDeps;
   /** Optional R3-19/R3-20 Canonical Stories & Multi-Sender Matcher service. */
   stories?: StoryService;
+  /** Optional V2-28a Multi-Line Snippets service. */
+  snippets?: SnippetService;
   /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
   templateParser?: TemplateParserService;
   /** Optional R3-18 Encrypted staged attachment store for outgoing replies/sends/drafts. */
@@ -1504,6 +1507,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   mountStoriesRoutes(api, {
     ...(deps.stories ? { stories: deps.stories } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+  });
+
+  mountSnippetsRoutes(api, {
+    ...(deps.snippets ? { snippets: deps.snippets } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
   });
 

@@ -1,11 +1,19 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
+import { SettingsConfigService } from '../setup/SettingsConfigService.js';
+import {
+  createHttpServerPdfUnlocker,
+  ServerPdfUnlockError,
+  type ServerPdfUnlocker,
+} from './serverPdfUnlock.js';
+import { mountFilingRoutes } from './routes.js';
 import type { ActionProposal, ActionType, KillSwitchState } from '../../../web/src/api/contract.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { createGmailAttachmentFetcher } from '../pdf/propose.js';
-import { FakeGDriveClient } from './gdrive.js';
+import { FakeGDriveClient, hashPdfBytes } from './gdrive.js';
 import {
   executeApprovedFiling,
   proposeUnifiedFiling,
@@ -686,5 +694,282 @@ describe('Unified GDrive | Mac | Both filing coordinator (GB5, V2-10, V2-25)', (
     expect(extracted.equals(samplePdf)).toBe(true);
     expect(rawMail.every((b) => b === 0)).toBe(true);
     extracted.fill(0);
+  });
+
+  it('W2-D4: preserves Mac-only qpdf default when allowServerPdfUnlock is false and unlocks in RAM when opted in', async () => {
+    const { store, proposals } = makeMemoryFilingStore();
+    const gdrive = new FakeGDriveClient();
+    const encryptedPdf = Buffer.from('%PDF-1.4\n%SYNTHETIC-ENCRYPTED\n%%EOF', 'utf8');
+    const encryptedHash = hashPdfBytes(encryptedPdf);
+    const unlockedPdf = Buffer.from('%PDF-1.4\n%SYNTHETIC-UNLOCKED\n%%EOF', 'utf8');
+
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-pw-optin',
+      attachmentName: 'statement.pdf',
+      attachmentHash: encryptedHash,
+      target: 'gdrive',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-05-14',
+      passwordProtected: true,
+      idempotencyKey: 'w2-d4-pw-1',
+    });
+    proposals.set(proposed.id, { ...proposed, state: 'approved' });
+
+    const unlockSpy = vi.fn(async () => ({
+      pagesText: ['Bank: Synthetic Metro Bank'],
+      unlockedPdfBytes: Buffer.from(unlockedPdf),
+    }));
+    const unlocker: ServerPdfUnlocker = { unlockInMemory: unlockSpy };
+
+    // 1. Default (allowServerPdfUnlock omitted / false) MUST preserve Mac-only rejection
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          fetchPdfBytes: async () => Buffer.from(encryptedPdf),
+          serverPdfUnlocker: unlocker,
+        },
+        proposed.id,
+      ),
+    ).rejects.toThrow(/Mac helper first/i);
+    expect(unlockSpy).not.toHaveBeenCalled();
+
+    // 2. Opt-in (allowServerPdfUnlock: true) unlocks in RAM, wipes encrypted buffer, uploads unlocked PDF
+    let fetchedEncryptedRef: Buffer | null = null;
+    let returnedUnlockedRef: Buffer | null = null;
+    const optInUnlocker: ServerPdfUnlocker = {
+      async unlockInMemory(req) {
+        expect(req.password).toBe('synth-pw-42');
+        returnedUnlockedRef = Buffer.from(unlockedPdf);
+        return {
+          pagesText: ['Bank: Synthetic Metro Bank'],
+          unlockedPdfBytes: returnedUnlockedRef,
+        };
+      },
+    };
+
+    const outcome = await executeApprovedFiling(
+      {
+        store,
+        gdrive,
+        allowServerPdfUnlock: true,
+        serverPdfUnlocker: optInUnlocker,
+        resolvePdfPassword: async () => 'synth-pw-42',
+        fetchPdfBytes: async () => {
+          fetchedEncryptedRef = Buffer.from(encryptedPdf);
+          return fetchedEncryptedRef;
+        },
+      },
+      proposed.id,
+    );
+
+    expect(outcome.proposal.outcome).toBe('committed');
+    expect(outcome.receipt.destinations.gdrive).toBe('done');
+    expect(gdrive.uploadCalls).toBe(1);
+    expect(fetchedEncryptedRef!.every((b) => b === 0)).toBe(true);
+    expect(returnedUnlockedRef!.every((b) => b === 0)).toBe(true);
+  });
+
+  it('W2-D4: SettingsConfigService defaults allow_server_pdf_unlock to false and gates sealed password retrieval', async () => {
+    const map = new Map<string, string>();
+    const settings = new SettingsConfigService({
+      tenantId: '00000000-0000-0000-0000-000000000001',
+      secrets: {
+        async get(_t, name) { return map.get(name) ?? null; },
+        async put(_t, name, value) { map.set(name, value); },
+        async remove(_t, name) { return map.delete(name); },
+      },
+    });
+
+    expect(await settings.getPdfUnlockSettings()).toEqual({ allow_server_pdf_unlock: false });
+    await settings.saveSealedPdfPassword('hdfc_stmt', 'synth-pw-42');
+
+    // Fails closed with 403 while opt-in is false
+    await expect(settings.getSealedPdfPassword('hdfc_stmt')).rejects.toMatchObject({
+      status: 403,
+      code: 'server_pdf_unlock_disabled',
+    });
+
+    // Succeeds once explicitly opted in
+    expect(await settings.savePdfUnlockSettings({ allow_server_pdf_unlock: true })).toEqual({
+      allow_server_pdf_unlock: true,
+    });
+    expect(await settings.getSealedPdfPassword('hdfc_stmt')).toBe('synth-pw-42');
+    expect(await settings.removeSealedPdfPassword('hdfc_stmt')).toBe(true);
+  });
+
+  it('W2-D4: uses canonical filename, seals terminal invalid_password, wipes HTTP body buffer, and gates /filing/propose opt-in', async () => {
+    const { store, proposals } = makeMemoryFilingStore();
+    const gdrive = new FakeGDriveClient();
+    const encryptedPdf = Buffer.from('%PDF-1.4\n%SYNTHETIC-ENCRYPTED\n%%EOF', 'utf8');
+    const encryptedHash = hashPdfBytes(encryptedPdf);
+
+    // 1. Decision A2: file_name is null at propose time, and named canonically after server unlock
+    const proposed = await proposeUnifiedFiling(store, {
+      mailId: 'mail-pw-canon',
+      attachmentName: 'scan.pdf',
+      attachmentHash: encryptedHash,
+      target: 'gdrive',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-05-14',
+      passwordProtected: true,
+      allowServerPdfUnlock: true,
+      idempotencyKey: 'w2-d4-canon-1',
+    });
+    expect(proposed.params.file_name).toBeNull();
+    proposals.set(proposed.id, { ...proposed, state: 'approved' });
+
+    // Verify canonical YYYY-MM-DD filename is used on GDrive upload after server unlock
+    const gdriveCanon = new FakeGDriveClient();
+    const okUnlocker: ServerPdfUnlocker = {
+      async unlockInMemory() {
+        return {
+          pagesText: ['Bank: Synthetic Metro Bank'],
+          unlockedPdfBytes: Buffer.from('%PDF-1.4\n%UNLOCKED\n%%EOF', 'utf8'),
+        };
+      },
+    };
+    const okProp = await proposeUnifiedFiling(store, {
+      mailId: 'mail-pw-canon-ok',
+      attachmentName: 'scan.pdf',
+      attachmentHash: encryptedHash,
+      target: 'gdrive',
+      workspace: 'Personal',
+      category: 'Bank Statements',
+      documentDate: '2026-05-14',
+      passwordProtected: true,
+      allowServerPdfUnlock: true,
+      idempotencyKey: 'w2-d4-canon-ok-1',
+    });
+    proposals.set(okProp.id, { ...okProp, state: 'approved' });
+    await executeApprovedFiling(
+      {
+        store,
+        gdrive: gdriveCanon,
+        allowServerPdfUnlock: true,
+        serverPdfUnlocker: okUnlocker,
+        resolvePdfPassword: async () => 'synth-pw',
+        fetchPdfBytes: async () => Buffer.from(encryptedPdf),
+        now: () => new Date('2026-05-14T10:00:00Z'),
+      },
+      okProp.id,
+    );
+    expect([...gdriveCanon.files.values()][0]?.name).toBe('2026-05-14 Personal Bank Statements.pdf');
+
+    // 2. Permanent invalid_password error seals outcome='failed' with pdf_unlock_invalid_password
+    const badPwUnlocker: ServerPdfUnlocker = {
+      async unlockInMemory() {
+        throw new ServerPdfUnlockError(422, 'invalid_password', 'PDF password is incorrect');
+      },
+    };
+    await expect(
+      executeApprovedFiling(
+        {
+          store,
+          gdrive,
+          allowServerPdfUnlock: true,
+          serverPdfUnlocker: badPwUnlocker,
+          resolvePdfPassword: async () => 'wrong-pw',
+          fetchPdfBytes: async () => Buffer.from(encryptedPdf),
+        },
+        proposed.id,
+      ),
+    ).rejects.toBeInstanceOf(ServerPdfUnlockError);
+    const failedProp = proposals.get(proposed.id);
+    expect(failedProp?.outcome).toBe('failed');
+    expect((failedProp?.receipt as { error_code?: string })?.error_code).toBe('pdf_unlock_invalid_password');
+
+    // 3. createHttpServerPdfUnlocker wipes the transmitted Uint8Array body buffer in finally
+    let capturedBody: Uint8Array | null = null;
+    const httpUnlocker = createHttpServerPdfUnlocker({
+      baseUrl: 'http://pdf-unlock.internal:5002',
+      fetchImpl: (async (_url: unknown, init?: RequestInit) => {
+        capturedBody = init?.body as Uint8Array;
+        return new Response(JSON.stringify({ ok: true, page_count: 1, pages_text: ['Hello'] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+    await httpUnlocker.unlockInMemory({
+      encryptedBytes: Buffer.from(encryptedPdf),
+      password: 'synth-secret-password',
+    });
+    expect(capturedBody).not.toBeNull();
+    expect(capturedBody!.every((b) => b === 0)).toBe(true);
+
+    // 4. /filing/propose allows protected gdrive when opt-in + unlocker configured, and rejects when disabled
+    const appDisabled = new Hono();
+    mountFilingRoutes(appDisabled, { records: store, allowServerPdfUnlock: false, serverPdfUnlocker: badPwUnlocker });
+    const resDisabled = await appDisabled.request('/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'k-dis-1' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'scan.pdf',
+        attachment_hash: encryptedHash,
+        target: 'gdrive',
+        workspace: 'Personal',
+        category: 'Bank Statements',
+        document_date: '2026-05-14',
+        password_protected: true,
+      }),
+    });
+    expect(resDisabled.status).toBe(422);
+
+    const appEnabled = new Hono();
+    mountFilingRoutes(appEnabled, { records: store, allowServerPdfUnlock: true, serverPdfUnlocker: badPwUnlocker });
+    const resEnabled = await appEnabled.request('/filing/propose', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': 'k-en-1' },
+      body: JSON.stringify({
+        mail_id: 'mail-1',
+        attachment_name: 'scan.pdf',
+        attachment_hash: encryptedHash,
+        target: 'gdrive',
+        workspace: 'Personal',
+        category: 'Bank Statements',
+        document_date: '2026-05-14',
+        password_protected: true,
+      }),
+    });
+    expect(resEnabled.status).toBe(201);
+    const createdProp = (await resEnabled.json()) as { params: Record<string, unknown> };
+    expect(createdProp.params.file_name).toBeNull();
+
+    // 5. POST /filing/execute/:id returns structured 422 on invalid_password and forwards/wipes unlocked_pdf_base64
+    let handoffBufRef: Buffer | undefined;
+    const appExec = new Hono();
+    mountFilingRoutes(appExec, {
+      executeProposal: async (id, opts) => {
+        if (id === 'bad-pw') {
+          throw new ServerPdfUnlockError(422, 'invalid_password', 'PDF password is incorrect');
+        }
+        handoffBufRef = opts?.unlockedPdfBytes;
+        return {
+          proposal: okProp,
+          receipt: { target: 'both', destinations: { gdrive: 'done', mac: 'done' } },
+          skippedGDrive: false,
+          skippedMac: true,
+        };
+      },
+    });
+    const badPwRes = await appExec.request('/filing/execute/bad-pw', { method: 'POST' });
+    expect(badPwRes.status).toBe(422);
+    expect(await badPwRes.json()).toMatchObject({ code: 'pdf_unlock_invalid_password' });
+
+    const handoffRes = await appExec.request('/filing/execute/ok-both', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        unlocked_pdf_base64: Buffer.from('%PDF-1.4\n%UNLOCKED\n%%EOF', 'utf8').toString('base64'),
+      }),
+    });
+    expect(handoffRes.status).toBe(200);
+    expect(handoffBufRef).toBeDefined();
+    expect(handoffBufRef!.every((b) => b === 0)).toBe(true);
   });
 });

@@ -73,11 +73,16 @@ services:
       NAMBOX_DECISION_MODEL: ${NAMBOX_DECISION_MODEL:-}
       NAMBOX_STUDY_START: ${NAMBOX_STUDY_START:-}
       NAMBOX_GDRIVE_CLIENT_ID: ${NAMBOX_GDRIVE_CLIENT_ID:-}
+      NAMBOX_GDRIVE_CLIENT_SECRET: ${NAMBOX_GDRIVE_CLIENT_SECRET:-}
       NAMBOX_GDRIVE_REDIRECT_URI: ${NAMBOX_GDRIVE_REDIRECT_URI:-}
       NAMBOX_TRUSTED_SENDERS: ${NAMBOX_TRUSTED_SENDERS:-}
       NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES: ${NAMBOX_SPAM_WATCHDOG_INTERVAL_MINUTES:-}
       NAMBOX_ZOHO_PARSER_CMD: ${NAMBOX_ZOHO_PARSER_CMD:-}
       NAMBOX_ZOHO_PARSER_TIMEOUT_MS: ${NAMBOX_ZOHO_PARSER_TIMEOUT_MS:-}
+      NAMBOX_FINANCE_PARSER_CMD: ${NAMBOX_FINANCE_PARSER_CMD:-}
+      NAMBOX_FINANCE_PARSER_TIMEOUT_MS: ${NAMBOX_FINANCE_PARSER_TIMEOUT_MS:-}
+      # Reached only when both `--profile pdf-unlock` is started AND tenant opt-in `allow_server_pdf_unlock` is true (default false).
+      PDF_UNLOCK_URL: ${PDF_UNLOCK_URL:-http://pdf_unlock:5002}
       NAMBOX_STAGED_ATTACHMENTS_DIR: /data/staged_attachments
     volumes:
       - nambox_staged_attachments:/data/staged_attachments
@@ -95,6 +100,7 @@ services:
       - nambox_edge
       - nambox_db
       - nambox_presidio
+      - nambox_pdf_unlock
     deploy:
       resources:
         limits:
@@ -121,6 +127,32 @@ services:
         limits:
           # spaCy small English model + Presidio analyzer; tune after #70 measurements.
           memory: 768M
+
+  pdf_unlock:
+    # W2-D4 (Rule 6 Approved): Opt-in RAM-only PyMuPDF unlock & text extraction helper.
+    # Disabled by default; start explicitly with `docker compose --profile pdf-unlock up -d`.
+    # Isolated on nambox_pdf_unlock (`internal: true`) with read-only rootfs and 256M cap.
+    profiles: ["pdf-unlock"]
+    image: ${PDF_UNLOCK_IMAGE:-nambox-pdf-unlock:local}
+    build:
+      context: ../pdf-unlock
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 256m
+    environment:
+      PDF_UNLOCK_PORT: ${PDF_UNLOCK_PORT:-5002}
+    networks:
+      - nambox_pdf_unlock
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          memory: 256M
 
   cloudflared:
     image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:2025.11.1}
@@ -153,6 +185,10 @@ networks:
     internal: true
   nambox_presidio:
     # Presidio network connecting only nambox and presidio (spec §9).
+    driver: bridge
+    internal: true
+  nambox_pdf_unlock:
+    # Internal-only network connecting only nambox and optional pdf_unlock (W2-D4).
     driver: bridge
     internal: true
 

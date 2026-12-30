@@ -53,7 +53,20 @@ import { SetupService } from './setup/SetupService.js';
 import { SettingsConfigService } from './setup/SettingsConfigService.js';
 import { TaxonomyService } from './setup/TaxonomyService.js';
 import { BudgetService, StudyService, ThreeWayStudyService } from './study/index.js';
-import { TemplateParserService } from './parser/index.js';
+import {
+  createPgImprintRecipeStore,
+  ImprintRecipeService,
+  TemplateParserService,
+} from './parser/index.js';
+import {
+  createDbFilingStore,
+  createHttpServerPdfUnlocker,
+  executeApprovedFiling,
+  GDriveApiError,
+  HttpGDriveClient,
+  loadGDriveToken,
+  saveGDriveToken,
+} from './filing/index.js';
 import { SnippetService } from './snippets/index.js';
 import { StoryService } from './stories/index.js';
 import { ViewsService } from './views/index.js';
@@ -210,6 +223,11 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.stories = new StoryService({ sql, tenantId });
       appOpts.snippets = new SnippetService({ sql, tenantId });
       appOpts.templateParser = new TemplateParserService({ sql, tenantId });
+      appOpts.imprintAndAccounting = {
+        imprint: new ImprintRecipeService({
+          store: createPgImprintRecipeStore(sql, tenantId),
+        }),
+      };
       appOpts.stagedAttachments = stagedAttachments;
       const decisionModelEnv = env.NAMBOX_DECISION_MODEL?.trim();
       let validatedDecisionModel: string | undefined;
@@ -265,13 +283,150 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.devices = new DevicePairingService({ sql, tenantId });
       const devicesForFiling = appOpts.devices;
       const gdriveClientId = env.NAMBOX_GDRIVE_CLIENT_ID?.trim() || undefined;
+      const gdriveClientSecret = env.NAMBOX_GDRIVE_CLIENT_SECRET?.trim() || undefined;
       const gdriveRedirectUri = env.NAMBOX_GDRIVE_REDIRECT_URI?.trim() || undefined;
+      const pdfUnlockUrl = env.PDF_UNLOCK_URL?.trim() || undefined;
+      const serverPdfUnlocker = pdfUnlockUrl
+        ? createHttpServerPdfUnlocker({ baseUrl: pdfUnlockUrl })
+        : undefined;
+      const allowServerPdfUnlock = async () =>
+        (await settingsConfig.getPdfUnlockSettings()).allow_server_pdf_unlock;
+      const resolvePdfPassword = async (proposal: { params: Record<string, unknown> }) => {
+        const hash = typeof proposal.params.attachment_hash === 'string'
+          ? proposal.params.attachment_hash.trim().toLowerCase()
+          : '';
+        if (/^[0-9a-f]{16,}$/.test(hash)) {
+          const perDoc = await settingsConfig.getSealedPdfPassword(`att_${hash.slice(0, 16)}`);
+          if (perDoc) return perDoc;
+        }
+        return settingsConfig.getSealedPdfPassword('default');
+      };
+      const filingStore = createDbFilingStore(sql, tenantId, appOpts.records as ServerApi);
+      const gdriveClient = new HttpGDriveClient({
+        getAccessToken: async () => {
+          const token = await loadGDriveToken(secrets, tenantId);
+          if (!token?.access_token) {
+            throw new GDriveApiError('Google Drive is not connected for this tenant.', 401);
+          }
+          const expMs = token.expires_at ? Date.parse(token.expires_at) : Number.NaN;
+          const needsRefresh = !Number.isNaN(expMs) && expMs <= Date.now() + 60_000;
+          if (!needsRefresh) {
+            return token.access_token;
+          }
+          if (!token.refresh_token || !gdriveClientId || !gdriveClientSecret) {
+            throw new GDriveApiError(
+              'Google Drive access token expired; please reconnect Google Drive in Settings.',
+              401,
+            );
+          }
+          const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              client_id: gdriveClientId,
+              client_secret: gdriveClientSecret,
+              refresh_token: token.refresh_token,
+              grant_type: 'refresh_token',
+            }).toString(),
+          });
+          if (!refreshRes.ok) {
+            throw new GDriveApiError(
+              'Google Drive token refresh failed; please reconnect Google Drive in Settings.',
+              401,
+            );
+          }
+          const refreshed = (await refreshRes.json()) as {
+            access_token?: string;
+            expires_in?: number;
+            scope?: string;
+          };
+          if (!refreshed.access_token) {
+            throw new GDriveApiError(
+              'Google Drive token refresh returned no access token; please reconnect Google Drive.',
+              401,
+            );
+          }
+          const nextExpiresAt = typeof refreshed.expires_in === 'number' && refreshed.expires_in > 0
+            ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
+            : token.expires_at;
+          await saveGDriveToken(
+            secrets,
+            tenantId,
+            {
+              ...token,
+              access_token: refreshed.access_token,
+              ...(nextExpiresAt ? { expires_at: nextExpiresAt } : {}),
+              ...(refreshed.scope ? { scope: refreshed.scope } : {}),
+            },
+            { kind: 'system', id: null },
+          );
+          return refreshed.access_token;
+        },
+      });
       appOpts.filing = {
         secretStore: secrets,
         tenantId,
+        gdrive: gdriveClient,
         macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
+        ...(serverPdfUnlocker
+          ? {
+              serverPdfUnlocker,
+              allowServerPdfUnlock,
+              resolvePdfPassword,
+            }
+          : {}),
+        executeProposal: async (proposalId: string, opts?: { unlockedPdfBytes?: Buffer }) =>
+          executeApprovedFiling(
+            {
+              store: filingStore,
+              gdrive: gdriveClient,
+              ...(serverPdfUnlocker
+                ? {
+                    allowServerPdfUnlock,
+                    serverPdfUnlocker,
+                    resolvePdfPassword,
+                  }
+                : {}),
+              fetchUnlockedPdfBytes: async () => {
+                if (!opts?.unlockedPdfBytes || opts.unlockedPdfBytes.length === 0) {
+                  throw new ApiError(
+                    422,
+                    'invalid_params',
+                    'Password-protected target="both" Drive completion requires unlocked_pdf_base64 from your Mac helper.',
+                  );
+                }
+                return Buffer.from(opts.unlockedPdfBytes);
+              },
+              fetchPdfBytes: async (proposal) => {
+                const mailId = typeof proposal.params.mail_id === 'string' ? proposal.params.mail_id : '';
+                const attachmentHash = typeof proposal.params.attachment_hash === 'string'
+                  ? proposal.params.attachment_hash
+                  : '';
+                if (!appOpts.fetchJobAttachment) {
+                  throw new Error('Gmail attachment fetcher is not configured for server filing.');
+                }
+                const bytes = await appOpts.fetchJobAttachment({
+                  job: {
+                    id: proposal.id,
+                    action_type: 'pdf.file',
+                    params: proposal.params,
+                    about_record_id: proposal.about_record_id,
+                    action_hash: proposal.action_hash,
+                    expires_at: proposal.expires_at,
+                  } as never,
+                  mailId,
+                  attachmentHash,
+                });
+                if (!bytes) {
+                  throw new Error('Attachment bytes could not be retrieved from Gmail.');
+                }
+                return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+              },
+            },
+            proposalId,
+          ),
       };
       const setupForWorkflows = appOpts.setup as SetupService;
       appOpts.workflows = {

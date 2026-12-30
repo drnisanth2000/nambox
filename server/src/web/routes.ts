@@ -48,6 +48,10 @@ import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntell
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
 import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
 import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
+import {
+  mountImprintAndAccountingRoutes,
+  type ImprintAndAccountingRouteDeps,
+} from '../parser/imprint/index.js';
 import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
@@ -245,6 +249,10 @@ export interface ApiRouterDeps {
     | 'deleteAiProvider'
     | 'testSavedAiProvider'
     | 'resolveActiveProviderCredentials'
+    | 'getPdfUnlockSettings'
+    | 'savePdfUnlockSettings'
+    | 'saveSealedPdfPassword'
+    | 'removeSealedPdfPassword'
   >>;
   /** Optional canonical Postgres-backed tenant TaxonomyService (R3-04, D1, D2). */
   taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig' | 'saveTaxonomyConfig' | 'addTaxonomyItem'>
@@ -261,6 +269,8 @@ export interface ApiRouterDeps {
   snippets?: SnippetService;
   /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
   templateParser?: TemplateParserService;
+  /** Optional W2-D2/W2-D5 Imprint PDF recipe engine & Accounting Connector routes. */
+  imprintAndAccounting?: ImprintAndAccountingRouteDeps;
   /** Optional R3-18 Encrypted staged attachment store for outgoing replies/sends/drafts. */
   stagedAttachments?: StagedAttachmentStore;
   /** Optional on-demand attachment fetcher for POST /api/v1/mail/attachments/stage-from-mail. */
@@ -1379,6 +1389,33 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     return c.json({ identities });
   });
 
+  api.get('/settings/pdf-unlock', async (c) => {
+    if (!deps.settingsConfig?.getPdfUnlockSettings) return notBuiltResponse(c);
+    return c.json(await deps.settingsConfig.getPdfUnlockSettings());
+  });
+
+  api.post('/settings/pdf-unlock', async (c) => {
+    if (!deps.settingsConfig?.savePdfUnlockSettings) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    return c.json(await deps.settingsConfig.savePdfUnlockSettings(body));
+  });
+
+  api.post('/settings/pdf-unlock/passwords', async (c) => {
+    if (!deps.settingsConfig?.saveSealedPdfPassword) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const keyId = typeof body.key_id === 'string' ? body.key_id : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    await deps.settingsConfig.saveSealedPdfPassword(keyId, password);
+    return c.json({ ok: true, key_id: keyId.trim().toLowerCase() }, 200);
+  });
+
+  api.delete('/settings/pdf-unlock/passwords/:keyId', async (c) => {
+    if (!deps.settingsConfig?.removeSealedPdfPassword) return notBuiltResponse(c);
+    const keyId = c.req.param('keyId');
+    const removed = await deps.settingsConfig.removeSealedPdfPassword(keyId);
+    return c.json({ ok: true, key_id: keyId.trim().toLowerCase(), removed });
+  });
+
   api.get('/settings/ai-provider', async (c) => {
     if (!deps.settingsConfig) return notBuiltResponse(c);
     return c.json(await deps.settingsConfig.getAiProviderConfig());
@@ -1708,6 +1745,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.zoho,
+  });
+
+  mountImprintAndAccountingRoutes(api, {
+    ...(deps.records ? { records: deps.records } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+    ...deps.imprintAndAccounting,
   });
 
   mountCaFinanceRoutes(api, {

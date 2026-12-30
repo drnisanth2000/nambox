@@ -66,4 +66,12 @@ export {
   type ProposeUnifiedFilingInput,
   type UnifiedFilingReceipt,
 } from './orchestrator.js';
+export {
+  createHttpServerPdfUnlocker,
+  ServerPdfUnlockError,
+  type HttpServerPdfUnlockerOptions,
+  type ServerPdfUnlocker,
+  type ServerPdfUnlockRequest,
+  type ServerPdfUnlockResponse,
+} from './serverPdfUnlock.js';
 export { mountFilingRoutes, type FilingRouteDeps } from './routes.js';

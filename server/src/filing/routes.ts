@@ -9,8 +9,10 @@ import {
   createDrivePkceState,
   deleteGDriveToken,
   GDRIVE_REQUIRED_SCOPE,
+  GDriveApiError,
   GDriveScopeError,
   loadGDriveToken,
+  wipeBuffer,
   type GDriveClient,
   type GDriveSecretStore,
 } from './gdrive.js';
@@ -19,7 +21,11 @@ import {
   DEFAULT_FILING_ROOT,
   FilingPathError,
 } from './indiaFy.js';
-import { proposeUnifiedFiling } from './orchestrator.js';
+import {
+  proposeUnifiedFiling,
+  type ExecuteFilingOutcome,
+} from './orchestrator.js';
+import { ServerPdfUnlockError, type ServerPdfUnlocker } from './serverPdfUnlock.js';
 
 export interface FilingRouteDeps {
   records?: Pick<NamBoxApi, 'createActionProposal'>;
@@ -31,6 +37,17 @@ export interface FilingRouteDeps {
   rootFolderName?: string;
   /** Whether a Mac helper device is available/paired. */
   macAvailable?: boolean | (() => boolean | Promise<boolean>);
+  /** W2-D4 opt-in flag for server-side in-memory PDF unlock (default false). */
+  allowServerPdfUnlock?: boolean | (() => Promise<boolean>);
+  /** W2-D4 optional in-memory PyMuPDF unlock client (only used when opted in). */
+  serverPdfUnlocker?: ServerPdfUnlocker;
+  /** W2-D4 optional sealed password resolver (only invoked when allowServerPdfUnlock === true). */
+  resolvePdfPassword?: (proposal: import('../../../web/src/api/contract.js').ActionProposal) => Promise<string | null>;
+  /** Optional approved pdf.file proposal executor (executes via executeApprovedFiling). */
+  executeProposal?: (
+    proposalId: string,
+    opts?: { unlockedPdfBytes?: Buffer },
+  ) => Promise<ExecuteFilingOutcome>;
   /** Called with generated PKCE verifier (never returned in HTTP response). */
   onPkceCreated?: (state: string, codeVerifier: string) => void | Promise<void>;
   /** Called after token removal and cache flush on disconnect. */
@@ -249,7 +266,13 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         422,
       );
     }
-    if (body.target === 'gdrive' && body.password_protected === true) {
+    const serverUnlockAllowed = Boolean(
+      deps.serverPdfUnlocker
+      && (typeof deps.allowServerPdfUnlock === 'function'
+        ? await deps.allowServerPdfUnlock()
+        : deps.allowServerPdfUnlock === true),
+    );
+    if (body.target === 'gdrive' && body.password_protected === true && !serverUnlockAllowed) {
       return c.json(
         { code: 'invalid_params', message: 'Password-protected PDFs must target mac or both so your Mac helper can unlock them first.' },
         422,
@@ -299,6 +322,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
           ...(typeof body.folder === 'string' ? { folder: body.folder } : {}),
           fileName: typeof body.file_name === 'string' ? body.file_name : null,
           passwordProtected: body.password_protected === true,
+          ...(serverUnlockAllowed ? { allowServerPdfUnlock: true } : {}),
           ...(typeof body.rationale === 'string' ? { rationale: body.rationale } : {}),
           aboutRecordId: typeof body.about_record_id === 'string' ? body.about_record_id : null,
           idempotencyKey,
@@ -310,7 +334,94 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
       if (err instanceof FilingPathError) {
         return c.json({ code: 'invalid_filing_path', message: err.message }, 422);
       }
+      if (err instanceof ApiError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
       throw err;
+    }
+  });
+
+  api.post('/filing/execute/:id', async (c) => {
+    if (!deps.executeProposal) {
+      return c.json({ code: 'not_built', message: 'Filing execution is not configured.' }, 501);
+    }
+    const proposalId = c.req.param('id')?.trim() ?? '';
+    if (!proposalId) {
+      return c.json({ code: 'invalid_params', message: 'Proposal id is required.' }, 422);
+    }
+    let unlockedPdfBytes: Buffer | undefined;
+    const rawBody = await c.req.text();
+    if (rawBody.trim() !== '') {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        return c.json({ code: 'invalid_json', message: 'Request body must be valid JSON.' }, 400);
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return c.json({ code: 'invalid_params', message: 'Request body must be a JSON object.' }, 422);
+      }
+      const obj = parsed as Record<string, unknown>;
+      if (obj.unlocked_pdf_base64 !== undefined) {
+        if (typeof obj.unlocked_pdf_base64 !== 'string' || !obj.unlocked_pdf_base64.trim()) {
+          return c.json({ code: 'invalid_params', message: 'unlocked_pdf_base64 must be a non-empty base64 string.' }, 422);
+        }
+        unlockedPdfBytes = Buffer.from(obj.unlocked_pdf_base64.trim(), 'base64');
+        if (unlockedPdfBytes.length === 0) {
+          return c.json({ code: 'invalid_params', message: 'unlocked_pdf_base64 decoded to empty bytes.' }, 422);
+        }
+      }
+    }
+    try {
+      const outcome = await deps.executeProposal(
+        proposalId,
+        unlockedPdfBytes ? { unlockedPdfBytes } : undefined,
+      );
+      deps.onProposalCreated?.();
+      return c.json(outcome, 200);
+    } catch (err) {
+      if (err instanceof ServerPdfUnlockError) {
+        if (err.code === 'invalid_password') {
+          return c.json(
+            { code: 'pdf_unlock_invalid_password', message: 'PDF password is missing or incorrect.' },
+            422,
+          );
+        }
+        if (err.code === 'payload_too_large' || err.status === 413) {
+          return c.json(
+            { code: 'pdf_unlock_payload_too_large', message: 'PDF exceeds server unlock size limit.' },
+            413,
+          );
+        }
+        return c.json(
+          { code: 'pdf_unlock_failed', message: 'Server-side in-memory PDF unlock failed.' },
+          502,
+        );
+      }
+      if (err instanceof GDriveApiError && err.status === 401) {
+        return c.json(
+          {
+            code: 'gdrive_reconnect_required',
+            message: 'Google Drive access token expired; please reconnect Google Drive in Settings.',
+          },
+          401,
+        );
+      }
+      if (err instanceof FilingPathError) {
+        return c.json({ code: 'invalid_filing_path', message: err.message }, 422);
+      }
+      if (err instanceof ApiError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      if (err instanceof Error && /not found/i.test(err.message)) {
+        return c.json({ code: 'not_found', message: err.message }, 404);
+      }
+      if (err instanceof Error && (/approved action proposal/i.test(err.message) || /kill switch/i.test(err.message))) {
+        return c.json({ code: 'not_approved', message: err.message }, 409);
+      }
+      throw err;
+    } finally {
+      if (unlockedPdfBytes) wipeBuffer(unlockedPdfBytes);
     }
   });
 }

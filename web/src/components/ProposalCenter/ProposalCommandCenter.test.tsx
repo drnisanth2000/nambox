@@ -1497,5 +1497,33 @@ describe('ProposalCommandCenter (V2-36)', () => {
       window.removeEventListener('nambox:stories-updated', updatedSpy)
     }
   })
+
+  it('defaults Snooze and Calendar prime popovers to current local date and time', () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 30, 14, 25, 0))
+      render(
+        <ProposalCommandCenter
+          mail={makeSyntheticMail()}
+          tagOptions={TAG_OPTIONS}
+          onQuickSnooze={vi.fn(async () => {})}
+          onIgnoreAndBin={vi.fn()}
+          onCommit={vi.fn()}
+          onDeleteForever={vi.fn()}
+        />,
+      )
+
+      fireEvent.click(screen.getByTestId('prime-action-snooze'))
+      expect((screen.getByLabelText('Snooze date') as HTMLInputElement).value).toBe('2026-12-30')
+      expect((screen.getByLabelText('Snooze time') as HTMLInputElement).value).toBe('14:25')
+
+      fireEvent.click(screen.getByTestId('prime-action-calendar'))
+      expect((screen.getByLabelText('Calendar date') as HTMLInputElement).value).toBe('2026-12-30')
+      expect((screen.getByLabelText('Calendar time') as HTMLInputElement).value).toBe('14:25')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
+
 

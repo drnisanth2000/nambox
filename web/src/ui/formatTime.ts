@@ -171,3 +171,38 @@ export function formatAuditReason(reason: string): string {
   if (known) return known
   return trimmed.replace(/_/g, ' ')
 }
+
+/**
+ * Formats a Date as a local calendar date string ("YYYY-MM-DD") for <input type="date">.
+ * Uses the browser's local timezone (IST on devices in India) so saved values match wall-clock selection.
+ */
+export function formatLocalDateInput(date: Date = new Date()): string {
+  const safe = Number.isFinite(date.getTime()) ? date : new Date()
+  const y = safe.getFullYear()
+  const m = String(safe.getMonth() + 1).padStart(2, '0')
+  const day = String(safe.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * Formats a Date as a 24-hour local time string ("HH:MM") for <input type="time">.
+ * Uses the browser's local timezone (IST on devices in India).
+ */
+export function formatLocalTimeInput(date: Date = new Date()): string {
+  const safe = Number.isFinite(date.getTime()) ? date : new Date()
+  const h = String(safe.getHours()).padStart(2, '0')
+  const m = String(safe.getMinutes()).padStart(2, '0')
+  return `${h}:${m}`
+}
+
+/**
+ * Returns a local "HH:MM" string shifted forward by `hours` when it remains on the same local calendar day.
+ * Returns "" when adding `hours` crosses midnight so an optional end-time input never precedes start time.
+ */
+export function addHoursSameDayLocalTimeInput(date: Date = new Date(), hours: number = 1): string {
+  const safe = Number.isFinite(date.getTime()) ? date : new Date()
+  const shifted = new Date(safe.getTime() + hours * 60 * 60 * 1000)
+  if (formatLocalDateInput(shifted) !== formatLocalDateInput(safe)) return ''
+  return formatLocalTimeInput(shifted)
+}
+

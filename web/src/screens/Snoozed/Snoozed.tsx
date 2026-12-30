@@ -12,7 +12,7 @@ import {
 import { useOptionalWriteCount } from '../../app/ApiContext'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
-import { formatLocalTime } from '../../ui/formatTime'
+import { formatLocalDateInput, formatLocalTime, formatLocalTimeInput } from '../../ui/formatTime'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import css from './Snoozed.module.css'
 
@@ -27,27 +27,19 @@ export interface SnoozedProps {
 
 function toDateInputValue(iso: string): string {
   const d = new Date(iso)
-  if (!Number.isFinite(d.getTime())) {
-    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
-    return tomorrow.toISOString().slice(0, 10)
-  }
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
+  if (!Number.isFinite(d.getTime())) return formatLocalDateInput()
+  return formatLocalDateInput(d)
 }
 
 function toTimeInputValue(iso: string): string {
   const d = new Date(iso)
-  if (!Number.isFinite(d.getTime())) return '09:00'
-  const h = String(d.getHours()).padStart(2, '0')
-  const m = String(d.getMinutes()).padStart(2, '0')
-  return `${h}:${m}`
+  if (!Number.isFinite(d.getTime())) return formatLocalTimeInput()
+  return formatLocalTimeInput(d)
 }
 
 function combineLocalDateTimeToIso(dateStr: string, timeStr: string): string | null {
   if (!dateStr) return null
-  const safeTime = timeStr || '09:00'
+  const safeTime = timeStr || formatLocalTimeInput()
   const local = new Date(`${dateStr}T${safeTime}:00`)
   if (!Number.isFinite(local.getTime())) return null
   return local.toISOString()
@@ -62,8 +54,8 @@ export function Snoozed({ refreshTick = 0, onMutated, loadSnoozed, fetchImpl }: 
   const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set())
   const pendingIdsRef = useRef<Set<string>>(new Set())
   const [rescheduleId, setRescheduleId] = useState<string | null>(null)
-  const [rescheduleDate, setRescheduleDate] = useState('')
-  const [rescheduleTime, setRescheduleTime] = useState('09:00')
+  const [rescheduleDate, setRescheduleDate] = useState(() => formatLocalDateInput())
+  const [rescheduleTime, setRescheduleTime] = useState(() => formatLocalTimeInput())
   const [rescheduleNote, setRescheduleNote] = useState('')
   const initialRescheduleRef = useRef<{ id: string; date: string; time: string; iso: string } | null>(null)
   const [eventTick, setEventTick] = useState(0)

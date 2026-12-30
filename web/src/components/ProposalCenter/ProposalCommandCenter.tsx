@@ -46,7 +46,7 @@ import {
 } from '../../api/wave5'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
-import { formatLocalTime } from '../../ui/formatTime'
+import { formatLocalDateInput, formatLocalTime, formatLocalTimeInput } from '../../ui/formatTime'
 import { FilingPicker, type FilingProposalDraft } from '../FilingPicker'
 import { TagChipInput } from '../TagChipInput/TagChipInput'
 import { AttachmentsSubTab } from './AttachmentsSubTab'
@@ -339,11 +339,11 @@ function initialDraftFor(
     taskTitle: '',
     snoozeUntil: '',
     snoozeDate: '',
-    snoozeTime: '09:00',
+    snoozeTime: '',
     snoozeNote: '',
     calendarSummary: '',
     calendarDate: '',
-    calendarTime: '10:00',
+    calendarTime: '',
     markUnread: false,
     internalRemark: '',
     aiInstruction: '',
@@ -1537,7 +1537,7 @@ export function ProposalCommandCenter({
       setPrimeNotice('Choose a date for the calendar event.')
       return
     }
-    const localStart = new Date(`${draft.calendarDate}T${draft.calendarTime || '10:00'}:00`)
+    const localStart = new Date(`${draft.calendarDate}T${draft.calendarTime || formatLocalTimeInput()}:00`)
     if (!Number.isFinite(localStart.getTime())) {
       setPrimeNotice('Choose a valid date and time for the calendar event.')
       return
@@ -1828,22 +1828,23 @@ export function ProposalCommandCenter({
               aria-pressed={primePopover === 'snooze'}
               data-testid="prime-action-snooze"
               onClick={() => {
-                setPrimePopover((p) => {
-                  const next = p === 'snooze' ? null : 'snooze'
-                  if (next === 'snooze' && !draft.snoozeDate) {
-                    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
-                    const y = tomorrow.getFullYear()
-                    const m = String(tomorrow.getMonth() + 1).padStart(2, '0')
-                    const d = String(tomorrow.getDate()).padStart(2, '0')
-                    const defaultDate = `${y}-${m}-${d}`
-                    setDraft((prev) => ({
+                const next = primePopover === 'snooze' ? null : 'snooze'
+                setPrimePopover(next)
+                if (next === 'snooze') {
+                  const now = new Date()
+                  const defaultDate = formatLocalDateInput(now)
+                  const defaultTime = formatLocalTimeInput(now)
+                  setDraft((prev) => {
+                    const nextDate = prev.snoozeDate || defaultDate
+                    const nextTime = prev.snoozeTime || defaultTime
+                    return {
                       ...prev,
-                      snoozeDate: prev.snoozeDate || defaultDate,
-                      snoozeUntil: prev.snoozeUntil || `${defaultDate}T${prev.snoozeTime || '09:00'}`,
-                    }))
-                  }
-                  return next
-                })
+                      snoozeDate: nextDate,
+                      snoozeTime: nextTime,
+                      snoozeUntil: prev.snoozeUntil || `${nextDate}T${nextTime}`,
+                    }
+                  })
+                }
               }}
             >
               <span className={`${css.primeTile} ${css.tilePurple}`}><Icon name="clock" size={14} /></span>
@@ -1855,22 +1856,19 @@ export function ProposalCommandCenter({
               aria-pressed={primePopover === 'calendar'}
               data-testid="prime-action-calendar"
               onClick={() => {
-                setPrimePopover((p) => {
-                  const next = p === 'calendar' ? null : 'calendar'
-                  if (next === 'calendar' && !draft.calendarDate) {
-                    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000)
-                    const y = tomorrow.getFullYear()
-                    const m = String(tomorrow.getMonth() + 1).padStart(2, '0')
-                    const d = String(tomorrow.getDate()).padStart(2, '0')
-                    const defaultDate = `${y}-${m}-${d}`
-                    setDraft((prev) => ({
-                      ...prev,
-                      calendarDate: prev.calendarDate || defaultDate,
-                      calendarSummary: prev.calendarSummary || title,
-                    }))
-                  }
-                  return next
-                })
+                const next = primePopover === 'calendar' ? null : 'calendar'
+                setPrimePopover(next)
+                if (next === 'calendar') {
+                  const now = new Date()
+                  const defaultDate = formatLocalDateInput(now)
+                  const defaultTime = formatLocalTimeInput(now)
+                  setDraft((prev) => ({
+                    ...prev,
+                    calendarDate: prev.calendarDate || defaultDate,
+                    calendarTime: prev.calendarTime || defaultTime,
+                    calendarSummary: prev.calendarSummary || title,
+                  }))
+                }
               }}
             >
               <span className={`${css.primeTile} ${css.tileGreen}`}><Icon name="calendar" size={14} /></span>
@@ -1951,14 +1949,14 @@ export function ProposalCommandCenter({
               onChange={(e) => setDraft((prev) => ({
                 ...prev,
                 snoozeDate: e.target.value,
-                snoozeUntil: e.target.value ? `${e.target.value}T${prev.snoozeTime || '09:00'}` : '',
+                snoozeUntil: e.target.value ? `${e.target.value}T${prev.snoozeTime || formatLocalTimeInput()}` : '',
               }))}
             />
             <input
               type="time"
               className={css.input}
               aria-label="Snooze time"
-              value={draft.snoozeTime ?? '09:00'}
+              value={draft.snoozeTime ?? ''}
               onChange={(e) => setDraft((prev) => ({
                 ...prev,
                 snoozeTime: e.target.value,
@@ -1980,7 +1978,7 @@ export function ProposalCommandCenter({
               disabled={!draft.snoozeDate || !onQuickSnooze}
               onClick={() => {
                 if (!draft.snoozeDate || !onQuickSnooze) return
-                const local = new Date(`${draft.snoozeDate}T${draft.snoozeTime || '09:00'}:00`)
+                const local = new Date(`${draft.snoozeDate}T${draft.snoozeTime || formatLocalTimeInput()}:00`)
                 if (!Number.isFinite(local.getTime())) return
                 setPrimePopover(null)
                 void onQuickSnooze(mail, local.toISOString(), draft.snoozeNote?.trim() || undefined)
@@ -2018,7 +2016,7 @@ export function ProposalCommandCenter({
               type="time"
               className={css.input}
               aria-label="Calendar time"
-              value={draft.calendarTime ?? '10:00'}
+              value={draft.calendarTime ?? ''}
               onChange={(e) => setDraft((prev) => ({ ...prev, calendarTime: e.target.value }))}
             />
             <button

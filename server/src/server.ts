@@ -369,6 +369,11 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         store: createDbZohoDealStore(sql, tenantId),
         parserConfig: zohoParserConfigFromEnv(env),
       };
+      appOpts.finance = {
+        sql,
+        tenantId,
+        clock: systemClock,
+      };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 
       const cfClientId = env.NAMBOX_CF_ACCESS_CLIENT_ID?.trim();

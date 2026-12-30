@@ -69,6 +69,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.templateParser !== undefined
     || opts.stagedAttachments !== undefined
     || opts.fetchMailAttachment !== undefined
+    || opts.finance !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -110,6 +111,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.templateParser !== undefined ? { templateParser: opts.templateParser } : {}),
       ...(opts.stagedAttachments !== undefined ? { stagedAttachments: opts.stagedAttachments } : {}),
       ...(opts.fetchMailAttachment !== undefined ? { fetchMailAttachment: opts.fetchMailAttachment } : {}),
+      ...(opts.finance !== undefined ? { finance: opts.finance } : {}),
     }));
   }
 

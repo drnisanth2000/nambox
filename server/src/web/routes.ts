@@ -50,6 +50,7 @@ import { mountRollingContextRoutes, type RollingContextService } from '../contex
 import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
 import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
+import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
 import {
   StagedAttachmentError,
   type StagedAttachmentStore,
@@ -270,6 +271,8 @@ export interface ApiRouterDeps {
     attachmentName?: string;
     attachmentIndex?: number;
   }) => Promise<Buffer | Uint8Array | null>;
+  /** Optional W2-3 CA FY Zip/CSV Export & Bank Reconciliation route dependencies. */
+  finance?: CaFinanceRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1705,6 +1708,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
     onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.zoho,
+  });
+
+  mountCaFinanceRoutes(api, {
+    ...deps.finance,
   });
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));

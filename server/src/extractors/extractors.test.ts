@@ -369,7 +369,7 @@ describe('GB8 Ephemeral Read & Digest (V2-18) + Compose Email (V2-20) + HTTP rou
       passkeyId: 'pk-1',
       deviceName: 'Synthetic Browser',
       createdAt: '2026-12-23T00:00:00.000Z',
-      expiresAt: '2026-12-30T00:00:00.000Z',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     };
     const fakeAuth = {
       verifySession: vi.fn(async () => fakeSession),
@@ -721,7 +721,7 @@ describe('GB8 adversarial review regression suite (Fixes #1–#8)', () => {
       passkeyId: 'pk-1',
       deviceName: 'Synthetic Mac',
       createdAt: '2026-12-23T00:00:00.000Z',
-      expiresAt: '2026-12-30T00:00:00.000Z',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
     };
     const fakeAuth = {
       verifySession: vi.fn(async (token: string) => (token === 'valid-tok' ? fakeSession : null)),

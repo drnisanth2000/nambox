@@ -464,4 +464,82 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
     expect(seenKeys[0]).toBeTruthy()
     expect(seenKeys[1]).toBe(seenKeys[0])
   })
+
+  it('retries failed clipboard clear on window focus (even while locked) and keeps manual clear button visible until cleared', async () => {
+    const server = makeMockVaultServer()
+    let failNextClear = true
+    const writeText = vi.fn().mockImplementation(async (text: string) => {
+      if (text === '' && failNextClear) {
+        failNextClear = false
+        throw new Error('Document is not focused')
+      }
+    })
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    render(<Vault fetchImpl={server.fetchImpl} pbkdf2Iterations={100_000} />)
+    await unlockEmptyVaultWithConfirmation('owner-vault-pass-2026')
+
+    fireEvent.click(screen.getByTestId('vault-add-btn'))
+    fireEvent.change(screen.getByTestId('vault-item-title'), { target: { value: 'Clipboard Retry Entry' } })
+    fireEvent.change(screen.getByTestId('vault-item-secret'), { target: { value: 'test-vault-value-one' } })
+    fireEvent.click(screen.getByTestId('vault-save-btn'))
+    await waitFor(() => expect(screen.getByText('Clipboard Retry Entry')).toBeTruthy())
+
+    const itemId = [...server.store.keys()][0]!
+    fireEvent.click(screen.getByTestId(`vault-copy-${itemId}`))
+    await waitFor(() => expect(screen.getByTestId('vault-clipboard-banner')).toBeTruthy())
+
+    // Lock triggers clearSensitiveClipboard -> first clear rejects
+    fireEvent.click(screen.getByTestId('vault-lock-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-lock-screen')).toBeTruthy()
+      expect(screen.getByTestId('vault-clipboard-failed-banner')).toBeTruthy()
+      expect(screen.getByTestId('vault-clear-clipboard-btn')).toBeTruthy()
+    })
+
+    // Window focus retries clearing even while locked and succeeds
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('vault-clipboard-failed-banner')).toBeNull()
+    })
+    expect(writeText).toHaveBeenLastCalledWith('')
+  })
+
+  it('requires inline 2-step confirmation before permanently deleting a vault item', async () => {
+    const server = makeMockVaultServer()
+    render(<Vault fetchImpl={server.fetchImpl} pbkdf2Iterations={100_000} />)
+    await unlockEmptyVaultWithConfirmation('owner-vault-pass-2026')
+
+    fireEvent.click(screen.getByTestId('vault-add-btn'))
+    fireEvent.change(screen.getByTestId('vault-item-title'), { target: { value: 'Protected Recovery Key' } })
+    fireEvent.change(screen.getByTestId('vault-item-secret'), { target: { value: 'test-vault-value-two' } })
+    fireEvent.click(screen.getByTestId('vault-save-btn'))
+    await waitFor(() => expect(screen.getByText('Protected Recovery Key')).toBeTruthy())
+
+    const itemId = [...server.store.keys()][0]!
+
+    // Single click on Delete must NOT delete; reveals Confirm delete + Cancel
+    fireEvent.click(screen.getByTestId(`vault-delete-${itemId}`))
+    expect(server.store.size).toBe(1)
+    expect(screen.getByTestId(`vault-confirm-delete-${itemId}`)).toBeTruthy()
+    expect(screen.getByTestId(`vault-cancel-delete-${itemId}`)).toBeTruthy()
+
+    // Clicking Cancel hides confirmation and keeps item intact
+    fireEvent.click(screen.getByTestId(`vault-cancel-delete-${itemId}`))
+    expect(screen.queryByTestId(`vault-confirm-delete-${itemId}`)).toBeNull()
+    expect(server.store.size).toBe(1)
+
+    // Clicking Delete then Confirm delete permanently deletes the item
+    fireEvent.click(screen.getByTestId(`vault-delete-${itemId}`))
+    fireEvent.click(screen.getByTestId(`vault-confirm-delete-${itemId}`))
+    await waitFor(() => {
+      expect(screen.queryByText('Protected Recovery Key')).toBeNull()
+    })
+    expect(server.store.size).toBe(0)
+  })
 })

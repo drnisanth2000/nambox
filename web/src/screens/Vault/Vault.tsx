@@ -120,9 +120,11 @@ export function Vault({
   const [importJsonText, setImportJsonText] = useState('')
   const [transferBusy, setTransferBusy] = useState(false)
 
-  // Sensitive clipboard auto-clear countdown
+  // Sensitive clipboard auto-clear countdown & failure retry state
   const [clipboardCountdown, setClipboardCountdown] = useState<number | null>(null)
   const [clipboardLabel, setClipboardLabel] = useState<string | null>(null)
+  const [clipboardClearFailed, setClipboardClearFailed] = useState(false)
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
 
   const reqOpts = useMemo(
     () => (fetchImpl ? { fetchImpl } : {}),
@@ -149,10 +151,15 @@ export function Vault({
     }
     if (hadSecret) {
       const cleared = await writeClipboardSafe('')
-      if (!cleared) {
-        // Keep flag set so a later Lock retries clearing, and warn the user to clear manually.
+      if (cleared) {
+        if (mountedRef.current) {
+          setClipboardClearFailed(false)
+        }
+      } else {
+        // Keep flag set so a later Lock, window focus, or manual click retries clearing.
         hasCopiedSecretRef.current = true
         if (mountedRef.current) {
+          setClipboardClearFailed(true)
           setNotice('Could not clear your clipboard automatically — please clear your clipboard manually.')
         }
       }
@@ -185,6 +192,7 @@ export function Vault({
     setUnreadableCount(0)
     setHasMoreItems(false)
     setRevealedIds({})
+    setConfirmDeleteId(null)
     setSearchQuery('')
     setEditorOpen(false)
     setEditingId(null)
@@ -210,25 +218,32 @@ export function Vault({
     }, autoLockMs)
   }, [autoLockMs, stopAutoLockTimer, wipeAndLock])
 
-  // Deterministic wipe on auth/session/revocation events and unmount
+  // Deterministic wipe on auth/session/revocation events, clipboard focus retry, and unmount
   useEffect(() => {
     mountedRef.current = true
     const onSecurityEvent = () => {
       wipeAndLock('Vault locked for your security.')
     }
+    const onWindowFocus = () => {
+      if (hasCopiedSecretRef.current && clipboardTimerRef.current === null) {
+        void clearSensitiveClipboard()
+      }
+    }
     window.addEventListener('nambox:logout', onSecurityEvent)
     window.addEventListener('nambox:unauthorized', onSecurityEvent)
     window.addEventListener(CF_REAUTH_EVENT, onSecurityEvent)
     window.addEventListener('nambox:device-revoked', onSecurityEvent)
+    window.addEventListener('focus', onWindowFocus)
     return () => {
       mountedRef.current = false
       window.removeEventListener('nambox:logout', onSecurityEvent)
       window.removeEventListener('nambox:unauthorized', onSecurityEvent)
       window.removeEventListener(CF_REAUTH_EVENT, onSecurityEvent)
       window.removeEventListener('nambox:device-revoked', onSecurityEvent)
+      window.removeEventListener('focus', onWindowFocus)
       wipeAndLock()
     }
-  }, [wipeAndLock])
+  }, [clearSensitiveClipboard, wipeAndLock])
 
   const decryptRecords = useCallback(async (
     records: readonly VaultItemRecord[],
@@ -357,6 +372,7 @@ export function Vault({
   }
 
   const handleEditorFieldChange = () => {
+    editorIntentRef.current += 1
     resetAutoLockTimer()
     if (!editingId) {
       createIntentKeyRef.current = null
@@ -423,6 +439,13 @@ export function Vault({
     const epoch = lockEpochRef.current
     const editorIntent = editorIntentRef.current
     const targetEditId = editingId
+    let createKey: string | null = null
+    if (!targetEditId) {
+      if (!createIntentKeyRef.current) {
+        createIntentKeyRef.current = generateCreateIntentKey()
+      }
+      createKey = createIntentKeyRef.current
+    }
     setSaving(true)
     setError(null)
     setNotice(null)
@@ -460,13 +483,9 @@ export function Vault({
         )
         setNotice('Encrypted item updated.')
       } else {
-        if (!createIntentKeyRef.current) {
-          createIntentKeyRef.current = generateCreateIntentKey()
-        }
-        const idempotencyKey = createIntentKeyRef.current
         const res = await createVaultItem(envelope, {
           ...reqOpts,
-          idempotencyKey,
+          ...(createKey ? { idempotencyKey: createKey } : {}),
         })
         if (!mountedRef.current || lockEpochRef.current !== epoch) return
         if (editorIntentRef.current === editorIntent) {
@@ -507,6 +526,7 @@ export function Vault({
     try {
       await deleteVaultItem(id, reqOpts)
       if (!mountedRef.current || lockEpochRef.current !== epoch) return
+      setConfirmDeleteId((prev) => (prev === id ? null : prev))
       setItems((prev) => prev.filter((it) => it.id !== id))
       setRevealedIds((prev) => {
         const next = { ...prev }
@@ -678,6 +698,22 @@ export function Vault({
       {notice ? (
         <div role="status" className={css.alertInfo} data-testid="vault-notice">
           {notice}
+        </div>
+      ) : null}
+
+      {clipboardClearFailed && clipboardCountdown === null ? (
+        <div role="alert" className={css.clipboardBanner} data-testid="vault-clipboard-failed-banner">
+          <span>
+            Clipboard still contains a copied secret — automatic clear failed.
+          </span>
+          <button
+            type="button"
+            className={css.btn}
+            data-testid="vault-clear-clipboard-btn"
+            onClick={() => void clearSensitiveClipboard()}
+          >
+            Clear clipboard now
+          </button>
         </div>
       ) : null}
 
@@ -867,6 +903,7 @@ export function Vault({
                     type="text"
                     className={css.input}
                     value={formTitle}
+                    disabled={saving}
                     onChange={(e) => {
                       handleEditorFieldChange()
                       setFormTitle(e.target.value)
@@ -882,6 +919,7 @@ export function Vault({
                     data-testid="vault-item-category"
                     className={css.select}
                     value={formCategory}
+                    disabled={saving}
                     onChange={(e) => {
                       handleEditorFieldChange()
                       setFormCategory(e.target.value as VaultCategory)
@@ -904,6 +942,7 @@ export function Vault({
                     autoComplete="off"
                     className={css.input}
                     value={formUsername}
+                    disabled={saving}
                     onChange={(e) => {
                       handleEditorFieldChange()
                       setFormUsername(e.target.value)
@@ -918,6 +957,7 @@ export function Vault({
                     type="text"
                     className={css.input}
                     value={formUrl}
+                    disabled={saving}
                     onChange={(e) => {
                       handleEditorFieldChange()
                       setFormUrl(e.target.value)
@@ -935,6 +975,7 @@ export function Vault({
                   autoComplete="off"
                   className={css.input}
                   value={formSecret}
+                  disabled={saving}
                   onChange={(e) => {
                     handleEditorFieldChange()
                     setFormSecret(e.target.value)
@@ -949,6 +990,7 @@ export function Vault({
                   id="vault-item-notes"
                   className={css.textarea}
                   value={formNotes}
+                  disabled={saving}
                   onChange={(e) => {
                     handleEditorFieldChange()
                     setFormNotes(e.target.value)
@@ -968,6 +1010,7 @@ export function Vault({
                 <button
                   type="button"
                   className={css.btn}
+                  disabled={saving}
                   onClick={closeEditor}
                 >
                   Cancel
@@ -1138,15 +1181,43 @@ export function Vault({
                           <Icon name="edit" size={13} />
                           <span>Edit</span>
                         </button>
-                        <button
-                          type="button"
-                          className={`${css.btn} ${css.btnDanger}`}
-                          data-testid={`vault-delete-${item.id}`}
-                          onClick={() => void handleDeleteItem(item.id)}
-                        >
-                          <Icon name="trash" size={13} />
-                          <span>Delete</span>
-                        </button>
+                        {confirmDeleteId === item.id ? (
+                          <>
+                            <button
+                              type="button"
+                              className={`${css.btn} ${css.btnDanger}`}
+                              data-testid={`vault-confirm-delete-${item.id}`}
+                              onClick={() => void handleDeleteItem(item.id)}
+                            >
+                              <Icon name="trash" size={13} />
+                              <span>Confirm delete</span>
+                            </button>
+                            <button
+                              type="button"
+                              className={css.btn}
+                              data-testid={`vault-cancel-delete-${item.id}`}
+                              onClick={() => {
+                                resetAutoLockTimer()
+                                setConfirmDeleteId(null)
+                              }}
+                            >
+                              <span>Cancel</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`${css.btn} ${css.btnDanger}`}
+                            data-testid={`vault-delete-${item.id}`}
+                            onClick={() => {
+                              resetAutoLockTimer()
+                              setConfirmDeleteId(item.id)
+                            }}
+                          >
+                            <Icon name="trash" size={13} />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
 

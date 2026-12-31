@@ -16,7 +16,7 @@ only after approval. The full product thinking is in
 
 The First Release, V2 Core (`GB1`–`GB10`), Round-3 Architecture & QA
 Waves 1–5 (`R3-01`–`R3-22`, Decisions `D1`–`D19`), and Wave 2 (`V2.1`)
-Foundation (`W2-1`–`W2-5`, Decisions `W2-D1`–`W2-D7`) codebases are
+Foundation (`W2-1`–`W2-5`, Decisions `W2-D1`–`W2-D6`) codebases are
 implemented across `server/`, `web/`, `mac/`, `presidio/`, `zoho-worker/`,
 `finance-worker/`, `pdf-unlock/`, and `deploy/` (with automated tests and CI
 in `.github/workflows/checks.yml`). The build goes in milestones, each a
@@ -31,7 +31,7 @@ GitHub milestone:
 | Phase 3 — Creator studio | idea bank, calendar board, scripts, two approval gates |
 | Later | native Finance & Wealth Pack, browser tabs in the Mac app, Letters, Website, multi-user/SaaS |
 
-"First release" replaced Phases 1 and 2 (owner, 2026-12-14, round 96). `V2 Core` (Wave 1) and `V2.1` (Wave 2) were locked on 2026-12-19 (round 128), Round-3 Waves 1–5 (`D1`–`D19`, `R3-01`–`R3-22`) were recorded in Round 131, Wave 2 Finance/Imprint/Snippets/UX decisions (`W2-D1`–`W2-D6`) were recorded in Round 132, and `W2-D3` (landed) + `W2-D7` (Google Drive `Inbox-Drop`) were recorded in Round 133 (`docs/product-notes-brief.md`). The
+"First release" replaced Phases 1 and 2 (owner, 2026-12-14, round 96). `V2 Core` (Wave 1) and `V2.1` (Wave 2) were locked on 2026-12-19 (round 128), Round-3 Waves 1–5 (`D1`–`D19`, `R3-01`–`R3-22`) were recorded in Round 131, Wave 2 Finance/Imprint/Snippets/UX decisions (`W2-D1`, `W2-D2`, `W2-D4`–`W2-D6`) were recorded in Round 132, and `W2-D3` (landed) + `W2-D7` (Google Drive `Inbox-Drop`) were recorded in Round 133 (`docs/product-notes-brief.md`). The
 order is not fixed: the owner moves work earlier or later as needs change.
 Work only on the current milestones. Later work gets its tickets when it
 starts (SOP phase 5), not before.

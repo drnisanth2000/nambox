@@ -1,0 +1,682 @@
+// V2-35: Unit + Real Postgres 17 integration tests for Restricted Streamable HTTP `/mcp` Server
+// with OAuth 2.1 + PKCE (S256-only), workspace allowlist, hard PHI/Vault block, Codebook redaction,
+// proposal-only writes, Kill Switch cutoff, and 2-segment audit_events.
+import { randomBytes } from 'node:crypto';
+import type { Sql } from 'postgres';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../app.js';
+import type { AuthService, AuthSession } from '../auth/index.js';
+import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
+import { createRecord } from '../db/records.js';
+import { createTenant, withTenant } from '../db/tenant.js';
+import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
+import { INTERNAL_RECORD_KINDS } from '../records/internalKinds.js';
+import { Keyring, SecretStore } from '../secrets/index.js';
+import { EventBus } from '../web/events.js';
+import { SessionCache } from '../web/sessionCache.js';
+import {
+  computePkceS256Challenge,
+  createMemoryMcpDataBackend,
+  createPgMcpDataBackend,
+  isHardDeniedWorkspace,
+  isMcpProtectedRecord,
+  MCP_CLIENT_KIND,
+  McpOAuthService,
+  MemoryMcpOAuthStore,
+  sanitizeTextForMcp,
+  SecretStoreMcpOAuthStore,
+} from './index.js';
+
+const JSON_SAME_ORIGIN = {
+  'content-type': 'application/json',
+  'sec-fetch-site': 'same-origin',
+};
+
+function makeAuthHarness() {
+  const validSession: AuthSession = {
+    id: '01950000-0000-7000-8000-000000000010',
+    passkeyId: '01950000-0000-7000-8000-000000000011',
+    deviceName: 'Owner MacBook',
+    createdAt: '2026-12-30T00:00:00.000Z',
+    expiresAt: '2027-01-30T00:00:00.000Z',
+  };
+  const auth = {
+    verifySession: vi.fn(async (token: string) => (token === 'owner-cookie-token' ? validSession : null)),
+  } as unknown as AuthService;
+  return { auth, validSession };
+}
+
+function makeVerifier(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(48).toString('base64url');
+  const challenge = computePkceS256Challenge(verifier);
+  return { verifier, challenge };
+}
+
+describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
+  it('registers mcp_client as an internal record kind and hard-denies Clinic/Patient/Classified/Vault', () => {
+    expect(INTERNAL_RECORD_KINDS.has(MCP_CLIENT_KIND)).toBe(true);
+    expect(DEFAULT_BOOTSTRAP_REGISTRY.kinds.some((k) => k.key === MCP_CLIENT_KIND)).toBe(true);
+
+    for (const denied of ['Clinic', 'clinic', 'CLINIC', 'Patient', 'Classified', 'Vault', 'My Vault', 'clinic-notes']) {
+      expect(isHardDeniedWorkspace(denied)).toBe(true);
+    }
+    for (const allowed of ['Personal', 'Business', 'Operations', 'Reading']) {
+      expect(isHardDeniedWorkspace(allowed)).toBe(false);
+    }
+  });
+
+  it('scrubs PII (email, PAN, Aadhaar, Indian phone, account, bearer tokens) with fail-closed leak check', () => {
+    const raw = [
+      'Contact synthetic.person@example.test or +91 98765 43210.',
+      'PAN ABCDE1234F and Aadhaar 1234 5678 9012.',
+      'Account 12345678901234 and token nbmcp_secretvalue123456.',
+    ].join(' ');
+    const res = sanitizeTextForMcp(raw);
+    expect(res.redacted).toBe(true);
+    expect(res.text).not.toContain('synthetic.person@example.test');
+    expect(res.text).not.toContain('98765 43210');
+    expect(res.text).not.toContain('ABCDE1234F');
+    expect(res.text).not.toContain('1234 5678 9012');
+    expect(res.text).not.toContain('12345678901234');
+    expect(res.text).not.toContain('nbmcp_secretvalue123456');
+    expect(res.text).toContain('[EMAIL]');
+    expect(res.text).toContain('[PAN]');
+    expect(res.text).toContain('[AADHAAR]');
+    expect(res.text).toContain('[PHONE]');
+    expect(res.text).toContain('[ACCOUNT]');
+    expect(res.text).toContain('[SECRET]');
+  });
+
+  it('identifies PHI, Vault, Held, fields_enc, and body_enc records as protected even in allowed workspaces', () => {
+    expect(isMcpProtectedRecord({ id: '1', kind: 'mail', sensitivity: 'phi', workspaces: ['Personal'] })).toBe(true);
+    expect(isMcpProtectedRecord({ id: '2', kind: 'note', sensitivity: 'vault', workspaces: ['Personal'] })).toBe(true);
+    expect(isMcpProtectedRecord({ id: '3', kind: 'mail', fields: { held: true }, workspaces: ['Personal'] })).toBe(true);
+    expect(isMcpProtectedRecord({ id: '4', kind: 'mail', fields_enc: { x: 1 }, workspaces: ['Personal'] })).toBe(true);
+    expect(isMcpProtectedRecord({ id: '5', kind: 'mail', body_enc: Buffer.from('x'), workspaces: ['Personal'] })).toBe(true);
+    expect(isMcpProtectedRecord({ id: '6', kind: 'mail', workspaces: ['Personal', 'Clinic'] })).toBe(true);
+    expect(isMcpProtectedRecord({ id: '7', kind: 'mail', sensitivity: 'ordinary', workspaces: ['Personal'] })).toBe(false);
+  });
+
+  it('enforces OAuth 2.1 + PKCE S256 (rejects plain), single-use codes, revocation, expiry, workspace/PHI blocks, proposals, and Kill Switch', async () => {
+    let clockMs = Date.parse('2026-12-31T12:00:00.000Z');
+    const now = () => new Date(clockMs);
+    const store = new MemoryMcpOAuthStore();
+    const { backend, state } = createMemoryMcpDataBackend(
+      {
+        workspaces: ['Personal', 'Business', 'Clinic', 'Vault'],
+        records: [
+          {
+            id: '01950000-0000-7000-8000-000000000101',
+            kind: 'mail',
+            sensitivity: 'ordinary',
+            workspaces: ['Personal'],
+            tags: ['receipt'],
+            fields: { title: 'Invoice from synthetic.vendor@example.test' },
+            body: 'Call +91 98765 43210 regarding PAN ABCDE1234F invoice 42.',
+          },
+          {
+            id: '01950000-0000-7000-8000-000000000102',
+            kind: 'mail',
+            sensitivity: 'ordinary',
+            workspaces: ['Business'],
+            tags: ['ops'],
+            fields: { title: 'Business ops update' },
+            body: 'Quarterly operations summary.',
+          },
+          {
+            id: '01950000-0000-7000-8000-000000000103',
+            kind: 'mail',
+            sensitivity: 'phi',
+            workspaces: ['Personal'],
+            fields: { title: 'Synthetic PHI record' },
+            body: 'Must never leave via MCP.',
+          },
+          {
+            id: '01950000-0000-7000-8000-000000000104',
+            kind: 'note',
+            sensitivity: 'ordinary',
+            workspaces: ['Personal'],
+            body_enc: Buffer.from('encrypted'),
+            fields: { title: 'Encrypted body record' },
+            body: '',
+          },
+          {
+            id: '01950000-0000-7000-8000-000000000105',
+            kind: 'mail',
+            sensitivity: 'ordinary',
+            workspaces: ['Clinic'],
+            fields: { title: 'Clinic schedule' },
+            body: 'Clinic only.',
+          },
+        ],
+      },
+      now,
+    );
+
+    const oauth = new McpOAuthService({
+      store,
+      now,
+      baseUrl: 'https://nambox.example.test',
+      accessTokenTtlSeconds: 600,
+      onAudit: (ev) => {
+        state.audits.push(ev);
+      },
+    });
+
+    const { auth } = makeAuthHarness();
+    const eventBus = new EventBus();
+    const publishedEvents: Array<{ type: string }> = [];
+    eventBus.onInternal((e) => publishedEvents.push(e));
+
+    const app = createApp({
+      auth,
+      sessionCache: new SessionCache(),
+      eventBus,
+      mcp: { oauth, backend, now },
+    });
+
+    // 1. Discovery metadata advertises S256 only
+    const metaRes = await app.request('/.well-known/oauth-authorization-server');
+    expect(metaRes.status).toBe(200);
+    const meta = (await metaRes.json()) as { code_challenge_methods_supported: string[]; token_endpoint: string };
+    expect(meta.code_challenge_methods_supported).toEqual(['S256']);
+    expect(meta.token_endpoint).toContain('/mcp/oauth/token');
+
+    // 2. Unauthenticated client management fails closed (401)
+    const unauthClients = await app.request('/api/v1/mcp/clients');
+    expect(unauthClients.status).toBe(401);
+
+    // 3. Creating client with Clinic or Vault is hard-denied (422)
+    const deniedWsRes = await app.request('/api/v1/mcp/clients', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({ name: 'Bad Client', allowed_workspaces: ['Personal', 'Clinic'] }),
+    });
+    expect(deniedWsRes.status).toBe(422);
+
+    const deniedVaultRes = await app.request('/api/v1/mcp/clients', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({ name: 'Vault Client', allowed_workspaces: ['Vault'] }),
+    });
+    expect(deniedVaultRes.status).toBe(422);
+
+    // 4. Owner creates restricted MCP client allowed ONLY on 'Personal'
+    const createRes = await app.request('/api/v1/mcp/clients', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({ name: 'Synthetic Desktop Client', allowed_workspaces: ['Personal'] }),
+    });
+    expect(createRes.status).toBe(201);
+    const createdBody = (await createRes.json()) as { client: { id: string; allowed_workspaces: string[] } };
+    const clientId = createdBody.client.id;
+    expect(createdBody.client.allowed_workspaces).toEqual(['Personal']);
+    // Zero token echo on creation
+    expect(JSON.stringify(createdBody)).not.toContain('nbmcp_');
+
+    // 5. PKCE `plain` is strictly rejected (400)
+    const { verifier, challenge } = makeVerifier();
+    const plainRes = await app.request('/api/v1/mcp/oauth/authorize', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({
+        client_id: clientId,
+        code_challenge: challenge,
+        code_challenge_method: 'plain',
+      }),
+    });
+    expect(plainRes.status).toBe(400);
+
+    // 6. PKCE `S256` authorize succeeds
+    const authzRes = await app.request('/api/v1/mcp/oauth/authorize', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({
+        client_id: clientId,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    });
+    expect(authzRes.status).toBe(200);
+    const { code } = (await authzRes.json()) as { code: string };
+
+    // 7. Wrong code_verifier fails closed and consumes the single-use code
+    const badVerifyRes = await app.request('/mcp/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: makeVerifier().verifier,
+        client_id: clientId,
+      }),
+    });
+    expect(badVerifyRes.status).toBe(400);
+
+    // Replay of the consumed code fails even with the right verifier
+    const replayRes = await app.request('/mcp/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: verifier,
+        client_id: clientId,
+      }),
+    });
+    expect(replayRes.status).toBe(400);
+
+    // 8. Issue fresh code and exchange with valid S256 verifier (via form-urlencoded!)
+    const authzRes2 = await app.request('/api/v1/mcp/oauth/authorize', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({
+        client_id: clientId,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    });
+    const { code: code2 } = (await authzRes2.json()) as { code: string };
+
+    const tokenRes = await app.request('/mcp/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: code2,
+        code_verifier: verifier,
+        client_id: clientId,
+      }).toString(),
+    });
+    expect(tokenRes.status).toBe(200);
+    const { access_token: accessToken } = (await tokenRes.json()) as { access_token: string };
+    expect(accessToken.startsWith('nbmcp_')).toBe(true);
+
+    // Stored state never contains plaintext access token or auth code
+    const rawStore = JSON.stringify(await store.load());
+    expect(rawStore).not.toContain(accessToken);
+    expect(rawStore).not.toContain(code2);
+
+    // 9. Bearer token cannot manage MCP clients (403)
+    const bearerAdminRes = await app.request('/api/v1/mcp/clients', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(bearerAdminRes.status).toBe(401); // session middleware rejects missing owner cookie
+
+    // 10. MCP initialize & tools/list
+    const initRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    expect(initRes.status).toBe(200);
+    const initJson = (await initRes.json()) as { result: { serverInfo: { name: string } } };
+    expect(initJson.result.serverInfo.name).toBe('nambox-restricted-mcp');
+
+    const listToolsRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    });
+    expect(listToolsRes.status).toBe(200);
+    const toolsJson = (await listToolsRes.json()) as { result: { tools: Array<{ name: string }> } };
+    const toolNames = toolsJson.result.tools.map((t) => t.name);
+    expect(toolNames).toContain('nambox.list_workspaces');
+    expect(toolNames).toContain('nambox.search_records');
+    expect(toolNames).toContain('nambox.get_record');
+    expect(toolNames).toContain('nambox.propose_capture');
+    expect(toolNames).toContain('nambox.propose_task');
+
+    // 11. nambox.list_workspaces returns ONLY Personal (never Clinic/Vault/Business)
+    const wsRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'nambox.list_workspaces', arguments: {} },
+      }),
+    });
+    const wsJson = (await wsRes.json()) as { result: { structuredContent: { workspaces: string[] } } };
+    expect(wsJson.result.structuredContent.workspaces).toEqual(['Personal']);
+
+    // 12. nambox.search_records returns ONLY sanitized Personal non-PHI record
+    const searchRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'nambox.search_records', arguments: {} },
+      }),
+    });
+    const searchJson = (await searchRes.json()) as {
+      result: { structuredContent: { records: Array<{ id: string; title: string; body: string }> } };
+    };
+    expect(searchJson.result.structuredContent.records).toHaveLength(1);
+    const foundRec = searchJson.result.structuredContent.records[0]!;
+    expect(foundRec.id).toBe('01950000-0000-7000-8000-000000000101');
+    expect(foundRec.title).not.toContain('synthetic.vendor@example.test');
+    expect(foundRec.body).not.toContain('98765 43210');
+    expect(foundRec.body).not.toContain('ABCDE1234F');
+    expect(foundRec.body).toContain('[PAN]');
+
+    // 13. Direct get_record on PHI, body_enc, Business, and Clinic records is hard-denied
+    for (const blockedId of [
+      '01950000-0000-7000-8000-000000000102', // Business (not in allowlist)
+      '01950000-0000-7000-8000-000000000103', // PHI in Personal
+      '01950000-0000-7000-8000-000000000104', // body_enc in Personal
+      '01950000-0000-7000-8000-000000000105', // Clinic
+    ]) {
+      const blockedRes = await app.request('/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 5,
+          method: 'tools/call',
+          params: { name: 'nambox.get_record', arguments: { record_id: blockedId } },
+        }),
+      });
+      const blockedJson = (await blockedRes.json()) as { error?: { code: number } };
+      expect(blockedJson.error?.code).toBe(-32003);
+    }
+
+    // 14. Proposal-only writes: nambox.propose_capture & nambox.propose_task create pending proposals ONLY
+    const recordCountBefore = state.records.length;
+    const capRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'tools/call',
+        params: {
+          name: 'nambox.propose_capture',
+          arguments: { title: 'Follow up on invoice', text: 'Check synthetic invoice #42', workspace: 'Personal' },
+        },
+      }),
+    });
+    const capJson = (await capRes.json()) as { result: { structuredContent: { state: string; action_type: string } } };
+    expect(capJson.result.structuredContent.state).toBe('pending');
+    expect(capJson.result.structuredContent.action_type).toBe('mcp.capture');
+    expect(state.records.length).toBe(recordCountBefore); // zero direct record mutation!
+    expect(state.proposals).toHaveLength(1);
+    expect(publishedEvents.some((e) => e.type === 'actions.changed')).toBe(true);
+
+    // Proposing into Clinic is rejected
+    const badCapRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params: {
+          name: 'nambox.propose_task',
+          arguments: { title: 'Clinic task', workspace: 'Clinic' },
+        },
+      }),
+    });
+    const badCapJson = (await badCapRes.json()) as { error?: { code: number } };
+    expect(badCapJson.error?.code).toBe(-32003);
+    expect(state.proposals).toHaveLength(1);
+
+    // 15. Kill Switch immediately cuts off /mcp with 503
+    state.killSwitchEngaged = true;
+    const ksRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'ping' }),
+    });
+    expect(ksRes.status).toBe(503);
+    const ksJson = (await ksRes.json()) as { error?: { code: number } };
+    expect(ksJson.error?.code).toBe(-32003);
+    state.killSwitchEngaged = false;
+
+    // 16. Revoking client immediately invalidates its Bearer token
+    const revokeRes = await app.request(`/api/v1/mcp/clients/${clientId}`, {
+      method: 'DELETE',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevokeRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'ping' }),
+    });
+    expect(afterRevokeRes.status).toBe(401);
+
+    // 17. Audit log integrity: every action is 2-segment and contains zero tokens/bodies
+    const actions = new Set(state.audits.map((a) => a.action));
+    expect(actions.has('mcp.client_create')).toBe(true);
+    expect(actions.has('mcp.client_revoke')).toBe(true);
+    expect(actions.has('mcp.read')).toBe(true);
+    expect(actions.has('mcp.propose')).toBe(true);
+    expect(actions.has('mcp.auth_denied')).toBe(true);
+    for (const ev of state.audits) {
+      expect(ev.action).toMatch(/^[a-z_]+\.[a-z_]+$/);
+      const serialized = JSON.stringify(ev);
+      expect(serialized).not.toContain(accessToken);
+      expect(serialized).not.toContain(verifier);
+      expect(serialized).not.toContain('ABCDE1234F');
+    }
+
+    // 18. Token expiry fails closed
+    clockMs += 1_000 * 1_000;
+    expect(await oauth.verifyBearerToken(accessToken)).toBeNull();
+  });
+});
+
+describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
+  let db: TestDatabase;
+  let sql: Sql;
+  let tenantA: string;
+  let tenantB: string;
+
+  beforeAll(async () => {
+    db = await startTestDatabase();
+    sql = db.as('nambox_app');
+    const migrateSql = db.as('nambox_migrate');
+    tenantA = '0190f200-0000-7000-8000-000000000001';
+    tenantB = '0190f200-0000-7000-8000-000000000002';
+
+    await createTenant(migrateSql, tenantA, 'MCP Synthetic Tenant A');
+    await createTenant(migrateSql, tenantB, 'MCP Synthetic Tenant B');
+
+    for (const tid of [tenantA, tenantB]) {
+      await withTenant(migrateSql, tid, async (tx) => {
+        await tx`
+          INSERT INTO registries (tenant_id, registry)
+          VALUES (${tid}, ${JSON.stringify(DEFAULT_BOOTSTRAP_REGISTRY)}::text::jsonb)
+          ON CONFLICT (tenant_id) DO UPDATE SET registry = EXCLUDED.registry
+        `;
+      });
+    }
+  }, 60_000);
+
+  afterAll(async () => {
+    await db?.stop();
+  });
+
+  it('persists OAuth clients in SecretStore + canonical mcp_client records, enforces RLS, PHI block, Kill Switch, and pending action_proposals', async () => {
+    const keyring = new Keyring([{ version: 1, key: Buffer.alloc(32, 0x42) }]);
+    const secrets = new SecretStore(sql, keyring);
+
+    const oauthA = new McpOAuthService({
+      store: new SecretStoreMcpOAuthStore(secrets, tenantA, sql),
+      baseUrl: 'https://nambox.example.test',
+      sql,
+      tenantId: tenantA,
+    });
+    const backendA = createPgMcpDataBackend(sql, tenantA);
+
+    // Seed one ordinary Personal record and one PHI Personal record in Tenant A
+    const ordinaryId = '01950000-0000-7000-8000-000000000201';
+    const phiId = '01950000-0000-7000-8000-000000000202';
+    await withTenant(sql, tenantA, async (tx) => {
+      await createRecord(tx, tenantA, {
+        recordId: ordinaryId,
+        kind: 'note',
+        content: {
+          fields: { title: 'Personal reminder', workspaces: ['Personal'] },
+          body: 'Email synthetic.user@example.test about project alpha.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: tenantA, kind: 'owner' },
+        source: 'owner_edit',
+        action: 'record.create',
+      });
+      await createRecord(tx, tenantA, {
+        recordId: phiId,
+        kind: 'mail',
+        content: {
+          fields: { title: 'Synthetic patient lab', workspaces: ['Personal'], sensitivity: 'phi' },
+          body: 'Patient confidential details.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: tenantA, kind: 'owner' },
+        source: 'owner_edit',
+        action: 'record.create',
+      });
+    });
+
+    // Create MCP client for Tenant A
+    const client = await oauthA.createClient({
+      name: 'PG Synthetic Client',
+      allowed_workspaces: ['Personal'],
+    });
+
+    // Verify canonical `mcp_client` record was stored in `records` under Tenant A (and invisible to Tenant B)
+    const rowsA = await withTenant(sql, tenantA, async (tx) =>
+      tx<{ id: string; kind: string }[]>`SELECT id, kind FROM records WHERE id = ${client.id}`,
+    );
+    expect(rowsA).toEqual([{ id: client.id, kind: MCP_CLIENT_KIND }]);
+
+    const rowsB = await withTenant(sql, tenantB, async (tx) =>
+      tx<{ id: string }[]>`SELECT id FROM records WHERE id = ${client.id}`,
+    );
+    expect(rowsB).toEqual([]);
+
+    // Complete PKCE S256 OAuth flow and call /mcp via Hono app
+    const { auth } = makeAuthHarness();
+    const app = createApp({
+      auth,
+      sessionCache: new SessionCache(),
+      mcp: { oauth: oauthA, backend: backendA },
+    });
+
+    const { verifier, challenge } = makeVerifier();
+    const authzRes = await app.request('/api/v1/mcp/oauth/authorize', {
+      method: 'POST',
+      headers: { ...JSON_SAME_ORIGIN, cookie: 'nambox_session=owner-cookie-token' },
+      body: JSON.stringify({
+        client_id: client.id,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    });
+    expect(authzRes.status).toBe(200);
+    const { code } = (await authzRes.json()) as { code: string };
+
+    const tokenRes = await app.request('/mcp/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: verifier,
+        client_id: client.id,
+      }),
+    });
+    expect(tokenRes.status).toBe(200);
+    const { access_token } = (await tokenRes.json()) as { access_token: string };
+
+    // Search returns ONLY the ordinary Personal record (redacted), excluding PHI and mcp_client
+    const searchRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'nambox.search_records', arguments: {} },
+      }),
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as {
+      result: { structuredContent: { records: Array<{ id: string; body: string }> } };
+    };
+    expect(searchJson.result.structuredContent.records).toHaveLength(1);
+    expect(searchJson.result.structuredContent.records[0]!.id).toBe(ordinaryId);
+    expect(searchJson.result.structuredContent.records[0]!.body).not.toContain('synthetic.user@example.test');
+    expect(searchJson.result.structuredContent.records[0]!.body).toContain('[EMAIL]');
+
+    // Propose task writes ONLY a pending action_proposals row
+    const propRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'nambox.propose_task',
+          arguments: { title: 'Review Q4 budget', workspace: 'Personal' },
+        },
+      }),
+    });
+    expect(propRes.status).toBe(200);
+    const propJson = (await propRes.json()) as { result: { structuredContent: { proposal_id: string } } };
+
+    const propRows = await withTenant(sql, tenantA, async (tx) =>
+      tx<{ id: string; action_type: string; state: string; decided_at: Date | null; outcome: string | null }[]>`
+        SELECT id, action_type, state, decided_at, outcome
+        FROM action_proposals
+        WHERE id = ${propJson.result.structuredContent.proposal_id}
+      `,
+    );
+    expect(propRows).toHaveLength(1);
+    expect(propRows[0]).toMatchObject({
+      id: propJson.result.structuredContent.proposal_id,
+      action_type: 'mcp.task',
+      state: 'pending',
+      decided_at: null,
+      outcome: null,
+    });
+
+    // Engage real Postgres kill_switches row -> /mcp returns 503
+    await withTenant(sql, tenantA, async (tx) => {
+      await tx`
+        INSERT INTO kill_switches (tenant_id, is_on, changed_at)
+        VALUES (${tenantA}, true, now())
+        ON CONFLICT (tenant_id) DO UPDATE SET is_on = true, changed_at = now()
+      `;
+    });
+
+    const ksRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'ping' }),
+    });
+    expect(ksRes.status).toBe(503);
+
+    // Verify real audit_events rows exist in Postgres
+    const auditActions = await withTenant(sql, tenantA, async (tx) =>
+      tx<{ action: string }[]>`
+        SELECT DISTINCT action FROM audit_events WHERE action LIKE 'mcp.%'
+      `,
+    );
+    const actionSet = new Set(auditActions.map((a) => a.action));
+    expect(actionSet.has('mcp.client_create')).toBe(true);
+    expect(actionSet.has('mcp.read')).toBe(true);
+    expect(actionSet.has('mcp.propose')).toBe(true);
+    expect(actionSet.has('mcp.auth_denied')).toBe(true);
+  }, 30_000);
+});

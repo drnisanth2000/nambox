@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { health } from './health.js';
+import { mountMcpPublicRoutes } from './mcp/routes.js';
 import { createApiRouter, type ApiRouterDeps } from './web/routes.js';
 import { mountStaticClient } from './web/static.js';
 
@@ -40,6 +41,13 @@ export function createApp(opts: AppOptions = {}): Hono {
 
   app.get('/health', (c) => c.json(health()));
 
+  if (opts.mcp !== undefined) {
+    mountMcpPublicRoutes(app, {
+      onProposalCreated: () => opts.eventBus?.publish('actions.changed', undefined, opts.tenantId),
+      ...opts.mcp,
+    });
+  }
+
   if (
     opts.records !== undefined
     || opts.setup !== undefined
@@ -71,6 +79,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.stagedAttachments !== undefined
     || opts.fetchMailAttachment !== undefined
     || opts.finance !== undefined
+    || opts.mcp !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -116,6 +125,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.stagedAttachments !== undefined ? { stagedAttachments: opts.stagedAttachments } : {}),
       ...(opts.fetchMailAttachment !== undefined ? { fetchMailAttachment: opts.fetchMailAttachment } : {}),
       ...(opts.finance !== undefined ? { finance: opts.finance } : {}),
+      ...(opts.mcp !== undefined ? { mcp: opts.mcp } : {}),
     }));
   }
 

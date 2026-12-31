@@ -1,0 +1,105 @@
+// @vitest-environment jsdom
+// V2-35: Unit tests for Restricted MCP Access Settings card.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { McpAccessCard } from './McpAccessCard'
+
+let fetchSpy: ReturnType<typeof vi.spyOn> | null = null
+
+beforeEach(() => {
+  fetchSpy = null
+})
+
+afterEach(() => {
+  fetchSpy?.mockRestore()
+  fetchSpy = null
+  cleanup()
+})
+
+describe('McpAccessCard (V2-35)', () => {
+  it('renders endpoint URL, keeps Clinic & Vault disabled/unchecked, creates client without token echo, revokes, and wipes on auth expiry', async () => {
+    const createdClient = {
+      id: '01950000-0000-7000-8000-000000000901',
+      name: 'Claude Desktop',
+      allowed_workspaces: ['Personal'],
+      scopes: ['mcp:read', 'mcp:propose'],
+      redirect_uris: [],
+      created_at: '2026-12-31T10:00:00.000Z',
+      revoked_at: null,
+      last_used_at: null,
+      active: true,
+    }
+
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/mcp/clients' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            clients: [],
+            mcp_endpoint: 'https://nambox.example.test/mcp',
+            oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
+            hard_denied_workspaces: ['clinic', 'patient', 'classified', 'vault'],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url === '/api/v1/mcp/clients' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            client: createdClient,
+            mcp_endpoint: 'https://nambox.example.test/mcp',
+            oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
+          }),
+          { status: 201 },
+        )
+      }
+      if (url === `/api/v1/mcp/clients/${createdClient.id}` && method === 'DELETE') {
+        return new Response(
+          JSON.stringify({
+            id: createdClient.id,
+            revoked: true,
+            revoked_at: '2026-12-31T10:05:00.000Z',
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+
+    render(<McpAccessCard workspaceNames={['Personal', 'Business', 'Clinic', 'Vault']} />)
+
+    expect(await screen.findByText('https://nambox.example.test/mcp')).toBeTruthy()
+
+    // Clinic and Vault checkboxes are disabled and unchecked by default
+    const clinicBox = screen.getByLabelText('Clinic (hard-denied)') as HTMLInputElement
+    const vaultBox = screen.getByLabelText('Vault (hard-denied)') as HTMLInputElement
+    expect(clinicBox.disabled).toBe(true)
+    expect(clinicBox.checked).toBe(false)
+    expect(vaultBox.disabled).toBe(true)
+    expect(vaultBox.checked).toBe(false)
+
+    // Create client allowed on Personal
+    fireEvent.change(screen.getByLabelText('Client name'), { target: { value: 'Claude Desktop' } })
+    fireEvent.click(screen.getByLabelText('Personal'))
+    fireEvent.click(screen.getByRole('button', { name: 'Create MCP client' }))
+
+    const statusBox = await screen.findByTestId('mcp-client-created')
+    expect(statusBox.textContent).toContain('Claude Desktop')
+    expect(statusBox.textContent).toContain(createdClient.id)
+    // Zero token echo
+    expect(statusBox.textContent).not.toContain('nbmcp_')
+
+    // Revoke client
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }))
+    await waitFor(() => {
+      expect(screen.getByText('Revoked')).toBeTruthy()
+    })
+
+    // V2-25: Auth expiry event wipes in-memory clients list immediately
+    window.dispatchEvent(new CustomEvent('nambox:unauthorized'))
+    await waitFor(() => {
+      expect(screen.getByText('No MCP clients registered yet.')).toBeTruthy()
+    })
+  })
+})

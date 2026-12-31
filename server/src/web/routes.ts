@@ -55,6 +55,7 @@ import {
 import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
+import { mountMcpAdminRoutes, type McpRouteDeps } from '../mcp/routes.js';
 import {
   StagedAttachmentError,
   type StagedAttachmentStore,
@@ -283,6 +284,8 @@ export interface ApiRouterDeps {
   }) => Promise<Buffer | Uint8Array | null>;
   /** Optional W2-3 CA FY Zip/CSV Export & Bank Reconciliation route dependencies. */
   finance?: CaFinanceRouteDeps;
+  /** Optional V2-35 Restricted MCP Server & OAuth 2.1 + PKCE route dependencies. */
+  mcp?: McpRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1756,6 +1759,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   mountCaFinanceRoutes(api, {
     ...deps.finance,
   });
+
+  if (deps.mcp) {
+    mountMcpAdminRoutes(api, {
+      hasSessionAuth: Boolean(deps.auth),
+      isOwnerSession: (req) => authSessions.has(req),
+      onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
+      ...deps.mcp,
+    });
+  }
 
   api.all('*', (c) => c.json({ code: 'not_found', message: 'No such endpoint' }, 404));
 

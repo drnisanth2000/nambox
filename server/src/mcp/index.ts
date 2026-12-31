@@ -1,0 +1,72 @@
+// V2-35: Restricted Streamable HTTP `/mcp` Server barrel exports.
+export {
+  createMemoryMcpDataBackend,
+  createPgMcpDataBackend,
+  type McpDataBackend,
+  type McpProposalReceipt,
+  type MemoryMcpBackendState,
+} from './backend.js';
+export {
+  computePkceS256Challenge,
+  constantTimeStringEquals,
+  McpOAuthService,
+  MemoryMcpOAuthStore,
+  SecretStoreMcpOAuthStore,
+  sha256Hex,
+  type McpOAuthServiceOptions,
+  type McpOAuthStore,
+} from './oauth.js';
+export {
+  handleMcpJsonRpcRequest,
+  JSONRPC_ERR,
+  jsonRpcError,
+  MCP_TOOLS,
+  type HandleMcpOptions,
+  type McpToolDefinition,
+} from './protocol.js';
+export {
+  mountMcpAdminRoutes,
+  mountMcpPublicRoutes,
+  type McpRouteDeps,
+} from './routes.js';
+export {
+  extractRecordWorkspaces,
+  isHardDeniedWorkspace,
+  isMcpProtectedRecord,
+  isRecordAllowedForClient,
+  normalizeWorkspaceName,
+  sanitizeRecordForMcp,
+  sanitizeTextForMcp,
+  validateAllowedWorkspaces,
+  type CustomRedactionTerm,
+  type McpRecordCandidate,
+  type SanitizedMcpRecord,
+} from './sanitize.js';
+export {
+  AUTH_CODE_TTL_SECONDS,
+  DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
+  HARD_DENIED_WORKSPACES,
+  HARD_DENIED_WORKSPACES_LIST,
+  MAX_ACCESS_TOKEN_TTL_SECONDS,
+  MAX_MCP_BODY_BYTES,
+  MAX_MCP_CLIENTS_PER_TENANT,
+  MCP_ACCESS_TOKEN_PREFIX,
+  MCP_AUTH_CODE_PREFIX,
+  MCP_CLIENT_KIND,
+  MCP_PROTOCOL_VERSION,
+  MCP_SCOPES_LIST,
+  MCP_SECRET_NAME,
+  McpAuthError,
+  type JsonRpcError,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type JsonRpcSuccess,
+  type McpOAuthState,
+  type McpScope,
+  type OAuthAuthorizationServerMetadata,
+  type PublicMcpClient,
+  type StoredMcpAccessToken,
+  type StoredMcpAuthCode,
+  type StoredMcpClient,
+  type VerifiedMcpToken,
+} from './types.js';

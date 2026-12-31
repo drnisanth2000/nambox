@@ -390,6 +390,134 @@ export function buildOcrDocMarkdown(record: StoredDropRecord, titleOverride?: st
   return lines.join('\n');
 }
 
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let j = 0; j < 8; j += 1) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) >>> 0 : c >>> 1;
+    }
+    table[i] = c;
+  }
+  return table;
+})();
+
+function crc32(buf: Uint8Array): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = (CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8)) >>> 0;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function escapeXml(raw: string): string {
+  return raw
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function buildStoreOnlyZip(entries: ReadonlyArray<{ name: string; data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const data = entry.data;
+    const sum = crc32(data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0); // PK\x03\x04
+    localHeader.writeUInt16LE(20, 4); // version needed (2.0)
+    localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    localHeader.writeUInt16LE(0, 8); // store (no compression)
+    localHeader.writeUInt16LE(0, 10); // mod time
+    localHeader.writeUInt16LE(0, 12); // mod date
+    localHeader.writeUInt32LE(sum, 14);
+    localHeader.writeUInt32LE(data.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // extra length
+    localParts.push(localHeader, nameBuf, data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0); // PK\x01\x02
+    centralHeader.writeUInt16LE(20, 4); // version made by
+    centralHeader.writeUInt16LE(20, 6); // version needed
+    centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
+    centralHeader.writeUInt16LE(0, 10); // store
+    centralHeader.writeUInt16LE(0, 12); // mod time
+    centralHeader.writeUInt16LE(0, 14); // mod date
+    centralHeader.writeUInt32LE(sum, 16);
+    centralHeader.writeUInt32LE(data.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // extra length
+    centralHeader.writeUInt16LE(0, 32); // comment length
+    centralHeader.writeUInt16LE(0, 34); // disk number
+    centralHeader.writeUInt16LE(0, 36); // internal attrs
+    centralHeader.writeUInt32LE(0, 38); // external attrs
+    centralHeader.writeUInt32LE(offset, 42); // local header offset
+    centralParts.push(centralHeader, nameBuf);
+
+    offset += localHeader.length + nameBuf.length + data.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // PK\x05\x06
+  eocd.writeUInt16LE(0, 4); // disk number
+  eocd.writeUInt16LE(0, 6); // central dir start disk
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20); // comment length
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+/**
+ * Packages plain/Markdown text into a minimal valid store-only OOXML `.docx` ZIP archive
+ * in pure TypeScript with zero external dependencies.
+ */
+export function buildMinimalDocxBuffer(markdownBody: string): Buffer {
+  const contentTypesXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+    + '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+    + '<Default Extension="xml" ContentType="application/xml"/>'
+    + '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+    + '</Types>';
+
+  const relsXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+    + '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+    + '</Relationships>';
+
+  const paragraphs = markdownBody
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => `<w:p><w:r><w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r></w:p>`)
+    .join('');
+
+  const documentXml =
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+    + '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+    + `<w:body>${paragraphs}<w:sectPr/></w:body>`
+    + '</w:document>';
+
+  return buildStoreOnlyZip([
+    { name: '[Content_Types].xml', data: Buffer.from(contentTypesXml, 'utf8') },
+    { name: '_rels/.rels', data: Buffer.from(relsXml, 'utf8') },
+    { name: 'word/document.xml', data: Buffer.from(documentXml, 'utf8') },
+  ]);
+}
+
 export interface GDriveInboxDropServiceOptions {
   gdrive: GDriveClient;
   store: GDriveDropStore;
@@ -414,6 +542,7 @@ export class GDriveInboxDropService {
   private readonly now: () => Date;
 
   private syncInFlight = false;
+  private readonly executingProposalIds = new Set<string>();
   private lastFolderId: string | null = null;
   private lastSyncAt: string | null = null;
   private lastSyncResult: Omit<GDriveDropSyncResult, 'records'> | null = null;
@@ -648,103 +777,114 @@ export class GDriveInboxDropService {
     outcome: 'committed';
     receipt: DocExportExecutionReceipt;
   }> {
-    if (await this.store.isKillSwitchOn()) {
-      throw new GDriveDropError(423, 'kill_switch_on', 'Kill switch is on — external Google Drive exports are paused');
+    if (this.executingProposalIds.has(proposalId)) {
+      throw new GDriveDropError(409, 'execution_in_progress', 'This document export is already being executed');
     }
-
-    const proposal = await this.store.getDocExportProposal(proposalId);
-    if (!proposal) {
-      throw new GDriveDropError(404, 'not_found', 'Document export proposal not found');
-    }
-    if (proposal.action_type !== 'doc.export_gdrive') {
-      throw new GDriveDropError(409, 'wrong_action_type', 'Proposal is not a Google Drive document export');
-    }
-    if (proposal.state !== 'approved') {
-      throw new GDriveDropError(409, 'not_approved', 'Document export requires owner approval before uploading to Google Drive');
-    }
-    if (proposal.outcome !== null) {
-      throw new GDriveDropError(409, 'already_executed', 'This approved document export has already been executed');
-    }
-
-    const expectedHash = sha256Canonical({
-      action_type: 'doc.export_gdrive',
-      params: proposal.params as Json,
-    });
-    if (proposal.action_hash !== expectedHash) {
-      throw new GDriveDropError(409, 'action_hash_mismatch', 'Approved document export payload no longer matches its signed hash');
-    }
-
-    const sourceRecordId = typeof proposal.params.source_record_id === 'string' ? proposal.params.source_record_id : '';
-    const folder = typeof proposal.params.folder === 'string' ? assertAllowedFilingPath(proposal.params.folder) : '';
-    const fileName = typeof proposal.params.file_name === 'string' ? proposal.params.file_name.trim() : '';
-    const markdownBody = typeof proposal.params.markdown_body === 'string' ? proposal.params.markdown_body : '';
-    const format = proposal.params.format as DropDocExportFormat;
-    if (!sourceRecordId || !folder || !fileName || !markdownBody || (format !== 'markdown' && format !== 'docx' && format !== 'google_doc')) {
-      throw new GDriveDropError(422, 'invalid_params', 'Approved document export proposal is missing required fields');
-    }
-
-    // Re-verify source record is still non-PHI / non-held / non-trashed before egress!
-    const sourceRecord = await this.store.getDropRecord(sourceRecordId);
-    if (!sourceRecord) {
-      throw new GDriveDropError(404, 'not_found', 'Source Inbox-Drop record no longer exists or was trashed');
-    }
-    if (isRecordProtected(sourceRecord)) {
-      throw new GDriveDropError(403, 'phi_export_blocked', 'Protected or patient records cannot be exported to Google Drive');
-    }
-
-    const connected = await this.isConnectedFn().catch(() => false);
-    if (!connected) {
-      throw new GDriveDropError(412, 'gdrive_not_connected', 'Connect Google Drive first before executing document export');
-    }
-    if (typeof this.gdrive.uploadDocument !== 'function') {
-      throw new GDriveDropError(501, 'not_built', 'Google Drive document upload is not available on this client');
-    }
-
-    const uploadMimeType = format === 'docx' ? 'text/plain; charset=UTF-8' : 'text/markdown; charset=UTF-8';
-    const targetMimeType =
-      format === 'google_doc'
-        ? 'application/vnd.google-apps.document'
-        : format === 'docx'
-          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-          : 'text/markdown';
-
-    let bytes: Buffer | null = Buffer.from(markdownBody, 'utf8');
-    let uploaded;
+    this.executingProposalIds.add(proposalId);
     try {
-      uploaded = await this.gdrive.uploadDocument({
-        folderPath: folder,
-        fileName,
-        mimeType: uploadMimeType,
-        targetMimeType,
-        bytes,
+      if (await this.store.isKillSwitchOn()) {
+        throw new GDriveDropError(423, 'kill_switch_on', 'Kill switch is on — external Google Drive exports are paused');
+      }
+
+      const proposal = await this.store.getDocExportProposal(proposalId);
+      if (!proposal) {
+        throw new GDriveDropError(404, 'not_found', 'Document export proposal not found');
+      }
+      if (proposal.action_type !== 'doc.export_gdrive') {
+        throw new GDriveDropError(409, 'wrong_action_type', 'Proposal is not a Google Drive document export');
+      }
+      if (proposal.state !== 'approved') {
+        throw new GDriveDropError(409, 'not_approved', 'Document export requires owner approval before uploading to Google Drive');
+      }
+      if (proposal.outcome !== null) {
+        throw new GDriveDropError(409, 'already_executed', 'This approved document export has already been executed');
+      }
+
+      const expectedHash = sha256Canonical({
+        action_type: 'doc.export_gdrive',
+        params: proposal.params as Json,
       });
+      if (proposal.action_hash !== expectedHash) {
+        throw new GDriveDropError(409, 'action_hash_mismatch', 'Approved document export payload no longer matches its signed hash');
+      }
+
+      const sourceRecordId = typeof proposal.params.source_record_id === 'string' ? proposal.params.source_record_id : '';
+      const folder = typeof proposal.params.folder === 'string' ? assertAllowedFilingPath(proposal.params.folder) : '';
+      const fileName = typeof proposal.params.file_name === 'string' ? proposal.params.file_name.trim() : '';
+      const markdownBody = typeof proposal.params.markdown_body === 'string' ? proposal.params.markdown_body : '';
+      const format = proposal.params.format as DropDocExportFormat;
+      if (!sourceRecordId || !folder || !fileName || !markdownBody || (format !== 'markdown' && format !== 'docx' && format !== 'google_doc')) {
+        throw new GDriveDropError(422, 'invalid_params', 'Approved document export proposal is missing required fields');
+      }
+
+      // Re-verify source record is still non-PHI / non-held / non-trashed before egress!
+      const sourceRecord = await this.store.getDropRecord(sourceRecordId);
+      if (!sourceRecord) {
+        throw new GDriveDropError(404, 'not_found', 'Source Inbox-Drop record no longer exists or was trashed');
+      }
+      if (isRecordProtected(sourceRecord)) {
+        throw new GDriveDropError(403, 'phi_export_blocked', 'Protected or patient records cannot be exported to Google Drive');
+      }
+
+      const connected = await this.isConnectedFn().catch(() => false);
+      if (!connected) {
+        throw new GDriveDropError(412, 'gdrive_not_connected', 'Connect Google Drive first before executing document export');
+      }
+      if (typeof this.gdrive.uploadDocument !== 'function') {
+        throw new GDriveDropError(501, 'not_built', 'Google Drive document upload is not available on this client');
+      }
+
+      const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      const uploadMimeType = format === 'docx' ? DOCX_MIME : 'text/markdown; charset=UTF-8';
+      const targetMimeType =
+        format === 'google_doc'
+          ? 'application/vnd.google-apps.document'
+          : format === 'docx'
+            ? DOCX_MIME
+            : 'text/markdown';
+
+      let bytes: Buffer | null = format === 'docx'
+        ? buildMinimalDocxBuffer(markdownBody)
+        : Buffer.from(markdownBody, 'utf8');
+      let uploaded;
+      try {
+        uploaded = await this.gdrive.uploadDocument({
+          folderPath: folder,
+          fileName,
+          mimeType: uploadMimeType,
+          targetMimeType,
+          bytes,
+        });
+      } finally {
+        wipeBuffer(bytes);
+        bytes = null;
+      }
+
+      const receipt: DocExportExecutionReceipt = {
+        provider: 'gdrive',
+        gdrive_file_id: uploaded.fileId,
+        folder_path: uploaded.folderPath,
+        file_name: uploaded.name,
+        format,
+        sha256: uploaded.sha256,
+        size_bytes: uploaded.sizeBytes,
+        ...(uploaded.webViewLink ? { web_view_link: uploaded.webViewLink } : {}),
+        at: this.now().toISOString(),
+      };
+
+      const settled = await this.store.settleDocExportProposal(proposal.id, receipt);
+      if (!settled) {
+        throw new GDriveDropError(409, 'already_executed', 'This approved document export was already settled');
+      }
+      this.onActionProposalCreated?.();
+      return {
+        proposal_id: proposal.id,
+        outcome: 'committed',
+        receipt,
+      };
     } finally {
-      wipeBuffer(bytes);
-      bytes = null;
+      this.executingProposalIds.delete(proposalId);
     }
-
-    const receipt: DocExportExecutionReceipt = {
-      provider: 'gdrive',
-      gdrive_file_id: uploaded.fileId,
-      folder_path: uploaded.folderPath,
-      file_name: uploaded.name,
-      format,
-      sha256: uploaded.sha256,
-      size_bytes: uploaded.sizeBytes,
-      ...(uploaded.webViewLink ? { web_view_link: uploaded.webViewLink } : {}),
-      at: this.now().toISOString(),
-    };
-
-    const settled = await this.store.settleDocExportProposal(proposal.id, receipt);
-    if (!settled) {
-      throw new GDriveDropError(409, 'already_executed', 'This approved document export was already settled');
-    }
-    this.onActionProposalCreated?.();
-    return {
-      proposal_id: proposal.id,
-      outcome: 'committed',
-      receipt,
-    };
   }
 }
 

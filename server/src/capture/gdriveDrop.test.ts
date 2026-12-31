@@ -374,4 +374,101 @@ describe('Google Drive Inbox-Drop (W2-D7)', () => {
     releaseList();
     await firstSync;
   });
+
+  it('prevents concurrent executeApprovedDocExport calls from uploading twice (200 + 409, exactly 1 Drive upload)', async () => {
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'concurrent-exec-file',
+      name: 'note_concurrent.txt',
+      mimeType: 'text/plain',
+      bytes: Buffer.from('Synthetic concurrent execution note', 'utf8'),
+    });
+
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+    });
+    const synced = await service.syncNow();
+    const { proposal } = await service.proposeOcrDocExport(synced.records[0]!.record_id, {
+      format: 'markdown',
+    });
+    store.approveProposal(proposal.id);
+
+    let releaseUpload!: () => void;
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    const origUpload = gdrive.uploadDocument.bind(gdrive);
+    gdrive.uploadDocument = async (input) => {
+      await uploadGate;
+      return origUpload(input);
+    };
+
+    const app = createApp({ inboxDrop: { service } });
+    const reqInit = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: '{}',
+    };
+
+    const p1 = app.request(`/api/v1/inbox-drop/exports/${proposal.id}/execute`, reqInit);
+    const p2 = app.request(`/api/v1/inbox-drop/exports/${proposal.id}/execute`, reqInit);
+    releaseUpload();
+    const results = await Promise.allSettled([p1, p2]);
+
+    expect(results.every((r) => r.status === 'fulfilled')).toBe(true);
+    const statuses = results
+      .map((r) => (r.status === 'fulfilled' ? r.value.status : 0))
+      .sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+    expect(gdrive.uploadCalls).toBe(1);
+  });
+
+  it('packages format="docx" into a valid PK\\x03\\x04 OOXML ZIP with XML-escaped word/document.xml and DOCX MIME type', async () => {
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'docx-test-file',
+      name: 'clinic_terms.txt',
+      mimeType: 'text/plain',
+      bytes: Buffer.from('Terms & Conditions <v2> "quoted" & \'single\'', 'utf8'),
+    });
+
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+    });
+    const synced = await service.syncNow();
+    const { proposal } = await service.proposeOcrDocExport(synced.records[0]!.record_id, {
+      format: 'docx',
+    });
+    store.approveProposal(proposal.id);
+
+    const captured: { mimeType?: string; targetMimeType?: string | undefined; bytes?: Buffer } = {};
+    const origUpload = gdrive.uploadDocument.bind(gdrive);
+    gdrive.uploadDocument = async (input) => {
+      captured.mimeType = input.mimeType;
+      captured.targetMimeType = input.targetMimeType;
+      captured.bytes = Buffer.from(input.bytes);
+      return origUpload(input);
+    };
+
+    const result = await service.executeApprovedDocExport(proposal.id);
+    expect(result.outcome).toBe('committed');
+    expect(captured.mimeType).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    expect(captured.targetMimeType).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    expect(captured.bytes).toBeDefined();
+    // Valid ZIP local file header magic PK\x03\x04
+    expect(captured.bytes!.subarray(0, 4)).toEqual(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    const zipText = captured.bytes!.toString('utf8');
+    expect(zipText).toContain('[Content_Types].xml');
+    expect(zipText).toContain('_rels/.rels');
+    expect(zipText).toContain('word/document.xml');
+    expect(zipText).toContain('Terms &amp; Conditions &lt;v2&gt; &quot;quoted&quot; &amp; &apos;single&apos;');
+  });
 });

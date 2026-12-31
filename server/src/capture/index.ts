@@ -40,6 +40,7 @@ export {
 } from './service.js';
 export { mountCaptureRoutes, type CaptureRouteDeps } from './routes.js';
 export {
+  buildMinimalDocxBuffer,
   buildOcrDocMarkdown,
   createDbGDriveDropStore,
   createMemoryGDriveDropStore,

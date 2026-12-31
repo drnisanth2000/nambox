@@ -846,7 +846,9 @@ export class ServerApi implements NamBoxApi {
                   ? 'approved; the Mac helper carries it out'
                   : a.action_type === 'zoho.file_deal'
                     ? 'approved; ready for Zoho filing'
-                    : 'approved; the mail runner carries it out' });
+                    : a.action_type === 'context.update_diff'
+                      ? 'approved; ready to apply context diff'
+                      : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -995,6 +997,10 @@ export class ServerApi implements NamBoxApi {
     } else if (a.action_type === 'zoho.file_deal') {
       // V2-27: Zoho filing is carried out explicitly after approval via /api/v1/zoho/deals/:id/advance;
       // leave outcome = null here instead of fabricating a synthetic 'committed' receipt.
+      return;
+    } else if (a.action_type === 'context.update_diff') {
+      // V2-38: Context diff updates are applied explicitly after approval via /api/v1/context/diffs/:proposalId/apply;
+      // leave outcome = null here until the immutable record_version is written.
       return;
     } else {
       const failed = a.params.fail === true;

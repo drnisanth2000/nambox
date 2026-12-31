@@ -33,4 +33,26 @@ export {
   type SaveTopicContextInput,
   type TopicContextCard,
 } from './rollingContext.js';
-export { mountRollingContextRoutes, type RollingContextRouteDeps } from './routes.js';
+export {
+  DEPARTMENT_CONTEXT_CARD_KIND,
+  MAX_DEPARTMENT_SUMMARY_WORDS,
+  ContextDiffStateError,
+  DepartmentContextPhiBlockedError,
+  DepartmentContextService,
+  computeLineDiff,
+  formatEffectiveContextForPrompt,
+  type ApplyContextDiffInput,
+  type ApplyContextDiffResult,
+  type ContextDiffPreview,
+  type ContextDiffProposal,
+  type DepartmentContextOverlay,
+  type EffectiveContextResult,
+  type ProposeContextDiffInput,
+  type SaveDepartmentOverlayInput,
+} from './departmentOverlays.js';
+export {
+  mountDepartmentContextRoutes,
+  mountRollingContextRoutes,
+  type DepartmentContextRouteDeps,
+  type RollingContextRouteDeps,
+} from './routes.js';

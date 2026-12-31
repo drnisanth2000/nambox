@@ -143,3 +143,200 @@ export function mountRollingContextRoutes(api: Hono, deps: RollingContextRouteDe
     return c.json({ ok: true, id });
   });
 }
+
+export interface DepartmentContextRouteDeps {
+  departmentContext?: Pick<
+    import('./departmentOverlays.js').DepartmentContextService,
+    | 'listDepartmentOverlays'
+    | 'getDepartmentOverlay'
+    | 'saveDepartmentOverlay'
+    | 'deleteDepartmentOverlay'
+    | 'resolveEffectiveContext'
+    | 'proposeContextDiff'
+    | 'listContextDiffProposals'
+    | 'applyApprovedContextDiff'
+  >;
+  tenantId?: string;
+  onChanged?: (recordId?: string) => void;
+}
+
+export function mountDepartmentContextRoutes(api: Hono, deps: DepartmentContextRouteDeps): void {
+  const ownerActor = deps.tenantId
+    ? { id: deps.tenantId, kind: 'owner' as const }
+    : { id: null, kind: 'system' as const };
+
+  const handleDeptError = async (c: Context, err: unknown) => {
+    const { ContextDiffStateError, DepartmentContextPhiBlockedError } = await import('./departmentOverlays.js');
+    const { ApiError } = await import('../../../web/src/api/errors.js');
+    if (err instanceof DepartmentContextPhiBlockedError) {
+      return c.json({ code: err.code, message: err.message }, err.status);
+    }
+    if (err instanceof ContextDiffStateError) {
+      return c.json({ code: err.code, message: err.message }, err.status);
+    }
+    if (err instanceof ApiError) {
+      return c.json({ code: err.code, message: err.message }, err.status as 400 | 404 | 409 | 422 | 423);
+    }
+    return handleCardError(c, err);
+  };
+
+  // --- Department Context Overlays ---
+
+  api.get('/context/departments', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const workspace = c.req.query('workspace');
+      const overlays = await deps.departmentContext.listDepartmentOverlays(workspace);
+      return c.json({ overlays });
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+
+  api.get('/context/departments/:workspace/:department', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const overlay = await deps.departmentContext.getDepartmentOverlay(
+        c.req.param('workspace'),
+        c.req.param('department'),
+      );
+      if (!overlay) {
+        return c.json({ code: 'not_found', message: 'Department context overlay not found' }, 404);
+      }
+      return c.json(overlay);
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+
+  const handleSaveOverlay = async (c: Context, pathWorkspace?: string, pathDepartment?: string) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const body = await parseJsonObject(c);
+      const workspace_key = pathWorkspace ?? (typeof body.workspace_key === 'string' ? body.workspace_key : '');
+      const department_key = pathDepartment ?? (typeof body.department_key === 'string' ? body.department_key : '');
+      const saved = await deps.departmentContext.saveDepartmentOverlay({
+        workspace_key,
+        department_key,
+        title: typeof body.title === 'string' ? body.title : '',
+        summary: typeof body.summary === 'string' ? body.summary : '',
+        pinned_facts: Array.isArray(body.pinned_facts)
+          ? body.pinned_facts.filter((x): x is string => typeof x === 'string')
+          : [],
+        ...(Array.isArray(body.source_record_ids)
+          ? { source_record_ids: body.source_record_ids.filter((x): x is string => typeof x === 'string') }
+          : {}),
+        actor: ownerActor,
+      });
+      deps.onChanged?.(saved.id);
+      return c.json(saved, 200);
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  };
+
+  api.put('/context/departments', (c) => handleSaveOverlay(c));
+  api.put('/context/departments/:workspace/:department', (c) =>
+    handleSaveOverlay(c, c.req.param('workspace'), c.req.param('department')));
+
+  api.delete('/context/departments/:workspace/:department', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const workspace_key = c.req.param('workspace');
+      const department_key = c.req.param('department');
+      const deleted = await deps.departmentContext.deleteDepartmentOverlay(
+        workspace_key,
+        department_key,
+        ownerActor,
+      );
+      if (!deleted) {
+        return c.json({ code: 'not_found', message: 'Department context overlay not found' }, 404);
+      }
+      deps.onChanged?.();
+      return c.json({ ok: true, workspace_key, department_key });
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+
+  api.get('/context/effective', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const workspace = c.req.query('workspace') ?? '';
+      const department = c.req.query('department');
+      const effective = await deps.departmentContext.resolveEffectiveContext(workspace, department);
+      return c.json(effective);
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+
+  // --- Proposal-Gated "Update Context?" Diffs ---
+
+  api.get('/context/diffs', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const include = c.req.query('include') === 'all' ? 'all' : 'waiting';
+      const diffs = await deps.departmentContext.listContextDiffProposals(include);
+      return c.json({ diffs });
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+
+  api.post('/context/diffs/propose', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const body = await parseJsonObject(c);
+      const targetKind = body.target_kind === 'department'
+        ? 'department'
+        : body.target_kind === 'workspace'
+          ? 'workspace'
+          : ('' as 'workspace' | 'department');
+      const proposed = await deps.departmentContext.proposeContextDiff({
+        target_kind: targetKind,
+        workspace_key: typeof body.workspace_key === 'string' ? body.workspace_key : '',
+        ...(typeof body.department_key === 'string' ? { department_key: body.department_key } : {}),
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        after_text: typeof body.after_text === 'string' ? body.after_text : '',
+        ...(Array.isArray(body.pinned_facts)
+          ? { pinned_facts: body.pinned_facts.filter((x): x is string => typeof x === 'string') }
+          : {}),
+        rationale: typeof body.rationale === 'string' ? body.rationale : '',
+        ...(Array.isArray(body.source_record_ids)
+          ? { source_record_ids: body.source_record_ids.filter((x): x is string => typeof x === 'string') }
+          : {}),
+        origin: body.origin === 'rule' || body.origin === 'owner' ? body.origin : 'agent',
+        actor: ownerActor,
+      });
+      deps.onChanged?.();
+      return c.json(proposed, 201);
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+
+  api.post('/context/diffs/:proposalId/apply', async (c) => {
+    if (!deps.departmentContext) return notBuilt(c);
+    try {
+      const proposalId = c.req.param('proposalId');
+      let shownActionHash: string | undefined;
+      const contentType = c.req.header('content-type') ?? '';
+      if (contentType.includes('application/json')) {
+        const body = await parseJsonObject(c);
+        if (typeof body.shown_action_hash === 'string' && body.shown_action_hash.trim()) {
+          shownActionHash = body.shown_action_hash.trim();
+        }
+      }
+      const applied = await deps.departmentContext.applyApprovedContextDiff({
+        proposal_id: proposalId,
+        ...(shownActionHash ? { shown_action_hash: shownActionHash } : {}),
+        actor: ownerActor,
+      });
+      deps.onChanged?.(applied.record_id);
+      return c.json(applied, 200);
+    } catch (err) {
+      return handleDeptError(c, err);
+    }
+  });
+}

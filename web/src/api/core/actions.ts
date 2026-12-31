@@ -188,6 +188,26 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
       phone_context_note: text,
     },
   },
+  'context.update_diff': {
+    required: {
+      target_kind: oneOf('workspace', 'department'),
+      workspace_key: (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
+      title: (v) => headerText(v) && (v as string).trim().length <= 120,
+      before_text: (v) => typeof v === 'string',
+      after_text: text,
+      added_lines: list((v) => typeof v === 'string'),
+      removed_lines: list((v) => typeof v === 'string'),
+      rationale: text,
+    },
+    optional: {
+      department_key: (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
+      pinned_facts: (v) =>
+        Array.isArray(v)
+        && v.length <= 24
+        && v.every((f) => typeof f === 'string' && f.trim().length > 0 && f.trim().length <= 240),
+      source_record_ids: list(uuid),
+    },
+  },
 };
 
 /**
@@ -251,6 +271,26 @@ export function checkActionParams(type: ActionType, params: Params): Params {
       throw invalid('net_margin_paise must equal sale_amount_paise - vendor_cost_paise - gst_fees_paise');
     }
     return { ...params, deal_record_id: (params.deal_record_id as string).toLowerCase() };
+  }
+  if (type === 'context.update_diff') {
+    const targetKind = params.target_kind as 'workspace' | 'department';
+    const hasDept = typeof params.department_key === 'string' && params.department_key.length > 0;
+    if (targetKind === 'department' && !hasDept) {
+      throw invalid('department_key is required when target_kind is "department"');
+    }
+    if (targetKind === 'workspace' && params.department_key !== undefined) {
+      throw invalid('department_key must not be set when target_kind is "workspace"');
+    }
+    if ((params.before_text as string).trim() === (params.after_text as string).trim()) {
+      throw invalid('after_text must differ from before_text');
+    }
+    if (Array.isArray(params.source_record_ids)) {
+      return {
+        ...params,
+        source_record_ids: [...new Set((params.source_record_ids as string[]).map((id) => id.toLowerCase()))].sort(),
+      };
+    }
+    return params;
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };

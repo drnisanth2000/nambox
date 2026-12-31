@@ -14,6 +14,7 @@ import { useApiData } from '../../app/useApiData'
 import { ACCENTS } from '../../theme/accents'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import { AiProviderCard } from './AiProviderCard'
+import { DepartmentContextSection } from './DepartmentContextSection'
 import { FilingStatusCard } from './FilingStatusCard'
 import { PillColorsCard } from './PillColorsCard'
 import { RollingContextCard } from './RollingContextCard'
@@ -530,6 +531,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
           <TaxonomyCard />
 
           <RollingContextCard />
+
+          <DepartmentContextSection />
 
           <ShortcutCard />
 

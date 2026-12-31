@@ -43,7 +43,11 @@ import { connectGmailWriter, createGmailSender, MailWorker, StagedAttachmentStor
 import { createCachedLabelLoader } from './mail/routes.js';
 import { createGmailAttachmentFetcher } from './pdf/index.js';
 import { buildRuleMailInput } from './rules/matcher.js';
-import { ContextCardsService, RollingContextService } from './context/index.js';
+import {
+  ContextCardsService,
+  DepartmentContextService,
+  RollingContextService,
+} from './context/index.js';
 import { StructuralClassifier } from './ml/index.js';
 import { ServerApi } from './records/ServerApi.js';
 import { SmartRouter } from './router/index.js';
@@ -207,6 +211,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
       const contextCards = new ContextCardsService({ sql, tenantId });
       const rollingContext = new RollingContextService({ sql, tenantId });
+      const departmentContext = new DepartmentContextService({ sql, tenantId });
       const stagedAttachments = new StagedAttachmentStore({
         keyring,
         ...(env.NAMBOX_STAGED_ATTACHMENTS_DIR?.trim()
@@ -219,6 +224,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       stagedSweepTimer.unref();
       clearStagedSweepOnShutdown = () => clearInterval(stagedSweepTimer);
       appOpts.rollingContext = rollingContext;
+      appOpts.departmentContext = departmentContext;
       appOpts.calendar = { sql, tenantId };
       appOpts.stories = new StoryService({ sql, tenantId });
       appOpts.snippets = new SnippetService({ sql, tenantId });

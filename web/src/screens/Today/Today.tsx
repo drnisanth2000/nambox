@@ -48,6 +48,7 @@ const ACTION_LABEL: Record<ActionType, string> = {
   'file.cleanup': 'Clean up filed PDFs',
   'agent.handoff': 'Open in Agent project',
   'zoho.file_deal': 'File deal to Zoho',
+  'context.update_diff': 'Update context overlay',
 }
 
 /** Reads every page of mail until the cursor ends, guarding against a repeated cursor. */

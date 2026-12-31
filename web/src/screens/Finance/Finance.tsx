@@ -1,11 +1,11 @@
 // W2-D3 (PR W2-5): Dedicated Left-Sidebar Finance Screen (`/finance`).
 // 4 sub-tabs: Invoices & Bills · Bank Statements · Reconciliation · Learned Layouts (Imprint).
 // Strictly wires to real PR W2-3 & PR W2-4 backend endpoints via shared `namboxFetch`.
-// Auto-wipes all local state on logout / 401 / CF_REAUTH_EVENT (`V2-25`).
+// Auto-wipes all local state and invalidates in-flight fetches on logout / 401 / CF_REAUTH_EVENT (`V2-25`).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  createZohoDeal,
   FinanceApiError,
-  formatPaiseInr,
   getPdfUnlockSettings,
   listAccountingConnectors,
   listImprintRecipes,
@@ -30,6 +30,7 @@ import {
   buildSyntheticStatement,
   evaluateInvoiceChecks,
   extractInvoiceFromRecord,
+  extractStatementFromRecord,
   statementToReconcileRows,
   type FinanceInvoiceItem,
   type FinanceStatementItem,
@@ -47,11 +48,18 @@ export interface FinanceProps {
   fetchImpl?: typeof globalThis.fetch
 }
 
+function createIntentUuid(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID()
+  }
+  return `intent-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+}
+
 function dealToFinanceInvoice(deal: ZohoDealItem): FinanceInvoiceItem {
   const subtotal = Math.max(0, deal.margin.sale_amount_paise - deal.margin.gst_fees_paise)
   const invoice = {
     vendor_name: deal.customer_name || deal.title,
-    invoice_number: deal.invoice_number || `DEAL-${deal.record_id.slice(0, 8)}`,
+    invoice_number: deal.invoice_number || 'Pending Invoice',
     invoice_date: (deal.updated_at ?? '2026-12-14').slice(0, 10),
     po_number: deal.po_number,
     currency: 'INR' as const,
@@ -101,7 +109,7 @@ export function Finance({
   const [invoices, setInvoices] = useState<FinanceInvoiceItem[]>(() => (useHttpViews ? [] : buildSyntheticInvoices()))
   const [statements, setStatements] = useState<FinanceStatementItem[]>(() => (useHttpViews ? [] : [buildSyntheticStatement(120)]))
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(initialRecordId)
-  const [selectedStatementId, setSelectedStatementId] = useState<string | null>(null)
+  const [selectedStatementId, setSelectedStatementId] = useState<string | null>(initialTab === 'statements' ? initialRecordId : null)
   const [connectors, setConnectors] = useState<AccountingConnectorMetadata[]>([])
   const [recipes, setRecipes] = useState<StoredImprintRecipe[]>([])
   const [recipesLoading, setRecipesLoading] = useState(false)
@@ -119,6 +127,12 @@ export function Finance({
   const [error, setError] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
+  const authEpochRef = useRef(0)
+  /** Per-intent idempotency keys keyed by `${item.id}:${accountCode}:${provider}` so retries reuse the exact same key. */
+  const intentKeyRef = useRef<Map<string, string>>(new Map())
+  /** Tracks deal IDs created for non-deal invoices so retries of propose-filing reuse the created deal. */
+  const createdDealIdRef = useRef<Map<string, string>>(new Map())
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -131,16 +145,23 @@ export function Finance({
     if (initialTab) setActiveTab(initialTab)
   }, [initialTab])
 
-  // V2-25: Immediately wipe all local Finance state on logout, 401, or CF Access re-auth expiry.
+  // V2-25: Immediately wipe all local Finance state and invalidate in-flight promises on logout, 401, or CF re-auth.
   useEffect(() => {
     const wipeState = () => {
+      authEpochRef.current += 1
+      intentKeyRef.current.clear()
+      createdDealIdRef.current.clear()
       setInvoices([])
       setStatements([])
       setSelectedInvoiceId(null)
       setSelectedStatementId(null)
       setConnectors([])
       setRecipes([])
+      setRecipesLoading(false)
+      setRecipesUnavailable(false)
+      setServerPdfUnlockEnabled(false)
       setReconResult(null)
+      setBusyInvoiceId(null)
       setNotice(null)
       setError(null)
     }
@@ -154,15 +175,19 @@ export function Finance({
     }
   }, [])
 
-  const loadRecipes = useCallback(async () => {
+  const loadRecipes = useCallback(async (opts: { silent401?: boolean } = {}) => {
+    const epoch = authEpochRef.current
     setRecipesLoading(true)
     try {
-      const list = await listImprintRecipes({ ...(fetchImpl ? { fetchImpl } : {}), silent401: true })
-      if (!mountedRef.current) return
+      const list = await listImprintRecipes({
+        ...(fetchImpl ? { fetchImpl } : {}),
+        silent401: opts.silent401 ?? false,
+      })
+      if (!mountedRef.current || authEpochRef.current !== epoch) return
       setRecipes(list)
       setRecipesUnavailable(false)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || authEpochRef.current !== epoch) return
       if (err instanceof FinanceApiError && err.isUnavailable) {
         setRecipes([])
         setRecipesUnavailable(true)
@@ -170,17 +195,21 @@ export function Finance({
         setRecipes([])
       }
     } finally {
-      if (mountedRef.current) setRecipesLoading(false)
+      if (mountedRef.current && authEpochRef.current === epoch) {
+        setRecipesLoading(false)
+      }
     }
   }, [fetchImpl])
 
   useEffect(() => {
     let active = true
+    const epoch = authEpochRef.current
+    const isFresh = () => active && mountedRef.current && authEpochRef.current === epoch
     const reqOpts = { ...(fetchImpl ? { fetchImpl } : {}), silent401: true }
 
     void listAccountingConnectors(reqOpts)
       .then((list) => {
-        if (active) setConnectors(list)
+        if (isFresh()) setConnectors(list)
       })
       .catch(() => {
         // Fallback connectors are built into InvoicesTab
@@ -188,17 +217,17 @@ export function Finance({
 
     void getPdfUnlockSettings(reqOpts)
       .then((settings) => {
-        if (active) setServerPdfUnlockEnabled(Boolean(settings.allow_server_pdf_unlock))
+        if (isFresh()) setServerPdfUnlockEnabled(Boolean(settings.allow_server_pdf_unlock))
       })
       .catch(() => {
-        if (active) setServerPdfUnlockEnabled(false)
+        if (isFresh()) setServerPdfUnlockEnabled(false)
       })
 
-    void loadRecipes()
+    void loadRecipes({ silent401: true })
 
     void listZohoDeals({ limit: 50 }, reqOpts)
       .then((res) => {
-        if (!active || res.deals.length === 0) return
+        if (!isFresh() || res.deals.length === 0) return
         const mapped = res.deals.map(dealToFinanceInvoice)
         setInvoices((prev) => {
           const existingIds = new Set(prev.map((p) => p.id))
@@ -213,14 +242,22 @@ export function Finance({
     if (initialRecordId) {
       void api.getRecord(initialRecordId)
         .then((rec) => {
-          if (!active || !rec) return
-          const extracted = extractInvoiceFromRecord(rec)
-          if (extracted) {
+          if (!isFresh() || !rec) return
+          const extractedInv = extractInvoiceFromRecord(rec)
+          if (extractedInv) {
             setInvoices((prev) => {
-              if (prev.some((p) => p.id === extracted.id)) return prev
-              return [extracted, ...prev]
+              if (prev.some((p) => p.id === extractedInv.id)) return prev
+              return [extractedInv, ...prev]
             })
-            setSelectedInvoiceId(extracted.id)
+            setSelectedInvoiceId(extractedInv.id)
+          }
+          const extractedStmt = extractStatementFromRecord(rec)
+          if (extractedStmt) {
+            setStatements((prev) => {
+              if (prev.some((p) => p.id === extractedStmt.id)) return prev
+              return [extractedStmt, ...prev]
+            })
+            setSelectedStatementId(extractedStmt.id)
           }
         })
         .catch(() => {
@@ -233,15 +270,14 @@ export function Finance({
     }
   }, [api, fetchImpl, initialRecordId, loadRecipes, refreshTick])
 
-  const activeStatement = useMemo(
-    () => statements.find((s) => s.id === selectedStatementId) ?? statements[0] ?? null,
-    [statements, selectedStatementId],
-  )
-
-  const reconcileRows = useMemo(
-    () => (activeStatement ? statementToReconcileRows(activeStatement.statement, reconWorkspace) : []),
-    [activeStatement, reconWorkspace],
-  )
+  // Strict workspace isolation: only include statement rows whose statement belongs to `reconWorkspace`.
+  // Never re-label Company A/c rows as Personal A/c (or vice versa).
+  const reconcileRows = useMemo(() => {
+    const matchingStatements = statements.filter((s) => s.workspace === reconWorkspace)
+    if (matchingStatements.length === 0) return []
+    const preferred = matchingStatements.find((s) => s.id === selectedStatementId) ?? matchingStatements[0]!
+    return statementToReconcileRows(preferred.statement, preferred.workspace)
+  }, [statements, reconWorkspace, selectedStatementId])
 
   const unpostedInvoicesCount = useMemo(
     () => invoices.filter((i) => i.status === 'unposted').length,
@@ -257,40 +293,98 @@ export function Finance({
     options: { accountCode: string; provider: AccountingProvider },
   ) => {
     if (busyInvoiceId) return
+    if (options.provider !== 'zoho_books') {
+      setError(`${options.provider === 'odoo' ? 'Odoo' : 'Tally Prime'} connector is a contract stub (501) and not yet available.`)
+      return
+    }
+    const epoch = authEpochRef.current
+    const intentSlot = `${item.id}:${options.accountCode}:${options.provider}`
+    let idempotencyKey = intentKeyRef.current.get(intentSlot)
+    if (!idempotencyKey) {
+      idempotencyKey = createIntentUuid()
+      intentKeyRef.current.set(intentSlot, idempotencyKey)
+    }
+
     setBusyInvoiceId(item.id)
     setError(null)
     setNotice(null)
     try {
-      const idempotencyKey = `finance-queue-${item.id}-${options.provider}-${Date.now()}`
-      if (item.dealRecordId) {
-        await proposeZohoDealFiling(item.dealRecordId, {
-          ...(fetchImpl ? { fetchImpl } : {}),
-          idempotencyKey,
-        })
-      } else {
-        // Strictly §11 proposal-only — zero silent external writes, zero AI calls in approval path.
-        await api.createActionProposal(
-          'zoho.file_deal',
-          {
-            deal_record_id: item.sourceRecordId ?? item.id,
-            deal_title: `${item.invoice.vendor_name} · ${item.invoice.invoice_number}`,
-            customer_name: item.invoice.vendor_name,
-            sale_amount_paise: item.invoice.grand_total_paise,
-            vendor_cost_paise: item.invoice.subtotal_paise,
-            gst_fees_paise: item.invoice.total_tax_paise,
-            net_margin_paise: 0,
-            currency: 'INR',
-            invoice_number: item.invoice.invoice_number,
-            ...(item.invoice.po_number ? { po_number: item.invoice.po_number } : {}),
-            phone_context_note: `Connector: ${options.provider} · Account: ${options.accountCode}`,
-          },
-          `Queue ${item.invoice.vendor_name} invoice #${item.invoice.invoice_number} (${formatPaiseInr(item.invoice.grand_total_paise)}) for ${options.provider} filing approval`,
-          item.sourceRecordId ?? null,
-          idempotencyKey,
-        )
+      let targetDealId = item.dealRecordId ?? createdDealIdRef.current.get(intentSlot) ?? null
+
+      if (!targetDealId) {
+        try {
+          // Real server path: create canonical Zoho deal first, then propose filing via /api/v1/zoho/deals/:id/propose-filing.
+          // NEVER POST /api/v1/actions with action_type 'zoho.file_deal' (rejected with 422 on server).
+          const createdDeal = await createZohoDeal(
+            {
+              title: `${item.invoice.vendor_name} · ${item.invoice.invoice_number}`,
+              customer_name: item.invoice.vendor_name,
+              sale_amount_paise: item.invoice.grand_total_paise,
+              vendor_cost_paise: item.invoice.subtotal_paise,
+              gst_fees_paise: item.invoice.total_tax_paise,
+              invoice_number: item.invoice.invoice_number,
+              po_number: item.invoice.po_number ?? null,
+              phone_context_note: `Connector: ${options.provider} · Account: ${options.accountCode}`,
+              notes: item.invoice.notes ?? '',
+              workspace: item.workspace,
+            },
+            { ...(fetchImpl ? { fetchImpl } : {}), idempotencyKey },
+          )
+          if (!mountedRef.current || authEpochRef.current !== epoch) return
+          targetDealId = createdDeal.record_id
+          createdDealIdRef.current.set(intentSlot, targetDealId)
+        } catch (createErr) {
+          if (!mountedRef.current || authEpochRef.current !== epoch) return
+          // In offline StandIn demo mode (useHttpViews === false) where /api/v1/zoho/deals is unmounted (404/501),
+          // queue via StandInApi's in-memory action store (zero HTTP POST /api/v1/actions sent).
+          if (!useHttpViews && createErr instanceof FinanceApiError && createErr.isUnavailable) {
+            await api.createActionProposal(
+              'zoho.file_deal',
+              {
+                deal_record_id: item.sourceRecordId ?? item.id,
+                deal_title: `${item.invoice.vendor_name} · ${item.invoice.invoice_number}`,
+                customer_name: item.invoice.vendor_name,
+                sale_amount_paise: item.invoice.grand_total_paise,
+                vendor_cost_paise: item.invoice.subtotal_paise,
+                gst_fees_paise: item.invoice.total_tax_paise,
+                net_margin_paise: 0,
+                currency: 'INR',
+                invoice_number: item.invoice.invoice_number,
+                ...(item.invoice.po_number ? { po_number: item.invoice.po_number } : {}),
+                phone_context_note: `Connector: ${options.provider} · Account: ${options.accountCode}`,
+              },
+              `Queue ${item.invoice.vendor_name} invoice #${item.invoice.invoice_number} for ${options.provider} filing approval`,
+              item.sourceRecordId ?? null,
+              idempotencyKey,
+            )
+            if (!mountedRef.current || authEpochRef.current !== epoch) return
+            intentKeyRef.current.delete(intentSlot)
+            setInvoices((prev) => prev.map((inv) => (inv.id === item.id ? { ...inv, status: 'queued' } : inv)))
+            setNotice(
+              `Queued ${item.invoice.vendor_name} (${item.invoice.invoice_number}) in Outbox for §11 approval — nothing has been posted externally.`,
+            )
+            notifyWrite()
+            window.dispatchEvent(new CustomEvent('nambox:finance-updated'))
+            onMutated?.()
+            return
+          }
+          throw createErr
+        }
       }
-      if (!mountedRef.current) return
-      setInvoices((prev) => prev.map((inv) => (inv.id === item.id ? { ...inv, status: 'queued' } : inv)))
+
+      await proposeZohoDealFiling(targetDealId, {
+        ...(fetchImpl ? { fetchImpl } : {}),
+        idempotencyKey,
+      })
+      if (!mountedRef.current || authEpochRef.current !== epoch) return
+
+      intentKeyRef.current.delete(intentSlot)
+      createdDealIdRef.current.delete(intentSlot)
+      setInvoices((prev) =>
+        prev.map((inv) =>
+          inv.id === item.id ? { ...inv, dealRecordId: targetDealId!, status: 'queued' } : inv,
+        ),
+      )
       setNotice(
         `Queued ${item.invoice.vendor_name} (${item.invoice.invoice_number}) in Outbox for §11 approval — nothing has been posted externally.`,
       )
@@ -298,12 +392,19 @@ export function Finance({
       window.dispatchEvent(new CustomEvent('nambox:finance-updated'))
       onMutated?.()
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || authEpochRef.current !== epoch) return
+      // Clear per-intent key only on terminal 409/conflict; preserve across transient failures so retry reuses exact key.
+      if (err instanceof FinanceApiError && err.status === 409) {
+        intentKeyRef.current.delete(intentSlot)
+        createdDealIdRef.current.delete(intentSlot)
+      }
       setError(err instanceof Error ? err.message : 'Could not queue accounting approval proposal.')
     } finally {
-      if (mountedRef.current) setBusyInvoiceId(null)
+      if (mountedRef.current && authEpochRef.current === epoch) {
+        setBusyInvoiceId(null)
+      }
     }
-  }, [api, busyInvoiceId, fetchImpl, notifyWrite, onMutated])
+  }, [api, busyInvoiceId, fetchImpl, notifyWrite, onMutated, useHttpViews])
 
   const handleSendStatementToReconciliation = useCallback((item: FinanceStatementItem) => {
     setSelectedStatementId(item.id)
@@ -430,7 +531,7 @@ export function Finance({
           recipes={recipes}
           loading={recipesLoading}
           unavailable={recipesUnavailable}
-          onRefresh={() => void loadRecipes()}
+          onRefresh={() => void loadRecipes({ silent401: false })}
           onRecipeUpdated={(updated) => {
             setRecipes((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
           }}

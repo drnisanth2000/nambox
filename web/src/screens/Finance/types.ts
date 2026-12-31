@@ -220,8 +220,34 @@ export function statementToReconcileRows(
   return out
 }
 
-/** Extracts a ParsedInvoice from a canonical record if present (never fabricates PHI). */
+const PROTECTED_SENSITIVITIES = new Set(['phi', 'vault', 'patient', 'classified'])
+const PATIENT_TAG_RE = /patient|classified/i
+
+/** Fail-closed guard: never extract or surface finance data from PHI / Patient / Classified / held records. */
+export function isProtectedPhiRecord(record: RecordView): boolean {
+  if (record.has_encrypted_fields) return true
+  const recSens = typeof record.sensitivity === 'string' ? record.sensitivity.trim().toLowerCase() : ''
+  if (recSens && PROTECTED_SENSITIVITIES.has(recSens)) return true
+
+  const f = record.current.fields as Record<string, unknown>
+  if (f.held === true || f.patient_classified === true || f.is_patient_or_classified === true) {
+    return true
+  }
+  const fieldSens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''
+  if (fieldSens && PROTECTED_SENSITIVITIES.has(fieldSens)) return true
+
+  for (const key of ['workspaces', 'workspace_tags', 'tags', 'nb_labels'] as const) {
+    const arr = f[key]
+    if (Array.isArray(arr) && arr.some((v) => typeof v === 'string' && PATIENT_TAG_RE.test(v))) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Extracts a ParsedInvoice from a canonical record if present (fail-closed on PHI/classified records). */
 export function extractInvoiceFromRecord(record: RecordView): FinanceInvoiceItem | null {
+  if (isProtectedPhiRecord(record)) return null
   const f = record.current.fields as Record<string, unknown>
   const parsed = f.parsed_invoice
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
@@ -258,6 +284,44 @@ export function extractInvoiceFromRecord(record: RecordView): FinanceInvoiceItem
     invoice: full,
     defaultAccountCode: '5010',
     checks: evaluateInvoiceChecks(full),
+  }
+}
+
+/** Extracts a ParsedStatement from a canonical record if present (fail-closed on PHI/classified records). */
+export function extractStatementFromRecord(record: RecordView): FinanceStatementItem | null {
+  if (isProtectedPhiRecord(record)) return null
+  const f = record.current.fields as Record<string, unknown>
+  const parsed = f.parsed_statement
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const stmt = parsed as Partial<ParsedStatement>
+  if (typeof stmt.bank_name !== 'string' || !stmt.bank_name.trim()) return null
+  if (typeof stmt.opening_balance_paise !== 'number' || !Number.isSafeInteger(stmt.opening_balance_paise)) return null
+  if (typeof stmt.closing_balance_paise !== 'number' || !Number.isSafeInteger(stmt.closing_balance_paise)) return null
+  const rows = Array.isArray(stmt.rows) ? stmt.rows : []
+  const computedDebit = rows.reduce((acc, r) => acc + (typeof r.debit_paise === 'number' ? r.debit_paise : 0), 0)
+  const computedCredit = rows.reduce((acc, r) => acc + (typeof r.credit_paise === 'number' ? r.credit_paise : 0), 0)
+  const full: ParsedStatement = {
+    bank_name: stmt.bank_name.trim(),
+    account_mask: stmt.account_mask ?? null,
+    currency: 'INR',
+    period_start: typeof stmt.period_start === 'string' ? stmt.period_start : '2026-12-01',
+    period_end: typeof stmt.period_end === 'string' ? stmt.period_end : '2026-12-31',
+    opening_balance_paise: stmt.opening_balance_paise,
+    closing_balance_paise: stmt.closing_balance_paise,
+    total_debit_paise: typeof stmt.total_debit_paise === 'number' ? stmt.total_debit_paise : computedDebit,
+    total_credit_paise: typeof stmt.total_credit_paise === 'number' ? stmt.total_credit_paise : computedCredit,
+    row_count: typeof stmt.row_count === 'number' ? stmt.row_count : rows.length,
+    rows,
+  }
+  const workspaces = Array.isArray(f.workspaces) ? f.workspaces : []
+  const workspace = typeof workspaces[0] === 'string' ? workspaces[0] : 'Company A/c'
+  return {
+    id: record.id,
+    sourceRecordId: record.id,
+    workspace,
+    status: f.finance_status === 'reconciled' ? 'reconciled' : 'unreconciled',
+    attachmentName: typeof f.attachment_name === 'string' ? f.attachment_name : `${full.bank_name}-statement.pdf`,
+    statement: full,
   }
 }
 

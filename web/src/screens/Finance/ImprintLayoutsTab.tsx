@@ -1,13 +1,15 @@
 // W2-D3 (PR W2-5): Sub-Tab 4 — Learned Layouts (Imprint).
 // Wired to PR W2-4 (`GET /api/v1/finance/imprint/recipes`, `POST /api/v1/finance/imprint/recipes/:id/demote`).
 // Human-readable names only (Rule 4 — zero raw hashes or UUIDs in UI).
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   demoteImprintRecipe,
   FinanceApiError,
   humanizeImprintRecipeName,
+  humanizeOverrideReason,
   type StoredImprintRecipe,
 } from '../../api/finance'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { Icon } from '../../app/icons'
 import { formatLocalTime } from '../../ui/formatTime'
 import css from './Finance.module.css'
@@ -35,27 +37,59 @@ export function ImprintLayoutsTab({
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
+  const authEpochRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    const onAuthWipe = () => {
+      authEpochRef.current += 1
+      setBusyId(null)
+      setNotice(null)
+      setError(null)
+    }
+    window.addEventListener('nambox:logout', onAuthWipe)
+    window.addEventListener('nambox:unauthorized', onAuthWipe)
+    window.addEventListener(CF_REAUTH_EVENT, onAuthWipe)
+    return () => {
+      window.removeEventListener('nambox:logout', onAuthWipe)
+      window.removeEventListener('nambox:unauthorized', onAuthWipe)
+      window.removeEventListener(CF_REAUTH_EVENT, onAuthWipe)
+    }
+  }, [])
+
   const handleDemote = async (recipe: StoredImprintRecipe) => {
     if (busyId) return
+    const epoch = authEpochRef.current
     setBusyId(recipe.id)
     setError(null)
     setNotice(null)
     try {
       const updated = await demoteImprintRecipe(
         recipe.id,
-        'owner_reset_from_finance_tab',
+        'Reset by owner from Finance tab',
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
+      if (!mountedRef.current || authEpochRef.current !== epoch) return
       onRecipeUpdated(updated)
       setNotice(`Demoted "${humanizeImprintRecipeName(updated)}" — future PDFs from this vendor will require review before re-learning.`)
     } catch (err) {
+      if (!mountedRef.current || authEpochRef.current !== epoch) return
       if (err instanceof FinanceApiError && err.isUnavailable) {
         setError('Imprint recipe service is not configured on this server.')
       } else {
         setError(err instanceof Error ? err.message : 'Could not reset layout recipe.')
       }
     } finally {
-      setBusyId(null)
+      if (mountedRef.current && authEpochRef.current === epoch) {
+        setBusyId(null)
+      }
     }
   }
 
@@ -71,6 +105,7 @@ export function ImprintLayoutsTab({
         <button
           type="button"
           className={css.secondaryBtn}
+          data-testid="imprint-refresh-btn"
           disabled={loading}
           onClick={onRefresh}
         >
@@ -136,7 +171,7 @@ export function ImprintLayoutsTab({
                     {recipe.last_override_reason ? (
                       <>
                         <span>·</span>
-                        <span>Last note: {recipe.last_override_reason}</span>
+                        <span>Last note: {humanizeOverrideReason(recipe.last_override_reason)}</span>
                       </>
                     ) : null}
                   </div>

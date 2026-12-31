@@ -1590,6 +1590,41 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
     expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+
+    // Strictly hidden when isPatientClassified=true even with masked=false (adversarial finding #1)
+    rerender(
+      <ProposalCommandCenter
+        mail={parsedInvoiceMail}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified
+        masked={false}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+
+    // Strictly hidden when record fields carry sensitivity: 'phi'
+    const phiMail = makeSyntheticMail({
+      sensitivity: 'phi',
+      parsed_invoice: {
+        vendor_name: 'Clinic Billing',
+        invoice_number: 'PHI-001',
+        grand_total_paise: 100_000,
+      },
+    })
+    rerender(
+      <ProposalCommandCenter
+        mail={phiMail}
+        tagOptions={TAG_OPTIONS}
+        masked={false}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
   })
 })
 

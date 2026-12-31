@@ -125,6 +125,45 @@ test.describe('W2-5 Dedicated Left-Sidebar Finance Screen (W2-D3)', () => {
           }),
         })
       }
+      if (url.includes('/api/v1/zoho/deals') && url.includes('/propose-filing') && route.request().method() === 'POST') {
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            deal: { record_id: '00000000-0000-7000-8000-000000000901', zoho_filing_state: 'pending_approval' },
+            action_proposal: { id: 'prop-e2e-1', action_type: 'zoho.file_deal', state: 'pending' },
+          }),
+        })
+      }
+      if (url.includes('/api/v1/zoho/deals') && route.request().method() === 'POST') {
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            record_id: '00000000-0000-7000-8000-000000000901',
+            version_id: 'ver-e2e-1',
+            title: 'Harbour Diagnostic Supplies · HDS-2026-0412',
+            customer_name: 'Harbour Diagnostic Supplies Pvt Ltd',
+            stage: 'quoted',
+            margin: {
+              sale_amount_paise: 814_200,
+              vendor_cost_paise: 690_000,
+              gst_fees_paise: 124_200,
+              net_margin_paise: 0,
+              margin_percent_bps: 0,
+            },
+            invoice_number: 'HDS-2026-0412',
+            po_number: 'PO-2026-118',
+            phone_context_note: null,
+            zoho_filing_proposal_id: null,
+            zoho_filing_state: 'not_proposed',
+            zoho_filing_receipt: null,
+            completed_at: null,
+            notes: '',
+            workspace: 'Company A/c',
+          }),
+        })
+      }
       if (url.includes('/api/v1/zoho/deals')) {
         return route.fulfill({
           status: 200,

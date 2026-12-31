@@ -7,6 +7,7 @@ import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
 import { Finance } from './Finance'
+import { TransientPdfPreview } from './TransientPdfPreview'
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -328,5 +329,430 @@ describe('Finance screen (W2-D3)', () => {
     })
     expect(await screen.findByTestId('finance-invoices-empty')).toBeTruthy()
     unmount()
+  })
+
+  it('Finding #1: refuses to load a deep-linked sensitivity=phi record in Finance', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const phiRecId = '00000000-0000-7000-8000-000000000501'
+    vi.spyOn(api, 'getRecord').mockResolvedValue({
+      id: phiRecId,
+      kind: 'mail',
+      sensitivity: 'phi',
+      current: {
+        id: 'ver-phi-1',
+        record_id: phiRecId,
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          title: 'Protected Patient Invoice',
+          sensitivity: 'phi',
+          parsed_invoice: {
+            vendor_name: 'Protected Clinic',
+            invoice_number: 'PHI-900',
+            grand_total_paise: 120_000,
+          },
+        },
+        body: 'body',
+        content_hash: 'hash-phi-1',
+        created_at: '2026-12-14T09:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 404 }))
+    render(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialRecordId={phiRecId} fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('finance-invoices-empty')).toBeTruthy()
+    })
+    expect(screen.queryByText('Protected Clinic')).toBeNull()
+  })
+
+  it('Finding #2: Approve & Queue creates Zoho deal + proposes filing (never POST /api/v1/actions) and reuses Idempotency-Key across retry', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const invRecId = '00000000-0000-7000-8000-000000000502'
+    vi.spyOn(api, 'getRecord').mockResolvedValue({
+      id: invRecId,
+      kind: 'mail',
+      current: {
+        id: 'ver-inv-1',
+        record_id: invRecId,
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          title: 'Harbour Invoice',
+          workspaces: ['Company A/c'],
+          parsed_invoice: {
+            vendor_name: 'Harbour Diagnostic Supplies',
+            invoice_number: 'HDS-RETRY-1',
+            invoice_date: '2026-12-10',
+            subtotal_paise: 100_000,
+            total_tax_paise: 18_000,
+            grand_total_paise: 118_000,
+            line_items: [],
+          },
+        },
+        body: 'body',
+        content_hash: 'hash-inv-1',
+        created_at: '2026-12-14T09:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+
+    const seenActionsCalls: string[] = []
+    const proposeKeys: string[] = []
+    let proposeAttempt = 0
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const headers = new Headers(init?.headers)
+      if (url.includes('/api/v1/actions')) {
+        seenActionsCalls.push(url)
+      }
+      if (url.includes('/api/v1/zoho/deals') && init?.method === 'POST' && !url.includes('/propose-filing')) {
+        return new Response(JSON.stringify({
+          record_id: '00000000-0000-7000-8000-000000000777',
+          version_id: 'ver-deal-1',
+          title: 'Harbour Diagnostic Supplies · HDS-RETRY-1',
+          customer_name: 'Harbour Diagnostic Supplies',
+          stage: 'quoted',
+          margin: { sale_amount_paise: 118_000, vendor_cost_paise: 100_000, gst_fees_paise: 18_000, net_margin_paise: 0, margin_percent_bps: 0 },
+          invoice_number: 'HDS-RETRY-1',
+          po_number: null,
+          phone_context_note: null,
+          zoho_filing_proposal_id: null,
+          zoho_filing_state: 'not_proposed',
+          zoho_filing_receipt: null,
+          completed_at: null,
+          notes: '',
+          workspace: 'Company A/c',
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/v1/zoho/deals/00000000-0000-7000-8000-000000000777/propose-filing')) {
+        proposeAttempt += 1
+        proposeKeys.push(headers.get('Idempotency-Key') ?? '')
+        if (proposeAttempt === 1) {
+          return new Response(JSON.stringify({ code: 'temp_error', message: 'Temporary upstream hiccup' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({
+          deal: { record_id: '00000000-0000-7000-8000-000000000777', zoho_filing_state: 'pending_approval' },
+          action_proposal: { id: 'prop-777', action_type: 'zoho.file_deal', state: 'pending' },
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialRecordId={invRecId} fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+
+    expect(await screen.findByRole('heading', { name: 'Harbour Diagnostic Supplies' })).toBeTruthy()
+
+    // First attempt fails transiently with 500
+    fireEvent.click(screen.getByTestId('finance-approve-queue-btn'))
+    expect(await screen.findByTestId('finance-error')).toBeTruthy()
+
+    // Second attempt retries with the EXACT same per-intent Idempotency-Key and succeeds
+    fireEvent.click(screen.getByTestId('finance-approve-queue-btn'))
+    expect(await screen.findByTestId('finance-notice')).toBeTruthy()
+
+    expect(seenActionsCalls).toEqual([])
+    expect(proposeKeys.length).toBe(2)
+    expect(proposeKeys[0]).toBeTruthy()
+    expect(proposeKeys[1]).toBe(proposeKeys[0])
+  })
+
+  it('Finding #3: enforces strict workspace isolation (0 Company rows sent for Personal A/c) and discards stale reconcile responses', async () => {
+    let resolveCompanyRun!: (res: Response) => void
+    const sentPayloads: Array<{ workspace: string; statement_rows: unknown[] }> = []
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/v1/finance/reconcile')) {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { workspace: string; statement_rows: unknown[] }
+        sentPayloads.push(parsed)
+        if (parsed.workspace === 'Company A/c') {
+          return new Promise<Response>((resolve) => {
+            resolveCompanyRun = resolve
+          })
+        }
+        return new Response(JSON.stringify({
+          matched: [],
+          missing_receipt: [],
+          unexplained_debit: [],
+          unmatched_recorded: [],
+          summary: {
+            workspace: 'Personal A/c',
+            fy: 'FY2026-27',
+            truncated: false,
+            date_window_days: 3,
+            unexplained_threshold_paise: 1_000_000,
+            statement_row_count: 0,
+            skipped_out_of_fy_count: 0,
+            recorded_count: 0,
+            matched_count: 0,
+            matched_total_paise: 0,
+            missing_receipt_count: 0,
+            missing_receipt_total_paise: 0,
+            unexplained_debit_count: 0,
+            unexplained_debit_total_paise: 0,
+            unmatched_recorded_count: 0,
+            unmatched_recorded_total_paise: 0,
+            statement_total_paise: 0,
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    await renderFinance({ fetchImpl, initialTab: 'reconciliation' })
+
+    // Kick off Company A/c run (deferred)
+    fireEvent.click(screen.getByTestId('recon-run-btn'))
+    await waitFor(() => expect(sentPayloads.length).toBe(1))
+    expect(sentPayloads[0]!.workspace).toBe('Company A/c')
+    expect(sentPayloads[0]!.statement_rows.length).toBe(120)
+
+    // Switch to Personal A/c before Company A/c resolves
+    fireEvent.change(screen.getByTestId('recon-workspace-select'), { target: { value: 'Personal A/c' } })
+    expect(screen.getByTestId('recon-empty').textContent).toContain('0 loaded')
+
+    // Now resolve the stale Company A/c response -> must be discarded!
+    await act(async () => {
+      resolveCompanyRun(new Response(JSON.stringify({
+        matched: [
+          {
+            statement_row: { row_id: 'stale-1', date: '2026-11-01', amount_paise: 50_000, direction: 'debit', description: 'STALE COMPANY ROW', reference_no: null },
+            recorded: { record_id: 'r1', date: '2026-11-01', amount_paise: 50_000, direction: 'debit', counterparty: 'Stale Co', reference_no: null, record_kind: 'money', workspace: 'Company A/c', title: 'Stale' },
+            score: 99,
+            date_diff_days: 0,
+            reason: 'stale',
+          },
+        ],
+        missing_receipt: [],
+        unexplained_debit: [],
+        unmatched_recorded: [],
+        summary: {
+          workspace: 'Company A/c',
+          fy: 'FY2026-27',
+          truncated: false,
+          date_window_days: 3,
+          unexplained_threshold_paise: 1_000_000,
+          statement_row_count: 1,
+          skipped_out_of_fy_count: 0,
+          recorded_count: 1,
+          matched_count: 1,
+          matched_total_paise: 50_000,
+          missing_receipt_count: 0,
+          missing_receipt_total_paise: 0,
+          unexplained_debit_count: 0,
+          unexplained_debit_total_paise: 0,
+          unmatched_recorded_count: 0,
+          unmatched_recorded_total_paise: 0,
+          statement_total_paise: 50_000,
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    })
+    expect(screen.queryByText('Stale Co')).toBeNull()
+    expect(screen.getByTestId('recon-empty')).toBeTruthy()
+
+    // Running Personal A/c sends 0 Company A/c rows
+    fireEvent.click(screen.getByTestId('recon-run-btn'))
+    await waitFor(() => expect(sentPayloads.length).toBe(2))
+    expect(sentPayloads[1]!.workspace).toBe('Personal A/c')
+    expect(sentPayloads[1]!.statement_rows.length).toBe(0)
+  })
+
+  it('Finding #4: monotonic authEpochRef discards deferred deal fetch resolving after CF_REAUTH_EVENT (V2-25)', async () => {
+    let resolveDeals!: (res: Response) => void
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/v1/zoho/deals')) {
+        return new Promise<Response>((resolve) => {
+          resolveDeals = resolve
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    await renderFinance({ useHttpViews: true, fetchImpl })
+    expect(screen.getByTestId('finance-invoices-empty')).toBeTruthy()
+
+    // Fire CF_REAUTH_EVENT before the in-flight deals request resolves
+    act(() => {
+      window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+    })
+
+    await act(async () => {
+      resolveDeals(new Response(JSON.stringify({
+        deals: [
+          {
+            record_id: '00000000-0000-7000-8000-000000000888',
+            version_id: 'v-888',
+            title: 'Post-Logout Leaked Deal',
+            customer_name: 'Leaked Vendor',
+            stage: 'quoted',
+            margin: { sale_amount_paise: 100_000, vendor_cost_paise: 80_000, gst_fees_paise: 20_000, net_margin_paise: 0, margin_percent_bps: 0 },
+            invoice_number: null,
+            po_number: null,
+            phone_context_note: null,
+            zoho_filing_proposal_id: null,
+            zoho_filing_state: 'not_proposed',
+            zoho_filing_receipt: null,
+            completed_at: null,
+            notes: '',
+            workspace: 'Company A/c',
+          },
+        ],
+        has_more: false,
+        stages: ['quoted'],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    })
+
+    expect(screen.queryByText('Leaked Vendor')).toBeNull()
+    expect(screen.getByTestId('finance-invoices-empty')).toBeTruthy()
+  })
+
+  it('Finding #5: TransientPdfPreview wipes parent pdfBlob on both Close & wipe click and nambox:logout and revokes URL cleanly', async () => {
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: vi.fn(() => {
+        const u = `blob:parent-pdf-${createdUrls.length + 1}`
+        createdUrls.push(u)
+        return u
+      }),
+      revokeObjectURL: vi.fn((u: string) => {
+        revokedUrls.push(u)
+      }),
+    })
+
+    const parentBlob1 = new Blob([new Uint8Array([37, 80, 68, 70])], { type: 'application/pdf' })
+    const parentBlob2 = new Blob([new Uint8Array([37, 80, 68, 70, 45])], { type: 'application/pdf' })
+
+    const { rerender } = render(
+      <TransientPdfPreview documentKey="doc-1" attachmentName="invoice.pdf" pdfBlob={parentBlob1} />,
+    )
+
+    expect(screen.getByTestId('finance-pdf-iframe')).toBeTruthy()
+    expect(createdUrls.length).toBe(1)
+
+    // Clicking Close & wipe removes iframe and revokes parent blob URL
+    fireEvent.click(screen.getByTestId('finance-pdf-clear-btn'))
+    expect(screen.queryByTestId('finance-pdf-iframe')).toBeNull()
+    expect(revokedUrls).toEqual([createdUrls[0]])
+
+    // Passing a new parent blob shows iframe again, then nambox:logout wipes it and revokes URL
+    rerender(
+      <TransientPdfPreview documentKey="doc-2" attachmentName="statement.pdf" pdfBlob={parentBlob2} />,
+    )
+    expect(screen.getByTestId('finance-pdf-iframe')).toBeTruthy()
+    expect(createdUrls.length).toBe(2)
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:logout'))
+    })
+    expect(screen.queryByTestId('finance-pdf-iframe')).toBeNull()
+    expect(revokedUrls).toEqual(createdUrls)
+  })
+
+  it('Finding #6 & #7: deep-links /finance?record=<id>&tab=statements and uses human-readable Pending Invoice fallback', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const stmtRecId = '00000000-0000-7000-8000-000000000503'
+    vi.spyOn(api, 'getRecord').mockResolvedValue({
+      id: stmtRecId,
+      kind: 'mail',
+      current: {
+        id: 'ver-stmt-1',
+        record_id: stmtRecId,
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          title: 'Coastal Commercial Bank Statement',
+          workspaces: ['Personal A/c'],
+          parsed_statement: {
+            bank_name: 'Coastal Commercial Bank',
+            account_mask: 'XXXX9012',
+            period_start: '2026-12-01',
+            period_end: '2026-12-14',
+            opening_balance_paise: 1_000_000,
+            closing_balance_paise: 950_000,
+            total_debit_paise: 50_000,
+            total_credit_paise: 0,
+            row_count: 1,
+            rows: [
+              {
+                date: '2026-12-05',
+                description: 'UPI PHARMACY',
+                reference: 'UTR9012',
+                debit_paise: 50_000,
+                credit_paise: 0,
+                balance_paise: 950_000,
+              },
+            ],
+          },
+        },
+        body: 'body',
+        content_hash: 'hash-stmt-1',
+        created_at: '2026-12-14T09:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/v1/zoho/deals')) {
+        return new Response(JSON.stringify({
+          deals: [
+            {
+              record_id: '550e8400-e29b-41d4-a716-446655440999',
+              version_id: 'v-999',
+              title: 'No Invoice Number Deal',
+              customer_name: 'Sunrise Supplies',
+              stage: 'quoted',
+              margin: { sale_amount_paise: 100_000, vendor_cost_paise: 82_000, gst_fees_paise: 18_000, net_margin_paise: 0, margin_percent_bps: 0 },
+              invoice_number: null,
+              po_number: null,
+              phone_context_note: null,
+              zoho_filing_proposal_id: null,
+              zoho_filing_state: 'not_proposed',
+              zoho_filing_receipt: null,
+              completed_at: null,
+              notes: '',
+              workspace: 'Company A/c',
+            },
+          ],
+          has_more: false,
+          stages: ['quoted'],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialTab="statements" initialRecordId={stmtRecId} fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+
+    expect(await screen.findByRole('heading', { name: /Coastal Commercial Bank/ })).toBeTruthy()
+    expect(screen.getByTestId('stmt-row-count').textContent).toBe('1 / 1')
+
+    // Switch to Invoices tab and verify Rule 4: Pending Invoice (zero raw UUID fragment)
+    fireEvent.click(screen.getByTestId('finance-tab-invoices'))
+    const detail = await screen.findByTestId('finance-invoice-detail')
+    expect(detail.textContent).toContain('Pending Invoice')
+    expect(detail.textContent).not.toContain('550e8400')
   })
 })

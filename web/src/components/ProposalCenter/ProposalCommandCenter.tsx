@@ -2283,7 +2283,7 @@ export function ProposalCommandCenter({
               {transparencyNode}
             </div>
 
-            <FinanceBridgeCard mail={mail} attachments={attachments} masked={masked} />
+            <FinanceBridgeCard mail={mail} attachments={attachments} masked={isPhiMailForStory} />
 
             {/* Card 1 · ☑ File in NB */}
             <div className={css.whiteCard} data-testid="pipeline-step-1">

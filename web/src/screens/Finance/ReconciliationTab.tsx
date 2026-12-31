@@ -1,7 +1,8 @@
 // W2-D3 (PR W2-5): Sub-Tab 3 — Reconciliation & CA FY Export.
 // Wired strictly to PR W2-3 (`POST /api/v1/finance/reconcile` & `GET /api/v1/finance/ca-export`).
-// Enforces strict Personal A/c vs Company A/c workspace isolation.
-import { useState } from 'react'
+// Enforces strict Personal A/c vs Company A/c workspace isolation, monotonic runSeqRef race guard,
+// and monotonic authEpochRef wipe guard (V2-25).
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   downloadCaExportZip,
   FinanceApiError,
@@ -10,6 +11,7 @@ import {
   type BankStatementReconcileRowInput,
   type ReconciliationResult,
 } from '../../api/finance'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { Icon } from '../../app/icons'
 import {
   INDIA_FY_OPTIONS,
@@ -47,30 +49,85 @@ export function ReconciliationTab({
   const [error, setError] = useState<string | null>(null)
   const [unavailableMsg, setUnavailableMsg] = useState<string | null>(null)
 
+  const mountedRef = useRef(true)
+  const runSeqRef = useRef(0)
+  const authEpochRef = useRef(0)
+
+  // Strictly keep only rows belonging to the active workspace — never re-label another workspace's rows.
+  const isolatedRows = useMemo(
+    () => statementRows.filter((row) => row.workspace === workspace),
+    [statementRows, workspace],
+  )
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      runSeqRef.current += 1
+    }
+  }, [])
+
+  // V2-25: Invalidate in-flight runs and wipe local status immediately on logout / 401 / CF re-auth.
+  useEffect(() => {
+    const onAuthWipe = () => {
+      authEpochRef.current += 1
+      runSeqRef.current += 1
+      setRunning(false)
+      setExporting(false)
+      setNotice(null)
+      setError(null)
+      setUnavailableMsg(null)
+      onResult(null)
+    }
+    window.addEventListener('nambox:logout', onAuthWipe)
+    window.addEventListener('nambox:unauthorized', onAuthWipe)
+    window.addEventListener(CF_REAUTH_EVENT, onAuthWipe)
+    return () => {
+      window.removeEventListener('nambox:logout', onAuthWipe)
+      window.removeEventListener('nambox:unauthorized', onAuthWipe)
+      window.removeEventListener(CF_REAUTH_EVENT, onAuthWipe)
+    }
+  }, [onResult])
+
   const handleWorkspaceSwitch = (nextWs: string) => {
+    runSeqRef.current += 1
+    setRunning(false)
     onChangeWorkspace(nextWs)
     // Strict workspace isolation: clear prior workspace's reconciliation result immediately.
     onResult(null)
     setNotice(null)
     setError(null)
+    setUnavailableMsg(null)
+  }
+
+  const handleFySwitch = (nextFy: string) => {
+    runSeqRef.current += 1
+    setRunning(false)
+    onChangeFy(nextFy)
+    onResult(null)
+    setNotice(null)
+    setError(null)
+    setUnavailableMsg(null)
   }
 
   const handleRunReconciliation = async () => {
     if (running) return
+    const seq = ++runSeqRef.current
+    const epoch = authEpochRef.current
     setRunning(true)
     setError(null)
     setNotice(null)
     setUnavailableMsg(null)
     try {
-      const scopedRows = statementRows.map((row) => ({ ...row, workspace }))
       const res = await runBankReconciliation(
         {
           workspace,
           fy,
-          statement_rows: scopedRows,
+          statement_rows: [...isolatedRows],
         },
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
+      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
       onResult(res)
       setNotice(
         `Reconciled ${res.summary.statement_row_count} rows for ${res.summary.workspace} (${res.summary.fy ?? fy}): `
@@ -78,6 +135,7 @@ export function ReconciliationTab({
         + `${res.summary.unexplained_debit_count} unexplained debit.`,
       )
     } catch (err) {
+      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
       if (err instanceof FinanceApiError && err.isUnavailable) {
         setUnavailableMsg('Bank reconciliation service is not configured on this server yet.')
         onResult(null)
@@ -85,12 +143,16 @@ export function ReconciliationTab({
         setError(err instanceof Error ? err.message : 'Could not run bank reconciliation.')
       }
     } finally {
-      setRunning(false)
+      if (mountedRef.current && runSeqRef.current === seq && authEpochRef.current === epoch) {
+        setRunning(false)
+      }
     }
   }
 
   const handleDownloadCaZip = async () => {
     if (exporting) return
+    const seq = ++runSeqRef.current
+    const epoch = authEpochRef.current
     setExporting(true)
     setError(null)
     setNotice(null)
@@ -100,6 +162,7 @@ export function ReconciliationTab({
         { fy, workspace },
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
+      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
       if (typeof URL.createObjectURL === 'function') {
         const url = URL.createObjectURL(blob)
         try {
@@ -118,13 +181,16 @@ export function ReconciliationTab({
       }
       setNotice(`Downloaded CA Export Pack: ${filename}`)
     } catch (err) {
+      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
       if (err instanceof FinanceApiError && err.isUnavailable) {
         setUnavailableMsg('CA FY Zip/CSV export is not configured on this server yet.')
       } else {
         setError(err instanceof Error ? err.message : 'Could not download CA FY export pack.')
       }
     } finally {
-      setExporting(false)
+      if (mountedRef.current && runSeqRef.current === seq && authEpochRef.current === epoch) {
+        setExporting(false)
+      }
     }
   }
 
@@ -164,7 +230,7 @@ export function ReconciliationTab({
               className={css.select}
               data-testid="recon-fy-select"
               value={fy}
-              onChange={(e) => onChangeFy(e.target.value)}
+              onChange={(e) => handleFySwitch(e.target.value)}
             >
               {INDIA_FY_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>
@@ -264,7 +330,7 @@ export function ReconciliationTab({
           {!result ? (
             <div className={css.emptyState} data-testid="recon-empty">
               Select <strong>Personal A/c</strong> or <strong>Company A/c</strong> and an India FY, then click{' '}
-              <strong>Run Reconciliation</strong> to match statement rows ({statementRows.length} loaded) against recorded bills and UPI entries, or download the CA FY Zip/CSV pack directly.
+              <strong>Run Reconciliation</strong> to match statement rows ({isolatedRows.length} loaded) against recorded bills and UPI entries, or download the CA FY Zip/CSV pack directly.
             </div>
           ) : subTab === 'matched' ? (
             <div className={css.tableWrap} data-testid="recon-matched-table">

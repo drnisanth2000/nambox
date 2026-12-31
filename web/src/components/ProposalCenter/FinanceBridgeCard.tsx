@@ -20,11 +20,35 @@ export interface FinanceBridgeSummary {
 }
 
 const FINANCE_FILENAME_RE = /(?:invoice|bill|statement|stmt|gst|receipt|ledger)/i
+const PROTECTED_SENSITIVITIES = new Set(['phi', 'vault', 'patient', 'classified'])
+const PATIENT_TAG_RE = /patient|classified/i
+
+export function isProtectedPhiMail(mail: RecordView): boolean {
+  if (mail.has_encrypted_fields) return true
+  const recSens = typeof mail.sensitivity === 'string' ? mail.sensitivity.trim().toLowerCase() : ''
+  if (recSens && PROTECTED_SENSITIVITIES.has(recSens)) return true
+
+  const fields = mail.current.fields as Record<string, unknown>
+  if (fields.held === true || fields.patient_classified === true || fields.is_patient_or_classified === true) {
+    return true
+  }
+  const fieldSens = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''
+  if (fieldSens && PROTECTED_SENSITIVITIES.has(fieldSens)) return true
+
+  for (const key of ['workspaces', 'workspace_tags', 'tags', 'nb_labels'] as const) {
+    const arr = fields[key]
+    if (Array.isArray(arr) && arr.some((v) => typeof v === 'string' && PATIENT_TAG_RE.test(v))) {
+      return true
+    }
+  }
+  return false
+}
 
 export function extractFinanceBridgeSummary(
   mail: RecordView,
   attachments: readonly MailAttachmentItem[],
 ): FinanceBridgeSummary | null {
+  if (isProtectedPhiMail(mail)) return null
   const fields = mail.current.fields as Record<string, unknown>
 
   // 1. Explicit parsed invoice metadata
@@ -119,7 +143,7 @@ export function FinanceBridgeCard({
   attachments: readonly MailAttachmentItem[]
   masked?: boolean
 }) {
-  if (masked) return null
+  if (masked || isProtectedPhiMail(mail)) return null
   const summary = extractFinanceBridgeSummary(mail, attachments)
   if (!summary) return null
 

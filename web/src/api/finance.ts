@@ -448,6 +448,42 @@ export async function listZohoDeals(
   return parseJsonResponse<ZohoDealsListResponse>(res, opts)
 }
 
+export interface CreateZohoDealInput {
+  title?: string
+  customer_name: string
+  sale_amount_paise: number
+  vendor_cost_paise?: number
+  gst_fees_paise?: number
+  invoice_number?: string | null
+  po_number?: string | null
+  phone_context_note?: string | null
+  notes?: string
+  workspace?: string
+}
+
+export async function createZohoDeal(
+  input: CreateZohoDealInput,
+  opts: FinanceRequestOptions = {},
+): Promise<ZohoDealItem> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  }
+  if (opts.idempotencyKey) {
+    headers['Idempotency-Key'] = opts.idempotencyKey
+  }
+  const res = await namboxFetch(
+    resolveUrl('/api/v1/zoho/deals', opts.baseUrl),
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(input),
+    },
+    { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) },
+  )
+  return parseJsonResponse<ZohoDealItem>(res, opts)
+}
+
 export async function proposeZohoDealFiling(
   dealId: string,
   opts: FinanceRequestOptions = {},
@@ -469,6 +505,14 @@ export async function proposeZohoDealFiling(
     { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) },
   )
   return parseJsonResponse<ProposeZohoFilingResponse>(res, opts)
+}
+
+export function humanizeOverrideReason(reason: string): string {
+  const trimmed = reason.trim()
+  if (!trimmed) return ''
+  if (!trimmed.includes('_')) return trimmed
+  const spaced = trimmed.replace(/_+/g, ' ').replace(/\s+/g, ' ').trim()
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1)
 }
 
 export async function getPdfUnlockSettings(

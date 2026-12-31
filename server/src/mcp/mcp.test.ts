@@ -9,7 +9,7 @@ import { CustomCodebookStore } from '../ai/live/liveIntelligence.js';
 import { createApp } from '../app.js';
 import type { AuthService, AuthSession } from '../auth/index.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
-import { createRecord } from '../db/records.js';
+import { changeRecord, createRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import { INTERNAL_RECORD_KINDS } from '../records/internalKinds.js';
@@ -587,6 +587,35 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
     });
     expect(tokenRes.access_token.startsWith('nbmcp_')).toBe(true);
   });
+
+  it('Re-review Fix #2: generic POST /api/v1/actions rejects mcp.capture, mcp.task, and mcp.reply_draft with 422', async () => {
+    const { auth } = makeAuthHarness();
+    const app = createApp({
+      auth,
+      sessionCache: new SessionCache(),
+      records: {
+        createActionProposal: vi.fn(),
+      } as unknown as ServerApi,
+    });
+
+    for (const actionType of ['mcp.capture', 'mcp.task', 'mcp.reply_draft']) {
+      const res = await app.request('/api/v1/actions', {
+        method: 'POST',
+        headers: {
+          ...JSON_SAME_ORIGIN,
+          cookie: 'nambox_session=owner-cookie-token',
+          'idempotency-key': `reject-${actionType}`,
+        },
+        body: JSON.stringify({
+          action_type: actionType,
+          params: { workspace: 'Personal' },
+          rationale: 'Should be rejected on generic endpoint',
+          about_record_id: null,
+        }),
+      });
+      expect(res.status).toBe(422);
+    }
+  });
 });
 
 describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
@@ -821,6 +850,96 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
     expect(materialized.current.fields.title).toBe('Review Q4 budget');
     expect(materialized.current.body).toBe('Check Q4 synthetic items');
     expect(materialized.current.fields.workspaces).toEqual(['Personal']);
+    expect(materialized.current.fields.workspace_tags).toBeUndefined();
+
+    // Re-review Fix #1 (Critical TOCTOU): propose mcp.reply_draft on ordinary mail, re-classify to PHI + body_enc, approve -> must fail closed!
+    const ordinaryMailId = '01950000-0000-7000-8000-000000000299';
+    const createdMail = await withTenant(sql, tenantA, async (tx) =>
+      createRecord(tx, tenantA, {
+        recordId: ordinaryMailId,
+        kind: 'mail',
+        content: {
+          fields: { title: 'Ordinary vendor thread', workspaces: ['Personal'] },
+          body: 'Initial non-PHI thread.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: tenantA, kind: 'owner' },
+        source: 'owner_edit',
+        action: 'record.create',
+      }),
+    );
+
+    const draftPropRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 202,
+        method: 'tools/call',
+        params: {
+          name: 'nambox.propose_reply_draft',
+          arguments: {
+            mail_id: ordinaryMailId,
+            subject: 'Re: Ordinary vendor thread',
+            body: 'Proposed reply text.',
+            workspace: 'Personal',
+          },
+        },
+      }),
+    });
+    expect(draftPropRes.status).toBe(200);
+    const draftPropJson = (await draftPropRes.json()) as { result: { structuredContent: { proposal_id: string } } };
+    const draftProposalId = draftPropJson.result.structuredContent.proposal_id;
+
+    // Re-classify target mail to sensitivity = 'phi' with encrypted body_enc BEFORE owner approves
+    const sealedBytes = Buffer.from('sealed-phi-ciphertext');
+    const reclassified = await withTenant(sql, tenantA, async (tx) =>
+      changeRecord(tx, tenantA, {
+        recordId: ordinaryMailId,
+        baseVersionId: createdMail.versionId,
+        content: {
+          fields: { title: 'Reclassified patient thread', workspaces: ['Personal'], sensitivity: 'phi' },
+          body: '',
+          attachments: [],
+          trashed: false,
+        },
+        encrypted: {
+          fieldsEnc: null,
+          bodyEnc: sealedBytes,
+          sensitivity: 'phi',
+        },
+        actor: { id: tenantA, kind: 'owner' },
+        source: 'owner_edit',
+        action: 'record.edit',
+      }),
+    );
+
+    const [draftRow] = await withTenant(sql, tenantA, async (tx) =>
+      tx<{ id: string; action_hash: string }[]>`
+        SELECT id, action_hash FROM action_proposals WHERE id = ${draftProposalId}
+      `,
+    );
+    const approvedDraft = await serverApi.approveAction(
+      draftRow!.id,
+      draftRow!.action_hash,
+      'approve-mcp-reply-draft-toctou',
+    );
+    expect(approvedDraft.state).toBe('approved');
+    expect(approvedDraft.outcome).toBe('failed');
+
+    // Verify target mail's sensitivity, body_enc, and current_version_id remain completely untouched!
+    const [afterRow] = await withTenant(sql, tenantA, async (tx) =>
+      tx<{ current_version_id: string; sensitivity: string; body_enc: Buffer | null }[]>`
+        SELECT r.current_version_id, v.sensitivity, v.body_enc
+        FROM records r
+        JOIN record_versions v ON v.id = r.current_version_id
+        WHERE r.id = ${ordinaryMailId}
+      `,
+    );
+    expect(afterRow?.current_version_id).toBe(reclassified.versionId);
+    expect(afterRow?.sensitivity).toBe('phi');
+    expect(afterRow?.body_enc && Buffer.from(afterRow.body_enc).equals(sealedBytes)).toBe(true);
 
     // Engage real Postgres kill_switches row -> /mcp returns 503
     await withTenant(sql, tenantA, async (tx) => {

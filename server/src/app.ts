@@ -67,6 +67,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.calendar !== undefined
     || opts.stories !== undefined
     || opts.snippets !== undefined
+    || opts.vault !== undefined
     || opts.templateParser !== undefined
     || opts.imprintAndAccounting !== undefined
     || opts.stagedAttachments !== undefined
@@ -111,6 +112,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.calendar !== undefined ? { calendar: opts.calendar } : {}),
       ...(opts.stories !== undefined ? { stories: opts.stories } : {}),
       ...(opts.snippets !== undefined ? { snippets: opts.snippets } : {}),
+      ...(opts.vault !== undefined ? { vault: opts.vault } : {}),
       ...(opts.templateParser !== undefined ? { templateParser: opts.templateParser } : {}),
       ...(opts.imprintAndAccounting !== undefined
         ? { imprintAndAccounting: opts.imprintAndAccounting }

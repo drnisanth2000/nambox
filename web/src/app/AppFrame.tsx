@@ -28,6 +28,7 @@ import { Setup } from '../screens/Setup/Setup'
 import { Snippets } from '../screens/Snippets/Snippets'
 import { SnippetsQuickPop } from '../screens/Snippets/SnippetsQuickPop'
 import { Snoozed } from '../screens/Snoozed/Snoozed'
+import { Vault } from '../screens/Vault/Vault'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
 import { extractAttachments } from '../components/ProposalCenter'
@@ -561,6 +562,8 @@ function Screen({
     }
     case '/settings':
       return <Settings preferences={preferences} onPreferences={onPreferences} />
+    case '/vault':
+      return <Vault {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})} />
     case '/devices':
       return <DevicesShellView />
     case '/study':

@@ -170,6 +170,7 @@ describe('AppFrame', () => {
     const nav = screen.getByRole('navigation', { name: 'Settings links' })
     const links = within(nav).getAllByRole('link').map((el) => [el.getAttribute('aria-label'), el.getAttribute('href')])
     expect(links).toEqual([
+      ['Vault', '/vault'],
       ['Devices', '/devices'],
       ['Study', '/study'],
       ['Audit', '/audit'],

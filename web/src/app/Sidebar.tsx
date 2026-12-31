@@ -32,6 +32,7 @@ export interface TaxonomyOption {
 }
 
 export const SETTINGS_SUBLINKS: ReadonlyArray<{ to: string; icon: IconName; label: string }> = [
+  { to: '/vault', icon: 'lock', label: 'Vault' },
   { to: '/devices', icon: 'device', label: 'Devices' },
   { to: '/study', icon: 'shield', label: 'Study' },
   { to: '/audit', icon: 'audit', label: 'Audit' },

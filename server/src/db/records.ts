@@ -72,6 +72,8 @@ export async function createRecord(
     kind: string; content: VersionContent; actor: Actor; source: VersionSource; action: string;
     /** More for the version's audit event: an approved send's receipt and contract detail (B4). */
     audit?: { detail?: Json; receipt?: Json; reason?: string | null };
+    /** Stores encrypted ciphertext columns (`fields_enc`, `body_enc`) and sensitivity on classified records. */
+    encrypted?: { fieldsEnc: unknown; bodyEnc: Buffer | null; sensitivity?: RecordSensitivity };
   },
 ): Promise<{ recordId: string; versionId: string; eventId: string }> {
   refusePhi(input.content);
@@ -82,6 +84,7 @@ export async function createRecord(
   await insertVersion(tx, tenantId, {
     versionId, recordId, seq: 1, parentVersionId: null, hash, eventId,
     content: input.content, actor: input.actor, source: input.source,
+    ...(input.encrypted ? { encrypted: input.encrypted } : {}),
   });
   await tx`
     INSERT INTO records (id, tenant_id, kind, current_version_id, deleted_at)

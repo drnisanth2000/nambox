@@ -69,6 +69,7 @@ import {
 } from './filing/index.js';
 import { SnippetService } from './snippets/index.js';
 import { StoryService } from './stories/index.js';
+import { VaultService } from './vault/index.js';
 import { ViewsService } from './views/index.js';
 import {
   CaptureTokenService,
@@ -222,6 +223,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.calendar = { sql, tenantId };
       appOpts.stories = new StoryService({ sql, tenantId });
       appOpts.snippets = new SnippetService({ sql, tenantId });
+      appOpts.vault = new VaultService({ sql, tenantId });
       appOpts.templateParser = new TemplateParserService({ sql, tenantId });
       appOpts.imprintAndAccounting = {
         imprint: new ImprintRecipeService({

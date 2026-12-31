@@ -6,6 +6,8 @@ import type { Hono } from 'hono';
 const DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
 export const STAGED_ATTACHMENT_STAGE_PATH = '/api/v1/mail/attachments/stage';
 export const STAGED_ATTACHMENT_MAX_BODY_BYTES = 22 * 1024 * 1024; // 22 MiB (path-scoped C1)
+export const VAULT_IMPORT_PATH = '/api/v1/vault/import';
+export const VAULT_IMPORT_MAX_BODY_BYTES = 11 * 1024 * 1024; // 11 MiB (authenticated .nbvault import)
 
 export interface ListenOptions {
   host?: string;
@@ -14,6 +16,8 @@ export interface ListenOptions {
   maxBodyBytes?: number;
   /** Path-scoped max body bytes for POST /api/v1/mail/attachments/stage. Defaults to 22 MiB. */
   attachmentStageMaxBodyBytes?: number;
+  /** Path-scoped max body bytes for authenticated POST /api/v1/vault/import. Defaults to 11 MiB. */
+  vaultImportMaxBodyBytes?: number;
   /** Optional allowlist of Host header hostnames (without port) to prevent DNS rebinding. */
   allowedHosts?: readonly string[];
   /** Optional server-side error logger (never logs request bodies or secrets). */
@@ -119,6 +123,7 @@ async function toWebRequest(
   allowedHostnames: ReadonlySet<string>,
   maxBodyBytes: number,
   attachmentStageMaxBodyBytes: number,
+  vaultImportMaxBodyBytes: number,
   signal: AbortSignal,
 ): Promise<Request> {
   const rawHost = req.headers.host ?? '127.0.0.1';
@@ -140,11 +145,20 @@ async function toWebRequest(
   const hasBody = method !== 'GET' && method !== 'HEAD';
   const init: RequestInit = { method, headers, signal };
   if (hasBody) {
+    const authenticated = hasSessionCookie(req.headers.cookie);
     const isAuthenticatedStage =
       method === 'POST'
       && url.pathname === STAGED_ATTACHMENT_STAGE_PATH
-      && hasSessionCookie(req.headers.cookie);
-    const effectiveLimit = isAuthenticatedStage ? attachmentStageMaxBodyBytes : maxBodyBytes;
+      && authenticated;
+    const isAuthenticatedVaultImport =
+      method === 'POST'
+      && url.pathname === VAULT_IMPORT_PATH
+      && authenticated;
+    const effectiveLimit = isAuthenticatedStage
+      ? attachmentStageMaxBodyBytes
+      : isAuthenticatedVaultImport
+        ? vaultImportMaxBodyBytes
+        : maxBodyBytes;
     const body = await readBoundedBody(req, effectiveLimit);
     init.body = new Uint8Array(body);
   }
@@ -221,6 +235,10 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
   if (!Number.isInteger(attachmentStageMaxBodyBytes) || attachmentStageMaxBodyBytes <= 0) {
     throw new RangeError('attachmentStageMaxBodyBytes must be a positive integer');
   }
+  const vaultImportMaxBodyBytes = opts.vaultImportMaxBodyBytes ?? VAULT_IMPORT_MAX_BODY_BYTES;
+  if (!Number.isInteger(vaultImportMaxBodyBytes) || vaultImportMaxBodyBytes <= 0) {
+    throw new RangeError('vaultImportMaxBodyBytes must be a positive integer');
+  }
 
   // Always derive a non-empty Host allowlist so DNS rebinding is blocked on every bind address.
   const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
@@ -246,6 +264,7 @@ export async function listen(app: Hono, opts: ListenOptions = {}): Promise<Runni
           allowedHostnames,
           maxBodyBytes,
           attachmentStageMaxBodyBytes,
+          vaultImportMaxBodyBytes,
           ac.signal,
         );
         const webRes = await app.fetch(webReq);

@@ -54,6 +54,7 @@ import {
 } from '../parser/imprint/index.js';
 import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
+import { mountVaultRoutes, type VaultService } from '../vault/index.js';
 import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
 import {
   StagedAttachmentError,
@@ -267,6 +268,8 @@ export interface ApiRouterDeps {
   stories?: StoryService;
   /** Optional V2-28a Multi-Line Snippets service. */
   snippets?: SnippetService;
+  /** Optional V2-28b Zero-Knowledge Encrypted Vault service. */
+  vault?: VaultService;
   /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
   templateParser?: TemplateParserService;
   /** Optional W2-D2/W2-D5 Imprint PDF recipe engine & Accounting Connector routes. */
@@ -1552,6 +1555,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   mountSnippetsRoutes(api, {
     ...(deps.snippets ? { snippets: deps.snippets } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+  });
+
+  mountVaultRoutes(api, {
+    ...(deps.vault ? { vault: deps.vault } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
   });
 

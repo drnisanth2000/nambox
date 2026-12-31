@@ -58,6 +58,11 @@ const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'agent.handoff': 'Handed off to helper',
   'budget.update': 'Updated AI budget',
   'setup.finish': 'Completed setup',
+  'vault.create': 'Saved encrypted vault item',
+  'vault.update': 'Updated encrypted vault item',
+  'vault.delete': 'Deleted encrypted vault item',
+  'vault.export': 'Exported .nbvault bundle',
+  'vault.import': 'Imported .nbvault bundle',
 }
 
 const AUDIT_OUTCOME_LABELS: Readonly<Record<string, string>> = {

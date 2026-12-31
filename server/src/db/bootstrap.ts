@@ -60,6 +60,7 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     { key: 'story', label: 'Story' },
     { key: 'parser_template', label: 'Parser Template' },
     { key: 'snippet', label: 'Snippet' },
+    { key: 'vault_item', label: 'Vault Item' },
   ],
   facets: [
     coreFacet('workspace_tags', 'Workspaces', 'multi_select', ['mail', 'note', 'deal'], 'many'),

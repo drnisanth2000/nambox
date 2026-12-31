@@ -1,13 +1,17 @@
-// W2-D7 (V2-37, V2-25): Google Drive `Inbox-Drop` 24/7 cloud-first ingestion & OCR -> Doc proposal service.
+// W2-D7 (V2-37, V2-25): Google Drive `Inbox-Drop` 24/7 cloud-first ingestion & OCR -> Doc proposal/execution service.
 // - Works 24/7 on the server even when the owner's laptop is closed (uses existing `drive.file` OAuth token).
 // - Zero new external dependencies, zero new SQL tables: writes canonical `records` (`kind = 'capture'`,
 //   `source_channel = 'gdrive_drop'`) + `record_versions` + `audit_events`.
-// - Deduplicates by `fields.gdrive_file_id` across canonical records.
+// - Deduplicates by `fields.gdrive_file_id` across canonical records with both in-process single-flight
+//   lock and Postgres `pg_advisory_xact_lock` inside `createDropRecord`.
 // - Extracts plain text directly for `.txt`/`.md`/`.csv`, PDF text via opt-in RAM-only `serverPdfUnlocker`
 //   when enabled, or a clean filename/metadata stub for other binaries (<= 15 MiB hard cap).
 // - Runs a deterministic zero-AI flyer/date/amount extractor (`extractDropHints`).
-// - OCR -> Doc export (`proposeOcrDocExport`) ALWAYS creates an approval-gated §11 `doc.export_gdrive`
-//   action proposal — zero silent uploads, zero AI calls in the approval path.
+// - OCR -> Doc export (`proposeOcrDocExport`) creates a pending §11 `doc.export_gdrive` action proposal
+//   (zero silent uploads, zero AI calls). Actual Drive upload happens ONLY after owner approval via
+//   `executeApprovedDocExport` (`POST /api/v1/inbox-drop/exports/:proposalId/execute`), which enforces
+//   Kill Switch (423), `state === 'approved'`, `outcome === null`, cryptographic `action_hash` binding,
+//   and non-PHI re-verification before uploading and settling `outcome = 'committed'` with a real receipt.
 import type { Sql } from 'postgres';
 import type { ActionProposal, NamBoxApi } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
@@ -17,12 +21,16 @@ import { withTenant } from '../db/tenant.js';
 import {
   assertAllowedFilingPath,
   type CaCategory,
+  GDriveApiError,
   type GDriveClient,
   type GDriveListedFile,
   MAX_GDRIVE_DROP_FILE_BYTES,
   sanitizePathSegment,
   type ServerPdfUnlocker,
+  wipeBuffer,
 } from '../filing/index.js';
+import { INTERNAL_RECORD_KINDS_PG } from '../records/internalKinds.js';
+import type { ServerApi } from '../records/ServerApi.js';
 
 export const INBOX_DROP_FOLDER_PATH = 'NamBox/Inbox-Drop' as const;
 export const INBOX_DROP_EXPORT_FOLDER = 'NamBox/Inbox-Drop/Exports' as const;
@@ -32,7 +40,7 @@ export const DEFAULT_DROP_PAGE_SIZE = 50;
 
 export class GDriveDropError extends Error {
   constructor(
-    readonly status: 403 | 404 | 412 | 422 | 501,
+    readonly status: 403 | 404 | 409 | 412 | 422 | 423 | 501,
     readonly code: string,
     message: string,
   ) {
@@ -71,6 +79,7 @@ export interface DropRecordReceipt {
   gdrive_file_id: string;
   drop_filename: string;
   created_at: string;
+  deduplicated?: boolean;
 }
 
 export interface StoredDropRecord {
@@ -85,6 +94,7 @@ export interface StoredDropRecord {
   extracted_hints: DropExtractedHints | null;
   sensitivity: string;
   has_encrypted_content: boolean;
+  is_protected: boolean;
   created_at: string;
 }
 
@@ -112,7 +122,20 @@ export interface ProposeDocExportInput {
   gdrive_source_file_id?: string;
   suggested_category?: string;
   rationale: string;
+  idempotency_key: string;
   now: Date;
+}
+
+export interface DocExportExecutionReceipt {
+  provider: 'gdrive';
+  gdrive_file_id: string;
+  folder_path: string;
+  file_name: string;
+  format: DropDocExportFormat;
+  sha256: string;
+  size_bytes: number;
+  web_view_link?: string;
+  at: string;
 }
 
 export interface GDriveDropStore {
@@ -121,6 +144,9 @@ export interface GDriveDropStore {
   getDropRecord(recordId: string): Promise<StoredDropRecord | null>;
   countSyncedRecords(): Promise<{ count: number; last_imported_at: string | null }>;
   createDocExportProposal(input: ProposeDocExportInput): Promise<ActionProposal>;
+  getDocExportProposal(proposalId: string): Promise<ActionProposal | null>;
+  isKillSwitchOn(): Promise<boolean>;
+  settleDocExportProposal(proposalId: string, receipt: DocExportExecutionReceipt): Promise<boolean>;
 }
 
 export interface GDriveDropSyncResult {
@@ -199,26 +225,21 @@ export function extractDropHints(text: string, filename: string): DropExtractedH
     }
   };
 
-  // 1. ISO dates: YYYY-MM-DD
   for (const m of combined.matchAll(/\b(20\d{2}|19\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/g)) {
     addDate(Number(m[1]), Number(m[2]), Number(m[3]));
   }
-  // 2. Indian DD/MM/YYYY or DD-MM-YYYY
   for (const m of combined.matchAll(/\b(0?[1-9]|[12]\d|3[01])[/-](0?[1-9]|1[0-2])[/-](20\d{2})\b/g)) {
     addDate(Number(m[3]), Number(m[2]), Number(m[1]));
   }
-  // 3. DD Mon YYYY (e.g. 14 Apr 2026, 5 October 2026)
   for (const m of combined.matchAll(/\b(0?[1-9]|[12]\d|3[01])\s+(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s*,?\s*(20\d{2})\b/gi)) {
     const mon = MONTH_MAP[m[2]!.toLowerCase()];
     if (mon) addDate(Number(m[3]), mon, Number(m[1]));
   }
-  // 4. Mon DD, YYYY (e.g. April 14, 2026)
   for (const m of combined.matchAll(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(0?[1-9]|[12]\d|3[01])\s*,\s*(20\d{2})\b/gi)) {
     const mon = MONTH_MAP[m[1]!.toLowerCase()];
     if (mon) addDate(Number(m[3]), mon, Number(m[2]));
   }
 
-  // Amounts in INR (exact integer paise)
   const amounts: ExtractedAmountHint[] = [];
   const seenAmounts = new Set<number>();
   for (const m of combined.matchAll(/(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)/gi)) {
@@ -230,7 +251,6 @@ export function extractDropHints(text: string, filename: string): DropExtractedH
     }
   }
 
-  // Emails
   const emails: string[] = [];
   const seenEmails = new Set<string>();
   for (const m of combined.matchAll(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi)) {
@@ -242,7 +262,6 @@ export function extractDropHints(text: string, filename: string): DropExtractedH
     }
   }
 
-  // URLs
   const urls: string[] = [];
   const seenUrls = new Set<string>();
   for (const m of combined.matchAll(/\bhttps?:\/\/[^\s<>"')]+/gi)) {
@@ -254,7 +273,6 @@ export function extractDropHints(text: string, filename: string): DropExtractedH
     }
   }
 
-  // Deterministic category & document type classification
   const lower = combined.toLowerCase();
   let document_type: DropDocumentType = 'document';
   let suggested_category: CaCategory = 'General';
@@ -328,6 +346,20 @@ function sanitizeExportFileName(title: string, format: DropDocExportFormat): str
   return `${base}.${ext}`;
 }
 
+function isRecordProtected(record: StoredDropRecord): boolean {
+  const sens = record.sensitivity.trim().toLowerCase();
+  const kindLower = record.kind.trim().toLowerCase();
+  return (
+    record.is_protected
+    || record.has_encrypted_content
+    || sens === 'phi'
+    || sens === 'vault'
+    || kindLower === 'patient'
+    || kindLower === 'vault'
+    || kindLower === 'phi'
+  );
+}
+
 export function buildOcrDocMarkdown(record: StoredDropRecord, titleOverride?: string): string {
   const title = (titleOverride?.trim() || record.title || 'Inbox-Drop Document').slice(0, 160);
   const lines: string[] = [
@@ -381,6 +413,7 @@ export class GDriveInboxDropService {
   private readonly onActionProposalCreated: (() => void) | undefined;
   private readonly now: () => Date;
 
+  private syncInFlight = false;
   private lastFolderId: string | null = null;
   private lastSyncAt: string | null = null;
   private lastSyncResult: Omit<GDriveDropSyncResult, 'records'> | null = null;
@@ -415,139 +448,163 @@ export class GDriveInboxDropService {
   }
 
   async syncNow(opts: { pageSize?: number } = {}): Promise<GDriveDropSyncResult> {
-    const connected = await this.isConnectedFn().catch(() => false);
-    if (!connected) {
-      throw new GDriveDropError(412, 'gdrive_not_connected', 'Connect Google Drive first in Settings before syncing Inbox-Drop');
+    if (this.syncInFlight) {
+      throw new GDriveDropError(409, 'sync_in_progress', 'An Inbox-Drop sync is already running');
     }
-    if (typeof this.gdrive.listFolderFiles !== 'function' || typeof this.gdrive.downloadFileBytes !== 'function') {
-      throw new GDriveDropError(501, 'not_built', 'Google Drive folder listing is not available on this client');
-    }
-
-    const { folderId, folderPath } = await this.gdrive.ensureFolderPath(this.folderPath);
-    this.lastFolderId = folderId;
-
-    const files = await this.gdrive.listFolderFiles(folderId, {
-      pageSize: opts.pageSize ?? DEFAULT_DROP_PAGE_SIZE,
-    });
-
-    let imported = 0;
-    let skippedExisting = 0;
-    let skippedOversized = 0;
-    let failed = 0;
-    const records: DropRecordReceipt[] = [];
-    const pdfUnlockAllowed = Boolean(
-      this.serverPdfUnlocker && (await this.allowServerPdfUnlock?.().catch(() => false)),
-    );
-
-    for (const file of files) {
-      const existing = await this.store.findExistingByGDriveFileId(file.fileId);
-      if (existing) {
-        skippedExisting += 1;
-        continue;
+    this.syncInFlight = true;
+    try {
+      const connected = await this.isConnectedFn().catch(() => false);
+      if (!connected) {
+        throw new GDriveDropError(412, 'gdrive_not_connected', 'Connect Google Drive first in Settings before syncing Inbox-Drop');
       }
-      if (file.sizeBytes !== undefined && file.sizeBytes > MAX_GDRIVE_DROP_FILE_BYTES) {
-        skippedOversized += 1;
-        continue;
+      if (typeof this.gdrive.listFolderFiles !== 'function' || typeof this.gdrive.downloadFileBytes !== 'function') {
+        throw new GDriveDropError(501, 'not_built', 'Google Drive folder listing is not available on this client');
       }
 
-      try {
-        let ocrText = '';
-        let method: 'direct_text' | 'server_pdf_unlock' | 'metadata_stub' = 'metadata_stub';
+      const { folderId, folderPath } = await this.gdrive.ensureFolderPath(this.folderPath);
+      this.lastFolderId = folderId;
 
-        if (isPlainTextFile(file)) {
-          ocrText = await this.gdrive.downloadFileBytes(
-            file.fileId,
-            async (bytes) => sanitizeExtractedText(bytes.toString('utf8')),
-            { maxBytes: MAX_GDRIVE_DROP_FILE_BYTES },
-          );
-          method = 'direct_text';
-        } else if (isPdfFile(file) && pdfUnlockAllowed && this.serverPdfUnlocker) {
-          try {
-            const unlocker = this.serverPdfUnlocker;
-            ocrText = await this.gdrive.downloadFileBytes(
-              file.fileId,
-              async (bytes) => {
-                const res = await unlocker.unlockInMemory({
-                  encryptedBytes: bytes,
-                  returnUnlockedPdf: false,
-                });
-                return sanitizeExtractedText(res.pagesText.join('\n\n'));
-              },
-              { maxBytes: MAX_GDRIVE_DROP_FILE_BYTES },
-            );
-            method = ocrText.length > 0 ? 'server_pdf_unlock' : 'metadata_stub';
-          } catch {
-            // Encrypted or unreadable PDF falls back cleanly to metadata stub without failing sync.
-            ocrText = '';
-            method = 'metadata_stub';
-          }
+      const files = await this.gdrive.listFolderFiles(folderId, {
+        pageSize: opts.pageSize ?? DEFAULT_DROP_PAGE_SIZE,
+      });
+
+      let imported = 0;
+      let skippedExisting = 0;
+      let skippedOversized = 0;
+      let failed = 0;
+      const records: DropRecordReceipt[] = [];
+      const pdfUnlockAllowed = Boolean(
+        this.serverPdfUnlocker && (await this.allowServerPdfUnlock?.().catch(() => false)),
+      );
+
+      for (const file of files) {
+        const existing = await this.store.findExistingByGDriveFileId(file.fileId);
+        if (existing) {
+          skippedExisting += 1;
+          continue;
+        }
+        if (file.sizeBytes !== undefined && file.sizeBytes > MAX_GDRIVE_DROP_FILE_BYTES) {
+          skippedOversized += 1;
+          continue;
         }
 
-        const hints = extractDropHints(ocrText, file.name);
-        const title = deriveDropTitle(file.name);
-        const stubSummary = [
-          `Dropped file: ${file.name}`,
-          `MIME type: ${file.mimeType}`,
-          ...(file.sizeBytes !== undefined ? [`Size: ${file.sizeBytes} bytes`] : []),
-          `Suggested category: ${hints.suggested_category}`,
-        ].join('\n');
-        const body = ocrText.length > 0 ? ocrText : stubSummary;
+        try {
+          let ocrText = '';
+          let method: 'direct_text' | 'server_pdf_unlock' | 'metadata_stub' = 'metadata_stub';
 
-        const receipt = await this.store.createDropRecord({
-          title,
-          body,
-          gdrive_file_id: file.fileId,
-          drop_filename: file.name,
-          drop_mime_type: file.mimeType,
-          drop_size_bytes: file.sizeBytes ?? null,
-          drop_modified_time: file.modifiedTime ?? null,
-          ocr_text: ocrText,
-          text_extraction_method: method,
-          extracted_hints: hints,
-          now: this.now(),
-        });
-        imported += 1;
-        records.push(receipt);
-        this.onRecordChanged?.(receipt.record_id);
-      } catch {
-        failed += 1;
+          if (isPlainTextFile(file)) {
+            ocrText = await this.gdrive.downloadFileBytes(
+              file.fileId,
+              async (bytes) => sanitizeExtractedText(bytes.toString('utf8')),
+              { maxBytes: MAX_GDRIVE_DROP_FILE_BYTES },
+            );
+            method = 'direct_text';
+          } else if (isPdfFile(file) && pdfUnlockAllowed && this.serverPdfUnlocker) {
+            try {
+              const unlocker = this.serverPdfUnlocker;
+              ocrText = await this.gdrive.downloadFileBytes(
+                file.fileId,
+                async (bytes) => {
+                  const res = await unlocker.unlockInMemory({
+                    encryptedBytes: bytes,
+                    returnUnlockedPdf: false,
+                  });
+                  return sanitizeExtractedText(res.pagesText.join('\n\n'));
+                },
+                { maxBytes: MAX_GDRIVE_DROP_FILE_BYTES },
+              );
+              method = ocrText.length > 0 ? 'server_pdf_unlock' : 'metadata_stub';
+            } catch (pdfErr) {
+              // Auth expiry (401) and oversized downloads (413) must propagate to outer handling;
+              // do NOT silently turn them into metadata stubs.
+              if (pdfErr instanceof GDriveApiError && (pdfErr.status === 401 || pdfErr.status === 413)) {
+                throw pdfErr;
+              }
+              // Encrypted or unreadable PDF falls back cleanly to metadata stub without failing sync.
+              ocrText = '';
+              method = 'metadata_stub';
+            }
+          }
+
+          const hints = extractDropHints(ocrText, file.name);
+          const title = deriveDropTitle(file.name);
+          const stubSummary = [
+            `Dropped file: ${file.name}`,
+            `MIME type: ${file.mimeType}`,
+            ...(file.sizeBytes !== undefined ? [`Size: ${file.sizeBytes} bytes`] : []),
+            `Suggested category: ${hints.suggested_category}`,
+          ].join('\n');
+          const body = ocrText.length > 0 ? ocrText : stubSummary;
+
+          const receipt = await this.store.createDropRecord({
+            title,
+            body,
+            gdrive_file_id: file.fileId,
+            drop_filename: file.name,
+            drop_mime_type: file.mimeType,
+            drop_size_bytes: file.sizeBytes ?? null,
+            drop_modified_time: file.modifiedTime ?? null,
+            ocr_text: ocrText,
+            text_extraction_method: method,
+            extracted_hints: hints,
+            now: this.now(),
+          });
+          if (receipt.deduplicated) {
+            skippedExisting += 1;
+            continue;
+          }
+          imported += 1;
+          records.push(receipt);
+          this.onRecordChanged?.(receipt.record_id);
+        } catch (err) {
+          if (err instanceof GDriveApiError && err.status === 401) {
+            // Abort immediately on Drive auth expiry/revocation so caller receives 412.
+            throw err;
+          }
+          if (err instanceof GDriveApiError && err.status === 413) {
+            skippedOversized += 1;
+            continue;
+          }
+          failed += 1;
+        }
       }
+
+      const syncedAt = this.now().toISOString();
+      const summary: Omit<GDriveDropSyncResult, 'records'> = {
+        folder_id: folderId,
+        folder_path: folderPath,
+        scanned: files.length,
+        imported,
+        skipped_existing: skippedExisting,
+        skipped_oversized: skippedOversized,
+        failed,
+        synced_at: syncedAt,
+      };
+      this.lastSyncAt = syncedAt;
+      this.lastSyncResult = summary;
+
+      return {
+        ...summary,
+        records,
+      };
+    } finally {
+      this.syncInFlight = false;
     }
-
-    const syncedAt = this.now().toISOString();
-    const summary: Omit<GDriveDropSyncResult, 'records'> = {
-      folder_id: folderId,
-      folder_path: folderPath,
-      scanned: files.length,
-      imported,
-      skipped_existing: skippedExisting,
-      skipped_oversized: skippedOversized,
-      failed,
-      synced_at: syncedAt,
-    };
-    this.lastSyncAt = syncedAt;
-    this.lastSyncResult = summary;
-
-    return {
-      ...summary,
-      records,
-    };
   }
 
   /**
-   * OCR -> Doc export: creates an approval-gated §11 `doc.export_gdrive` ActionProposal.
+   * OCR -> Doc export: creates a pending approval-gated §11 `doc.export_gdrive` ActionProposal.
    * Never uploads silently and never invokes AI during proposal/approval.
    */
   async proposeOcrDocExport(
     recordId: string,
-    opts: { format?: DropDocExportFormat; folder?: string; title?: string } = {},
+    opts: { format?: DropDocExportFormat; folder?: string; title?: string; idempotencyKey?: string } = {},
   ): Promise<{ proposal: ActionProposal; preview_markdown: string }> {
     const record = await this.store.getDropRecord(recordId);
     if (!record) {
       throw new ApiError(404, 'not_found', 'Inbox-Drop record not found');
     }
-    const sens = record.sensitivity.toLowerCase();
-    if (record.has_encrypted_content || sens === 'phi' || sens === 'vault') {
+    if (isRecordProtected(record)) {
       throw new GDriveDropError(403, 'phi_export_blocked', 'Protected or patient records cannot be exported to Google Drive');
     }
 
@@ -560,6 +617,7 @@ export class GDriveInboxDropService {
     const title = (opts.title?.trim() || record.title || 'Inbox-Drop Document').slice(0, 160);
     const fileName = sanitizeExportFileName(title, format);
     const markdownBody = buildOcrDocMarkdown(record, title);
+    const idempotencyKey = opts.idempotencyKey?.trim() || `doc-export:${uuidv7()}`;
 
     const proposal = await this.store.createDocExportProposal({
       source_record_id: record.record_id,
@@ -573,21 +631,131 @@ export class GDriveInboxDropService {
         ? { suggested_category: record.extracted_hints.suggested_category }
         : {}),
       rationale: `Export "${title}" as ${format} into ${folder} (approval required before upload).`,
+      idempotency_key: idempotencyKey,
       now: this.now(),
     });
     this.onActionProposalCreated?.();
     return { proposal, preview_markdown: markdownBody };
   }
+
+  /**
+   * Executes an owner-approved §11 `doc.export_gdrive` proposal against Google Drive.
+   * Enforces Kill Switch (423), `state === 'approved'`, `outcome === null` (rejecting double-execute
+   * with 409), cryptographic `action_hash` binding, and non-PHI source record re-verification.
+   */
+  async executeApprovedDocExport(proposalId: string): Promise<{
+    proposal_id: string;
+    outcome: 'committed';
+    receipt: DocExportExecutionReceipt;
+  }> {
+    if (await this.store.isKillSwitchOn()) {
+      throw new GDriveDropError(423, 'kill_switch_on', 'Kill switch is on — external Google Drive exports are paused');
+    }
+
+    const proposal = await this.store.getDocExportProposal(proposalId);
+    if (!proposal) {
+      throw new GDriveDropError(404, 'not_found', 'Document export proposal not found');
+    }
+    if (proposal.action_type !== 'doc.export_gdrive') {
+      throw new GDriveDropError(409, 'wrong_action_type', 'Proposal is not a Google Drive document export');
+    }
+    if (proposal.state !== 'approved') {
+      throw new GDriveDropError(409, 'not_approved', 'Document export requires owner approval before uploading to Google Drive');
+    }
+    if (proposal.outcome !== null) {
+      throw new GDriveDropError(409, 'already_executed', 'This approved document export has already been executed');
+    }
+
+    const expectedHash = sha256Canonical({
+      action_type: 'doc.export_gdrive',
+      params: proposal.params as Json,
+    });
+    if (proposal.action_hash !== expectedHash) {
+      throw new GDriveDropError(409, 'action_hash_mismatch', 'Approved document export payload no longer matches its signed hash');
+    }
+
+    const sourceRecordId = typeof proposal.params.source_record_id === 'string' ? proposal.params.source_record_id : '';
+    const folder = typeof proposal.params.folder === 'string' ? assertAllowedFilingPath(proposal.params.folder) : '';
+    const fileName = typeof proposal.params.file_name === 'string' ? proposal.params.file_name.trim() : '';
+    const markdownBody = typeof proposal.params.markdown_body === 'string' ? proposal.params.markdown_body : '';
+    const format = proposal.params.format as DropDocExportFormat;
+    if (!sourceRecordId || !folder || !fileName || !markdownBody || (format !== 'markdown' && format !== 'docx' && format !== 'google_doc')) {
+      throw new GDriveDropError(422, 'invalid_params', 'Approved document export proposal is missing required fields');
+    }
+
+    // Re-verify source record is still non-PHI / non-held / non-trashed before egress!
+    const sourceRecord = await this.store.getDropRecord(sourceRecordId);
+    if (!sourceRecord) {
+      throw new GDriveDropError(404, 'not_found', 'Source Inbox-Drop record no longer exists or was trashed');
+    }
+    if (isRecordProtected(sourceRecord)) {
+      throw new GDriveDropError(403, 'phi_export_blocked', 'Protected or patient records cannot be exported to Google Drive');
+    }
+
+    const connected = await this.isConnectedFn().catch(() => false);
+    if (!connected) {
+      throw new GDriveDropError(412, 'gdrive_not_connected', 'Connect Google Drive first before executing document export');
+    }
+    if (typeof this.gdrive.uploadDocument !== 'function') {
+      throw new GDriveDropError(501, 'not_built', 'Google Drive document upload is not available on this client');
+    }
+
+    const uploadMimeType = format === 'docx' ? 'text/plain; charset=UTF-8' : 'text/markdown; charset=UTF-8';
+    const targetMimeType =
+      format === 'google_doc'
+        ? 'application/vnd.google-apps.document'
+        : format === 'docx'
+          ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : 'text/markdown';
+
+    let bytes: Buffer | null = Buffer.from(markdownBody, 'utf8');
+    let uploaded;
+    try {
+      uploaded = await this.gdrive.uploadDocument({
+        folderPath: folder,
+        fileName,
+        mimeType: uploadMimeType,
+        targetMimeType,
+        bytes,
+      });
+    } finally {
+      wipeBuffer(bytes);
+      bytes = null;
+    }
+
+    const receipt: DocExportExecutionReceipt = {
+      provider: 'gdrive',
+      gdrive_file_id: uploaded.fileId,
+      folder_path: uploaded.folderPath,
+      file_name: uploaded.name,
+      format,
+      sha256: uploaded.sha256,
+      size_bytes: uploaded.sizeBytes,
+      ...(uploaded.webViewLink ? { web_view_link: uploaded.webViewLink } : {}),
+      at: this.now().toISOString(),
+    };
+
+    const settled = await this.store.settleDocExportProposal(proposal.id, receipt);
+    if (!settled) {
+      throw new GDriveDropError(409, 'already_executed', 'This approved document export was already settled');
+    }
+    this.onActionProposalCreated?.();
+    return {
+      proposal_id: proposal.id,
+      outcome: 'committed',
+      receipt,
+    };
+  }
 }
 
 /**
  * Production Postgres store: writes directly to canonical `records` / `record_versions` + `audit_events`
- * under tenant RLS, and delegates §11 export proposals to `ServerApi.createActionProposal`.
+ * under tenant RLS, and delegates §11 export proposals & settlement to `ServerApi`.
  */
 export function createDbGDriveDropStore(
   sql: Sql,
   tenantId: string,
-  recordsApi: Pick<NamBoxApi, 'createActionProposal'>,
+  recordsApi: Pick<NamBoxApi, 'createActionProposal' | 'getKillSwitch'> & Pick<ServerApi, 'settleDocExportAction'>,
 ): GDriveDropStore {
   return {
     async findExistingByGDriveFileId(gdriveFileId: string) {
@@ -607,6 +775,42 @@ export function createDbGDriveDropStore(
     async createDropRecord(input: CreateDropRecordInput) {
       const nowIso = input.now.toISOString();
       return withTenant(sql, tenantId, async (tx) => {
+        // Serialize concurrent sync workers on the same tenant + gdrive_file_id to prevent duplicate records.
+        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${tenantId}:gdrive_drop:${input.gdrive_file_id}`}, 0))`;
+        const [existing] = await tx<{
+          id: string;
+          current_version_id: string;
+          content_hash: string;
+          created_at: Date;
+          title: string | null;
+        }[]>`
+          SELECT r.id,
+                 r.current_version_id,
+                 v.content_hash,
+                 r.created_at,
+                 v.fields->>'title' AS title
+            FROM records r
+            JOIN record_versions v ON v.id = r.current_version_id
+           WHERE r.tenant_id = ${tenantId}
+             AND r.kind = 'capture'
+             AND v.fields->>'gdrive_file_id' = ${input.gdrive_file_id}
+           LIMIT 1`;
+        if (existing) {
+          return {
+            record_id: existing.id,
+            version_id: existing.current_version_id,
+            event_id: '',
+            content_hash: existing.content_hash,
+            title: existing.title || input.title,
+            kind: 'capture',
+            source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
+            gdrive_file_id: input.gdrive_file_id,
+            drop_filename: input.drop_filename,
+            created_at: existing.created_at.toISOString(),
+            deduplicated: true,
+          };
+        }
+
         const fields: { [key: string]: Json } = {
           title: input.title,
           record_kind: 'capture',
@@ -664,6 +868,7 @@ export function createDbGDriveDropStore(
           body: string;
           sensitivity: string;
           has_enc: boolean;
+          is_protected: boolean;
           created_at: Date;
         }[]>`
           SELECT r.id,
@@ -672,13 +877,31 @@ export function createDbGDriveDropStore(
                  v.body,
                  v.sensitivity,
                  (v.fields_enc IS NOT NULL OR v.body_enc IS NOT NULL) AS has_enc,
+                 (
+                   v.sensitivity IN ('phi', 'vault')
+                   OR v.fields_enc IS NOT NULL
+                   OR v.body_enc IS NOT NULL
+                   OR NOT (v.fields->'held' IS DISTINCT FROM 'true'::jsonb)
+                   OR coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
+                   OR lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) IN ('phi', 'vault')
+                   OR lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) = 'true'
+                   OR lower(btrim(coalesce(v.fields->>'is_phi', 'false'))) = 'true'
+                   OR lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) = 'true'
+                   OR lower(btrim(coalesce(v.fields->>'classified', 'false'))) = 'true'
+                   OR lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) = 'true'
+                   OR lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) = 'true'
+                   OR lower(coalesce(r.kind, '')) IN ('patient', 'vault', 'phi')
+                   OR lower(coalesce(v.record_kind, '')) IN ('patient', 'vault', 'phi')
+                 ) AS is_protected,
                  r.created_at
             FROM records r
             JOIN record_versions v ON v.id = r.current_version_id
            WHERE r.tenant_id = ${tenantId}
              AND r.id = ${recordId}
              AND r.deleted_at IS NULL
+             AND v.trashed = false
              AND v.erased_at IS NULL
+             AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
            LIMIT 1`;
         if (!row) return null;
         const fields = row.fields ?? {};
@@ -702,6 +925,7 @@ export function createDbGDriveDropStore(
                 ? fields.sensitivity
                 : 'normal',
           has_encrypted_content: row.has_enc,
+          is_protected: row.is_protected,
           created_at: row.created_at.toISOString(),
         };
       });
@@ -716,6 +940,7 @@ export function createDbGDriveDropStore(
            WHERE r.tenant_id = ${tenantId}
              AND r.kind = 'capture'
              AND r.deleted_at IS NULL
+             AND v.trashed = false
              AND v.fields->>'source_channel' = ${GDRIVE_DROP_SOURCE_CHANNEL}`;
         return {
           count: row?.cnt ?? 0,
@@ -725,11 +950,6 @@ export function createDbGDriveDropStore(
     },
 
     async createDocExportProposal(input: ProposeDocExportInput) {
-      const idemKey = `doc-export:${input.source_record_id}:${input.format}:${sha256Canonical({
-        folder: input.folder,
-        file_name: input.file_name,
-        title: input.title,
-      }).slice(0, 16)}`;
       return recordsApi.createActionProposal(
         'doc.export_gdrive',
         {
@@ -744,8 +964,64 @@ export function createDbGDriveDropStore(
         },
         input.rationale,
         input.source_record_id,
-        idemKey,
+        input.idempotency_key,
       );
+    },
+
+    async getDocExportProposal(proposalId: string) {
+      return withTenant(sql, tenantId, async (tx) => {
+        const [row] = await tx<{
+          id: string;
+          action_type: string;
+          params: Record<string, unknown>;
+          action_hash: string;
+          state: ActionProposal['state'];
+          origin: ActionProposal['origin'];
+          on_behalf_of: string | null;
+          rationale: string;
+          expires_at: Date;
+          about_record_id: string | null;
+          created_at: Date;
+          decided_at: Date | null;
+          outcome: ActionProposal['outcome'];
+          receipt: Record<string, unknown> | null;
+          owner_note: string | null;
+        }[]>`
+          SELECT id, action_type, params, action_hash, state, origin, on_behalf_of,
+                 rationale, expires_at, about_record_id, created_at, decided_at,
+                 outcome, receipt, owner_note
+            FROM action_proposals
+           WHERE tenant_id = ${tenantId}
+             AND id = ${proposalId}
+           LIMIT 1`;
+        if (!row) return null;
+        return {
+          id: row.id,
+          action_type: row.action_type as ActionProposal['action_type'],
+          params: row.params ?? {},
+          action_hash: row.action_hash,
+          state: row.state,
+          origin: row.origin,
+          on_behalf_of: row.on_behalf_of,
+          rationale: row.rationale,
+          expires_at: row.expires_at.toISOString(),
+          about_record_id: row.about_record_id,
+          created_at: row.created_at.toISOString(),
+          decided_at: row.decided_at ? row.decided_at.toISOString() : null,
+          outcome: row.outcome,
+          receipt: row.receipt,
+          owner_note: row.owner_note,
+        };
+      });
+    },
+
+    async isKillSwitchOn() {
+      const ks = await recordsApi.getKillSwitch();
+      return ks.on;
+    },
+
+    async settleDocExportProposal(proposalId: string, receipt: DocExportExecutionReceipt) {
+      return recordsApi.settleDocExportAction(proposalId, receipt as unknown as Record<string, unknown>);
     },
   };
 }
@@ -754,19 +1030,30 @@ export function createDbGDriveDropStore(
 export function createMemoryGDriveDropStore(): GDriveDropStore & {
   records: Map<string, StoredDropRecord>;
   proposals: ActionProposal[];
+  killSwitchOn: boolean;
+  approveProposal(proposalId: string): void;
   clear(): void;
 } {
   const records = new Map<string, StoredDropRecord>();
   const byFileId = new Map<string, string>();
   const proposals: ActionProposal[] = [];
 
-  return {
+  const memStore = {
     records,
     proposals,
+    killSwitchOn: false,
+    approveProposal(proposalId: string) {
+      const p = proposals.find((item) => item.id === proposalId);
+      if (p) {
+        p.state = 'approved';
+        p.decided_at = new Date().toISOString();
+      }
+    },
     clear() {
       records.clear();
       byFileId.clear();
       proposals.length = 0;
+      memStore.killSwitchOn = false;
     },
 
     async findExistingByGDriveFileId(gdriveFileId: string) {
@@ -775,6 +1062,25 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
     },
 
     async createDropRecord(input: CreateDropRecordInput) {
+      const existingId = byFileId.get(input.gdrive_file_id);
+      if (existingId) {
+        const existing = records.get(existingId);
+        if (existing) {
+          return {
+            record_id: existing.record_id,
+            version_id: '',
+            event_id: '',
+            content_hash: '',
+            title: existing.title,
+            kind: 'capture' as const,
+            source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
+            gdrive_file_id: input.gdrive_file_id,
+            drop_filename: input.drop_filename,
+            created_at: existing.created_at,
+            deduplicated: true,
+          };
+        }
+      }
       const nowIso = input.now.toISOString();
       const recordId = uuidv7();
       const versionId = uuidv7();
@@ -806,6 +1112,7 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
         extracted_hints: input.extracted_hints,
         sensitivity: 'normal',
         has_encrypted_content: false,
+        is_protected: false,
         created_at: nowIso,
       };
       records.set(recordId, stored);
@@ -816,7 +1123,7 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
         event_id: eventId,
         content_hash: hash,
         title: input.title,
-        kind: 'capture',
+        kind: 'capture' as const,
         source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
         gdrive_file_id: input.gdrive_file_id,
         drop_filename: input.drop_filename,
@@ -869,5 +1176,25 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
       proposals.push(proposal);
       return proposal;
     },
+
+    async getDocExportProposal(proposalId: string) {
+      return proposals.find((p) => p.id === proposalId) ?? null;
+    },
+
+    async isKillSwitchOn() {
+      return memStore.killSwitchOn;
+    },
+
+    async settleDocExportProposal(proposalId: string, receipt: DocExportExecutionReceipt) {
+      const p = proposals.find((item) => item.id === proposalId);
+      if (!p || p.action_type !== 'doc.export_gdrive' || p.state !== 'approved' || p.outcome !== null) {
+        return false;
+      }
+      p.outcome = 'committed';
+      p.receipt = receipt as unknown as Record<string, unknown>;
+      return true;
+    },
   };
+
+  return memStore;
 }

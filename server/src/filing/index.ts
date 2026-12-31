@@ -46,6 +46,7 @@ export {
   type DrivePkceState,
   type FakeGDriveFile,
   type GDriveClient,
+  type GDriveDocumentUploadInput,
   type GDriveListedFile,
   type GDriveSecretStore,
   type GDriveUploadInput,

@@ -1,7 +1,8 @@
 // W2-D7: Google Drive Inbox-Drop (24/7) Settings card.
 // Shows the `NamBox/Inbox-Drop` folder, last sync time, 1-click Sync button,
-// and a calm "Connect Google Drive first" state when disconnected.
-import { useEffect, useState } from 'react'
+// a calm "Connect Google Drive first" state when disconnected, accurate sync
+// outcome summaries, and a distinct load-error alert with Retry.
+import { useCallback, useEffect, useState } from 'react'
 import {
   getInboxDropStatus,
   syncInboxDropNow,
@@ -27,34 +28,74 @@ const DEFAULT_DISCONNECTED_STATUS: InboxDropStatus = {
   pdf_text_extraction_enabled: false,
 }
 
+function formatSyncSummary(res: InboxDropSyncResponse): { text: string; isError: boolean } {
+  const parts: string[] = []
+  if (res.imported > 0) {
+    parts.push(`imported ${res.imported} new ${res.imported === 1 ? 'file' : 'files'}`)
+  }
+  if (res.skipped_existing > 0) {
+    parts.push(`${res.skipped_existing} already imported`)
+  }
+  if (res.skipped_oversized > 0) {
+    parts.push(`${res.skipped_oversized} skipped (over 15 MiB)`)
+  }
+  if (res.failed > 0) {
+    parts.push(`${res.failed} failed`)
+  }
+
+  if (res.failed > 0 && res.imported === 0) {
+    return {
+      text: `Sync finished with errors for ${res.folder_path}: ${parts.join(', ')}.`,
+      isError: true,
+    }
+  }
+  if (res.scanned === 0) {
+    return {
+      text: `Checked ${res.folder_path} — no files waiting.`,
+      isError: false,
+    }
+  }
+  return {
+    text: `Checked ${res.folder_path}: ${parts.join(', ')}.`,
+    isError: false,
+  }
+}
+
 export function GDriveInboxDropCard({
   loadStatus = getInboxDropStatus,
   syncNow = () => syncInboxDropNow(),
 }: GDriveInboxDropCardProps) {
   const [status, setStatus] = useState<InboxDropStatus>(DEFAULT_DISCONNECTED_STATUS)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    let active = true
-    void loadStatus()
-      .then((res) => {
-        if (active && res && typeof res === 'object') {
-          setStatus(res)
-        }
-      })
-      .catch(() => {
-        // Stay in calm disconnected state when offline or stand-in API is active.
-      })
-      .finally(() => {
-        if (active) setLoading(false)
-      })
-    return () => {
-      active = false
+  const fetchStatus = useCallback(async () => {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const res = await loadStatus()
+      if (res && typeof res === 'object') {
+        setStatus(res)
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not load Google Drive Inbox-Drop status.'
+      // Treat 501/not-built calmly as disconnected; surface 500/network errors with Retry.
+      if (/not configured|not built|501/i.test(msg)) {
+        setStatus(DEFAULT_DISCONNECTED_STATUS)
+      } else {
+        setLoadError(msg)
+      }
+    } finally {
+      setLoading(false)
     }
   }, [loadStatus])
+
+  useEffect(() => {
+    void fetchStatus()
+  }, [fetchStatus])
 
   async function handleSync() {
     setSyncing(true)
@@ -80,12 +121,11 @@ export function GDriveInboxDropCard({
         },
         synced_count: prev.synced_count + res.imported,
       }))
-      if (res.imported > 0) {
-        setMessage(`Synced ${res.imported} new ${res.imported === 1 ? 'file' : 'files'} from ${res.folder_path}.`)
-      } else if (res.scanned === 0) {
-        setMessage(`Checked ${res.folder_path} — no files waiting.`)
+      const summary = formatSyncSummary(res)
+      if (summary.isError) {
+        setError(summary.text)
       } else {
-        setMessage(`Checked ${res.folder_path} — all ${res.scanned} files are already imported.`)
+        setMessage(summary.text)
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not sync Google Drive Inbox-Drop.')
@@ -101,14 +141,26 @@ export function GDriveInboxDropCard({
           Google Drive Inbox-Drop (24/7)
         </h2>
         <span className={`${css.badge} ${status.connected ? css.badgeOk : css.badgeMuted}`}>
-          {loading ? 'Checking…' : status.connected ? 'Ready' : 'Not connected'}
+          {loading ? 'Checking…' : loadError ? 'Unavailable' : status.connected ? 'Ready' : 'Not connected'}
         </span>
       </div>
       <p className={css.cardLead}>
         Drop receipts, flyers, or notes into <code>{status.folder_path}</code> from your phone or computer — NamBox imports them on the server even when your laptop is closed.
       </p>
 
-      {!status.connected ? (
+      {loadError ? (
+        <div role="alert" className={css.error} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          <span>{loadError}</span>
+          <button
+            type="button"
+            className={css.button}
+            disabled={loading}
+            onClick={() => void fetchStatus()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : !status.connected ? (
         <div className={css.budgetItem}>
           <div className={css.deviceName}>Connect Google Drive first</div>
           <div className={css.meta}>

@@ -29,7 +29,7 @@ describe('GDriveInboxDropCard', () => {
     expect(screen.queryByRole('button', { name: /Sync Inbox-Drop now/i })).toBeNull()
   })
 
-  it('shows folder status and triggers 1-click Sync Inbox-Drop now when connected', async () => {
+  it('shows folder status, accurate sync counts, and triggers 1-click Sync Inbox-Drop now when connected', async () => {
     const loadStatus = vi.fn(async () => ({
       connected: true,
       folder_path: 'NamBox/Inbox-Drop',
@@ -42,10 +42,10 @@ describe('GDriveInboxDropCard', () => {
     const syncNow = vi.fn(async () => ({
       folder_id: 'folder-1',
       folder_path: 'NamBox/Inbox-Drop',
-      scanned: 2,
+      scanned: 4,
       imported: 2,
-      skipped_existing: 0,
-      skipped_oversized: 0,
+      skipped_existing: 1,
+      skipped_oversized: 1,
       failed: 0,
       synced_at: '2026-06-15T10:30:00.000Z',
       records: [
@@ -68,8 +68,73 @@ describe('GDriveInboxDropCard', () => {
 
     await waitFor(() => {
       expect(syncNow).toHaveBeenCalledTimes(1)
-      expect(screen.getByRole('status').textContent).toContain('Synced 2 new files from NamBox/Inbox-Drop.')
+      const statusEl = screen.getByRole('status')
+      expect(statusEl.textContent).toContain('imported 2 new files')
+      expect(statusEl.textContent).toContain('1 already imported')
+      expect(statusEl.textContent).toContain('1 skipped (over 15 MiB)')
     })
     expect(screen.getByText(/6 imported/i)).toBeTruthy()
+  })
+
+  it('uses role="alert" when sync has failed > 0 and imported === 0', async () => {
+    const loadStatus = vi.fn(async () => ({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: null,
+      last_sync_result: null,
+      synced_count: 0,
+      pdf_text_extraction_enabled: false,
+    }))
+    const syncNow = vi.fn(async () => ({
+      folder_id: 'folder-1',
+      folder_path: 'NamBox/Inbox-Drop',
+      scanned: 2,
+      imported: 0,
+      skipped_existing: 0,
+      skipped_oversized: 0,
+      failed: 2,
+      synced_at: '2026-06-15T10:30:00.000Z',
+      records: [],
+    }))
+
+    render(<GDriveInboxDropCard loadStatus={loadStatus} syncNow={syncNow} />)
+    const btn = await screen.findByRole('button', { name: /Sync Inbox-Drop now/i })
+    fireEvent.click(btn)
+
+    await waitFor(() => {
+      const alert = screen.getByRole('alert')
+      expect(alert.textContent).toContain('2 failed')
+    })
+    expect(screen.queryByRole('status')).toBeNull()
+  })
+
+  it('renders a distinct load-error alert with Retry button when status load fails with 500/network error', async () => {
+    const loadStatus = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Could not load Inbox-Drop status (500)'))
+      .mockResolvedValueOnce({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: null,
+        last_sync_result: null,
+        synced_count: 1,
+        pdf_text_extraction_enabled: false,
+      })
+
+    render(<GDriveInboxDropCard loadStatus={loadStatus} />)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Could not load Inbox-Drop status (500)')
+
+    const retryBtn = screen.getByRole('button', { name: /Retry/i })
+    fireEvent.click(retryBtn)
+
+    await waitFor(() => {
+      expect(loadStatus).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole('button', { name: /Sync Inbox-Drop now/i })).toBeTruthy()
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 })

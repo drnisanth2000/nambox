@@ -2,6 +2,7 @@
 //   GET  /api/v1/inbox-drop/status
 //   POST /api/v1/inbox-drop/sync
 //   POST /api/v1/inbox-drop/:recordId/propose-doc
+//   POST /api/v1/inbox-drop/exports/:proposalId/execute
 // Owner session authentication is enforced by the parent createApiRouter middleware.
 import type { Hono } from 'hono';
 import { ApiError } from '../../../web/src/api/errors.js';
@@ -78,6 +79,11 @@ export function mountGDriveDropRoutes(api: Hono, deps: GDriveDropRouteDeps = {})
       throw new ApiError(422, 'invalid_params', 'recordId must be a valid UUID');
     }
 
+    const headerIdemKey = c.req.header('idempotency-key')?.trim() || undefined;
+    if (headerIdemKey && headerIdemKey.length > 180) {
+      throw new ApiError(422, 'invalid_params', 'Idempotency-Key must be 180 characters or fewer');
+    }
+
     let format: DropDocExportFormat | undefined;
     let folder: string | undefined;
     let title: string | undefined;
@@ -118,12 +124,41 @@ export function mountGDriveDropRoutes(api: Hono, deps: GDriveDropRouteDeps = {})
         ...(format !== undefined ? { format } : {}),
         ...(folder !== undefined ? { folder } : {}),
         ...(title !== undefined ? { title } : {}),
+        ...(headerIdemKey !== undefined ? { idempotencyKey: headerIdemKey } : {}),
       });
       c.header('Cache-Control', 'no-store');
       return c.json(result, 201);
     } catch (err) {
       if (err instanceof GDriveDropError) {
         return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      if (err instanceof FilingPathError) {
+        throw new ApiError(422, 'invalid_params', err.message);
+      }
+      throw err;
+    }
+  });
+
+  api.post('/inbox-drop/exports/:proposalId/execute', async (c) => {
+    if (!deps.service) {
+      return c.json({ code: 'not_built', message: 'Google Drive Inbox-Drop is not configured on this server' }, 501);
+    }
+    const proposalId = c.req.param('proposalId')?.trim() ?? '';
+    if (!UUID_RE.test(proposalId)) {
+      throw new ApiError(422, 'invalid_params', 'proposalId must be a valid UUID');
+    }
+
+    try {
+      const result = await deps.service.executeApprovedDocExport(proposalId);
+      c.header('Cache-Control', 'no-store');
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof GDriveDropError) {
+        return c.json({ code: err.code, message: err.message }, err.status);
+      }
+      if (err instanceof GDriveApiError) {
+        const status = err.status === 401 ? 412 : err.status >= 400 && err.status < 600 ? err.status : 502;
+        return c.json({ code: 'gdrive_error', message: err.message }, status as 412 | 502);
       }
       if (err instanceof FilingPathError) {
         throw new ApiError(422, 'invalid_params', err.message);

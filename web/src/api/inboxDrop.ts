@@ -115,6 +115,47 @@ export async function proposeInboxDropDoc(
   return (await res.json()) as ProposeDropDocResponse
 }
 
+export async function executeApprovedInboxDropDoc(proposalId: string): Promise<{
+  proposal_id: string
+  outcome: 'committed'
+  receipt: {
+    provider: 'gdrive'
+    gdrive_file_id: string
+    folder_path: string
+    file_name: string
+    format: DropDocExportFormat
+    sha256: string
+    size_bytes: number
+    web_view_link?: string
+    at: string
+  }
+}> {
+  const res = await namboxFetch(`/api/v1/inbox-drop/exports/${encodeURIComponent(proposalId)}/execute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+  notifyUnauthorizedIf401(res.status)
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, 'Could not execute approved document export'))
+  }
+  return (await res.json()) as {
+    proposal_id: string
+    outcome: 'committed'
+    receipt: {
+      provider: 'gdrive'
+      gdrive_file_id: string
+      folder_path: string
+      file_name: string
+      format: DropDocExportFormat
+      sha256: string
+      size_bytes: number
+      web_view_link?: string
+      at: string
+    }
+  }
+}
+
 export async function runSemanticSearch(input: {
   query: string
   workspace?: string

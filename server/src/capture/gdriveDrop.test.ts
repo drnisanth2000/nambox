@@ -282,8 +282,96 @@ describe('Google Drive Inbox-Drop (W2-D7)', () => {
       body: JSON.stringify({ format: 'google_doc' }),
     });
     expect(propRes.status).toBe(201);
-    const propJson = (await propRes.json()) as { proposal: { action_type: string; state: string } };
+    const propJson = (await propRes.json()) as { proposal: { id: string; action_type: string; state: string } };
     expect(propJson.proposal.action_type).toBe('doc.export_gdrive');
     expect(propJson.proposal.state).toBe('pending');
+
+    // Execute before approval -> 409
+    const preExec = await app.request(`/api/v1/inbox-drop/exports/${propJson.proposal.id}/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: '{}',
+    });
+    expect(preExec.status).toBe(409);
+
+    // Approve then execute -> 200 with real gdrive receipt, double-execute -> 409
+    store.approveProposal(propJson.proposal.id);
+    const execRes = await app.request(`/api/v1/inbox-drop/exports/${propJson.proposal.id}/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: '{}',
+    });
+    expect(execRes.status).toBe(200);
+    expect(gdrive.uploadCalls).toBe(1);
+
+    const doubleExec = await app.request(`/api/v1/inbox-drop/exports/${propJson.proposal.id}/execute`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: '{}',
+    });
+    expect(doubleExec.status).toBe(409);
+    expect(gdrive.uploadCalls).toBe(1);
+  });
+
+  it('aborts syncNow on Drive 401, skips 413 oversized downloads without creating stub records, and rejects concurrent syncs with 409', async () => {
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'oversized-pdf-1',
+      name: 'huge_scan.pdf',
+      mimeType: 'application/pdf',
+      bytes: Buffer.from('%PDF-1.4\n', 'utf8'),
+    });
+
+    const { GDriveApiError } = await import('../filing/index.js');
+    // Simulate streaming 413 during downloadFileBytes (when metadata size wasn't known upfront)
+    const origDownload = gdrive.downloadFileBytes.bind(gdrive);
+    gdrive.downloadFileBytes = async () => {
+      throw new GDriveApiError('Google Drive file exceeds safety cap.', 413);
+    };
+
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+      serverPdfUnlocker: { unlockInMemory: async () => ({ pagesText: ['never'] }) },
+      allowServerPdfUnlock: async () => true,
+    });
+
+    const res413 = await service.syncNow();
+    expect(res413.skipped_oversized).toBe(1);
+    expect(res413.imported).toBe(0);
+    expect(res413.failed).toBe(0);
+    expect(store.records.size).toBe(0);
+
+    // 401 during download aborts sync immediately (mapped to 412 by HTTP route)
+    gdrive.downloadFileBytes = async () => {
+      throw new GDriveApiError('Token expired', 401);
+    };
+    const app = createApp({ inboxDrop: { service } });
+    const res401 = await app.request('/api/v1/inbox-drop/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: '{}',
+    });
+    expect(res401.status).toBe(412);
+
+    // Single-flight lock rejects concurrent syncNow with 409
+    let releaseList!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseList = resolve;
+    });
+    gdrive.downloadFileBytes = origDownload;
+    const origList = gdrive.listFolderFiles.bind(gdrive);
+    gdrive.listFolderFiles = async (folderId, opts) => {
+      await gate;
+      return origList(folderId, opts);
+    };
+
+    const firstSync = service.syncNow();
+    await expect(service.syncNow()).rejects.toThrow(/already running/i);
+    releaseList();
+    await firstSync;
   });
 });

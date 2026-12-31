@@ -846,7 +846,9 @@ export class ServerApi implements NamBoxApi {
                   ? 'approved; the Mac helper carries it out'
                   : a.action_type === 'zoho.file_deal'
                     ? 'approved; ready for Zoho filing'
-                    : 'approved; the mail runner carries it out' });
+                    : a.action_type === 'doc.export_gdrive'
+                      ? 'approved; ready for Google Drive document export'
+                      : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -992,9 +994,9 @@ export class ServerApi implements NamBoxApi {
           return;
         }
       }
-    } else if (a.action_type === 'zoho.file_deal') {
-      // V2-27: Zoho filing is carried out explicitly after approval via /api/v1/zoho/deals/:id/advance;
-      // leave outcome = null here instead of fabricating a synthetic 'committed' receipt.
+    } else if (a.action_type === 'zoho.file_deal' || a.action_type === 'doc.export_gdrive') {
+      // V2-27 / W2-D7: External filing/export is carried out explicitly after approval via its
+      // dedicated execution endpoint; leave outcome = null here instead of fabricating a synthetic receipt.
       return;
     } else {
       const failed = a.params.fail === true;
@@ -1032,6 +1034,36 @@ export class ServerApi implements NamBoxApi {
         reason: null,
       });
       await this._runWaiting(tx, a.id);
+    });
+  }
+
+  /**
+   * W2-D7: Settles an approved `doc.export_gdrive` action proposal once the document upload
+   * to Google Drive succeeds, recording its real provider receipt, audit event (`doc.export_gdrive`),
+   * and running any dependent waiting actions. Returns false if already settled.
+   */
+  async settleDocExportAction(proposalId: string, receipt: Record<string, unknown>): Promise<boolean> {
+    return this.tx(async (tx) => {
+      await this._lockAuditHead(tx);
+      const a = await this._actionOf(tx, proposalId);
+      if (a.action_type !== 'doc.export_gdrive' || a.state !== 'approved' || a.outcome !== null) {
+        return false;
+      }
+      const jsonReceipt = receipt as { [key: string]: Json };
+      const updated = await tx`
+        UPDATE action_proposals
+           SET outcome = 'committed', receipt = ${JSON.stringify(jsonReceipt)}::text::jsonb
+         WHERE id = ${a.id} AND outcome IS NULL`;
+      if (updated.count === 0) return false;
+      await this._audit(tx, {
+        ...this._about(a),
+        outcome: 'committed',
+        contentHash: a.action_hash,
+        receipt: jsonReceipt,
+        reason: null,
+      });
+      await this._runWaiting(tx, a.id);
+      return true;
     });
   }
 

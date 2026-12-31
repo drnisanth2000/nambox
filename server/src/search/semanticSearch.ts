@@ -26,6 +26,7 @@ export interface SearchableDocument {
   has_encrypted_fields: boolean;
   has_encrypted_body: boolean;
   is_held: boolean;
+  is_patient_classified?: boolean;
   trashed: boolean;
 }
 
@@ -87,7 +88,10 @@ export function isSearchEligible(doc: SearchableDocument): boolean {
   if (doc.trashed) return false;
   if (doc.has_encrypted_fields || doc.has_encrypted_body) return false;
   if (doc.is_held) return false;
+  if (doc.is_patient_classified) return false;
   if (isInternalRecordKind(doc.kind)) return false;
+  const kindLower = doc.kind.trim().toLowerCase();
+  if (kindLower === 'patient' || kindLower === 'vault' || kindLower === 'phi') return false;
   const sens = doc.sensitivity.trim().toLowerCase();
   if (sens === 'phi' || sens === 'vault') return false;
   return true;
@@ -410,16 +414,28 @@ export function createPgSemanticSearchSource(sql: Sql, tenantId: string): Semant
              AND v.trashed = false
              AND v.erased_at IS NULL
              AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
+             AND lower(coalesce(r.kind, '')) NOT IN ('patient', 'vault', 'phi')
+             AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
              AND v.sensitivity NOT IN ('phi', 'vault')
              AND v.fields_enc IS NULL
              AND v.body_enc IS NULL
-             AND NOT (jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '')
+             AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
+             AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
              AND lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault')
+             AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
+             AND lower(btrim(coalesce(v.fields->>'is_phi', 'false'))) <> 'true'
+             AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
+             AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
+             AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
+             AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
              ${workspace
                ? tx`AND (${workspace} = ANY(v.workspaces) OR v.fields->'workspaces' @> to_jsonb(ARRAY[${workspace}]::text[]))`
                : tx``}
            ORDER BY coalesce(v.occurred_at, r.created_at) DESC
            LIMIT ${cap}`;
+
+        const flagIsTrue = (val: unknown): boolean =>
+          val === true || (typeof val === 'string' && val.trim().toLowerCase() === 'true');
 
         return rows.map((row) => {
           const fields = row.fields ?? {};
@@ -444,6 +460,16 @@ export function createPgSemanticSearchSource(sql: Sql, tenantId: string): Semant
             typeof fields.ocr_text === 'string' ? fields.ocr_text : '',
             typeof fields.sender_name === 'string' ? fields.sender_name : '',
           ].filter(Boolean);
+          const isHeld =
+            fields.held === true
+            || (typeof fields.held === 'string' && fields.held.trim().length > 0);
+          const isPatientClassified =
+            flagIsTrue(fields.patient_classified)
+            || flagIsTrue(fields.is_phi)
+            || flagIsTrue(fields.telemetry_excluded)
+            || flagIsTrue(fields.classified)
+            || flagIsTrue(fields.patient_mode)
+            || flagIsTrue(fields.is_patient);
           return {
             record_id: row.id,
             kind: row.kind,
@@ -455,7 +481,8 @@ export function createPgSemanticSearchSource(sql: Sql, tenantId: string): Semant
             sensitivity: row.sensitivity,
             has_encrypted_fields: false,
             has_encrypted_body: false,
-            is_held: false,
+            is_held: isHeld,
+            is_patient_classified: isPatientClassified,
             trashed: false,
           };
         });

@@ -267,9 +267,19 @@ export interface GDriveListedFile {
   md5Checksum?: string;
 }
 
+export interface GDriveDocumentUploadInput {
+  folderPath: string;
+  fileName: string;
+  mimeType: string;
+  bytes: Buffer;
+  /** Optional Google Drive target MIME type (e.g. `application/vnd.google-apps.document` for Google Docs conversion). */
+  targetMimeType?: string;
+}
+
 export interface GDriveClient {
   ensureFolderPath(folderPath: string): Promise<{ folderId: string; folderPath: string }>;
   uploadPdf(input: GDriveUploadInput): Promise<GDriveUploadResult>;
+  uploadDocument?(input: GDriveDocumentUploadInput): Promise<GDriveUploadResult>;
   downloadPdf<T>(fileId: string, consume: (bytes: Buffer) => Promise<T>): Promise<T>;
   listFolderFiles?(folderId: string, opts?: { pageSize?: number }): Promise<GDriveListedFile[]>;
   downloadFileBytes?<T>(
@@ -514,6 +524,66 @@ export class HttpGDriveClient implements GDriveClient {
       };
     } finally {
       // Wipe all assembled multipart buffers immediately (V2-25).
+      wipeBuffer(preambleBuf);
+      wipeBuffer(epilogueBuf);
+      wipeBuffer(multipartBuf);
+      preambleBuf = null;
+      epilogueBuf = null;
+      multipartBuf = null;
+    }
+  }
+
+  /**
+   * Uploads a document (Markdown / DOCX / Google Doc conversion) into a folder under `rootFolderName`
+   * using the existing `drive.file` scope. Always wipes multipart buffers in `finally` (V2-25).
+   */
+  async uploadDocument(input: GDriveDocumentUploadInput): Promise<GDriveUploadResult> {
+    const safeName = validateFileName(input.fileName);
+    const { folderId, folderPath } = await this.ensureFolderPath(input.folderPath);
+    const localSha256 = hashPdfBytes(input.bytes);
+    const boundary = `nambox_${randomBytes(16).toString('hex')}`;
+    let preambleBuf: Buffer | null = null;
+    let epilogueBuf: Buffer | null = null;
+    let multipartBuf: Buffer | null = null;
+    try {
+      const metadata = JSON.stringify({
+        name: safeName,
+        parents: [folderId],
+        mimeType: input.targetMimeType ?? input.mimeType,
+      });
+      preambleBuf = Buffer.from(
+        `--${boundary}\r\n`
+        + 'Content-Type: application/json; charset=UTF-8\r\n\r\n'
+        + `${metadata}\r\n`
+        + `--${boundary}\r\n`
+        + `Content-Type: ${input.mimeType}\r\n\r\n`,
+        'utf8',
+      );
+      epilogueBuf = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+      multipartBuf = Buffer.concat([preambleBuf, input.bytes, epilogueBuf]);
+
+      const uploadUrl = `${GDRIVE_UPLOAD_ENDPOINT}?uploadType=multipart&fields=id,name,size,webViewLink`;
+      const res = await this.request(uploadUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+          'Content-Length': String(multipartBuf.byteLength),
+        },
+        body: new Uint8Array(multipartBuf.buffer, multipartBuf.byteOffset, multipartBuf.byteLength),
+      });
+      const body = (await res.json()) as { id?: string; name?: string; webViewLink?: string };
+      if (typeof body.id !== 'string' || !body.id) {
+        throw new GDriveApiError('Google Drive document upload did not return a file ID.', 502);
+      }
+      return {
+        fileId: body.id,
+        name: typeof body.name === 'string' ? body.name : safeName,
+        folderPath,
+        sha256: localSha256,
+        sizeBytes: input.bytes.byteLength,
+        ...(typeof body.webViewLink === 'string' ? { webViewLink: body.webViewLink } : {}),
+      };
+    } finally {
       wipeBuffer(preambleBuf);
       wipeBuffer(epilogueBuf);
       wipeBuffer(multipartBuf);
@@ -785,6 +855,40 @@ export class FakeGDriveClient implements GDriveClient {
       sha256: localSha256,
       sizeBytes: input.bytes.byteLength,
       mimeType: 'application/pdf',
+    };
+    this.files.set(fileId, stored);
+    return {
+      fileId: stored.fileId,
+      name: stored.name,
+      folderPath: stored.folderPath,
+      sha256: stored.sha256,
+      sizeBytes: stored.sizeBytes,
+    };
+  }
+
+  async uploadDocument(input: GDriveDocumentUploadInput): Promise<GDriveUploadResult> {
+    this.uploadCalls += 1;
+    if (this.simulateUnauthorized) {
+      this.clearCache();
+      throw new GDriveApiError('Google Drive authorization expired or was revoked.', 401);
+    }
+    if (this.failNextUpload) {
+      const err = this.failNextUpload;
+      this.failNextUpload = null;
+      throw err;
+    }
+    const safeName = validateFileName(input.fileName);
+    const { folderPath } = await this.ensureFolderPath(input.folderPath);
+    const localSha256 = hashPdfBytes(input.bytes);
+    const fileId = `gdrive-doc-${this.nextId++}`;
+    const stored: FakeGDriveFile = {
+      fileId,
+      name: safeName,
+      folderPath,
+      sha256: localSha256,
+      sizeBytes: input.bytes.byteLength,
+      mimeType: input.targetMimeType ?? input.mimeType,
+      rawBytes: Buffer.from(input.bytes),
     };
     this.files.set(fileId, stored);
     return {

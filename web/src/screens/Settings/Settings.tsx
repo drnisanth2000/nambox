@@ -613,6 +613,35 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
               ))}
             </div>
           </section>
+
+          <section className={css.card} aria-labelledby="settings-accounting-pack" data-testid="settings-accounting-pack-card">
+            <h2 id="settings-accounting-pack" className={css.cardTitle}>
+              Accounting &amp; Finance pack
+            </h2>
+            <p className={css.cardLead}>
+              Show the dedicated Finance tab in the left sidebar for invoices, bank statements, reconciliation, and learned Imprint layouts.
+            </p>
+            <div className={css.segmented} role="group" aria-label="Accounting pack visibility">
+              <button
+                type="button"
+                className={css.segment}
+                aria-pressed={activePrefs.accountingPackEnabled !== false}
+                data-testid="accounting-pack-on"
+                onClick={() => updatePreferences((p) => ({ ...p, accountingPackEnabled: true }))}
+              >
+                Enabled
+              </button>
+              <button
+                type="button"
+                className={css.segment}
+                aria-pressed={activePrefs.accountingPackEnabled === false}
+                data-testid="accounting-pack-off"
+                onClick={() => updatePreferences((p) => ({ ...p, accountingPackEnabled: false }))}
+              >
+                Hidden
+              </button>
+            </div>
+          </section>
         </div>
       </div>
     </div>

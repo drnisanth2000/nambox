@@ -73,6 +73,7 @@ describe('UI preferences', () => {
           Personal: 'teal',
         },
       },
+      accountingPackEnabled: false,
     }
     savePreferences(storage, p)
     expect(loadPreferences(storage)).toEqual(p)

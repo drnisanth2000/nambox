@@ -14,8 +14,11 @@ import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { listSnoozedMail, Wave3ApiError } from '../api/wave3'
+import { FinanceApiError, listZohoDeals } from '../api/finance'
 import { listCalendarEvents, Wave4ApiError } from '../api/wave4'
 import { Calendar } from '../screens/Calendar/Calendar'
+import { Finance } from '../screens/Finance/Finance'
+import type { FinanceTabKey } from '../screens/Finance/types'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { MyBox } from '../screens/MyBox/MyBox'
@@ -463,6 +466,7 @@ function Screen({
   useHttpViews,
   onSnoozedMutated,
   onCalendarMutated,
+  onFinanceMutated,
   authFetchImpl,
 }: {
   route: string
@@ -477,6 +481,7 @@ function Screen({
   useHttpViews: boolean
   onSnoozedMutated?: () => void
   onCalendarMutated?: () => void
+  onFinanceMutated?: () => void
   authFetchImpl?: typeof fetch
 }) {
   const workspaceTag = matchWorkspaceRoute(route, search)
@@ -521,6 +526,25 @@ function Screen({
           {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         />
       )
+    case '/finance': {
+      const params = new URLSearchParams(search)
+      const rawTab = params.get('tab')
+      const initialTab: FinanceTabKey =
+        rawTab === 'statements' || rawTab === 'reconciliation' || rawTab === 'imprint'
+          ? rawTab
+          : 'invoices'
+      return (
+        <Finance
+          initialTab={initialTab}
+          initialRecordId={params.get('record')}
+          initialAction={params.get('action')}
+          useHttpViews={useHttpViews}
+          refreshTick={refreshTick}
+          {...(onFinanceMutated ? { onMutated: onFinanceMutated } : {})}
+          {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        />
+      )
+    }
     case '/snippets': {
       const params = new URLSearchParams(search)
       const initialWs = params.get('workspace')
@@ -785,6 +809,7 @@ function AuthenticatedShell({
 
   const [snoozedRefreshTick, setSnoozedRefreshTick] = useState(0)
   const [calendarRefreshTick, setCalendarRefreshTick] = useState(0)
+  const [financeRefreshTick, setFinanceRefreshTick] = useState(0)
 
   const handleSnoozedMutated = useCallback(() => {
     cache.invalidate('shell:snoozed-count')
@@ -798,9 +823,15 @@ function AuthenticatedShell({
     setCalendarRefreshTick((n) => n + 1)
   }, [cache])
 
+  const handleFinanceMutated = useCallback(() => {
+    cache.invalidate('shell:finance-count')
+    cache.invalidate('shell:bootstrap')
+    setFinanceRefreshTick((n) => n + 1)
+  }, [cache])
+
   const bootstrapState = useApiData(
     () => v2Api.getBootstrap(),
-    [v2Api, writes, syncRefreshTick, snoozedRefreshTick, calendarRefreshTick],
+    [v2Api, writes, syncRefreshTick, snoozedRefreshTick, calendarRefreshTick, financeRefreshTick],
     { cacheKey: 'shell:bootstrap' },
   )
 
@@ -877,6 +908,29 @@ function AuthenticatedShell({
     { cacheKey: 'shell:calendar-count' },
   )
 
+  const financeCountState = useApiData(
+    async () => {
+      if (preferences.accountingPackEnabled === false) {
+        return { pendingCount: 0 }
+      }
+      try {
+        const res = await listZohoDeals(
+          { limit: 100 },
+          { ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}), silent401: true },
+        )
+        const pendingDeals = res.deals.filter((d) => d.zoho_filing_state !== 'approved_filed').length
+        return { pendingCount: pendingDeals }
+      } catch (err) {
+        if (err instanceof FinanceApiError && err.isUnavailable) {
+          return { pendingCount: 0 }
+        }
+        throw err
+      }
+    },
+    [writes, syncRefreshTick, financeRefreshTick, authFetchImpl, preferences.accountingPackEnabled],
+    { cacheKey: 'shell:finance-count' },
+  )
+
   // Schedule a bounded refresh timer for the next upcoming calendar event's start_at so the badge updates when it starts.
   const earliestUpcomingEventMs = calendarCountState.data?.earliestUpcomingMs ?? null
   useEffect(() => {
@@ -901,7 +955,20 @@ function AuthenticatedShell({
     const calendarCount = typeof rawCalendar === 'number' && rawCalendar > 0
       ? rawCalendar
       : undefined
-    if (!c && snoozedCount === undefined && calendarCount === undefined) return undefined
+    const items = bootstrapState.data?.initial_records?.items ?? []
+    const unpostedRecords = items.filter((item) => {
+      if (item.trashed) return false
+      const f = item.fields
+      if (!f || typeof f !== 'object') return false
+      const status = f.finance_status
+      if (status === 'filed' || status === 'reconciled') return false
+      return Boolean(f.parsed_invoice || f.parsed_statement)
+    }).length
+    const rawFinanceDeals = financeCountState.data?.pendingCount ?? 0
+    const financePending = rawFinanceDeals + unpostedRecords
+    const financeCount = financePending > 0 ? financePending : undefined
+
+    if (!c && snoozedCount === undefined && calendarCount === undefined && financeCount === undefined) return undefined
     const inbox = typeof c?.inbox === 'number' ? c.inbox : undefined
     const pendingActions = typeof c?.pending_actions === 'number' ? c.pending_actions : 0
     const pendingProposals = typeof c?.pending_proposals === 'number' ? c.pending_proposals : 0
@@ -909,7 +976,6 @@ function AuthenticatedShell({
       typeof c?.pending_actions === 'number' || typeof c?.pending_proposals === 'number'
         ? pendingActions + pendingProposals
         : undefined
-    const items = bootstrapState.data?.initial_records?.items ?? []
     const myboxOpen = items.filter((item) => {
       if (item.trashed) return false
       const f = item.fields
@@ -932,8 +998,9 @@ function AuthenticatedShell({
       ...(mybox !== undefined ? { mybox } : {}),
       ...(snoozedCount !== undefined ? { snoozed: snoozedCount } : {}),
       ...(calendarCount !== undefined ? { calendar: calendarCount } : {}),
+      ...(financeCount !== undefined ? { finance: financeCount } : {}),
     }
-  }, [bootstrapState.data, snoozedCountState.data, calendarCountState.data])
+  }, [bootstrapState.data, snoozedCountState.data, calendarCountState.data, financeCountState.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -1011,12 +1078,18 @@ function AuthenticatedShell({
       cache.invalidate('shell:bootstrap')
       setCalendarRefreshTick((n) => n + 1)
     }
+    const onFinanceUpdated = () => {
+      cache.invalidate('shell:finance-count')
+      cache.invalidate('shell:bootstrap')
+      setFinanceRefreshTick((n) => n + 1)
+    }
     window.addEventListener('nambox:unauthorized', clearShellState)
     window.addEventListener('nambox:logout', clearShellState)
     window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
     window.addEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
     window.addEventListener('nambox:snoozed-updated', onSnoozedUpdated)
     window.addEventListener('nambox:calendar-updated', onCalendarUpdated)
+    window.addEventListener('nambox:finance-updated', onFinanceUpdated)
     return () => {
       window.removeEventListener('nambox:unauthorized', clearShellState)
       window.removeEventListener('nambox:logout', clearShellState)
@@ -1024,6 +1097,7 @@ function AuthenticatedShell({
       window.removeEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
       window.removeEventListener('nambox:snoozed-updated', onSnoozedUpdated)
       window.removeEventListener('nambox:calendar-updated', onCalendarUpdated)
+      window.removeEventListener('nambox:finance-updated', onFinanceUpdated)
     }
   }, [cache])
 
@@ -1343,6 +1417,7 @@ function AuthenticatedShell({
               useHttpViews={requireAuth}
               onSnoozedMutated={handleSnoozedMutated}
               onCalendarMutated={handleCalendarMutated}
+              onFinanceMutated={handleFinanceMutated}
               {...(authFetchImpl ? { authFetchImpl } : {})}
             />
           )}

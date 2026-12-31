@@ -31,6 +31,7 @@ const SCREEN_ITEMS: ReadonlyArray<{ label: string; to: string; icon: IconName; k
   { label: 'Inbox', to: '/inbox', icon: 'inbox', keywords: 'mail messages email cleanup triage' },
   { label: 'Outbox', to: '/outbox', icon: 'out', keywords: 'drafts sent pending approvals rules history ledger' },
   { label: 'MyBox', to: '/mybox', icon: 'box', keywords: 'lifemap today library saved notes money upi' },
+  { label: 'Finance', to: '/finance', icon: 'finance', keywords: 'invoices bills bank statements reconciliation ca export imprint zoho accounting' },
   { label: 'Settings', to: '/settings', icon: 'gear', keywords: 'preferences theme kill switch' },
   { label: 'Devices', to: '/devices', icon: 'device', keywords: 'mac helper pairing passkey' },
   { label: 'Study', to: '/study', icon: 'shield', keywords: 'blind comparison evaluation' },

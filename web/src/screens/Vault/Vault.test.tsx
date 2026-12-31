@@ -12,6 +12,23 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+async function unlockEmptyVaultWithConfirmation(passphrase: string) {
+  fireEvent.change(screen.getByTestId('vault-passphrase-input'), {
+    target: { value: passphrase },
+  })
+  fireEvent.click(screen.getByTestId('vault-unlock-btn'))
+  await waitFor(() => {
+    expect(screen.getByTestId('vault-confirm-passphrase-input')).toBeTruthy()
+  })
+  fireEvent.change(screen.getByTestId('vault-confirm-passphrase-input'), {
+    target: { value: passphrase },
+  })
+  fireEvent.click(screen.getByTestId('vault-unlock-btn'))
+  await waitFor(() => {
+    expect(screen.getByTestId('vault-unlocked-banner')).toBeTruthy()
+  })
+}
+
 function makeMockVaultServer() {
   const store = new Map<string, VaultItemRecord>()
   const capturedBodies: string[] = []
@@ -142,10 +159,10 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
     expect(decrypted.secret).toBe('test-vault-value-one')
     expect(decrypted.username).toBe('synth-user')
 
-    // Finding #3: tampered category fails AES-GCM AAD verification
+    // Tampered category fails AES-GCM AAD verification
     await expect(session.decrypt({ ...env, category: 'recovery' })).rejects.toThrow(VaultDecryptError)
 
-    // Finding #3: out-of-bounds iterations fail immediately before PBKDF2
+    // Out-of-bounds iterations fail immediately before PBKDF2
     await expect(session.decrypt({ ...env, iterations: 50_000_000 })).rejects.toThrow(VaultDecryptError)
     await expect(session.decrypt({ ...env, iterations: 10 })).rejects.toThrow(VaultDecryptError)
 
@@ -158,7 +175,7 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
     await expect(session.decrypt(env)).rejects.toThrow(VaultDecryptError)
   })
 
-  it('unlocks, encrypts client-side (zero plaintext over wire), copies with 30s auto-clear, and wipes on lock & security events', async () => {
+  it('requires first-time passphrase confirmation on empty vault, encrypts client-side (zero plaintext over wire), copies with 30s auto-clear, and wipes on lock & security events', async () => {
     const server = makeMockVaultServer()
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {
@@ -170,12 +187,26 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
 
     expect(screen.getByTestId('vault-lock-screen')).toBeTruthy()
 
-    // Unlock
+    // First-time empty vault: mismatch must fail closed without unlocking
     fireEvent.change(screen.getByTestId('vault-passphrase-input'), {
       target: { value: 'owner-vault-pass-2026' },
     })
     fireEvent.click(screen.getByTestId('vault-unlock-btn'))
+    await waitFor(() => {
+      expect(screen.getByTestId('vault-confirm-passphrase-input')).toBeTruthy()
+    })
+    fireEvent.change(screen.getByTestId('vault-confirm-passphrase-input'), {
+      target: { value: 'mismatched-pass-9999' },
+    })
+    fireEvent.click(screen.getByTestId('vault-unlock-btn'))
+    expect(screen.getByTestId('vault-error').textContent).toContain('do not match')
+    expect(screen.queryByTestId('vault-unlocked-banner')).toBeNull()
 
+    // Matching confirmation unlocks empty vault
+    fireEvent.change(screen.getByTestId('vault-confirm-passphrase-input'), {
+      target: { value: 'owner-vault-pass-2026' },
+    })
+    fireEvent.click(screen.getByTestId('vault-unlock-btn'))
     await waitFor(() => {
       expect(screen.getByTestId('vault-unlocked-banner')).toBeTruthy()
     })
@@ -223,7 +254,7 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
       expect(writeText).toHaveBeenLastCalledWith('')
     })
 
-    // Unlock again and verify nambox:device-revoked also wipes immediately
+    // Unlock non-empty vault directly (no confirmation prompt when items exist) and verify nambox:device-revoked wipes
     fireEvent.change(screen.getByTestId('vault-passphrase-input'), {
       target: { value: 'owner-vault-pass-2026' },
     })
@@ -241,7 +272,7 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
     })
   })
 
-  it('Finding #4: stays locked and discards in-flight listVaultItems when CF_REAUTH_EVENT fires mid-unlock', async () => {
+  it('stays locked and discards in-flight listVaultItems when CF_REAUTH_EVENT fires mid-unlock', async () => {
     const seedSession = createVaultKeySession('owner-vault-pass-2026')
     const env = await seedSession.encrypt(
       { title: 'In-Flight Protected Entry', secret: 'test-vault-value-one' },
@@ -263,7 +294,6 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
     })
     fireEvent.click(screen.getByTestId('vault-unlock-btn'))
 
-    // Wait until fetch is in flight, then fire CF_REAUTH_EVENT before it resolves
     await waitFor(() => {
       expect(resolveFetch).toBeTypeOf('function')
     })
@@ -272,7 +302,8 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
       window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
     })
 
-    act(() => {
+    // Resolve the in-flight fetch AND flush microtasks/timers before asserting locked state
+    await act(async () => {
       resolveFetch(
         new Response(
           JSON.stringify({
@@ -292,17 +323,15 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         ),
       )
+      await new Promise((r) => setTimeout(r, 25))
     })
 
-    // Vault must remain locked and never display the decrypted item
-    await waitFor(() => {
-      expect(screen.getByTestId('vault-lock-screen')).toBeTruthy()
-      expect(screen.queryByTestId('vault-unlocked-banner')).toBeNull()
-      expect(screen.queryByText('In-Flight Protected Entry')).toBeNull()
-    })
+    expect(screen.getByTestId('vault-lock-screen')).toBeTruthy()
+    expect(screen.queryByTestId('vault-unlocked-banner')).toBeNull()
+    expect(screen.queryByText('In-Flight Protected Entry')).toBeNull()
   })
 
-  it('Finding #6: paginates across multiple pages via listAllVaultItems without truncating', async () => {
+  it('paginates across multiple pages via listAllVaultItems without truncating', async () => {
     const seedSession = createVaultKeySession('owner-vault-pass-2026')
     const envPage1 = await seedSession.encrypt(
       { title: 'Page One Vault Item', secret: 'test-vault-value-one' },
@@ -371,7 +400,7 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
     })
   })
 
-  it('Finding #7: reuses the exact same Idempotency-Key when retrying a failed create', async () => {
+  it('reuses the exact same Idempotency-Key when retrying a failed create', async () => {
     const seenKeys: string[] = []
     let postAttempt = 0
 
@@ -417,11 +446,7 @@ describe('V2-28b Web: Zero-Knowledge Encrypted Vault', () => {
 
     render(<Vault fetchImpl={fetchImpl} pbkdf2Iterations={100_000} />)
 
-    fireEvent.change(screen.getByTestId('vault-passphrase-input'), {
-      target: { value: 'owner-vault-pass-2026' },
-    })
-    fireEvent.click(screen.getByTestId('vault-unlock-btn'))
-    await waitFor(() => expect(screen.getByTestId('vault-unlocked-banner')).toBeTruthy())
+    await unlockEmptyVaultWithConfirmation('owner-vault-pass-2026')
 
     fireEvent.click(screen.getByTestId('vault-add-btn'))
     fireEvent.change(screen.getByTestId('vault-item-title'), { target: { value: 'Retryable Vault Entry' } })

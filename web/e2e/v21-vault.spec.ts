@@ -69,8 +69,11 @@ test.describe('V2-28b Zero-Knowledge Encrypted Vault (`/vault`)', () => {
     await expect(page.getByTestId('vault-screen')).toBeVisible({ timeout: 15_000 })
     await expect(page.getByTestId('vault-lock-screen')).toBeVisible()
 
-    // Unlock vault in browser
+    // Unlock empty vault in browser (with first-time passphrase confirmation)
     await page.getByTestId('vault-passphrase-input').fill('e2e-vault-passphrase-2026')
+    await page.getByTestId('vault-unlock-btn').click()
+    await expect(page.getByTestId('vault-confirm-passphrase-input')).toBeVisible()
+    await page.getByTestId('vault-confirm-passphrase-input').fill('e2e-vault-passphrase-2026')
     await page.getByTestId('vault-unlock-btn').click()
     await expect(page.getByTestId('vault-unlocked-banner')).toBeVisible()
 

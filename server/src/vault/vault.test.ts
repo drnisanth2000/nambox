@@ -51,9 +51,16 @@ function encryptClientVaultPayload(
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const iterations = 100_000;
+  const saltB64 = salt.toString('base64');
+  const ivB64 = iv.toString('base64');
+  const aad = Buffer.from(
+    `nambox-vault:v1:AES-256-GCM:PBKDF2-SHA256:${iterations}:${saltB64}:${ivB64}:${category}`,
+    'utf8',
+  );
   const key = pbkdf2Sync(passphrase, salt, iterations, 32, 'sha256');
   try {
     const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(aad);
     const ct = Buffer.concat([
       cipher.update(Buffer.from(JSON.stringify(plaintextObj), 'utf8')),
       cipher.final(),
@@ -64,8 +71,8 @@ function encryptClientVaultPayload(
       alg: 'AES-256-GCM',
       kdf: 'PBKDF2-SHA256',
       iterations,
-      salt_b64: salt.toString('base64'),
-      iv_b64: iv.toString('base64'),
+      salt_b64: saltB64,
+      iv_b64: ivB64,
       ciphertext_b64: Buffer.concat([ct, tag]).toString('base64'),
       category,
     };
@@ -205,6 +212,28 @@ describe('V2-28b Server: Zero-Knowledge Encrypted Vault & .nbvault (unit + Postg
           'valid-passphrase-1234',
         ),
       ).rejects.toThrow(NbVaultValidationError);
+    });
+
+    it('handles multi-megabyte (~3 MiB) .nbvault seal/unseal round-trips without regex stack overflow', async () => {
+      // 7 envelopes x 400 KiB ciphertext ~= 2.8 MiB raw -> ~3.8 MiB base64 JSON payload -> ~5 MiB outer base64
+      const saltB64 = randomBytes(16).toString('base64');
+      const ivB64 = randomBytes(12).toString('base64');
+      const chunkBytes = randomBytes(400 * 1024);
+      const largeEnvelopes: VaultEnvelopeInput[] = Array.from({ length: 7 }, () => ({
+        v: 1,
+        alg: 'AES-256-GCM',
+        kdf: 'PBKDF2-SHA256',
+        iterations: 100_000,
+        salt_b64: saltB64,
+        iv_b64: ivB64,
+        ciphertext_b64: chunkBytes.toString('base64'),
+        category: 'document',
+      }));
+      const bundle = await sealNbVaultBundle(largeEnvelopes, 'large-bundle-passphrase-2026');
+      expect(Buffer.byteLength(JSON.stringify(bundle), 'utf8')).toBeGreaterThan(3 * 1024 * 1024);
+      const unsealed = await unsealNbVaultBundle(bundle, 'large-bundle-passphrase-2026');
+      expect(unsealed.items).toHaveLength(7);
+      expect(unsealed.items[0]!.ciphertext_bytes.length).toBe(400 * 1024);
     });
 
     it('registers vault_item in DEFAULT_BOOTSTRAP_REGISTRY, INTERNAL_RECORD_KINDS, and ensureRegistryFacets()', async () => {

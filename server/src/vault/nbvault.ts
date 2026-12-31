@@ -32,7 +32,7 @@ export const MIN_SCRYPT_P = 1;
 export const MAX_SCRYPT_P = 2;
 export const SCRYPT_MAXMEM_BYTES = 64 * 1024 * 1024; // 64 MiB hard cap (128 * N * r <= 64 MiB)
 
-const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_CHARS_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 export class NbVaultValidationError extends Error {
   readonly status = 422 as const;
@@ -56,11 +56,11 @@ export const VaultCategorySchema = z.enum(['note', 'credential', 'recovery', 'do
 export type VaultCategory = z.infer<typeof VaultCategorySchema>;
 
 export function decodeStrictBase64(raw: string, label: string, minBytes: number, maxBytes: number): Buffer {
-  if (typeof raw !== 'string' || raw.length === 0 || !STRICT_BASE64_RE.test(raw)) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length % 4 !== 0 || !BASE64_CHARS_RE.test(raw)) {
     throw new NbVaultValidationError(`${label} must be valid base64`);
   }
   const buf = Buffer.from(raw, 'base64');
-  if (buf.length < minBytes || buf.length > maxBytes) {
+  if (buf.length < minBytes || buf.length > maxBytes || buf.toString('base64') !== raw) {
     throw new NbVaultValidationError(`${label} byte length must be between ${minBytes} and ${maxBytes}`);
   }
   return buf;
@@ -296,7 +296,7 @@ export async function sealNbVaultBundle(
     cipher.setAAD(aad);
     const encrypted = Buffer.concat([cipher.update(payloadBuf), cipher.final()]);
     const authTag = cipher.getAuthTag();
-    return {
+    const bundle: NbVaultBundle = {
       format: NBVAULT_FORMAT,
       version: NBVAULT_VERSION,
       kdf: NBVAULT_KDF,
@@ -307,6 +307,10 @@ export async function sealNbVaultBundle(
       auth_tag_b64: authTag.toString('base64'),
       ciphertext_b64: encrypted.toString('base64'),
     };
+    if (Buffer.byteLength(JSON.stringify(bundle), 'utf8') > MAX_NBVAULT_BUNDLE_BYTES) {
+      throw new NbVaultValidationError('Vault export exceeds maximum bundle size');
+    }
+    return bundle;
   } finally {
     key.fill(0);
     payloadBuf.fill(0);

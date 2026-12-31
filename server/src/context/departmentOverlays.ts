@@ -1052,6 +1052,7 @@ export class DepartmentContextService {
       action: string;
       reason: string;
       detail: Json;
+      settleStaleProposalId?: string;
       error: Error;
     };
 
@@ -1243,22 +1244,50 @@ export class DepartmentContextService {
       const expectedVerId = diff.base_version_id ? diff.base_version_id.toLowerCase() : null;
       if (expectedRecId === null) {
         if (existing !== null) {
-          throw new ContextDiffStateError(
-            409,
-            'stale_proposal',
-            'Target context overlay was created after this diff was proposed; please re-propose against the current version',
-          );
+          return {
+            ok: false,
+            refusal: {
+              action: 'context.diff_apply',
+              reason: 'stale_proposal',
+              detail: {
+                action_proposal_id: row.id,
+                target_kind: targetKind,
+                workspace_key: workspaceKey,
+                ...(departmentKey ? { department_key: departmentKey } : {}),
+              },
+              settleStaleProposalId: row.id,
+              error: new ContextDiffStateError(
+                409,
+                'stale_proposal',
+                'Target context overlay was created after this diff was proposed; please re-propose against the current version',
+              ),
+            },
+          };
         }
       } else if (
         existing === null
         || existing.record_id.toLowerCase() !== expectedRecId
         || existing.version_id.toLowerCase() !== (expectedVerId ?? '')
       ) {
-        throw new ContextDiffStateError(
-          409,
-          'stale_proposal',
-          'Target context overlay was modified or deleted after this diff was proposed; please re-propose against the current version',
-        );
+        return {
+          ok: false,
+          refusal: {
+            action: 'context.diff_apply',
+            reason: 'stale_proposal',
+            detail: {
+              action_proposal_id: row.id,
+              target_kind: targetKind,
+              workspace_key: workspaceKey,
+              ...(departmentKey ? { department_key: departmentKey } : {}),
+            },
+            settleStaleProposalId: row.id,
+            error: new ContextDiffStateError(
+              409,
+              'stale_proposal',
+              'Target context overlay was modified or deleted after this diff was proposed; please re-propose against the current version',
+            ),
+          },
+        };
       }
 
       // 10) Write new immutable record_version on target canonical record.
@@ -1428,13 +1457,27 @@ export class DepartmentContextService {
     });
 
     if (!outcome.ok) {
-      // Persist refusal audit event in its own committed transaction BEFORE throwing (Minor #5).
+      // Persist refusal/conflict audit event (and settle stale proposals) in its own committed transaction BEFORE throwing.
       await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        if (outcome.refusal.settleStaleProposalId) {
+          const staleReceipt = {
+            provider: 'nambox',
+            at: appliedAt,
+            response: 'stale_proposal',
+          };
+          await tx`
+            UPDATE action_proposals
+               SET outcome = 'failed',
+                   receipt = ${JSON.stringify(staleReceipt)}::text::jsonb
+             WHERE id = ${outcome.refusal.settleStaleProposalId}
+               AND state = 'approved'
+               AND outcome IS NULL`;
+        }
         await appendAuditEvent(tx, this.o.tenantId, {
           actorId: actor.id,
           actorKind: actor.kind,
           action: outcome.refusal.action,
-          outcome: 'refused',
+          outcome: outcome.refusal.settleStaleProposalId ? 'conflicted' : 'refused',
           reason: outcome.refusal.reason,
           detail: outcome.refusal.detail,
         });

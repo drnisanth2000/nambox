@@ -712,6 +712,9 @@ describe('context: Department Context Overlays & Proposal-Gated Update Context? 
     const afterStaleEdit = await deptService.getDepartmentOverlay('company', 'stale_edit_dept');
     expect(afterStaleEdit?.version_id).toBe(intervening.version_id);
     expect(afterStaleEdit?.summary).toBe('Owner intervening edit summary.');
+    // Stale approved proposal is settled as failed and removed from waiting list (Minor #3).
+    const waitingAfterStale = await deptService.listContextDiffProposals('waiting');
+    expect(waitingAfterStale.some((d) => d.proposal.id === staleEditProp.proposal.id)).toBe(false);
 
     // Finding #1b: intervening delete causes 409 stale_proposal without recreating target.
     const delOverlay = await deptService.saveDepartmentOverlay({
@@ -787,8 +790,9 @@ describe('context: Department Context Overlays & Proposal-Gated Update Context? 
         AND detail->>'action_proposal_id' = ${ksProp.proposal.id}`);
     expect(refusedAudits).toHaveLength(1);
 
-    // Finding #2: RollingContextService.buildForMail includes active department overlay for non-PHI mail
-    // and excludes it for Clinic/PHI mail.
+    // Finding #2 + re-review Major #1: RollingContextService.buildForMail includes active department overlay
+    // for explicit fields.department AND via production taxonomy fallback (nb_labels: ['Procurement']),
+    // while strictly excluding Clinic/PHI mail.
     await deptService.saveDepartmentOverlay({
       workspace_key: 'company',
       department_key: 'treasury',
@@ -834,6 +838,25 @@ describe('context: Department Context Overlays & Proposal-Gated Update Context? 
     expect(builtNormal.layersUsed).toContain('A');
     expect(builtNormal.contextBlock).toContain('[department:company/treasury]');
     expect(builtNormal.contextBlock).toContain('Dual sign-off for wire transfers');
+
+    // Production taxonomy fallback: no fields.department, only nb_labels: ['Procurement']
+    const labeledMail = {
+      ...normalMail,
+      id: '0190e000-0000-7000-8000-000000099904',
+      current: {
+        ...normalMail.current,
+        record_id: '0190e000-0000-7000-8000-000000099904',
+        fields: {
+          title: 'Vendor quote comparison',
+          workspaces: ['company'],
+          nb_labels: ['Procurement'],
+          sender: 'quotes@supplier.test',
+        },
+      },
+    };
+    const builtLabeled = await rolling.buildForMail({ mailRecord: labeledMail });
+    expect(builtLabeled.layersUsed).toContain('A');
+    expect(builtLabeled.contextBlock).toContain('[department:company/procurement]');
 
     const clinicPhiMail = {
       ...normalMail,

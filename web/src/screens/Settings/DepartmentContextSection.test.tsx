@@ -439,4 +439,146 @@ describe('DepartmentContextSection (V2-38)', () => {
     expect(seenApproveKeys).toHaveLength(2)
     expect(seenApproveKeys[0]).not.toBe(seenApproveKeys[1])
   })
+
+  it('reuses Decline Idempotency-Key across network errors, refreshes key on HTTP error, and refreshes diffs on 409 stale_proposal (re-review Minor #2, #3)', async () => {
+    const declineId = '0190e000-0000-7000-8000-00000000dec1'
+    const staleId = '0190e000-0000-7000-8000-0000000057a1'
+    const seenDeclineKeys: string[] = []
+    let declineCalls = 0
+    let staleSettled = false
+    let declinedDone = false
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+
+      if (url.startsWith('/api/v1/context/departments') && method === 'GET') {
+        return jsonResponse({ overlays: [] })
+      }
+      if (url.startsWith('/api/v1/context/diffs') && method === 'GET') {
+        const list = []
+        if (!declinedDone) {
+          list.push({
+            proposal: {
+              id: declineId,
+              action_type: 'context.update_diff',
+              params: {},
+              action_hash: 'e'.repeat(64),
+              state: 'pending',
+              origin: 'agent',
+              on_behalf_of: null,
+              rationale: 'Decline retry diff',
+              expires_at: '2026-12-31T23:59:00Z',
+              about_record_id: null,
+              created_at: '2026-12-31T10:00:00Z',
+              decided_at: null,
+              outcome: null,
+              receipt: null,
+              owner_note: null,
+            },
+            diff: {
+              target_kind: 'workspace',
+              workspace_key: 'company',
+              department_key: null,
+              title: 'Company',
+              before_text: 'Old',
+              after_text: 'New',
+              removed_lines: ['Old'],
+              added_lines: ['New'],
+              rationale: 'Decline retry diff',
+            },
+          })
+        }
+        if (!staleSettled) {
+          list.push({
+            proposal: {
+              id: staleId,
+              action_type: 'context.update_diff',
+              params: {},
+              action_hash: 'f'.repeat(64),
+              state: 'approved',
+              origin: 'agent',
+              on_behalf_of: null,
+              rationale: 'Stale approved diff',
+              expires_at: '2026-12-31T23:59:00Z',
+              about_record_id: null,
+              created_at: '2026-12-31T10:00:00Z',
+              decided_at: '2026-12-31T10:05:00Z',
+              outcome: null,
+              receipt: null,
+              owner_note: null,
+            },
+            diff: {
+              target_kind: 'workspace',
+              workspace_key: 'company',
+              department_key: null,
+              title: 'Company Stale',
+              before_text: 'Old stale',
+              after_text: 'New stale',
+              removed_lines: ['Old stale'],
+              added_lines: ['New stale'],
+              rationale: 'Stale approved diff',
+            },
+          })
+        }
+        return jsonResponse({ diffs: list })
+      }
+      if (url.includes(`/api/v1/actions/${declineId}/refuse`) && method === 'POST') {
+        const headers = init?.headers as Record<string, string> | undefined
+        seenDeclineKeys.push(headers?.['idempotency-key'] ?? '')
+        declineCalls += 1
+        if (declineCalls === 1) {
+          throw new TypeError('Failed to fetch')
+        }
+        if (declineCalls === 2) {
+          return jsonResponse({ code: 'internal_error', message: 'Temporary 500' }, 500)
+        }
+        declinedDone = true
+        return jsonResponse({ id: declineId, state: 'refused' }, 200)
+      }
+      if (url.includes(`/api/v1/context/diffs/${staleId}/apply`) && method === 'POST') {
+        staleSettled = true
+        return jsonResponse(
+          { code: 'stale_proposal', message: 'Target context overlay was modified after this diff was proposed' },
+          409,
+        )
+      }
+      return jsonResponse({}, 404)
+    })
+
+    render(<DepartmentContextSection fetchImpl={fetchMock} />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId(`decline-diff-${declineId}`)).toBeTruthy()
+      expect(screen.getByTestId(`approve-diff-${staleId}`)).toBeTruthy()
+    })
+
+    // 1st Decline: network TypeError -> key retained
+    fireEvent.click(screen.getByTestId(`decline-diff-${declineId}`))
+    await waitFor(() => {
+      expect(seenDeclineKeys).toHaveLength(1)
+    })
+
+    // 2nd Decline: reuses SAME key -> gets 500 HTTP error -> key cleared
+    fireEvent.click(screen.getByTestId(`decline-diff-${declineId}`))
+    await waitFor(() => {
+      expect(seenDeclineKeys).toHaveLength(2)
+    })
+    expect(seenDeclineKeys[1]).toBe(seenDeclineKeys[0])
+
+    // 3rd Decline: generates FRESH key -> succeeds!
+    fireEvent.click(screen.getByTestId(`decline-diff-${declineId}`))
+    await waitFor(() => {
+      expect(screen.queryByTestId(`context-diff-card-${declineId}`)).toBeNull()
+    })
+    expect(seenDeclineKeys).toHaveLength(3)
+    expect(seenDeclineKeys[2]).not.toBe(seenDeclineKeys[1])
+
+    // Stale approved diff: /apply returns 409 -> refreshes diffs so card disappears while keeping error banner!
+    fireEvent.click(screen.getByTestId(`approve-diff-${staleId}`))
+    await waitFor(() => {
+      expect(screen.queryByTestId(`context-diff-card-${staleId}`)).toBeNull()
+      expect(screen.getByText(/Target context overlay was modified/)).toBeTruthy()
+    })
+  })
 })

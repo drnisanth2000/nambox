@@ -72,11 +72,13 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
   const editingKeyRef = useRef<string | null>(null)
   editingKeyRef.current = editingKey
   const approvalKeysRef = useRef<Map<string, string>>(new Map())
+  const declineKeysRef = useRef<Map<string, string>>(new Map())
 
   const wipeMemoryState = useCallback(() => {
     wipeGenRef.current += 1
     dataGenRef.current += 1
     approvalKeysRef.current.clear()
+    declineKeysRef.current.clear()
     setOverlays([])
     setDiffs([])
     setEditingKey(null)
@@ -321,13 +323,17 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       if (isLeakOrPhiError(err)) {
         setLeakError(err instanceof Error ? err.message : 'Blocked by Codebook C3 privacy check.')
       } else {
-        setErrorMsg(
-          err instanceof Error
-            ? err.message
-            : approvedNow
-              ? 'Diff was approved, but applying failed — click "Apply approved diff" to retry.'
-              : 'Could not apply context diff.',
-        )
+        const msg = err instanceof Error
+          ? err.message
+          : approvedNow
+            ? 'Diff was approved, but applying failed — click "Apply approved diff" to retry.'
+            : 'Could not apply context diff.'
+        if (err instanceof ContextApiError && err.status === 409) {
+          // Refresh diffs so a settled stale proposal leaves the list cleanly, then preserve the error banner.
+          await loadAll()
+          if (!mountedRef.current || wipeGenRef.current !== gen) return
+        }
+        setErrorMsg(msg)
       }
     } finally {
       if (mountedRef.current) setBusyProposalId(null)
@@ -342,13 +348,28 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
     setLeakError(null)
     setStatusMsg(null)
     try {
-      await refuseContextDiffAction(
-        item.proposal.id,
-        'not_wanted',
-        'Declined in Settings',
-        `ctx-diff-decline-${item.proposal.id}-${Date.now()}`,
-        fetchImpl ? { fetchImpl } : undefined,
-      )
+      let declineKey = declineKeysRef.current.get(item.proposal.id)
+      if (!declineKey) {
+        declineKey = `ctx-diff-decline-${item.proposal.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+        declineKeysRef.current.set(item.proposal.id, declineKey)
+      }
+      try {
+        await refuseContextDiffAction(
+          item.proposal.id,
+          'not_wanted',
+          'Declined in Settings',
+          declineKey,
+          fetchImpl ? { fetchImpl } : undefined,
+        )
+        declineKeysRef.current.delete(item.proposal.id)
+      } catch (declineErr) {
+        // Definitive HTTP rejection: clear key so retry generates a fresh Idempotency-Key.
+        // Unknown outcome (network error/timeout): retain key so retry is safely idempotent.
+        if (declineErr instanceof ContextApiError) {
+          declineKeysRef.current.delete(item.proposal.id)
+        }
+        throw declineErr
+      }
       if (!mountedRef.current || wipeGenRef.current !== gen) return
       dataGenRef.current += 1
       setDiffs((prev) => prev.filter((d) => d.proposal.id !== item.proposal.id))

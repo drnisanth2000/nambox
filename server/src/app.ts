@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { compress } from 'hono/compress';
+import { readSessionCookie } from './auth/index.js';
 import { health } from './health.js';
 import { mountMcpPublicRoutes } from './mcp/routes.js';
 import { createApiRouter, type ApiRouterDeps } from './web/routes.js';
@@ -44,6 +45,16 @@ export function createApp(opts: AppOptions = {}): Hono {
   if (opts.mcp !== undefined) {
     mountMcpPublicRoutes(app, {
       onProposalCreated: () => opts.eventBus?.publish('actions.changed', undefined, opts.tenantId),
+      ...(opts.auth
+        ? {
+            verifyOwnerSession: async (req: Request) => {
+              const tok = readSessionCookie(req.headers.get('cookie') ?? undefined);
+              if (!tok) return false;
+              const session = await opts.auth!.verifySession(tok);
+              return session !== null;
+            },
+          }
+        : {}),
       ...opts.mcp,
     });
   }

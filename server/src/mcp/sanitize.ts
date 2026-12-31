@@ -204,9 +204,8 @@ export function sanitizeTextForMcp(
   maxChars = 4_000,
 ): { text: string; redacted: boolean } {
   if (!rawText) return { text: '', redacted: false };
-  const clipped = rawText.length > maxChars ? `${rawText.slice(0, maxChars)}…` : rawText;
 
-  let out = clipped
+  let out = rawText
     .replace(BEARER_SECRET_RE, '[SECRET]')
     .replace(EMAIL_RE, '[EMAIL]')
     .replace(PAN_RE, '[PAN]')
@@ -237,20 +236,23 @@ export function sanitizeTextForMcp(
     }
   }
 
-  // Fail-closed post-redaction leak check: if any PII pattern survived, scrub the entire string.
+  const redacted = out !== rawText;
+
+  // Fail-closed post-redaction leak check on full redacted text BEFORE clipping.
   for (const pattern of LEAK_CHECK_PATTERNS) {
     if (pattern.test(out)) {
       return { text: '[REDACTED_FAIL_CLOSED]', redacted: true };
     }
   }
 
-  return { text: out, redacted: out !== clipped };
+  const clipped = out.length > maxChars ? `${out.slice(0, maxChars)}…` : out;
+  return { text: clipped, redacted };
 }
 
 /**
  * Produces a Codebook-sanitized view of a canonical record for MCP clients.
  * Throws fail-closed `McpAuthError(403)` if the record is PHI/Vault/Held/Encrypted.
- * Never includes `body_enc`, `fields_enc`, or raw unredacted PII.
+ * Never includes `body_enc`, `fields_enc`, or raw unredacted PII (including in workspaces/tags).
  */
 export function sanitizeRecordForMcp(
   record: McpRecordCandidate,
@@ -268,9 +270,23 @@ export function sanitizeRecordForMcp(
   const titleRes = sanitizeTextForMcp(rawTitle, customTerms, 240);
   const bodyRes = sanitizeTextForMcp(typeof record.body === 'string' ? record.body : '', customTerms, maxBodyChars);
 
-  const workspaces = extractRecordWorkspaces(record).filter((w) => !isHardDeniedWorkspace(w));
+  let metaRedacted = false;
+  const workspaces = extractRecordWorkspaces(record)
+    .filter((w) => !isHardDeniedWorkspace(w))
+    .map((w) => {
+      const res = sanitizeTextForMcp(w, customTerms, 80);
+      if (res.redacted) metaRedacted = true;
+      return res.text;
+    });
   const tags = Array.isArray(record.tags)
-    ? record.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).slice(0, 20)
+    ? record.tags
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .slice(0, 20)
+      .map((t) => {
+        const res = sanitizeTextForMcp(t, customTerms, 80);
+        if (res.redacted) metaRedacted = true;
+        return res.text;
+      })
     : [];
 
   return {
@@ -281,6 +297,6 @@ export function sanitizeRecordForMcp(
     tags,
     occurred_at: record.occurred_at ?? null,
     body: bodyRes.text,
-    redacted: titleRes.redacted || bodyRes.redacted,
+    redacted: titleRes.redacted || bodyRes.redacted || metaRedacted,
   };
 }

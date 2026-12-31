@@ -1,11 +1,11 @@
 // V2-35: HTTP routes for Restricted Streamable HTTP `/mcp` Server and OAuth 2.1 + PKCE admin/public flows.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { Hono } from 'hono';
 import { SlidingWindowRateLimiter } from '../capture/rateLimit.js';
 import { readBearerToken } from '../devices/index.js';
 import type { McpDataBackend } from './backend.js';
 import { createMemoryMcpDataBackend } from './backend.js';
-import { McpOAuthService, MemoryMcpOAuthStore } from './oauth.js';
+import { constantTimeStringEquals, McpOAuthService, MemoryMcpOAuthStore } from './oauth.js';
 import { handleMcpJsonRpcRequest, JSONRPC_ERR, jsonRpcError } from './protocol.js';
 import {
   AuthorizeRequestSchema,
@@ -15,7 +15,13 @@ import {
   McpAuthError,
   TokenExchangeSchema,
   type JsonRpcRequest,
+  type JsonRpcResponse,
 } from './types.js';
+
+const MAX_MCP_BATCH_SIZE = 20;
+const CONSENT_CSRF_TTL_MS = 10 * 60 * 1000;
+const MAX_CONSENT_CSRF_ENTRIES = 100;
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
 
 export interface McpRouteDeps {
   oauth?: McpOAuthService;
@@ -26,8 +32,29 @@ export interface McpRouteDeps {
   onProposalCreated?: () => void;
   /** True when session auth is active on `/api/v1`. */
   hasSessionAuth?: boolean;
-  /** Returns whether the current request was authenticated via an owner session cookie. */
+  /** Returns whether the current request was authenticated via an owner session cookie (sync, inside `/api/v1`). */
   isOwnerSession?: (req: Request) => boolean;
+  /** Verifies an owner session cookie on top-level browser OAuth routes (`/mcp/oauth/authorize`). */
+  verifyOwnerSession?: (req: Request) => Promise<boolean>;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isValidJsonRpcRequest(item: unknown): item is JsonRpcRequest {
+  return Boolean(
+    item
+    && typeof item === 'object'
+    && !Array.isArray(item)
+    && (item as { jsonrpc?: unknown }).jsonrpc === '2.0'
+    && typeof (item as { method?: unknown }).method === 'string',
+  );
 }
 
 async function readBoundedText(c: { req: { header: (name: string) => string | undefined; text: () => Promise<string> } }): Promise<{ ok: true; text: string } | { ok: false }> {
@@ -48,8 +75,10 @@ async function readBoundedText(c: { req: { header: (name: string) => string | un
 /**
  * Mounts public / Bearer-authenticated MCP & OAuth 2.1 endpoints at the app root:
  * - `GET /.well-known/oauth-authorization-server`
+ * - `GET /mcp/oauth/authorize` & `POST /mcp/oauth/authorize` (owner-session-gated browser consent)
  * - `POST /mcp/oauth/token`
- * - `POST /mcp` (Streamable HTTP JSON-RPC 2.0, Bearer OAuth token required)
+ * - `GET /mcp` (405 Method Not Allowed, Allow: POST)
+ * - `POST /mcp` (Streamable HTTP JSON-RPC 2.0, single or batch <= 20, Bearer OAuth token required)
  */
 export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
   oauth: McpOAuthService;
@@ -69,12 +98,214 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     windowMs: 60_000,
     now: () => now().getTime(),
   });
+  /** Bounded single-use CSRF token store for browser OAuth consent form (V2-25). */
+  const consentCsrfTokens = new Map<string, { expiresAt: number; clientId: string }>();
+
+  const mintConsentCsrf = (clientId: string): string => {
+    const nowMs = now().getTime();
+    for (const [k, v] of consentCsrfTokens) {
+      if (v.expiresAt <= nowMs) consentCsrfTokens.delete(k);
+    }
+    if (consentCsrfTokens.size >= MAX_CONSENT_CSRF_ENTRIES) {
+      const oldest = consentCsrfTokens.keys().next().value;
+      if (oldest !== undefined) consentCsrfTokens.delete(oldest);
+    }
+    const token = randomBytes(24).toString('base64url');
+    consentCsrfTokens.set(token, { expiresAt: nowMs + CONSENT_CSRF_TTL_MS, clientId });
+    return token;
+  };
+
+  const consumeConsentCsrf = (candidate: string | undefined, clientId: string): boolean => {
+    if (!candidate) return false;
+    const nowMs = now().getTime();
+    let matchedKey: string | null = null;
+    for (const [k, v] of consentCsrfTokens) {
+      if (v.expiresAt <= nowMs) {
+        consentCsrfTokens.delete(k);
+        continue;
+      }
+      if (constantTimeStringEquals(k, candidate) && v.clientId === clientId) {
+        matchedKey = k;
+      }
+    }
+    if (!matchedKey) return false;
+    consentCsrfTokens.delete(matchedKey);
+    return true;
+  };
 
   // RFC 8414 OAuth 2.1 Authorization Server Metadata (strictly over configured baseUrl, never Host header)
   app.get('/.well-known/oauth-authorization-server', (c) => {
     const meta = oauth.getAuthorizationServerMetadata();
     c.header('Cache-Control', 'public, max-age=300');
     return c.json(meta);
+  });
+
+  // Owner-authenticated browser OAuth 2.1 consent page (`GET /mcp/oauth/authorize`)
+  app.get('/mcp/oauth/authorize', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+
+    const isOwner = deps.verifyOwnerSession ? await deps.verifyOwnerSession(c.req.raw) : false;
+    if (!isOwner) {
+      return c.json(
+        { code: 'unauthenticated', message: 'Sign in with your NamBox passkey before authorizing an MCP client' },
+        401,
+      );
+    }
+
+    if (await backend.isKillSwitchEngaged()) {
+      return c.json({ code: 'kill_switch_engaged', message: 'NamBox Kill Switch is active' }, 503);
+    }
+
+    const responseType = c.req.query('response_type') ?? 'code';
+    const clientId = c.req.query('client_id') ?? '';
+    const redirectUri = c.req.query('redirect_uri') ?? '';
+    const codeChallenge = c.req.query('code_challenge') ?? '';
+    const codeChallengeMethod = c.req.query('code_challenge_method') ?? '';
+    const scope = c.req.query('scope') ?? '';
+    const state = c.req.query('state') ?? '';
+
+    if (responseType !== 'code') {
+      return c.json({ error: 'unsupported_response_type', error_description: 'Only response_type=code is supported' }, 400);
+    }
+    if (codeChallengeMethod !== 'S256' || !PKCE_CHALLENGE_RE.test(codeChallenge)) {
+      return c.json({ error: 'invalid_request', error_description: 'PKCE S256 with valid code_challenge is required' }, 400);
+    }
+
+    const client = await oauth.getActiveClient(clientId);
+    if (!client) {
+      return c.json({ error: 'invalid_client', error_description: 'Unknown or revoked MCP client' }, 401);
+    }
+
+    let verifiedRedirectUri: string;
+    try {
+      verifiedRedirectUri = oauth.validateRegisteredRedirectUri(client, redirectUri);
+    } catch (err) {
+      if (err instanceof McpAuthError) {
+        return c.json({ error: err.code, error_description: err.message }, err.status);
+      }
+      throw err;
+    }
+
+    const csrfToken = mintConsentCsrf(client.id);
+    const html = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Authorize MCP Client — NamBox</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;">
+  <h1>Authorize MCP Client</h1>
+  <p><strong>${escapeHtml(client.name)}</strong> is requesting restricted MCP access to NamBox.</p>
+  <p><strong>Allowed workspaces:</strong> ${escapeHtml(client.allowed_workspaces.join(', '))}</p>
+  <p><strong>Scopes:</strong> ${escapeHtml(scope || client.scopes.join(' '))}</p>
+  <p>Clinic, Patient, Classified, Vault, and encrypted/held records are always hard-denied. Writes create pending proposals only.</p>
+  <form method="POST" action="/mcp/oauth/authorize">
+    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}" />
+    <input type="hidden" name="client_id" value="${escapeHtml(client.id)}" />
+    <input type="hidden" name="redirect_uri" value="${escapeHtml(verifiedRedirectUri)}" />
+    <input type="hidden" name="code_challenge" value="${escapeHtml(codeChallenge)}" />
+    <input type="hidden" name="code_challenge_method" value="S256" />
+    <input type="hidden" name="scope" value="${escapeHtml(scope)}" />
+    <input type="hidden" name="state" value="${escapeHtml(state)}" />
+    <button type="submit" name="decision" value="approve">Approve</button>
+    <button type="submit" name="decision" value="deny">Deny</button>
+  </form>
+</body>
+</html>`;
+    return c.html(html, 200);
+  });
+
+  // Owner-authenticated browser OAuth 2.1 consent submission (`POST /mcp/oauth/authorize`)
+  app.post('/mcp/oauth/authorize', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    if (c.req.header('sec-fetch-site') !== 'same-origin') {
+      return c.json({ code: 'forbidden', message: 'Cross-site requests are not allowed' }, 403);
+    }
+
+    const isOwner = deps.verifyOwnerSession ? await deps.verifyOwnerSession(c.req.raw) : false;
+    if (!isOwner) {
+      return c.json(
+        { code: 'unauthenticated', message: 'Sign in with your NamBox passkey before authorizing an MCP client' },
+        401,
+      );
+    }
+
+    if (await backend.isKillSwitchEngaged()) {
+      return c.json({ code: 'kill_switch_engaged', message: 'NamBox Kill Switch is active' }, 503);
+    }
+
+    const bounded = await readBoundedText(c);
+    if (!bounded.ok) {
+      return c.json({ error: 'invalid_request', error_description: 'Request body exceeds 64 KiB limit' }, 413);
+    }
+
+    const ct = (c.req.header('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase();
+    let params: Record<string, string>;
+    if (ct === 'application/x-www-form-urlencoded') {
+      params = Object.fromEntries(new URLSearchParams(bounded.text).entries());
+    } else if (ct === 'application/json') {
+      try {
+        const parsed = JSON.parse(bounded.text) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return c.json({ error: 'invalid_request', error_description: 'Invalid JSON body' }, 400);
+        }
+        params = Object.fromEntries(
+          Object.entries(parsed as Record<string, unknown>)
+            .filter(([, v]) => typeof v === 'string')
+            .map(([k, v]) => [k, v as string]),
+        );
+      } catch {
+        return c.json({ error: 'invalid_request', error_description: 'Invalid JSON body' }, 400);
+      }
+    } else {
+      return c.json({ error: 'invalid_request', error_description: 'Unsupported Content-Type' }, 415);
+    }
+
+    const clientId = params.client_id ?? '';
+    const client = await oauth.getActiveClient(clientId);
+    if (!client) {
+      return c.json({ error: 'invalid_client', error_description: 'Unknown or revoked MCP client' }, 401);
+    }
+
+    if (!consumeConsentCsrf(params.csrf_token, client.id)) {
+      return c.json({ code: 'invalid_csrf', message: 'Consent form token is missing, invalid, or expired' }, 403);
+    }
+
+    let verifiedRedirectUri: string;
+    try {
+      verifiedRedirectUri = oauth.validateRegisteredRedirectUri(client, params.redirect_uri);
+    } catch (err) {
+      if (err instanceof McpAuthError) {
+        return c.json({ error: err.code, error_description: err.message }, err.status);
+      }
+      throw err;
+    }
+
+    const redirectUrl = new URL(verifiedRedirectUri);
+    const state = params.state;
+    if (params.decision !== 'approve') {
+      redirectUrl.searchParams.set('error', 'access_denied');
+      if (state) redirectUrl.searchParams.set('state', state);
+      return c.redirect(redirectUrl.toString(), 302);
+    }
+
+    try {
+      const issued = await oauth.issueAuthorizationCode({
+        client_id: client.id,
+        code_challenge: params.code_challenge ?? '',
+        code_challenge_method: params.code_challenge_method ?? '',
+        redirect_uri: verifiedRedirectUri,
+        ...(params.scope ? { scope: params.scope } : {}),
+        ...(state ? { state } : {}),
+      });
+      redirectUrl.searchParams.set('code', issued.code);
+      if (state) redirectUrl.searchParams.set('state', state);
+      return c.redirect(redirectUrl.toString(), 302);
+    } catch (err) {
+      if (err instanceof McpAuthError) {
+        return c.json({ error: err.code, error_description: err.message }, err.status);
+      }
+      throw err;
+    }
   });
 
   // OAuth 2.1 Token Endpoint (PKCE S256 verification)
@@ -166,6 +397,15 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     }
   });
 
+  // Explicit 405 on GET /mcp so it never falls through to SPA index.html
+  app.get('/mcp', (c) => {
+    c.header('Allow', 'POST');
+    return c.json(
+      jsonRpcError(null, JSONRPC_ERR.INVALID_REQUEST, 'Method Not Allowed: use POST /mcp'),
+      405,
+    );
+  });
+
   // Streamable HTTP JSON-RPC 2.0 MCP endpoint (Bearer OAuth 2.1 ONLY, Kill Switch enforced)
   app.post('/mcp', async (c) => {
     c.header('Cache-Control', 'no-store');
@@ -236,7 +476,7 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
       );
     }
 
-    // 5. Enforce 64 KiB body limit & JSON-RPC 2.0 envelope
+    // 5. Enforce 64 KiB body limit & JSON-RPC 2.0 envelope (single object OR batch array <= 20)
     const bounded = await readBoundedText(c);
     if (!bounded.ok) {
       return c.json(
@@ -252,24 +492,52 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
       return c.json(jsonRpcError(null, JSONRPC_ERR.PARSE_ERROR, 'Invalid JSON'), 400);
     }
 
-    if (
-      !parsed
-      || typeof parsed !== 'object'
-      || Array.isArray(parsed)
-      || (parsed as { jsonrpc?: unknown }).jsonrpc !== '2.0'
-      || typeof (parsed as { method?: unknown }).method !== 'string'
-    ) {
+    const handleOpts = deps.onProposalCreated ? { onProposalCreated: deps.onProposalCreated } : {};
+
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0 || parsed.length > MAX_MCP_BATCH_SIZE) {
+        return c.json(
+          jsonRpcError(
+            null,
+            JSONRPC_ERR.INVALID_REQUEST,
+            `JSON-RPC batch must contain between 1 and ${MAX_MCP_BATCH_SIZE} items`,
+          ),
+          400,
+        );
+      }
+      const responses: JsonRpcResponse[] = [];
+      for (const item of parsed) {
+        if (!isValidJsonRpcRequest(item)) {
+          responses.push(jsonRpcError(null, JSONRPC_ERR.INVALID_REQUEST, 'Invalid JSON-RPC 2.0 request object'));
+          continue;
+        }
+        if (item.method === 'initialize') {
+          if (item.id !== undefined) {
+            responses.push(
+              jsonRpcError(item.id, JSONRPC_ERR.INVALID_REQUEST, 'initialize is not allowed inside a JSON-RPC batch'),
+            );
+          }
+          continue;
+        }
+        const outcome = await handleMcpJsonRpcRequest(item, verified, backend, handleOpts);
+        if (outcome.body !== null) {
+          responses.push(outcome.body);
+        }
+      }
+      if (responses.length === 0) {
+        return c.body(null, 202);
+      }
+      return c.json(responses, 200);
+    }
+
+    if (!isValidJsonRpcRequest(parsed)) {
       return c.json(
         jsonRpcError(null, JSONRPC_ERR.INVALID_REQUEST, 'Request must be a valid JSON-RPC 2.0 object'),
         400,
       );
     }
 
-    const rpcReq = parsed as JsonRpcRequest;
-    const outcome = await handleMcpJsonRpcRequest(rpcReq, verified, backend, {
-      ...(deps.onProposalCreated ? { onProposalCreated: deps.onProposalCreated } : {}),
-    });
-
+    const outcome = await handleMcpJsonRpcRequest(parsed, verified, backend, handleOpts);
     if (outcome.status === 202 || outcome.body === null) {
       return c.body(null, 202);
     }

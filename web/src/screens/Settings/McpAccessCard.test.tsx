@@ -2,6 +2,7 @@
 // V2-35: Unit tests for Restricted MCP Access Settings card.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { McpAccessCard } from './McpAccessCard'
 
 let fetchSpy: ReturnType<typeof vi.spyOn> | null = null
@@ -129,5 +130,73 @@ describe('McpAccessCard (V2-35)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('No MCP clients registered yet.')).toBeTruthy()
     expect(attempts).toBe(2)
+  })
+
+  it('wipes state on CF_REAUTH_EVENT and ignores stale initial GET resolving after a create mutation', async () => {
+    let resolveInitialGet!: (res: Response) => void
+    const initialGetPromise = new Promise<Response>((resolve) => {
+      resolveInitialGet = resolve
+    })
+    const createdClient = {
+      id: '01950000-0000-7000-8000-000000000902',
+      name: 'Fast Created Client',
+      allowed_workspaces: ['Personal'],
+      scopes: ['mcp:read', 'mcp:propose'],
+      redirect_uris: [],
+      created_at: '2026-12-31T10:00:00.000Z',
+      revoked_at: null,
+      last_used_at: null,
+      active: true,
+    }
+
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/mcp/clients' && method === 'GET') {
+        return initialGetPromise
+      }
+      if (url === '/api/v1/mcp/clients' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            client: createdClient,
+            mcp_endpoint: 'https://nambox.example.test/mcp',
+            oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
+          }),
+          { status: 201 },
+        )
+      }
+      return new Response(JSON.stringify({}), { status: 404 })
+    })
+
+    render(<McpAccessCard workspaceNames={['Personal']} />)
+
+    // Create client BEFORE initial GET resolves
+    fireEvent.change(screen.getByLabelText('Client name'), { target: { value: 'Fast Created Client' } })
+    fireEvent.click(screen.getByLabelText('Personal'))
+    fireEvent.click(screen.getByRole('button', { name: 'Create MCP client' }))
+
+    expect(await screen.findByText('Fast Created Client')).toBeTruthy()
+
+    // Now resolve the stale initial GET with an empty list -> must NOT overwrite the newly created client
+    resolveInitialGet(
+      new Response(
+        JSON.stringify({
+          clients: [],
+          mcp_endpoint: 'https://nambox.example.test/mcp',
+          oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
+          hard_denied_workspaces: ['clinic', 'patient', 'classified', 'vault'],
+        }),
+        { status: 200 },
+      ),
+    )
+    await waitFor(() => {
+      expect(screen.getByText('Fast Created Client')).toBeTruthy()
+    })
+
+    // V2-25: CF_REAUTH_EVENT deterministically wipes all MCP state
+    window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+    await waitFor(() => {
+      expect(screen.getByText('No MCP clients registered yet.')).toBeTruthy()
+    })
   })
 })

@@ -172,11 +172,12 @@ export async function handleMcpJsonRpcRequest(
   backend: McpDataBackend,
   opts: HandleMcpOptions = {},
 ): Promise<{ status: 200 | 202; body: JsonRpcResponse | null }> {
-  const id = req.id === undefined ? null : req.id;
-
-  if (req.method === 'notifications/initialized') {
+  // JSON-RPC 2.0: notifications have no `id` and MUST NOT receive a response body.
+  if (req.id === undefined) {
     return { status: 202, body: null };
   }
+
+  const id = req.id;
 
   if (req.method === 'ping') {
     return { status: 200, body: { jsonrpc: '2.0', id, result: {} } };
@@ -427,6 +428,9 @@ export async function handleMcpJsonRpcRequest(
         });
         if (!target) {
           throw new McpAuthError(404, 'not_found', 'Target mail record not found');
+        }
+        if (target.kind !== 'mail') {
+          throw new McpAuthError(422, 'invalid_record_kind', 'nambox.propose_reply_draft can only target mail records');
         }
         const receipt = await backend.createPendingProposal({
           actionType: 'mcp.reply_draft',

@@ -155,6 +155,9 @@ export function createPgMcpDataBackend(
       const limit = Math.max(1, Math.min(25, params.limit ?? 10));
       const customTerms = params.customTerms ?? (opts.loadCustomTerms ? await opts.loadCustomTerms() : []);
       const queryLower = params.query?.trim().toLowerCase() ?? '';
+      const likePattern = queryLower
+        ? `%${queryLower.replace(/[\\%_]/g, '\\$&')}%`
+        : null;
       const targetWsNorm = params.workspace ? normalizeWorkspaceName(params.workspace) : null;
       const sqlAllowedLower = targetWsNorm
         ? [targetWsNorm]
@@ -191,12 +194,19 @@ export function createPgMcpDataBackend(
             AND EXISTS (
               SELECT 1
               FROM unnest(v.workspaces) AS ws
-              WHERE lower(btrim(ws)) = ANY(${sqlAllowedLower}::text[])
+              WHERE lower(btrim(regexp_replace(ws, '[\u200B-\u200D\u2060\uFEFF]', '', 'g'))) = ANY(${sqlAllowedLower}::text[])
             )
             AND NOT EXISTS (
               SELECT 1
               FROM unnest(v.workspaces) AS ws
-              WHERE lower(btrim(ws)) = ANY(${sqlHardDeniedLower}::text[])
+              WHERE lower(btrim(regexp_replace(ws, '[\u200B-\u200D\u2060\uFEFF]', '', 'g'))) = ANY(${sqlHardDeniedLower}::text[])
+            )
+            AND (
+              ${likePattern}::text IS NULL
+              OR v.body ILIKE ${likePattern} ESCAPE '\\'
+              OR coalesce(v.fields->>'title', '') ILIKE ${likePattern} ESCAPE '\\'
+              OR coalesce(v.fields->>'subject', '') ILIKE ${likePattern} ESCAPE '\\'
+              OR array_to_string(v.tags, ' ') ILIKE ${likePattern} ESCAPE '\\'
             )
           ORDER BY coalesce(v.occurred_at, v.created_at) DESC
           LIMIT 200

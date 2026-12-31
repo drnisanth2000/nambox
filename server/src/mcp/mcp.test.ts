@@ -469,9 +469,26 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
       expect(serialized).not.toContain('ABCDE1234F');
     }
 
-    // 18. Token expiry fails closed
-    clockMs += 1_000 * 1_000;
-    expect(await oauth.verifyBearerToken(accessToken)).toBeNull();
+    // 18. Fix #10: Token expiry fails closed on a separate ACTIVE (unrevoked) client
+    const expClient = await oauth.createClient({
+      name: 'Expiry Test Client',
+      allowed_workspaces: ['Personal'],
+    });
+    const expPkce = makeVerifier();
+    const expCode = await oauth.issueAuthorizationCode({
+      client_id: expClient.id,
+      code_challenge: expPkce.challenge,
+      code_challenge_method: 'S256',
+    });
+    const expTok = await oauth.exchangeToken({
+      grant_type: 'authorization_code',
+      code: expCode.code,
+      code_verifier: expPkce.verifier,
+      client_id: expClient.id,
+    });
+    expect(await oauth.verifyBearerToken(expTok.access_token)).not.toBeNull();
+    clockMs += 1_000 * 1_000; // advance past 600s TTL without revoking expClient
+    expect(await oauth.verifyBearerToken(expTok.access_token)).toBeNull();
   });
 
   it('Fix #1: ignores spoofed Host header and http:// scheme on OAuth metadata and admin endpoints', async () => {
@@ -490,7 +507,7 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
     expect(metaRes.status).toBe(200);
     const meta = (await metaRes.json()) as { issuer: string; authorization_endpoint: string; token_endpoint: string };
     expect(meta.issuer).toBe('https://nambox.example.test');
-    expect(meta.authorization_endpoint).toBe('https://nambox.example.test/api/v1/mcp/oauth/authorize');
+    expect(meta.authorization_endpoint).toBe('https://nambox.example.test/mcp/oauth/authorize');
     expect(meta.token_endpoint).toBe('https://nambox.example.test/mcp/oauth/token');
 
     const clientsRes = await app.request('http://attacker.example/api/v1/mcp/clients', {
@@ -615,6 +632,188 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
       });
       expect(res.status).toBe(422);
     }
+  });
+
+  it('CodeRabbit #1 & #2: redacts PII in tags/workspaces and redacts boundary-spanning custom terms before clipping', async () => {
+    // Boundary-spanning custom term across maxChars=20 must NOT leak partial prefix
+    const boundary = sanitizeTextForMcp(
+      'abcdefghijklmnopProjectOmegaSecretXYZ',
+      [{ term: 'ProjectOmegaSecretXYZ', token: '[CUSTOM_1]' }],
+      20,
+    );
+    expect(boundary.redacted).toBe(true);
+    expect(boundary.text).not.toContain('ProjectOmega');
+    expect(boundary.text).toBe('abcdefghijklmnop[CUS…');
+
+    // PII in tags & workspace labels redacted in both searchRecords and getRecord while preserving workspace allowlist check
+    const recId = '01950000-0000-7000-8000-000000000333';
+    const { backend } = createMemoryMcpDataBackend({
+      records: [
+        {
+          id: recId,
+          kind: 'note',
+          sensitivity: 'ordinary',
+          workspaces: ['Personal'],
+          tags: ['synthetic.tag@example.test', 'ABCDE1234F'],
+          fields: { title: 'Tagged note' },
+          body: 'Ordinary body.',
+        },
+      ],
+    });
+    const searched = await backend.searchRecords({ allowedWorkspaces: ['Personal'] });
+    expect(searched).toHaveLength(1);
+    expect(searched[0]!.tags).toEqual(['[EMAIL]', '[PAN]']);
+    expect(searched[0]!.redacted).toBe(true);
+
+    const fetched = await backend.getRecord({ recordId: recId, allowedWorkspaces: ['Personal'] });
+    expect(fetched?.tags).toEqual(['[EMAIL]', '[PAN]']);
+    expect(fetched?.redacted).toBe(true);
+  });
+
+  it('CodeRabbit #4, #6, #7, #8, #9: full browser OAuth 2.1 consent flow, GET /mcp 405, mail-only reply draft, notification 202, and JSON-RPC batch', async () => {
+    const noteId = '01950000-0000-7000-8000-000000000401';
+    const store = new MemoryMcpOAuthStore();
+    const { backend } = createMemoryMcpDataBackend({
+      workspaces: ['Personal'],
+      records: [
+        {
+          id: noteId,
+          kind: 'note',
+          sensitivity: 'ordinary',
+          workspaces: ['Personal'],
+          fields: { title: 'A note, not a mail' },
+          body: 'Plain note.',
+        },
+      ],
+    });
+    const oauth = new McpOAuthService({ store, baseUrl: 'https://nambox.example.test' });
+    const { auth } = makeAuthHarness();
+    const app = createApp({
+      auth,
+      sessionCache: new SessionCache(),
+      mcp: { oauth, backend },
+    });
+
+    // #6: GET /mcp returns 405 Method Not Allowed with Allow: POST
+    const getMcpRes = await app.request('/mcp', { method: 'GET' });
+    expect(getMcpRes.status).toBe(405);
+    expect(getMcpRes.headers.get('allow')).toBe('POST');
+
+    // #4: Start at discovery metadata
+    const metaRes = await app.request('/.well-known/oauth-authorization-server');
+    const meta = (await metaRes.json()) as { authorization_endpoint: string; token_endpoint: string };
+    expect(meta.authorization_endpoint).toBe('https://nambox.example.test/mcp/oauth/authorize');
+
+    const client = await oauth.createClient({
+      name: 'Browser OAuth Client',
+      allowed_workspaces: ['Personal'],
+      redirect_uris: ['https://client.example.test/callback'],
+    });
+    const { verifier, challenge } = makeVerifier();
+    const authUrl = `/mcp/oauth/authorize?response_type=code&client_id=${client.id}&redirect_uri=${encodeURIComponent('https://client.example.test/callback')}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz123`;
+
+    // Unauthenticated GET /mcp/oauth/authorize fails closed with 401 (never redirects)
+    const unauthGet = await app.request(authUrl);
+    expect(unauthGet.status).toBe(401);
+
+    // Owner-authenticated GET /mcp/oauth/authorize returns HTML consent form with CSRF token
+    const consentRes = await app.request(authUrl, {
+      headers: { cookie: 'nambox_session=owner-cookie-token' },
+    });
+    expect(consentRes.status).toBe(200);
+    const html = await consentRes.text();
+    const csrfMatch = html.match(/name="csrf_token"\s+value="([^"]+)"/);
+    expect(csrfMatch?.[1]).toBeTruthy();
+    const csrfToken = csrfMatch![1]!;
+
+    // Owner submits Approve on POST /mcp/oauth/authorize -> 302 redirect with code + state
+    const approveRes = await app.request('/mcp/oauth/authorize', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'sec-fetch-site': 'same-origin',
+        cookie: 'nambox_session=owner-cookie-token',
+      },
+      body: new URLSearchParams({
+        csrf_token: csrfToken,
+        client_id: client.id,
+        redirect_uri: 'https://client.example.test/callback',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'xyz123',
+        decision: 'approve',
+      }).toString(),
+    });
+    expect(approveRes.status).toBe(302);
+    const loc = new URL(approveRes.headers.get('location')!);
+    expect(loc.origin + loc.pathname).toBe('https://client.example.test/callback');
+    expect(loc.searchParams.get('state')).toBe('xyz123');
+    const code = loc.searchParams.get('code')!;
+    expect(code).toBeTruthy();
+
+    // Exchange code at POST /mcp/oauth/token -> Bearer token
+    const tokRes = await app.request('/mcp/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        code_verifier: verifier,
+        client_id: client.id,
+        redirect_uri: 'https://client.example.test/callback',
+      }).toString(),
+    });
+    expect(tokRes.status).toBe(200);
+    const { access_token } = (await tokRes.json()) as { access_token: string };
+
+    // #8: Any JSON-RPC notification without id returns 202 empty body
+    const notifRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled' }),
+    });
+    expect(notifRes.status).toBe(202);
+    expect(await notifRes.text()).toBe('');
+
+    // #9: JSON-RPC batch array (ping + notification + rejected initialize)
+    const batchRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 10, method: 'ping' },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 11, method: 'initialize' },
+      ]),
+    });
+    expect(batchRes.status).toBe(200);
+    const batchJson = (await batchRes.json()) as Array<{ id: number; result?: unknown; error?: { code: number } }>;
+    expect(batchJson).toHaveLength(2);
+    expect(batchJson[0]).toEqual({ jsonrpc: '2.0', id: 10, result: {} });
+    expect(batchJson[1]?.id).toBe(11);
+    expect(batchJson[1]?.error?.code).toBe(-32600);
+
+    // #7: nambox.propose_reply_draft rejects non-mail target records (kind: 'note')
+    const nonMailRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 12,
+        method: 'tools/call',
+        params: {
+          name: 'nambox.propose_reply_draft',
+          arguments: {
+            mail_id: noteId,
+            subject: 'Re: Note',
+            body: 'Should fail on non-mail',
+            workspace: 'Personal',
+          },
+        },
+      }),
+    });
+    const nonMailJson = (await nonMailRes.json()) as { error?: { code: number; data?: { code: string } } };
+    expect(nonMailJson.error?.code).toBe(-32003);
+    expect(nonMailJson.error?.data?.code).toBe('invalid_record_kind');
   });
 });
 

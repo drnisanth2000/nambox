@@ -300,7 +300,7 @@ export class McpOAuthService {
     const issuer = (requestOrigin ?? this.baseUrl).replace(/\/+$/, '');
     return {
       issuer,
-      authorization_endpoint: `${issuer}/api/v1/mcp/oauth/authorize`,
+      authorization_endpoint: `${issuer}/mcp/oauth/authorize`,
       token_endpoint: `${issuer}/mcp/oauth/token`,
       response_types_supported: ['code'],
       grant_types_supported: ['authorization_code'],
@@ -316,6 +316,31 @@ export class McpOAuthService {
       mcp_endpoint: `${base}/mcp`,
       oauth_metadata_url: `${base}/.well-known/oauth-authorization-server`,
     };
+  }
+
+  async getActiveClient(clientId: string): Promise<PublicMcpClient | null> {
+    if (!UUID_RE.test(clientId)) return null;
+    const state = await this.store.load();
+    const client = state.clients.find((c) => c.id === clientId && c.revoked_at === null);
+    return client ? this.toPublicClient(client) : null;
+  }
+
+  /**
+   * Strictly validates a browser OAuth `redirect_uri` against a client's registered `redirect_uris`.
+   * Browser redirects REQUIRE `client.redirect_uris.length > 0` and an exact normalized match.
+   */
+  validateRegisteredRedirectUri(client: PublicMcpClient, rawRedirectUri: string | undefined): string {
+    if (!rawRedirectUri || rawRedirectUri.trim().length === 0) {
+      throw new McpAuthError(400, 'invalid_request', 'redirect_uri is required for browser OAuth authorization');
+    }
+    if (client.redirect_uris.length === 0) {
+      throw new McpAuthError(400, 'invalid_request', 'Client has no registered redirect_uris');
+    }
+    const normalized = validateRedirectUris([rawRedirectUri])[0];
+    if (!normalized || !client.redirect_uris.includes(normalized)) {
+      throw new McpAuthError(400, 'invalid_request', 'redirect_uri does not match registered client redirect_uris');
+    }
+    return normalized;
   }
 
   async createClient(input: {
@@ -361,35 +386,47 @@ export class McpOAuthService {
       return { next, result: this.toPublicClient(stored) };
     });
 
-    // Mirror public client metadata in canonical `records` (`mcp_client`) + audit_events (V2-25)
+    // Mirror public client metadata in canonical `records` (`mcp_client`) + audit_events (V2-25).
+    // Roll back SecretStore entry if canonical record creation fails so no orphaned active client remains.
     if (this.sql && this.tenantId) {
-      await withTenant(this.sql, this.tenantId, async (tx) => {
-        await createRecord(tx, this.tenantId!, {
-          recordId: id,
-          kind: MCP_CLIENT_KIND,
-          content: {
-            fields: {
-              title: cleanName,
-              allowed_workspaces: allowedWorkspaces,
-              scopes,
-              redirect_uris: redirectUris,
+      try {
+        await withTenant(this.sql, this.tenantId, async (tx) => {
+          await createRecord(tx, this.tenantId!, {
+            recordId: id,
+            kind: MCP_CLIENT_KIND,
+            content: {
+              fields: {
+                title: cleanName,
+                allowed_workspaces: allowedWorkspaces,
+                scopes,
+                redirect_uris: redirectUris,
+              },
+              body: '',
+              attachments: [],
+              trashed: false,
             },
-            body: '',
-            attachments: [],
-            trashed: false,
-          },
-          source: 'owner_edit',
-          actor: { id: this.tenantId!, kind: 'owner' },
-          action: 'mcp.client_create',
-          audit: {
-            detail: {
-              client_id: id,
-              allowed_workspaces: allowedWorkspaces,
-              scopes,
+            source: 'owner_edit',
+            actor: { id: this.tenantId!, kind: 'owner' },
+            action: 'mcp.client_create',
+            audit: {
+              detail: {
+                client_id: id,
+                allowed_workspaces: allowedWorkspaces,
+                scopes,
+              },
             },
-          },
+          });
         });
-      });
+      } catch (err) {
+        await this.atomicMutate(async (state) => ({
+          next: {
+            ...state,
+            clients: state.clients.filter((c) => c.id !== id),
+          },
+          result: undefined,
+        })).catch(() => {});
+        throw err;
+      }
     } else if (this.onAudit) {
       await this.onAudit({
         actorId: this.tenantId ?? id,

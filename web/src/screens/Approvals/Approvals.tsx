@@ -646,7 +646,13 @@ export function ActionParams({
       break
     }
     case 'mcp.reply_draft': {
-      if (str(p.subject)) rows.push({ label: 'Subject', value: str(p.subject) })
+      const targetId = str(p.mail_id) || action.about_record_id || ''
+      const hasLoadedTarget = Boolean(targetId && mailById.has(targetId))
+      rows.push({
+        label: 'Target mail',
+        value: hasLoadedTarget ? describeMail(targetId, mailById) : 'Target mail details not loaded',
+      })
+      if (str(p.subject)) rows.push({ label: 'Proposed reply subject', value: str(p.subject) })
       if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
       if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
       if (str(p.body)) rows.push({ label: 'Draft reply', value: str(p.body) })

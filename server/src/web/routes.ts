@@ -46,7 +46,12 @@ import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
 import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
 import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
-import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
+import {
+  mountDepartmentContextRoutes,
+  mountRollingContextRoutes,
+  type DepartmentContextService,
+  type RollingContextService,
+} from '../context/index.js';
 import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
 import {
   mountImprintAndAccountingRoutes,
@@ -261,6 +266,8 @@ export interface ApiRouterDeps {
   liveAi?: LiveAiRouteDeps;
   /** Optional R3-16 4-Layer Rolling Context service (Person & Topic Context Cards + assembly). */
   rollingContext?: RollingContextService;
+  /** Optional V2-38 Lazy Department Context Overlays & proposal-gated Update Context? diffs. */
+  departmentContext?: DepartmentContextService;
   /** Optional R3-17 Calendar persistence & RFC 5545 .ics export dependencies. */
   calendar?: CalendarRouteDeps;
   /** Optional R3-19/R3-20 Canonical Stories & Multi-Sender Matcher service. */
@@ -1537,6 +1544,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   mountRollingContextRoutes(api, {
     ...(deps.rollingContext ? { rollingContext: deps.rollingContext } : {}),
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+  });
+
+  mountDepartmentContextRoutes(api, {
+    ...(deps.departmentContext ? { departmentContext: deps.departmentContext } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    onChanged: (recordId) => {
+      eventBus.publish('records.changed', recordId, deps.tenantId);
+      eventBus.publish('actions.changed', recordId, deps.tenantId);
+    },
   });
 
   mountCalendarRoutes(api, {

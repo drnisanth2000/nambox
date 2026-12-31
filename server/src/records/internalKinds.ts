@@ -10,6 +10,7 @@ export const INTERNAL_RECORD_KINDS_LIST = [
   'mail_sync',
   'study_entry',
   'workspace_context_card',
+  'department_context_card',
   'ml_model_weights',
   'parser_template',
 ] as const;

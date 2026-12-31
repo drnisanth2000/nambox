@@ -178,7 +178,6 @@ export function TransientPdfPreview({
           <iframe
             title={`PDF preview for ${attachmentName ?? 'selected document'}`}
             src={objectUrl}
-            sandbox=""
             referrerPolicy="no-referrer"
             className={css.pdfFrame}
             data-testid="finance-pdf-iframe"

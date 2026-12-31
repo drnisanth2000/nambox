@@ -920,8 +920,12 @@ describe('Finance screen (W2-D3)', () => {
     expect(exportBtn.disabled).toBe(false)
   })
 
-  it('CodeRabbit Security #21 (XSS): blocks non-PDF HTML file in TransientPdfPreview and sandboxes valid %PDF iframe', async () => {
-    const createSpy = vi.fn(() => 'blob:safe-pdf-1')
+  it('CodeRabbit Security #21 (XSS) & Re-review #8: blocks non-PDF HTML file and renders valid %PDF as application/pdf without sandbox so Chrome displays PDFs', async () => {
+    const createdBlobs: Blob[] = []
+    const createSpy = vi.fn((blob: Blob) => {
+      createdBlobs.push(blob)
+      return 'blob:safe-pdf-1'
+    })
     const revokeSpy = vi.fn()
     vi.stubGlobal('URL', {
       ...URL,
@@ -938,13 +942,121 @@ describe('Finance screen (W2-D3)', () => {
     expect(screen.queryByTestId('finance-pdf-iframe')).toBeNull()
     expect(createSpy).not.toHaveBeenCalled()
 
-    const validPdf = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34])], { type: 'application/pdf' })
+    const validPdf = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34])], { type: 'text/html' })
     rerender(
       <TransientPdfPreview documentKey="xss-2" attachmentName="good.pdf" pdfBlob={validPdf} />,
     )
     const iframe = await screen.findByTestId('finance-pdf-iframe')
-    expect(iframe.getAttribute('sandbox')).toBe('')
+    expect(iframe.getAttribute('sandbox')).toBeNull()
+    expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer')
     expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(createdBlobs[0]?.type).toBe('application/pdf')
+  })
+
+  it('CodeRabbit Re-review #3 & #9: refresh after queueing keeps 1 queued row (zero duplicates) and locked PDF selector matches FinanceBridgeCard', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const recId = '00000000-0000-7000-8000-000000000599'
+    vi.spyOn(api, 'getRecord').mockResolvedValue({
+      id: recId,
+      kind: 'mail',
+      current: {
+        id: 'ver-q-1',
+        record_id: recId,
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          title: 'Refresh Dedup Invoice',
+          workspaces: ['Company A/c'],
+          parsed_invoice: {
+            vendor_name: 'Harbour Refresh Vendor',
+            invoice_number: 'HRV-2026-1',
+            invoice_date: '2026-12-12',
+            subtotal_paise: 100_000,
+            total_tax_paise: 18_000,
+            grand_total_paise: 118_000,
+            line_items: [],
+          },
+        },
+        body: '',
+        content_hash: 'h-q-1',
+        created_at: '2026-12-14T09:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+
+    let dealCreated = false
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/api/v1/zoho/deals') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          deals: dealCreated
+            ? [
+                {
+                  record_id: '00000000-0000-7000-8000-000000000899',
+                  version_id: 'v-d-1',
+                  title: 'Harbour Refresh Vendor · HRV-2026-1',
+                  customer_name: 'Harbour Refresh Vendor',
+                  stage: 'cost_receipt',
+                  margin: { sale_amount_paise: 118_000, vendor_cost_paise: 100_000, gst_fees_paise: 18_000, net_margin_paise: 0, margin_percent_bps: 0 },
+                  invoice_number: 'HRV-2026-1',
+                  po_number: null,
+                  phone_context_note: `Connector: zoho_books · Account: 5010 · Source: ${recId}`,
+                  zoho_filing_proposal_id: 'prop-899',
+                  zoho_filing_state: 'pending_approval',
+                  zoho_filing_receipt: null,
+                  occurred_at: '2026-12-12T00:00:00Z',
+                  completed_at: null,
+                  notes: '',
+                  workspace: 'Company A/c',
+                },
+              ]
+            : [],
+          has_more: false,
+          stages: ['payment_received', 'vendor_purchase', 'cost_receipt'],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/api/v1/zoho/deals') && init?.method === 'POST' && !url.includes('/advance') && !url.includes('/propose-filing')) {
+        dealCreated = true
+        return new Response(JSON.stringify({
+          record_id: '00000000-0000-7000-8000-000000000899',
+          version_id: 'v-d-1',
+          stage: 'cost_receipt',
+          phone_context_note: `Connector: zoho_books · Account: 5010 · Source: ${recId}`,
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+      }
+      if (url.includes('/propose-filing')) {
+        return new Response(JSON.stringify({
+          deal: { record_id: '00000000-0000-7000-8000-000000000899', stage: 'cost_receipt', zoho_filing_state: 'pending_approval' },
+          action_proposal: { id: 'prop-899', action_type: 'zoho.file_deal', state: 'pending' },
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    const { rerender } = render(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialRecordId={recId} refreshTick={0} fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+
+    expect(await screen.findByRole('heading', { name: 'Harbour Refresh Vendor' })).toBeTruthy()
+    fireEvent.click(screen.getByTestId('finance-approve-queue-btn'))
+    expect(await screen.findByTestId('finance-notice')).toBeTruthy()
+
+    // Trigger refreshTick -> must stay 1 single queued row (never duplicate or reset to unposted)
+    rerender(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialRecordId={recId} refreshTick={1} fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+
+    await waitFor(() => {
+      const chips = screen.getAllByRole('button', { name: /Harbour Refresh Vendor/ })
+      expect(chips.length).toBe(1)
+      expect((screen.getByTestId('finance-approve-queue-btn') as HTMLButtonElement).disabled).toBe(true)
+    })
   })
 
   it('CodeRabbit Security #9: wipes Finance state immediately on nambox:record-erased and nambox:device-revoked', async () => {

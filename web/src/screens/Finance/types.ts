@@ -22,6 +22,7 @@ export interface FinanceInvoiceItem {
   sourceRecordId?: string
   dealRecordId?: string
   dealStage?: string
+  dealPhoneContextNote?: string | null
   workspace: string
   status: 'unposted' | 'queued' | 'filed'
   passwordProtected?: boolean
@@ -382,6 +383,8 @@ export function extractStatementFromRecord(record: RecordView): FinanceStatement
   }
 }
 
+export const FINANCE_FILENAME_RE = /(?:invoice|bill|statement|stmt|gst|receipt|ledger)/i
+
 /**
  * Creates a locked-PDF placeholder item when deep-linking `/finance?record=<id>&action=unlock`
  * for a non-PHI email with a password-protected finance PDF that has not been parsed yet.
@@ -393,14 +396,18 @@ export function extractLockedFinancePlaceholder(
   if (isProtectedPhiRecord(record)) return null
   const f = record.current.fields as Record<string, unknown>
   const rawAtts = Array.isArray(f.attachments) ? f.attachments : []
-  const lockedPdf = rawAtts.find((a) => {
+  const lockedPdfs = rawAtts.filter((a): a is Record<string, unknown> => {
     if (!a || typeof a !== 'object') return false
     const obj = a as Record<string, unknown>
     const name = typeof obj.name === 'string' ? obj.name : ''
     const mime = typeof obj.mime === 'string' ? obj.mime : ''
     const isPdf = mime.toLowerCase().includes('pdf') || name.toLowerCase().endsWith('.pdf')
     return isPdf && obj.password_protected === true
-  }) as Record<string, unknown> | undefined
+  })
+  // Match the exact same finance-filename selector used by FinanceBridgeCard before falling back.
+  const lockedPdf =
+    lockedPdfs.find((a) => typeof a.name === 'string' && FINANCE_FILENAME_RE.test(a.name))
+    ?? lockedPdfs[0]
   if (!lockedPdf) return null
 
   const attName = typeof lockedPdf.name === 'string' && lockedPdf.name.trim() ? lockedPdf.name.trim() : 'Protected Document.pdf'

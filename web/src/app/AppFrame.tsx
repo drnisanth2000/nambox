@@ -979,8 +979,13 @@ function AuthenticatedShell({
           if (!slim.next_cursor || slim.items.length === 0) break
           cursor = slim.next_cursor
         }
-      } catch {
-        // Fallback silently to deal count if slim-query fails
+      } catch (err) {
+        const status = typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : null
+        if (status !== 404 && status !== 501 && status !== 503) {
+          throw err
+        }
       }
 
       return { pendingCount: pendingDeals + unpostedRecords }

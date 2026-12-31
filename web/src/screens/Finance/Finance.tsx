@@ -90,6 +90,7 @@ function dealToFinanceInvoice(deal: ZohoDealItem): FinanceInvoiceItem {
     id: deal.record_id,
     dealRecordId: deal.record_id,
     dealStage: deal.stage,
+    dealPhoneContextNote: deal.phone_context_note,
     workspace: deal.workspace || 'Company A/c',
     status:
       deal.zoho_filing_state === 'approved_filed'
@@ -107,17 +108,56 @@ function findMatchingExistingDeal(
   deals: readonly ZohoDealItem[],
   item: FinanceInvoiceItem,
 ): ZohoDealItem | undefined {
+  if (item.dealRecordId) {
+    const byId = deals.find((d) => d.record_id === item.dealRecordId)
+    if (byId) return byId
+  }
   const sourceTag = `Source: ${item.sourceRecordId ?? item.id}`
   const bySource = deals.find((d) => typeof d.phone_context_note === 'string' && d.phone_context_note.includes(sourceTag))
   if (bySource) return bySource
   const normInv = item.invoice.invoice_number.trim().toLowerCase()
   const normVendor = item.invoice.vendor_name.trim().toLowerCase()
+  const normWs = item.workspace.trim().toLowerCase()
   return deals.find(
     (d) =>
       (d.invoice_number ?? '').trim().toLowerCase() === normInv
       && d.customer_name.trim().toLowerCase() === normVendor
+      && (d.workspace ?? '').trim().toLowerCase() === normWs
       && d.margin.sale_amount_paise === item.invoice.grand_total_paise,
   )
+}
+
+function matchesDealItemToSourceInvoice(
+  dealItem: FinanceInvoiceItem,
+  sourceItem: FinanceInvoiceItem,
+): boolean {
+  if (sourceItem.dealRecordId && dealItem.dealRecordId === sourceItem.dealRecordId) return true
+  const sourceTag = `Source: ${sourceItem.sourceRecordId ?? sourceItem.id}`
+  if (typeof dealItem.dealPhoneContextNote === 'string' && dealItem.dealPhoneContextNote.includes(sourceTag)) {
+    return true
+  }
+  return (
+    dealItem.invoice.invoice_number.trim().toLowerCase() === sourceItem.invoice.invoice_number.trim().toLowerCase()
+    && dealItem.invoice.vendor_name.trim().toLowerCase() === sourceItem.invoice.vendor_name.trim().toLowerCase()
+    && dealItem.workspace.trim().toLowerCase() === sourceItem.workspace.trim().toLowerCase()
+    && dealItem.invoice.grand_total_paise === sourceItem.invoice.grand_total_paise
+  )
+}
+
+function buildMergedPhoneContextNote(
+  existingNote: string | null | undefined,
+  financeMeta: string,
+): string {
+  const trimmed = (existingNote ?? '').trim()
+  if (!trimmed) return financeMeta.slice(0, 500)
+  if (trimmed.includes(financeMeta)) return trimmed.slice(0, 500)
+  // Strip any previous appended Finance metadata segment while preserving the owner's original note.
+  const withoutPrevMeta = trimmed.replace(/\s*·\s*Connector:\s*[^]+$/, '').trim()
+  if (!withoutPrevMeta || withoutPrevMeta.startsWith('Connector:')) {
+    return financeMeta.slice(0, 500)
+  }
+  const combined = `${withoutPrevMeta} · ${financeMeta}`
+  return combined.slice(0, 500)
 }
 
 export function Finance({
@@ -260,10 +300,24 @@ export function Finance({
         if (!isFresh()) return
         if (deals.length === 0) return
         const mapped = deals.map(dealToFinanceInvoice)
-        const mappedIds = new Set(mapped.map((m) => m.id))
         setInvoices((prev) => {
-          const nonDealItems = prev.filter((p) => !p.dealRecordId && !mappedIds.has(p.id))
-          return [...mapped, ...nonDealItems]
+          const sourceItems = prev.filter((p) => Boolean(p.sourceRecordId))
+          const consumedDealIds = new Set<string>()
+          const mergedSources = sourceItems.map((src) => {
+            const matchedDeal = mapped.find((d) => matchesDealItemToSourceInvoice(d, src))
+            if (!matchedDeal) return src
+            consumedDealIds.add(matchedDeal.id)
+            return {
+              ...src,
+              ...(matchedDeal.dealRecordId ? { dealRecordId: matchedDeal.dealRecordId } : {}),
+              ...(matchedDeal.dealStage ? { dealStage: matchedDeal.dealStage } : {}),
+              dealPhoneContextNote: matchedDeal.dealPhoneContextNote ?? src.dealPhoneContextNote ?? null,
+              status: matchedDeal.status,
+            }
+          })
+          const standaloneDeals = mapped.filter((d) => !consumedDealIds.has(d.id))
+          const nonDealNonSource = prev.filter((p) => !p.sourceRecordId && !p.dealRecordId)
+          return [...mergedSources, ...standaloneDeals, ...nonDealNonSource]
         })
       })
       .catch(() => {
@@ -284,8 +338,24 @@ export function Finance({
 
           if (extractedInv) {
             setInvoices((prev) => {
-              const filtered = prev.filter((p) => p.id !== extractedInv.id)
-              return [extractedInv, ...filtered]
+              const existingSrc = prev.find((p) => p.id === extractedInv.id)
+              const matchedDealRow = prev.find(
+                (p) => p.id !== extractedInv.id && Boolean(p.dealRecordId) && matchesDealItemToSourceInvoice(p, extractedInv),
+              )
+              const dealCarrier = matchedDealRow ?? (existingSrc?.dealRecordId ? existingSrc : null)
+              const merged: FinanceInvoiceItem = dealCarrier
+                ? {
+                    ...extractedInv,
+                    ...(dealCarrier.dealRecordId ? { dealRecordId: dealCarrier.dealRecordId } : {}),
+                    ...(dealCarrier.dealStage ? { dealStage: dealCarrier.dealStage } : {}),
+                    dealPhoneContextNote: dealCarrier.dealPhoneContextNote ?? null,
+                    status: dealCarrier.status,
+                  }
+                : extractedInv
+              const filtered = prev.filter(
+                (p) => p.id !== extractedInv.id && (!matchedDealRow || p.id !== matchedDealRow.id),
+              )
+              return [merged, ...filtered]
             })
             setSelectedInvoiceId(extractedInv.id)
           } else {
@@ -360,12 +430,13 @@ export function Finance({
       intentKeyRef.current.set(intentSlot, idempotencyKey)
     }
 
-    const phoneContextNote = `Connector: ${options.provider} · Account: ${options.accountCode} · Source: ${item.sourceRecordId ?? item.id}`
+    const financeMeta = `Connector: ${options.provider} · Account: ${options.accountCode} · Source: ${item.sourceRecordId ?? item.id}`
 
     setBusyInvoiceId(item.id)
     setError(null)
     setNotice(null)
     let targetDealId: string | null = null
+    let existingPhoneNote: string | null | undefined = item.dealPhoneContextNote
     try {
       const tracked = createdDealIdRef.current.get(intentSlot)
       targetDealId = tracked?.id ?? item.dealRecordId ?? null
@@ -381,12 +452,15 @@ export function Finance({
           if (existingMatch) {
             targetDealId = existingMatch.record_id
             currentStage = existingMatch.stage || 'payment_received'
+            existingPhoneNote = existingMatch.phone_context_note
             createdDealIdRef.current.set(intentSlot, { id: targetDealId, stage: currentStage })
           }
         } catch {
           // Ignore lookup error and proceed to create path
         }
       }
+
+      const mergedPhoneContextNote = buildMergedPhoneContextNote(existingPhoneNote, financeMeta)
 
       if (!targetDealId) {
         try {
@@ -402,7 +476,7 @@ export function Finance({
               gst_fees_paise: item.invoice.total_tax_paise,
               invoice_number: item.invoice.invoice_number,
               po_number: item.invoice.po_number ?? null,
-              phone_context_note: phoneContextNote,
+              phone_context_note: mergedPhoneContextNote,
               notes: item.invoice.notes || `Vendor bill (${item.invoice.vendor_name}) · Account ${options.accountCode}`,
               workspace: item.workspace,
             },
@@ -411,6 +485,7 @@ export function Finance({
           if (!mountedRef.current || authEpochRef.current !== epoch) return
           targetDealId = createdDeal.record_id
           currentStage = createdDeal.stage || 'payment_received'
+          existingPhoneNote = createdDeal.phone_context_note ?? mergedPhoneContextNote
           createdDealIdRef.current.set(intentSlot, { id: targetDealId, stage: currentStage })
         } catch (createErr) {
           if (!mountedRef.current || authEpochRef.current !== epoch) return
@@ -430,7 +505,7 @@ export function Finance({
                 currency: 'INR',
                 invoice_number: item.invoice.invoice_number,
                 ...(item.invoice.po_number ? { po_number: item.invoice.po_number } : {}),
-                phone_context_note: phoneContextNote,
+                phone_context_note: mergedPhoneContextNote,
               },
               `Queue ${item.invoice.vendor_name} invoice #${item.invoice.invoice_number} for ${options.provider} filing approval`,
               item.sourceRecordId ?? null,
@@ -451,14 +526,16 @@ export function Finance({
         }
       }
 
+      const advanceNote = buildMergedPhoneContextNote(existingPhoneNote, financeMeta)
       const advanceWithRecovery = async (targetStage: 'vendor_purchase' | 'cost_receipt') => {
         try {
           const advanced = await advanceZohoDealStage(targetDealId!, targetStage, {
             ...(fetchImpl ? { fetchImpl } : {}),
-            phoneContextNote,
+            phoneContextNote: advanceNote,
           })
           if (!mountedRef.current || authEpochRef.current !== epoch) return
           currentStage = advanced.stage || targetStage
+          existingPhoneNote = advanced.phone_context_note ?? advanceNote
           createdDealIdRef.current.set(intentSlot, { id: targetDealId!, stage: currentStage })
         } catch (advErr) {
           if (!mountedRef.current || authEpochRef.current !== epoch) return
@@ -469,6 +546,7 @@ export function Finance({
             const serverDeal = refreshedDeals.find((d) => d.record_id === targetDealId)
             if (serverDeal && serverDeal.stage !== currentStage) {
               currentStage = serverDeal.stage
+              existingPhoneNote = serverDeal.phone_context_note
               createdDealIdRef.current.set(intentSlot, { id: targetDealId!, stage: currentStage })
               return
             }
@@ -498,7 +576,13 @@ export function Finance({
       setInvoices((prev) =>
         prev.map((inv) =>
           inv.id === item.id
-            ? { ...inv, dealRecordId: targetDealId!, dealStage: currentStage, status: 'queued' }
+            ? {
+                ...inv,
+                dealRecordId: targetDealId!,
+                dealStage: currentStage,
+                dealPhoneContextNote: existingPhoneNote ?? advanceNote,
+                status: 'queued',
+              }
             : inv,
         ),
       )
@@ -511,23 +595,23 @@ export function Finance({
     } catch (err) {
       if (!mountedRef.current || authEpochRef.current !== epoch) return
       // Reconcile already_proposed / already_approved 409s without discarding deal identity or duplicating deals.
+      // Never label already_approved as 'filed' — the server requires an external filing receipt for 'approved_filed'.
       if (
         err instanceof FinanceApiError
         && err.status === 409
         && (err.code === 'already_proposed' || err.code === 'already_approved')
       ) {
-        const nextStatus = err.code === 'already_approved' ? 'filed' : 'queued'
         intentKeyRef.current.delete(intentSlot)
         setInvoices((prev) =>
           prev.map((inv) =>
             inv.id === item.id
-              ? { ...inv, ...(targetDealId ? { dealRecordId: targetDealId } : {}), status: nextStatus }
+              ? { ...inv, ...(targetDealId ? { dealRecordId: targetDealId } : {}), status: 'queued' }
               : inv,
           ),
         )
         setNotice(
           err.code === 'already_approved'
-            ? `${item.invoice.vendor_name} (${item.invoice.invoice_number}) already has an approved filing proposal.`
+            ? `${item.invoice.vendor_name} (${item.invoice.invoice_number}) already has an approved proposal awaiting external filing receipt.`
             : `${item.invoice.vendor_name} (${item.invoice.invoice_number}) is already queued for §11 approval in Outbox.`,
         )
         window.dispatchEvent(new CustomEvent('nambox:finance-updated'))
@@ -556,8 +640,9 @@ export function Finance({
   }, [])
 
   const handleRecipeUpdated = useCallback((updated: StoredImprintRecipe) => {
-    // Advance generation counter so any earlier in-flight listImprintRecipes cannot overwrite this demotion.
+    // Advance generation counter and clear loading so an invalidated in-flight refresh cannot leave Refresh disabled.
     recipesGenRef.current += 1
+    setRecipesLoading(false)
     setRecipes((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
   }, [])
 

@@ -305,7 +305,7 @@ export function ReconciliationTab({
       {result?.summary.truncated ? (
         <div role="alert" className={css.errorBanner} style={{ marginBottom: 12 }} data-testid="recon-truncated-warning">
           <span>
-            Incomplete results: the server scanned the first 50,000 canonical records and truncated the remainder. Some receipts may appear as missing — narrow the Financial Year or workspace before finalizing.
+            Incomplete results: the server scanned the newest 50,000 canonical records and truncated older entries. Some older receipts outside this global scan cap may appear as missing.
           </span>
         </div>
       ) : null}

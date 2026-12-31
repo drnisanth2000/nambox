@@ -1,0 +1,20 @@
+export {
+  createMemorySemanticSearchSource,
+  createPgSemanticSearchSource,
+  DEFAULT_SEMANTIC_LIMIT,
+  HybridSemanticSearchService,
+  isSearchEligible,
+  LocalHashedNgramVectorBackend,
+  MAX_CANDIDATE_RECORDS,
+  MAX_SEMANTIC_LIMIT,
+  MAX_SEMANTIC_QUERY_CHARS,
+  tokenizeForSearch,
+  type HybridSemanticSearchOptions,
+  type SearchableDocument,
+  type SemanticSearchHit,
+  type SemanticSearchQuery,
+  type SemanticSearchResponse,
+  type SemanticSearchSource,
+  type VectorBackend,
+} from './semanticSearch.js';
+export { mountSemanticSearchRoutes, type SemanticSearchRouteDeps } from './routes.js';

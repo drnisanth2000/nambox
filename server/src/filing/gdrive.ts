@@ -256,10 +256,27 @@ export interface GDriveUploadResult {
   webViewLink?: string;
 }
 
+export const MAX_GDRIVE_DROP_FILE_BYTES = 15 * 1024 * 1024; // 15 MiB hard cap (W2-D7)
+
+export interface GDriveListedFile {
+  fileId: string;
+  name: string;
+  mimeType: string;
+  sizeBytes?: number;
+  modifiedTime?: string;
+  md5Checksum?: string;
+}
+
 export interface GDriveClient {
   ensureFolderPath(folderPath: string): Promise<{ folderId: string; folderPath: string }>;
   uploadPdf(input: GDriveUploadInput): Promise<GDriveUploadResult>;
   downloadPdf<T>(fileId: string, consume: (bytes: Buffer) => Promise<T>): Promise<T>;
+  listFolderFiles?(folderId: string, opts?: { pageSize?: number }): Promise<GDriveListedFile[]>;
+  downloadFileBytes?<T>(
+    fileId: string,
+    consume: (bytes: Buffer) => Promise<T>,
+    opts?: { maxBytes?: number },
+  ): Promise<T>;
   getStatus(): { rootFolderName: string; scope: typeof GDRIVE_REQUIRED_SCOPE };
   clearCache(): void;
 }
@@ -508,15 +525,122 @@ export class HttpGDriveClient implements GDriveClient {
 
   /** Downloads PDF bytes into memory, passes to `consume`, and always zeroes the buffer in `finally`. */
   async downloadPdf<T>(fileId: string, consume: (bytes: Buffer) => Promise<T>): Promise<T> {
+    return this.downloadFileBytes(fileId, consume);
+  }
+
+  /**
+   * Lists non-folder, non-trashed files directly inside `folderId` using the existing `drive.file` scope.
+   * Never logs file contents.
+   */
+  async listFolderFiles(folderId: string, opts: { pageSize?: number } = {}): Promise<GDriveListedFile[]> {
+    if (!folderId || !/^[a-zA-Z0-9_-]{1,128}$/.test(folderId)) {
+      throw new Error('Invalid Google Drive folder ID.');
+    }
+    const pageSize = Math.max(1, Math.min(100, Math.floor(opts.pageSize ?? 50)));
+    const url = new URL(GDRIVE_FILES_ENDPOINT);
+    url.searchParams.set(
+      'q',
+      `'${escapeDriveQueryValue(folderId)}' in parents and trashed = false and mimeType != '${GDRIVE_FOLDER_MIME}'`,
+    );
+    url.searchParams.set('fields', 'files(id,name,mimeType,size,modifiedTime,md5Checksum)');
+    url.searchParams.set('orderBy', 'modifiedTime desc');
+    url.searchParams.set('pageSize', String(pageSize));
+    url.searchParams.set('spaces', 'drive');
+
+    const res = await this.request(url.toString(), { method: 'GET' });
+    const body = (await res.json()) as {
+      files?: Array<{
+        id?: unknown;
+        name?: unknown;
+        mimeType?: unknown;
+        size?: unknown;
+        modifiedTime?: unknown;
+        md5Checksum?: unknown;
+      }>;
+    };
+    const out: GDriveListedFile[] = [];
+    for (const item of body.files ?? []) {
+      if (typeof item.id !== 'string' || !item.id || typeof item.name !== 'string' || !item.name) {
+        continue;
+      }
+      const parsedSize = typeof item.size === 'number'
+        ? item.size
+        : typeof item.size === 'string' && /^\d+$/.test(item.size)
+          ? Number(item.size)
+          : undefined;
+      out.push({
+        fileId: item.id,
+        name: item.name,
+        mimeType: typeof item.mimeType === 'string' && item.mimeType ? item.mimeType : 'application/octet-stream',
+        ...(parsedSize !== undefined && Number.isSafeInteger(parsedSize) && parsedSize >= 0
+          ? { sizeBytes: parsedSize }
+          : {}),
+        ...(typeof item.modifiedTime === 'string' && item.modifiedTime
+          ? { modifiedTime: item.modifiedTime }
+          : {}),
+        ...(typeof item.md5Checksum === 'string' && item.md5Checksum
+          ? { md5Checksum: item.md5Checksum }
+          : {}),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Downloads bounded file bytes (<= 15 MiB) into memory, passes to `consume`,
+   * and always zeroes every temporary buffer in `finally` (V2-25).
+   */
+  async downloadFileBytes<T>(
+    fileId: string,
+    consume: (bytes: Buffer) => Promise<T>,
+    opts: { maxBytes?: number } = {},
+  ): Promise<T> {
     if (!fileId || !/^[a-zA-Z0-9_-]{1,128}$/.test(fileId)) {
       throw new Error('Invalid Google Drive file ID.');
     }
+    const maxBytes = Math.max(1, Math.min(MAX_GDRIVE_DROP_FILE_BYTES, opts.maxBytes ?? MAX_GDRIVE_DROP_FILE_BYTES));
     const url = `${GDRIVE_FILES_ENDPOINT}/${encodeURIComponent(fileId)}?alt=media`;
     const res = await this.request(url, { method: 'GET' });
-    let buf: Buffer | null = Buffer.from(await res.arrayBuffer());
+    const declaredLen = res.headers.get('content-length');
+    if (declaredLen && /^\d+$/.test(declaredLen) && Number(declaredLen) > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new GDriveApiError(`Google Drive file exceeds the ${maxBytes}-byte safety cap.`, 413);
+    }
+
+    const chunks: Uint8Array[] = [];
+    let buf: Buffer | null = null;
     try {
+      if (res.body) {
+        const reader = res.body.getReader();
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            total += value.byteLength;
+            if (total > maxBytes) {
+              await reader.cancel().catch(() => {});
+              throw new GDriveApiError(`Google Drive file exceeds the ${maxBytes}-byte safety cap.`, 413);
+            }
+            chunks.push(value);
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        buf = Buffer.concat(chunks, total);
+      } else {
+        const raw = Buffer.from(await res.arrayBuffer());
+        if (raw.byteLength > maxBytes) {
+          wipeBuffer(raw);
+          throw new GDriveApiError(`Google Drive file exceeds the ${maxBytes}-byte safety cap.`, 413);
+        }
+        buf = raw;
+      }
       return await consume(buf);
     } finally {
+      for (const chunk of chunks) wipeBuffer(chunk);
+      chunks.length = 0;
       wipeBuffer(buf);
       buf = null;
     }
@@ -529,6 +653,9 @@ export interface FakeGDriveFile {
   folderPath: string;
   sha256: string;
   sizeBytes: number;
+  mimeType?: string;
+  modifiedTime?: string;
+  rawBytes?: Buffer;
 }
 
 /** Synthetic in-memory GDriveClient for deterministic unit and integration tests. */
@@ -572,6 +699,67 @@ export class FakeGDriveClient implements GDriveClient {
     return { folderId: id, folderPath: fullPath };
   }
 
+  /** Test helper: seeds a synthetic file inside a folder path so Inbox-Drop sync tests can poll it. */
+  async seedDropFile(input: {
+    folderPath: string;
+    fileId?: string;
+    name: string;
+    mimeType: string;
+    bytes: Buffer;
+    sizeBytes?: number;
+    modifiedTime?: string;
+  }): Promise<GDriveListedFile> {
+    const { folderPath } = await this.ensureFolderPath(input.folderPath);
+    const fileId = input.fileId ?? `gdrive-drop-${this.nextId++}`;
+    const stored: FakeGDriveFile = {
+      fileId,
+      name: input.name,
+      folderPath,
+      sha256: hashPdfBytes(input.bytes),
+      sizeBytes: input.sizeBytes ?? input.bytes.byteLength,
+      mimeType: input.mimeType,
+      modifiedTime: input.modifiedTime ?? new Date().toISOString(),
+      rawBytes: Buffer.from(input.bytes),
+    };
+    this.files.set(fileId, stored);
+    return {
+      fileId: stored.fileId,
+      name: stored.name,
+      mimeType: stored.mimeType ?? 'application/octet-stream',
+      sizeBytes: stored.sizeBytes,
+      ...(stored.modifiedTime ? { modifiedTime: stored.modifiedTime } : {}),
+    };
+  }
+
+  async listFolderFiles(folderId: string, opts: { pageSize?: number } = {}): Promise<GDriveListedFile[]> {
+    if (this.simulateUnauthorized) {
+      this.clearCache();
+      throw new GDriveApiError('Google Drive authorization expired or was revoked.', 401);
+    }
+    const pageSize = Math.max(1, Math.min(100, Math.floor(opts.pageSize ?? 50)));
+    let targetPath: string | null = null;
+    for (const [path, id] of this.folders) {
+      if (id === folderId) {
+        targetPath = path;
+        break;
+      }
+    }
+    if (!targetPath) return [];
+    const results: GDriveListedFile[] = [];
+    for (const file of this.files.values()) {
+      if (file.folderPath !== targetPath) continue;
+      results.push({
+        fileId: file.fileId,
+        name: file.name,
+        mimeType: file.mimeType ?? 'application/pdf',
+        sizeBytes: file.sizeBytes,
+        ...(file.modifiedTime ? { modifiedTime: file.modifiedTime } : {}),
+      });
+      if (results.length >= pageSize) break;
+    }
+    return results;
+  }
+
   async uploadPdf(input: GDriveUploadInput): Promise<GDriveUploadResult> {
     this.uploadCalls += 1;
     if (this.simulateUnauthorized) {
@@ -596,6 +784,7 @@ export class FakeGDriveClient implements GDriveClient {
       folderPath,
       sha256: localSha256,
       sizeBytes: input.bytes.byteLength,
+      mimeType: 'application/pdf',
     };
     this.files.set(fileId, stored);
     return {
@@ -607,19 +796,37 @@ export class FakeGDriveClient implements GDriveClient {
     };
   }
 
-  async downloadPdf<T>(fileId: string, consume: (bytes: Buffer) => Promise<T>): Promise<T> {
+  async downloadFileBytes<T>(
+    fileId: string,
+    consume: (bytes: Buffer) => Promise<T>,
+    opts: { maxBytes?: number } = {},
+  ): Promise<T> {
     if (this.simulateUnauthorized) {
       this.clearCache();
       throw new GDriveApiError('Google Drive authorization expired or was revoked.', 401);
     }
     const stored = this.files.get(fileId);
     if (!stored) throw new GDriveApiError('File not found.', 404);
-    let buf: Buffer | null = Buffer.from(`%PDF-1.4\n%synthetic:${stored.sha256}\n`, 'utf8');
+    const maxBytes = Math.max(1, Math.min(MAX_GDRIVE_DROP_FILE_BYTES, opts.maxBytes ?? MAX_GDRIVE_DROP_FILE_BYTES));
+    if (stored.sizeBytes > maxBytes) {
+      throw new GDriveApiError(`Google Drive file exceeds the ${maxBytes}-byte safety cap.`, 413);
+    }
+    let buf: Buffer | null = stored.rawBytes
+      ? Buffer.from(stored.rawBytes)
+      : Buffer.from(`%PDF-1.4\n%synthetic:${stored.sha256}\n`, 'utf8');
+    if (buf.byteLength > maxBytes) {
+      wipeBuffer(buf);
+      throw new GDriveApiError(`Google Drive file exceeds the ${maxBytes}-byte safety cap.`, 413);
+    }
     try {
       return await consume(buf);
     } finally {
       wipeBuffer(buf);
       buf = null;
     }
+  }
+
+  async downloadPdf<T>(fileId: string, consume: (bytes: Buffer) => Promise<T>): Promise<T> {
+    return this.downloadFileBytes(fileId, consume);
   }
 }

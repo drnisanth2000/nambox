@@ -15,6 +15,7 @@ import { ACCENTS } from '../../theme/accents'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import { AiProviderCard } from './AiProviderCard'
 import { FilingStatusCard } from './FilingStatusCard'
+import { GDriveInboxDropCard } from './GDriveInboxDropCard'
 import { PillColorsCard } from './PillColorsCard'
 import { RollingContextCard } from './RollingContextCard'
 import { SendAsCard } from './SendAsCard'
@@ -526,6 +527,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
         <div className={css.column}>
           <FilingStatusCard hasActiveMacDevice={hasActiveMacDevice} />
+
+          <GDriveInboxDropCard />
 
           <TaxonomyCard />
 

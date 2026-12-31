@@ -23,6 +23,8 @@ const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'zoho.deal_stage_cost_receipt': 'Moved Zoho deal to Cost Receipt',
   'zoho.deal_stage_approved_zoho_filing': 'Filed Zoho deal',
   'capture.create': 'Quick capture saved',
+  'gdrive_drop.import': 'Imported from Drive Inbox-Drop',
+  'doc.export_gdrive': 'Exported document to Google Drive',
   'auth.login': 'Signed in',
   'auth.logout': 'Signed out',
   'auth.passkey_register': 'Registered passkey',

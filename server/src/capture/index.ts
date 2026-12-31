@@ -39,3 +39,28 @@ export {
   type ValidatedCaptureInput,
 } from './service.js';
 export { mountCaptureRoutes, type CaptureRouteDeps } from './routes.js';
+export {
+  buildOcrDocMarkdown,
+  createDbGDriveDropStore,
+  createMemoryGDriveDropStore,
+  DEFAULT_DROP_PAGE_SIZE,
+  extractDropHints,
+  GDRIVE_DROP_SOURCE_CHANNEL,
+  GDriveInboxDropService,
+  INBOX_DROP_EXPORT_FOLDER,
+  INBOX_DROP_FOLDER_PATH,
+  MAX_DROP_OCR_TEXT_CHARS,
+  type CreateDropRecordInput,
+  type DropDocExportFormat,
+  type DropDocumentType,
+  type DropExtractedHints,
+  type DropRecordReceipt,
+  type ExtractedAmountHint,
+  type GDriveDropStatus,
+  type GDriveDropStore,
+  type GDriveDropSyncResult,
+  type GDriveInboxDropServiceOptions,
+  type ProposeDocExportInput,
+  type StoredDropRecord,
+} from './gdriveDrop.js';
+export { mountGDriveDropRoutes, type GDriveDropRouteDeps } from './gdriveDropRoutes.js';

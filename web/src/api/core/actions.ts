@@ -188,6 +188,20 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
       phone_context_note: text,
     },
   },
+  'doc.export_gdrive': {
+    required: {
+      source_record_id: uuid,
+      title: text,
+      format: oneOf('markdown', 'docx', 'google_doc'),
+      folder: text,
+      file_name: text,
+      markdown_body: text,
+    },
+    optional: {
+      gdrive_source_file_id: text,
+      suggested_category: text,
+    },
+  },
 };
 
 /**
@@ -251,6 +265,12 @@ export function checkActionParams(type: ActionType, params: Params): Params {
       throw invalid('net_margin_paise must equal sale_amount_paise - vendor_cost_paise - gst_fees_paise');
     }
     return { ...params, deal_record_id: (params.deal_record_id as string).toLowerCase() };
+  }
+  if (type === 'doc.export_gdrive') {
+    if (isForbiddenFolder(params.folder as string)) {
+      throw invalid('Documents are never exported into Downloads or the Desktop');
+    }
+    return { ...params, source_record_id: (params.source_record_id as string).toLowerCase() };
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };

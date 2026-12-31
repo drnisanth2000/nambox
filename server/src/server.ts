@@ -73,9 +73,15 @@ import { ViewsService } from './views/index.js';
 import {
   CaptureTokenService,
   createDbCapturePersistence,
+  createDbGDriveDropStore,
+  GDriveInboxDropService,
   SecretStoreCaptureTokenStore,
   SlidingWindowRateLimiter,
 } from './capture/index.js';
+import {
+  createPgSemanticSearchSource,
+  HybridSemanticSearchService,
+} from './search/index.js';
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 import { createDbZohoDealStore, zohoParserConfigFromEnv } from './zoho/index.js';
@@ -528,6 +534,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         sql,
         tenantId,
         clock: systemClock,
+      };
+      appOpts.inboxDrop = {
+        service: new GDriveInboxDropService({
+          gdrive: gdriveClient,
+          store: createDbGDriveDropStore(sql, tenantId, appOpts.records as ServerApi),
+          isConnected: async () => Boolean(await loadGDriveToken(secrets, tenantId)),
+          ...(serverPdfUnlocker
+            ? {
+                serverPdfUnlocker,
+                allowServerPdfUnlock,
+              }
+            : {}),
+          onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, tenantId),
+          onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, tenantId),
+        }),
+      };
+      appOpts.semanticSearch = {
+        service: new HybridSemanticSearchService({
+          source: createPgSemanticSearchSource(sql, tenantId),
+        }),
       };
       appOpts.secureCookies = env.NAMBOX_INSECURE_COOKIES !== 'true';
 

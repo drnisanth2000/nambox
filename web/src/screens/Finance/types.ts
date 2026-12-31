@@ -25,6 +25,7 @@ export interface FinanceInvoiceItem {
   workspace: string
   status: 'unposted' | 'queued' | 'filed'
   passwordProtected?: boolean
+  unparsedLocked?: boolean
   attachmentName?: string
   invoice: ParsedInvoice
   defaultAccountCode: string
@@ -37,6 +38,7 @@ export interface FinanceStatementItem {
   workspace: 'Personal A/c' | 'Company A/c' | string
   status: 'unreconciled' | 'reconciled'
   passwordProtected?: boolean
+  unparsedLocked?: boolean
   attachmentName?: string
   statement: ParsedStatement
 }
@@ -120,28 +122,44 @@ export function evaluateInvoiceChecks(invoice: ParsedInvoice): FinanceCheckItem[
   ]
 }
 
-/** 6-way exact integer paise reconciliation for a bank statement (Opening, Closing, Debit, Credit, Count, Running Eq). */
+/** 6-way exact integer paise reconciliation for a bank statement (Opening, Closing, Debit, Credit, Count, Running Balances). */
 export function evaluateStatementSixWay(statement: ParsedStatement): SixWayStatementCheck {
   let computedDebit = 0
   let computedCredit = 0
+  let runningBalance = statement.opening_balance_paise
+  let runningBalancesMatch = true
+  let nonNegative = true
+
   for (const row of statement.rows) {
+    if (row.debit_paise < 0 || row.credit_paise < 0) {
+      nonNegative = false
+    }
     computedDebit += row.debit_paise
     computedCredit += row.credit_paise
+    runningBalance = runningBalance - row.debit_paise + row.credit_paise
+    if (typeof row.balance_paise === 'number' && Number.isSafeInteger(row.balance_paise)) {
+      if (row.balance_paise !== runningBalance) {
+        runningBalancesMatch = false
+      }
+    }
   }
-  const computedClosing = statement.opening_balance_paise - computedDebit + computedCredit
+  const computedClosing = runningBalance
   const debitMatch = computedDebit === statement.total_debit_paise
   const creditMatch = computedCredit === statement.total_credit_paise
-  const closingMatch = computedClosing === statement.closing_balance_paise
+  const closingMatch = computedClosing === statement.closing_balance_paise && runningBalancesMatch
   const countMatch = statement.rows.length === statement.row_count
   const periodValid = Boolean(statement.period_start && statement.period_end && statement.period_start <= statement.period_end)
-  const nonNegative = computedDebit >= 0 && computedCredit >= 0
 
   const checks: FinanceCheckItem[] = [
     {
       id: 'opening-closing',
       label: 'Opening - Debit + Credit = Closing',
       passed: closingMatch,
-      detail: closingMatch ? 'Exact paise balance match' : 'Closing balance does not match row totals',
+      detail: !runningBalancesMatch
+        ? 'Intermediate row balance does not match running calculation'
+        : closingMatch
+          ? 'Exact paise balance match'
+          : 'Closing balance does not match row totals',
     },
     {
       id: 'debit-sum',
@@ -165,12 +183,12 @@ export function evaluateStatementSixWay(statement: ParsedStatement): SixWayState
       id: 'period',
       label: 'Statement period',
       passed: periodValid,
-      detail: periodValid ? `${statement.period_start} to ${statement.period_end}` : 'Invalid statement date range',
+      detail: periodValid ? `${statement.period_start} to ${statement.period_end}` : 'Missing or invalid statement date range',
     },
     {
       id: 'sign-sanity',
       label: 'Non-negative legs',
-      passed: nonNegative,
+      passed: nonNegative && computedDebit >= 0 && computedCredit >= 0,
       detail: nonNegative ? 'All debit/credit columns valid' : 'Negative leg detected',
     },
   ]
@@ -196,7 +214,29 @@ export function statementToReconcileRows(
 ): BankStatementReconcileRowInput[] {
   const out: BankStatementReconcileRowInput[] = []
   statement.rows.forEach((row, idx) => {
-    if (row.debit_paise > 0) {
+    const hasDebit = row.debit_paise > 0
+    const hasCredit = row.credit_paise > 0
+    if (hasDebit && hasCredit) {
+      // Preserve both positive legs with distinct row IDs — never silently discard the credit leg.
+      out.push({
+        row_id: `stmt-row-${idx + 1}-dr`,
+        date: row.date,
+        amount_paise: row.debit_paise,
+        direction: 'debit',
+        description: row.description,
+        reference_no: row.reference ?? null,
+        workspace,
+      })
+      out.push({
+        row_id: `stmt-row-${idx + 1}-cr`,
+        date: row.date,
+        amount_paise: row.credit_paise,
+        direction: 'credit',
+        description: row.description,
+        reference_no: row.reference ?? null,
+        workspace,
+      })
+    } else if (hasDebit) {
       out.push({
         row_id: `stmt-row-${idx + 1}`,
         date: row.date,
@@ -206,7 +246,7 @@ export function statementToReconcileRows(
         reference_no: row.reference ?? null,
         workspace,
       })
-    } else if (row.credit_paise > 0) {
+    } else if (hasCredit) {
       out.push({
         row_id: `stmt-row-${idx + 1}`,
         date: row.date,
@@ -224,26 +264,29 @@ export function statementToReconcileRows(
 const PROTECTED_SENSITIVITIES = new Set(['phi', 'vault', 'patient', 'classified'])
 const PATIENT_TAG_RE = /patient|classified/i
 
-/** Fail-closed guard: never extract or surface finance data from PHI / Patient / Classified / held records. */
-export function isProtectedPhiRecord(record: RecordView): boolean {
-  if (record.has_encrypted_fields) return true
-  const recSens = typeof record.sensitivity === 'string' ? record.sensitivity.trim().toLowerCase() : ''
+/** Shared fail-closed PHI check usable on both full RecordView and SlimRecordItem fields. */
+export function isProtectedPhiFields(
+  fields: Record<string, unknown> | null | undefined,
+  opts: { hasEncryptedFields?: boolean; sensitivity?: string | null } = {},
+): boolean {
+  if (opts.hasEncryptedFields) return true
+  const recSens = typeof opts.sensitivity === 'string' ? opts.sensitivity.trim().toLowerCase() : ''
   if (recSens && PROTECTED_SENSITIVITIES.has(recSens)) return true
 
-  const f = record.current.fields as Record<string, unknown>
+  if (!fields || typeof fields !== 'object') return false
   if (
-    f.held === true
-    || (typeof f.held === 'string' && f.held.trim().length > 0)
-    || f.patient_classified === true
-    || f.is_patient_or_classified === true
+    fields.held === true
+    || (typeof fields.held === 'string' && fields.held.trim().length > 0)
+    || fields.patient_classified === true
+    || fields.is_patient_or_classified === true
   ) {
     return true
   }
-  const fieldSens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''
+  const fieldSens = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''
   if (fieldSens && PROTECTED_SENSITIVITIES.has(fieldSens)) return true
 
   for (const key of ['workspaces', 'workspace_tags', 'tags', 'nb_labels'] as const) {
-    const arr = f[key]
+    const arr = fields[key]
     if (Array.isArray(arr) && arr.some((v) => typeof v === 'string' && PATIENT_TAG_RE.test(v))) {
       return true
     }
@@ -251,7 +294,15 @@ export function isProtectedPhiRecord(record: RecordView): boolean {
   return false
 }
 
-/** Extracts a ParsedInvoice from a canonical record if present (fail-closed on PHI/classified records). */
+/** Fail-closed guard: never extract or surface finance data from PHI / Patient / Classified / held records. */
+export function isProtectedPhiRecord(record: RecordView): boolean {
+  return isProtectedPhiFields(record.current.fields as Record<string, unknown>, {
+    hasEncryptedFields: Boolean(record.has_encrypted_fields),
+    sensitivity: typeof record.sensitivity === 'string' ? record.sensitivity : null,
+  })
+}
+
+/** Extracts a ParsedInvoice from a canonical record if present (fail-closed on PHI/classified records; zero synthetic fallback dates). */
 export function extractInvoiceFromRecord(record: RecordView): FinanceInvoiceItem | null {
   if (isProtectedPhiRecord(record)) return null
   const f = record.current.fields as Record<string, unknown>
@@ -266,7 +317,7 @@ export function extractInvoiceFromRecord(record: RecordView): FinanceInvoiceItem
     buyer_name: inv.buyer_name ?? null,
     buyer_gstin: inv.buyer_gstin ?? null,
     invoice_number: inv.invoice_number,
-    invoice_date: typeof inv.invoice_date === 'string' ? inv.invoice_date : '2026-12-14',
+    invoice_date: typeof inv.invoice_date === 'string' ? inv.invoice_date.trim() : '',
     due_date: inv.due_date ?? null,
     po_number: inv.po_number ?? null,
     currency: 'INR',
@@ -293,7 +344,7 @@ export function extractInvoiceFromRecord(record: RecordView): FinanceInvoiceItem
   }
 }
 
-/** Extracts a ParsedStatement from a canonical record if present (fail-closed on PHI/classified records). */
+/** Extracts a ParsedStatement from a canonical record if present (fail-closed on PHI/classified records; zero synthetic fallback dates). */
 export function extractStatementFromRecord(record: RecordView): FinanceStatementItem | null {
   if (isProtectedPhiRecord(record)) return null
   const f = record.current.fields as Record<string, unknown>
@@ -310,8 +361,8 @@ export function extractStatementFromRecord(record: RecordView): FinanceStatement
     bank_name: stmt.bank_name.trim(),
     account_mask: stmt.account_mask ?? null,
     currency: 'INR',
-    period_start: typeof stmt.period_start === 'string' ? stmt.period_start : '2026-12-01',
-    period_end: typeof stmt.period_end === 'string' ? stmt.period_end : '2026-12-31',
+    period_start: typeof stmt.period_start === 'string' ? stmt.period_start.trim() : '',
+    period_end: typeof stmt.period_end === 'string' ? stmt.period_end.trim() : '',
     opening_balance_paise: stmt.opening_balance_paise,
     closing_balance_paise: stmt.closing_balance_paise,
     total_debit_paise: typeof stmt.total_debit_paise === 'number' ? stmt.total_debit_paise : computedDebit,
@@ -328,6 +379,97 @@ export function extractStatementFromRecord(record: RecordView): FinanceStatement
     status: f.finance_status === 'reconciled' ? 'reconciled' : 'unreconciled',
     attachmentName: typeof f.attachment_name === 'string' ? f.attachment_name : `${full.bank_name}-statement.pdf`,
     statement: full,
+  }
+}
+
+/**
+ * Creates a locked-PDF placeholder item when deep-linking `/finance?record=<id>&action=unlock`
+ * for a non-PHI email with a password-protected finance PDF that has not been parsed yet.
+ */
+export function extractLockedFinancePlaceholder(
+  record: RecordView,
+  preferredTab: FinanceTabKey,
+): { kind: 'invoice'; item: FinanceInvoiceItem } | { kind: 'statement'; item: FinanceStatementItem } | null {
+  if (isProtectedPhiRecord(record)) return null
+  const f = record.current.fields as Record<string, unknown>
+  const rawAtts = Array.isArray(f.attachments) ? f.attachments : []
+  const lockedPdf = rawAtts.find((a) => {
+    if (!a || typeof a !== 'object') return false
+    const obj = a as Record<string, unknown>
+    const name = typeof obj.name === 'string' ? obj.name : ''
+    const mime = typeof obj.mime === 'string' ? obj.mime : ''
+    const isPdf = mime.toLowerCase().includes('pdf') || name.toLowerCase().endsWith('.pdf')
+    return isPdf && obj.password_protected === true
+  }) as Record<string, unknown> | undefined
+  if (!lockedPdf) return null
+
+  const attName = typeof lockedPdf.name === 'string' && lockedPdf.name.trim() ? lockedPdf.name.trim() : 'Protected Document.pdf'
+  const title = typeof f.title === 'string' && f.title.trim() ? f.title.trim() : attName
+  const workspaces = Array.isArray(f.workspaces) ? f.workspaces : []
+  const workspace = typeof workspaces[0] === 'string' ? workspaces[0] : 'Company A/c'
+  const isStatement = preferredTab === 'statements' || /statement|stmt/i.test(attName)
+
+  if (isStatement) {
+    const stmt: ParsedStatement = {
+      bank_name: title,
+      account_mask: null,
+      currency: 'INR',
+      period_start: '',
+      period_end: '',
+      opening_balance_paise: 0,
+      closing_balance_paise: 0,
+      total_debit_paise: 0,
+      total_credit_paise: 0,
+      row_count: 0,
+      rows: [],
+    }
+    return {
+      kind: 'statement',
+      item: {
+        id: record.id,
+        sourceRecordId: record.id,
+        workspace,
+        status: 'unreconciled',
+        passwordProtected: true,
+        unparsedLocked: true,
+        attachmentName: attName,
+        statement: stmt,
+      },
+    }
+  }
+
+  const inv: ParsedInvoice = {
+    vendor_name: title,
+    invoice_number: 'Locked PDF',
+    invoice_date: '',
+    currency: 'INR',
+    line_items: [],
+    subtotal_paise: 0,
+    total_tax_paise: 0,
+    grand_total_paise: 0,
+    notes: 'Unlock this password-protected PDF on your Mac Helper or load an unlocked local copy to parse line items.',
+  }
+  return {
+    kind: 'invoice',
+    item: {
+      id: record.id,
+      sourceRecordId: record.id,
+      workspace,
+      status: 'unposted',
+      passwordProtected: true,
+      unparsedLocked: true,
+      attachmentName: attName,
+      invoice: inv,
+      defaultAccountCode: '5010',
+      checks: [
+        {
+          id: 'locked-pdf',
+          label: 'Unlock required',
+          passed: false,
+          detail: 'Unlock password-protected PDF before reviewing or queueing',
+        },
+      ],
+    },
   }
 }
 

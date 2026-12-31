@@ -69,6 +69,8 @@ export function InvoicesTab({
   const isStubConnector = selectedConnector?.status === 'stub'
   const isBusy = busyId === activeItem.id
   const allChecksPassed = activeItem.checks.every((c) => c.passed)
+  const isLockedUnparsed = Boolean(activeItem.unparsedLocked)
+  const accountLockedByStage = Boolean(activeItem.dealRecordId && activeItem.dealStage === 'cost_receipt')
 
   return (
     <div data-testid="finance-invoices-tab">
@@ -83,10 +85,10 @@ export function InvoicesTab({
               data-testid={`finance-invoice-chip-${item.id}`}
               onClick={() => onSelect(item.id)}
             >
-              <Icon name="file" size={13} />
+              <Icon name={item.passwordProtected ? 'lock' : 'file'} size={13} />
               <span>{item.invoice.vendor_name}</span>
               <span>·</span>
-              <span>{formatPaiseInr(item.invoice.grand_total_paise)}</span>
+              <span>{item.unparsedLocked ? 'Locked PDF' : formatPaiseInr(item.invoice.grand_total_paise)}</span>
               {item.status === 'queued' ? (
                 <span className={`${css.statusPill} ${css.statusActive}`}>Queued</span>
               ) : null}
@@ -103,7 +105,7 @@ export function InvoicesTab({
               <div className={css.metaRow}>
                 <span>Inv #{invoice.invoice_number}</span>
                 <span>·</span>
-                <span>Date: {invoice.invoice_date}</span>
+                <span>Date: {invoice.invoice_date || 'Unknown date'}</span>
                 {invoice.vendor_gstin ? (
                   <>
                     <span>·</span>
@@ -117,7 +119,7 @@ export function InvoicesTab({
             <div style={{ textAlign: 'right' }}>
               <div className={css.kpiLabel}>Grand Total</div>
               <div className={`${css.kpiValue} ${css.kpiValueAccent}`} data-testid="finance-invoice-grand-total">
-                {formatPaiseInr(invoice.grand_total_paise)}
+                {isLockedUnparsed ? '—' : formatPaiseInr(invoice.grand_total_paise)}
               </div>
             </div>
           </div>
@@ -152,7 +154,9 @@ export function InvoicesTab({
                 {invoice.line_items.length === 0 ? (
                   <tr>
                     <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-3, #7488A0)' }}>
-                      Summary-level bill (no itemized lines extracted).
+                      {isLockedUnparsed
+                        ? 'Unlock the password-protected PDF on the right to inspect and parse line items.'
+                        : 'Summary-level bill (no itemized lines extracted).'}
                     </td>
                   </tr>
                 ) : (
@@ -200,12 +204,13 @@ export function InvoicesTab({
           <div className={css.controlsGrid}>
             <div className={css.field}>
               <label htmlFor="finance-account-select" className={css.fieldLabel}>
-                Category / Account
+                Category / Account{accountLockedByStage ? ' (bound at cost receipt)' : ''}
               </label>
               <select
                 id="finance-account-select"
                 className={css.select}
                 data-testid="finance-account-select"
+                disabled={accountLockedByStage || isLockedUnparsed}
                 value={selectedAccount}
                 onChange={(e) => setAccountByDoc((prev) => ({ ...prev, [activeItem.id]: e.target.value }))}
               >
@@ -241,16 +246,18 @@ export function InvoicesTab({
             <span className={css.safetyNote}>
               <Icon name="shield" size={14} />
               <span>
-                {isStubConnector
-                  ? `${selectedConnector?.display_name ?? selectedProvider} adapter is a contract stub (501) — switch to Zoho Books to queue.`
-                  : 'Creates a §11 approval proposal in Outbox — zero silent writes, zero AI calls on approval.'}
+                {isLockedUnparsed
+                  ? 'Unlock this password-protected PDF before queueing an accounting proposal.'
+                  : isStubConnector
+                    ? `${selectedConnector?.display_name ?? selectedProvider} adapter is a contract stub (501) — switch to Zoho Books to queue.`
+                    : 'Creates a §11 approval proposal in Outbox — zero silent writes, zero AI calls on approval.'}
               </span>
             </span>
             <button
               type="button"
               className={css.primaryBtn}
               data-testid="finance-approve-queue-btn"
-              disabled={isBusy || isStubConnector || activeItem.status === 'queued' || activeItem.status === 'filed'}
+              disabled={isBusy || isStubConnector || isLockedUnparsed || activeItem.status === 'queued' || activeItem.status === 'filed'}
               onClick={() => void onApproveAndQueue(activeItem, { accountCode: selectedAccount, provider: selectedProvider })}
             >
               <Icon name="check" size={14} />

@@ -8,6 +8,7 @@ import { StandInApi } from '../../api/standin/StandInApi'
 import { ApiProvider } from '../../app/ApiContext'
 import { Finance } from './Finance'
 import { TransientPdfPreview } from './TransientPdfPreview'
+import { evaluateStatementSixWay, extractInvoiceFromRecord, statementToReconcileRows } from './types'
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -677,7 +678,7 @@ describe('Finance screen (W2-D3)', () => {
       <TransientPdfPreview documentKey="doc-1" attachmentName="invoice.pdf" pdfBlob={parentBlob1} />,
     )
 
-    expect(screen.getByTestId('finance-pdf-iframe')).toBeTruthy()
+    expect(await screen.findByTestId('finance-pdf-iframe')).toBeTruthy()
     expect(createdUrls.length).toBe(1)
 
     // Clicking Close & wipe removes iframe and revokes parent blob URL
@@ -689,7 +690,7 @@ describe('Finance screen (W2-D3)', () => {
     rerender(
       <TransientPdfPreview documentKey="doc-2" attachmentName="statement.pdf" pdfBlob={parentBlob2} />,
     )
-    expect(screen.getByTestId('finance-pdf-iframe')).toBeTruthy()
+    expect(await screen.findByTestId('finance-pdf-iframe')).toBeTruthy()
     expect(createdUrls.length).toBe(2)
 
     act(() => {
@@ -917,5 +918,194 @@ describe('Finance screen (W2-D3)', () => {
     })
     expect(runBtn.disabled).toBe(false)
     expect(exportBtn.disabled).toBe(false)
+  })
+
+  it('CodeRabbit Security #21 (XSS): blocks non-PDF HTML file in TransientPdfPreview and sandboxes valid %PDF iframe', async () => {
+    const createSpy = vi.fn(() => 'blob:safe-pdf-1')
+    const revokeSpy = vi.fn()
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: createSpy,
+      revokeObjectURL: revokeSpy,
+    })
+
+    const htmlPayload = new Blob(['<html><script>alert(1)</script></html>'], { type: 'text/html' })
+    const { rerender } = render(
+      <TransientPdfPreview documentKey="xss-1" attachmentName="evil.html" pdfBlob={htmlPayload} />,
+    )
+
+    expect(await screen.findByTestId('finance-pdf-error')).toBeTruthy()
+    expect(screen.queryByTestId('finance-pdf-iframe')).toBeNull()
+    expect(createSpy).not.toHaveBeenCalled()
+
+    const validPdf = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34])], { type: 'application/pdf' })
+    rerender(
+      <TransientPdfPreview documentKey="xss-2" attachmentName="good.pdf" pdfBlob={validPdf} />,
+    )
+    const iframe = await screen.findByTestId('finance-pdf-iframe')
+    expect(iframe.getAttribute('sandbox')).toBe('')
+    expect(createSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('CodeRabbit Security #9: wipes Finance state immediately on nambox:record-erased and nambox:device-revoked', async () => {
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 404 }))
+    await renderFinance({ fetchImpl })
+    expect(screen.getByTestId('finance-invoice-detail')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:record-erased'))
+    })
+    expect(await screen.findByTestId('finance-invoices-empty')).toBeTruthy()
+
+    cleanup()
+    await renderFinance({ fetchImpl })
+    expect(screen.getByTestId('finance-invoice-detail')).toBeTruthy()
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('nambox:device-revoked'))
+    })
+    expect(await screen.findByTestId('finance-invoices-empty')).toBeTruthy()
+  })
+
+  it('CodeRabbit Data Integrity #22/#23/#24: checks running balances, preserves dual debit+credit legs, and never invents synthetic dates', () => {
+    // #22: inconsistent intermediate balance fails 6-way check
+    const badStmt = evaluateStatementSixWay({
+      bank_name: 'Demo Bank',
+      currency: 'INR',
+      period_start: '2026-11-01',
+      period_end: '2026-11-30',
+      opening_balance_paise: 10_000,
+      closing_balance_paise: 9_000,
+      total_debit_paise: 1_000,
+      total_credit_paise: 0,
+      row_count: 1,
+      rows: [
+        { date: '2026-11-05', description: 'Debit', debit_paise: 1_000, credit_paise: 0, balance_paise: 123 },
+      ],
+    })
+    expect(badStmt.passed).toBe(false)
+
+    // #23: dual positive legs both emitted with distinct IDs
+    const dualRows = statementToReconcileRows(
+      {
+        bank_name: 'Demo Bank',
+        currency: 'INR',
+        period_start: '2026-11-01',
+        period_end: '2026-11-30',
+        opening_balance_paise: 10_000,
+        closing_balance_paise: 9_500,
+        total_debit_paise: 1_000,
+        total_credit_paise: 500,
+        row_count: 1,
+        rows: [
+          { date: '2026-11-05', description: 'Dual leg', debit_paise: 1_000, credit_paise: 500, balance_paise: 9_500 },
+        ],
+      },
+      'Company A/c',
+    )
+    expect(dualRows.length).toBe(2)
+    expect(dualRows.map((r) => r.direction)).toEqual(['debit', 'credit'])
+    expect(dualRows[0]!.row_id).not.toBe(dualRows[1]!.row_id)
+
+    // #24: missing invoice_date is preserved as empty string (never synthetic 2026-12-14)
+    const extracted = extractInvoiceFromRecord({
+      id: 'rec-nodate',
+      kind: 'mail',
+      current: {
+        id: 'ver-1',
+        record_id: 'rec-nodate',
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          parsed_invoice: {
+            vendor_name: 'No Date Vendor',
+            invoice_number: 'ND-1',
+            grand_total_paise: 50_000,
+          },
+        },
+        body: '',
+        content_hash: 'h1',
+        created_at: '2026-12-14T00:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+    expect(extracted?.invoice.invoice_date).toBe('')
+    expect(extracted?.checks.find((c) => c.id === 'invoice-meta')?.passed).toBe(false)
+  })
+
+  it('CodeRabbit #11/#17/#20: locked PDF deep-link renders preview, 409 already_proposed marks queued, and truncated recon warns', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const lockedRecId = '00000000-0000-7000-8000-000000000511'
+    vi.spyOn(api, 'getRecord').mockResolvedValue({
+      id: lockedRecId,
+      kind: 'mail',
+      current: {
+        id: 'ver-locked-1',
+        record_id: lockedRecId,
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          title: 'Locked Vendor Bill',
+          workspaces: ['Company A/c'],
+          attachments: [
+            { name: '2026-12-10 Vendor-Invoice.pdf', mime: 'application/pdf', password_protected: true },
+          ],
+        },
+        body: '',
+        content_hash: 'h-locked',
+        created_at: '2026-12-14T09:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/api/v1/finance/reconcile')) {
+        return new Response(JSON.stringify({
+          matched: [],
+          missing_receipt: [],
+          unexplained_debit: [],
+          unmatched_recorded: [],
+          summary: {
+            workspace: 'Company A/c',
+            fy: 'FY2026-27',
+            truncated: true,
+            date_window_days: 3,
+            unexplained_threshold_paise: 1_000_000,
+            statement_row_count: 0,
+            skipped_out_of_fy_count: 0,
+            recorded_count: 50_000,
+            matched_count: 0,
+            matched_total_paise: 0,
+            missing_receipt_count: 0,
+            missing_receipt_total_paise: 0,
+            unexplained_debit_count: 0,
+            unexplained_debit_total_paise: 0,
+            unmatched_recorded_count: 0,
+            unmatched_recorded_total_paise: 0,
+            statement_total_paise: 0,
+          },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    render(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialRecordId={lockedRecId} initialAction="unlock" fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+
+    // #11: Locked PDF renders split view + preview instead of empty state, with Approve disabled
+    expect(await screen.findByTestId('finance-pdf-preview')).toBeTruthy()
+    expect((screen.getByTestId('finance-approve-queue-btn') as HTMLButtonElement).disabled).toBe(true)
+
+    // #20: Truncated reconciliation displays persistent warning banner
+    fireEvent.click(screen.getByTestId('finance-tab-reconciliation'))
+    fireEvent.click(screen.getByTestId('recon-run-btn'))
+    expect(await screen.findByTestId('recon-truncated-warning')).toBeTruthy()
   })
 })

@@ -1,17 +1,17 @@
 // W2-D3 (PR W2-5): Sub-Tab 3 — Reconciliation & CA FY Export.
 // Wired strictly to PR W2-3 (`POST /api/v1/finance/reconcile` & `GET /api/v1/finance/ca-export`).
-// Enforces strict Personal A/c vs Company A/c workspace isolation, monotonic runSeqRef race guard,
-// and monotonic authEpochRef wipe guard (V2-25).
+// Enforces strict Personal A/c vs Company A/c workspace isolation, independent reconSeqRef/exportSeqRef
+// race guards, statement-row signature invalidation, truncated-scan warning, and V2-25 wipe guards.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   downloadCaExportZip,
+  FINANCE_WIPE_EVENTS,
   FinanceApiError,
   formatPaiseInr,
   runBankReconciliation,
   type BankStatementReconcileRowInput,
   type ReconciliationResult,
 } from '../../api/finance'
-import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { Icon } from '../../app/icons'
 import {
   INDIA_FY_OPTIONS,
@@ -60,6 +60,25 @@ export function ReconciliationTab({
     [statementRows, workspace],
   )
 
+  const rowsSignature = useMemo(() => {
+    if (isolatedRows.length === 0) return 'empty'
+    const first = isolatedRows[0]!
+    const last = isolatedRows[isolatedRows.length - 1]!
+    return `${isolatedRows.length}:${first.row_id}:${first.amount_paise}:${last.row_id}:${last.amount_paise}`
+  }, [isolatedRows])
+
+  const prevRowsSigRef = useRef(rowsSignature)
+
+  // Invalidate any in-flight reconciliation when the underlying statement rows change (e.g. delayed deep-link load).
+  useEffect(() => {
+    if (prevRowsSigRef.current !== rowsSignature) {
+      prevRowsSigRef.current = rowsSignature
+      reconSeqRef.current += 1
+      setRunning(false)
+      onResult(null)
+    }
+  }, [rowsSignature, onResult])
+
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -69,7 +88,7 @@ export function ReconciliationTab({
     }
   }, [])
 
-  // V2-25: Invalidate in-flight runs and wipe local status immediately on logout / 401 / CF re-auth.
+  // V2-25: Invalidate in-flight runs and wipe local status immediately on logout / 401 / CF re-auth / erase / revoke.
   useEffect(() => {
     const onAuthWipe = () => {
       authEpochRef.current += 1
@@ -82,13 +101,13 @@ export function ReconciliationTab({
       setUnavailableMsg(null)
       onResult(null)
     }
-    window.addEventListener('nambox:logout', onAuthWipe)
-    window.addEventListener('nambox:unauthorized', onAuthWipe)
-    window.addEventListener(CF_REAUTH_EVENT, onAuthWipe)
+    for (const ev of FINANCE_WIPE_EVENTS) {
+      window.addEventListener(ev, onAuthWipe)
+    }
     return () => {
-      window.removeEventListener('nambox:logout', onAuthWipe)
-      window.removeEventListener('nambox:unauthorized', onAuthWipe)
-      window.removeEventListener(CF_REAUTH_EVENT, onAuthWipe)
+      for (const ev of FINANCE_WIPE_EVENTS) {
+        window.removeEventListener(ev, onAuthWipe)
+      }
     }
   }, [onResult])
 
@@ -280,6 +299,14 @@ export function ReconciliationTab({
       {notice ? (
         <div role="status" className={css.notice} style={{ marginBottom: 12 }} data-testid="recon-notice">
           <span>{notice}</span>
+        </div>
+      ) : null}
+
+      {result?.summary.truncated ? (
+        <div role="alert" className={css.errorBanner} style={{ marginBottom: 12 }} data-testid="recon-truncated-warning">
+          <span>
+            Incomplete results: the server scanned the first 50,000 canonical records and truncated the remainder. Some receipts may appear as missing — narrow the Financial Year or workspace before finalizing.
+          </span>
         </div>
       ) : null}
 

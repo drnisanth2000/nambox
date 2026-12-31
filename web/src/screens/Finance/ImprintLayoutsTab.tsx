@@ -4,12 +4,12 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   demoteImprintRecipe,
+  FINANCE_WIPE_EVENTS,
   FinanceApiError,
   humanizeImprintRecipeName,
   humanizeOverrideReason,
   type StoredImprintRecipe,
 } from '../../api/finance'
-import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { Icon } from '../../app/icons'
 import { formatLocalTime } from '../../ui/formatTime'
 import css from './Finance.module.css'
@@ -54,13 +54,13 @@ export function ImprintLayoutsTab({
       setNotice(null)
       setError(null)
     }
-    window.addEventListener('nambox:logout', onAuthWipe)
-    window.addEventListener('nambox:unauthorized', onAuthWipe)
-    window.addEventListener(CF_REAUTH_EVENT, onAuthWipe)
+    for (const ev of FINANCE_WIPE_EVENTS) {
+      window.addEventListener(ev, onAuthWipe)
+    }
     return () => {
-      window.removeEventListener('nambox:logout', onAuthWipe)
-      window.removeEventListener('nambox:unauthorized', onAuthWipe)
-      window.removeEventListener(CF_REAUTH_EVENT, onAuthWipe)
+      for (const ev of FINANCE_WIPE_EVENTS) {
+        window.removeEventListener(ev, onAuthWipe)
+      }
     }
   }, [])
 
@@ -76,8 +76,11 @@ export function ImprintLayoutsTab({
         'Reset by owner from Finance tab',
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
-      if (!mountedRef.current || authEpochRef.current !== epoch) return
+      // Preserve parent update even if user switched tabs while demotion was in flight,
+      // as long as the auth/wipe epoch has not changed.
+      if (authEpochRef.current !== epoch) return
       onRecipeUpdated(updated)
+      if (!mountedRef.current) return
       setNotice(`Demoted "${humanizeImprintRecipeName(updated)}" — future PDFs from this vendor will require review before re-learning.`)
     } catch (err) {
       if (!mountedRef.current || authEpochRef.current !== epoch) return

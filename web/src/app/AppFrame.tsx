@@ -14,11 +14,11 @@ import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { listSnoozedMail, Wave3ApiError } from '../api/wave3'
-import { FinanceApiError, listZohoDeals } from '../api/finance'
+import { FinanceApiError, listAllZohoDeals, type ZohoDealItem } from '../api/finance'
 import { listCalendarEvents, Wave4ApiError } from '../api/wave4'
 import { Calendar } from '../screens/Calendar/Calendar'
 import { Finance } from '../screens/Finance/Finance'
-import type { FinanceTabKey } from '../screens/Finance/types'
+import { isProtectedPhiFields, type FinanceTabKey } from '../screens/Finance/types'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { MyBox } from '../screens/MyBox/MyBox'
@@ -463,6 +463,7 @@ function Screen({
   preferences,
   onPreferences,
   refreshTick,
+  financeRefreshTick = refreshTick,
   useHttpViews,
   onSnoozedMutated,
   onCalendarMutated,
@@ -478,6 +479,7 @@ function Screen({
   preferences: UiPreferences
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   refreshTick: number
+  financeRefreshTick?: number
   useHttpViews: boolean
   onSnoozedMutated?: () => void
   onCalendarMutated?: () => void
@@ -539,7 +541,7 @@ function Screen({
           initialRecordId={params.get('record')}
           initialAction={params.get('action')}
           useHttpViews={useHttpViews}
-          refreshTick={refreshTick}
+          refreshTick={financeRefreshTick}
           {...(onFinanceMutated ? { onMutated: onFinanceMutated } : {})}
           {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         />
@@ -824,7 +826,8 @@ function AuthenticatedShell({
   }, [cache])
 
   const handleFinanceMutated = useCallback(() => {
-    cache.invalidate('shell:finance-count')
+    cache.invalidate('shell:finance-count:on')
+    cache.invalidate('shell:finance-count:off')
     cache.invalidate('shell:bootstrap')
     setFinanceRefreshTick((n) => n + 1)
   }, [cache])
@@ -908,27 +911,82 @@ function AuthenticatedShell({
     { cacheKey: 'shell:calendar-count' },
   )
 
+  const accountingPackOn = preferences.accountingPackEnabled !== false
   const financeCountState = useApiData(
     async () => {
-      if (preferences.accountingPackEnabled === false) {
+      if (!accountingPackOn) {
         return { pendingCount: 0 }
       }
+      let allDeals: ZohoDealItem[] = []
       try {
-        const res = await listZohoDeals(
-          { limit: 100 },
-          { ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}), silent401: true },
-        )
-        const pendingDeals = res.deals.filter((d) => d.zoho_filing_state !== 'approved_filed').length
-        return { pendingCount: pendingDeals }
+        allDeals = await listAllZohoDeals({
+          ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}),
+          silent401: true,
+        })
       } catch (err) {
-        if (err instanceof FinanceApiError && err.isUnavailable) {
-          return { pendingCount: 0 }
+        if (!(err instanceof FinanceApiError && err.isUnavailable)) {
+          throw err
         }
-        throw err
       }
+      const pendingDeals = allDeals.filter((d) => d.zoho_filing_state !== 'approved_filed').length
+
+      // Build dedup index across all deals (pending or filed) so a source invoice already turned into a deal
+      // is never double-counted or left pending after filing completes.
+      const dealSourceIds = new Set<string>()
+      const dealInvoiceKeys = new Set<string>()
+      for (const d of allDeals) {
+        const note = typeof d.phone_context_note === 'string' ? d.phone_context_note : ''
+        const srcMatch = note.match(/Source:\s*([^\s·]+)/)
+        if (srcMatch?.[1]) dealSourceIds.add(srcMatch[1])
+        const invNum = (d.invoice_number ?? '').trim().toLowerCase()
+        if (invNum) {
+          dealInvoiceKeys.add(`${invNum}::${(d.workspace ?? '').trim().toLowerCase()}`)
+          dealInvoiceKeys.add(invNum)
+        }
+      }
+
+      // Scan canonical mail records beyond the 50-item Inbox bootstrap page (bounded at 10 pages of 100).
+      let unpostedRecords = 0
+      try {
+        let cursor: string | null = null
+        for (let page = 0; page < 10; page += 1) {
+          const slim = await v2Api.queryRecordsSlim({
+            kinds: ['mail'],
+            limit: 100,
+            ...(cursor ? { cursor } : {}),
+          })
+          for (const item of slim.items) {
+            if (item.trashed) continue
+            const f = item.fields
+            if (!f || typeof f !== 'object') continue
+            // Fail-closed PHI check matching Finance's isProtectedPhiRecord
+            if (isProtectedPhiFields(f as Record<string, unknown>)) continue
+            const status = f.finance_status
+            if (status === 'filed' || status === 'reconciled') continue
+            const parsedInv = f.parsed_invoice
+            const parsedStmt = f.parsed_statement
+            if (!parsedInv && !parsedStmt) continue
+            // Dedup against existing deals
+            if (dealSourceIds.has(item.id)) continue
+            if (parsedInv && typeof parsedInv === 'object' && !Array.isArray(parsedInv)) {
+              const invNum = typeof (parsedInv as Record<string, unknown>).invoice_number === 'string'
+                ? ((parsedInv as Record<string, unknown>).invoice_number as string).trim().toLowerCase()
+                : ''
+              if (invNum && dealInvoiceKeys.has(invNum)) continue
+            }
+            unpostedRecords += 1
+          }
+          if (!slim.next_cursor || slim.items.length === 0) break
+          cursor = slim.next_cursor
+        }
+      } catch {
+        // Fallback silently to deal count if slim-query fails
+      }
+
+      return { pendingCount: pendingDeals + unpostedRecords }
     },
-    [writes, syncRefreshTick, financeRefreshTick, authFetchImpl, preferences.accountingPackEnabled],
-    { cacheKey: 'shell:finance-count' },
+    [writes, syncRefreshTick, financeRefreshTick, authFetchImpl, accountingPackOn, v2Api],
+    { cacheKey: `shell:finance-count:${accountingPackOn ? 'on' : 'off'}` },
   )
 
   // Schedule a bounded refresh timer for the next upcoming calendar event's start_at so the badge updates when it starts.
@@ -956,16 +1014,7 @@ function AuthenticatedShell({
       ? rawCalendar
       : undefined
     const items = bootstrapState.data?.initial_records?.items ?? []
-    const unpostedRecords = items.filter((item) => {
-      if (item.trashed) return false
-      const f = item.fields
-      if (!f || typeof f !== 'object') return false
-      const status = f.finance_status
-      if (status === 'filed' || status === 'reconciled') return false
-      return Boolean(f.parsed_invoice || f.parsed_statement)
-    }).length
-    const rawFinanceDeals = financeCountState.data?.pendingCount ?? 0
-    const financePending = rawFinanceDeals + unpostedRecords
+    const financePending = accountingPackOn ? (financeCountState.data?.pendingCount ?? 0) : 0
     const financeCount = financePending > 0 ? financePending : undefined
 
     if (!c && snoozedCount === undefined && calendarCount === undefined && financeCount === undefined) return undefined
@@ -1000,7 +1049,7 @@ function AuthenticatedShell({
       ...(calendarCount !== undefined ? { calendar: calendarCount } : {}),
       ...(financeCount !== undefined ? { finance: financeCount } : {}),
     }
-  }, [bootstrapState.data, snoozedCountState.data, calendarCountState.data, financeCountState.data])
+  }, [accountingPackOn, bootstrapState.data, snoozedCountState.data, calendarCountState.data, financeCountState.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -1079,7 +1128,8 @@ function AuthenticatedShell({
       setCalendarRefreshTick((n) => n + 1)
     }
     const onFinanceUpdated = () => {
-      cache.invalidate('shell:finance-count')
+      cache.invalidate('shell:finance-count:on')
+      cache.invalidate('shell:finance-count:off')
       cache.invalidate('shell:bootstrap')
       setFinanceRefreshTick((n) => n + 1)
     }
@@ -1414,6 +1464,7 @@ function AuthenticatedShell({
               preferences={preferences}
               onPreferences={change}
               refreshTick={syncRefreshTick}
+              financeRefreshTick={syncRefreshTick + writes + financeRefreshTick}
               useHttpViews={requireAuth}
               onSnoozedMutated={handleSnoozedMutated}
               onCalendarMutated={handleCalendarMutated}

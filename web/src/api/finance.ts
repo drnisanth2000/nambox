@@ -1,7 +1,16 @@
 // W2-D3 (PR W2-5): Typed HTTP client for the Finance screen (`/finance`).
 // Strictly uses shared `namboxFetch` from `./http/transport` (same-origin, manual redirect, CF re-auth).
 // Never caches decrypted PDF bytes or blobs in SWR or localStorage (`V2-25`).
-import { namboxFetch } from './http/transport'
+import { CF_REAUTH_EVENT, namboxFetch } from './http/transport'
+
+/** All V2-25 wipe events that must immediately clear Finance state and transient PDF blobs. */
+export const FINANCE_WIPE_EVENTS: readonly string[] = [
+  'nambox:logout',
+  'nambox:unauthorized',
+  CF_REAUTH_EVENT,
+  'nambox:record-erased',
+  'nambox:device-revoked',
+]
 
 export type AccountingProvider = 'zoho_books' | 'odoo' | 'tally_prime'
 
@@ -90,6 +99,7 @@ export interface ZohoDealItem {
   completed_at: string | null
   notes: string
   workspace: string | null
+  occurred_at?: string | null
   updated_at?: string
 }
 
@@ -448,6 +458,22 @@ export async function listZohoDeals(
   return parseJsonResponse<ZohoDealsListResponse>(res, opts)
 }
 
+export async function listAllZohoDeals(
+  opts: FinanceRequestOptions & { maxPages?: number } = {},
+): Promise<ZohoDealItem[]> {
+  const PAGE_SIZE = 100
+  const maxPages = opts.maxPages ?? 20
+  const all: ZohoDealItem[] = []
+  let offset = 0
+  for (let page = 0; page < maxPages; page += 1) {
+    const res = await listZohoDeals({ limit: PAGE_SIZE, offset }, opts)
+    all.push(...res.deals)
+    if (!res.has_more || res.deals.length < PAGE_SIZE) break
+    offset += res.deals.length
+  }
+  return all
+}
+
 export interface CreateZohoDealInput {
   title?: string
   customer_name: string
@@ -487,8 +513,12 @@ export async function createZohoDeal(
 export async function advanceZohoDealStage(
   dealId: string,
   targetStage: 'vendor_purchase' | 'cost_receipt',
-  opts: FinanceRequestOptions = {},
+  opts: FinanceRequestOptions & { phoneContextNote?: string } = {},
 ): Promise<ZohoDealItem> {
+  const payload: Record<string, unknown> = { target_stage: targetStage }
+  if (opts.phoneContextNote) {
+    payload.phone_context_note = opts.phoneContextNote
+  }
   const res = await namboxFetch(
     resolveUrl(`/api/v1/zoho/deals/${encodeURIComponent(dealId)}/advance`, opts.baseUrl),
     {
@@ -497,7 +527,7 @@ export async function advanceZohoDealStage(
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
-      body: JSON.stringify({ target_stage: targetStage }),
+      body: JSON.stringify(payload),
     },
     { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) },
   )

@@ -1,9 +1,11 @@
 // W2-D3 & V2-25: Side-by-side transient unlocked PDF preview panel.
+// Security (CWE-79): Validates %PDF- magic header before creating an object URL, re-wraps bytes strictly
+// as `application/pdf` so active HTML/SVG payloads can never execute in-origin, and sandboxes the iframe.
 // Never caches decrypted PDF bytes or blob URLs in SWR, localStorage, or disk.
 // Deterministically calls URL.revokeObjectURL() in useEffect cleanup on unmount, document switch,
-// close & wipe, logout, 401, or CF re-auth — never inside a setState updater.
+// close & wipe, logout, 401, CF re-auth, record erasure, or device revocation.
 import { useEffect, useRef, useState } from 'react'
-import { CF_REAUTH_EVENT } from '../../api/http/transport'
+import { FINANCE_WIPE_EVENTS } from '../../api/finance'
 import { Icon } from '../../app/icons'
 import css from './Finance.module.css'
 
@@ -19,6 +21,31 @@ export interface TransientPdfPreviewProps {
   serverPdfUnlockEnabled?: boolean
 }
 
+async function hasPdfMagicHeader(blob: Blob): Promise<boolean> {
+  try {
+    if (blob.size < 4) return false
+    const slice = blob.slice(0, 5)
+    let bytes: Uint8Array
+    if (typeof slice.arrayBuffer === 'function') {
+      bytes = new Uint8Array(await slice.arrayBuffer())
+    } else if (typeof FileReader !== 'undefined') {
+      const buf = await new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(reader.result as ArrayBuffer)
+        reader.onerror = () => reject(reader.error)
+        reader.readAsArrayBuffer(slice)
+      })
+      bytes = new Uint8Array(buf)
+    } else {
+      return false
+    }
+    // Check ASCII "%PDF" (0x25 0x50 0x44 0x46)
+    return bytes.length >= 4 && bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46
+  } catch {
+    return false
+  }
+}
+
 export function TransientPdfPreview({
   documentKey,
   attachmentName,
@@ -30,6 +57,7 @@ export function TransientPdfPreview({
   const [localBlob, setLocalBlob] = useState<Blob | null>(null)
   const [wipedParentBlob, setWipedParentBlob] = useState<Blob | null>(null)
   const [objectUrl, setObjectUrl] = useState<string | null>(null)
+  const [previewError, setPreviewError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const pdfBlobRef = useRef<Blob | null>(pdfBlob)
   pdfBlobRef.current = pdfBlob
@@ -41,6 +69,7 @@ export function TransientPdfPreview({
   useEffect(() => {
     setLocalBlob(null)
     setWipedParentBlob(null)
+    setPreviewError(null)
   }, [documentKey])
 
   // Reset wiped marker when a brand-new parent pdfBlob identity arrives.
@@ -48,36 +77,53 @@ export function TransientPdfPreview({
     setWipedParentBlob((prev) => (prev && prev !== pdfBlob ? null : prev))
   }, [pdfBlob])
 
-  // Wipe both local and parent transient PDF state immediately on logout, 401, or CF Access re-auth (V2-25).
-  // Setting activeBlob -> null deterministically triggers the objectUrl useEffect cleanup to revoke once.
+  // Wipe both local and parent transient PDF state immediately on logout, 401, CF re-auth, record erase, or device revoke (V2-25).
   useEffect(() => {
     const wipe = () => {
       setLocalBlob(null)
       setWipedParentBlob(pdfBlobRef.current)
+      setPreviewError(null)
     }
-    window.addEventListener('nambox:logout', wipe)
-    window.addEventListener('nambox:unauthorized', wipe)
-    window.addEventListener(CF_REAUTH_EVENT, wipe)
+    for (const ev of FINANCE_WIPE_EVENTS) {
+      window.addEventListener(ev, wipe)
+    }
     return () => {
-      window.removeEventListener('nambox:logout', wipe)
-      window.removeEventListener('nambox:unauthorized', wipe)
-      window.removeEventListener(CF_REAUTH_EVENT, wipe)
+      for (const ev of FINANCE_WIPE_EVENTS) {
+        window.removeEventListener(ev, wipe)
+      }
     }
   }, [])
 
-  // Manage URL.createObjectURL / URL.revokeObjectURL lifecycle deterministically (pure cleanup, never in setState).
+  // Validate %PDF magic header, re-wrap strictly as application/pdf, and manage URL.revokeObjectURL deterministically.
   useEffect(() => {
     if (!activeBlob || typeof URL.createObjectURL !== 'function') {
       setObjectUrl(null)
       return
     }
-    const createdUrl = URL.createObjectURL(activeBlob)
-    setObjectUrl(createdUrl)
+    let cancelled = false
+    let createdUrl: string | null = null
+
+    void hasPdfMagicHeader(activeBlob).then((isPdf) => {
+      if (cancelled) return
+      if (!isPdf) {
+        setObjectUrl(null)
+        setPreviewError('Blocked non-PDF file: only valid PDF documents (%PDF header) can be previewed.')
+        return
+      }
+      setPreviewError(null)
+      // Re-wrap as strict application/pdf so HTML/SVG MIME types can never execute in the app origin (CWE-79).
+      const safePdfBlob = new Blob([activeBlob], { type: 'application/pdf' })
+      createdUrl = URL.createObjectURL(safePdfBlob)
+      setObjectUrl(createdUrl)
+    })
+
     return () => {
-      if (typeof URL.revokeObjectURL === 'function') {
+      cancelled = true
+      if (createdUrl && typeof URL.revokeObjectURL === 'function') {
         URL.revokeObjectURL(createdUrl)
       }
-      setObjectUrl((prev) => (prev === createdUrl ? null : prev))
+      const revoked = createdUrl
+      setObjectUrl((prev) => (revoked && prev === revoked ? null : prev))
     }
   }, [activeBlob, documentKey])
 
@@ -85,6 +131,7 @@ export function TransientPdfPreview({
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
+    setPreviewError(null)
     setWipedParentBlob(null)
     setLocalBlob(file)
   }
@@ -92,6 +139,7 @@ export function TransientPdfPreview({
   const handleCloseAndWipe = () => {
     setLocalBlob(null)
     setWipedParentBlob(pdfBlobRef.current)
+    setPreviewError(null)
   }
 
   return (
@@ -119,11 +167,19 @@ export function TransientPdfPreview({
         </div>
       ) : null}
 
+      {previewError ? (
+        <div role="alert" className={css.errorBanner} data-testid="finance-pdf-error">
+          <span>{previewError}</span>
+        </div>
+      ) : null}
+
       {objectUrl ? (
         <>
           <iframe
             title={`PDF preview for ${attachmentName ?? 'selected document'}`}
             src={objectUrl}
+            sandbox=""
+            referrerPolicy="no-referrer"
             className={css.pdfFrame}
             data-testid="finance-pdf-iframe"
           />

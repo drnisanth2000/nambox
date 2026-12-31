@@ -1,10 +1,18 @@
 // W2-D3 (PR W2-5): Compact 3-line Finance summary bridge card in Inbox Right Action Panel.
 // Shows `Vendor · Inv # · ₹Total · Checks` + 1-click `Open in Finance →` deep-link
 // or `Unlock & Parse` button when a finance PDF attachment is password-protected.
+// Never reports a check as passed when `finance_checks_passed` is absent unless validated locally.
 import type { RecordView } from '../../api/contract'
 import { formatPaiseInr } from '../../api/finance'
 import { Icon } from '../../app/icons'
 import { Link } from '../../app/router'
+import {
+  evaluateInvoiceChecks,
+  evaluateStatementSixWay,
+  extractInvoiceFromRecord,
+  extractStatementFromRecord,
+  isProtectedPhiRecord,
+} from '../../screens/Finance/types'
 import type { MailAttachmentItem } from './types'
 import css from './ProposalCommandCenter.module.css'
 
@@ -20,33 +28,9 @@ export interface FinanceBridgeSummary {
 }
 
 const FINANCE_FILENAME_RE = /(?:invoice|bill|statement|stmt|gst|receipt|ledger)/i
-const PROTECTED_SENSITIVITIES = new Set(['phi', 'vault', 'patient', 'classified'])
-const PATIENT_TAG_RE = /patient|classified/i
 
 export function isProtectedPhiMail(mail: RecordView): boolean {
-  if (mail.has_encrypted_fields) return true
-  const recSens = typeof mail.sensitivity === 'string' ? mail.sensitivity.trim().toLowerCase() : ''
-  if (recSens && PROTECTED_SENSITIVITIES.has(recSens)) return true
-
-  const fields = mail.current.fields as Record<string, unknown>
-  if (
-    fields.held === true
-    || (typeof fields.held === 'string' && fields.held.trim().length > 0)
-    || fields.patient_classified === true
-    || fields.is_patient_or_classified === true
-  ) {
-    return true
-  }
-  const fieldSens = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''
-  if (fieldSens && PROTECTED_SENSITIVITIES.has(fieldSens)) return true
-
-  for (const key of ['workspaces', 'workspace_tags', 'tags', 'nb_labels'] as const) {
-    const arr = fields[key]
-    if (Array.isArray(arr) && arr.some((v) => typeof v === 'string' && PATIENT_TAG_RE.test(v))) {
-      return true
-    }
-  }
-  return false
+  return isProtectedPhiRecord(mail)
 }
 
 export function extractFinanceBridgeSummary(
@@ -69,9 +53,18 @@ export function extractFinanceBridgeSummary(
     const totalPaise = typeof inv.grand_total_paise === 'number' && Number.isSafeInteger(inv.grand_total_paise)
       ? inv.grand_total_paise
       : null
-    const checksPassed = typeof fields.finance_checks_passed === 'boolean'
-      ? fields.finance_checks_passed
-      : true
+
+    let checksPassed: boolean | null = null
+    if (typeof fields.finance_checks_passed === 'boolean') {
+      checksPassed = fields.finance_checks_passed
+    } else {
+      const extracted = extractInvoiceFromRecord(mail)
+      if (extracted && extracted.invoice.line_items.length > 0 && extracted.invoice.invoice_date) {
+        checksPassed = evaluateInvoiceChecks(extracted.invoice).every((c) => c.passed)
+      }
+    }
+    const checksLabel =
+      checksPassed === true ? 'Checks passed' : checksPassed === false ? 'Needs review' : 'Unverified'
     const hasLockedPdf = attachments.some((a) => a.isPdf && a.passwordProtected)
     return {
       docType: 'invoice',
@@ -79,7 +72,7 @@ export function extractFinanceBridgeSummary(
       reference: invNum,
       totalFormatted: totalPaise !== null ? formatPaiseInr(totalPaise) : null,
       checksPassed,
-      checksLabel: checksPassed ? 'Checks passed' : 'Needs review',
+      checksLabel,
       passwordProtected: hasLockedPdf,
       href: hasLockedPdf
         ? `/finance?record=${encodeURIComponent(mail.id)}&tab=invoices&action=unlock`
@@ -100,9 +93,18 @@ export function extractFinanceBridgeSummary(
     const closingPaise = typeof stmt.closing_balance_paise === 'number' && Number.isSafeInteger(stmt.closing_balance_paise)
       ? stmt.closing_balance_paise
       : null
-    const checksPassed = typeof fields.finance_checks_passed === 'boolean'
-      ? fields.finance_checks_passed
-      : true
+
+    let checksPassed: boolean | null = null
+    if (typeof fields.finance_checks_passed === 'boolean') {
+      checksPassed = fields.finance_checks_passed
+    } else {
+      const extracted = extractStatementFromRecord(mail)
+      if (extracted) {
+        checksPassed = evaluateStatementSixWay(extracted.statement).passed
+      }
+    }
+    const checksLabel =
+      checksPassed === true ? '6/6 Checks passed' : checksPassed === false ? 'Needs review' : 'Unverified'
     const hasLockedPdf = attachments.some((a) => a.isPdf && a.passwordProtected)
     return {
       docType: 'statement',
@@ -110,7 +112,7 @@ export function extractFinanceBridgeSummary(
       reference: mask,
       totalFormatted: closingPaise !== null ? `Closing ${formatPaiseInr(closingPaise)}` : null,
       checksPassed,
-      checksLabel: checksPassed ? '6/6 Checks passed' : 'Needs review',
+      checksLabel,
       passwordProtected: hasLockedPdf,
       href: hasLockedPdf
         ? `/finance?record=${encodeURIComponent(mail.id)}&tab=statements&action=unlock`

@@ -129,6 +129,8 @@ export interface ActionParamsByType {
     target_kind: 'workspace' | 'department';
     workspace_key: string;
     department_key?: string;
+    base_record_id?: string | null;
+    base_version_id?: string | null;
     title: string;
     before_text: string;
     after_text: string;

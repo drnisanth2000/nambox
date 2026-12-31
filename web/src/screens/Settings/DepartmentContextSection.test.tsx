@@ -343,4 +343,100 @@ describe('DepartmentContextSection (V2-38)', () => {
       window.removeEventListener('nambox:unauthorized', unauthSpy)
     }
   })
+
+  it('renders whitespace-only diff fallback and uses a fresh Idempotency-Key after a definitive 423 Kill Switch rejection (Minor #6, #10)', async () => {
+    const proposalId = '0190e000-0000-7000-8000-000000004230'
+    const seenApproveKeys: string[] = []
+    let applied = false
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.startsWith('/api/v1/context/departments') && method === 'GET') {
+        return jsonResponse({ overlays: [] })
+      }
+      if (url.startsWith('/api/v1/context/diffs') && method === 'GET') {
+        return jsonResponse({
+          diffs: applied
+            ? []
+            : [
+                {
+                  proposal: {
+                    id: proposalId,
+                    action_type: 'context.update_diff',
+                    params: {},
+                    action_hash: 'd'.repeat(64),
+                    state: 'pending',
+                    origin: 'agent',
+                    on_behalf_of: null,
+                    rationale: 'Paragraph spacing update',
+                    expires_at: '2026-12-31T23:59:00Z',
+                    about_record_id: null,
+                    created_at: '2026-12-31T10:00:00Z',
+                    decided_at: null,
+                    outcome: null,
+                    receipt: null,
+                    owner_note: null,
+                  },
+                  diff: {
+                    target_kind: 'workspace',
+                    workspace_key: 'company',
+                    department_key: null,
+                    title: 'Company',
+                    before_text: 'Line A\nLine B',
+                    after_text: 'Line A\n\nLine B',
+                    removed_lines: [],
+                    added_lines: [],
+                    rationale: 'Paragraph spacing update',
+                  },
+                },
+              ],
+        })
+      }
+      if (url.includes(`/api/v1/actions/${proposalId}/approve`) && method === 'POST') {
+        const headers = init?.headers as Record<string, string> | undefined
+        seenApproveKeys.push(headers?.['idempotency-key'] ?? '')
+        if (seenApproveKeys.length === 1) {
+          return jsonResponse({ code: 'kill_switch', message: 'The kill switch is on' }, 423)
+        }
+        return jsonResponse({ id: proposalId, state: 'approved' }, 200)
+      }
+      if (url.includes(`/api/v1/context/diffs/${proposalId}/apply`) && method === 'POST') {
+        applied = true
+        return jsonResponse({
+          proposal_id: proposalId,
+          record_id: 'rec-ws-1',
+          version_id: 'ver-2',
+          target_kind: 'workspace',
+          workspace_key: 'company',
+          department_key: null,
+          applied_at: '2026-12-31T12:20:00Z',
+        })
+      }
+      return jsonResponse({}, 404)
+    })
+
+    render(<DepartmentContextSection fetchImpl={fetchMock} />)
+
+    // Whitespace-only fallback renders both before and after blocks
+    await waitFor(() => {
+      expect(screen.getByTestId(`context-diff-card-${proposalId}`)).toBeTruthy()
+    })
+    const card = screen.getByTestId(`context-diff-card-${proposalId}`)
+    expect(card.querySelector('[data-diff-line="whitespace-before"]')).toBeTruthy()
+    expect(card.querySelector('[data-diff-line="whitespace-after"]')).toBeTruthy()
+
+    // First attempt gets 423 Kill Switch; retry uses a FRESH Idempotency-Key and succeeds!
+    fireEvent.click(screen.getByTestId(`approve-diff-${proposalId}`))
+    await waitFor(() => {
+      expect(seenApproveKeys).toHaveLength(1)
+    })
+
+    fireEvent.click(screen.getByTestId(`approve-diff-${proposalId}`))
+    await waitFor(() => {
+      expect(screen.getByTestId('no-pending-context-diffs')).toBeTruthy()
+    })
+    expect(seenApproveKeys).toHaveLength(2)
+    expect(seenApproveKeys[0]).not.toBe(seenApproveKeys[1])
+  })
 })

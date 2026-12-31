@@ -201,6 +201,8 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
     },
     optional: {
       department_key: (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
+      base_record_id: (v) => v === null || uuid(v),
+      base_version_id: (v) => v === null || uuid(v),
       source_record_ids: list(uuid),
     },
   },
@@ -280,13 +282,18 @@ export function checkActionParams(type: ActionType, params: Params): Params {
     if ((params.before_text as string).trim() === (params.after_text as string).trim()) {
       throw invalid('after_text must differ from before_text');
     }
-    if (Array.isArray(params.source_record_ids)) {
-      return {
-        ...params,
-        source_record_ids: [...new Set((params.source_record_ids as string[]).map((id) => id.toLowerCase()))].sort(),
-      };
+    const baseRec = params.base_record_id;
+    const baseVer = params.base_version_id;
+    if ((baseRec === null) !== (baseVer === null) && (baseRec !== undefined || baseVer !== undefined)) {
+      throw invalid('base_record_id and base_version_id must either both be UUIDs or both be null');
     }
-    return params;
+    const normalized: Params = { ...params };
+    if (typeof baseRec === 'string') normalized.base_record_id = baseRec.toLowerCase();
+    if (typeof baseVer === 'string') normalized.base_version_id = baseVer.toLowerCase();
+    if (Array.isArray(params.source_record_ids)) {
+      normalized.source_record_ids = [...new Set((params.source_record_ids as string[]).map((id) => id.toLowerCase()))].sort();
+    }
+    return normalized;
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };

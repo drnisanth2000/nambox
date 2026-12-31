@@ -83,12 +83,13 @@ export interface ContextDiffPreview {
   target_kind: 'workspace' | 'department';
   workspace_key: string;
   department_key: string | null;
+  base_record_id: string | null;
+  base_version_id: string | null;
   title: string;
   before_text: string;
   after_text: string;
   added_lines: string[];
   removed_lines: string[];
-  pinned_facts?: string[];
   rationale: string;
   source_record_ids?: string[];
 }
@@ -148,12 +149,19 @@ export class ContextDiffStateError extends Error {
     | 'not_found'
     | 'proposal_not_approved'
     | 'already_applied'
+    | 'stale_proposal'
     | 'hash_mismatch'
     | 'kill_switch';
 
   constructor(
     status: 404 | 409 | 422 | 423,
-    code: 'not_found' | 'proposal_not_approved' | 'already_applied' | 'hash_mismatch' | 'kill_switch',
+    code:
+      | 'not_found'
+      | 'proposal_not_approved'
+      | 'already_applied'
+      | 'stale_proposal'
+      | 'hash_mismatch'
+      | 'kill_switch',
     message: string,
   ) {
     super(message);
@@ -324,6 +332,8 @@ function paramsToDiffPreview(params: Record<string, unknown>): ContextDiffPrevie
     target_kind: params.target_kind === 'department' ? 'department' : 'workspace',
     workspace_key: typeof params.workspace_key === 'string' ? params.workspace_key : 'unknown',
     department_key: typeof params.department_key === 'string' ? params.department_key : null,
+    base_record_id: typeof params.base_record_id === 'string' ? params.base_record_id : null,
+    base_version_id: typeof params.base_version_id === 'string' ? params.base_version_id : null,
     title: typeof params.title === 'string' ? params.title : '',
     before_text: typeof params.before_text === 'string' ? params.before_text : '',
     after_text: typeof params.after_text === 'string' ? params.after_text : '',
@@ -333,9 +343,6 @@ function paramsToDiffPreview(params: Record<string, unknown>): ContextDiffPrevie
     removed_lines: Array.isArray(params.removed_lines)
       ? params.removed_lines.filter((x): x is string => typeof x === 'string')
       : [],
-    ...(Array.isArray(params.pinned_facts)
-      ? { pinned_facts: params.pinned_facts.filter((x): x is string => typeof x === 'string') }
-      : {}),
     rationale: typeof params.rationale === 'string' ? params.rationale : '',
     ...(Array.isArray(params.source_record_ids)
       ? { source_record_ids: params.source_record_ids.filter((x): x is string => typeof x === 'string') }
@@ -446,6 +453,8 @@ export function computeLineDiff(beforeText: string, afterText: string): {
 /**
  * Formats a composed Workspace + optional Department Overlay into a concise, sanitized
  * prompt block capped at `maxTokens` (default 500 tokens / 2000 chars).
+ * When both workspace and department sections are present, reserves at least 40% of the
+ * body budget for the department overlay so a long workspace summary cannot truncate it out.
  */
 export function formatEffectiveContextForPrompt(
   workspaceCard: WorkspaceContextCard | null,
@@ -457,8 +466,10 @@ export function formatEffectiveContextForPrompt(
   if (safeMaxTokens <= 0) return '';
   const maxChars = Math.min(safeMaxTokens, DEFAULT_CONTEXT_MAX_TOKENS) * CHARS_PER_TOKEN;
 
-  const sections: string[] = [];
-  const pushSection = (label: string, title: string, pinnedFacts: readonly string[], summary: string) => {
+  const header = 'Effective context (non-identifying operational summary):';
+  if (header.length >= maxChars) return header.slice(0, maxChars);
+
+  const buildSection = (label: string, title: string, pinnedFacts: readonly string[], summary: string): string => {
     const cleanTitle = sanitizePromptText(title);
     const lines: string[] = [`[${sanitizePromptText(label)}]${cleanTitle ? ` ${cleanTitle}` : ''}`];
     if (pinnedFacts.length > 0) {
@@ -471,30 +482,47 @@ export function formatEffectiveContextForPrompt(
     if (cleanSummary) {
       lines.push(`Summary: ${cleanSummary}`);
     }
-    sections.push(lines.join('\n'));
+    return lines.join('\n');
   };
 
-  if (workspaceCard) {
-    pushSection(
-      `workspace:${workspaceCard.workspace_key}`,
-      workspaceCard.title,
-      workspaceCard.pinned_facts,
-      workspaceCard.summary,
-    );
-  }
-  if (departmentOverlay) {
-    pushSection(
-      `department:${departmentOverlay.workspace_key}/${departmentOverlay.department_key}`,
-      departmentOverlay.title,
-      departmentOverlay.pinned_facts,
-      departmentOverlay.summary,
-    );
+  const clamp = (text: string, limit: number): string => {
+    if (limit <= 0) return '';
+    if (text.length <= limit) return text;
+    if (limit === 1) return '…';
+    return `${text.slice(0, limit - 1).trimEnd()}…`;
+  };
+
+  const bodyBudget = maxChars - header.length - 1;
+  const wsRaw = workspaceCard
+    ? buildSection(
+        `workspace:${workspaceCard.workspace_key}`,
+        workspaceCard.title,
+        workspaceCard.pinned_facts,
+        workspaceCard.summary,
+      )
+    : '';
+  const deptRaw = departmentOverlay
+    ? buildSection(
+        `department:${departmentOverlay.workspace_key}/${departmentOverlay.department_key}`,
+        departmentOverlay.title,
+        departmentOverlay.pinned_facts,
+        departmentOverlay.summary,
+      )
+    : '';
+
+  if (wsRaw && deptRaw) {
+    const usable = Math.max(0, bodyBudget - 1); // 1 char for newline between sections
+    const minDeptBudget = Math.floor(usable * 0.4);
+    const maxWsBudget = usable - minDeptBudget;
+    const wsBudget = Math.min(wsRaw.length, Math.max(maxWsBudget, usable - deptRaw.length));
+    const wsFinal = clamp(wsRaw, wsBudget);
+    const deptBudget = Math.max(0, usable - wsFinal.length);
+    const deptFinal = clamp(deptRaw, deptBudget);
+    return `${header}\n${wsFinal}\n${deptFinal}`;
   }
 
-  const header = 'Effective context (non-identifying operational summary):';
-  const combined = `${header}\n${sections.join('\n')}`;
-  if (combined.length <= maxChars) return combined;
-  return `${combined.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+  const single = wsRaw || deptRaw;
+  return `${header}\n${clamp(single, bodyBudget)}`;
 }
 
 export class DepartmentContextService {
@@ -923,6 +951,8 @@ export class DepartmentContextService {
       target_kind: targetKind,
       workspace_key: workspaceKey,
       ...(departmentKey ? { department_key: departmentKey } : {}),
+      base_record_id: existing ? existing.record_id : null,
+      base_version_id: existing ? existing.version_id : null,
       title,
       before_text: beforeText,
       after_text: afterText,
@@ -1018,7 +1048,36 @@ export class DepartmentContextService {
     const now = this.now();
     const appliedAt = now.toISOString();
 
-    return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+    type RefusalAuditSpec = {
+      action: string;
+      reason: string;
+      detail: Json;
+      error: Error;
+    };
+
+    const outcome = await withTenant(this.o.sql, this.o.tenantId, async (tx): Promise<
+      { ok: true; result: ApplyContextDiffResult } | { ok: false; refusal: RefusalAuditSpec }
+    > => {
+      // Consistent lock order (Minor #4):
+      // 1) Read proposal row without FOR UPDATE to identify its target scope.
+      const [peek] = await tx<ActionProposalRow[]>`
+        SELECT * FROM action_proposals
+        WHERE id = ${input.proposal_id}`;
+      if (!peek || peek.action_type !== 'context.update_diff') {
+        throw new ContextDiffStateError(404, 'not_found', 'Context diff proposal not found');
+      }
+      const peekDiff = paramsToDiffPreview(peek.params);
+      const lockKey = peekDiff.target_kind === 'department' && peekDiff.department_key
+        ? `${this.o.tenantId}:dept_context:${peekDiff.workspace_key}:${peekDiff.department_key}`
+        : `${this.o.tenantId}:context_card:${peekDiff.workspace_key}`;
+
+      // 2) Take the target's advisory lock.
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`;
+
+      // 3) Lock the tenant audit head (matching ServerApi._lockAuditHead order).
+      await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${this.o.tenantId} FOR UPDATE`;
+
+      // 4) Re-read the proposal row FOR UPDATE and verify target scope did not change.
       const [row] = await tx<ActionProposalRow[]>`
         SELECT * FROM action_proposals
         WHERE id = ${input.proposal_id}
@@ -1026,22 +1085,34 @@ export class DepartmentContextService {
       if (!row || row.action_type !== 'context.update_diff') {
         throw new ContextDiffStateError(404, 'not_found', 'Context diff proposal not found');
       }
-
-      // 1. Kill Switch check (423).
-      const [ks] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
-      if (ks?.is_on) {
-        await appendAuditEvent(tx, this.o.tenantId, {
-          actorId: actor.id,
-          actorKind: actor.kind,
-          action: 'context.diff_apply',
-          outcome: 'refused',
-          reason: 'kill_switch',
-          detail: { action_proposal_id: row.id },
-        });
-        throw new ContextDiffStateError(423, 'kill_switch', 'The kill switch is on; context diff cannot be applied');
+      const lockedPeek = paramsToDiffPreview(row.params);
+      if (
+        lockedPeek.target_kind !== peekDiff.target_kind
+        || lockedPeek.workspace_key !== peekDiff.workspace_key
+        || lockedPeek.department_key !== peekDiff.department_key
+      ) {
+        throw new ContextDiffStateError(
+          422,
+          'hash_mismatch',
+          'Proposal target changed concurrently before apply',
+        );
       }
 
-      // 2. State check: MUST be explicitly approved and not yet applied.
+      // 5) Kill Switch check (423) — record refusal audit outside rolled-back tx (Minor #5).
+      const [ks] = await tx<{ is_on: boolean }[]>`SELECT is_on FROM kill_switches`;
+      if (ks?.is_on) {
+        return {
+          ok: false,
+          refusal: {
+            action: 'context.diff_apply',
+            reason: 'kill_switch',
+            detail: { action_proposal_id: row.id },
+            error: new ContextDiffStateError(423, 'kill_switch', 'The kill switch is on; context diff cannot be applied'),
+          },
+        };
+      }
+
+      // 6) State check: MUST be explicitly approved and not yet applied.
       if (row.state !== 'approved') {
         throw new ContextDiffStateError(
           409,
@@ -1057,7 +1128,7 @@ export class DepartmentContextService {
         );
       }
 
-      // 3. Hash-binding check (detects both client mismatch and post-approval DB tampering).
+      // 7) Hash-binding check (detects both client mismatch and post-approval DB tampering).
       if (input.shown_action_hash !== undefined && input.shown_action_hash !== row.action_hash) {
         throw new ContextDiffStateError(
           422,
@@ -1080,24 +1151,41 @@ export class DepartmentContextService {
       const workspaceKey = diff.workspace_key;
       const departmentKey = diff.department_key;
 
-      // 4. Fail-closed PHI key, source record, and C3 strict leak re-check before writing.
+      // 8) Fail-closed PHI key, source record, and C3 strict leak re-check before writing.
       if (isBlockedPhiKey(workspaceKey) || (departmentKey !== null && isBlockedPhiKey(departmentKey))) {
-        await appendAuditEvent(tx, this.o.tenantId, {
-          actorId: actor.id,
-          actorKind: actor.kind,
-          action: 'context.diff_apply',
-          outcome: 'refused',
-          reason: 'phi_key_blocked',
-          detail: { action_proposal_id: row.id, target_kind: targetKind },
-        });
-        throw new DepartmentContextPhiBlockedError(
-          'department_context_phi_blocked',
-          'Clinic, Patient, Classified, PHI, and Vault scopes cannot be updated by context diffs',
-        );
+        return {
+          ok: false,
+          refusal: {
+            action: 'context.diff_apply',
+            reason: 'phi_key_blocked',
+            detail: { action_proposal_id: row.id, target_kind: targetKind },
+            error: new DepartmentContextPhiBlockedError(
+              'department_context_phi_blocked',
+              'Clinic, Patient, Classified, PHI, and Vault scopes cannot be updated by context diffs',
+            ),
+          },
+        };
       }
 
       if (diff.source_record_ids && diff.source_record_ids.length > 0) {
-        await this.assertSourceRecordsSafeInTx(tx, diff.source_record_ids, actor, 'context.diff_apply');
+        const hasProtected = await this.hasProtectedSourceRecordsInTx(tx, diff.source_record_ids);
+        if (hasProtected) {
+          return {
+            ok: false,
+            refusal: {
+              action: 'context.diff_apply',
+              reason: 'source_record_protected',
+              detail: {
+                action_proposal_id: row.id,
+                source_count: diff.source_record_ids.length,
+              },
+              error: new DepartmentContextPhiBlockedError(
+                'context_source_phi_blocked',
+                'Patient / Classified, PHI, Vault, or Held records cannot feed or update context overlays',
+              ),
+            },
+          };
+        }
       }
 
       const leakCtx = {
@@ -1110,33 +1198,28 @@ export class DepartmentContextService {
         ...(departmentKey ? { department_key: departmentKey } : {}),
         title: diff.title,
         after_text: diff.after_text,
-        ...(diff.pinned_facts ? { pinned_facts: diff.pinned_facts } : {}),
       };
       const leakRes = checkLeak(leakPayload, leakCtx);
-      const phiTermHit = hasBlockedPhiTerms([
-        diff.title,
-        diff.after_text,
-        ...(diff.pinned_facts ?? []),
-      ]);
+      const phiTermHit = hasBlockedPhiTerms([diff.title, diff.after_text]);
       if (!leakRes.ok || phiTermHit) {
         const hits: HitKind[] = leakRes.ok ? ['health_id'] : [...leakRes.hits];
-        await appendAuditEvent(tx, this.o.tenantId, {
-          actorId: actor.id,
-          actorKind: actor.kind,
-          action: 'context.diff_apply',
-          outcome: 'refused',
-          reason: 'leak_check_hit',
-          detail: {
-            action_proposal_id: row.id,
-            target_kind: targetKind,
-            strict: true,
-            hits,
+        return {
+          ok: false,
+          refusal: {
+            action: 'context.diff_apply',
+            reason: 'leak_check_hit',
+            detail: {
+              action_proposal_id: row.id,
+              target_kind: targetKind,
+              strict: true,
+              hits,
+            },
+            error: new ContextCardPiiBlockedError(hits),
           },
-        });
-        throw new ContextCardPiiBlockedError(hits);
+        };
       }
 
-      // 4b. Defense-in-depth word & character limit enforcement before writing (Critical #1, Major #6).
+      // 8b) Defense-in-depth word & character limit enforcement before writing (Critical #1, Major #6).
       const maxWords = targetKind === 'department' ? MAX_DEPARTMENT_SUMMARY_WORDS : MAX_CONTEXT_SUMMARY_WORDS;
       if (diff.after_text.length > MAX_SUMMARY_CHARS) {
         throw new ContextCardValidationError(
@@ -1151,13 +1234,38 @@ export class DepartmentContextService {
         );
       }
 
-      // 5. Write new immutable record_version on target canonical record.
+      // 9) Load target under advisory lock and verify base_record_id/base_version_id identity (Major #1).
+      const existing = targetKind === 'department' && departmentKey
+        ? await this.loadDepartmentRow(tx, workspaceKey, departmentKey, true)
+        : await this.loadWorkspaceRow(tx, workspaceKey, true);
+
+      const expectedRecId = diff.base_record_id ? diff.base_record_id.toLowerCase() : null;
+      const expectedVerId = diff.base_version_id ? diff.base_version_id.toLowerCase() : null;
+      if (expectedRecId === null) {
+        if (existing !== null) {
+          throw new ContextDiffStateError(
+            409,
+            'stale_proposal',
+            'Target context overlay was created after this diff was proposed; please re-propose against the current version',
+          );
+        }
+      } else if (
+        existing === null
+        || existing.record_id.toLowerCase() !== expectedRecId
+        || existing.version_id.toLowerCase() !== (expectedVerId ?? '')
+      ) {
+        throw new ContextDiffStateError(
+          409,
+          'stale_proposal',
+          'Target context overlay was modified or deleted after this diff was proposed; please re-propose against the current version',
+        );
+      }
+
+      // 10) Write new immutable record_version on target canonical record.
       let recordId: string;
       let versionId: string;
 
       if (targetKind === 'department' && departmentKey) {
-        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:dept_context:${workspaceKey}:${departmentKey}`}, 0))`;
-        const existing = await this.loadDepartmentRow(tx, workspaceKey, departmentKey, true);
         const existingFacts = existing && Array.isArray(existing.fields.pinned_facts)
           ? existing.fields.pinned_facts.filter((x): x is string => typeof x === 'string')
           : [];
@@ -1225,8 +1333,6 @@ export class DepartmentContextService {
           versionId = changed.versionId;
         }
       } else {
-        await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`${this.o.tenantId}:context_card:${workspaceKey}`}, 0))`;
-        const existing = await this.loadWorkspaceRow(tx, workspaceKey, true);
         const existingFacts = existing && Array.isArray(existing.fields.pinned_facts)
           ? existing.fields.pinned_facts.filter((x): x is string => typeof x === 'string')
           : [];
@@ -1292,7 +1398,7 @@ export class DepartmentContextService {
         }
       }
 
-      // 6. Settle action_proposals row with receipt.
+      // 11) Settle action_proposals row with receipt.
       const receipt = {
         record_id: recordId,
         version_id: versionId,
@@ -1308,15 +1414,35 @@ export class DepartmentContextService {
          WHERE id = ${row.id}`;
 
       return {
-        proposal_id: row.id,
-        record_id: recordId,
-        version_id: versionId,
-        target_kind: targetKind,
-        workspace_key: workspaceKey,
-        department_key: departmentKey,
-        applied_at: appliedAt,
+        ok: true,
+        result: {
+          proposal_id: row.id,
+          record_id: recordId,
+          version_id: versionId,
+          target_kind: targetKind,
+          workspace_key: workspaceKey,
+          department_key: departmentKey,
+          applied_at: appliedAt,
+        },
       };
     });
+
+    if (!outcome.ok) {
+      // Persist refusal audit event in its own committed transaction BEFORE throwing (Minor #5).
+      await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        await appendAuditEvent(tx, this.o.tenantId, {
+          actorId: actor.id,
+          actorKind: actor.kind,
+          action: outcome.refusal.action,
+          outcome: 'refused',
+          reason: outcome.refusal.reason,
+          detail: outcome.refusal.detail,
+        });
+      });
+      throw outcome.refusal.error;
+    }
+
+    return outcome.result;
   }
 
   private async assertSourceRecordsSafe(
@@ -1324,17 +1450,34 @@ export class DepartmentContextService {
     actor: { id: string | null; kind: ActorKind },
     auditAction: string,
   ): Promise<void> {
-    await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
-      await this.assertSourceRecordsSafeInTx(tx, sourceIds, actor, auditAction);
-    });
+    const hasProtected = await withTenant(this.o.sql, this.o.tenantId, async (tx) =>
+      this.hasProtectedSourceRecordsInTx(tx, sourceIds),
+    );
+    if (hasProtected) {
+      // Persist refusal audit event in a separate committed transaction BEFORE throwing (Minor #5).
+      await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
+        await appendAuditEvent(tx, this.o.tenantId, {
+          actorId: actor.id,
+          actorKind: actor.kind,
+          action: auditAction,
+          outcome: 'refused',
+          reason: 'source_record_protected',
+          detail: {
+            source_count: sourceIds.length,
+          },
+        });
+      });
+      throw new DepartmentContextPhiBlockedError(
+        'context_source_phi_blocked',
+        'Patient / Classified, PHI, Vault, or Held records cannot feed or update context overlays',
+      );
+    }
   }
 
-  private async assertSourceRecordsSafeInTx(
+  private async hasProtectedSourceRecordsInTx(
     tx: TransactionSql,
     sourceIds: readonly string[],
-    actor: { id: string | null; kind: ActorKind },
-    auditAction: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const protectedRows = await tx<{ id: string }[]>`
       SELECT r.id
       FROM records r
@@ -1362,22 +1505,7 @@ export class DepartmentContextService {
           )
         )
       LIMIT 1`;
-    if (protectedRows.length > 0) {
-      await appendAuditEvent(tx, this.o.tenantId, {
-        actorId: actor.id,
-        actorKind: actor.kind,
-        action: auditAction,
-        outcome: 'refused',
-        reason: 'source_record_protected',
-        detail: {
-          source_count: sourceIds.length,
-        },
-      });
-      throw new DepartmentContextPhiBlockedError(
-        'context_source_phi_blocked',
-        'Patient / Classified, PHI, Vault, or Held records cannot feed or update context overlays',
-      );
-    }
+    return protectedRows.length > 0;
   }
 
   private async assertLeakAndPhiFree(opts: {

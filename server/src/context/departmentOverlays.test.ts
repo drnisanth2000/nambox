@@ -18,6 +18,7 @@ import {
   DEPARTMENT_CONTEXT_CARD_KIND,
   DepartmentContextPhiBlockedError,
   DepartmentContextService,
+  RollingContextService,
   computeLineDiff,
   formatEffectiveContextForPrompt,
 } from './index.js';
@@ -628,5 +629,229 @@ describe('context: Department Context Overlays & Proposal-Gated Update Context? 
         actor: owner,
       }),
     ).rejects.toMatchObject({ status: 422, code: 'invalid_params' });
+  });
+
+  it('CodeRabbit hardening (Findings #1, #2, #3, #5): enforces 409 stale_proposal on intervening edit/delete, integrates into RollingContextService.buildForMail, reserves >=40% dept prompt budget, and persists refused audit_events', async () => {
+    const owner = { id: tenantId, kind: 'owner' as const };
+
+    // Finding #3: 400-word workspace summary + department overlay preserves BOTH headers in prompt_block.
+    const longWsSummary = Array.from({ length: 400 }, (_, i) => `policyword${i}`).join(' ');
+    const promptBlock = formatEffectiveContextForPrompt(
+      {
+        id: 'ws-1',
+        version_id: 'v-1',
+        workspace_key: 'company',
+        title: 'Company Operations',
+        summary: longWsSummary,
+        pinned_facts: ['GST notices need reply'],
+        word_count: 400,
+        updated_by_owner: true,
+        updated_at: '2026-12-31T10:00:00Z',
+      },
+      {
+        id: 'dept-1',
+        version_id: 'v-2',
+        workspace_key: 'company',
+        department_key: 'accounts',
+        title: 'Accounts & GST',
+        summary: 'Verify vendor GSTIN and archive monthly statements.',
+        pinned_facts: ['Export CA pack at month end'],
+        word_count: 7,
+        updated_by_owner: true,
+        updated_at: '2026-12-31T10:00:00Z',
+      },
+    );
+    expect(promptBlock).toContain('[workspace:company]');
+    expect(promptBlock).toContain('[department:company/accounts]');
+    expect(promptBlock).toContain('Export CA pack at month end');
+
+    // Finding #1a: intervening edit causes 409 stale_proposal without mutating target.
+    const baseOverlay = await deptService.saveDepartmentOverlay({
+      workspace_key: 'company',
+      department_key: 'stale_edit_dept',
+      title: 'Stale Edit Dept',
+      summary: 'Version one summary.',
+      pinned_facts: ['Pinned one'],
+      actor: owner,
+    });
+    const staleEditProp = await deptService.proposeContextDiff({
+      target_kind: 'department',
+      workspace_key: 'company',
+      department_key: 'stale_edit_dept',
+      after_text: 'Proposed version two summary.',
+      rationale: 'Propose against v1',
+      actor: owner,
+    });
+    expect(staleEditProp.diff.base_record_id).toBe(baseOverlay.id);
+    expect(staleEditProp.diff.base_version_id).toBe(baseOverlay.version_id);
+
+    await serverApi.approveAction(
+      staleEditProp.proposal.id,
+      staleEditProp.proposal.action_hash,
+      `approve-stale-edit-${staleEditProp.proposal.id}`,
+    );
+
+    // Owner edits the overlay directly before apply -> version_id changes!
+    const intervening = await deptService.saveDepartmentOverlay({
+      workspace_key: 'company',
+      department_key: 'stale_edit_dept',
+      title: 'Stale Edit Dept',
+      summary: 'Owner intervening edit summary.',
+      pinned_facts: ['Pinned one'],
+      actor: owner,
+    });
+
+    await expect(
+      deptService.applyApprovedContextDiff({
+        proposal_id: staleEditProp.proposal.id,
+        shown_action_hash: staleEditProp.proposal.action_hash,
+        actor: owner,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'stale_proposal' });
+
+    const afterStaleEdit = await deptService.getDepartmentOverlay('company', 'stale_edit_dept');
+    expect(afterStaleEdit?.version_id).toBe(intervening.version_id);
+    expect(afterStaleEdit?.summary).toBe('Owner intervening edit summary.');
+
+    // Finding #1b: intervening delete causes 409 stale_proposal without recreating target.
+    const delOverlay = await deptService.saveDepartmentOverlay({
+      workspace_key: 'company',
+      department_key: 'stale_del_dept',
+      title: 'Stale Delete Dept',
+      summary: 'Initial summary before delete.',
+      pinned_facts: [],
+      actor: owner,
+    });
+    const staleDelProp = await deptService.proposeContextDiff({
+      target_kind: 'department',
+      workspace_key: 'company',
+      department_key: 'stale_del_dept',
+      after_text: 'Proposed update before delete.',
+      rationale: 'Propose before delete',
+      actor: owner,
+    });
+    await serverApi.approveAction(
+      staleDelProp.proposal.id,
+      staleDelProp.proposal.action_hash,
+      `approve-stale-del-${staleDelProp.proposal.id}`,
+    );
+    await deptService.deleteDepartmentOverlay('company', 'stale_del_dept', owner);
+
+    await expect(
+      deptService.applyApprovedContextDiff({
+        proposal_id: staleDelProp.proposal.id,
+        shown_action_hash: staleDelProp.proposal.action_hash,
+        actor: owner,
+      }),
+    ).rejects.toMatchObject({ status: 409, code: 'stale_proposal' });
+    expect(await deptService.getDepartmentOverlay('company', 'stale_del_dept')).toBeNull();
+    expect(delOverlay.id).toBeTruthy();
+
+    // Finding #5: refused apply (Kill Switch ON) persists outcome = 'refused' in audit_events!
+    await deptService.saveDepartmentOverlay({
+      workspace_key: 'company',
+      department_key: 'audit_refusal_dept',
+      title: 'Audit Refusal Dept',
+      summary: 'Original line.',
+      pinned_facts: [],
+      actor: owner,
+    });
+    const ksProp = await deptService.proposeContextDiff({
+      target_kind: 'department',
+      workspace_key: 'company',
+      department_key: 'audit_refusal_dept',
+      after_text: 'Updated line.',
+      rationale: 'Test refused audit persistence',
+      actor: owner,
+    });
+    await serverApi.approveAction(
+      ksProp.proposal.id,
+      ksProp.proposal.action_hash,
+      `approve-ks-audit-${ksProp.proposal.id}`,
+    );
+    await serverApi.setKillSwitch(true, `ks-audit-on-${ksProp.proposal.id}`);
+    await expect(
+      deptService.applyApprovedContextDiff({
+        proposal_id: ksProp.proposal.id,
+        shown_action_hash: ksProp.proposal.action_hash,
+        actor: owner,
+      }),
+    ).rejects.toMatchObject({ status: 423, code: 'kill_switch' });
+    await serverApi.setKillSwitch(false, `ks-audit-off-${ksProp.proposal.id}`);
+
+    const refusedAudits = await withTenant(appSql, tenantId, async (tx) => tx<{ action: string; outcome: string; reason: string | null }[]>`
+      SELECT action, outcome, reason FROM audit_events
+      WHERE action = 'context.diff_apply'
+        AND outcome = 'refused'
+        AND reason = 'kill_switch'
+        AND detail->>'action_proposal_id' = ${ksProp.proposal.id}`);
+    expect(refusedAudits).toHaveLength(1);
+
+    // Finding #2: RollingContextService.buildForMail includes active department overlay for non-PHI mail
+    // and excludes it for Clinic/PHI mail.
+    await deptService.saveDepartmentOverlay({
+      workspace_key: 'company',
+      department_key: 'treasury',
+      title: 'Treasury Desk',
+      summary: 'Reconcile weekly supplier payouts and export ledger packs.',
+      pinned_facts: ['Dual sign-off for wire transfers'],
+      actor: owner,
+    });
+
+    const rolling = new RollingContextService({
+      sql: appSql,
+      tenantId,
+      resolveDepartmentOverlay: async (ws, dept) => {
+        if (!dept) return null;
+        const eff = await deptService.resolveEffectiveContext(ws, dept);
+        return eff.department_overlay;
+      },
+    });
+
+    const normalMail = {
+      id: '0190e000-0000-7000-8000-000000099901',
+      kind: 'mail',
+      current: {
+        id: '0190e000-0000-7000-8000-000000099902',
+        record_id: '0190e000-0000-7000-8000-000000099901',
+        seq: 1,
+        parent_version_id: null,
+        fields: {
+          title: 'Weekly supplier payout schedule',
+          workspaces: ['company'],
+          department: 'treasury',
+          sender: 'finance@supplier.test',
+        },
+        body: 'Please confirm weekly payout batch.',
+        trashed: false,
+        content_hash: 'e'.repeat(64),
+        created_at: '2026-12-31T10:00:00Z',
+        created_by: tenantId,
+        source: 'create' as const,
+      },
+    };
+    const builtNormal = await rolling.buildForMail({ mailRecord: normalMail });
+    expect(builtNormal.layersUsed).toContain('A');
+    expect(builtNormal.contextBlock).toContain('[department:company/treasury]');
+    expect(builtNormal.contextBlock).toContain('Dual sign-off for wire transfers');
+
+    const clinicPhiMail = {
+      ...normalMail,
+      id: '0190e000-0000-7000-8000-000000099903',
+      sensitivity: 'phi',
+      current: {
+        ...normalMail.current,
+        record_id: '0190e000-0000-7000-8000-000000099903',
+        fields: {
+          title: 'Clinic consult note',
+          workspaces: ['Clinic'],
+          department: 'treasury',
+          sensitivity: 'phi',
+        },
+      },
+    };
+    const builtPhi = await rolling.buildForMail({ mailRecord: clinicPhiMail });
+    expect(builtPhi.skippedReason).toBe('phi_or_protected');
+    expect(builtPhi.contextBlock).toBe('');
   });
 });

@@ -68,9 +68,15 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
 
   const mountedRef = useRef(true)
   const wipeGenRef = useRef(0)
+  const dataGenRef = useRef(0)
+  const editingKeyRef = useRef<string | null>(null)
+  editingKeyRef.current = editingKey
+  const approvalKeysRef = useRef<Map<string, string>>(new Map())
 
   const wipeMemoryState = useCallback(() => {
     wipeGenRef.current += 1
+    dataGenRef.current += 1
+    approvalKeysRef.current.clear()
     setOverlays([])
     setDiffs([])
     setEditingKey(null)
@@ -100,10 +106,11 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
 
   const loadAll = useCallback(async () => {
     const gen = wipeGenRef.current
+    const dataGen = dataGenRef.current
     setLoading(true)
     setErrorMsg(null)
     try {
-      const opts = { ...(fetchImpl ? { fetchImpl } : {}), silent401: true }
+      const opts = fetchImpl ? { fetchImpl } : undefined
       const [overlayList, diffList] = await Promise.all([
         listDepartmentOverlays(undefined, opts).catch((err) => {
           if (err instanceof ContextApiError && (err.status === 404 || err.status === 501)) return []
@@ -114,7 +121,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
           throw err
         }),
       ])
-      if (!mountedRef.current || wipeGenRef.current !== gen) return
+      if (!mountedRef.current || wipeGenRef.current !== gen || dataGenRef.current !== dataGen) return
       setOverlays(overlayList)
       setDiffs(diffList)
     } catch (err) {
@@ -125,7 +132,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       }
       setErrorMsg(err instanceof Error ? err.message : 'Could not load department overlays.')
     } finally {
-      if (mountedRef.current && wipeGenRef.current === gen) setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [fetchImpl, wipeMemoryState])
 
@@ -186,6 +193,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         fetchImpl ? { fetchImpl } : undefined,
       )
       if (!mountedRef.current || wipeGenRef.current !== gen) return
+      dataGenRef.current += 1
       setOverlays((prev) => {
         const next = prev.filter(
           (item) => !(item.workspace_key === saved.workspace_key && item.department_key === saved.department_key),
@@ -213,7 +221,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         setErrorMsg(err instanceof Error ? err.message : 'Could not save department overlay.')
       }
     } finally {
-      if (mountedRef.current && wipeGenRef.current === gen) setSaving(false)
+      if (mountedRef.current) setSaving(false)
     }
   }
 
@@ -229,12 +237,13 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         fetchImpl ? { fetchImpl } : undefined,
       )
       if (!mountedRef.current || wipeGenRef.current !== gen) return
+      dataGenRef.current += 1
       setOverlays((prev) =>
         prev.filter(
           (item) => !(item.workspace_key === overlay.workspace_key && item.department_key === overlay.department_key),
         ),
       )
-      if (editingKey === `${overlay.workspace_key}/${overlay.department_key}`) {
+      if (editingKeyRef.current === `${overlay.workspace_key}/${overlay.department_key}`) {
         resetForm()
       }
       setStatusMsg(`Removed overlay ${overlay.workspace_key}/${overlay.department_key}.`)
@@ -259,14 +268,30 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
     let approvedNow = item.proposal.state === 'approved'
     try {
       if (!approvedNow) {
-        await approveContextDiffAction(
-          item.proposal.id,
-          item.proposal.action_hash,
-          `ctx-diff-approve-${item.proposal.id}`,
-          opts,
-        )
+        let approvalKey = approvalKeysRef.current.get(item.proposal.id)
+        if (!approvalKey) {
+          approvalKey = `ctx-diff-approve-${item.proposal.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          approvalKeysRef.current.set(item.proposal.id, approvalKey)
+        }
+        try {
+          await approveContextDiffAction(
+            item.proposal.id,
+            item.proposal.action_hash,
+            approvalKey,
+            opts,
+          )
+          approvalKeysRef.current.delete(item.proposal.id)
+        } catch (approveErr) {
+          // Definitive HTTP rejection (e.g. 423 Kill Switch): clear key so retry gets a fresh Idempotency-Key.
+          // Unknown outcome (network error/timeout): keep key so retry is safely idempotent.
+          if (approveErr instanceof ContextApiError) {
+            approvalKeysRef.current.delete(item.proposal.id)
+          }
+          throw approveErr
+        }
         approvedNow = true
         if (!mountedRef.current || wipeGenRef.current !== gen) return
+        dataGenRef.current += 1
         setDiffs((prev) =>
           prev.map((d) =>
             d.proposal.id === item.proposal.id
@@ -281,6 +306,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         opts,
       )
       if (!mountedRef.current || wipeGenRef.current !== gen) return
+      dataGenRef.current += 1
       setDiffs((prev) => prev.filter((d) => d.proposal.id !== item.proposal.id))
       setStatusMsg(
         `Applied context update to ${applied.workspace_key}${applied.department_key ? `/${applied.department_key}` : ''}.`,
@@ -304,7 +330,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         )
       }
     } finally {
-      if (mountedRef.current && wipeGenRef.current === gen) setBusyProposalId(null)
+      if (mountedRef.current) setBusyProposalId(null)
     }
   }
 
@@ -320,10 +346,11 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         item.proposal.id,
         'not_wanted',
         'Declined in Settings',
-        `ctx-diff-decline-${item.proposal.id}`,
+        `ctx-diff-decline-${item.proposal.id}-${Date.now()}`,
         fetchImpl ? { fetchImpl } : undefined,
       )
       if (!mountedRef.current || wipeGenRef.current !== gen) return
+      dataGenRef.current += 1
       setDiffs((prev) => prev.filter((d) => d.proposal.id !== item.proposal.id))
       setStatusMsg('Declined context update proposal.')
     } catch (err) {
@@ -334,7 +361,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       }
       setErrorMsg(err instanceof Error ? err.message : 'Could not decline context diff.')
     } finally {
-      if (mountedRef.current && wipeGenRef.current === gen) setBusyProposalId(null)
+      if (mountedRef.current) setBusyProposalId(null)
     }
   }
 
@@ -485,6 +512,35 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
                         + {line}
                       </div>
                     ))}
+                    {item.diff.removed_lines.length === 0
+                    && item.diff.added_lines.length === 0
+                    && item.diff.before_text !== item.diff.after_text ? (
+                      <>
+                        <div
+                          data-diff-line="whitespace-before"
+                          style={{
+                            padding: '4px 8px',
+                            background: 'rgba(196, 62, 62, 0.1)',
+                            color: 'var(--danger, #a12b2b)',
+                            borderBottom: '1px solid var(--hairline)',
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          {`- ${item.diff.before_text}`}
+                        </div>
+                        <div
+                          data-diff-line="whitespace-after"
+                          style={{
+                            padding: '4px 8px',
+                            background: 'rgba(34, 139, 84, 0.1)',
+                            color: 'var(--ok, #1b6e42)',
+                            whiteSpace: 'pre-wrap',
+                          }}
+                        >
+                          {`+ ${item.diff.after_text}`}
+                        </div>
+                      </>
+                    ) : null}
                   </div>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button

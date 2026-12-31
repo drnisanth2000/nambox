@@ -659,6 +659,16 @@ export function ActionParams({
           ),
         })
       }
+      if (removed.length === 0 && added.length === 0 && typeof p.before_text === 'string' && typeof p.after_text === 'string' && p.before_text !== p.after_text) {
+        rows.push({
+          label: 'Before',
+          value: <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{p.before_text}</pre>,
+        })
+        rows.push({
+          label: 'After',
+          value: <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{p.after_text}</pre>,
+        })
+      }
       rows.push({ label: 'Apply', value: 'Approved context diffs apply from Settings.' })
       break
     }

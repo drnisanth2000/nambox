@@ -210,8 +210,20 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
       const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
       const contextCards = new ContextCardsService({ sql, tenantId });
-      const rollingContext = new RollingContextService({ sql, tenantId });
       const departmentContext = new DepartmentContextService({ sql, tenantId });
+      const rollingContext = new RollingContextService({
+        sql,
+        tenantId,
+        resolveDepartmentOverlay: async (workspaceKey, departmentKey) => {
+          if (!departmentKey) return null;
+          try {
+            const effective = await departmentContext.resolveEffectiveContext(workspaceKey, departmentKey);
+            return effective.department_overlay;
+          } catch {
+            return null;
+          }
+        },
+      });
       const stagedAttachments = new StagedAttachmentStore({
         keyring,
         ...(env.NAMBOX_STAGED_ATTACHMENTS_DIR?.trim()

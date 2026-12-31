@@ -68,6 +68,7 @@ const ACTION_TITLES: Record<ActionType, string> = {
   'file.cleanup': 'Clean Up Filed Documents',
   'agent.handoff': 'Hand Off to Agent',
   'zoho.file_deal': 'File Zoho Deal',
+  'context.update_diff': 'Update Context Overlay',
   'browser.open': 'Open Link',
   'email.send': 'Send Email',
   'archive.copy': 'Copy to Archive',

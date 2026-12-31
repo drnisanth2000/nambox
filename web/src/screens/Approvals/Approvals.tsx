@@ -46,6 +46,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'file.cleanup': 'Clean up filed PDFs',
   'agent.handoff': 'Hand off to Agent project',
   'zoho.file_deal': 'File deal to Zoho',
+  'context.update_diff': 'Update context overlay',
   'browser.open': 'Open in browser',
   'email.send': 'Send email',
   'archive.copy': 'Copy to archive',
@@ -623,6 +624,52 @@ export function ActionParams({
       if (str(p.invoice_number)) rows.push({ label: 'Invoice', value: str(p.invoice_number) })
       if (str(p.po_number)) rows.push({ label: 'PO', value: str(p.po_number) })
       if (str(p.phone_context_note)) rows.push({ label: 'Phone context', value: str(p.phone_context_note) })
+      break
+    }
+    case 'context.update_diff': {
+      const kind = p.target_kind === 'department' ? 'Department' : 'Workspace'
+      const scope = str(p.department_key)
+        ? `${str(p.workspace_key)} / ${str(p.department_key)}`
+        : str(p.workspace_key)
+      const removed = strList(p.removed_lines)
+      const added = strList(p.added_lines)
+      rows.push({ label: 'Target', value: `${kind}: ${scope}` })
+      if (str(p.title)) rows.push({ label: 'Title', value: str(p.title) })
+      if (removed.length > 0) {
+        rows.push({
+          label: 'Removed',
+          value: (
+            <ul className={css.fileList}>
+              {removed.map((line, idx) => (
+                <li key={`rem-${idx}`}>- {line}</li>
+              ))}
+            </ul>
+          ),
+        })
+      }
+      if (added.length > 0) {
+        rows.push({
+          label: 'Added',
+          value: (
+            <ul className={css.fileList}>
+              {added.map((line, idx) => (
+                <li key={`add-${idx}`}>+ {line}</li>
+              ))}
+            </ul>
+          ),
+        })
+      }
+      if (removed.length === 0 && added.length === 0 && typeof p.before_text === 'string' && typeof p.after_text === 'string' && p.before_text !== p.after_text) {
+        rows.push({
+          label: 'Before',
+          value: <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{p.before_text}</pre>,
+        })
+        rows.push({
+          label: 'After',
+          value: <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{p.after_text}</pre>,
+        })
+      }
+      rows.push({ label: 'Apply', value: 'Approved context diffs apply from Settings.' })
       break
     }
     case 'browser.open': {

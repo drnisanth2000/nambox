@@ -223,6 +223,17 @@ export class RollingContextService {
       sql: Sql;
       tenantId: string;
       now?: () => Date;
+      /** Optional V2-38 lazy Department Context Overlay resolver (non-PHI workspaces only). */
+      resolveDepartmentOverlay?: (
+        workspaceKey: string,
+        departmentKey?: string | null,
+      ) => Promise<{
+        workspace_key: string;
+        department_key: string;
+        title: string;
+        summary: string;
+        pinned_facts: string[];
+      } | null>;
     },
   ) {
     this.now = o.now ?? (() => new Date());
@@ -571,9 +582,46 @@ export class RollingContextService {
     const threadId = typeof fields.thread_id === 'string' && fields.thread_id.trim()
       ? fields.thread_id.trim()
       : null;
-    const mailWorkspaces = Array.isArray(fields.workspace_tags)
-      ? fields.workspace_tags.filter((x): x is string => typeof x === 'string').map((w) => w.toLowerCase())
-      : [];
+    const rawWorkspaceList = [
+      ...(Array.isArray(fields.workspaces) ? fields.workspaces : []),
+      ...(Array.isArray(fields.workspace_tags) ? fields.workspace_tags : []),
+    ];
+    const mailWorkspaces = [...new Set(
+      rawWorkspaceList
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((w) => w.trim().toLowerCase()),
+    )];
+    const isBlockedDeptScope = (val: string) =>
+      /(?:^|[\s/_-])(clinic|patient|patients|vault|phi|classified|clinical|medical)(?:$|[\s/_-])/i.test(val);
+    const toDeptSlug = (raw: unknown): string | null => {
+      if (typeof raw !== 'string') return null;
+      const slug = raw
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^[_-]+|[_-]+$/g, '');
+      if (!slug || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(slug)) return null;
+      return slug;
+    };
+    const candidateDepartments: string[] = [];
+    const seenDepts = new Set<string>();
+    const addCandidateDept = (raw: unknown) => {
+      if (typeof raw === 'string' && isBlockedDeptScope(raw)) return;
+      const slug = toDeptSlug(raw);
+      if (!slug || isBlockedDeptScope(slug) || seenDepts.has(slug)) return;
+      seenDepts.add(slug);
+      candidateDepartments.push(slug);
+    };
+    addCandidateDept(fields.department);
+    if (candidateDepartments.length === 0) {
+      for (const listField of [fields.nb_labels, fields.tags, fields.labels]) {
+        if (Array.isArray(listField)) {
+          for (const item of listField) addCandidateDept(item);
+        }
+      }
+      addCandidateDept(fields.category);
+    }
+    const hasBlockedWorkspace = mailWorkspaces.some(isBlockedDeptScope);
     const mailSearchText = `${typeof fields.title === 'string' ? fields.title : ''} ${rec.current.body ?? ''}`.toLowerCase();
     const cutoff = new Date(this.now().getTime() - TOPIC_ARCHIVE_DAYS * 86_400_000).toISOString();
 
@@ -709,10 +757,55 @@ export class RollingContextService {
       ? allWsCards.filter((c) => mailWorkspaces.includes(c.workspace_key.toLowerCase()))
       : allWsCards;
     const chosenWs = relevantWs.length > 0 ? relevantWs : allWsCards;
-    if (chosenWs.length > 0) {
-      const layerAText = formatContextForPrompt(chosenWs, LAYER_A_MAX_TOKENS);
-      if (layerAText) {
-        sections.push(`[Layer A - Workspace]\n${truncateToChars(layerAText, LAYER_A_MAX_TOKENS * CHARS_PER_TOKEN)}`);
+
+    let deptOverlayBlock = '';
+    if (
+      this.o.resolveDepartmentOverlay
+      && candidateDepartments.length > 0
+      && !hasBlockedWorkspace
+    ) {
+      const candidateWsKeys = mailWorkspaces.length > 0
+        ? mailWorkspaces
+        : chosenWs.map((c) => c.workspace_key.toLowerCase());
+      outer: for (const wsKey of candidateWsKeys) {
+        if (isBlockedDeptScope(wsKey)) continue;
+        for (const deptKey of candidateDepartments) {
+          if (isBlockedDeptScope(deptKey)) continue;
+          const overlay = await this.o.resolveDepartmentOverlay(wsKey, deptKey).catch(() => null);
+          if (overlay) {
+            const dLines: string[] = [
+              `[department:${sanitizePromptLine(overlay.workspace_key)}/${sanitizePromptLine(overlay.department_key)}] ${sanitizePromptLine(overlay.title)}`.trim(),
+            ];
+            if (overlay.pinned_facts.length > 0) {
+              const cleanedFacts = overlay.pinned_facts.map(sanitizePromptLine).filter(Boolean);
+              if (cleanedFacts.length > 0) {
+                dLines.push(`Pinned facts: ${cleanedFacts.join('; ')}`);
+              }
+            }
+            const cleanSummary = sanitizePromptLine(overlay.summary);
+            if (cleanSummary) {
+              dLines.push(`Summary: ${cleanSummary}`);
+            }
+            deptOverlayBlock = dLines.join('\n');
+            break outer;
+          }
+        }
+      }
+    }
+
+    const layerABudgetChars = LAYER_A_MAX_TOKENS * CHARS_PER_TOKEN;
+    if (chosenWs.length > 0 || deptOverlayBlock) {
+      const wsBudgetChars = deptOverlayBlock ? Math.floor(layerABudgetChars * 0.6) : layerABudgetChars;
+      const wsText = chosenWs.length > 0
+        ? truncateToChars(formatContextForPrompt(chosenWs, LAYER_A_MAX_TOKENS), wsBudgetChars)
+        : '';
+      const deptBudgetChars = deptOverlayBlock
+        ? Math.max(Math.floor(layerABudgetChars * 0.4), layerABudgetChars - wsText.length - (wsText ? 1 : 0))
+        : 0;
+      const deptText = deptOverlayBlock ? truncateToChars(deptOverlayBlock, deptBudgetChars) : '';
+      const combinedLayerA = [wsText, deptText].filter(Boolean).join('\n');
+      if (combinedLayerA) {
+        sections.push(`[Layer A - Workspace]\n${truncateToChars(combinedLayerA, layerABudgetChars)}`);
         layersUsed.push('A');
       }
     }

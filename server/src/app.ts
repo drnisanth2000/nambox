@@ -71,9 +71,11 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.taxonomy !== undefined
     || opts.liveAi !== undefined
     || opts.rollingContext !== undefined
+    || opts.departmentContext !== undefined
     || opts.calendar !== undefined
     || opts.stories !== undefined
     || opts.snippets !== undefined
+    || opts.vault !== undefined
     || opts.templateParser !== undefined
     || opts.imprintAndAccounting !== undefined
     || opts.stagedAttachments !== undefined
@@ -115,9 +117,11 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.taxonomy !== undefined ? { taxonomy: opts.taxonomy } : {}),
       ...(opts.liveAi !== undefined ? { liveAi: opts.liveAi } : {}),
       ...(opts.rollingContext !== undefined ? { rollingContext: opts.rollingContext } : {}),
+      ...(opts.departmentContext !== undefined ? { departmentContext: opts.departmentContext } : {}),
       ...(opts.calendar !== undefined ? { calendar: opts.calendar } : {}),
       ...(opts.stories !== undefined ? { stories: opts.stories } : {}),
       ...(opts.snippets !== undefined ? { snippets: opts.snippets } : {}),
+      ...(opts.vault !== undefined ? { vault: opts.vault } : {}),
       ...(opts.templateParser !== undefined ? { templateParser: opts.templateParser } : {}),
       ...(opts.imprintAndAccounting !== undefined
         ? { imprintAndAccounting: opts.imprintAndAccounting }

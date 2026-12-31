@@ -46,7 +46,12 @@ import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
 import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
 import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
-import { mountRollingContextRoutes, type RollingContextService } from '../context/index.js';
+import {
+  mountDepartmentContextRoutes,
+  mountRollingContextRoutes,
+  type DepartmentContextService,
+  type RollingContextService,
+} from '../context/index.js';
 import { mountParserTemplateRoutes, type TemplateParserService } from '../parser/index.js';
 import {
   mountImprintAndAccountingRoutes,
@@ -54,6 +59,7 @@ import {
 } from '../parser/imprint/index.js';
 import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
+import { mountVaultRoutes, type VaultService } from '../vault/index.js';
 import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
 import { mountMcpAdminRoutes, type McpRouteDeps } from '../mcp/routes.js';
 import {
@@ -262,12 +268,16 @@ export interface ApiRouterDeps {
   liveAi?: LiveAiRouteDeps;
   /** Optional R3-16 4-Layer Rolling Context service (Person & Topic Context Cards + assembly). */
   rollingContext?: RollingContextService;
+  /** Optional V2-38 Lazy Department Context Overlays & proposal-gated Update Context? diffs. */
+  departmentContext?: DepartmentContextService;
   /** Optional R3-17 Calendar persistence & RFC 5545 .ics export dependencies. */
   calendar?: CalendarRouteDeps;
   /** Optional R3-19/R3-20 Canonical Stories & Multi-Sender Matcher service. */
   stories?: StoryService;
   /** Optional V2-28a Multi-Line Snippets service. */
   snippets?: SnippetService;
+  /** Optional V2-28b Zero-Knowledge Encrypted Vault service. */
+  vault?: VaultService;
   /** Optional R3-22 Self-Improving Pure-TS Template Parser service. */
   templateParser?: TemplateParserService;
   /** Optional W2-D2/W2-D5 Imprint PDF recipe engine & Accounting Connector routes. */
@@ -1542,6 +1552,15 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
   });
 
+  mountDepartmentContextRoutes(api, {
+    ...(deps.departmentContext ? { departmentContext: deps.departmentContext } : {}),
+    ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
+    onChanged: (recordId) => {
+      eventBus.publish('records.changed', recordId, deps.tenantId);
+      eventBus.publish('actions.changed', recordId, deps.tenantId);
+    },
+  });
+
   mountCalendarRoutes(api, {
     ...(deps.tenantId !== undefined ? { tenantId: deps.tenantId } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
@@ -1555,6 +1574,11 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   mountSnippetsRoutes(api, {
     ...(deps.snippets ? { snippets: deps.snippets } : {}),
+    onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
+  });
+
+  mountVaultRoutes(api, {
+    ...(deps.vault ? { vault: deps.vault } : {}),
     onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, deps.tenantId),
   });
 

@@ -51,6 +51,7 @@ const ACTION_LABEL: Record<ActionType, string> = {
   'mcp.capture': 'Save MCP capture note',
   'mcp.task': 'Save MCP task',
   'mcp.reply_draft': 'Save MCP reply draft',
+  'context.update_diff': 'Update context overlay',
 }
 
 /** Reads every page of mail until the cursor ends, guarding against a repeated cursor. */

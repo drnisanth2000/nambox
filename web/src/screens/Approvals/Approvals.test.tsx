@@ -167,6 +167,17 @@ describe('Approvals', () => {
         mcp_client_id: '01950000-0000-7000-8000-000000000501',
         mcp_client_name: 'Claude Desktop',
       }),
+      makeAction('a-ctx-diff', 'context.update_diff', {
+        target_kind: 'department',
+        workspace_key: 'company',
+        department_key: 'accounts',
+        title: 'Accounts & GST',
+        before_text: 'Monthly invoices',
+        after_text: 'Monthly invoices and quarterly TDS',
+        added_lines: ['Monthly invoices and quarterly TDS'],
+        removed_lines: ['Monthly invoices'],
+        rationale: 'Added quarterly TDS tracking',
+      }),
       makeAction('a-open', 'browser.open', { url: '[LINK]' }),
       makeAction('a-send', 'email.send', { to: '[RECIPIENT]', subject: 'Legacy', body: '[TEXT]' }),
       makeAction('a-copy', 'archive.copy', { record_id: 'matter-1', destination: '[ARCHIVE]' }),
@@ -203,6 +214,13 @@ describe('Approvals', () => {
     expect(zohoCard.textContent).toContain('₹3,000.00')
     expect(zohoCard.textContent).toContain('INV-4471')
     expect(zohoCard.textContent).toContain('Confirmed via phone call')
+
+    const ctxDiffCard = screen.getByTestId('action-card-a-ctx-diff')
+    expect(ctxDiffCard.textContent).toContain('Department: company / accounts')
+    expect(ctxDiffCard.textContent).toContain('Accounts & GST')
+    expect(ctxDiffCard.textContent).toContain('- Monthly invoices')
+    expect(ctxDiffCard.textContent).toContain('+ Monthly invoices and quarterly TDS')
+    expect(ctxDiffCard.textContent).toContain('Approved context diffs apply from Settings.')
   })
 
   it('distinguishes Trash (recoverable) from Delete forever (permanent, never batched)', async () => {

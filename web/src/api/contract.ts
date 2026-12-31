@@ -38,7 +38,7 @@ export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.
   | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
   | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam' | 'mail.unsubscribe';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
-  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal';
+  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal' | 'context.update_diff';
 export type McpActionType = 'mcp.capture' | 'mcp.task' | 'mcp.reply_draft';
 export type ActionType = LegacyActionType | FirstReleaseActionType | McpActionType;
 
@@ -152,6 +152,21 @@ export interface ActionParamsByType {
     workspace: string;
     mcp_client_id: string;
     mcp_client_name?: string;
+  };
+  /** V2-38 Proposal-gated "Update Context?" diff for Workspace or Department overlays (approval-gated §11 write). */
+  'context.update_diff': {
+    target_kind: 'workspace' | 'department';
+    workspace_key: string;
+    department_key?: string;
+    base_record_id?: string | null;
+    base_version_id?: string | null;
+    title: string;
+    before_text: string;
+    after_text: string;
+    added_lines: string[];
+    removed_lines: string[];
+    rationale: string;
+    source_record_ids?: string[];
   };
 }
 export interface ActionProposal { id: string; action_type: ActionType; params: Record<string, unknown>;

@@ -1625,6 +1625,27 @@ describe('ProposalCommandCenter (V2-36)', () => {
       />,
     )
     expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+
+    // Strictly hidden when fields.held is a non-empty string ('patient' / 'unsure')
+    const heldPatientMail = makeSyntheticMail({
+      held: 'patient',
+      parsed_invoice: {
+        vendor_name: 'Held Patient Clinic',
+        invoice_number: 'HELD-001',
+        grand_total_paise: 150_000,
+      },
+    })
+    rerender(
+      <ProposalCommandCenter
+        mail={heldPatientMail}
+        tagOptions={TAG_OPTIONS}
+        masked={false}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
   })
 })
 

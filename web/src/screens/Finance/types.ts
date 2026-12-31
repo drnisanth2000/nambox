@@ -21,6 +21,7 @@ export interface FinanceInvoiceItem {
   id: string
   sourceRecordId?: string
   dealRecordId?: string
+  dealStage?: string
   workspace: string
   status: 'unposted' | 'queued' | 'filed'
   passwordProtected?: boolean
@@ -230,7 +231,12 @@ export function isProtectedPhiRecord(record: RecordView): boolean {
   if (recSens && PROTECTED_SENSITIVITIES.has(recSens)) return true
 
   const f = record.current.fields as Record<string, unknown>
-  if (f.held === true || f.patient_classified === true || f.is_patient_or_classified === true) {
+  if (
+    f.held === true
+    || (typeof f.held === 'string' && f.held.trim().length > 0)
+    || f.patient_classified === true
+    || f.is_patient_or_classified === true
+  ) {
     return true
   }
   const fieldSens = typeof f.sensitivity === 'string' ? f.sensitivity.trim().toLowerCase() : ''

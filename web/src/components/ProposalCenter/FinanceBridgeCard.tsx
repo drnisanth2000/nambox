@@ -29,7 +29,12 @@ export function isProtectedPhiMail(mail: RecordView): boolean {
   if (recSens && PROTECTED_SENSITIVITIES.has(recSens)) return true
 
   const fields = mail.current.fields as Record<string, unknown>
-  if (fields.held === true || fields.patient_classified === true || fields.is_patient_or_classified === true) {
+  if (
+    fields.held === true
+    || (typeof fields.held === 'string' && fields.held.trim().length > 0)
+    || fields.patient_classified === true
+    || fields.is_patient_or_classified === true
+  ) {
     return true
   }
   const fieldSens = typeof fields.sensitivity === 'string' ? fields.sensitivity.trim().toLowerCase() : ''

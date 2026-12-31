@@ -484,6 +484,26 @@ export async function createZohoDeal(
   return parseJsonResponse<ZohoDealItem>(res, opts)
 }
 
+export async function advanceZohoDealStage(
+  dealId: string,
+  targetStage: 'vendor_purchase' | 'cost_receipt',
+  opts: FinanceRequestOptions = {},
+): Promise<ZohoDealItem> {
+  const res = await namboxFetch(
+    resolveUrl(`/api/v1/zoho/deals/${encodeURIComponent(dealId)}/advance`, opts.baseUrl),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ target_stage: targetStage }),
+    },
+    { ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}) },
+  )
+  return parseJsonResponse<ZohoDealItem>(res, opts)
+}
+
 export async function proposeZohoDealFiling(
   dealId: string,
   opts: FinanceRequestOptions = {},

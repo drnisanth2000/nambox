@@ -4,6 +4,7 @@
 // Auto-wipes all local state and invalidates in-flight fetches on logout / 401 / CF_REAUTH_EVENT (`V2-25`).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  advanceZohoDealStage,
   createZohoDeal,
   FinanceApiError,
   getPdfUnlockSettings,
@@ -81,6 +82,7 @@ function dealToFinanceInvoice(deal: ZohoDealItem): FinanceInvoiceItem {
   return {
     id: deal.record_id,
     dealRecordId: deal.record_id,
+    dealStage: deal.stage,
     workspace: deal.workspace || 'Company A/c',
     status:
       deal.zoho_filing_state === 'approved_filed'
@@ -130,8 +132,8 @@ export function Finance({
   const authEpochRef = useRef(0)
   /** Per-intent idempotency keys keyed by `${item.id}:${accountCode}:${provider}` so retries reuse the exact same key. */
   const intentKeyRef = useRef<Map<string, string>>(new Map())
-  /** Tracks deal IDs created for non-deal invoices so retries of propose-filing reuse the created deal. */
-  const createdDealIdRef = useRef<Map<string, string>>(new Map())
+  /** Tracks created/in-progress Zoho deals + reached stage so retries resume cleanly without recreating deals. */
+  const createdDealIdRef = useRef<Map<string, { id: string; stage: string }>>(new Map())
 
   useEffect(() => {
     mountedRef.current = true
@@ -309,11 +311,14 @@ export function Finance({
     setError(null)
     setNotice(null)
     try {
-      let targetDealId = item.dealRecordId ?? createdDealIdRef.current.get(intentSlot) ?? null
+      const tracked = createdDealIdRef.current.get(intentSlot)
+      let targetDealId = tracked?.id ?? item.dealRecordId ?? null
+      let currentStage = tracked?.stage ?? item.dealStage ?? 'payment_received'
 
       if (!targetDealId) {
         try {
-          // Real server path: create canonical Zoho deal first, then propose filing via /api/v1/zoho/deals/:id/propose-filing.
+          // Real server path: create canonical Zoho deal first (starts at stage 'payment_received'),
+          // advance payment_received -> vendor_purchase -> cost_receipt, then call /propose-filing.
           // NEVER POST /api/v1/actions with action_type 'zoho.file_deal' (rejected with 422 on server).
           const createdDeal = await createZohoDeal(
             {
@@ -332,7 +337,8 @@ export function Finance({
           )
           if (!mountedRef.current || authEpochRef.current !== epoch) return
           targetDealId = createdDeal.record_id
-          createdDealIdRef.current.set(intentSlot, targetDealId)
+          currentStage = createdDeal.stage || 'payment_received'
+          createdDealIdRef.current.set(intentSlot, { id: targetDealId, stage: currentStage })
         } catch (createErr) {
           if (!mountedRef.current || authEpochRef.current !== epoch) return
           // In offline StandIn demo mode (useHttpViews === false) where /api/v1/zoho/deals is unmounted (404/501),
@@ -372,6 +378,24 @@ export function Finance({
         }
       }
 
+      // Real server strictly requires stage === 'cost_receipt' before /propose-filing.
+      if (currentStage === 'payment_received') {
+        const advanced = await advanceZohoDealStage(targetDealId, 'vendor_purchase', {
+          ...(fetchImpl ? { fetchImpl } : {}),
+        })
+        if (!mountedRef.current || authEpochRef.current !== epoch) return
+        currentStage = advanced.stage || 'vendor_purchase'
+        createdDealIdRef.current.set(intentSlot, { id: targetDealId, stage: currentStage })
+      }
+      if (currentStage === 'vendor_purchase') {
+        const advanced = await advanceZohoDealStage(targetDealId, 'cost_receipt', {
+          ...(fetchImpl ? { fetchImpl } : {}),
+        })
+        if (!mountedRef.current || authEpochRef.current !== epoch) return
+        currentStage = advanced.stage || 'cost_receipt'
+        createdDealIdRef.current.set(intentSlot, { id: targetDealId, stage: currentStage })
+      }
+
       await proposeZohoDealFiling(targetDealId, {
         ...(fetchImpl ? { fetchImpl } : {}),
         idempotencyKey,
@@ -382,7 +406,9 @@ export function Finance({
       createdDealIdRef.current.delete(intentSlot)
       setInvoices((prev) =>
         prev.map((inv) =>
-          inv.id === item.id ? { ...inv, dealRecordId: targetDealId!, status: 'queued' } : inv,
+          inv.id === item.id
+            ? { ...inv, dealRecordId: targetDealId!, dealStage: currentStage, status: 'queued' }
+            : inv,
         ),
       )
       setNotice(

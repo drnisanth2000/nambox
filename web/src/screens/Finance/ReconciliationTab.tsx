@@ -50,7 +50,8 @@ export function ReconciliationTab({
   const [unavailableMsg, setUnavailableMsg] = useState<string | null>(null)
 
   const mountedRef = useRef(true)
-  const runSeqRef = useRef(0)
+  const reconSeqRef = useRef(0)
+  const exportSeqRef = useRef(0)
   const authEpochRef = useRef(0)
 
   // Strictly keep only rows belonging to the active workspace — never re-label another workspace's rows.
@@ -63,7 +64,8 @@ export function ReconciliationTab({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      runSeqRef.current += 1
+      reconSeqRef.current += 1
+      exportSeqRef.current += 1
     }
   }, [])
 
@@ -71,7 +73,8 @@ export function ReconciliationTab({
   useEffect(() => {
     const onAuthWipe = () => {
       authEpochRef.current += 1
-      runSeqRef.current += 1
+      reconSeqRef.current += 1
+      exportSeqRef.current += 1
       setRunning(false)
       setExporting(false)
       setNotice(null)
@@ -90,8 +93,10 @@ export function ReconciliationTab({
   }, [onResult])
 
   const handleWorkspaceSwitch = (nextWs: string) => {
-    runSeqRef.current += 1
+    reconSeqRef.current += 1
+    exportSeqRef.current += 1
     setRunning(false)
+    setExporting(false)
     onChangeWorkspace(nextWs)
     // Strict workspace isolation: clear prior workspace's reconciliation result immediately.
     onResult(null)
@@ -101,8 +106,10 @@ export function ReconciliationTab({
   }
 
   const handleFySwitch = (nextFy: string) => {
-    runSeqRef.current += 1
+    reconSeqRef.current += 1
+    exportSeqRef.current += 1
     setRunning(false)
+    setExporting(false)
     onChangeFy(nextFy)
     onResult(null)
     setNotice(null)
@@ -112,7 +119,7 @@ export function ReconciliationTab({
 
   const handleRunReconciliation = async () => {
     if (running) return
-    const seq = ++runSeqRef.current
+    const seq = ++reconSeqRef.current
     const epoch = authEpochRef.current
     setRunning(true)
     setError(null)
@@ -127,7 +134,7 @@ export function ReconciliationTab({
         },
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
-      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
+      if (!mountedRef.current || reconSeqRef.current !== seq || authEpochRef.current !== epoch) return
       onResult(res)
       setNotice(
         `Reconciled ${res.summary.statement_row_count} rows for ${res.summary.workspace} (${res.summary.fy ?? fy}): `
@@ -135,7 +142,7 @@ export function ReconciliationTab({
         + `${res.summary.unexplained_debit_count} unexplained debit.`,
       )
     } catch (err) {
-      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
+      if (!mountedRef.current || reconSeqRef.current !== seq || authEpochRef.current !== epoch) return
       if (err instanceof FinanceApiError && err.isUnavailable) {
         setUnavailableMsg('Bank reconciliation service is not configured on this server yet.')
         onResult(null)
@@ -143,7 +150,7 @@ export function ReconciliationTab({
         setError(err instanceof Error ? err.message : 'Could not run bank reconciliation.')
       }
     } finally {
-      if (mountedRef.current && runSeqRef.current === seq && authEpochRef.current === epoch) {
+      if (mountedRef.current && reconSeqRef.current === seq && authEpochRef.current === epoch) {
         setRunning(false)
       }
     }
@@ -151,7 +158,7 @@ export function ReconciliationTab({
 
   const handleDownloadCaZip = async () => {
     if (exporting) return
-    const seq = ++runSeqRef.current
+    const seq = ++exportSeqRef.current
     const epoch = authEpochRef.current
     setExporting(true)
     setError(null)
@@ -162,7 +169,7 @@ export function ReconciliationTab({
         { fy, workspace },
         { ...(fetchImpl ? { fetchImpl } : {}) },
       )
-      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
+      if (!mountedRef.current || exportSeqRef.current !== seq || authEpochRef.current !== epoch) return
       if (typeof URL.createObjectURL === 'function') {
         const url = URL.createObjectURL(blob)
         try {
@@ -181,14 +188,14 @@ export function ReconciliationTab({
       }
       setNotice(`Downloaded CA Export Pack: ${filename}`)
     } catch (err) {
-      if (!mountedRef.current || runSeqRef.current !== seq || authEpochRef.current !== epoch) return
+      if (!mountedRef.current || exportSeqRef.current !== seq || authEpochRef.current !== epoch) return
       if (err instanceof FinanceApiError && err.isUnavailable) {
         setUnavailableMsg('CA FY Zip/CSV export is not configured on this server yet.')
       } else {
         setError(err instanceof Error ? err.message : 'Could not download CA FY export pack.')
       }
     } finally {
-      if (mountedRef.current && runSeqRef.current === seq && authEpochRef.current === epoch) {
+      if (mountedRef.current && exportSeqRef.current === seq && authEpochRef.current === epoch) {
         setExporting(false)
       }
     }

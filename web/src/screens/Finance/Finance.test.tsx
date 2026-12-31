@@ -406,7 +406,10 @@ describe('Finance screen (W2-D3)', () => {
     })
 
     const seenActionsCalls: string[] = []
+    const stageHistory: string[] = []
     const proposeKeys: string[] = []
+    let createCalls = 0
+    let currentDealStage = 'payment_received'
     let proposeAttempt = 0
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -414,13 +417,15 @@ describe('Finance screen (W2-D3)', () => {
       if (url.includes('/api/v1/actions')) {
         seenActionsCalls.push(url)
       }
-      if (url.includes('/api/v1/zoho/deals') && init?.method === 'POST' && !url.includes('/propose-filing')) {
+      if (url.includes('/api/v1/zoho/deals') && init?.method === 'POST' && !url.includes('/propose-filing') && !url.includes('/advance')) {
+        createCalls += 1
+        currentDealStage = 'payment_received'
         return new Response(JSON.stringify({
           record_id: '00000000-0000-7000-8000-000000000777',
           version_id: 'ver-deal-1',
           title: 'Harbour Diagnostic Supplies · HDS-RETRY-1',
           customer_name: 'Harbour Diagnostic Supplies',
-          stage: 'quoted',
+          stage: 'payment_received',
           margin: { sale_amount_paise: 118_000, vendor_cost_paise: 100_000, gst_fees_paise: 18_000, net_margin_paise: 0, margin_percent_bps: 0 },
           invoice_number: 'HDS-RETRY-1',
           po_number: null,
@@ -433,7 +438,33 @@ describe('Finance screen (W2-D3)', () => {
           workspace: 'Company A/c',
         }), { status: 201, headers: { 'Content-Type': 'application/json' } })
       }
+      if (url.includes('/api/v1/zoho/deals/00000000-0000-7000-8000-000000000777/advance')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { target_stage?: string }
+        const target = body.target_stage ?? ''
+        const validNext =
+          (currentDealStage === 'payment_received' && target === 'vendor_purchase')
+          || (currentDealStage === 'vendor_purchase' && target === 'cost_receipt')
+        if (!validNext) {
+          return new Response(JSON.stringify({ code: 'invalid_stage_transition', message: `Cannot advance ${currentDealStage} -> ${target}` }), {
+            status: 422,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        currentDealStage = target
+        stageHistory.push(target)
+        return new Response(JSON.stringify({
+          record_id: '00000000-0000-7000-8000-000000000777',
+          version_id: `ver-deal-${stageHistory.length + 1}`,
+          stage: currentDealStage,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
       if (url.includes('/api/v1/zoho/deals/00000000-0000-7000-8000-000000000777/propose-filing')) {
+        if (currentDealStage !== 'cost_receipt') {
+          return new Response(JSON.stringify({ code: 'invalid_stage_for_filing', message: 'Deal must be in cost_receipt stage' }), {
+            status: 422,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
         proposeAttempt += 1
         proposeKeys.push(headers.get('Idempotency-Key') ?? '')
         if (proposeAttempt === 1) {
@@ -443,7 +474,7 @@ describe('Finance screen (W2-D3)', () => {
           })
         }
         return new Response(JSON.stringify({
-          deal: { record_id: '00000000-0000-7000-8000-000000000777', zoho_filing_state: 'pending_approval' },
+          deal: { record_id: '00000000-0000-7000-8000-000000000777', stage: 'cost_receipt', zoho_filing_state: 'pending_approval' },
           action_proposal: { id: 'prop-777', action_type: 'zoho.file_deal', state: 'pending' },
         }), { status: 201, headers: { 'Content-Type': 'application/json' } })
       }
@@ -458,15 +489,17 @@ describe('Finance screen (W2-D3)', () => {
 
     expect(await screen.findByRole('heading', { name: 'Harbour Diagnostic Supplies' })).toBeTruthy()
 
-    // First attempt fails transiently with 500
+    // First attempt creates deal, advances payment_received -> vendor_purchase -> cost_receipt, then hits transient 500 on propose-filing
     fireEvent.click(screen.getByTestId('finance-approve-queue-btn'))
     expect(await screen.findByTestId('finance-error')).toBeTruthy()
 
-    // Second attempt retries with the EXACT same per-intent Idempotency-Key and succeeds
+    // Second attempt resumes at cost_receipt with the EXACT same per-intent Idempotency-Key (no duplicate deal/advance) and succeeds
     fireEvent.click(screen.getByTestId('finance-approve-queue-btn'))
     expect(await screen.findByTestId('finance-notice')).toBeTruthy()
 
     expect(seenActionsCalls).toEqual([])
+    expect(createCalls).toBe(1)
+    expect(stageHistory).toEqual(['vendor_purchase', 'cost_receipt'])
     expect(proposeKeys.length).toBe(2)
     expect(proposeKeys[0]).toBeTruthy()
     expect(proposeKeys[1]).toBe(proposeKeys[0])
@@ -754,5 +787,135 @@ describe('Finance screen (W2-D3)', () => {
     const detail = await screen.findByTestId('finance-invoice-detail')
     expect(detail.textContent).toContain('Pending Invoice')
     expect(detail.textContent).not.toContain('550e8400')
+  })
+
+  it('Re-review #2: refuses to load a deep-linked record with string fields.held="patient"', async () => {
+    const api = await StandInApi.create({ clock: fixedClock('2026-12-14T09:00:00Z') })
+    const heldRecId = '00000000-0000-7000-8000-000000000504'
+    vi.spyOn(api, 'getRecord').mockResolvedValue({
+      id: heldRecId,
+      kind: 'mail',
+      current: {
+        id: 'ver-held-1',
+        record_id: heldRecId,
+        seq: 1,
+        parent_version_id: null,
+        trashed: false,
+        fields: {
+          title: 'Held Patient Billing',
+          held: 'patient',
+          parsed_invoice: {
+            vendor_name: 'Held Patient Clinic',
+            invoice_number: 'HELD-777',
+            grand_total_paise: 95_000,
+          },
+        },
+        body: 'body',
+        content_hash: 'hash-held-1',
+        created_at: '2026-12-14T09:00:00Z',
+        created_by: 'owner',
+        source: 'create',
+      },
+    })
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 404 }))
+    render(
+      <ApiProvider api={api}>
+        <Finance useHttpViews initialRecordId={heldRecId} fetchImpl={fetchImpl} />
+      </ApiProvider>,
+    )
+    await waitFor(() => {
+      expect(screen.getByTestId('finance-invoices-empty')).toBeTruthy()
+    })
+    expect(screen.queryByText('Held Patient Clinic')).toBeNull()
+  })
+
+  it('Re-review #3: concurrent Reconciliation and CA Export use independent seq refs and reset cleanly on workspace switch', async () => {
+    let resolveRecon!: (res: Response) => void
+    let resolveExport1!: (res: Response) => void
+    let exportCalls = 0
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: vi.fn(() => 'blob:concurrent-zip'),
+      revokeObjectURL: vi.fn(),
+    })
+
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/v1/finance/reconcile')) {
+        return new Promise<Response>((resolve) => {
+          resolveRecon = resolve
+        })
+      }
+      if (url.includes('/api/v1/finance/ca-export') && url.includes('format=zip')) {
+        exportCalls += 1
+        if (exportCalls === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveExport1 = resolve
+          })
+        }
+        return new Response(new Uint8Array([80, 75, 5, 6]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/zip' },
+        })
+      }
+      return new Response('{}', { status: 404 })
+    })
+
+    await renderFinance({ fetchImpl, initialTab: 'reconciliation' })
+
+    const runBtn = screen.getByTestId('recon-run-btn') as HTMLButtonElement
+    const exportBtn = screen.getByTestId('recon-ca-export-btn') as HTMLButtonElement
+
+    // Start both Reconciliation and CA Export concurrently
+    fireEvent.click(runBtn)
+    fireEvent.click(exportBtn)
+    expect(runBtn.disabled).toBe(true)
+    expect(exportBtn.disabled).toBe(true)
+
+    // Resolve Reconciliation while Export is still in-flight -> runBtn re-enables cleanly without clobbering exportBtn
+    await act(async () => {
+      resolveRecon(new Response(JSON.stringify({
+        matched: [],
+        missing_receipt: [],
+        unexplained_debit: [],
+        unmatched_recorded: [],
+        summary: {
+          workspace: 'Company A/c',
+          fy: 'FY2026-27',
+          truncated: false,
+          date_window_days: 3,
+          unexplained_threshold_paise: 1_000_000,
+          statement_row_count: 0,
+          skipped_out_of_fy_count: 0,
+          recorded_count: 0,
+          matched_count: 0,
+          matched_total_paise: 0,
+          missing_receipt_count: 0,
+          missing_receipt_total_paise: 0,
+          unexplained_debit_count: 0,
+          unexplained_debit_total_paise: 0,
+          unmatched_recorded_count: 0,
+          unmatched_recorded_total_paise: 0,
+          statement_total_paise: 0,
+        },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    })
+    expect(runBtn.disabled).toBe(false)
+    expect(exportBtn.disabled).toBe(true)
+
+    // Switch workspace while export #1 is still in-flight -> exportBtn immediately resets to enabled
+    fireEvent.change(screen.getByTestId('recon-workspace-select'), { target: { value: 'Personal A/c' } })
+    expect(runBtn.disabled).toBe(false)
+    expect(exportBtn.disabled).toBe(false)
+
+    // Resolving stale export #1 afterwards does not lock or overwrite UI
+    await act(async () => {
+      resolveExport1(new Response(new Uint8Array([80, 75, 5, 6]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/zip' },
+      }))
+    })
+    expect(runBtn.disabled).toBe(false)
+    expect(exportBtn.disabled).toBe(false)
   })
 })

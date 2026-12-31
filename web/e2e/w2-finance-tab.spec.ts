@@ -125,12 +125,24 @@ test.describe('W2-5 Dedicated Left-Sidebar Finance Screen (W2-D3)', () => {
           }),
         })
       }
+      if (url.includes('/api/v1/zoho/deals') && url.includes('/advance') && route.request().method() === 'POST') {
+        const body = route.request().postDataJSON() as { target_stage?: string }
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            record_id: '00000000-0000-7000-8000-000000000901',
+            version_id: 'ver-e2e-2',
+            stage: body?.target_stage ?? 'cost_receipt',
+          }),
+        })
+      }
       if (url.includes('/api/v1/zoho/deals') && url.includes('/propose-filing') && route.request().method() === 'POST') {
         return route.fulfill({
           status: 201,
           contentType: 'application/json',
           body: JSON.stringify({
-            deal: { record_id: '00000000-0000-7000-8000-000000000901', zoho_filing_state: 'pending_approval' },
+            deal: { record_id: '00000000-0000-7000-8000-000000000901', stage: 'cost_receipt', zoho_filing_state: 'pending_approval' },
             action_proposal: { id: 'prop-e2e-1', action_type: 'zoho.file_deal', state: 'pending' },
           }),
         })
@@ -144,7 +156,7 @@ test.describe('W2-5 Dedicated Left-Sidebar Finance Screen (W2-D3)', () => {
             version_id: 'ver-e2e-1',
             title: 'Harbour Diagnostic Supplies · HDS-2026-0412',
             customer_name: 'Harbour Diagnostic Supplies Pvt Ltd',
-            stage: 'quoted',
+            stage: 'payment_received',
             margin: {
               sale_amount_paise: 814_200,
               vendor_cost_paise: 690_000,

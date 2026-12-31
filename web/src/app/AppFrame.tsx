@@ -14,8 +14,11 @@ import { fetchTaxonomySettings } from '../api/settings'
 import { createHttpV2Api, createStandInV2Api } from '../api/v2'
 import type { OutboxTab } from '../api/views'
 import { listSnoozedMail, Wave3ApiError } from '../api/wave3'
+import { FinanceApiError, listAllZohoDeals, type ZohoDealItem } from '../api/finance'
 import { listCalendarEvents, Wave4ApiError } from '../api/wave4'
 import { Calendar } from '../screens/Calendar/Calendar'
+import { Finance } from '../screens/Finance/Finance'
+import { isProtectedPhiFields, type FinanceTabKey } from '../screens/Finance/types'
 import { Inbox } from '../screens/Inbox/Inbox'
 import { Login, type PasskeyBrowserAdapter } from '../screens/Login/Login'
 import { MyBox } from '../screens/MyBox/MyBox'
@@ -460,9 +463,11 @@ function Screen({
   preferences,
   onPreferences,
   refreshTick,
+  financeRefreshTick = refreshTick,
   useHttpViews,
   onSnoozedMutated,
   onCalendarMutated,
+  onFinanceMutated,
   authFetchImpl,
 }: {
   route: string
@@ -474,9 +479,11 @@ function Screen({
   preferences: UiPreferences
   onPreferences: (update: (p: UiPreferences) => UiPreferences) => void
   refreshTick: number
+  financeRefreshTick?: number
   useHttpViews: boolean
   onSnoozedMutated?: () => void
   onCalendarMutated?: () => void
+  onFinanceMutated?: () => void
   authFetchImpl?: typeof fetch
 }) {
   const workspaceTag = matchWorkspaceRoute(route, search)
@@ -521,6 +528,25 @@ function Screen({
           {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
         />
       )
+    case '/finance': {
+      const params = new URLSearchParams(search)
+      const rawTab = params.get('tab')
+      const initialTab: FinanceTabKey =
+        rawTab === 'statements' || rawTab === 'reconciliation' || rawTab === 'imprint'
+          ? rawTab
+          : 'invoices'
+      return (
+        <Finance
+          initialTab={initialTab}
+          initialRecordId={params.get('record')}
+          initialAction={params.get('action')}
+          useHttpViews={useHttpViews}
+          refreshTick={financeRefreshTick}
+          {...(onFinanceMutated ? { onMutated: onFinanceMutated } : {})}
+          {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})}
+        />
+      )
+    }
     case '/snippets': {
       const params = new URLSearchParams(search)
       const initialWs = params.get('workspace')
@@ -785,6 +811,7 @@ function AuthenticatedShell({
 
   const [snoozedRefreshTick, setSnoozedRefreshTick] = useState(0)
   const [calendarRefreshTick, setCalendarRefreshTick] = useState(0)
+  const [financeRefreshTick, setFinanceRefreshTick] = useState(0)
 
   const handleSnoozedMutated = useCallback(() => {
     cache.invalidate('shell:snoozed-count')
@@ -798,9 +825,16 @@ function AuthenticatedShell({
     setCalendarRefreshTick((n) => n + 1)
   }, [cache])
 
+  const handleFinanceMutated = useCallback(() => {
+    cache.invalidate('shell:finance-count:on')
+    cache.invalidate('shell:finance-count:off')
+    cache.invalidate('shell:bootstrap')
+    setFinanceRefreshTick((n) => n + 1)
+  }, [cache])
+
   const bootstrapState = useApiData(
     () => v2Api.getBootstrap(),
-    [v2Api, writes, syncRefreshTick, snoozedRefreshTick, calendarRefreshTick],
+    [v2Api, writes, syncRefreshTick, snoozedRefreshTick, calendarRefreshTick, financeRefreshTick],
     { cacheKey: 'shell:bootstrap' },
   )
 
@@ -877,6 +911,89 @@ function AuthenticatedShell({
     { cacheKey: 'shell:calendar-count' },
   )
 
+  const accountingPackOn = preferences.accountingPackEnabled !== false
+  const financeCountState = useApiData(
+    async () => {
+      if (!accountingPackOn) {
+        return { pendingCount: 0 }
+      }
+      let allDeals: ZohoDealItem[] = []
+      try {
+        allDeals = await listAllZohoDeals({
+          ...(authFetchImpl ? { fetchImpl: authFetchImpl } : {}),
+          silent401: true,
+        })
+      } catch (err) {
+        if (!(err instanceof FinanceApiError && err.isUnavailable)) {
+          throw err
+        }
+      }
+      const pendingDeals = allDeals.filter((d) => d.zoho_filing_state !== 'approved_filed').length
+
+      // Build dedup index across all deals (pending or filed) so a source invoice already turned into a deal
+      // is never double-counted or left pending after filing completes.
+      const dealSourceIds = new Set<string>()
+      const dealInvoiceKeys = new Set<string>()
+      for (const d of allDeals) {
+        const note = typeof d.phone_context_note === 'string' ? d.phone_context_note : ''
+        const srcMatch = note.match(/Source:\s*([^\s·]+)/)
+        if (srcMatch?.[1]) dealSourceIds.add(srcMatch[1])
+        const invNum = (d.invoice_number ?? '').trim().toLowerCase()
+        if (invNum) {
+          dealInvoiceKeys.add(`${invNum}::${(d.workspace ?? '').trim().toLowerCase()}`)
+          dealInvoiceKeys.add(invNum)
+        }
+      }
+
+      // Scan canonical mail records beyond the 50-item Inbox bootstrap page (bounded at 10 pages of 100).
+      let unpostedRecords = 0
+      try {
+        let cursor: string | null = null
+        for (let page = 0; page < 10; page += 1) {
+          const slim = await v2Api.queryRecordsSlim({
+            kinds: ['mail'],
+            limit: 100,
+            ...(cursor ? { cursor } : {}),
+          })
+          for (const item of slim.items) {
+            if (item.trashed) continue
+            const f = item.fields
+            if (!f || typeof f !== 'object') continue
+            // Fail-closed PHI check matching Finance's isProtectedPhiRecord
+            if (isProtectedPhiFields(f as Record<string, unknown>)) continue
+            const status = f.finance_status
+            if (status === 'filed' || status === 'reconciled') continue
+            const parsedInv = f.parsed_invoice
+            const parsedStmt = f.parsed_statement
+            if (!parsedInv && !parsedStmt) continue
+            // Dedup against existing deals
+            if (dealSourceIds.has(item.id)) continue
+            if (parsedInv && typeof parsedInv === 'object' && !Array.isArray(parsedInv)) {
+              const invNum = typeof (parsedInv as Record<string, unknown>).invoice_number === 'string'
+                ? ((parsedInv as Record<string, unknown>).invoice_number as string).trim().toLowerCase()
+                : ''
+              if (invNum && dealInvoiceKeys.has(invNum)) continue
+            }
+            unpostedRecords += 1
+          }
+          if (!slim.next_cursor || slim.items.length === 0) break
+          cursor = slim.next_cursor
+        }
+      } catch (err) {
+        const status = typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : null
+        if (status !== 404 && status !== 501 && status !== 503) {
+          throw err
+        }
+      }
+
+      return { pendingCount: pendingDeals + unpostedRecords }
+    },
+    [writes, syncRefreshTick, financeRefreshTick, authFetchImpl, accountingPackOn, v2Api],
+    { cacheKey: `shell:finance-count:${accountingPackOn ? 'on' : 'off'}` },
+  )
+
   // Schedule a bounded refresh timer for the next upcoming calendar event's start_at so the badge updates when it starts.
   const earliestUpcomingEventMs = calendarCountState.data?.earliestUpcomingMs ?? null
   useEffect(() => {
@@ -901,7 +1018,11 @@ function AuthenticatedShell({
     const calendarCount = typeof rawCalendar === 'number' && rawCalendar > 0
       ? rawCalendar
       : undefined
-    if (!c && snoozedCount === undefined && calendarCount === undefined) return undefined
+    const items = bootstrapState.data?.initial_records?.items ?? []
+    const financePending = accountingPackOn ? (financeCountState.data?.pendingCount ?? 0) : 0
+    const financeCount = financePending > 0 ? financePending : undefined
+
+    if (!c && snoozedCount === undefined && calendarCount === undefined && financeCount === undefined) return undefined
     const inbox = typeof c?.inbox === 'number' ? c.inbox : undefined
     const pendingActions = typeof c?.pending_actions === 'number' ? c.pending_actions : 0
     const pendingProposals = typeof c?.pending_proposals === 'number' ? c.pending_proposals : 0
@@ -909,7 +1030,6 @@ function AuthenticatedShell({
       typeof c?.pending_actions === 'number' || typeof c?.pending_proposals === 'number'
         ? pendingActions + pendingProposals
         : undefined
-    const items = bootstrapState.data?.initial_records?.items ?? []
     const myboxOpen = items.filter((item) => {
       if (item.trashed) return false
       const f = item.fields
@@ -932,8 +1052,9 @@ function AuthenticatedShell({
       ...(mybox !== undefined ? { mybox } : {}),
       ...(snoozedCount !== undefined ? { snoozed: snoozedCount } : {}),
       ...(calendarCount !== undefined ? { calendar: calendarCount } : {}),
+      ...(financeCount !== undefined ? { finance: financeCount } : {}),
     }
-  }, [bootstrapState.data, snoozedCountState.data, calendarCountState.data])
+  }, [accountingPackOn, bootstrapState.data, snoozedCountState.data, calendarCountState.data, financeCountState.data])
 
   // Do not refetch Gmail labels on unrelated writes/SSE bumps (avoids IMAP connection storms).
   const labelsState = useApiData(
@@ -1011,12 +1132,19 @@ function AuthenticatedShell({
       cache.invalidate('shell:bootstrap')
       setCalendarRefreshTick((n) => n + 1)
     }
+    const onFinanceUpdated = () => {
+      cache.invalidate('shell:finance-count:on')
+      cache.invalidate('shell:finance-count:off')
+      cache.invalidate('shell:bootstrap')
+      setFinanceRefreshTick((n) => n + 1)
+    }
     window.addEventListener('nambox:unauthorized', clearShellState)
     window.addEventListener('nambox:logout', clearShellState)
     window.addEventListener(CF_REAUTH_EVENT, onCfReauth)
     window.addEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
     window.addEventListener('nambox:snoozed-updated', onSnoozedUpdated)
     window.addEventListener('nambox:calendar-updated', onCalendarUpdated)
+    window.addEventListener('nambox:finance-updated', onFinanceUpdated)
     return () => {
       window.removeEventListener('nambox:unauthorized', clearShellState)
       window.removeEventListener('nambox:logout', clearShellState)
@@ -1024,6 +1152,7 @@ function AuthenticatedShell({
       window.removeEventListener('nambox:taxonomy-updated', onTaxonomyUpdated)
       window.removeEventListener('nambox:snoozed-updated', onSnoozedUpdated)
       window.removeEventListener('nambox:calendar-updated', onCalendarUpdated)
+      window.removeEventListener('nambox:finance-updated', onFinanceUpdated)
     }
   }, [cache])
 
@@ -1340,9 +1469,11 @@ function AuthenticatedShell({
               preferences={preferences}
               onPreferences={change}
               refreshTick={syncRefreshTick}
+              financeRefreshTick={syncRefreshTick + writes + financeRefreshTick}
               useHttpViews={requireAuth}
               onSnoozedMutated={handleSnoozedMutated}
               onCalendarMutated={handleCalendarMutated}
+              onFinanceMutated={handleFinanceMutated}
               {...(authFetchImpl ? { authFetchImpl } : {})}
             />
           )}

@@ -48,6 +48,7 @@ export type UiPreferences = {
   density: 'comfortable' | 'compact'
   sidebarCollapsed: boolean
   pillColors: PillColorPreferences
+  accountingPackEnabled: boolean
 }
 
 export const DEFAULT_PREFERENCES: UiPreferences = {
@@ -56,6 +57,7 @@ export const DEFAULT_PREFERENCES: UiPreferences = {
   density: 'comfortable',
   sidebarCollapsed: false,
   pillColors: DEFAULT_PILL_COLORS,
+  accountingPackEnabled: true,
 }
 
 const STORAGE_KEY = 'nambox.ui-preferences'
@@ -149,6 +151,7 @@ export function loadPreferences(storage: Storage | null): UiPreferences {
     density: pick(o.density, ['comfortable', 'compact'], d.density),
     sidebarCollapsed: typeof o.sidebarCollapsed === 'boolean' ? o.sidebarCollapsed : d.sidebarCollapsed,
     pillColors: parsePillColors(o.pillColors),
+    accountingPackEnabled: typeof o.accountingPackEnabled === 'boolean' ? o.accountingPackEnabled : d.accountingPackEnabled,
   }
 }
 

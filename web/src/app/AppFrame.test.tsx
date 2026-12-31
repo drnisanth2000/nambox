@@ -41,14 +41,67 @@ describe('AppFrame', () => {
     expect(await screen.findByRole('heading', { name: /Inbox/ })).toBeTruthy()
   })
 
-  it('sidebar lists the V2-33 primary places in order including Snoozed and Calendar', async () => {
+  it('sidebar lists the V2-33 primary places in order including Snoozed, Calendar, and Finance', async () => {
     await renderAt('/inbox')
     const nav = screen.getByRole('navigation', { name: 'Places' })
     const ordered = Array.from(nav.querySelectorAll('a, button')).map((el) => el.getAttribute('aria-label') ?? el.textContent)
-    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox', 'Snoozed', 'Calendar'])
+    expect(ordered).toEqual(['Inbox', 'Outbox', 'MyBox', 'Snoozed', 'Calendar', 'Finance'])
     expect(within(nav).getByRole('link', { name: 'Inbox' }).getAttribute('aria-current')).toBe('page')
     expect(screen.getByTestId('nav-snoozed').getAttribute('href')).toBe('/snoozed')
     expect(screen.getByTestId('nav-calendar').getAttribute('href')).toBe('/calendar')
+    expect(screen.getByTestId('nav-finance').getAttribute('href')).toBe('/finance')
+  })
+
+  it('Finance sidebar link navigates to /finance, displays live pending badge, and hides when Accounting pack is disabled', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      if (String(input).includes('/api/v1/zoho/deals')) {
+        return new Response(JSON.stringify({
+          deals: [
+            {
+              record_id: 'deal-1',
+              version_id: 'v-1',
+              title: 'Harbour Diagnostic Order',
+              customer_name: 'Harbour Diagnostic',
+              stage: 'quoted',
+              margin: {
+                sale_amount_paise: 500_000,
+                vendor_cost_paise: 350_000,
+                gst_fees_paise: 90_000,
+                net_margin_paise: 60_000,
+                margin_percent_bps: 1200,
+              },
+              invoice_number: 'HDS-101',
+              po_number: null,
+              phone_context_note: null,
+              zoho_filing_proposal_id: null,
+              zoho_filing_state: 'not_proposed',
+              zoho_filing_receipt: null,
+              completed_at: null,
+              notes: '',
+              workspace: 'Company A/c',
+            },
+          ],
+          has_more: false,
+          stages: ['quoted'],
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('{}', { status: 404 })
+    })
+    try {
+      await renderAt('/inbox')
+      expect(await screen.findByTestId('nav-badge-finance')).toBeTruthy()
+      expect(screen.getByTestId('nav-badge-finance').textContent).toBe('1')
+      fireEvent.click(screen.getByTestId('nav-finance'))
+      expect(window.location.pathname).toBe('/finance')
+      expect(await screen.findByRole('heading', { name: 'Finance' })).toBeTruthy()
+
+      // Toggle Accounting pack off in Settings -> Finance link disappears from sidebar
+      fireEvent.click(screen.getAllByRole('link', { name: 'Settings' })[0]!)
+      fireEvent.click(await screen.findByTestId('accounting-pack-off'))
+      expect(screen.queryByTestId('nav-finance')).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+    }
   })
 
   it('Snoozed sidebar link navigates to /snoozed and displays live badge count', async () => {

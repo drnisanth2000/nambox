@@ -17,12 +17,13 @@ const NEXT_THEME: Record<UiPreferences['theme'], UiPreferences['theme']> = {
 }
 const THEME_ICON: Record<UiPreferences['theme'], IconName> = { light: 'sun', dark: 'moon', system: 'half' }
 
-export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' | 'snoozed' | 'calendar' }> = [
+export const PRIMARY_NAV: ReadonlyArray<{ to: string; icon: IconName; label: string; countKey: 'inbox' | 'outbox' | 'mybox' | 'snoozed' | 'calendar' | 'finance' }> = [
   { to: '/inbox', icon: 'inbox', label: 'Inbox', countKey: 'inbox' },
   { to: '/outbox', icon: 'out', label: 'Outbox', countKey: 'outbox' },
   { to: '/mybox', icon: 'box', label: 'MyBox', countKey: 'mybox' },
   { to: '/snoozed', icon: 'clock', label: 'Snoozed', countKey: 'snoozed' },
   { to: '/calendar', icon: 'calendar', label: 'Calendar', countKey: 'calendar' },
+  { to: '/finance', icon: 'finance', label: 'Finance', countKey: 'finance' },
 ]
 
 export interface TaxonomyOption {
@@ -42,6 +43,7 @@ export interface SidebarCounts {
   mybox?: number
   snoozed?: number
   calendar?: number
+  finance?: number
 }
 
 const HONORIFICS = new Set(['dr', 'dr.', 'mr', 'mr.', 'mrs', 'mrs.', 'ms', 'ms.', 'prof', 'prof.'])
@@ -274,7 +276,7 @@ export function Sidebar({
         </button>
 
         <nav aria-label="Places" className={css.places}>
-          {PRIMARY_NAV.map((item) => {
+          {PRIMARY_NAV.filter((item) => item.countKey !== 'finance' || preferences.accountingPackEnabled !== false).map((item) => {
             const badgeValue = counts?.[item.countKey]
             return (
               <LiveItem

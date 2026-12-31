@@ -9,7 +9,8 @@ export type IconName =
   | 'paperclip' | 'lock' | 'file' | 'mail' | 'clock' | 'calendar' | 'alert' | 'sparkle'
   | 'eye' | 'eyeOff' | 'download' | 'share' | 'printer' | 'edit' | 'check'
   | 'chevronRight' | 'chevronLeft' | 'unsubscribe'
-  | 'copy' | 'grip' | 'arrowUp' | 'arrowDown' | 'image' | 'snippet';
+  | 'copy' | 'grip' | 'arrowUp' | 'arrowDown' | 'image' | 'snippet'
+  | 'finance' | 'checkCircle' | 'bank' | 'scale' | 'layers';
 
 const PATHS: Record<IconName, ReactNode> = {
   collapse: (
@@ -327,6 +328,36 @@ const PATHS: Record<IconName, ReactNode> = {
     <>
       <rect x="4" y="4" width="16" height="16" rx="2.5" />
       <path d="M8 9h8M8 13h8M8 17h5" />
+    </>
+  ),
+  finance: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+      <path d="M8 9h6M8 12h6M10.5 9c1.8 0 2.5 1 2.5 2s-.7 2-2.5 2H9l3.8 3.5" />
+    </>
+  ),
+  checkCircle: (
+    <>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="m8.5 12.2 2.3 2.3 4.7-4.8" />
+    </>
+  ),
+  bank: (
+    <>
+      <path d="M3 10h18M4 10l8-5.5L20 10M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 18h18" />
+    </>
+  ),
+  scale: (
+    <>
+      <path d="M12 4v16M7 20h10M5 8h14" />
+      <path d="M5 8 3 13a2.5 2.5 0 0 0 4 0zM19 8l-2 5a2.5 2.5 0 0 0 4 0z" />
+    </>
+  ),
+  layers: (
+    <>
+      <path d="m12 4 8 4.5-8 4.5-8-4.5z" />
+      <path d="m4 12.5 8 4.5 8-4.5" />
+      <path d="m4 16.5 8 4.5 8-4.5" />
     </>
   ),
 }

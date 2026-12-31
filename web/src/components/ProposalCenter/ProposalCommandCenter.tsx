@@ -50,6 +50,7 @@ import { formatLocalDateInput, formatLocalTime, formatLocalTimeInput } from '../
 import { FilingPicker, type FilingProposalDraft } from '../FilingPicker'
 import { TagChipInput } from '../TagChipInput/TagChipInput'
 import { AttachmentsSubTab } from './AttachmentsSubTab'
+import { FinanceBridgeCard } from './FinanceBridgeCard'
 import { TransparencyAccordion } from './TransparencyAccordion'
 import {
   buildHazelRulePreview,
@@ -2281,6 +2282,8 @@ export function ProposalCommandCenter({
 
               {transparencyNode}
             </div>
+
+            <FinanceBridgeCard mail={mail} attachments={attachments} masked={isPhiMailForStory} />
 
             {/* Card 1 · ☑ File in NB */}
             <div className={css.whiteCard} data-testid="pipeline-step-1">

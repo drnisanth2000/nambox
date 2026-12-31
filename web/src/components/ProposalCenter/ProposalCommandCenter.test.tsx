@@ -1531,6 +1531,123 @@ describe('ProposalCommandCenter (V2-36)', () => {
       vi.useRealTimers()
     }
   })
+
+  it('W2-D3: renders compact 3-line Finance bridge card with Open in Finance deep-link for parsed invoice, Unlock & Parse for locked PDF, and hides when masked', () => {
+    const parsedInvoiceMail = makeSyntheticMail({
+      attachments: [
+        { name: '2026-12-10 Harbour-Invoice.pdf', mime: 'application/pdf', size_bytes: 28000, password_protected: false },
+      ],
+      parsed_invoice: {
+        vendor_name: 'Harbour Diagnostic Supplies',
+        invoice_number: 'HDS-2026-0412',
+        grand_total_paise: 814_200,
+      },
+      finance_checks_passed: true,
+    })
+
+    const { rerender } = render(
+      <ProposalCommandCenter
+        mail={parsedInvoiceMail}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+
+    const bridge = screen.getByTestId('finance-bridge-card')
+    expect(bridge.textContent).toContain('Harbour Diagnostic Supplies')
+    expect(bridge.textContent).toContain('Inv #HDS-2026-0412')
+    expect(screen.getByTestId('finance-bridge-total').textContent).toBe('₹8,142.00')
+    expect(screen.getByTestId('finance-bridge-checks').textContent).toContain('Checks passed')
+    const openLink = screen.getByTestId('finance-open-link') as HTMLAnchorElement
+    expect(openLink.getAttribute('href')).toBe('/finance?record=mail-gb4-1&tab=invoices')
+
+    // Password-protected statement PDF shows Unlock & Parse button
+    rerender(
+      <ProposalCommandCenter
+        mail={makeSyntheticMail()}
+        tagOptions={TAG_OPTIONS}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    const unlockLink = screen.getByTestId('finance-unlock-parse-link') as HTMLAnchorElement
+    expect(unlockLink.textContent).toContain('Unlock & Parse')
+    expect(unlockLink.getAttribute('href')).toContain('/finance?record=mail-gb4-1')
+    expect(unlockLink.getAttribute('href')).toContain('action=unlock')
+
+    // Strictly hidden when masked (PHI/held mail)
+    rerender(
+      <ProposalCommandCenter
+        mail={parsedInvoiceMail}
+        tagOptions={TAG_OPTIONS}
+        masked
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+
+    // Strictly hidden when isPatientClassified=true even with masked=false (adversarial finding #1)
+    rerender(
+      <ProposalCommandCenter
+        mail={parsedInvoiceMail}
+        tagOptions={TAG_OPTIONS}
+        isPatientClassified
+        masked={false}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+
+    // Strictly hidden when record fields carry sensitivity: 'phi'
+    const phiMail = makeSyntheticMail({
+      sensitivity: 'phi',
+      parsed_invoice: {
+        vendor_name: 'Clinic Billing',
+        invoice_number: 'PHI-001',
+        grand_total_paise: 100_000,
+      },
+    })
+    rerender(
+      <ProposalCommandCenter
+        mail={phiMail}
+        tagOptions={TAG_OPTIONS}
+        masked={false}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+
+    // Strictly hidden when fields.held is a non-empty string ('patient' / 'unsure')
+    const heldPatientMail = makeSyntheticMail({
+      held: 'patient',
+      parsed_invoice: {
+        vendor_name: 'Held Patient Clinic',
+        invoice_number: 'HELD-001',
+        grand_total_paise: 150_000,
+      },
+    })
+    rerender(
+      <ProposalCommandCenter
+        mail={heldPatientMail}
+        tagOptions={TAG_OPTIONS}
+        masked={false}
+        onIgnoreAndBin={vi.fn()}
+        onCommit={vi.fn()}
+        onDeleteForever={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('finance-bridge-card')).toBeNull()
+  })
 })
+
 
 

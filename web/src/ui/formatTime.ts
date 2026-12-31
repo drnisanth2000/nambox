@@ -58,6 +58,14 @@ const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'agent.handoff': 'Handed off to helper',
   'budget.update': 'Updated AI budget',
   'setup.finish': 'Completed setup',
+  'mcp.read': 'MCP read',
+  'mcp.propose': 'MCP proposal created',
+  'mcp.auth_denied': 'MCP access denied',
+  'mcp.client_create': 'Created MCP client',
+  'mcp.client_revoke': 'Revoked MCP client',
+  'mcp.capture': 'Saved MCP capture note',
+  'mcp.task': 'Saved MCP task',
+  'mcp.reply_draft': 'Saved MCP reply draft',
 }
 
 const AUDIT_OUTCOME_LABELS: Readonly<Record<string, string>> = {

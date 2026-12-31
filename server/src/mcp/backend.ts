@@ -156,6 +156,10 @@ export function createPgMcpDataBackend(
       const customTerms = params.customTerms ?? (opts.loadCustomTerms ? await opts.loadCustomTerms() : []);
       const queryLower = params.query?.trim().toLowerCase() ?? '';
       const targetWsNorm = params.workspace ? normalizeWorkspaceName(params.workspace) : null;
+      const sqlAllowedLower = targetWsNorm
+        ? [targetWsNorm]
+        : [...new Set(safeAllowed.map((w) => normalizeWorkspaceName(w)))];
+      const sqlHardDeniedLower = ['clinic', 'patient', 'classified', 'vault'];
 
       return withTenant(sql, tenantId, async (tx) => {
         const rows = await tx<PgRecordRow[]>`
@@ -184,6 +188,16 @@ export function createPgMcpDataBackend(
             AND coalesce(v.fields->>'patient_classified', 'false') <> 'true'
             AND coalesce(v.fields->>'telemetry_excluded', 'false') <> 'true'
             AND v.fields->>'held' IS NULL
+            AND EXISTS (
+              SELECT 1
+              FROM unnest(v.workspaces) AS ws
+              WHERE lower(btrim(ws)) = ANY(${sqlAllowedLower}::text[])
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM unnest(v.workspaces) AS ws
+              WHERE lower(btrim(ws)) = ANY(${sqlHardDeniedLower}::text[])
+            )
           ORDER BY coalesce(v.occurred_at, v.created_at) DESC
           LIMIT 200
         `;

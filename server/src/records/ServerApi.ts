@@ -19,6 +19,7 @@ import { uuidv7, type Json } from '../db/canonical.js';
 import {
   changeRecord,
   contentHash as storedContentHash,
+  createRecord,
   createRecordRelation as dbCreateRecordRelation,
   extractCanonicalMetadata,
   getRecordVersionAsOf as dbGetRecordVersionAsOf,
@@ -996,6 +997,118 @@ export class ServerApi implements NamBoxApi {
       // V2-27: Zoho filing is carried out explicitly after approval via /api/v1/zoho/deals/:id/advance;
       // leave outcome = null here instead of fabricating a synthetic 'committed' receipt.
       return;
+    } else if (a.action_type === 'mcp.capture' || a.action_type === 'mcp.task') {
+      // V2-35: Approved MCP capture/task proposals materialize a canonical `note` record in the approved workspace.
+      const workspace = typeof a.params.workspace === 'string' && a.params.workspace.trim()
+        ? a.params.workspace.trim()
+        : 'Personal';
+      const title = typeof a.params.title === 'string' && a.params.title.trim()
+        ? a.params.title.trim()
+        : a.action_type === 'mcp.task' ? 'MCP Task' : 'MCP Capture';
+      const body = a.action_type === 'mcp.capture'
+        ? (typeof a.params.text === 'string' ? a.params.text : '')
+        : (typeof a.params.notes === 'string' ? a.params.notes : '');
+      const rawTags = Array.isArray(a.params.tags)
+        ? a.params.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+        : [];
+      const baseTag = a.action_type === 'mcp.task' ? 'task' : 'capture';
+      const tags = [...new Set([baseTag, 'mcp', ...rawTags])];
+      const fields: Record<string, Json> = {
+        title,
+        workspaces: [workspace],
+        workspace_tags: [workspace],
+        tags,
+        record_kind: a.action_type === 'mcp.task' ? 'task' : 'capture',
+        source_channel: 'mcp',
+        inbox_state: 'triage',
+        occurred_at: at,
+        ...(typeof a.params.due_at === 'string' && a.params.due_at.trim() ? { due_at: a.params.due_at.trim() } : {}),
+        ...(typeof a.params.waiting_on === 'string' && a.params.waiting_on.trim() ? { waiting_on: a.params.waiting_on.trim() } : {}),
+      };
+      const created = await createRecord(tx, this.tenantId, {
+        kind: 'note',
+        content: { fields, body, attachments: [], trashed: false },
+        actor: { id: this.tenantId, kind: 'owner' },
+        source: 'owner_edit',
+        action: a.action_type,
+        audit: {
+          detail: {
+            action_proposal_id: a.id,
+            workspace,
+          },
+        },
+      });
+      outcome = 'committed';
+      receipt = { provider: 'nambox', record_id: created.recordId, at };
+      reason = null;
+    } else if (a.action_type === 'mcp.reply_draft') {
+      // V2-35: Approved MCP reply draft saves the draft on the target mail record (or creates a draft note); never sends email.
+      const workspace = typeof a.params.workspace === 'string' && a.params.workspace.trim()
+        ? a.params.workspace.trim()
+        : 'Personal';
+      const subject = typeof a.params.subject === 'string' ? a.params.subject.trim() : 'Reply draft';
+      const draftBody = typeof a.params.body === 'string' ? a.params.body : '';
+      const mailId = typeof a.params.mail_id === 'string' ? a.params.mail_id : a.about_record_id;
+      let savedRecordId: string;
+      const [existing] = mailId
+        ? await tx<{ current_version_id: string; fields: Record<string, Json>; body: string; attachments: Attachment[]; trashed: boolean }[]>`
+            SELECT r.current_version_id, v.fields, v.body, v.attachments, v.trashed
+            FROM records r
+            JOIN record_versions v ON v.id = r.current_version_id
+            WHERE r.id = ${mailId} AND r.deleted_at IS NULL
+          `
+        : [];
+      if (existing && mailId) {
+        await changeRecord(tx, this.tenantId, {
+          recordId: mailId,
+          baseVersionId: existing.current_version_id,
+          content: {
+            fields: {
+              ...existing.fields,
+              draft_reply: draftBody,
+            },
+            body: existing.body,
+            attachments: existing.attachments ?? [],
+            trashed: existing.trashed,
+          },
+          actor: { id: this.tenantId, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'mcp.reply_draft',
+          audit: {
+            detail: { action_proposal_id: a.id, workspace },
+          },
+        });
+        savedRecordId = mailId;
+      } else {
+        const created = await createRecord(tx, this.tenantId, {
+          kind: 'note',
+          content: {
+            fields: {
+              title: subject,
+              workspaces: [workspace],
+              workspace_tags: [workspace],
+              tags: ['draft', 'mcp'],
+              record_kind: 'reply_draft',
+              source_channel: 'mcp',
+              inbox_state: 'triage',
+              occurred_at: at,
+            },
+            body: draftBody,
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: this.tenantId, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'mcp.reply_draft',
+          audit: {
+            detail: { action_proposal_id: a.id, workspace },
+          },
+        });
+        savedRecordId = created.recordId;
+      }
+      outcome = 'committed';
+      receipt = { provider: 'nambox', record_id: savedRecordId, at };
+      reason = null;
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';

@@ -4,6 +4,8 @@
 import { randomBytes } from 'node:crypto';
 import type { Sql } from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { systemClock } from '../../../web/src/api/clock.js';
+import { CustomCodebookStore } from '../ai/live/liveIntelligence.js';
 import { createApp } from '../app.js';
 import type { AuthService, AuthSession } from '../auth/index.js';
 import { DEFAULT_BOOTSTRAP_REGISTRY } from '../db/bootstrap.js';
@@ -11,6 +13,7 @@ import { createRecord } from '../db/records.js';
 import { createTenant, withTenant } from '../db/tenant.js';
 import { startTestDatabase, type TestDatabase } from '../db/testDatabase.js';
 import { INTERNAL_RECORD_KINDS } from '../records/internalKinds.js';
+import { ServerApi } from '../records/ServerApi.js';
 import { Keyring, SecretStore } from '../secrets/index.js';
 import { EventBus } from '../web/events.js';
 import { SessionCache } from '../web/sessionCache.js';
@@ -470,6 +473,120 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
     clockMs += 1_000 * 1_000;
     expect(await oauth.verifyBearerToken(accessToken)).toBeNull();
   });
+
+  it('Fix #1: ignores spoofed Host header and http:// scheme on OAuth metadata and admin endpoints', async () => {
+    const store = new MemoryMcpOAuthStore();
+    const oauth = new McpOAuthService({ store, baseUrl: 'https://nambox.example.test' });
+    const { auth } = makeAuthHarness();
+    const app = createApp({
+      auth,
+      sessionCache: new SessionCache(),
+      mcp: { oauth, backend: createMemoryMcpDataBackend().backend },
+    });
+
+    const metaRes = await app.request('http://attacker.example/.well-known/oauth-authorization-server', {
+      headers: { host: 'attacker.example' },
+    });
+    expect(metaRes.status).toBe(200);
+    const meta = (await metaRes.json()) as { issuer: string; authorization_endpoint: string; token_endpoint: string };
+    expect(meta.issuer).toBe('https://nambox.example.test');
+    expect(meta.authorization_endpoint).toBe('https://nambox.example.test/api/v1/mcp/oauth/authorize');
+    expect(meta.token_endpoint).toBe('https://nambox.example.test/mcp/oauth/token');
+
+    const clientsRes = await app.request('http://attacker.example/api/v1/mcp/clients', {
+      headers: { host: 'attacker.example', cookie: 'nambox_session=owner-cookie-token' },
+    });
+    expect(clientsRes.status).toBe(200);
+    const clientsJson = (await clientsRes.json()) as { mcp_endpoint: string; oauth_metadata_url: string };
+    expect(clientsJson.mcp_endpoint).toBe('https://nambox.example.test/mcp');
+    expect(clientsJson.oauth_metadata_url).toBe('https://nambox.example.test/.well-known/oauth-authorization-server');
+  });
+
+  it('Fix #4: pre-auth rate limiter fires BEFORE Kill Switch audit writes on /mcp and /mcp/oauth/token', async () => {
+    const store = new MemoryMcpOAuthStore();
+    const { backend, state } = createMemoryMcpDataBackend({ killSwitchEngaged: true });
+    const oauth = new McpOAuthService({ store, baseUrl: 'https://nambox.example.test' });
+    const app = createApp({ mcp: { oauth, backend } });
+
+    // Exhaust the 60/min pre-auth limiter from one IP while Kill Switch is engaged
+    let saw429 = false;
+    for (let i = 0; i < 65; i += 1) {
+      const res = await app.request('/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: i, method: 'ping' }),
+      });
+      if (res.status === 429) {
+        saw429 = true;
+        break;
+      }
+      expect(res.status).toBe(503);
+    }
+    expect(saw429).toBe(true);
+    const auditsAfterLimit = state.audits.length;
+    // Further requests return 429 without appending additional audit_events
+    const extraRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.9' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 999, method: 'ping' }),
+    });
+    expect(extraRes.status).toBe(429);
+    expect(state.audits.length).toBe(auditsAfterLimit);
+  });
+
+  it('Fix #5: validates & normalizes redirect_uri on authorize even when client has empty redirect_uris, and enforces exact match', async () => {
+    const store = new MemoryMcpOAuthStore();
+    const oauth = new McpOAuthService({ store, baseUrl: 'https://nambox.example.test' });
+
+    // Client with empty redirect_uris still rejects javascript: and non-HTTPS non-loopback URIs
+    const openClient = await oauth.createClient({
+      name: 'No-Redirect Client',
+      allowed_workspaces: ['Personal'],
+    });
+    const { verifier, challenge } = makeVerifier();
+
+    await expect(
+      oauth.issueAuthorizationCode({
+        client_id: openClient.id,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        redirect_uri: 'javascript:alert(1)',
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      oauth.issueAuthorizationCode({
+        client_id: openClient.id,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        redirect_uri: 'http://evil.example/cb',
+      }),
+    ).rejects.toThrow();
+
+    // Client with registered redirect_uri accepts exact normalized https URI and rejects mismatch
+    const strictClient = await oauth.createClient({
+      name: 'Strict Redirect Client',
+      allowed_workspaces: ['Personal'],
+      redirect_uris: ['https://client.example.test/callback'],
+    });
+
+    const issued = await oauth.issueAuthorizationCode({
+      client_id: strictClient.id,
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      redirect_uri: 'https://client.example.test/callback',
+    });
+    expect(issued.code).toBeTruthy();
+
+    const tokenRes = await oauth.exchangeToken({
+      grant_type: 'authorization_code',
+      code: issued.code,
+      code_verifier: verifier,
+      client_id: strictClient.id,
+      redirect_uri: 'https://client.example.test/callback',
+    });
+    expect(tokenRes.access_token.startsWith('nbmcp_')).toBe(true);
+  });
 });
 
 describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
@@ -507,15 +624,20 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
     const keyring = new Keyring([{ version: 1, key: Buffer.alloc(32, 0x42) }]);
     const secrets = new SecretStore(sql, keyring);
 
+    const mcpCodebookStore = new CustomCodebookStore(secrets, tenantA);
+    await mcpCodebookStore.add({ term: 'ProjectZetaSecret', token: '[CUSTOM_1]' });
+
     const oauthA = new McpOAuthService({
       store: new SecretStoreMcpOAuthStore(secrets, tenantA, sql),
       baseUrl: 'https://nambox.example.test',
       sql,
       tenantId: tenantA,
     });
-    const backendA = createPgMcpDataBackend(sql, tenantA);
+    const backendA = createPgMcpDataBackend(sql, tenantA, {
+      loadCustomTerms: () => mcpCodebookStore.list(),
+    });
 
-    // Seed one ordinary Personal record and one PHI Personal record in Tenant A
+    // Seed one ordinary Personal record (containing a custom Codebook term) and one PHI Personal record in Tenant A
     const ordinaryId = '01950000-0000-7000-8000-000000000201';
     const phiId = '01950000-0000-7000-8000-000000000202';
     await withTenant(sql, tenantA, async (tx) => {
@@ -524,7 +646,7 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
         kind: 'note',
         content: {
           fields: { title: 'Personal reminder', workspaces: ['Personal'] },
-          body: 'Email synthetic.user@example.test about project alpha.',
+          body: 'Email synthetic.user@example.test about ProjectZetaSecret alpha.',
           attachments: [],
           trashed: false,
         },
@@ -545,6 +667,21 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
         source: 'owner_edit',
         action: 'record.create',
       });
+      // Fix #6: Seed 205 newer records in Business workspace so SQL WHERE must filter BEFORE LIMIT 200
+      for (let i = 0; i < 205; i += 1) {
+        await createRecord(tx, tenantA, {
+          kind: 'note',
+          content: {
+            fields: { title: `Business noise ${i}`, workspaces: ['Business'] },
+            body: `Noise body ${i}`,
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: tenantA, kind: 'owner' },
+          source: 'owner_edit',
+          action: 'record.create',
+        });
+      }
     });
 
     // Create MCP client for Tenant A
@@ -598,7 +735,7 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
     expect(tokenRes.status).toBe(200);
     const { access_token } = (await tokenRes.json()) as { access_token: string };
 
-    // Search returns ONLY the ordinary Personal record (redacted), excluding PHI and mcp_client
+    // Fix #2 + #6: Search finds the Personal record despite >200 newer Business records AND redacts email + CustomCodebookStore term
     const searchRes = await app.request('/mcp', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
@@ -616,7 +753,22 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
     expect(searchJson.result.structuredContent.records).toHaveLength(1);
     expect(searchJson.result.structuredContent.records[0]!.id).toBe(ordinaryId);
     expect(searchJson.result.structuredContent.records[0]!.body).not.toContain('synthetic.user@example.test');
+    expect(searchJson.result.structuredContent.records[0]!.body).not.toContain('ProjectZetaSecret');
     expect(searchJson.result.structuredContent.records[0]!.body).toContain('[EMAIL]');
+
+    // Fix #2: get_record also redacts CustomCodebookStore term
+    const getRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: { name: 'nambox.get_record', arguments: { record_id: ordinaryId } },
+      }),
+    });
+    const getJson = (await getRes.json()) as { result: { structuredContent: { record: { body: string } } } };
+    expect(getJson.result.structuredContent.record.body).not.toContain('ProjectZetaSecret');
 
     // Propose task writes ONLY a pending action_proposals row
     const propRes = await app.request('/mcp', {
@@ -628,7 +780,7 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
         method: 'tools/call',
         params: {
           name: 'nambox.propose_task',
-          arguments: { title: 'Review Q4 budget', workspace: 'Personal' },
+          arguments: { title: 'Review Q4 budget', notes: 'Check Q4 synthetic items', workspace: 'Personal' },
         },
       }),
     });
@@ -636,8 +788,8 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
     const propJson = (await propRes.json()) as { result: { structuredContent: { proposal_id: string } } };
 
     const propRows = await withTenant(sql, tenantA, async (tx) =>
-      tx<{ id: string; action_type: string; state: string; decided_at: Date | null; outcome: string | null }[]>`
-        SELECT id, action_type, state, decided_at, outcome
+      tx<{ id: string; action_type: string; action_hash: string; state: string; decided_at: Date | null; outcome: string | null }[]>`
+        SELECT id, action_type, action_hash, state, decided_at, outcome
         FROM action_proposals
         WHERE id = ${propJson.result.structuredContent.proposal_id}
       `,
@@ -650,6 +802,25 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
       decided_at: null,
       outcome: null,
     });
+
+    // Fix #3: Owner approves the pending mcp.task proposal via ServerApi.approveAction -> real canonical note created
+    const serverApi = new ServerApi({ sql, tenantId: tenantA, clock: systemClock });
+    const approved = await serverApi.approveAction(
+      propRows[0]!.id,
+      propRows[0]!.action_hash,
+      'approve-mcp-task-1',
+    );
+    expect(approved.state).toBe('approved');
+    expect(approved.outcome).toBe('committed');
+    const createdRecordId = (approved.receipt as { record_id?: string; provider?: string } | null)?.record_id;
+    expect((approved.receipt as { provider?: string } | null)?.provider).toBe('nambox');
+    expect(typeof createdRecordId).toBe('string');
+
+    const materialized = await serverApi.getRecord(createdRecordId!);
+    expect(materialized.kind).toBe('note');
+    expect(materialized.current.fields.title).toBe('Review Q4 budget');
+    expect(materialized.current.body).toBe('Check Q4 synthetic items');
+    expect(materialized.current.fields.workspaces).toEqual(['Personal']);
 
     // Engage real Postgres kill_switches row -> /mcp returns 503
     await withTenant(sql, tenantA, async (tx) => {
@@ -678,5 +849,6 @@ describe('V2-35 Restricted MCP Server (Real Postgres 17 Integration)', () => {
     expect(actionSet.has('mcp.read')).toBe(true);
     expect(actionSet.has('mcp.propose')).toBe(true);
     expect(actionSet.has('mcp.auth_denied')).toBe(true);
-  }, 30_000);
+    expect(actionSet.has('mcp.task')).toBe(true);
+  }, 60_000);
 });

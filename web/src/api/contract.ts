@@ -39,7 +39,8 @@ export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.
   | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam' | 'mail.unsubscribe';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
   | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal';
-export type ActionType = LegacyActionType | FirstReleaseActionType;
+export type McpActionType = 'mcp.capture' | 'mcp.task' | 'mcp.reply_draft';
+export type ActionType = LegacyActionType | FirstReleaseActionType | McpActionType;
 
 export type FilingTarget = 'gdrive' | 'mac' | 'both';
 // PROVISIONAL: parameter shapes of the first-release actions (A7); the server tickets may refine them.
@@ -123,6 +124,34 @@ export interface ActionParamsByType {
     invoice_number?: string;
     po_number?: string;
     phone_context_note?: string;
+  };
+  /** V2-35 Restricted MCP proposal-only capture (creates a canonical note on owner approval). */
+  'mcp.capture': {
+    title: string;
+    text: string;
+    workspace: string;
+    tags?: string[];
+    mcp_client_id: string;
+    mcp_client_name?: string;
+  };
+  /** V2-35 Restricted MCP proposal-only task (creates a canonical task note on owner approval). */
+  'mcp.task': {
+    title: string;
+    notes?: string;
+    workspace: string;
+    due_at?: string | null;
+    waiting_on?: string | null;
+    mcp_client_id: string;
+    mcp_client_name?: string;
+  };
+  /** V2-35 Restricted MCP proposal-only reply draft (saves draft on owner approval, never sends). */
+  'mcp.reply_draft': {
+    mail_id: string;
+    subject: string;
+    body: string;
+    workspace: string;
+    mcp_client_id: string;
+    mcp_client_name?: string;
   };
 }
 export interface ActionProposal { id: string; action_type: ActionType; params: Record<string, unknown>;

@@ -528,13 +528,33 @@ export class McpOAuthService {
       ? validateScopes(input.scope.split(/\s+/).filter(Boolean))
       : null;
 
+    let normalizedRedirectUri: string | null = null;
+    if (input.redirect_uri !== undefined && input.redirect_uri.trim().length > 0) {
+      try {
+        normalizedRedirectUri = validateRedirectUris([input.redirect_uri])[0] ?? null;
+      } catch (err) {
+        await this.emitAudit({
+          actorId: null,
+          actorKind: 'system',
+          action: 'mcp.auth_denied',
+          outcome: 'refused',
+          reason: 'invalid_redirect_uri',
+          detail: { client_id: input.client_id },
+        });
+        if (err instanceof McpAuthError) {
+          throw new McpAuthError(400, 'invalid_request', err.message);
+        }
+        throw err;
+      }
+    }
+
     await this.atomicMutate(async (state) => {
       const client = state.clients.find((c) => c.id === input.client_id);
       if (!client || client.revoked_at !== null) {
         throw new McpAuthError(401, 'invalid_client', 'Unknown or revoked MCP client');
       }
       if (client.redirect_uris.length > 0) {
-        if (!input.redirect_uri || !client.redirect_uris.includes(input.redirect_uri)) {
+        if (!normalizedRedirectUri || !client.redirect_uris.includes(normalizedRedirectUri)) {
           throw new McpAuthError(400, 'invalid_request', 'redirect_uri does not match registered client redirect_uris');
         }
       }
@@ -556,7 +576,7 @@ export class McpOAuthService {
         client_id: client.id,
         code_challenge: input.code_challenge,
         code_challenge_method: 'S256',
-        redirect_uri: input.redirect_uri ?? null,
+        redirect_uri: normalizedRedirectUri,
         scopes: grantedScopes,
         created_at: nowDate.toISOString(),
         expires_at: expiresAtIso,
@@ -615,6 +635,23 @@ export class McpOAuthService {
       throw new McpAuthError(400, 'invalid_grant', 'Invalid PKCE code_verifier format');
     }
 
+    let normalizedTokenRedirectUri: string | null = null;
+    if (input.redirect_uri !== undefined && input.redirect_uri.trim().length > 0) {
+      try {
+        normalizedTokenRedirectUri = validateRedirectUris([input.redirect_uri])[0] ?? null;
+      } catch {
+        await this.emitAudit({
+          actorId: null,
+          actorKind: 'system',
+          action: 'mcp.auth_denied',
+          outcome: 'refused',
+          reason: 'invalid_redirect_uri',
+          detail: { client_id: input.client_id },
+        });
+        throw new McpAuthError(400, 'invalid_grant', 'Invalid redirect_uri');
+      }
+    }
+
     const nowDate = this.now();
     const nowMs = nowDate.getTime();
     const codeHash = sha256Hex(input.code);
@@ -654,7 +691,7 @@ export class McpOAuthService {
         return { next: { ...state, auth_codes: nextCodes }, result: null };
       }
 
-      if (authCode.redirect_uri !== null && authCode.redirect_uri !== (input.redirect_uri ?? null)) {
+      if (authCode.redirect_uri !== null && authCode.redirect_uri !== normalizedTokenRedirectUri) {
         deniedReason = 'redirect_uri_mismatch';
         return { next: { ...state, auth_codes: nextCodes }, result: null };
       }

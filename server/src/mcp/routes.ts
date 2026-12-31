@@ -30,15 +30,6 @@ export interface McpRouteDeps {
   isOwnerSession?: (req: Request) => boolean;
 }
 
-function deriveOrigin(req: Request): string | undefined {
-  try {
-    const url = new URL(req.url);
-    return url.origin;
-  } catch {
-    return undefined;
-  }
-}
-
 async function readBoundedText(c: { req: { header: (name: string) => string | undefined; text: () => Promise<string> } }): Promise<{ ok: true; text: string } | { ok: false }> {
   const cl = c.req.header('content-length');
   if (cl) {
@@ -79,9 +70,9 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     now: () => now().getTime(),
   });
 
-  // RFC 8414 OAuth 2.1 Authorization Server Metadata
+  // RFC 8414 OAuth 2.1 Authorization Server Metadata (strictly over configured baseUrl, never Host header)
   app.get('/.well-known/oauth-authorization-server', (c) => {
-    const meta = oauth.getAuthorizationServerMetadata(deriveOrigin(c.req.raw));
+    const meta = oauth.getAuthorizationServerMetadata();
     c.header('Cache-Control', 'public, max-age=300');
     return c.json(meta);
   });
@@ -91,6 +82,20 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');
 
+    // 1. Pre-auth rate limit BEFORE Kill Switch / audit writes to prevent unauthenticated audit_events flooding
+    const rawIp = c.req.header('cf-connecting-ip')
+      ?? c.req.header('x-forwarded-for')?.split(',', 1)[0]?.trim()
+      ?? 'global';
+    const preVerdict = preAuthLimiter.check(`mcp-token:ip:${rawIp.slice(0, 64)}`);
+    if (!preVerdict.allowed) {
+      c.header('Retry-After', String(preVerdict.retry_after_seconds));
+      return c.json(
+        { error: 'slow_down', error_description: 'Too many token requests; try again shortly' },
+        429,
+      );
+    }
+
+    // 2. Kill Switch check
     if (await backend.isKillSwitchEngaged()) {
       await backend.recordAudit({
         actorId: null,
@@ -103,18 +108,6 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
       return c.json(
         { error: 'temporarily_unavailable', error_description: 'NamBox Kill Switch is active' },
         503,
-      );
-    }
-
-    const rawIp = c.req.header('cf-connecting-ip')
-      ?? c.req.header('x-forwarded-for')?.split(',', 1)[0]?.trim()
-      ?? 'global';
-    const preVerdict = preAuthLimiter.check(`mcp-token:ip:${rawIp.slice(0, 64)}`);
-    if (!preVerdict.allowed) {
-      c.header('Retry-After', String(preVerdict.retry_after_seconds));
-      return c.json(
-        { error: 'slow_down', error_description: 'Too many token requests; try again shortly' },
-        429,
       );
     }
 
@@ -177,7 +170,24 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
   app.post('/mcp', async (c) => {
     c.header('Cache-Control', 'no-store');
 
-    // 1. Kill Switch check (fail closed with 503 + JSON-RPC error)
+    // 1. Pre-auth rate limit BEFORE Kill Switch / audit writes / SecretStore
+    const authHeader = c.req.header('authorization');
+    const rawIp = c.req.header('cf-connecting-ip')
+      ?? c.req.header('x-forwarded-for')?.split(',', 1)[0]?.trim()
+      ?? 'global';
+    const ipVerdict = preAuthLimiter.check(`mcp:ip:${rawIp.slice(0, 64)}`);
+    const hdrHash = createHash('sha256').update(authHeader ?? '', 'utf8').digest('hex').slice(0, 16);
+    const hdrVerdict = ipVerdict.allowed ? preAuthLimiter.check(`mcp:hdr:${hdrHash}`) : ipVerdict;
+    const preVerdict = !ipVerdict.allowed ? ipVerdict : hdrVerdict;
+    if (!preVerdict.allowed) {
+      c.header('Retry-After', String(preVerdict.retry_after_seconds));
+      return c.json(
+        jsonRpcError(null, -32029, 'Too many MCP requests; try again shortly', { code: 'rate_limited' }),
+        429,
+      );
+    }
+
+    // 2. Kill Switch check (fail closed with 503 + JSON-RPC error)
     if (await backend.isKillSwitchEngaged()) {
       await backend.recordAudit({
         actorId: null,
@@ -192,23 +202,6 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
           code: 'kill_switch_engaged',
         }),
         503,
-      );
-    }
-
-    // 2. Pre-auth rate limit before touching SecretStore
-    const authHeader = c.req.header('authorization');
-    const rawIp = c.req.header('cf-connecting-ip')
-      ?? c.req.header('x-forwarded-for')?.split(',', 1)[0]?.trim()
-      ?? 'global';
-    const ipVerdict = preAuthLimiter.check(`mcp:ip:${rawIp.slice(0, 64)}`);
-    const hdrHash = createHash('sha256').update(authHeader ?? '', 'utf8').digest('hex').slice(0, 16);
-    const hdrVerdict = ipVerdict.allowed ? preAuthLimiter.check(`mcp:hdr:${hdrHash}`) : ipVerdict;
-    const preVerdict = !ipVerdict.allowed ? ipVerdict : hdrVerdict;
-    if (!preVerdict.allowed) {
-      c.header('Retry-After', String(preVerdict.retry_after_seconds));
-      return c.json(
-        jsonRpcError(null, -32029, 'Too many MCP requests; try again shortly', { code: 'rate_limited' }),
-        429,
       );
     }
 
@@ -315,7 +308,7 @@ export function mountMcpAdminRoutes(api: Hono, deps: McpRouteDeps): void {
     try {
       requireOwnerOnly(c.req.header('authorization'), c.req.raw);
       const clients = await oauth.listClients();
-      const endpoints = oauth.getEndpoints(deriveOrigin(c.req.raw));
+      const endpoints = oauth.getEndpoints();
       return c.json({
         clients,
         ...endpoints,
@@ -351,7 +344,7 @@ export function mountMcpAdminRoutes(api: Hono, deps: McpRouteDeps): void {
         ...(parsed.data.scopes !== undefined ? { scopes: parsed.data.scopes } : {}),
         ...(parsed.data.redirect_uris !== undefined ? { redirect_uris: parsed.data.redirect_uris } : {}),
       });
-      const endpoints = oauth.getEndpoints(deriveOrigin(c.req.raw));
+      const endpoints = oauth.getEndpoints();
       return c.json({ client, ...endpoints }, 201);
     } catch (err) {
       if (err instanceof McpAuthError) {

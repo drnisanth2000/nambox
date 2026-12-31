@@ -102,4 +102,32 @@ describe('McpAccessCard (V2-35)', () => {
       expect(screen.getByText('No MCP clients registered yet.')).toBeTruthy()
     })
   })
+
+  it('shows loadError banner with Retry button instead of empty-state copy when initial load fails', async () => {
+    let attempts = 0
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      attempts += 1
+      if (attempts === 1) {
+        return new Response(JSON.stringify({ message: 'MCP backend unavailable' }), { status: 500 })
+      }
+      return new Response(
+        JSON.stringify({
+          clients: [],
+          mcp_endpoint: 'https://nambox.example.test/mcp',
+          oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
+          hard_denied_workspaces: ['clinic', 'patient', 'classified', 'vault'],
+        }),
+        { status: 200 },
+      )
+    })
+
+    render(<McpAccessCard workspaceNames={['Personal']} />)
+
+    expect(await screen.findByText('MCP backend unavailable')).toBeTruthy()
+    expect(screen.queryByText('No MCP clients registered yet.')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('No MCP clients registered yet.')).toBeTruthy()
+    expect(attempts).toBe(2)
+  })
 })

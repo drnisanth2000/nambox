@@ -15,6 +15,7 @@ import {
   SerializedPresidioClient,
   suggestForImportedMail,
 } from './ai/suggestions.js';
+import { CustomCodebookStore } from './ai/live/liveIntelligence.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { ensureRegistryFacets } from './db/bootstrap.js';
@@ -536,9 +537,12 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         persistence: createDbCapturePersistence(sql, tenantId),
         rateLimiter: captureLimiter,
       };
+      const mcpCodebookStore = new CustomCodebookStore(secrets, tenantId);
       appOpts.mcp = {
         oauth: mcpOAuth,
-        backend: createPgMcpDataBackend(sql, tenantId),
+        backend: createPgMcpDataBackend(sql, tenantId, {
+          loadCustomTerms: () => mcpCodebookStore.list(),
+        }),
         rateLimiter: mcpLimiter,
       };
       appOpts.zoho = {

@@ -1783,6 +1783,7 @@ const KNOWN_ACTION_TYPES = new Set<ActionType>([
   'mail.save_draft', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe',
   'mail.trash_batch', 'mail.untrash_batch',
   'pdf.file', 'file.cleanup', 'agent.handoff',
+  'mcp.capture', 'mcp.task', 'mcp.reply_draft',
 ]);
 
 const PROPOSAL_ORIGINS = new Set(['rule', 'agent', 'owner_edit', 'revert', 'import']);

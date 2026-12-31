@@ -92,6 +92,25 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
     }
   }, [])
 
+  async function reloadClients() {
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const res = await listMcpClients()
+      if (Array.isArray(res?.clients)) setClients(res.clients)
+      if (typeof res?.mcp_endpoint === 'string' && res.mcp_endpoint) {
+        setEndpointUrl(res.mcp_endpoint)
+      }
+      if (typeof res?.oauth_metadata_url === 'string' && res.oauth_metadata_url) {
+        setMetadataUrl(res.oauth_metadata_url)
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load MCP clients.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
   useEffect(() => {
     let active = true
     setLoading(true)
@@ -311,6 +330,13 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
 
       {loading ? (
         <p className={css.meta}>Loading MCP clients…</p>
+      ) : loadError !== null ? (
+        <div role="alert" className={css.rowBetween} style={{ gap: 8 }}>
+          <span className={css.error}>{loadError}</span>
+          <button type="button" className={css.button} onClick={() => void reloadClients()}>
+            Retry
+          </button>
+        </div>
       ) : clients.length === 0 ? (
         <p className={css.meta}>No MCP clients registered yet.</p>
       ) : (

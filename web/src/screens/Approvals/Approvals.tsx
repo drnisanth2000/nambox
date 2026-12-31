@@ -46,6 +46,9 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'file.cleanup': 'Clean up filed PDFs',
   'agent.handoff': 'Hand off to Agent project',
   'zoho.file_deal': 'File deal to Zoho',
+  'mcp.capture': 'Save MCP capture note',
+  'mcp.task': 'Save MCP task',
+  'mcp.reply_draft': 'Save MCP reply draft',
   'browser.open': 'Open in browser',
   'email.send': 'Send email',
   'archive.copy': 'Copy to archive',
@@ -623,6 +626,29 @@ export function ActionParams({
       if (str(p.invoice_number)) rows.push({ label: 'Invoice', value: str(p.invoice_number) })
       if (str(p.po_number)) rows.push({ label: 'PO', value: str(p.po_number) })
       if (str(p.phone_context_note)) rows.push({ label: 'Phone context', value: str(p.phone_context_note) })
+      break
+    }
+    case 'mcp.capture': {
+      if (str(p.title)) rows.push({ label: 'Title', value: str(p.title) })
+      if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
+      if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
+      if (str(p.text)) rows.push({ label: 'Note', value: str(p.text) })
+      break
+    }
+    case 'mcp.task': {
+      if (str(p.title)) rows.push({ label: 'Task', value: str(p.title) })
+      if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
+      if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
+      if (str(p.due_at)) rows.push({ label: 'Due', value: str(p.due_at) })
+      if (str(p.waiting_on)) rows.push({ label: 'Waiting on', value: str(p.waiting_on) })
+      if (str(p.notes)) rows.push({ label: 'Notes', value: str(p.notes) })
+      break
+    }
+    case 'mcp.reply_draft': {
+      if (str(p.subject)) rows.push({ label: 'Subject', value: str(p.subject) })
+      if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
+      if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
+      if (str(p.body)) rows.push({ label: 'Draft reply', value: str(p.body) })
       break
     }
     case 'browser.open': {

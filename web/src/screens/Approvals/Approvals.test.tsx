@@ -192,6 +192,13 @@ describe('Approvals', () => {
     expect(zohoCard.textContent).toContain('₹3,000.00')
     expect(zohoCard.textContent).toContain('INV-4471')
     expect(zohoCard.textContent).toContain('Confirmed via phone call')
+
+    const ctxDiffCard = screen.getByTestId('action-card-a-ctx-diff')
+    expect(ctxDiffCard.textContent).toContain('Department: company / accounts')
+    expect(ctxDiffCard.textContent).toContain('Accounts & GST')
+    expect(ctxDiffCard.textContent).toContain('- Monthly invoices')
+    expect(ctxDiffCard.textContent).toContain('+ Monthly invoices and quarterly TDS')
+    expect(ctxDiffCard.textContent).toContain('Approved context diffs apply from Settings.')
   })
 
   it('distinguishes Trash (recoverable) from Delete forever (permanent, never batched)', async () => {

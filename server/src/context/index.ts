@@ -36,6 +36,8 @@ export {
 export {
   DEPARTMENT_CONTEXT_CARD_KIND,
   MAX_DEPARTMENT_SUMMARY_WORDS,
+  MAX_DIFF_LINES,
+  MAX_SUMMARY_CHARS,
   ContextDiffStateError,
   DepartmentContextPhiBlockedError,
   DepartmentContextService,

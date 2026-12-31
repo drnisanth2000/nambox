@@ -475,4 +475,158 @@ describe('context: Department Context Overlays & Proposal-Gated Update Context? 
     });
     expect(delRes.status).toBe(200);
   });
+
+  it('adversarial hardening (Findings #1–#6): blocks generic /actions bypass, locks pinned_facts, keeps approved-unapplied diffs visible, blocks PHI/workspace_tags/telemetry_excluded sources, redacts CWE-532 audit scope, and caps 2000-line/10000-char inputs', async () => {
+    const owner = { id: tenantId, kind: 'owner' as const };
+    const app = createApp({
+      records: serverApi,
+      departmentContext: deptService,
+      tenantId,
+    });
+    const sameOriginJson = {
+      'content-type': 'application/json',
+      'sec-fetch-site': 'same-origin',
+    };
+
+    // Finding #1: generic POST /api/v1/actions rejects context.update_diff with 422 invalid_params.
+    const bypassRes = await app.request('http://localhost/api/v1/actions', {
+      method: 'POST',
+      headers: {
+        ...sameOriginJson,
+        'idempotency-key': 'bypass-ctx-diff-1',
+      },
+      body: JSON.stringify({
+        action_type: 'context.update_diff',
+        params: {
+          target_kind: 'workspace',
+          workspace_key: 'company',
+          title: 'Company',
+          before_text: 'Old',
+          after_text: 'New',
+          added_lines: ['New'],
+          removed_lines: ['Old'],
+          rationale: 'Bypass attempt',
+        },
+        rationale: 'Bypass attempt',
+        about_record_id: null,
+      }),
+    });
+    expect(bypassRes.status).toBe(422);
+    const bypassBody = (await bypassRes.json()) as { code: string };
+    expect(bypassBody.code).toBe('invalid_params');
+
+    // Finding #2: proposeContextDiff rejects pinned_facts with 422 pinned_facts_locked.
+    await expect(
+      deptService.proposeContextDiff({
+        target_kind: 'department',
+        workspace_key: 'company',
+        department_key: 'procurement',
+        after_text: 'Updated summary text for procurement.',
+        pinned_facts: ['Attempted overwrite'],
+        rationale: 'Should reject pinned_facts mutation',
+        actor: owner,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'pinned_facts_locked' });
+
+    // Finding #3: listContextDiffProposals('waiting') keeps approved-but-unapplied diffs visible.
+    const pendingDiff = await deptService.proposeContextDiff({
+      target_kind: 'department',
+      workspace_key: 'company',
+      department_key: 'procurement',
+      after_text: 'Collect three vendor quotes before issuing purchase orders.\nVerify GSTIN on every PO.',
+      rationale: 'Verify approved-unapplied visibility',
+      actor: owner,
+    });
+    await serverApi.approveAction(
+      pendingDiff.proposal.id,
+      pendingDiff.proposal.action_hash,
+      `approve-waiting-${pendingDiff.proposal.id}`,
+    );
+    const waitingDiffs = await deptService.listContextDiffProposals('waiting');
+    const foundApproved = waitingDiffs.find((d) => d.proposal.id === pendingDiff.proposal.id);
+    expect(foundApproved).toBeDefined();
+    expect(foundApproved?.proposal.state).toBe('approved');
+    expect(foundApproved?.proposal.outcome).toBeNull();
+
+    // Finding #4: assertSourceRecordsSafeInTx blocks { sensitivity: 'PHI' }, { workspace_tags: ['Clinic'] }, { telemetry_excluded: true }.
+    const protectedCases = [
+      { title: 'Upper PHI', sensitivity: 'PHI' },
+      { title: 'Clinic tag', workspace_tags: ['Clinic'] },
+      { title: 'Telemetry excluded', telemetry_excluded: true },
+    ];
+    for (const fields of protectedCases) {
+      const recId = await withTenant(appSql, tenantId, async (tx) => {
+        const created = await createRecord(tx, tenantId, {
+          kind: 'mail',
+          content: {
+            fields,
+            body: 'Synthetic protected record',
+            attachments: [],
+            trashed: false,
+          },
+          actor: owner,
+          source: 'create',
+          action: 'record.create',
+        });
+        return created.recordId;
+      });
+      await expect(
+        deptService.proposeContextDiff({
+          target_kind: 'department',
+          workspace_key: 'company',
+          department_key: 'logistics',
+          after_text: 'Updated logistics summary.',
+          rationale: 'Source record protection test',
+          source_record_ids: [recId],
+          actor: owner,
+        }),
+      ).rejects.toBeInstanceOf(DepartmentContextPhiBlockedError);
+    }
+
+    // Finding #5: CWE-532 — PAN-like department_key 'abcpk1234f' is redacted in audit_events.
+    await expect(
+      deptService.saveDepartmentOverlay({
+        workspace_key: 'company',
+        department_key: 'abcpk1234f',
+        title: 'Tax',
+        summary: 'Routine tax filing rules.',
+        pinned_facts: [],
+        actor: owner,
+      }),
+    ).rejects.toBeInstanceOf(ContextCardPiiBlockedError);
+
+    const leakAudits = await withTenant(appSql, tenantId, async (tx) => tx<{ detail: Record<string, unknown> }[]>`
+      SELECT detail FROM audit_events WHERE action = 'context_overlay.leak_blocked'`);
+    expect(JSON.stringify(leakAudits).toLowerCase()).not.toContain('abcpk1234f');
+
+    // Finding #6: 2,000-line computeLineDiff runs cleanly in linear fallback, and 10,000-char 1-word summary rejects with 422.
+    const before2000 = Array.from({ length: 2000 }, (_, i) => `Line ${i}`).join('\n');
+    const after2000 = Array.from({ length: 2000 }, (_, i) => (i === 1999 ? 'Line updated' : `Line ${i}`)).join('\n');
+    const bigDiff = computeLineDiff(before2000, after2000);
+    expect(bigDiff.removed_lines).toEqual(['Line 1999']);
+    expect(bigDiff.added_lines).toEqual(['Line updated']);
+
+    const giantWord = 'a'.repeat(10_000);
+    await expect(
+      deptService.saveDepartmentOverlay({
+        workspace_key: 'company',
+        department_key: 'ops_cap',
+        title: 'Cap Test',
+        summary: giantWord,
+        pinned_facts: [],
+        actor: owner,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'invalid_params' });
+
+    await expect(
+      deptService.proposeContextDiff({
+        target_kind: 'department',
+        workspace_key: 'company',
+        department_key: 'ops_cap',
+        after_text: giantWord,
+        rationale: 'Cap test',
+        actor: owner,
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'invalid_params' });
+  });
 });

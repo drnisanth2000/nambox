@@ -626,6 +626,42 @@ export function ActionParams({
       if (str(p.phone_context_note)) rows.push({ label: 'Phone context', value: str(p.phone_context_note) })
       break
     }
+    case 'context.update_diff': {
+      const kind = p.target_kind === 'department' ? 'Department' : 'Workspace'
+      const scope = str(p.department_key)
+        ? `${str(p.workspace_key)} / ${str(p.department_key)}`
+        : str(p.workspace_key)
+      const removed = strList(p.removed_lines)
+      const added = strList(p.added_lines)
+      rows.push({ label: 'Target', value: `${kind}: ${scope}` })
+      if (str(p.title)) rows.push({ label: 'Title', value: str(p.title) })
+      if (removed.length > 0) {
+        rows.push({
+          label: 'Removed',
+          value: (
+            <ul className={css.fileList}>
+              {removed.map((line, idx) => (
+                <li key={`rem-${idx}`}>- {line}</li>
+              ))}
+            </ul>
+          ),
+        })
+      }
+      if (added.length > 0) {
+        rows.push({
+          label: 'Added',
+          value: (
+            <ul className={css.fileList}>
+              {added.map((line, idx) => (
+                <li key={`add-${idx}`}>+ {line}</li>
+              ))}
+            </ul>
+          ),
+        })
+      }
+      rows.push({ label: 'Apply', value: 'Approved context diffs apply from Settings.' })
+      break
+    }
     case 'browser.open': {
       rows.push({ label: 'Link', value: str(p.url) })
       break

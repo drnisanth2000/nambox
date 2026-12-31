@@ -24,7 +24,6 @@ export interface ContextDiffPreview {
   after_text: string
   added_lines: string[]
   removed_lines: string[]
-  pinned_facts?: string[]
   rationale: string
   source_record_ids?: string[]
 }
@@ -48,6 +47,8 @@ export interface ContextClientOptions {
   fetchImpl?: typeof globalThis.fetch
   silent401?: boolean
 }
+
+export const UNAUTHORIZED_EVENT = 'nambox:unauthorized'
 
 export class ContextApiError extends Error {
   readonly status: number
@@ -84,6 +85,9 @@ async function requestJson<T>(
     }
   }
   if (!res.ok) {
+    if (res.status === 401 && !opts.silent401 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT))
+    }
     const code = typeof parsed.code === 'string' ? parsed.code : `http_${res.status}`
     const message = typeof parsed.message === 'string' ? parsed.message : `Request failed (${res.status})`
     const hits = Array.isArray(parsed.hits)
@@ -164,7 +168,6 @@ export async function proposeContextDiff(
     title?: string
     after_text: string
     rationale: string
-    pinned_facts?: string[]
   },
   opts?: ContextClientOptions,
 ): Promise<ContextDiffProposal> {

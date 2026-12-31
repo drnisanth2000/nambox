@@ -25,6 +25,8 @@ import {
 
 export const DEPARTMENT_CONTEXT_CARD_KIND = 'department_context_card' as const;
 export const MAX_DEPARTMENT_SUMMARY_WORDS = 400;
+export const MAX_SUMMARY_CHARS = 8_000;
+export const MAX_DIFF_LINES = 500;
 const CHARS_PER_TOKEN = 4;
 const PROPOSAL_TTL_MS = 24 * 60 * 60 * 1000;
 const SLUG_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -342,13 +344,22 @@ function paramsToDiffPreview(params: Record<string, unknown>): ContextDiffPrevie
 }
 
 /**
- * Pure TypeScript deterministic line-by-line diff (LCS-based).
- * Preserves exact order of removed and added non-empty lines.
+ * Pure TypeScript deterministic line-by-line diff.
+ * Uses LCS when both sides are <= MAX_DIFF_LINES; falls back to an O(m + n) multiset
+ * diff above MAX_DIFF_LINES to prevent quadratic CPU/memory spikes.
  */
 export function computeLineDiff(beforeText: string, afterText: string): {
   added_lines: string[];
   removed_lines: string[];
 } {
+  const MAX_DIFF_INPUT_CHARS = 128_000;
+  const boundedBefore = beforeText.length > MAX_DIFF_INPUT_CHARS
+    ? beforeText.slice(0, MAX_DIFF_INPUT_CHARS)
+    : beforeText;
+  const boundedAfter = afterText.length > MAX_DIFF_INPUT_CHARS
+    ? afterText.slice(0, MAX_DIFF_INPUT_CHARS)
+    : afterText;
+
   const splitLines = (raw: string): string[] =>
     raw
       .replace(/\r\n/g, '\n')
@@ -356,10 +367,41 @@ export function computeLineDiff(beforeText: string, afterText: string): {
       .map((line) => line.trim())
       .filter((line) => line.length > 0);
 
-  const a = splitLines(beforeText);
-  const b = splitLines(afterText);
+  const a = splitLines(boundedBefore);
+  const b = splitLines(boundedAfter);
   const m = a.length;
   const n = b.length;
+
+  if (m > MAX_DIFF_LINES || n > MAX_DIFF_LINES) {
+    const bCounts = new Map<string, number>();
+    for (const line of b) {
+      bCounts.set(line, (bCounts.get(line) ?? 0) + 1);
+    }
+    const removed_lines: string[] = [];
+    for (const line of a) {
+      const count = bCounts.get(line) ?? 0;
+      if (count > 0) {
+        bCounts.set(line, count - 1);
+      } else {
+        removed_lines.push(line);
+      }
+    }
+
+    const aCounts = new Map<string, number>();
+    for (const line of a) {
+      aCounts.set(line, (aCounts.get(line) ?? 0) + 1);
+    }
+    const added_lines: string[] = [];
+    for (const line of b) {
+      const count = aCounts.get(line) ?? 0;
+      if (count > 0) {
+        aCounts.set(line, count - 1);
+      } else {
+        added_lines.push(line);
+      }
+    }
+    return { added_lines, removed_lines };
+  }
 
   // Build LCS length table
   const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
@@ -516,6 +558,12 @@ export class DepartmentContextService {
     const summary = typeof input.summary === 'string' ? input.summary.trim() : '';
     if (!title || title.length > 120) {
       throw new ContextCardValidationError('invalid_params', 'title must be between 1 and 120 characters');
+    }
+    if (summary.length > MAX_SUMMARY_CHARS) {
+      throw new ContextCardValidationError(
+        'invalid_params',
+        `Department overlay summary must be at most ${MAX_SUMMARY_CHARS} characters`,
+      );
     }
     const words = countWords(summary);
     if (words > MAX_DEPARTMENT_SUMMARY_WORDS) {
@@ -772,6 +820,12 @@ export class DepartmentContextService {
     if (!afterText) {
       throw new ContextCardValidationError('invalid_params', 'after_text must be non-empty');
     }
+    if (afterText.length > MAX_SUMMARY_CHARS) {
+      throw new ContextCardValidationError(
+        'invalid_params',
+        `Proposed context text must be at most ${MAX_SUMMARY_CHARS} characters`,
+      );
+    }
     const maxWords = targetKind === 'department' ? MAX_DEPARTMENT_SUMMARY_WORDS : MAX_CONTEXT_SUMMARY_WORDS;
     if (countWords(afterText) > maxWords) {
       throw new ContextCardValidationError(
@@ -785,7 +839,13 @@ export class DepartmentContextService {
       throw new ContextCardValidationError('invalid_params', 'rationale must be between 1 and 300 characters');
     }
 
-    const pinnedFacts = input.pinned_facts !== undefined ? normalizePinnedFacts(input.pinned_facts) : undefined;
+    // Owner-locked pinned_facts guard (Major #2): proposed diffs may never mutate pinned_facts.
+    if (input.pinned_facts !== undefined) {
+      throw new ContextCardValidationError(
+        'pinned_facts_locked',
+        'Pinned facts are locked by the owner and cannot be modified by context diff proposals',
+      );
+    }
     const sourceIds = normalizeSourceRecordIds(input.source_record_ids);
     const actor = input.actor ?? { id: this.o.tenantId, kind: 'agent' as const };
 
@@ -845,9 +905,8 @@ export class DepartmentContextService {
         title,
         after_text: afterText,
         rationale,
-        ...(pinnedFacts ? { pinned_facts: pinnedFacts } : {}),
       },
-      textsForPhiScan: [title, afterText, rationale, ...(pinnedFacts ?? [])],
+      textsForPhiScan: [title, afterText, rationale],
       knownNames: input.knownNames,
       knownAddresses: input.knownAddresses,
       actor,
@@ -869,7 +928,6 @@ export class DepartmentContextService {
       after_text: afterText,
       added_lines,
       removed_lines,
-      ...(pinnedFacts ? { pinned_facts: pinnedFacts } : {}),
       rationale,
       ...(sourceIds.length > 0 ? { source_record_ids: sourceIds } : {}),
     };
@@ -922,7 +980,7 @@ export class DepartmentContextService {
     };
   }
 
-  /** Lists `context.update_diff` proposals (`waiting` = pending & unexpired, or `all`). */
+  /** Lists `context.update_diff` proposals (`waiting` = pending unexpired OR approved-unapplied, or `all`). */
   async listContextDiffProposals(include: 'waiting' | 'all' = 'waiting'): Promise<ContextDiffProposal[]> {
     const now = this.now();
     return withTenant(this.o.sql, this.o.tenantId, async (tx) => {
@@ -934,8 +992,10 @@ export class DepartmentContextService {
         : await tx<ActionProposalRow[]>`
             SELECT * FROM action_proposals
             WHERE action_type = 'context.update_diff'
-              AND state = 'pending'
-              AND expires_at > ${now}
+              AND (
+                (state = 'pending' AND expires_at > ${now})
+                OR (state = 'approved' AND outcome IS NULL)
+              )
             ORDER BY created_at DESC`;
       return rows.map((r) => {
         const proposal = toActionProposal(r);
@@ -1076,6 +1136,21 @@ export class DepartmentContextService {
         throw new ContextCardPiiBlockedError(hits);
       }
 
+      // 4b. Defense-in-depth word & character limit enforcement before writing (Critical #1, Major #6).
+      const maxWords = targetKind === 'department' ? MAX_DEPARTMENT_SUMMARY_WORDS : MAX_CONTEXT_SUMMARY_WORDS;
+      if (diff.after_text.length > MAX_SUMMARY_CHARS) {
+        throw new ContextCardValidationError(
+          'invalid_params',
+          `Context summary must be at most ${MAX_SUMMARY_CHARS} characters`,
+        );
+      }
+      if (countWords(diff.after_text) > maxWords) {
+        throw new ContextCardValidationError(
+          'invalid_params',
+          `Context summary must be at most ${maxWords} words`,
+        );
+      }
+
       // 5. Write new immutable record_version on target canonical record.
       let recordId: string;
       let versionId: string;
@@ -1086,7 +1161,8 @@ export class DepartmentContextService {
         const existingFacts = existing && Array.isArray(existing.fields.pinned_facts)
           ? existing.fields.pinned_facts.filter((x): x is string => typeof x === 'string')
           : [];
-        const finalFacts = diff.pinned_facts ?? existingFacts;
+        // Owner-locked pinned_facts are ALWAYS preserved verbatim (Major #2).
+        const finalFacts = existingFacts;
         const words = countWords(diff.after_text);
         const content: VersionContent = {
           fields: {
@@ -1154,7 +1230,8 @@ export class DepartmentContextService {
         const existingFacts = existing && Array.isArray(existing.fields.pinned_facts)
           ? existing.fields.pinned_facts.filter((x): x is string => typeof x === 'string')
           : [];
-        const finalFacts = diff.pinned_facts ?? existingFacts;
+        // Owner-locked pinned_facts are ALWAYS preserved verbatim (Major #2).
+        const finalFacts = existingFacts;
         const words = countWords(diff.after_text);
         const content: VersionContent = {
           fields: {
@@ -1264,10 +1341,11 @@ export class DepartmentContextService {
       JOIN record_versions v ON v.id = r.current_version_id
       WHERE r.id = ANY(${[...sourceIds]}::uuid[])
         AND (
-          v.sensitivity IN ('phi', 'vault')
-          OR v.fields->>'sensitivity' IN ('phi', 'vault')
-          OR (v.fields->>'held' IS NOT NULL AND lower(v.fields->>'held') <> 'false')
-          OR coalesce(v.fields->>'patient_classified', 'false') = 'true'
+          lower(trim(coalesce(v.sensitivity, ''))) IN ('phi', 'vault')
+          OR lower(trim(coalesce(v.fields->>'sensitivity', ''))) IN ('phi', 'vault')
+          OR (v.fields->>'held' IS NOT NULL AND lower(trim(v.fields->>'held')) <> 'false')
+          OR lower(trim(coalesce(v.fields->>'patient_classified', 'false'))) = 'true'
+          OR lower(trim(coalesce(v.fields->>'telemetry_excluded', 'false'))) = 'true'
           OR v.fields_enc IS NOT NULL
           OR v.body_enc IS NOT NULL
           OR EXISTS (
@@ -1275,6 +1353,12 @@ export class DepartmentContextService {
               CASE WHEN jsonb_typeof(v.fields->'workspaces') = 'array' THEN v.fields->'workspaces' ELSE '[]'::jsonb END
             ) ws
             WHERE lower(ws) ~ '(clinic|patient|classified|vault|phi)'
+          )
+          OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(v.fields->'workspace_tags') = 'array' THEN v.fields->'workspace_tags' ELSE '[]'::jsonb END
+            ) wt
+            WHERE lower(wt) ~ '(clinic|patient|classified|vault|phi)'
           )
         )
       LIMIT 1`;
@@ -1314,6 +1398,12 @@ export class DepartmentContextService {
     const phiTermHit = hasBlockedPhiTerms(opts.textsForPhiScan);
     if (!leakResult.ok || phiTermHit) {
       const hits: HitKind[] = leakResult.ok ? ['health_id'] : [...leakResult.hits];
+      // CWE-532: scrub every scope value before writing to append-only audit_events.
+      const redactedScope: Record<string, string> = {};
+      for (const [k, val] of Object.entries(opts.safeScope)) {
+        const valLeak = checkLeak({ [k]: val }, leakCtx);
+        redactedScope[k] = valLeak.ok && !hasBlockedPhiTerms([val]) ? val : 'redacted';
+      }
       await withTenant(this.o.sql, this.o.tenantId, async (tx) => {
         await appendAuditEvent(tx, this.o.tenantId, {
           actorId: opts.actor.id,
@@ -1322,7 +1412,7 @@ export class DepartmentContextService {
           outcome: 'refused',
           reason: 'leak_check_hit',
           detail: {
-            ...opts.safeScope,
+            ...redactedScope,
             strict: true,
             hits,
           },

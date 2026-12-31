@@ -201,10 +201,6 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
     },
     optional: {
       department_key: (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
-      pinned_facts: (v) =>
-        Array.isArray(v)
-        && v.length <= 24
-        && v.every((f) => typeof f === 'string' && f.trim().length > 0 && f.trim().length <= 240),
       source_record_ids: list(uuid),
     },
   },

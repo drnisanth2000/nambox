@@ -134,7 +134,6 @@ export interface ActionParamsByType {
     after_text: string;
     added_lines: string[];
     removed_lines: string[];
-    pinned_facts?: string[];
     rationale: string;
     source_record_ids?: string[];
   };

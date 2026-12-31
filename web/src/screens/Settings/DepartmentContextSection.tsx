@@ -12,6 +12,7 @@ import {
   listDepartmentOverlays,
   refuseContextDiffAction,
   saveDepartmentOverlay,
+  UNAUTHORIZED_EVENT,
   type ContextDiffProposal,
   type DepartmentContextOverlay,
 } from '../../api/context'
@@ -47,10 +48,6 @@ function isLeakOrPhiError(err: unknown): boolean {
   return false
 }
 
-function makeIdempotencyKey(prefix: string, id: string): string {
-  return `${prefix}-${id}-${Date.now()}`
-}
-
 export function DepartmentContextSection({ fetchImpl }: DepartmentContextSectionProps = {}) {
   const [overlays, setOverlays] = useState<DepartmentContextOverlay[]>([])
   const [diffs, setDiffs] = useState<ContextDiffProposal[]>([])
@@ -70,8 +67,10 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
   const [pinnedFactsText, setPinnedFactsText] = useState('')
 
   const mountedRef = useRef(true)
+  const wipeGenRef = useRef(0)
 
   const wipeMemoryState = useCallback(() => {
+    wipeGenRef.current += 1
     setOverlays([])
     setDiffs([])
     setEditingKey(null)
@@ -81,22 +80,26 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
     setSummary('')
     setPinnedFactsText('')
     setStatusMsg(null)
+    setErrorMsg(null)
     setLeakError(null)
   }, [])
 
   useEffect(() => {
     mountedRef.current = true
-    const onReauth = () => {
+    const onWipeEvent = () => {
       if (mountedRef.current) wipeMemoryState()
     }
-    window.addEventListener(CF_REAUTH_EVENT, onReauth)
+    window.addEventListener(CF_REAUTH_EVENT, onWipeEvent)
+    window.addEventListener(UNAUTHORIZED_EVENT, onWipeEvent)
     return () => {
       mountedRef.current = false
-      window.removeEventListener(CF_REAUTH_EVENT, onReauth)
+      window.removeEventListener(CF_REAUTH_EVENT, onWipeEvent)
+      window.removeEventListener(UNAUTHORIZED_EVENT, onWipeEvent)
     }
   }, [wipeMemoryState])
 
   const loadAll = useCallback(async () => {
+    const gen = wipeGenRef.current
     setLoading(true)
     setErrorMsg(null)
     try {
@@ -111,18 +114,18 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
           throw err
         }),
       ])
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       setOverlays(overlayList)
       setDiffs(diffList)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       if (err instanceof ContextApiError && err.status === 401) {
         wipeMemoryState()
         return
       }
       setErrorMsg(err instanceof Error ? err.message : 'Could not load department overlays.')
     } finally {
-      if (mountedRef.current) setLoading(false)
+      if (mountedRef.current && wipeGenRef.current === gen) setLoading(false)
     }
   }, [fetchImpl, wipeMemoryState])
 
@@ -166,6 +169,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       setErrorMsg('Enter an overlay title.')
       return
     }
+    const gen = wipeGenRef.current
     setSaving(true)
     setErrorMsg(null)
     setLeakError(null)
@@ -181,7 +185,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         },
         fetchImpl ? { fetchImpl } : undefined,
       )
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       setOverlays((prev) => {
         const next = prev.filter(
           (item) => !(item.workspace_key === saved.workspace_key && item.department_key === saved.department_key),
@@ -193,7 +197,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       resetForm()
       setStatusMsg(`Saved department overlay ${saved.workspace_key}/${saved.department_key}.`)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       if (err instanceof ContextApiError && err.status === 401) {
         wipeMemoryState()
         return
@@ -209,11 +213,12 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         setErrorMsg(err instanceof Error ? err.message : 'Could not save department overlay.')
       }
     } finally {
-      if (mountedRef.current) setSaving(false)
+      if (mountedRef.current && wipeGenRef.current === gen) setSaving(false)
     }
   }
 
   async function handleDeleteOverlay(overlay: DepartmentContextOverlay) {
+    const gen = wipeGenRef.current
     setErrorMsg(null)
     setLeakError(null)
     setStatusMsg(null)
@@ -223,7 +228,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         overlay.department_key,
         fetchImpl ? { fetchImpl } : undefined,
       )
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       setOverlays((prev) =>
         prev.filter(
           (item) => !(item.workspace_key === overlay.workspace_key && item.department_key === overlay.department_key),
@@ -234,7 +239,7 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       }
       setStatusMsg(`Removed overlay ${overlay.workspace_key}/${overlay.department_key}.`)
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       if (err instanceof ContextApiError && err.status === 401) {
         wipeMemoryState()
         return
@@ -245,31 +250,44 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
 
   async function handleApproveAndApply(item: ContextDiffProposal) {
     if (busyProposalId) return
+    const gen = wipeGenRef.current
     setBusyProposalId(item.proposal.id)
     setErrorMsg(null)
     setLeakError(null)
     setStatusMsg(null)
     const opts = fetchImpl ? { fetchImpl } : undefined
+    let approvedNow = item.proposal.state === 'approved'
     try {
-      await approveContextDiffAction(
-        item.proposal.id,
-        item.proposal.action_hash,
-        makeIdempotencyKey('ctx-diff-approve', item.proposal.id),
-        opts,
-      )
+      if (!approvedNow) {
+        await approveContextDiffAction(
+          item.proposal.id,
+          item.proposal.action_hash,
+          `ctx-diff-approve-${item.proposal.id}`,
+          opts,
+        )
+        approvedNow = true
+        if (!mountedRef.current || wipeGenRef.current !== gen) return
+        setDiffs((prev) =>
+          prev.map((d) =>
+            d.proposal.id === item.proposal.id
+              ? { ...d, proposal: { ...d.proposal, state: 'approved' } }
+              : d,
+          ),
+        )
+      }
       const applied = await applyApprovedContextDiff(
         item.proposal.id,
         item.proposal.action_hash,
         opts,
       )
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       setDiffs((prev) => prev.filter((d) => d.proposal.id !== item.proposal.id))
       setStatusMsg(
         `Applied context update to ${applied.workspace_key}${applied.department_key ? `/${applied.department_key}` : ''}.`,
       )
       await loadAll()
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       if (err instanceof ContextApiError && err.status === 401) {
         wipeMemoryState()
         return
@@ -277,15 +295,22 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
       if (isLeakOrPhiError(err)) {
         setLeakError(err instanceof Error ? err.message : 'Blocked by Codebook C3 privacy check.')
       } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Could not apply context diff.')
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : approvedNow
+              ? 'Diff was approved, but applying failed — click "Apply approved diff" to retry.'
+              : 'Could not apply context diff.',
+        )
       }
     } finally {
-      if (mountedRef.current) setBusyProposalId(null)
+      if (mountedRef.current && wipeGenRef.current === gen) setBusyProposalId(null)
     }
   }
 
   async function handleDeclineDiff(item: ContextDiffProposal) {
     if (busyProposalId) return
+    const gen = wipeGenRef.current
     setBusyProposalId(item.proposal.id)
     setErrorMsg(null)
     setLeakError(null)
@@ -295,21 +320,21 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
         item.proposal.id,
         'not_wanted',
         'Declined in Settings',
-        makeIdempotencyKey('ctx-diff-decline', item.proposal.id),
+        `ctx-diff-decline-${item.proposal.id}`,
         fetchImpl ? { fetchImpl } : undefined,
       )
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       setDiffs((prev) => prev.filter((d) => d.proposal.id !== item.proposal.id))
       setStatusMsg('Declined context update proposal.')
     } catch (err) {
-      if (!mountedRef.current) return
+      if (!mountedRef.current || wipeGenRef.current !== gen) return
       if (err instanceof ContextApiError && err.status === 401) {
         wipeMemoryState()
         return
       }
       setErrorMsg(err instanceof Error ? err.message : 'Could not decline context diff.')
     } finally {
-      if (mountedRef.current) setBusyProposalId(null)
+      if (mountedRef.current && wipeGenRef.current === gen) setBusyProposalId(null)
     }
   }
 
@@ -469,17 +494,23 @@ export function DepartmentContextSection({ fetchImpl }: DepartmentContextSection
                       data-testid={`approve-diff-${item.proposal.id}`}
                       onClick={() => void handleApproveAndApply(item)}
                     >
-                      {busy ? 'Applying…' : 'Approve & apply'}
+                      {busy
+                        ? 'Applying…'
+                        : item.proposal.state === 'approved'
+                          ? 'Apply approved diff'
+                          : 'Approve & apply'}
                     </button>
-                    <button
-                      type="button"
-                      className={css.ghostButton}
-                      disabled={busy}
-                      data-testid={`decline-diff-${item.proposal.id}`}
-                      onClick={() => void handleDeclineDiff(item)}
-                    >
-                      Decline
-                    </button>
+                    {item.proposal.state !== 'approved' ? (
+                      <button
+                        type="button"
+                        className={css.ghostButton}
+                        disabled={busy}
+                        data-testid={`decline-diff-${item.proposal.id}`}
+                        onClick={() => void handleDeclineDiff(item)}
+                      >
+                        Decline
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               )

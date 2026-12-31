@@ -1786,7 +1786,7 @@ const KNOWN_ACTION_TYPES = new Set<ActionType>([
   'mail.label_add', 'mail.label_remove', 'mail.mark_read', 'mail.mark_unread',
   'mail.save_draft', 'mail.trash', 'mail.delete_forever', 'mail.unsubscribe',
   'mail.trash_batch', 'mail.untrash_batch',
-  'pdf.file', 'file.cleanup', 'agent.handoff', 'context.update_diff',
+  'pdf.file', 'file.cleanup', 'agent.handoff',
 ]);
 
 const PROPOSAL_ORIGINS = new Set(['rule', 'agent', 'owner_edit', 'revert', 'import']);

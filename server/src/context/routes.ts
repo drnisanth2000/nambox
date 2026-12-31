@@ -299,9 +299,7 @@ export function mountDepartmentContextRoutes(api: Hono, deps: DepartmentContextR
         ...(typeof body.department_key === 'string' ? { department_key: body.department_key } : {}),
         ...(typeof body.title === 'string' ? { title: body.title } : {}),
         after_text: typeof body.after_text === 'string' ? body.after_text : '',
-        ...(Array.isArray(body.pinned_facts)
-          ? { pinned_facts: body.pinned_facts.filter((x): x is string => typeof x === 'string') }
-          : {}),
+        ...(body.pinned_facts !== undefined ? { pinned_facts: body.pinned_facts as string[] } : {}),
         rationale: typeof body.rationale === 'string' ? body.rationale : '',
         ...(Array.isArray(body.source_record_ids)
           ? { source_record_ids: body.source_record_ids.filter((x): x is string => typeof x === 'string') }

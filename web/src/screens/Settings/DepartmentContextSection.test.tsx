@@ -210,4 +210,137 @@ describe('DepartmentContextSection (V2-38)', () => {
       expect(screen.queryByTestId('dept-overlay-company-ops')).toBeNull()
     })
   })
+
+  it('recovers cleanly when /approve succeeds and /apply returns 502, retrying /apply directly without re-approving, and wipes on 401 nambox:unauthorized (Major #3, #7)', async () => {
+    const proposalId = '0190e000-0000-7000-8000-000000005020'
+    let approveCalls = 0
+    let applyCalls = 0
+    let diffApplied = false
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+
+      if (url.startsWith('/api/v1/context/departments') && method === 'GET') {
+        return jsonResponse({
+          overlays: [
+            {
+              id: 'rec-ov-retry',
+              version_id: 'ver-1',
+              workspace_key: 'company',
+              department_key: 'accounts',
+              title: 'Accounts',
+              summary: 'Monthly invoices.',
+              pinned_facts: [],
+              word_count: 2,
+              updated_by_owner: true,
+              updated_at: '2026-12-31T10:00:00Z',
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/api/v1/context/diffs') && method === 'GET') {
+        return jsonResponse({
+          diffs: diffApplied
+            ? []
+            : [
+                {
+                  proposal: {
+                    id: proposalId,
+                    action_type: 'context.update_diff',
+                    params: {},
+                    action_hash: 'c'.repeat(64),
+                    state: approveCalls > 0 ? 'approved' : 'pending',
+                    origin: 'agent',
+                    on_behalf_of: null,
+                    rationale: 'Retry test diff',
+                    expires_at: '2026-12-31T23:59:00Z',
+                    about_record_id: 'rec-ov-retry',
+                    created_at: '2026-12-31T10:00:00Z',
+                    decided_at: null,
+                    outcome: null,
+                    receipt: null,
+                    owner_note: null,
+                  },
+                  diff: {
+                    target_kind: 'department',
+                    workspace_key: 'company',
+                    department_key: 'accounts',
+                    title: 'Accounts',
+                    before_text: 'Monthly invoices.',
+                    after_text: 'Monthly invoices and quarterly TDS.',
+                    removed_lines: ['Monthly invoices.'],
+                    added_lines: ['Monthly invoices and quarterly TDS.'],
+                    rationale: 'Retry test diff',
+                  },
+                },
+              ],
+        })
+      }
+      if (url.includes(`/api/v1/actions/${proposalId}/approve`) && method === 'POST') {
+        approveCalls += 1
+        return jsonResponse({ id: proposalId, state: 'approved' }, 200)
+      }
+      if (url.includes(`/api/v1/context/diffs/${proposalId}/apply`) && method === 'POST') {
+        applyCalls += 1
+        if (applyCalls === 1) {
+          return jsonResponse({ code: 'bad_gateway', message: 'Temporary 502 error' }, 502)
+        }
+        diffApplied = true
+        return jsonResponse({
+          proposal_id: proposalId,
+          record_id: 'rec-ov-retry',
+          version_id: 'ver-2',
+          target_kind: 'department',
+          workspace_key: 'company',
+          department_key: 'accounts',
+          applied_at: '2026-12-31T12:10:00Z',
+        })
+      }
+      if (url === '/api/v1/context/departments' && method === 'PUT') {
+        return jsonResponse({ code: 'unauthorized', message: 'Session expired' }, 401)
+      }
+      return jsonResponse({}, 404)
+    })
+
+    const unauthSpy = vi.fn()
+    window.addEventListener('nambox:unauthorized', unauthSpy)
+    try {
+      render(<DepartmentContextSection fetchImpl={fetchMock} />)
+
+      await waitFor(() => {
+        expect(screen.getByTestId(`approve-diff-${proposalId}`)).toBeTruthy()
+      })
+
+      // First click: /approve succeeds, /apply fails with 502 -> button switches to "Apply approved diff"
+      fireEvent.click(screen.getByTestId(`approve-diff-${proposalId}`))
+      await waitFor(() => {
+        expect(screen.getByTestId(`approve-diff-${proposalId}`).textContent).toBe('Apply approved diff')
+      })
+      expect(approveCalls).toBe(1)
+      expect(applyCalls).toBe(1)
+
+      // Second click: skips /approve and calls /apply directly -> succeeds!
+      fireEvent.click(screen.getByTestId(`approve-diff-${proposalId}`))
+      await waitFor(() => {
+        expect(screen.getByTestId('no-pending-context-diffs')).toBeTruthy()
+      })
+      expect(approveCalls).toBe(1)
+      expect(applyCalls).toBe(2)
+
+      // 401 on mutation dispatches nambox:unauthorized and wipes overlays state
+      fireEvent.change(screen.getByLabelText('Workspace key'), { target: { value: 'company' } })
+      fireEvent.change(screen.getByLabelText('Department key'), { target: { value: 'billing' } })
+      fireEvent.change(screen.getByLabelText('Overlay title'), { target: { value: 'Billing' } })
+      fireEvent.change(screen.getByLabelText('Department context summary'), { target: { value: 'Billing rules.' } })
+      fireEvent.click(screen.getByTestId('save-dept-overlay-btn'))
+
+      await waitFor(() => {
+        expect(unauthSpy).toHaveBeenCalledTimes(1)
+        expect(screen.queryByTestId('dept-overlay-company-accounts')).toBeNull()
+      })
+    } finally {
+      window.removeEventListener('nambox:unauthorized', unauthSpy)
+    }
+  })
 })

@@ -42,6 +42,21 @@ const DEFAULT_DISCONNECTED_STATUS: InboxDropStatus = {
   scope: DRIVE_FILE_SCOPE,
 }
 
+/** Validates that a Google Drive OAuth redirect URL points strictly to https://accounts.google.com/o/oauth2/*. */
+export function isValidGoogleOAuthUrl(raw: string): boolean {
+  if (typeof raw !== 'string' || !raw.trim()) return false
+  try {
+    const parsed = new URL(raw)
+    return (
+      parsed.protocol === 'https:'
+      && parsed.origin === 'https://accounts.google.com'
+      && parsed.pathname.startsWith('/o/oauth2/')
+    )
+  } catch {
+    return false
+  }
+}
+
 function defaultNavigateToAuthUrl(url: string): void {
   if (typeof window !== 'undefined') {
     window.location.assign(url)
@@ -97,6 +112,7 @@ export function GDriveInboxDropCard({
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const authEpochRef = useRef(0)
+  const dataGenRef = useRef(0)
 
   const allowReadonly = status.allow_gdrive_readonly === true
   const hasReadonlyScope = status.has_readonly_scope === true
@@ -105,11 +121,12 @@ export function GDriveInboxDropCard({
 
   const fetchStatus = useCallback(async () => {
     const epoch = authEpochRef.current
+    const gen = ++dataGenRef.current
     setLoading(true)
     setLoadError(null)
     try {
       const res = await loadStatus()
-      if (epoch !== authEpochRef.current) return
+      if (epoch !== authEpochRef.current || gen !== dataGenRef.current) return
       if (res && typeof res === 'object') {
         setStatus({
           ...DEFAULT_DISCONNECTED_STATUS,
@@ -117,7 +134,7 @@ export function GDriveInboxDropCard({
         })
       }
     } catch (err) {
-      if (epoch !== authEpochRef.current) return
+      if (epoch !== authEpochRef.current || gen !== dataGenRef.current) return
       const msg = err instanceof Error ? err.message : 'Could not load Google Drive Inbox-Drop status.'
       // Treat 501/not-built calmly as disconnected; surface 500/network errors with Retry.
       if (/not configured|not built|501/i.test(msg)) {
@@ -126,7 +143,7 @@ export function GDriveInboxDropCard({
         setLoadError(msg)
       }
     } finally {
-      if (epoch === authEpochRef.current) {
+      if (epoch === authEpochRef.current && gen === dataGenRef.current) {
         setLoading(false)
       }
     }
@@ -141,6 +158,7 @@ export function GDriveInboxDropCard({
     if (typeof window === 'undefined') return
     const wipeState = () => {
       authEpochRef.current += 1
+      dataGenRef.current += 1
       setStatus(DEFAULT_DISCONNECTED_STATUS)
       setLoading(false)
       setLoadError(null)
@@ -191,9 +209,15 @@ export function GDriveInboxDropCard({
         setMessage(summary.text)
       }
       // Re-fetch authoritative status after sync so imported counts stay accurate across retries/dedup.
+      const followGen = ++dataGenRef.current
       try {
         const fresh = await loadStatus()
-        if (epoch === authEpochRef.current && fresh && typeof fresh === 'object') {
+        if (
+          epoch === authEpochRef.current
+          && followGen === dataGenRef.current
+          && fresh
+          && typeof fresh === 'object'
+        ) {
           setStatus({
             ...DEFAULT_DISCONNECTED_STATUS,
             ...fresh,
@@ -214,12 +238,13 @@ export function GDriveInboxDropCard({
 
   async function handleToggleReadonly(next: boolean) {
     const epoch = authEpochRef.current
+    const gen = ++dataGenRef.current
     setSavingSetting(true)
     setMessage(null)
     setError(null)
     try {
       const saved = await updateSettings({ allow_gdrive_readonly: next })
-      if (epoch !== authEpochRef.current) return
+      if (epoch !== authEpochRef.current || gen !== dataGenRef.current) return
       setStatus((prev) => ({
         ...prev,
         allow_gdrive_readonly: saved.allow_gdrive_readonly,
@@ -240,10 +265,10 @@ export function GDriveInboxDropCard({
         )
       }
     } catch (err) {
-      if (epoch !== authEpochRef.current) return
+      if (epoch !== authEpochRef.current || gen !== dataGenRef.current) return
       setError(err instanceof Error ? err.message : 'Could not save Google Drive scope setting.')
     } finally {
-      if (epoch === authEpochRef.current) {
+      if (epoch === authEpochRef.current && gen === dataGenRef.current) {
         setSavingSetting(false)
       }
     }
@@ -257,8 +282,8 @@ export function GDriveInboxDropCard({
     try {
       const res = await requestAuthUrl({ include_readonly: allowReadonly })
       if (epoch !== authEpochRef.current) return
-      if (!res?.auth_url) {
-        setError('Google Drive OAuth did not return an authorization link.')
+      if (!res?.auth_url || !isValidGoogleOAuthUrl(res.auth_url)) {
+        setError('Google Drive OAuth returned an invalid authorization link.')
         return
       }
       navigateToAuthUrl(res.auth_url)
@@ -386,7 +411,7 @@ export function GDriveInboxDropCard({
                 <button
                   type="button"
                   className={css.button}
-                  disabled={reconnecting}
+                  disabled={reconnecting || savingSetting}
                   onClick={() => void handleReconnect()}
                 >
                   {reconnecting ? 'Opening…' : 'Reconnect Google Drive to apply scope'}

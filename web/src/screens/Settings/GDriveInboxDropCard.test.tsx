@@ -268,4 +268,147 @@ describe('GDriveInboxDropCard', () => {
       expect(screen.getByTestId('inbox-drop-scope-badge').textContent).toBe('drive.file')
     })
   })
+
+  it('rejects non-Google or javascript: auth_url values without navigating', async () => {
+    const loadStatus = vi.fn(async () => ({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: null,
+      last_sync_result: null,
+      synced_count: 0,
+      pdf_text_extraction_enabled: false,
+      allow_gdrive_readonly: true,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+    }))
+    const navigateToAuthUrl = vi.fn()
+    const requestAuthUrl = vi
+      .fn()
+      .mockResolvedValueOnce({
+        auth_url: 'https://evil.example.test/oauth',
+        state: 's1',
+        scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly',
+        code_challenge_method: 'S256',
+      })
+      .mockResolvedValueOnce({
+        auth_url: 'javascript:alert(1)',
+        state: 's2',
+        scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly',
+        code_challenge_method: 'S256',
+      })
+
+    render(
+      <GDriveInboxDropCard
+        loadStatus={loadStatus}
+        requestAuthUrl={requestAuthUrl}
+        navigateToAuthUrl={navigateToAuthUrl}
+      />,
+    )
+
+    const reconnectBtn = await screen.findByRole('button', { name: /Reconnect Google Drive to apply scope/i })
+
+    fireEvent.click(reconnectBtn)
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('Google Drive OAuth returned an invalid authorization link.')
+    })
+    expect(navigateToAuthUrl).not.toHaveBeenCalled()
+
+    fireEvent.click(reconnectBtn)
+    await waitFor(() => {
+      expect(requestAuthUrl).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole('alert').textContent).toContain('Google Drive OAuth returned an invalid authorization link.')
+    })
+    expect(navigateToAuthUrl).not.toHaveBeenCalled()
+  })
+
+  it('ignores stale deferred loadStatus() resolving after handleToggleReadonly(true) completes', async () => {
+    let resolveDeferredFollowUp!: (value: import('../../api/inboxDrop').InboxDropStatus) => void
+    const deferredFollowUp = new Promise<import('../../api/inboxDrop').InboxDropStatus>((resolve) => {
+      resolveDeferredFollowUp = resolve
+    })
+
+    const loadStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: null,
+        last_sync_result: null,
+        synced_count: 1,
+        pdf_text_extraction_enabled: false,
+        allow_gdrive_readonly: false,
+        has_readonly_scope: false,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+      })
+      .mockReturnValueOnce(deferredFollowUp)
+
+    const syncNow = vi.fn(async () => ({
+      folder_id: 'folder-1',
+      folder_path: 'NamBox/Inbox-Drop',
+      scanned: 1,
+      imported: 0,
+      skipped_existing: 1,
+      skipped_oversized: 0,
+      failed: 0,
+      synced_at: '2026-06-15T10:30:00.000Z',
+      records: [],
+    }))
+
+    const updateSettings = vi.fn(async ({ allow_gdrive_readonly }: { allow_gdrive_readonly: boolean }) => ({
+      allow_gdrive_readonly,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      reconnect_required: allow_gdrive_readonly,
+    }))
+
+    render(
+      <GDriveInboxDropCard
+        loadStatus={loadStatus}
+        syncNow={syncNow}
+        updateSettings={updateSettings}
+      />,
+    )
+
+    const syncBtn = await screen.findByRole('button', { name: /Sync Inbox-Drop now/i })
+    fireEvent.click(syncBtn)
+
+    // Wait for follow-up loadStatus() to be in-flight
+    await waitFor(() => {
+      expect(loadStatus).toHaveBeenCalledTimes(2)
+    })
+
+    // User toggles opt-in ON while follow-up loadStatus() is still pending
+    const checkbox = screen.getByRole('checkbox', {
+      name: /Allow reading manually uploaded Drive files/i,
+    }) as HTMLInputElement
+    fireEvent.click(checkbox)
+
+    await waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ allow_gdrive_readonly: true })
+      expect(checkbox.checked).toBe(true)
+      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
+    })
+
+    // Now the stale deferred loadStatus() resolves with allow_gdrive_readonly: false
+    resolveDeferredFollowUp({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: '2026-06-15T10:30:00.000Z',
+      last_sync_result: null,
+      synced_count: 1,
+      pdf_text_extraction_enabled: false,
+      allow_gdrive_readonly: false,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+    })
+
+    // Flush microtasks and confirm stale response did NOT overwrite opt-in toggle or reconnect CTA
+    await waitFor(() => {
+      expect(checkbox.checked).toBe(true)
+      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
+    })
+  })
 })

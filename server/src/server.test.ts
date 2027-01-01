@@ -1,7 +1,15 @@
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
-import { describe, expect, it } from 'vitest';
-import { parseAllowedHosts, startServer } from './server.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  GDRIVE_READONLY_SCOPE,
+  GDRIVE_REQUIRED_SCOPE,
+  GDriveApiError,
+  loadGDriveToken,
+  saveGDriveToken,
+  type GDriveSecretStore,
+} from './filing/index.js';
+import { createGDriveAccessTokenGetter, parseAllowedHosts, startServer } from './server.js';
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -68,5 +76,105 @@ describe('server entrypoint (F2)', () => {
 
     expect(process.listenerCount('SIGINT')).toBe(beforeSigint);
     expect(process.listenerCount('SIGTERM')).toBe(beforeSigterm);
+  });
+
+  it('preserves existing drive.readonly scope on refresh after opt-out and fails closed with 401 on unexpected elevation', async () => {
+    const storeMap = new Map<string, string>();
+    const secrets: GDriveSecretStore = {
+      async get(_t, name) {
+        return storeMap.get(name) ?? null;
+      },
+      async put(_t, name, value) {
+        storeMap.set(name, value);
+      },
+      async remove(_t, name) {
+        return storeMap.delete(name);
+      },
+    };
+    const tenantId = '0190e000-0000-7000-8000-000000000055';
+    const combinedScope = `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`;
+    const fixedNow = Date.parse('2026-12-31T12:00:00.000Z');
+    const expiredAt = '2026-12-31T11:50:00.000Z';
+
+    // Case 1: Opt-in toggled back to false BEFORE reconnect, existing token has drive.readonly -> refresh succeeds
+    await saveGDriveToken(
+      secrets,
+      tenantId,
+      {
+        access_token: 'old-access-token',
+        refresh_token: 'synthetic-refresh-token',
+        scope: combinedScope,
+        expires_at: expiredAt,
+      },
+      { kind: 'owner', id: tenantId },
+      { allowReadonly: true },
+    );
+
+    const fetchPreserve = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          access_token: 'refreshed-access-token',
+          expires_in: 3600,
+          scope: combinedScope,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const getTokenPreserve = createGDriveAccessTokenGetter({
+      secrets,
+      tenantId,
+      allowGDriveReadonly: async () => false,
+      gdriveClientId: 'synthetic-client-id',
+      gdriveClientSecret: 'synthetic-client-secret',
+      fetchFn: fetchPreserve as unknown as typeof globalThis.fetch,
+      now: () => fixedNow,
+    });
+
+    const refreshedTok = await getTokenPreserve();
+    expect(refreshedTok).toBe('refreshed-access-token');
+    const storedAfter = await loadGDriveToken(secrets, tenantId);
+    expect(storedAfter?.access_token).toBe('refreshed-access-token');
+    expect(storedAfter?.scope).toBe(combinedScope);
+
+    // Case 2: Stored token is drive.file-only and opt-in is false, but refresh tries to elevate to drive.readonly -> 401
+    await saveGDriveToken(
+      secrets,
+      tenantId,
+      {
+        access_token: 'file-only-access-token',
+        refresh_token: 'synthetic-refresh-token',
+        scope: GDRIVE_REQUIRED_SCOPE,
+        expires_at: expiredAt,
+      },
+      { kind: 'owner', id: tenantId },
+      { allowReadonly: false },
+    );
+
+    const fetchElevate = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          access_token: 'elevated-access-token',
+          expires_in: 3600,
+          scope: combinedScope,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const getTokenElevate = createGDriveAccessTokenGetter({
+      secrets,
+      tenantId,
+      allowGDriveReadonly: async () => false,
+      gdriveClientId: 'synthetic-client-id',
+      gdriveClientSecret: 'synthetic-client-secret',
+      fetchFn: fetchElevate as unknown as typeof globalThis.fetch,
+      now: () => fixedNow,
+    });
+
+    await expect(getTokenElevate()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof GDriveApiError
+        && err.status === 401
+        && /token scope changed/i.test(err.message),
+    );
   });
 });

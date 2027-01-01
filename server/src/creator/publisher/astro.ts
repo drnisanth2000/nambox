@@ -31,49 +31,120 @@ export interface AstroPublisherOptions {
   siteBaseUrl?: string; // e.g. "https://blog.example-domain.test"
   githubToken?: string;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
   now?: () => Date;
 }
 
 const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,95}$/;
 const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,80}$/;
+const CLOSED_FRONTMATTER_RE = /^---\r?\n[\s\S]+?\r?\n---(?:\r?\n|$)/;
+const STRICT_JSON_LD_SCRIPT_RE = /<script\s+type=["']application\/ld\+json["']\s*>([\s\S]*?)<\/script>/gi;
+const DANGEROUS_HTML_TAG_RE = /<(?:iframe|object|embed|svg|style|form|base|meta|link)\b/i;
+const INLINE_EVENT_HANDLER_RE = /\bon[a-z]+\s*=/i;
+const DANGEROUS_URI_RE = /\b(?:javascript|vbscript|data)\s*:/i;
+const MDX_ESM_RE = /^\s*(?:import|export)\s+/m;
+
+/**
+ * Validates YouTube URL before embedding into Astro MDX.
+ */
+export function assertSafeYoutubeUrl(rawUrl: string): string {
+  const parsed = assertSafePublishEndpointUrl(rawUrl, ['youtube.com', 'youtu.be']);
+  const str = parsed.toString();
+  if (/[\s()<>[\]"'`]/.test(str)) {
+    throw new PublishGateError(422, 'unsafe_youtube_url', 'YouTube URL contains unsafe Markdown characters');
+  }
+  return str;
+}
 
 /**
  * Validates MDX payload before committing to Astro repo:
- * - Requires YAML frontmatter (`---`)
- * - Blocks raw inline `<script>` tags except safe `type="application/ld+json"` JSON-LD blocks
+ * - Requires closed YAML frontmatter (`---\n...\n---`)
+ * - Allows ONLY `<script type="application/ld+json">` with valid `JSON.parse()` body (zero JS/JSX)
+ * - Blocks raw `<script>`, `<iframe`, `<svg`, `<style`, inline `on*=` handlers, `javascript:`/`data:` URIs,
+ *   and top-level MDX `import`/`export` statements.
  */
 export function validateAstroMdxPayload(slug: string, mdxContent: string): void {
   if (!SAFE_SLUG_RE.test(slug)) {
     throw new PublishGateError(422, 'invalid_astro_slug', `Unsafe Astro blog slug: "${slug}"`);
   }
   const trimmed = mdxContent.trim();
-  if (!trimmed.startsWith('---')) {
-    throw new PublishGateError(422, 'invalid_astro_mdx', 'Astro MDX payload must start with YAML frontmatter');
+  if (!CLOSED_FRONTMATTER_RE.test(trimmed)) {
+    throw new PublishGateError(
+      422,
+      'invalid_astro_mdx',
+      'Astro MDX payload must contain closed YAML frontmatter (--- ... ---)',
+    );
   }
-  const scriptMatches = trimmed.match(/<script\b[^>]*>/gi) ?? [];
-  for (const tag of scriptMatches) {
-    if (!/type\s*=\s*["']application\/ld\+json["']/i.test(tag)) {
+
+  // Strip & validate allowed JSON-LD script blocks first
+  const stripped = trimmed.replace(STRICT_JSON_LD_SCRIPT_RE, (_full, inner: string) => {
+    const jsonBody = inner.trim();
+    if (!jsonBody || /<\/script/i.test(jsonBody)) {
+      throw new PublishGateError(422, 'unsafe_astro_mdx', 'Invalid JSON-LD script block in Astro MDX');
+    }
+    try {
+      const parsed: unknown = JSON.parse(jsonBody);
+      if (typeof parsed !== 'object' || parsed === null) {
+        throw new Error('JSON-LD must be an object or array');
+      }
+    } catch {
       throw new PublishGateError(
         422,
         'unsafe_astro_mdx',
-        'Astro MDX payload may only include application/ld+json script tags',
+        'JSON-LD script block in Astro MDX must be strictly valid JSON',
       );
     }
+    return '';
+  });
+
+  if (/<script\b/i.test(stripped)) {
+    throw new PublishGateError(
+      422,
+      'unsafe_astro_mdx',
+      'Astro MDX payload may only include strict <script type="application/ld+json"> blocks',
+    );
+  }
+  if (DANGEROUS_HTML_TAG_RE.test(stripped)) {
+    throw new PublishGateError(422, 'unsafe_astro_mdx', 'Astro MDX payload contains forbidden HTML tag');
+  }
+  if (INLINE_EVENT_HANDLER_RE.test(stripped)) {
+    throw new PublishGateError(422, 'unsafe_astro_mdx', 'Astro MDX payload contains inline event handler');
+  }
+  if (DANGEROUS_URI_RE.test(stripped)) {
+    throw new PublishGateError(422, 'unsafe_astro_mdx', 'Astro MDX payload contains forbidden URI scheme');
+  }
+  // Check body after frontmatter for top-level MDX ESM import/export
+  const bodyAfterFrontmatter = stripped.replace(CLOSED_FRONTMATTER_RE, '');
+  if (MDX_ESM_RE.test(bodyAfterFrontmatter)) {
+    throw new PublishGateError(422, 'unsafe_astro_mdx', 'Astro MDX payload must not contain MDX import/export statements');
   }
 }
 
 export function createAstroSyndicator(opts: AstroPublisherOptions = {}) {
   const dryRun = opts.dryRun ?? true;
-  const repo = opts.repo?.trim() || 'owner/astro-blog-synthetic';
-  const branch = opts.branch?.trim() || 'main';
-  const siteBaseUrl = (opts.siteBaseUrl?.trim() || 'https://blog.example-domain.test').replace(/\/+$/, '');
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
   const now = opts.now ?? (() => new Date());
 
   return {
+    isDryRun: dryRun,
     async syndicateMdx(req: AstroSyndicationRequest): Promise<AstroSyndicationReceipt> {
-      validateAstroMdxPayload(req.slug, req.mdx_content);
+      const repo = dryRun
+        ? (opts.repo?.trim() || 'owner/astro-blog-synthetic')
+        : (opts.repo?.trim() || '');
+      const branch = opts.branch?.trim() || 'main';
+      const rawSiteBaseUrl = dryRun
+        ? (opts.siteBaseUrl?.trim() || 'https://blog.example-domain.test')
+        : (opts.siteBaseUrl?.trim() || '');
+
+      if (!dryRun && (!repo || !rawSiteBaseUrl)) {
+        throw new PublishGateError(
+          412,
+          'astro_not_configured',
+          'Live Astro MDX syndication requires explicit `repo` and `siteBaseUrl` configuration',
+        );
+      }
       if (!SAFE_REPO_RE.test(repo)) {
         throw new PublishGateError(422, 'invalid_astro_repo', `Invalid GitHub repo format: "${repo}"`);
       }
@@ -81,10 +152,23 @@ export function createAstroSyndicator(opts: AstroPublisherOptions = {}) {
         throw new PublishGateError(422, 'invalid_astro_branch', `Invalid GitHub branch name: "${branch}"`);
       }
 
-      const filePath = `src/content/blog/${req.slug}.mdx`;
-      const mdxWithEmbed = req.youtube_url && !req.mdx_content.includes(req.youtube_url)
-        ? `${req.mdx_content.trimEnd()}\n\n## Watch Full Episode\n\n[Watch on YouTube](${req.youtube_url})\n`
+      const siteBaseUrl = rawSiteBaseUrl.replace(/\/+$/, '');
+      if (!dryRun) {
+        const parsedSite = new URL(siteBaseUrl);
+        if (parsedSite.protocol !== 'https:') {
+          throw new PublishGateError(422, 'unsafe_endpoint_url', 'Astro siteBaseUrl must use https:');
+        }
+      }
+
+      const safeYoutubeUrl = req.youtube_url ? assertSafeYoutubeUrl(req.youtube_url) : undefined;
+      const mdxWithEmbed = safeYoutubeUrl && !req.mdx_content.includes(safeYoutubeUrl)
+        ? `${req.mdx_content.trimEnd()}\n\n## Watch Full Episode\n\n[Watch on YouTube](${safeYoutubeUrl})\n`
         : req.mdx_content;
+
+      // Validate the FINAL MDX payload (including appended YouTube link)
+      validateAstroMdxPayload(req.slug, mdxWithEmbed);
+
+      const filePath = `src/content/blog/${req.slug}.mdx`;
       const mdxSha256 = createHash('sha256').update(mdxWithEmbed).digest('hex');
       const ts = now().toISOString();
 
@@ -122,11 +206,11 @@ export function createAstroSyndicator(opts: AstroPublisherOptions = {}) {
         'user-agent': 'nambox-creator-pack/1.0',
       };
 
-      // Check if file already exists to supply `sha` for idempotent updates
       let existingSha: string | undefined;
       const getRes = await fetchFn(`${apiUrl.toString()}?ref=${encodeURIComponent(branch)}`, {
         method: 'GET',
         redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
         headers,
       });
       if (getRes.ok) {
@@ -143,6 +227,7 @@ export function createAstroSyndicator(opts: AstroPublisherOptions = {}) {
       const putRes = await fetchFn(apiUrl.toString(), {
         method: 'PUT',
         redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           ...headers,
           'content-type': 'application/json',

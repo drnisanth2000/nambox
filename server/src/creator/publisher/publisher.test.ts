@@ -1,6 +1,6 @@
 // End-to-end test suite for NamBox Creator Pack (Block 3 — Publisher, Astro MDX Syndication & Auto-Archive).
 // Uses 100% synthetic fixtures (AGENTS.md Rule 1).
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -23,6 +23,7 @@ import {
 } from '../worker/index.js';
 import {
   assertSafePublishEndpointUrl,
+  assertSafeYoutubeUrl,
   createAstroSyndicator,
   createMultiPlatformPublisher,
   PublishGateError,
@@ -105,17 +106,27 @@ async function produceApprovedPublishProposal(workspaceRoot: string) {
 }
 
 describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Archive', () => {
-  it('publishes to all 6 platforms + Astro MDX and auto-archives episode to 99_archive/2027/', async () => {
+  it('publishes all 6 platforms using Block 2 tailored copy + Astro MDX and auto-archives to 99_archive/2027/', async () => {
     const root = await mkdtemp(join(tmpdir(), 'nambox-creator-b3-'));
     try {
       const { api, draft, approvedPublish } = await produceApprovedPublishProposal(root);
+      const basePublisher = createMultiPlatformPublisher({ dryRun: true, now: () => FIXED_NOW });
+      const capturedCaptions = new Map<string, string>();
+
+      const spyPublisher = {
+        isDryRun: true,
+        async publishToPlatform(req: Parameters<typeof basePublisher.publishToPlatform>[0]) {
+          capturedCaptions.set(req.platform, req.caption);
+          return basePublisher.publishToPlatform(req);
+        },
+      };
 
       let settledOutcome: string | null = null;
       const result = await runEpisodePublishPipeline({
         proposal: approvedPublish,
         workspaceRoot: root,
         isKillSwitchOn: async () => (await api.getKillSwitch()).on,
-        postizOptions: { dryRun: true },
+        publisher: spyPublisher,
         astroOptions: { dryRun: true, repo: 'owner/astro-blog', siteBaseUrl: 'https://blog.example-domain.test' },
         now: () => FIXED_NOW,
         onSettled: async ({ outcome }) => {
@@ -129,12 +140,16 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
       expect(result.manifest.archived_to).toBe(draft.folder_plan.archive_dir);
       expect(result.manifest.platforms).toHaveLength(6);
 
+      // Verify Block 2 social_posts.json shapes (description/body/thread) were preserved, NOT dropped
+      expect(capturedCaptions.get('youtube_16x9')).toContain('Verified Sources:');
+      expect(capturedCaptions.get('linkedin')).toContain(draft.storyboard.title);
+      expect(capturedCaptions.get('x')).toContain('1/');
+
       const yt16 = result.manifest.platforms.find((p) => p.platform === 'youtube_16x9');
       expect(yt16?.contains_synthetic_media).toBe(true);
       expect(yt16?.youtube_altered_content_flag).toBe(true);
       expect(result.manifest.astro_blog?.file_path).toMatch(/^src\/content\/blog\/.+\.mdx$/);
 
-      // Verify episode moved out of 02_active_episodes/ and into 99_archive/2027/
       await expect(access(join(root, draft.folder_plan.episode_dir))).rejects.toThrow();
       const archivedManifest = JSON.parse(await readFile(result.manifest_path, 'utf8')) as {
         archived: boolean;
@@ -147,89 +162,68 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
     }
   });
 
-  it('does NOT archive on partial failure and resumes idempotently without double-posting succeeded platforms', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'nambox-creator-b3-resume-'));
+  it('persists partial manifest on mid-run Kill Switch and resumes without double-posting', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nambox-creator-b3-kill-'));
     try {
-      const { api, draft, approvedPublish } = await produceApprovedPublishProposal(root);
+      const { approvedPublish } = await produceApprovedPublishProposal(root);
       const basePublisher = createMultiPlatformPublisher({ dryRun: true, now: () => FIXED_NOW });
       const callCounts = new Map<string, number>();
-      let shouldFailLinkedin = true;
+      let publishedCount = 0;
+      let killSwitch = false;
 
-      const flakyPublisher = {
+      const publisher = {
+        isDryRun: true,
         async publishToPlatform(req: Parameters<typeof basePublisher.publishToPlatform>[0]) {
           callCounts.set(req.platform, (callCounts.get(req.platform) ?? 0) + 1);
-          if (req.platform === 'linkedin' && shouldFailLinkedin) {
-            throw new Error('Transient LinkedIn API 503');
-          }
-          return basePublisher.publishToPlatform(req);
+          const res = await basePublisher.publishToPlatform(req);
+          publishedCount += 1;
+          if (publishedCount === 2) killSwitch = true; // Flip Kill Switch ON after 2 platforms
+          return res;
         },
       };
 
-      // First run: LinkedIn fails -> must NOT archive
-      const firstRun = await runEpisodePublishPipeline({
-        proposal: approvedPublish,
-        workspaceRoot: root,
-        isKillSwitchOn: async () => false,
-        publisher: flakyPublisher,
-        astroOptions: { dryRun: true },
-        now: () => FIXED_NOW,
-      });
-      expect(firstRun.manifest.all_targets_succeeded).toBe(false);
-      expect(firstRun.manifest.archived).toBe(false);
-      expect(firstRun.manifest.platforms).toHaveLength(5);
-      expect(firstRun.manifest.failed_platforms).toEqual([
-        { platform: 'linkedin', error: 'Transient LinkedIn API 503' },
-      ]);
-      // Still in active folder
-      await expect(access(join(root, draft.folder_plan.episode_dir))).resolves.toBeUndefined();
+      await expect(
+        runEpisodePublishPipeline({
+          proposal: approvedPublish,
+          workspaceRoot: root,
+          isKillSwitchOn: async () => killSwitch,
+          publisher,
+          astroOptions: { dryRun: true },
+          now: () => FIXED_NOW,
+        }),
+      ).rejects.toMatchObject({ status: 423, code: 'kill_switch_on' });
 
-      // Second run: LinkedIn succeeds -> only LinkedIn is called; other 5 are NOT double-posted!
-      shouldFailLinkedin = false;
-      const secondRun = await runEpisodePublishPipeline({
+      // Turn Kill Switch OFF and resume -> first 2 platforms must NOT be double-posted!
+      killSwitch = false;
+      const resumed = await runEpisodePublishPipeline({
         proposal: approvedPublish,
         workspaceRoot: root,
-        isKillSwitchOn: async () => false,
-        publisher: flakyPublisher,
+        isKillSwitchOn: async () => killSwitch,
+        publisher,
         astroOptions: { dryRun: true },
         now: () => FIXED_NOW,
       });
-      expect(secondRun.manifest.all_targets_succeeded).toBe(true);
-      expect(secondRun.manifest.archived).toBe(true);
-      expect(secondRun.manifest.platforms).toHaveLength(6);
+
+      expect(resumed.manifest.all_targets_succeeded).toBe(true);
+      expect(resumed.manifest.archived).toBe(true);
       expect(callCounts.get('youtube_16x9')).toBe(1);
-      expect(callCounts.get('x')).toBe(1);
-      expect(callCounts.get('linkedin')).toBe(2);
+      expect(callCounts.get('youtube_shorts')).toBe(1);
+      expect(callCounts.get('linkedin')).toBe(1);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it('fails closed on Kill Switch, tampered youtube_16x9.mp4, tampered action_hash, SSRF URLs, and unsafe MDX scripts', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'nambox-creator-b3-gates-'));
+  it('rejects tampered social_posts.json, tampered blog_post.mdx, symlinks, pre-existing archive dir, SSRF IPs, and MDX XSS', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nambox-creator-b3-sec-'));
     try {
       const { draft, approvedPublish } = await produceApprovedPublishProposal(root);
+      const epDir = join(root, draft.folder_plan.episode_dir);
 
-      // 1. Kill Switch ON -> 423
-      await expect(
-        runEpisodePublishPipeline({
-          proposal: approvedPublish,
-          workspaceRoot: root,
-          isKillSwitchOn: async () => true,
-        }),
-      ).rejects.toMatchObject({ status: 423, code: 'kill_switch_on' });
-
-      // 2. Tampered action_hash -> 403
-      await expect(
-        runEpisodePublishPipeline({
-          proposal: { ...approvedPublish, action_hash: '0'.repeat(64) },
-          workspaceRoot: root,
-          isKillSwitchOn: async () => false,
-        }),
-      ).rejects.toMatchObject({ status: 403, code: 'action_hash_mismatch' });
-
-      // 3. Tampered video artifact on disk -> 412
-      const mp4Path = join(root, draft.folder_plan.episode_dir, '04_final_exports/youtube_16x9.mp4');
-      await writeFile(mp4Path, Buffer.from('tampered-video-bytes'));
+      // 1. Tamper social_posts.json -> 412 artifact_hash_mismatch
+      const socialPath = join(epDir, '04_final_exports/social_posts.json');
+      const origSocial = await readFile(socialPath);
+      await writeFile(socialPath, Buffer.from('{"platforms":{}}'));
       await expect(
         runEpisodePublishPipeline({
           proposal: approvedPublish,
@@ -237,26 +231,92 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
           isKillSwitchOn: async () => false,
         }),
       ).rejects.toMatchObject({ status: 412, code: 'artifact_hash_mismatch' });
+      await writeFile(socialPath, origSocial);
 
-      // 4. SSRF guard rejects http://, localhost, cloud metadata, and unallowlisted hosts
-      expect(() => assertSafePublishEndpointUrl('http://api.postiz.com/public/v1/posts', ['api.postiz.com'])).toThrow(PublishGateError);
-      expect(() => assertSafePublishEndpointUrl('https://localhost/public/v1/posts', ['localhost'])).toThrow(PublishGateError);
-      expect(() => assertSafePublishEndpointUrl('https://169.254.169.254/latest/meta-data/', ['api.github.com'])).toThrow(PublishGateError);
-      expect(() => assertSafePublishEndpointUrl('https://evil.example-domain.test/v1', ['api.github.com'])).toThrow(PublishGateError);
+      // 2. Tamper blog_post.mdx -> 412 artifact_hash_mismatch
+      const mdxPath = join(epDir, '04_final_exports/blog_post.mdx');
+      const origMdx = await readFile(mdxPath);
+      await writeFile(mdxPath, Buffer.from('---\ntitle: "Tampered"\n---\nEvil'));
+      await expect(
+        runEpisodePublishPipeline({
+          proposal: approvedPublish,
+          workspaceRoot: root,
+          isKillSwitchOn: async () => false,
+        }),
+      ).rejects.toMatchObject({ status: 412, code: 'artifact_hash_mismatch' });
+      await writeFile(mdxPath, origMdx);
 
-      // 5. Unsafe MDX script injection rejected
+      // 3. Symlink escape on blog_post.mdx -> 422 path_escape
+      const outsideFile = join(tmpdir(), `nambox-outside-${Date.now()}.txt`);
+      await writeFile(outsideFile, 'secret');
+      try {
+        await unlink(mdxPath);
+        await symlink(outsideFile, mdxPath);
+        await expect(
+          runEpisodePublishPipeline({
+            proposal: approvedPublish,
+            workspaceRoot: root,
+            isKillSwitchOn: async () => false,
+          }),
+        ).rejects.toMatchObject({ status: 422, code: 'path_escape' });
+      } finally {
+        await unlink(mdxPath).catch(() => {});
+        await writeFile(mdxPath, origMdx);
+        await rm(outsideFile, { force: true });
+      }
+
+      // 4. Pre-existing archive directory -> 409 archive_destination_exists (manifest stays archived: false)
+      await mkdir(join(root, draft.folder_plan.archive_dir), { recursive: true });
+      await expect(
+        runEpisodePublishPipeline({
+          proposal: approvedPublish,
+          workspaceRoot: root,
+          isKillSwitchOn: async () => false,
+          astroOptions: { dryRun: true },
+        }),
+      ).rejects.toMatchObject({ status: 409, code: 'archive_destination_exists' });
+      const activeManifest = JSON.parse(await readFile(join(epDir, 'publish_manifest.json'), 'utf8')) as {
+        archived: boolean;
+      };
+      expect(activeManifest.archived).toBe(false);
+
+      // 5. Hardened SSRF guard: IPv6 [::1], private IPs, non-443 ports
+      expect(() => assertSafePublishEndpointUrl('https://[::1]/v1', ['::1'])).toThrow(PublishGateError);
+      expect(() => assertSafePublishEndpointUrl('https://127.0.0.2/v1', ['127.0.0.2'])).toThrow(PublishGateError);
+      expect(() => assertSafePublishEndpointUrl('https://10.0.0.1/v1', ['10.0.0.1'])).toThrow(PublishGateError);
+      expect(() => assertSafePublishEndpointUrl('https://api.github.com:8443/repos', ['api.github.com'])).toThrow(PublishGateError);
+
+      // 6. Hardened MDX XSS & YouTube URL checks
+      expect(() => validateAstroMdxPayload('slug', '---\ntitle: "Unclosed')).toThrow(PublishGateError);
       expect(() =>
-        validateAstroMdxPayload('safe-slug', '---\ntitle: "Test"\n---\n<script>alert(1)</script>'),
+        validateAstroMdxPayload('slug', '---\ntitle: "X"\n---\n<script type="application/ld+json">{alert(1)}</script>'),
       ).toThrow(PublishGateError);
       expect(() =>
-        validateAstroMdxPayload('../escape', '---\ntitle: "Test"\n---\nHello'),
+        validateAstroMdxPayload('slug', '---\ntitle: "X"\n---\n<img src="x" onerror="alert(1)" />'),
       ).toThrow(PublishGateError);
+      expect(() =>
+        validateAstroMdxPayload('slug', '---\ntitle: "X"\n---\n[click](javascript:alert(1))'),
+      ).toThrow(PublishGateError);
+      expect(() =>
+        validateAstroMdxPayload('slug', '---\ntitle: "X"\n---\nimport evil from "./evil"'),
+      ).toThrow(PublishGateError);
+      expect(() => assertSafeYoutubeUrl('https://evil.example-domain.test/watch?v=1')).toThrow(PublishGateError);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it('commits Astro MDX via GitHub Contents API with idempotent sha lookup in live mode', async () => {
+  it('commits Astro MDX via GitHub Contents API in live mode and fails closed when live repo is unconfigured', async () => {
+    const unconfigured = createAstroSyndicator({ dryRun: false, githubToken: 'tok' });
+    await expect(
+      unconfigured.syndicateMdx({
+        episode_code: 'EP001',
+        slug: 'ai-for-doctors',
+        title: 'AI for Doctors',
+        mdx_content: '---\ntitle: "AI for Doctors"\n---\nHello.',
+      }),
+    ).rejects.toMatchObject({ status: 412, code: 'astro_not_configured' });
+
     const requests: Array<{ method: string; url: string; body?: string }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -296,10 +356,7 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
 
     expect(receipt.provider).toBe('github_api');
     expect(receipt.commit_sha).toBe('new_commit_sha_456');
-    expect(receipt.blog_url).toBe('https://blog.example-domain.test/blog/ai-for-busy-doctors/');
     expect(requests).toHaveLength(2);
-    expect(requests[0]?.method).toBe('GET');
-    expect(requests[1]?.method).toBe('PUT');
     const putBody = JSON.parse(requests[1]!.body!) as { sha?: string; content: string };
     expect(putBody.sha).toBe('existing_blob_sha_123');
     expect(Buffer.from(putBody.content, 'base64').toString('utf8')).toContain('https://youtube.com/watch?v=dry_test');

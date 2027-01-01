@@ -31,6 +31,7 @@ export interface PlatformPublishRequest {
 }
 
 export interface MultiPlatformPublisher {
+  readonly isDryRun: boolean;
   publishToPlatform(req: PlatformPublishRequest): Promise<PlatformPublishReceipt>;
 }
 
@@ -40,7 +41,10 @@ export interface PostizPublisherOptions {
   postizApiKey?: string;
   allowedPostizHosts?: readonly string[];
   integrationIds?: Partial<Record<TargetPlatform, string>>;
+  /** Optional media uploader returning a Postiz media `{ id, path }` reference for video platforms. */
+  uploadMedia?: (mediaPath: string, platform: TargetPlatform) => Promise<{ id: string; path: string }>;
   fetchFn?: typeof fetch;
+  timeoutMs?: number;
   now?: () => Date;
 }
 
@@ -52,6 +56,21 @@ const DEFAULT_PLATFORM_URLS: Record<TargetPlatform, (id: string) => string> = {
   x: (id) => `https://x.com/i/web/status/${id}`,
   instagram_reels: (id) => `https://www.instagram.com/reel/${id}/`,
 };
+
+const PLATFORM_ALLOWED_URL_HOSTS: Record<TargetPlatform, readonly string[]> = {
+  youtube_16x9: ['youtube.com', 'youtu.be'],
+  youtube_shorts: ['youtube.com', 'youtu.be'],
+  linkedin: ['linkedin.com'],
+  facebook: ['facebook.com', 'fb.watch'],
+  x: ['x.com', 'twitter.com'],
+  instagram_reels: ['instagram.com'],
+};
+
+const VIDEO_REQUIRED_PLATFORMS = new Set<TargetPlatform>([
+  'youtube_16x9',
+  'youtube_shorts',
+  'instagram_reels',
+]);
 
 const DISCLOSURE_FOOTER_SGI =
   'Disclosure: Includes AI-generated / synthetically altered media (India ASCI SGI & MeitY compliant).';
@@ -68,12 +87,28 @@ export function buildCompliantCaption(req: PlatformPublishRequest): string {
   return parts.filter(Boolean).join('\n\n');
 }
 
+function sanitizeReturnedPostUrl(rawUrl: string | undefined, platform: TargetPlatform, fallbackId: string): string {
+  if (rawUrl) {
+    try {
+      const checked = assertSafePublishEndpointUrl(rawUrl, PLATFORM_ALLOWED_URL_HOSTS[platform]);
+      if (!/[\s()<>]/.test(checked.toString())) {
+        return checked.toString();
+      }
+    } catch {
+      // Fall through to deterministic canonical platform URL if provider returns a hostile or malformed URL
+    }
+  }
+  return DEFAULT_PLATFORM_URLS[platform](fallbackId);
+}
+
 export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}): MultiPlatformPublisher {
   const dryRun = opts.dryRun ?? true;
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
   const now = opts.now ?? (() => new Date());
 
   return {
+    isDryRun: dryRun,
     async publishToPlatform(req) {
       const caption = buildCompliantCaption(req);
       const isYoutube = req.platform === 'youtube_16x9' || req.platform === 'youtube_shorts';
@@ -109,10 +144,15 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
       const allowedHosts = opts.allowedPostizHosts?.length
         ? opts.allowedPostizHosts
         : ['api.postiz.com'];
-      const endpoint = assertSafePublishEndpointUrl(
-        `${opts.postizBaseUrl.replace(/\/+$/, '')}/public/v1/posts`,
-        allowedHosts,
-      );
+      const baseParsed = assertSafePublishEndpointUrl(opts.postizBaseUrl, allowedHosts);
+      if (baseParsed.search || baseParsed.hash) {
+        throw new PublishGateError(
+          422,
+          'unsafe_endpoint_url',
+          'Postiz base URL must not contain query parameters or fragments',
+        );
+      }
+      const endpoint = new URL('/public/v1/posts', baseParsed.origin);
 
       const integrationId = opts.integrationIds?.[req.platform];
       if (!integrationId) {
@@ -123,6 +163,19 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
         );
       }
 
+      let mediaAttachments: Array<{ id: string; path: string }> = [];
+      if (VIDEO_REQUIRED_PLATFORMS.has(req.platform)) {
+        if (!opts.uploadMedia) {
+          throw new PublishGateError(
+            412,
+            'media_upload_not_configured',
+            `Live video publish for "${req.platform}" requires uploadMedia handler to attach ${req.media_path}`,
+          );
+        }
+        const uploaded = await opts.uploadMedia(req.media_path, req.platform);
+        mediaAttachments = [uploaded];
+      }
+
       const payload = {
         type: req.scheduled_at ? 'schedule' : 'now',
         ...(req.scheduled_at ? { date: req.scheduled_at } : {}),
@@ -131,7 +184,12 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
         posts: [
           {
             integration: { id: integrationId },
-            value: [{ content: caption }],
+            value: [
+              {
+                content: caption,
+                ...(mediaAttachments.length > 0 ? { image: mediaAttachments } : {}),
+              },
+            ],
             settings: {
               ...(isYoutube
                 ? {
@@ -150,6 +208,7 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
       const res = await fetchFn(endpoint.toString(), {
         method: 'POST',
         redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           'content-type': 'application/json',
           authorization: opts.postizApiKey,
@@ -172,7 +231,7 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
         url?: string;
       };
       const postId = body.postId || body.id || `${req.episode_code}_${req.platform}`;
-      const postUrl = body.releaseURL || body.url || DEFAULT_PLATFORM_URLS[req.platform](postId);
+      const postUrl = sanitizeReturnedPostUrl(body.releaseURL || body.url, req.platform, postId);
 
       return {
         platform: req.platform,

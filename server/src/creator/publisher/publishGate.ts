@@ -3,12 +3,15 @@
 //   1. Kill Switch must be OFF (423)
 //   2. Proposal must be `creator.publish_episode`, `state === 'approved'`, `outcome === null`
 //   3. Cryptographic `actionHash('creator.publish_episode', proposal.params)` must match `proposal.action_hash`
-//   4. Strict relative `folder_path` & `archive_path` (no path traversal)
+//   4. Strict relative `folder_path` & `archive_path` + symlink-free realpath containment (CWE-22 / CWE-59)
 //   5. ASCI/FTC paid-partnership disclosure (Decision 34) & India ASCI SGI synthetic-media flag (Dec 29, 2026)
-//   6. Exact SHA-256 verification of `04_final_exports/youtube_16x9.mp4` on disk against approved params
+//   6. Exact SHA-256 verification of ALL 3 approved exports (`youtube_16x9.mp4`, `social_posts.json`, `blog_post.mdx`)
+//      returned directly to the orchestrator to eliminate TOCTOU re-reads
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { isIP } from 'node:net';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { ActionParamsByType, ActionProposal } from '../../../../web/src/api/contract.js';
 import { actionHash } from '../../../../web/src/api/hash.js';
 import { assertSafeEpisodeFolderPaths } from '../worker/gate.js';
@@ -35,7 +38,64 @@ export function resolveContainedPath(rootDir: string, relPath: string): string {
 }
 
 /**
+ * Symlink-safe containment check (CWE-59 / CWE-22):
+ * Rejects symlinks on every existing segment under `rootDir` and verifies `realpath` stays inside `realRoot`.
+ */
+export async function resolveSafeRealPath(
+  rootDir: string,
+  relPath: string,
+  options: { mustExist?: boolean } = {},
+): Promise<string> {
+  const realRoot = await realpath(resolve(rootDir));
+  const target = resolveContainedPath(realRoot, relPath);
+  const relFromRoot = relative(realRoot, target);
+  const segments = relFromRoot.split(sep).filter(Boolean);
+
+  let current = realRoot;
+  for (const seg of segments) {
+    current = resolve(current, seg);
+    try {
+      const st = await lstat(current);
+      if (st.isSymbolicLink()) {
+        throw new PublishGateError(422, 'path_escape', `Symlink forbidden in creator workspace: "${relPath}"`);
+      }
+    } catch (err) {
+      if (err instanceof PublishGateError) throw err;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        if (options.mustExist) {
+          throw new PublishGateError(412, 'missing_artifact', `Required file not found: "${relPath}"`);
+        }
+        break;
+      }
+      throw err;
+    }
+  }
+
+  if (options.mustExist) {
+    const resolvedReal = await realpath(target);
+    const relCheck = relative(realRoot, resolvedReal);
+    if (relCheck === '' || relCheck.startsWith('..') || isAbsolute(relCheck)) {
+      throw new PublishGateError(422, 'path_escape', `Resolved realpath escapes workspace root: "${relPath}"`);
+    }
+    return resolvedReal;
+  }
+
+  return target;
+}
+
+export async function readFileNoFollow(filePath: string): Promise<Buffer> {
+  const handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
  * SSRF & credential-exfiltration guard for outbound publish APIs (Postiz, official OAuth APIs, GitHub API).
+ * Rejects non-HTTPS, embedded credentials, non-443 ports, IPv4/IPv6 literals, localhost/.local/.internal,
+ * and unallowlisted hosts.
  */
 export function assertSafePublishEndpointUrl(
   rawUrl: string,
@@ -57,17 +117,30 @@ export function assertSafePublishEndpointUrl(
   if (parsed.username || parsed.password) {
     throw new PublishGateError(422, 'unsafe_endpoint_url', 'Publish endpoint URL must not embed credentials');
   }
+  if (parsed.port !== '' && parsed.port !== '443') {
+    throw new PublishGateError(
+      422,
+      'unsafe_endpoint_url',
+      `Publish endpoint URL must use standard HTTPS port 443 (got ${parsed.port})`,
+    );
+  }
   const host = parsed.hostname.toLowerCase();
+  const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  if (isIP(bareHost) !== 0) {
+    throw new PublishGateError(422, 'unsafe_endpoint_url', `IP literal host "${host}" is forbidden`);
+  }
   if (
-    host === 'localhost'
-    || host === '127.0.0.1'
-    || host === '::1'
-    || host.endsWith('.local')
-    || host.endsWith('.internal')
+    bareHost === 'localhost'
+    || bareHost.endsWith('.local')
+    || bareHost.endsWith('.internal')
+    || bareHost.endsWith('.localhost')
   ) {
     throw new PublishGateError(422, 'unsafe_endpoint_url', `Publish endpoint host "${host}" is forbidden`);
   }
-  const allowed = allowedHostSuffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  const normalizedSuffixes = allowedHostSuffixes
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0 && isIP(s) === 0);
+  const allowed = normalizedSuffixes.some((suffix) => bareHost === suffix || bareHost.endsWith(`.${suffix}`));
   if (!allowed) {
     throw new PublishGateError(422, 'unsafe_endpoint_url', `Publish endpoint host "${host}" is not allowlisted`);
   }
@@ -87,6 +160,12 @@ export interface VerifiedPublishApproval {
   params: ActionParamsByType['creator.publish_episode'];
   episode_dir_abs: string;
   archive_dir_abs: string;
+  verified_social_posts_raw: string | null;
+  verified_blog_post_mdx: string | null;
+}
+
+function sha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
 }
 
 export async function verifyPublishApprovalGate(
@@ -154,29 +233,60 @@ export async function verifyPublishApprovalGate(
     );
   }
 
-  const episodeDirAbs = resolveContainedPath(input.workspaceRoot, params.folder_path);
-  const archiveDirAbs = resolveContainedPath(input.workspaceRoot, params.archive_path);
+  const episodeDirAbs = await resolveSafeRealPath(input.workspaceRoot, params.folder_path, {
+    mustExist: input.verifyArtifactsOnDisk !== false,
+  });
+  const archiveDirAbs = await resolveSafeRealPath(input.workspaceRoot, params.archive_path, {
+    mustExist: false,
+  });
+
+  let verifiedSocialPostsRaw: string | null = null;
+  let verifiedBlogPostMdx: string | null = null;
 
   if (input.verifyArtifactsOnDisk !== false) {
-    const mp4Path = resolveContainedPath(episodeDirAbs, '04_final_exports/youtube_16x9.mp4');
-    let mp4Bytes: Buffer;
-    try {
-      mp4Bytes = await readFile(mp4Path);
-    } catch {
-      throw new PublishGateError(
-        412,
-        'missing_video_artifact',
-        `Approved video artifact not found at ${params.folder_path}/04_final_exports/youtube_16x9.mp4`,
-      );
-    }
-    const actualSha = createHash('sha256').update(mp4Bytes).digest('hex');
-    if (actualSha !== params.youtube_mp4_sha256) {
+    // 1. Verify youtube_16x9.mp4
+    const mp4Path = await resolveSafeRealPath(episodeDirAbs, '04_final_exports/youtube_16x9.mp4', {
+      mustExist: true,
+    });
+    const mp4Bytes = await readFileNoFollow(mp4Path);
+    const mp4Sha = sha256Hex(mp4Bytes);
+    if (mp4Sha !== params.youtube_mp4_sha256.toLowerCase()) {
       throw new PublishGateError(
         412,
         'artifact_hash_mismatch',
-        `Video artifact SHA-256 mismatch (approved=${params.youtube_mp4_sha256}, disk=${actualSha})`,
+        `Video artifact SHA-256 mismatch (approved=${params.youtube_mp4_sha256}, disk=${mp4Sha})`,
       );
     }
+
+    // 2. Verify social_posts.json
+    const socialPath = await resolveSafeRealPath(episodeDirAbs, '04_final_exports/social_posts.json', {
+      mustExist: true,
+    });
+    const socialBytes = await readFileNoFollow(socialPath);
+    const socialSha = sha256Hex(socialBytes);
+    if (socialSha !== params.social_posts_sha256.toLowerCase()) {
+      throw new PublishGateError(
+        412,
+        'artifact_hash_mismatch',
+        `Social posts artifact SHA-256 mismatch (approved=${params.social_posts_sha256}, disk=${socialSha})`,
+      );
+    }
+    verifiedSocialPostsRaw = socialBytes.toString('utf8');
+
+    // 3. Verify blog_post.mdx
+    const mdxPath = await resolveSafeRealPath(episodeDirAbs, '04_final_exports/blog_post.mdx', {
+      mustExist: true,
+    });
+    const mdxBytes = await readFileNoFollow(mdxPath);
+    const mdxSha = sha256Hex(mdxBytes);
+    if (mdxSha !== params.astro_mdx_sha256.toLowerCase()) {
+      throw new PublishGateError(
+        412,
+        'artifact_hash_mismatch',
+        `Astro MDX artifact SHA-256 mismatch (approved=${params.astro_mdx_sha256}, disk=${mdxSha})`,
+      );
+    }
+    verifiedBlogPostMdx = mdxBytes.toString('utf8');
   }
 
   return {
@@ -185,5 +295,7 @@ export async function verifyPublishApprovalGate(
     params,
     episode_dir_abs: episodeDirAbs,
     archive_dir_abs: archiveDirAbs,
+    verified_social_posts_raw: verifiedSocialPostsRaw,
+    verified_blog_post_mdx: verifiedBlogPostMdx,
   };
 }

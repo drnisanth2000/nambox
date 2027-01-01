@@ -1,14 +1,16 @@
 // NamBox Creator Pack (Block 3) — End-to-End Multi-Platform Publish, Astro Syndication & Auto-Archive Orchestrator.
-// - Fail-closed approval gate (action_hash, Kill Switch, ASCI/FTC, ASCI SGI, artifact SHA-256).
-// - Re-checks Kill Switch before every outbound platform publish and Astro GitHub commit.
-// - Idempotent resume: loads existing `publish_manifest.json` and skips platforms/blog already published.
+// - Fail-closed approval gate (action_hash, Kill Switch, ASCI/FTC, ASCI SGI, all 3 artifact SHA-256 hashes).
+// - Zero TOCTOU: consumes `verified_social_posts_raw` & `verified_blog_post_mdx` returned by the gate.
+// - Persists partial `publish_manifest.json` BEFORE throwing `423 kill_switch_on` mid-run (zero double-posting).
+// - Prevents dry-run manifest poisoning when running live (`provider === 'dry_run'` ignored in live mode).
+// - Reads all Block 2 `social_posts.json` shapes (`caption`, `description`, `body`, `thread`).
 // - Auto-archives `02_active_episodes/EP###_<slug>/` -> `99_archive/<year>/EP###_<slug>/` ONLY when 100% succeed.
-import { readFile } from 'node:fs/promises';
 import type { ActionProposal } from '../../../../web/src/api/contract.js';
 import type { TargetPlatform } from '../types.js';
 import {
   loadExistingPublishManifest,
   persistManifestAndMaybeArchive,
+  persistPartialManifest,
   type PublishManifest,
 } from './archiver.js';
 import { createAstroSyndicator, type AstroPublisherOptions } from './astro.js';
@@ -20,7 +22,8 @@ import {
 } from './platforms.js';
 import {
   PublishGateError,
-  resolveContainedPath,
+  readFileNoFollow,
+  resolveSafeRealPath,
   verifyPublishApprovalGate,
 } from './publishGate.js';
 
@@ -36,7 +39,7 @@ export interface RunEpisodePublishInput {
   verifyArtifactsOnDisk?: boolean;
   now?: () => Date;
   onSettled?: (receipt: {
-    outcome: 'done' | 'failed';
+    outcome: 'done' | 'partial';
     manifest: PublishManifest;
   }) => Promise<void>;
 }
@@ -47,8 +50,36 @@ export interface RunEpisodePublishResult {
   final_dir: string;
 }
 
+interface PlatformCopyEntry {
+  title?: string;
+  caption?: string;
+  description?: string;
+  body?: string;
+  thread?: string[];
+}
+
 interface SocialPostsPayload {
-  platforms?: Partial<Record<TargetPlatform, { caption?: string; title?: string }>>;
+  platforms?: Partial<Record<TargetPlatform, PlatformCopyEntry>>;
+}
+
+function extractPlatformCopy(
+  entry: PlatformCopyEntry | undefined,
+  fallback: string,
+): { title?: string; text: string } {
+  if (!entry) return { text: fallback };
+  const threadText = Array.isArray(entry.thread)
+    ? entry.thread.map((t) => String(t).trim()).filter(Boolean).join('\n\n')
+    : '';
+  const text =
+    entry.caption?.trim()
+    || entry.description?.trim()
+    || entry.body?.trim()
+    || threadText
+    || fallback;
+  return {
+    ...(entry.title?.trim() ? { title: entry.title.trim() } : {}),
+    text,
+  };
 }
 
 function deriveSlugFromFolder(folderPath: string): string {
@@ -78,19 +109,6 @@ export async function runEpisodePublishPipeline(
   });
 
   const { params, episode_dir_abs: episodeDirAbs } = verified;
-  const existing = await loadExistingPublishManifest(episodeDirAbs);
-
-  // Load tailored social captions generated in Block 2 if available
-  let socialPosts: SocialPostsPayload = {};
-  try {
-    const rawSocial = await readFile(
-      resolveContainedPath(episodeDirAbs, '04_final_exports/social_posts.json'),
-      'utf8',
-    );
-    socialPosts = JSON.parse(rawSocial) as SocialPostsPayload;
-  } catch {
-    socialPosts = {};
-  }
 
   const publisher = input.publisher ?? createMultiPlatformPublisher({
     ...input.postizOptions,
@@ -101,31 +119,78 @@ export async function runEpisodePublishPipeline(
     now,
   });
 
+  const existing = await loadExistingPublishManifest(episodeDirAbs);
+  const existingMatches =
+    existing !== null
+    && existing.episode_id === params.episode_id
+    && existing.action_hash === verified.action_hash;
+
+  // Parse verified `social_posts.json` directly from the gate (zero TOCTOU re-read)
+  let socialPosts: SocialPostsPayload = {};
+  if (verified.verified_social_posts_raw !== null) {
+    try {
+      socialPosts = JSON.parse(verified.verified_social_posts_raw) as SocialPostsPayload;
+    } catch {
+      throw new PublishGateError(422, 'invalid_social_posts', 'Approved social_posts.json is not valid JSON');
+    }
+  }
+
+  // Only reuse receipts matching this exact approved proposal, and never reuse `dry_run` receipts in live mode
   const completedByPlatform = new Map<TargetPlatform, PlatformPublishReceipt>();
-  for (const r of existing?.platforms ?? []) {
-    completedByPlatform.set(r.platform, r);
+  if (existingMatches && existing) {
+    for (const r of existing.platforms) {
+      if (!publisher.isDryRun && r.provider === 'dry_run') continue;
+      completedByPlatform.set(r.platform, r);
+    }
   }
   const failedPlatforms: Array<{ platform: TargetPlatform; error: string }> = [];
+
+  let astroReceipt =
+    existingMatches && existing?.astro_blog && (astro.isDryRun || existing.astro_blog.provider !== 'dry_run')
+      ? existing.astro_blog
+      : null;
+  let astroError: string | null = null;
+
+  const buildSnapshot = (allSucceeded: boolean): PublishManifest => ({
+    schema_version: '1.0',
+    episode_id: params.episode_id,
+    episode_code: params.episode_code,
+    title: params.title,
+    proposal_id: verified.proposal_id,
+    action_hash: verified.action_hash,
+    updated_at: now().toISOString(),
+    platforms: [...completedByPlatform.values()],
+    failed_platforms: failedPlatforms,
+    astro_blog: astroReceipt,
+    astro_error: astroError,
+    all_targets_succeeded: allSucceeded,
+    archived: false,
+    archived_from: params.folder_path,
+    archived_to: null,
+  });
 
   for (const platform of params.target_platforms as TargetPlatform[]) {
     if (completedByPlatform.has(platform)) continue;
     if (await input.isKillSwitchOn()) {
+      // Persist already-succeeded receipts BEFORE aborting so resuming never double-posts!
+      await persistPartialManifest(episodeDirAbs, buildSnapshot(false));
       throw new PublishGateError(
         423,
         'kill_switch_on',
-        `Kill Switch engaged mid-publish before "${platform}" — remaining platforms halted`,
+        `Kill Switch engaged mid-publish before "${platform}" — partial manifest saved, remaining platforms halted`,
       );
     }
-    const platformCopy = socialPosts.platforms?.[platform];
-    const caption = platformCopy?.caption?.trim()
-      || `${params.episode_code}: ${params.title}`;
+    const copy = extractPlatformCopy(
+      socialPosts.platforms?.[platform],
+      `${params.episode_code}: ${params.title}`,
+    );
     try {
       const receipt = await publisher.publishToPlatform({
         episode_id: params.episode_id,
         episode_code: params.episode_code,
-        title: platformCopy?.title?.trim() || params.title,
+        title: copy.title || params.title,
         platform,
-        caption,
+        caption: copy.text,
         media_path: selectMediaPathForPlatform(platform, params.folder_path),
         contains_synthetic_media: params.contains_synthetic_media,
         is_brand_deal: params.is_brand_deal,
@@ -141,21 +206,24 @@ export async function runEpisodePublishPipeline(
     }
   }
 
-  let astroReceipt = existing?.astro_blog ?? null;
-  let astroError: string | null = null;
   const shouldSyndicateAstro = input.syndicateAstro !== false;
-
   if (shouldSyndicateAstro && !astroReceipt) {
     if (await input.isKillSwitchOn()) {
+      await persistPartialManifest(episodeDirAbs, buildSnapshot(false));
       throw new PublishGateError(
         423,
         'kill_switch_on',
-        'Kill Switch engaged mid-publish before Astro MDX syndication',
+        'Kill Switch engaged mid-publish before Astro MDX syndication — partial manifest saved',
       );
     }
     try {
-      const mdxPath = resolveContainedPath(episodeDirAbs, '04_final_exports/blog_post.mdx');
-      const mdxContent = await readFile(mdxPath, 'utf8');
+      const mdxContent =
+        verified.verified_blog_post_mdx
+        ?? (
+          await readFileNoFollow(
+            await resolveSafeRealPath(episodeDirAbs, '04_final_exports/blog_post.mdx', { mustExist: true }),
+          )
+        ).toString('utf8');
       const ytUrl = completedByPlatform.get('youtube_16x9')?.post_url;
       astroReceipt = await astro.syndicateMdx({
         episode_code: params.episode_code,
@@ -175,34 +243,16 @@ export async function runEpisodePublishPipeline(
   const astroSucceeded = !shouldSyndicateAstro || (astroReceipt !== null && astroError === null);
   const allTargetsSucceeded = allPlatformsSucceeded && astroSucceeded;
 
-  const manifest: PublishManifest = {
-    schema_version: '1.0',
-    episode_id: params.episode_id,
-    episode_code: params.episode_code,
-    title: params.title,
-    proposal_id: verified.proposal_id,
-    action_hash: verified.action_hash,
-    updated_at: now().toISOString(),
-    platforms: [...completedByPlatform.values()],
-    failed_platforms: failedPlatforms,
-    astro_blog: astroReceipt,
-    astro_error: astroError,
-    all_targets_succeeded: allTargetsSucceeded,
-    archived: false,
-    archived_from: params.folder_path,
-    archived_to: null,
-  };
-
   const persisted = await persistManifestAndMaybeArchive({
     workspaceRoot: input.workspaceRoot,
     folderPath: params.folder_path,
     archivePath: params.archive_path,
-    manifest,
+    manifest: buildSnapshot(allTargetsSucceeded),
   });
 
   if (input.onSettled) {
     await input.onSettled({
-      outcome: persisted.manifest.all_targets_succeeded ? 'done' : 'failed',
+      outcome: persisted.manifest.all_targets_succeeded ? 'done' : 'partial',
       manifest: persisted.manifest,
     });
   }

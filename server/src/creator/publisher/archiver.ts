@@ -1,12 +1,18 @@
-// NamBox Creator Pack (Block 3) — Publish Manifest & Auto-Archive (`99_archive/<year>/EP###_<slug>/`).
-// Writes `publish_manifest.json` after every publish attempt (enabling idempotent resume on partial failure)
-// and moves the episode folder to `99_archive/` ONLY when 100% of required targets confirm receipts.
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+// NamBox Creator Pack (Block 3) — Atomic Publish Manifest & Auto-Archive (`99_archive/<year>/EP###_<slug>/`).
+// - Atomic temp-file + rename writes (mode 0o600) with symlink-free realpath checks (CWE-59).
+// - Writes `archived: false` BEFORE moving the directory; only marks `archived: true` AFTER move succeeds.
+// - Rejects pre-existing archive destinations (`409 archive_destination_exists`) and handles cross-device `EXDEV`.
+import { randomBytes } from 'node:crypto';
+import { cp, lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { TargetPlatform } from '../types.js';
 import type { AstroSyndicationReceipt } from './astro.js';
 import type { PlatformPublishReceipt } from './platforms.js';
-import { resolveContainedPath } from './publishGate.js';
+import {
+  PublishGateError,
+  readFileNoFollow,
+  resolveSafeRealPath,
+} from './publishGate.js';
 
 export interface PublishManifest {
   schema_version: '1.0';
@@ -26,14 +32,65 @@ export interface PublishManifest {
   archived_to: string | null;
 }
 
+async function atomicWriteManifest(dirAbs: string, manifest: PublishManifest): Promise<string> {
+  const manifestPath = await resolveSafeRealPath(dirAbs, 'publish_manifest.json', { mustExist: false });
+  const tmpName = `.publish_manifest.${randomBytes(6).toString('hex')}.tmp`;
+  const tmpPath = join(dirAbs, tmpName);
+  await writeFile(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  await rename(tmpPath, manifestPath);
+  return manifestPath;
+}
+
 export async function loadExistingPublishManifest(episodeDirAbs: string): Promise<PublishManifest | null> {
-  const manifestPath = join(episodeDirAbs, 'publish_manifest.json');
   try {
-    const raw = await readFile(manifestPath, 'utf8');
+    const manifestPath = await resolveSafeRealPath(episodeDirAbs, 'publish_manifest.json', {
+      mustExist: true,
+    });
+    const raw = (await readFileNoFollow(manifestPath)).toString('utf8');
     return JSON.parse(raw) as PublishManifest;
-  } catch {
+  } catch (err) {
+    if (err instanceof PublishGateError && err.code === 'path_escape') {
+      throw err;
+    }
     return null;
   }
+}
+
+async function moveDirectorySafe(srcDir: string, destDir: string): Promise<void> {
+  await mkdir(dirname(destDir), { recursive: true });
+  try {
+    await lstat(destDir);
+    throw new PublishGateError(
+      409,
+      'archive_destination_exists',
+      `Archive destination already exists: "${destDir}"`,
+    );
+  } catch (err) {
+    if (err instanceof PublishGateError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+
+  try {
+    await rename(srcDir, destDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
+    const stagingDest = `${destDir}.tmp.${randomBytes(6).toString('hex')}`;
+    await cp(srcDir, stagingDest, { recursive: true, verbatimSymlinks: true });
+    await rename(stagingDest, destDir);
+    await rm(srcDir, { recursive: true, force: true });
+  }
+}
+
+export async function persistPartialManifest(
+  episodeDirAbs: string,
+  manifest: PublishManifest,
+): Promise<string> {
+  const safePartial: PublishManifest = {
+    ...manifest,
+    archived: false,
+    archived_to: null,
+  };
+  return atomicWriteManifest(episodeDirAbs, safePartial);
 }
 
 export async function persistManifestAndMaybeArchive(input: {
@@ -42,33 +99,44 @@ export async function persistManifestAndMaybeArchive(input: {
   archivePath: string;
   manifest: PublishManifest;
 }): Promise<{ manifest: PublishManifest; manifest_path: string; final_dir: string }> {
-  const episodeDirAbs = resolveContainedPath(input.workspaceRoot, input.folderPath);
-  const archiveDirAbs = resolveContainedPath(input.workspaceRoot, input.archivePath);
+  const episodeDirAbs = await resolveSafeRealPath(input.workspaceRoot, input.folderPath, {
+    mustExist: true,
+  });
+  const archiveDirAbs = await resolveSafeRealPath(input.workspaceRoot, input.archivePath, {
+    mustExist: false,
+  });
 
-  const finalManifest: PublishManifest = {
+  // Always write `archived: false` atomically BEFORE attempting move
+  const preMoveManifest: PublishManifest = {
     ...input.manifest,
-    archived: input.manifest.all_targets_succeeded,
+    archived: false,
     archived_from: input.folderPath,
-    archived_to: input.manifest.all_targets_succeeded ? input.archivePath : null,
+    archived_to: null,
   };
+  const activeManifestPath = await atomicWriteManifest(episodeDirAbs, preMoveManifest);
 
-  const activeManifestPath = join(episodeDirAbs, 'publish_manifest.json');
-  await writeFile(activeManifestPath, `${JSON.stringify(finalManifest, null, 2)}\n`, 'utf8');
-
-  if (!finalManifest.all_targets_succeeded) {
+  if (!input.manifest.all_targets_succeeded) {
     return {
-      manifest: finalManifest,
+      manifest: preMoveManifest,
       manifest_path: activeManifestPath,
       final_dir: episodeDirAbs,
     };
   }
 
-  await mkdir(dirname(archiveDirAbs), { recursive: true });
-  await rename(episodeDirAbs, archiveDirAbs);
+  await moveDirectorySafe(episodeDirAbs, archiveDirAbs);
+
+  // Only AFTER move succeeds, atomically update manifest inside archiveDirAbs to `archived: true`
+  const archivedManifest: PublishManifest = {
+    ...input.manifest,
+    archived: true,
+    archived_from: input.folderPath,
+    archived_to: input.archivePath,
+  };
+  const archivedManifestPath = await atomicWriteManifest(archiveDirAbs, archivedManifest);
 
   return {
-    manifest: finalManifest,
-    manifest_path: join(archiveDirAbs, 'publish_manifest.json'),
+    manifest: archivedManifest,
+    manifest_path: archivedManifestPath,
     final_dir: archiveDirAbs,
   };
 }

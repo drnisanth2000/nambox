@@ -58,6 +58,7 @@ export async function createMcpClient(input: {
   name: string
   allowed_workspaces: string[]
   scopes?: McpScope[]
+  redirect_uris?: string[]
 }): Promise<CreateMcpClientResponse> {
   const res = await namboxFetch('/api/v1/mcp/clients', {
     method: 'POST',

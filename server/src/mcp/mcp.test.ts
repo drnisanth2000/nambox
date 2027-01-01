@@ -645,6 +645,11 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
     expect(boundary.text).not.toContain('ProjectOmega');
     expect(boundary.text).toBe('abcdefghijklmnop[CUS…');
 
+    // Item #3: Oversized input (>100_000 chars) fails closed immediately without running regexes
+    const oversized = sanitizeTextForMcp('a'.repeat(100_005));
+    expect(oversized.redacted).toBe(true);
+    expect(oversized.text).toBe('[REDACTED: FIELD TOO LARGE FOR SAFE MCP SCAN]');
+
     // PII in tags & workspace labels redacted in both searchRecords and getRecord while preserving workspace allowlist check
     const recId = '01950000-0000-7000-8000-000000000333';
     const { backend } = createMemoryMcpDataBackend({
@@ -712,9 +717,26 @@ describe('V2-35 Restricted MCP Server (Unit & HTTP)', () => {
     const { verifier, challenge } = makeVerifier();
     const authUrl = `/mcp/oauth/authorize?response_type=code&client_id=${client.id}&redirect_uri=${encodeURIComponent('https://client.example.test/callback')}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz123`;
 
-    // Unauthenticated GET /mcp/oauth/authorize fails closed with 401 (never redirects)
-    const unauthGet = await app.request(authUrl);
+    // Unauthenticated GET /mcp/oauth/authorize returns safe same-origin continuation HTML (401, no redirect to callback, SameSite=Strict safe)
+    const unauthGet = await app.request(`${authUrl}&evil_param=dropme`);
     expect(unauthGet.status).toBe(401);
+    expect(unauthGet.headers.get('location')).toBeNull();
+    expect(unauthGet.headers.get('content-type')).toContain('text/html');
+    const unauthHtml = await unauthGet.text();
+    expect(unauthHtml).toContain('Continue to NamBox consent');
+    expect(unauthHtml).toContain('Sign in to NamBox first');
+    expect(unauthHtml).toContain('/mcp/oauth/authorize?');
+    expect(unauthHtml).not.toContain('evil_param');
+
+    // Unsupported scope after verified client_id + redirect_uri redirects 302 with error=invalid_scope + state
+    const badScopeRes = await app.request(`${authUrl}&scope=admin:all`, {
+      headers: { cookie: 'nambox_session=owner-cookie-token' },
+    });
+    expect(badScopeRes.status).toBe(302);
+    const badScopeLoc = new URL(badScopeRes.headers.get('location')!);
+    expect(badScopeLoc.origin + badScopeLoc.pathname).toBe('https://client.example.test/callback');
+    expect(badScopeLoc.searchParams.get('error')).toBe('invalid_scope');
+    expect(badScopeLoc.searchParams.get('state')).toBe('xyz123');
 
     // Owner-authenticated GET /mcp/oauth/authorize returns HTML consent form with CSRF token
     const consentRes = await app.request(authUrl, {

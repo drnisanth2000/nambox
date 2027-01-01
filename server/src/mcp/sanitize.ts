@@ -193,10 +193,13 @@ const LEAK_CHECK_PATTERNS: readonly RegExp[] = [
   /\b\d{9,19}\b/,
 ];
 
+export const MAX_REDACTION_INPUT_CHARS = 100_000;
+
 /**
  * Deterministic Codebook redaction + fail-closed leak check for MCP read outputs.
  * Masks emails, PAN, Aadhaar, SSN, phone numbers, long account/card numbers, bearer secrets,
  * and optional custom Codebook terms.
+ * Bounds synchronous CPU work by failing closed on inputs exceeding MAX_REDACTION_INPUT_CHARS.
  */
 export function sanitizeTextForMcp(
   rawText: string,
@@ -204,6 +207,9 @@ export function sanitizeTextForMcp(
   maxChars = 4_000,
 ): { text: string; redacted: boolean } {
   if (!rawText) return { text: '', redacted: false };
+  if (rawText.length > MAX_REDACTION_INPUT_CHARS) {
+    return { text: '[REDACTED: FIELD TOO LARGE FOR SAFE MCP SCAN]', redacted: true };
+  }
 
   let out = rawText
     .replace(BEARER_SECRET_RE, '[SECRET]')

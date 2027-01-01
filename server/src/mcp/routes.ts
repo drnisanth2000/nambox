@@ -146,18 +146,6 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     c.header('X-Frame-Options', 'DENY');
     c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
 
-    const isOwner = deps.verifyOwnerSession ? await deps.verifyOwnerSession(c.req.raw) : false;
-    if (!isOwner) {
-      return c.json(
-        { code: 'unauthenticated', message: 'Sign in with your NamBox passkey before authorizing an MCP client' },
-        401,
-      );
-    }
-
-    if (await backend.isKillSwitchEngaged()) {
-      return c.json({ code: 'kill_switch_engaged', message: 'NamBox Kill Switch is active' }, 503);
-    }
-
     const responseType = c.req.query('response_type') ?? 'code';
     const clientId = c.req.query('client_id') ?? '';
     const redirectUri = c.req.query('redirect_uri') ?? '';
@@ -165,6 +153,37 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     const codeChallengeMethod = c.req.query('code_challenge_method') ?? '';
     const scope = c.req.query('scope') ?? '';
     const state = c.req.query('state') ?? '';
+
+    const isOwner = deps.verifyOwnerSession ? await deps.verifyOwnerSession(c.req.raw) : false;
+    if (!isOwner) {
+      // SameSite=Strict omits `nambox_session` on cross-site top-level navigations.
+      // Return a safe same-origin continuation page (strictly allowlisted query params, never redirecting to redirect_uri).
+      const safeParams = new URLSearchParams();
+      if (responseType) safeParams.set('response_type', responseType);
+      if (clientId) safeParams.set('client_id', clientId);
+      if (redirectUri) safeParams.set('redirect_uri', redirectUri);
+      if (codeChallenge) safeParams.set('code_challenge', codeChallenge);
+      if (codeChallengeMethod) safeParams.set('code_challenge_method', codeChallengeMethod);
+      if (scope) safeParams.set('scope', scope);
+      if (state) safeParams.set('state', state);
+      const continueHref = `/mcp/oauth/authorize?${safeParams.toString()}`;
+      c.header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
+      const continueHtml = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Continue to NamBox Consent</title></head>
+<body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 16px;">
+  <h1>Confirm NamBox Session</h1>
+  <p>Because NamBox protects your session with strict same-origin cookies, click below to continue to the MCP authorization prompt.</p>
+  <p><a href="${escapeHtml(continueHref)}">Continue to NamBox consent</a></p>
+  <p>Not signed in yet? <a href="/">Sign in to NamBox first</a>, then return to this tab and click Continue.</p>
+</body>
+</html>`;
+      return c.html(continueHtml, 401);
+    }
+
+    if (await backend.isKillSwitchEngaged()) {
+      return c.json({ code: 'kill_switch_engaged', message: 'NamBox Kill Switch is active' }, 503);
+    }
 
     if (responseType !== 'code') {
       return c.json({ error: 'unsupported_response_type', error_description: 'Only response_type=code is supported' }, 400);
@@ -186,6 +205,16 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
         return c.json({ error: err.code, error_description: err.message }, err.status);
       }
       throw err;
+    }
+
+    // Validate requested scopes AFTER client_id and registered redirect_uri are verified;
+    // per OAuth 2.1, redirect invalid_scope back to the verified redirect_uri.
+    const requestedScopes = scope.split(/\s+/).filter(Boolean);
+    if (requestedScopes.length > 0 && requestedScopes.some((s) => !client.scopes.includes(s as typeof client.scopes[number]))) {
+      const errUrl = new URL(verifiedRedirectUri);
+      errUrl.searchParams.set('error', 'invalid_scope');
+      if (state) errUrl.searchParams.set('state', state);
+      return c.redirect(errUrl.toString(), 302);
     }
 
     const csrfToken = mintConsentCsrf(client.id);
@@ -284,6 +313,13 @@ export function mountMcpPublicRoutes(app: Hono, deps: McpRouteDeps): {
     const state = params.state;
     if (params.decision !== 'approve') {
       redirectUrl.searchParams.set('error', 'access_denied');
+      if (state) redirectUrl.searchParams.set('state', state);
+      return c.redirect(redirectUrl.toString(), 302);
+    }
+
+    const requestedScopes = (params.scope ?? '').split(/\s+/).filter(Boolean);
+    if (requestedScopes.length > 0 && requestedScopes.some((s) => !client.scopes.includes(s as typeof client.scopes[number]))) {
+      redirectUrl.searchParams.set('error', 'invalid_scope');
       if (state) redirectUrl.searchParams.set('state', state);
       return c.redirect(redirectUrl.toString(), 302);
     }

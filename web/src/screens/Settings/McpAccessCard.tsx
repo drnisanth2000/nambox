@@ -47,14 +47,25 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [name, setName] = useState('')
+  const [redirectUrisInput, setRedirectUrisInput] = useState('')
   const [selectedWorkspaces, setSelectedWorkspaces] = useState<string[]>([])
   const [creating, setCreating] = useState(false)
   const [createdClient, setCreatedClient] = useState<PublicMcpClient | null>(null)
   const [copiedEndpoint, setCopiedEndpoint] = useState(false)
   const [revokingId, setRevokingId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  /** Monotonic generation counter preventing stale GET responses from overwriting completed mutations or auth wipes. */
-  const dataGenRef = useRef(0)
+  /** Incremented ONLY on auth wipe (401 / CF_REAUTH_EVENT) so independent create/revoke mutations never cancel each other. */
+  const wipeGenRef = useRef(0)
+  /** Incremented on wipe/create/revoke/reload so stale GET list responses never overwrite newer state. */
+  const listLoadGenRef = useRef(0)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const workspaceOptions = useMemo(() => {
     const allowed: string[] = []
@@ -83,10 +94,12 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
   useEffect(() => {
     if (typeof window === 'undefined') return
     const handleAuthWipe = () => {
-      dataGenRef.current += 1
+      wipeGenRef.current += 1
+      listLoadGenRef.current += 1
       setClients([])
       setCreatedClient(null)
       setName('')
+      setRedirectUrisInput('')
       setSelectedWorkspaces([])
       setError(null)
       setLoadError(null)
@@ -101,12 +114,12 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
   }, [])
 
   async function reloadClients() {
-    const gen = ++dataGenRef.current
+    const gen = ++listLoadGenRef.current
     setLoading(true)
     setLoadError(null)
     try {
       const res = await listMcpClients()
-      if (dataGenRef.current !== gen) return
+      if (!mountedRef.current || listLoadGenRef.current !== gen) return
       if (Array.isArray(res?.clients)) setClients(res.clients)
       if (typeof res?.mcp_endpoint === 'string' && res.mcp_endpoint) {
         setEndpointUrl(res.mcp_endpoint)
@@ -115,21 +128,21 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
         setMetadataUrl(res.oauth_metadata_url)
       }
     } catch (err) {
-      if (dataGenRef.current !== gen) return
+      if (!mountedRef.current || listLoadGenRef.current !== gen) return
       setLoadError(err instanceof Error ? err.message : 'Could not load MCP clients.')
     } finally {
-      if (dataGenRef.current === gen) setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }
 
   useEffect(() => {
     let active = true
-    const gen = ++dataGenRef.current
+    const gen = ++listLoadGenRef.current
     setLoading(true)
     setLoadError(null)
     void listMcpClients()
       .then((res) => {
-        if (!active || dataGenRef.current !== gen) return
+        if (!active || listLoadGenRef.current !== gen) return
         if (Array.isArray(res?.clients)) setClients(res.clients)
         if (typeof res?.mcp_endpoint === 'string' && res.mcp_endpoint) {
           setEndpointUrl(res.mcp_endpoint)
@@ -139,11 +152,11 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
         }
       })
       .catch((err) => {
-        if (!active || dataGenRef.current !== gen) return
+        if (!active || listLoadGenRef.current !== gen) return
         setLoadError(err instanceof Error ? err.message : 'Could not load MCP clients.')
       })
       .finally(() => {
-        if (active && dataGenRef.current === gen) setLoading(false)
+        if (active) setLoading(false)
       })
     return () => {
       active = false
@@ -178,47 +191,56 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
       setError('Select at least one allowed workspace.')
       return
     }
+    const parsedRedirectUris = redirectUrisInput
+      .split(/[\n,]+/)
+      .map((u) => u.trim())
+      .filter(Boolean)
+
     setCreating(true)
     setError(null)
-    const startGen = ++dataGenRef.current
+    const wipeGenAtStart = wipeGenRef.current
+    listLoadGenRef.current += 1
     try {
       const res = await createMcpClient({
         name: cleanName,
         allowed_workspaces: selectedWorkspaces,
+        ...(parsedRedirectUris.length > 0 ? { redirect_uris: parsedRedirectUris } : {}),
       })
-      if (dataGenRef.current !== startGen) return
+      if (!mountedRef.current || wipeGenRef.current !== wipeGenAtStart) return
       setCreatedClient(res.client)
       setClients((prev) => [res.client, ...prev])
       setLoadError(null)
       setLoading(false)
       setName('')
+      setRedirectUrisInput('')
       setSelectedWorkspaces([])
       if (res.mcp_endpoint) setEndpointUrl(res.mcp_endpoint)
       if (res.oauth_metadata_url) setMetadataUrl(res.oauth_metadata_url)
     } catch (err) {
-      if (dataGenRef.current !== startGen) return
+      if (!mountedRef.current || wipeGenRef.current !== wipeGenAtStart) return
       setError(err instanceof Error ? err.message : 'Could not create MCP client.')
     } finally {
-      setCreating(false)
+      if (mountedRef.current) setCreating(false)
     }
   }
 
   async function handleRevoke(clientId: string) {
     setRevokingId(clientId)
     setError(null)
-    const startGen = ++dataGenRef.current
+    const wipeGenAtStart = wipeGenRef.current
+    listLoadGenRef.current += 1
     try {
       const res = await revokeMcpClient(clientId)
-      if (dataGenRef.current !== startGen) return
+      if (!mountedRef.current || wipeGenRef.current !== wipeGenAtStart) return
       setClients((prev) =>
         prev.map((c) => (c.id === clientId ? { ...c, active: false, revoked_at: res.revoked_at } : c)),
       )
       if (createdClient?.id === clientId) setCreatedClient(null)
     } catch (err) {
-      if (dataGenRef.current !== startGen) return
+      if (!mountedRef.current || wipeGenRef.current !== wipeGenAtStart) return
       setError(err instanceof Error ? err.message : 'Could not revoke MCP client.')
     } finally {
-      setRevokingId(null)
+      if (mountedRef.current) setRevokingId(null)
     }
   }
 
@@ -271,6 +293,21 @@ export function McpAccessCard({ workspaceNames = [] }: McpAccessCardProps = {}) 
             value={name}
             disabled={creating}
             onChange={(e) => setName(e.target.value)}
+          />
+        </div>
+
+        <div className={css.field} style={{ marginBottom: 10 }}>
+          <label htmlFor="mcp-client-redirect-uris" className={css.fieldLabel}>
+            OAuth Callback / Redirect URI(s) (optional)
+          </label>
+          <input
+            id="mcp-client-redirect-uris"
+            type="text"
+            className={css.input}
+            placeholder="http://127.0.0.1:8787/callback"
+            value={redirectUrisInput}
+            disabled={creating}
+            onChange={(e) => setRedirectUrisInput(e.target.value)}
           />
         </div>
 

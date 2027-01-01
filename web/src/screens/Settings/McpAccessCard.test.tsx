@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // V2-35: Unit tests for Restricted MCP Access Settings card.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { CF_REAUTH_EVENT } from '../../api/http/transport'
 import { McpAccessCard } from './McpAccessCard'
 
@@ -149,6 +149,7 @@ describe('McpAccessCard (V2-35)', () => {
       active: true,
     }
 
+    const postedBodies: Array<Record<string, unknown>> = []
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       const method = (init?.method ?? 'GET').toUpperCase()
@@ -156,6 +157,7 @@ describe('McpAccessCard (V2-35)', () => {
         return initialGetPromise
       }
       if (url === '/api/v1/mcp/clients' && method === 'POST') {
+        postedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
         return new Response(
           JSON.stringify({
             client: createdClient,
@@ -170,31 +172,39 @@ describe('McpAccessCard (V2-35)', () => {
 
     render(<McpAccessCard workspaceNames={['Personal']} />)
 
-    // Create client BEFORE initial GET resolves
+    // Create client with redirect_uris BEFORE initial GET resolves
     fireEvent.change(screen.getByLabelText('Client name'), { target: { value: 'Fast Created Client' } })
+    fireEvent.change(screen.getByLabelText('OAuth Callback / Redirect URI(s) (optional)'), {
+      target: { value: 'http://127.0.0.1:8787/callback, https://client.example.test/cb' },
+    })
     fireEvent.click(screen.getByLabelText('Personal'))
     fireEvent.click(screen.getByRole('button', { name: 'Create MCP client' }))
 
     expect(await screen.findByText('Fast Created Client')).toBeTruthy()
+    expect(postedBodies[0]?.redirect_uris).toEqual(['http://127.0.0.1:8787/callback', 'https://client.example.test/cb'])
 
-    // Now resolve the stale initial GET with an empty list -> must NOT overwrite the newly created client
-    resolveInitialGet(
-      new Response(
-        JSON.stringify({
-          clients: [],
-          mcp_endpoint: 'https://nambox.example.test/mcp',
-          oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
-          hard_denied_workspaces: ['clinic', 'patient', 'classified', 'vault'],
-        }),
-        { status: 200 },
-      ),
-    )
-    await waitFor(() => {
-      expect(screen.getByText('Fast Created Client')).toBeTruthy()
+    // Explicitly flush the delayed stale initial GET microtasks inside act() -> must NOT overwrite the newly created client
+    await act(async () => {
+      resolveInitialGet(
+        new Response(
+          JSON.stringify({
+            clients: [],
+            mcp_endpoint: 'https://nambox.example.test/mcp',
+            oauth_metadata_url: 'https://nambox.example.test/.well-known/oauth-authorization-server',
+            hard_denied_workspaces: ['clinic', 'patient', 'classified', 'vault'],
+          }),
+          { status: 200 },
+        ),
+      )
+      await Promise.resolve()
+      await Promise.resolve()
     })
+    expect(screen.getByText('Fast Created Client')).toBeTruthy()
 
     // V2-25: CF_REAUTH_EVENT deterministically wipes all MCP state
-    window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+    })
     await waitFor(() => {
       expect(screen.getByText('No MCP clients registered yet.')).toBeTruthy()
     })

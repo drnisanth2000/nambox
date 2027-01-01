@@ -10,8 +10,11 @@ export const INTERNAL_RECORD_KINDS_LIST = [
   'mail_sync',
   'study_entry',
   'workspace_context_card',
+  'department_context_card',
   'ml_model_weights',
   'parser_template',
+  'mcp_client',
+  'vault_item',
 ] as const;
 
 export type InternalRecordKind = (typeof INTERNAL_RECORD_KINDS_LIST)[number];

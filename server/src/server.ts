@@ -15,6 +15,7 @@ import {
   SerializedPresidioClient,
   suggestForImportedMail,
 } from './ai/suggestions.js';
+import { CustomCodebookStore } from './ai/live/liveIntelligence.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { ensureRegistryFacets } from './db/bootstrap.js';
@@ -43,7 +44,11 @@ import { connectGmailWriter, createGmailSender, MailWorker, StagedAttachmentStor
 import { createCachedLabelLoader } from './mail/routes.js';
 import { createGmailAttachmentFetcher } from './pdf/index.js';
 import { buildRuleMailInput } from './rules/matcher.js';
-import { ContextCardsService, RollingContextService } from './context/index.js';
+import {
+  ContextCardsService,
+  DepartmentContextService,
+  RollingContextService,
+} from './context/index.js';
 import { StructuralClassifier } from './ml/index.js';
 import { ServerApi } from './records/ServerApi.js';
 import { SmartRouter } from './router/index.js';
@@ -69,6 +74,7 @@ import {
 } from './filing/index.js';
 import { SnippetService } from './snippets/index.js';
 import { StoryService } from './stories/index.js';
+import { VaultService } from './vault/index.js';
 import { ViewsService } from './views/index.js';
 import {
   CaptureTokenService,
@@ -85,6 +91,11 @@ import {
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 import { createDbZohoDealStore, zohoParserConfigFromEnv } from './zoho/index.js';
+import {
+  createPgMcpDataBackend,
+  McpOAuthService,
+  SecretStoreMcpOAuthStore,
+} from './mcp/index.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -212,7 +223,20 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       appOpts.budgets = new BudgetService({ sql, tenantId, studyEnd: studyService.endDate });
       const threeWayStudy = new ThreeWayStudyService({ sql, tenantId, studyStart });
       const contextCards = new ContextCardsService({ sql, tenantId });
-      const rollingContext = new RollingContextService({ sql, tenantId });
+      const departmentContext = new DepartmentContextService({ sql, tenantId });
+      const rollingContext = new RollingContextService({
+        sql,
+        tenantId,
+        resolveDepartmentOverlay: async (workspaceKey, departmentKey) => {
+          if (!departmentKey) return null;
+          try {
+            const effective = await departmentContext.resolveEffectiveContext(workspaceKey, departmentKey);
+            return effective.department_overlay;
+          } catch {
+            return null;
+          }
+        },
+      });
       const stagedAttachments = new StagedAttachmentStore({
         keyring,
         ...(env.NAMBOX_STAGED_ATTACHMENTS_DIR?.trim()
@@ -225,9 +249,11 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       stagedSweepTimer.unref();
       clearStagedSweepOnShutdown = () => clearInterval(stagedSweepTimer);
       appOpts.rollingContext = rollingContext;
+      appOpts.departmentContext = departmentContext;
       appOpts.calendar = { sql, tenantId };
       appOpts.stories = new StoryService({ sql, tenantId });
       appOpts.snippets = new SnippetService({ sql, tenantId });
+      appOpts.vault = new VaultService({ sql, tenantId });
       appOpts.templateParser = new TemplateParserService({ sql, tenantId });
       appOpts.imprintAndAccounting = {
         imprint: new ImprintRecipeService({
@@ -517,7 +543,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         service: new ViewsService({ sql, tenantId, clock: systemClock }),
       };
       const captureLimiter = new SlidingWindowRateLimiter();
-      clearCaptureLimiterOnShutdown = () => captureLimiter.clear();
+      const mcpLimiter = new SlidingWindowRateLimiter();
+      const mcpOAuth = new McpOAuthService({
+        store: new SecretStoreMcpOAuthStore(secrets, tenantId, sql),
+        baseUrl: expectedOrigin,
+        sql,
+        tenantId,
+      });
+      clearCaptureLimiterOnShutdown = () => {
+        captureLimiter.clear();
+        mcpLimiter.clear();
+        mcpOAuth.clearCache();
+      };
       appOpts.capture = {
         tokens: new CaptureTokenService({
           store: new SecretStoreCaptureTokenStore(secrets, tenantId, sql),
@@ -525,6 +562,14 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         }),
         persistence: createDbCapturePersistence(sql, tenantId),
         rateLimiter: captureLimiter,
+      };
+      const mcpCodebookStore = new CustomCodebookStore(secrets, tenantId);
+      appOpts.mcp = {
+        oauth: mcpOAuth,
+        backend: createPgMcpDataBackend(sql, tenantId, {
+          loadCustomTerms: () => mcpCodebookStore.list(),
+        }),
+        rateLimiter: mcpLimiter,
       };
       appOpts.zoho = {
         store: createDbZohoDealStore(sql, tenantId),

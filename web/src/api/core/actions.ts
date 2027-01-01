@@ -1,5 +1,5 @@
 // PROVISIONAL: parameter checks for the first-release action types (A7). The server repeats them.
-import type { ActionType, FirstReleaseActionType } from '../contract.js';
+import type { ActionType, FirstReleaseActionType, McpActionType } from '../contract.js';
 import { ApiError } from '../errors.js';
 
 type Params = Record<string, unknown>;
@@ -125,7 +125,7 @@ const outgoingOptional = {
   waiting_for_reply_days: positiveIntUpTo90,
   due_at: text,
 };
-const SHAPES: Record<FirstReleaseActionType, Shape> = {
+const SHAPES: Record<FirstReleaseActionType | McpActionType, Shape> = {
   'mail.reply': { required: { mail_id: text, ...outgoing }, optional: outgoingOptional },
   'mail.new': { required: outgoing, optional: outgoingOptional },
   'mail.forward': { required: { mail_id: text, from_address: singleAddress, to: list(singleAddress, 1), body: text },
@@ -202,6 +202,61 @@ const SHAPES: Record<FirstReleaseActionType, Shape> = {
       suggested_category: text,
     },
   },
+  'mcp.capture': {
+    required: {
+      title: text,
+      text: text,
+      workspace: text,
+      mcp_client_id: uuid,
+    },
+    optional: {
+      tags: list(text),
+      mcp_client_name: text,
+    },
+  },
+  'mcp.task': {
+    required: {
+      title: text,
+      workspace: text,
+      mcp_client_id: uuid,
+    },
+    optional: {
+      notes: (v) => typeof v === 'string',
+      due_at: textOrNull,
+      waiting_on: textOrNull,
+      mcp_client_name: text,
+    },
+  },
+  'mcp.reply_draft': {
+    required: {
+      mail_id: uuid,
+      subject: headerText,
+      body: text,
+      workspace: text,
+      mcp_client_id: uuid,
+    },
+    optional: {
+      mcp_client_name: text,
+    },
+  },
+  'context.update_diff': {
+    required: {
+      target_kind: oneOf('workspace', 'department'),
+      workspace_key: (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
+      title: (v) => headerText(v) && (v as string).trim().length <= 120,
+      before_text: (v) => typeof v === 'string',
+      after_text: text,
+      added_lines: list((v) => typeof v === 'string'),
+      removed_lines: list((v) => typeof v === 'string'),
+      rationale: text,
+    },
+    optional: {
+      department_key: (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(v),
+      base_record_id: (v) => v === null || uuid(v),
+      base_version_id: (v) => v === null || uuid(v),
+      source_record_ids: list(uuid),
+    },
+  },
 };
 
 /**
@@ -271,6 +326,31 @@ export function checkActionParams(type: ActionType, params: Params): Params {
       throw invalid('Documents are never exported into Downloads or the Desktop');
     }
     return { ...params, source_record_id: (params.source_record_id as string).toLowerCase() };
+  }
+  if (type === 'context.update_diff') {
+    const targetKind = params.target_kind as 'workspace' | 'department';
+    const hasDept = typeof params.department_key === 'string' && params.department_key.length > 0;
+    if (targetKind === 'department' && !hasDept) {
+      throw invalid('department_key is required when target_kind is "department"');
+    }
+    if (targetKind === 'workspace' && params.department_key !== undefined) {
+      throw invalid('department_key must not be set when target_kind is "workspace"');
+    }
+    if ((params.before_text as string).trim() === (params.after_text as string).trim()) {
+      throw invalid('after_text must differ from before_text');
+    }
+    const baseRec = params.base_record_id;
+    const baseVer = params.base_version_id;
+    if ((baseRec === null) !== (baseVer === null) && (baseRec !== undefined || baseVer !== undefined)) {
+      throw invalid('base_record_id and base_version_id must either both be UUIDs or both be null');
+    }
+    const normalized: Params = { ...params };
+    if (typeof baseRec === 'string') normalized.base_record_id = baseRec.toLowerCase();
+    if (typeof baseVer === 'string') normalized.base_version_id = baseVer.toLowerCase();
+    if (Array.isArray(params.source_record_ids)) {
+      normalized.source_record_ids = [...new Set((params.source_record_ids as string[]).map((id) => id.toLowerCase()))].sort();
+    }
+    return normalized;
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };

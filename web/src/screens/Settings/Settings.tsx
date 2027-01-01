@@ -14,8 +14,10 @@ import { useApiData } from '../../app/useApiData'
 import { ACCENTS } from '../../theme/accents'
 import { ScreenHeader } from '../../ui/ScreenHeader'
 import { AiProviderCard } from './AiProviderCard'
+import { DepartmentContextSection } from './DepartmentContextSection'
 import { FilingStatusCard } from './FilingStatusCard'
 import { GDriveInboxDropCard } from './GDriveInboxDropCard'
+import { McpAccessCard } from './McpAccessCard'
 import { PillColorsCard } from './PillColorsCard'
 import { RollingContextCard } from './RollingContextCard'
 import { SendAsCard } from './SendAsCard'
@@ -534,7 +536,11 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
           <RollingContextCard />
 
+          <DepartmentContextSection />
+
           <ShortcutCard />
+
+          <McpAccessCard workspaceNames={workspaceNames} />
 
           <section className={css.card} aria-labelledby="settings-theme">
             <h2 id="settings-theme" className={css.cardTitle}>

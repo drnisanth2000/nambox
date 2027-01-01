@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import { compress } from 'hono/compress';
+import { readSessionCookie } from './auth/index.js';
 import { health } from './health.js';
+import { mountMcpPublicRoutes } from './mcp/routes.js';
 import { createApiRouter, type ApiRouterDeps } from './web/routes.js';
 import { mountStaticClient } from './web/static.js';
 
@@ -40,6 +42,23 @@ export function createApp(opts: AppOptions = {}): Hono {
 
   app.get('/health', (c) => c.json(health()));
 
+  if (opts.mcp !== undefined) {
+    mountMcpPublicRoutes(app, {
+      onProposalCreated: () => opts.eventBus?.publish('actions.changed', undefined, opts.tenantId),
+      ...(opts.auth
+        ? {
+            verifyOwnerSession: async (req: Request) => {
+              const tok = readSessionCookie(req.headers.get('cookie') ?? undefined);
+              if (!tok) return false;
+              const session = await opts.auth!.verifySession(tok);
+              return session !== null;
+            },
+          }
+        : {}),
+      ...opts.mcp,
+    });
+  }
+
   if (
     opts.records !== undefined
     || opts.setup !== undefined
@@ -63,9 +82,11 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.taxonomy !== undefined
     || opts.liveAi !== undefined
     || opts.rollingContext !== undefined
+    || opts.departmentContext !== undefined
     || opts.calendar !== undefined
     || opts.stories !== undefined
     || opts.snippets !== undefined
+    || opts.vault !== undefined
     || opts.templateParser !== undefined
     || opts.imprintAndAccounting !== undefined
     || opts.stagedAttachments !== undefined
@@ -73,6 +94,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.finance !== undefined
     || opts.inboxDrop !== undefined
     || opts.semanticSearch !== undefined
+    || opts.mcp !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -108,9 +130,11 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.taxonomy !== undefined ? { taxonomy: opts.taxonomy } : {}),
       ...(opts.liveAi !== undefined ? { liveAi: opts.liveAi } : {}),
       ...(opts.rollingContext !== undefined ? { rollingContext: opts.rollingContext } : {}),
+      ...(opts.departmentContext !== undefined ? { departmentContext: opts.departmentContext } : {}),
       ...(opts.calendar !== undefined ? { calendar: opts.calendar } : {}),
       ...(opts.stories !== undefined ? { stories: opts.stories } : {}),
       ...(opts.snippets !== undefined ? { snippets: opts.snippets } : {}),
+      ...(opts.vault !== undefined ? { vault: opts.vault } : {}),
       ...(opts.templateParser !== undefined ? { templateParser: opts.templateParser } : {}),
       ...(opts.imprintAndAccounting !== undefined
         ? { imprintAndAccounting: opts.imprintAndAccounting }
@@ -120,6 +144,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.finance !== undefined ? { finance: opts.finance } : {}),
       ...(opts.inboxDrop !== undefined ? { inboxDrop: opts.inboxDrop } : {}),
       ...(opts.semanticSearch !== undefined ? { semanticSearch: opts.semanticSearch } : {}),
+      ...(opts.mcp !== undefined ? { mcp: opts.mcp } : {}),
     }));
   }
 

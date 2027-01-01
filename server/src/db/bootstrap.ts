@@ -57,9 +57,12 @@ export const DEFAULT_BOOTSTRAP_REGISTRY: Registry = {
     { key: 'calendar_event', label: 'Calendar Event' },
     { key: 'person_context_card', label: 'Person Context Card' },
     { key: 'topic_context_card', label: 'Topic Context Card' },
+    { key: 'department_context_card', label: 'Department Context Card' },
     { key: 'story', label: 'Story' },
     { key: 'parser_template', label: 'Parser Template' },
     { key: 'snippet', label: 'Snippet' },
+    { key: 'mcp_client', label: 'MCP Client' },
+    { key: 'vault_item', label: 'Vault Item' },
   ],
   facets: [
     coreFacet('workspace_tags', 'Workspaces', 'multi_select', ['mail', 'note', 'deal'], 'many'),

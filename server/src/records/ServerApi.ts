@@ -19,6 +19,7 @@ import { uuidv7, type Json } from '../db/canonical.js';
 import {
   changeRecord,
   contentHash as storedContentHash,
+  createRecord,
   createRecordRelation as dbCreateRecordRelation,
   extractCanonicalMetadata,
   getRecordVersionAsOf as dbGetRecordVersionAsOf,
@@ -27,6 +28,7 @@ import {
   type RelationType,
 } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
+import { isHardDeniedWorkspace, isMcpProtectedRecord } from '../mcp/sanitize.js';
 import { INTERNAL_RECORD_KINDS_PG, isInternalRecordKind } from './internalKinds.js';
 
 const DAY = 24 * 3600 * 1000;
@@ -848,7 +850,9 @@ export class ServerApi implements NamBoxApi {
                     ? 'approved; ready for Zoho filing'
                     : a.action_type === 'doc.export_gdrive'
                       ? 'approved; ready for Google Drive document export'
-                      : 'approved; the mail runner carries it out' });
+                      : a.action_type === 'context.update_diff'
+                        ? 'approved; ready to apply context diff'
+                        : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -998,6 +1002,177 @@ export class ServerApi implements NamBoxApi {
       // V2-27 / W2-D7: External filing/export is carried out explicitly after approval via its
       // dedicated execution endpoint; leave outcome = null here instead of fabricating a synthetic receipt.
       return;
+    } else if (a.action_type === 'context.update_diff') {
+      // V2-38: Context diff updates are applied explicitly after approval via /api/v1/context/diffs/:proposalId/apply;
+      // leave outcome = null here until the immutable record_version is written.
+      return;
+    } else if (a.action_type === 'mcp.capture' || a.action_type === 'mcp.task') {
+      // V2-35: Approved MCP capture/task proposals materialize a canonical `note` record in the approved workspace.
+      const workspace = typeof a.params.workspace === 'string' && a.params.workspace.trim()
+        ? a.params.workspace.trim()
+        : 'Personal';
+      if (isHardDeniedWorkspace(workspace)) {
+        outcome = 'failed';
+        receipt = { provider: 'nambox', at, response: 'workspace is hard-denied for MCP' };
+        reason = 'forbidden_workspace';
+      } else {
+        const title = typeof a.params.title === 'string' && a.params.title.trim()
+          ? a.params.title.trim()
+          : a.action_type === 'mcp.task' ? 'MCP Task' : 'MCP Capture';
+        const body = a.action_type === 'mcp.capture'
+          ? (typeof a.params.text === 'string' ? a.params.text : '')
+          : (typeof a.params.notes === 'string' ? a.params.notes : '');
+        const rawTags = Array.isArray(a.params.tags)
+          ? a.params.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+          : [];
+        const baseTag = a.action_type === 'mcp.task' ? 'task' : 'capture';
+        const tags = [...new Set([baseTag, 'mcp', ...rawTags])];
+        const fields: Record<string, Json> = {
+          title,
+          workspaces: [workspace],
+          tags,
+          record_kind: a.action_type === 'mcp.task' ? 'task' : 'capture',
+          source_channel: 'mcp',
+          inbox_state: 'triage',
+          occurred_at: at,
+          ...(typeof a.params.due_at === 'string' && a.params.due_at.trim() ? { due_at: a.params.due_at.trim() } : {}),
+          ...(typeof a.params.waiting_on === 'string' && a.params.waiting_on.trim() ? { waiting_on: a.params.waiting_on.trim() } : {}),
+        };
+        const created = await createRecord(tx, this.tenantId, {
+          kind: 'note',
+          content: { fields, body, attachments: [], trashed: false },
+          actor: { id: this.tenantId, kind: 'owner' },
+          source: 'owner_edit',
+          action: a.action_type,
+          audit: {
+            detail: {
+              action_proposal_id: a.id,
+              workspace,
+            },
+          },
+        });
+        outcome = 'committed';
+        receipt = { provider: 'nambox', record_id: created.recordId, at };
+        reason = null;
+      }
+    } else if (a.action_type === 'mcp.reply_draft') {
+      // V2-35: Approved MCP reply draft saves the draft on the target mail record (or creates a draft note); never sends email.
+      const workspace = typeof a.params.workspace === 'string' && a.params.workspace.trim()
+        ? a.params.workspace.trim()
+        : 'Personal';
+      if (isHardDeniedWorkspace(workspace)) {
+        outcome = 'failed';
+        receipt = { provider: 'nambox', at, response: 'workspace is hard-denied for MCP' };
+        reason = 'forbidden_workspace';
+      } else {
+        const subject = typeof a.params.subject === 'string' ? a.params.subject.trim() : 'Reply draft';
+        const draftBody = typeof a.params.body === 'string' ? a.params.body : '';
+        const mailId = typeof a.params.mail_id === 'string' ? a.params.mail_id : a.about_record_id;
+        const [existing] = mailId && isUuid(mailId)
+          ? await tx<{
+              current_version_id: string;
+              kind: string;
+              sensitivity: string;
+              erased_at: Date | null;
+              has_fields_enc: boolean;
+              has_body_enc: boolean;
+              workspaces: string[];
+              fields: Record<string, Json>;
+              body: string;
+              attachments: Attachment[];
+              trashed: boolean;
+            }[]>`
+              SELECT
+                r.current_version_id,
+                r.kind,
+                v.sensitivity,
+                v.erased_at,
+                (v.fields_enc IS NOT NULL) AS has_fields_enc,
+                (v.body_enc IS NOT NULL) AS has_body_enc,
+                v.workspaces,
+                v.fields,
+                v.body,
+                v.attachments,
+                v.trashed
+              FROM records r
+              JOIN record_versions v ON v.id = r.current_version_id
+              WHERE r.id = ${mailId} AND r.deleted_at IS NULL
+            `
+          : [];
+        if (
+          existing
+          && mailId
+          && (
+            existing.erased_at !== null
+            || isMcpProtectedRecord({
+              id: mailId,
+              kind: existing.kind,
+              sensitivity: existing.sensitivity,
+              has_encrypted_fields: existing.has_fields_enc || existing.has_body_enc,
+              fields_enc: existing.has_fields_enc ? true : null,
+              body_enc: existing.has_body_enc ? true : null,
+              workspaces: existing.workspaces,
+              fields: existing.fields,
+              trashed: existing.trashed,
+            })
+          )
+        ) {
+          // Fail closed on TOCTOU re-classification to PHI/Vault/encrypted/erased/held/denied-workspace
+          outcome = 'failed';
+          receipt = { provider: 'nambox', at, response: 'target record is protected or erased' };
+          reason = 'target_record_protected';
+        } else if (existing && mailId) {
+          await changeRecord(tx, this.tenantId, {
+            recordId: mailId,
+            baseVersionId: existing.current_version_id,
+            content: {
+              fields: {
+                ...existing.fields,
+                draft_reply: draftBody,
+              },
+              body: existing.body,
+              attachments: existing.attachments ?? [],
+              trashed: existing.trashed,
+            },
+            actor: { id: this.tenantId, kind: 'owner' },
+            source: 'owner_edit',
+            action: 'mcp.reply_draft',
+            audit: {
+              detail: { action_proposal_id: a.id, workspace },
+            },
+          });
+          outcome = 'committed';
+          receipt = { provider: 'nambox', record_id: mailId, at };
+          reason = null;
+        } else {
+          const created = await createRecord(tx, this.tenantId, {
+            kind: 'note',
+            content: {
+              fields: {
+                title: subject,
+                workspaces: [workspace],
+                tags: ['draft', 'mcp'],
+                record_kind: 'reply_draft',
+                source_channel: 'mcp',
+                inbox_state: 'triage',
+                occurred_at: at,
+              },
+              body: draftBody,
+              attachments: [],
+              trashed: false,
+            },
+            actor: { id: this.tenantId, kind: 'owner' },
+            source: 'owner_edit',
+            action: 'mcp.reply_draft',
+            audit: {
+              detail: { action_proposal_id: a.id, workspace },
+            },
+          });
+          outcome = 'committed';
+          receipt = { provider: 'nambox', record_id: created.recordId, at };
+          reason = null;
+        }
+      }
     } else {
       const failed = a.params.fail === true;
       outcome = failed ? 'failed' : 'committed';

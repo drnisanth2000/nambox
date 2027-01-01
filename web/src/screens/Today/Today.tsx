@@ -49,6 +49,10 @@ const ACTION_LABEL: Record<ActionType, string> = {
   'agent.handoff': 'Open in Agent project',
   'zoho.file_deal': 'File deal to Zoho',
   'doc.export_gdrive': 'Export document to Google Drive',
+  'mcp.capture': 'Save MCP capture note',
+  'mcp.task': 'Save MCP task',
+  'mcp.reply_draft': 'Save MCP reply draft',
+  'context.update_diff': 'Update context overlay',
 }
 
 /** Reads every page of mail until the cursor ends, guarding against a repeated cursor. */

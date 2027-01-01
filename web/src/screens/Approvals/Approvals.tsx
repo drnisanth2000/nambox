@@ -47,6 +47,10 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'agent.handoff': 'Hand off to Agent project',
   'zoho.file_deal': 'File deal to Zoho',
   'doc.export_gdrive': 'Export document to Google Drive',
+  'mcp.capture': 'Save MCP capture note',
+  'mcp.task': 'Save MCP task',
+  'mcp.reply_draft': 'Save MCP reply draft',
+  'context.update_diff': 'Update context overlay',
   'browser.open': 'Open in browser',
   'email.send': 'Send email',
   'archive.copy': 'Copy to archive',
@@ -632,6 +636,81 @@ export function ActionParams({
       rows.push({ label: 'Folder', value: str(p.folder) })
       rows.push({ label: 'File name', value: str(p.file_name) })
       if (str(p.suggested_category)) rows.push({ label: 'Category', value: str(p.suggested_category) })
+      break
+    }
+    case 'mcp.capture': {
+      if (str(p.title)) rows.push({ label: 'Title', value: str(p.title) })
+      if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
+      if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
+      if (str(p.text)) rows.push({ label: 'Note', value: str(p.text) })
+      break
+    }
+    case 'mcp.task': {
+      if (str(p.title)) rows.push({ label: 'Task', value: str(p.title) })
+      if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
+      if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
+      if (str(p.due_at)) rows.push({ label: 'Due', value: str(p.due_at) })
+      if (str(p.waiting_on)) rows.push({ label: 'Waiting on', value: str(p.waiting_on) })
+      if (str(p.notes)) rows.push({ label: 'Notes', value: str(p.notes) })
+      break
+    }
+    case 'mcp.reply_draft': {
+      const targetId = str(p.mail_id) || action.about_record_id || ''
+      const hasLoadedTarget = Boolean(targetId && mailById.has(targetId))
+      rows.push({
+        label: 'Target mail',
+        value: hasLoadedTarget ? describeMail(targetId, mailById) : 'Target mail details not loaded',
+      })
+      if (str(p.subject)) rows.push({ label: 'Proposed reply subject', value: str(p.subject) })
+      if (str(p.workspace)) rows.push({ label: 'Workspace', value: str(p.workspace) })
+      if (str(p.mcp_client_name)) rows.push({ label: 'MCP client', value: str(p.mcp_client_name) })
+      if (str(p.body)) rows.push({ label: 'Draft reply', value: str(p.body) })
+      break
+    }
+    case 'context.update_diff': {
+      const kind = p.target_kind === 'department' ? 'Department' : 'Workspace'
+      const scope = str(p.department_key)
+        ? `${str(p.workspace_key)} / ${str(p.department_key)}`
+        : str(p.workspace_key)
+      const removed = strList(p.removed_lines)
+      const added = strList(p.added_lines)
+      rows.push({ label: 'Target', value: `${kind}: ${scope}` })
+      if (str(p.title)) rows.push({ label: 'Title', value: str(p.title) })
+      if (removed.length > 0) {
+        rows.push({
+          label: 'Removed',
+          value: (
+            <ul className={css.fileList}>
+              {removed.map((line, idx) => (
+                <li key={`rem-${idx}`}>- {line}</li>
+              ))}
+            </ul>
+          ),
+        })
+      }
+      if (added.length > 0) {
+        rows.push({
+          label: 'Added',
+          value: (
+            <ul className={css.fileList}>
+              {added.map((line, idx) => (
+                <li key={`add-${idx}`}>+ {line}</li>
+              ))}
+            </ul>
+          ),
+        })
+      }
+      if (removed.length === 0 && added.length === 0 && typeof p.before_text === 'string' && typeof p.after_text === 'string' && p.before_text !== p.after_text) {
+        rows.push({
+          label: 'Before',
+          value: <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{p.before_text}</pre>,
+        })
+        rows.push({
+          label: 'After',
+          value: <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontFamily: 'inherit' }}>{p.after_text}</pre>,
+        })
+      }
+      rows.push({ label: 'Apply', value: 'Approved context diffs apply from Settings.' })
       break
     }
     case 'browser.open': {

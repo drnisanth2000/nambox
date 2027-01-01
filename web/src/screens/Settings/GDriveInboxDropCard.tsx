@@ -209,7 +209,7 @@ export function GDriveInboxDropCard({
         setMessage(summary.text)
       }
       // Re-fetch authoritative status after sync so imported counts stay accurate across retries/dedup.
-      const followGen = ++dataGenRef.current
+      const followGen = dataGenRef.current
       try {
         const fresh = await loadStatus()
         if (
@@ -245,6 +245,7 @@ export function GDriveInboxDropCard({
     try {
       const saved = await updateSettings({ allow_gdrive_readonly: next })
       if (epoch !== authEpochRef.current || gen !== dataGenRef.current) return
+      dataGenRef.current += 1
       setStatus((prev) => ({
         ...prev,
         allow_gdrive_readonly: saved.allow_gdrive_readonly,
@@ -268,7 +269,7 @@ export function GDriveInboxDropCard({
       if (epoch !== authEpochRef.current || gen !== dataGenRef.current) return
       setError(err instanceof Error ? err.message : 'Could not save Google Drive scope setting.')
     } finally {
-      if (epoch === authEpochRef.current && gen === dataGenRef.current) {
+      if (epoch === authEpochRef.current) {
         setSavingSetting(false)
       }
     }

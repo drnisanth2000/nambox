@@ -411,4 +411,108 @@ describe('GDriveInboxDropCard', () => {
       expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
     })
   })
+
+  it('keeps checkbox enabled and checked when syncNow finishes before in-flight updateSettings and stale follow-up loadStatus resolves last', async () => {
+    let resolveSync!: (value: import('../../api/inboxDrop').InboxDropSyncResponse) => void
+    const deferredSync = new Promise<import('../../api/inboxDrop').InboxDropSyncResponse>((resolve) => {
+      resolveSync = resolve
+    })
+    let resolveUpdate!: (value: import('../../api/inboxDrop').InboxDropSettingsResponse) => void
+    const deferredUpdate = new Promise<import('../../api/inboxDrop').InboxDropSettingsResponse>((resolve) => {
+      resolveUpdate = resolve
+    })
+    let resolveFollowUp!: (value: import('../../api/inboxDrop').InboxDropStatus) => void
+    const deferredFollowUp = new Promise<import('../../api/inboxDrop').InboxDropStatus>((resolve) => {
+      resolveFollowUp = resolve
+    })
+
+    const loadStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: null,
+        last_sync_result: null,
+        synced_count: 1,
+        pdf_text_extraction_enabled: false,
+        allow_gdrive_readonly: false,
+        has_readonly_scope: false,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+      })
+      .mockReturnValueOnce(deferredFollowUp)
+
+    const syncNow = vi.fn(() => deferredSync)
+    const updateSettings = vi.fn(() => deferredUpdate)
+
+    render(
+      <GDriveInboxDropCard
+        loadStatus={loadStatus}
+        syncNow={syncNow}
+        updateSettings={updateSettings}
+      />,
+    )
+
+    const syncBtn = await screen.findByRole('button', { name: /Sync Inbox-Drop now/i })
+    const checkbox = screen.getByRole('checkbox', {
+      name: /Allow reading manually uploaded Drive files/i,
+    }) as HTMLInputElement
+
+    // 1. Start syncNow (deferred)
+    fireEvent.click(syncBtn)
+    expect(syncNow).toHaveBeenCalledTimes(1)
+
+    // 2. Toggle checkbox while syncNow is pending
+    fireEvent.click(checkbox)
+    expect(updateSettings).toHaveBeenCalledWith({ allow_gdrive_readonly: true })
+    expect(checkbox.disabled).toBe(true)
+
+    // 3. Resolve syncNow BEFORE updateSettings -> kicks off follow-up loadStatus()
+    resolveSync({
+      folder_id: 'folder-1',
+      folder_path: 'NamBox/Inbox-Drop',
+      scanned: 1,
+      imported: 0,
+      skipped_existing: 1,
+      skipped_oversized: 0,
+      failed: 0,
+      synced_at: '2026-06-15T10:30:00.000Z',
+      records: [],
+    })
+    await waitFor(() => {
+      expect(loadStatus).toHaveBeenCalledTimes(2)
+    })
+
+    // 4. Resolve updateSettings -> must apply new state AND re-enable checkbox
+    resolveUpdate({
+      allow_gdrive_readonly: true,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      reconnect_required: true,
+    })
+    await waitFor(() => {
+      expect(checkbox.disabled).toBe(false)
+      expect(checkbox.checked).toBe(true)
+      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
+    })
+
+    // 5. Stale follow-up loadStatus resolves with allow_gdrive_readonly: false -> must be discarded
+    resolveFollowUp({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: '2026-06-15T10:30:00.000Z',
+      last_sync_result: null,
+      synced_count: 1,
+      pdf_text_extraction_enabled: false,
+      allow_gdrive_readonly: false,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+    })
+    await waitFor(() => {
+      expect(checkbox.disabled).toBe(false)
+      expect(checkbox.checked).toBe(true)
+      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
+    })
+  })
 })

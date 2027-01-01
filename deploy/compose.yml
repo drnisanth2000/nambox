@@ -83,6 +83,8 @@ services:
       NAMBOX_FINANCE_PARSER_TIMEOUT_MS: ${NAMBOX_FINANCE_PARSER_TIMEOUT_MS:-}
       # Reached only when both `--profile pdf-unlock` is started AND tenant opt-in `allow_server_pdf_unlock` is true (default false).
       PDF_UNLOCK_URL: ${PDF_UNLOCK_URL:-http://pdf_unlock:5002}
+      NAMBOX_HEYGEN_AVATAR_ID: ${NAMBOX_HEYGEN_AVATAR_ID:-}
+      NAMBOX_HEYGEN_VOICE_ID: ${NAMBOX_HEYGEN_VOICE_ID:-}
       NAMBOX_STAGED_ATTACHMENTS_DIR: /data/staged_attachments
     volumes:
       - nambox_staged_attachments:/data/staged_attachments

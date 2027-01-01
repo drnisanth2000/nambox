@@ -18,7 +18,7 @@ const CITE_TAG_RE = /\[CITE:([A-Za-z0-9_-]{2,40})\]/g;
 
 // Heuristic detector for clinical/financial factual claims in narration that require a citation.
 const CLINICAL_OR_FINANCIAL_CLAIM_RE =
-  /\b(\d+(?:\.\d+)?\s*%|HIPAA|DPDP|FDA|ICMR|WHO|SEBI|RBI|clinical trial|meta-analysis|randomized|mortality|morbidity|de-identif\w+|Safe Harbor|tax exemption|compounding rate)\b/i;
+  /(?:\b\d+(?:\.\d+)?\s*%|\b(?:HIPAA|DPDP|FDA|ICMR|WHO|SEBI|RBI|clinical trial|meta-analysis|randomized|mortality|morbidity|de-identif\w+|Safe Harbor|tax exemption|compounding rate)\b)/i;
 
 function normalizeQuote(text: string): string {
   return text.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -151,7 +151,7 @@ export function verifyStoryboardCitations(input: VerifyCitationsInput): Citation
     ]);
     for (const id of allIds) {
       const src = sourceMap.get(id);
-      if (!src || src.status !== 'verified') {
+      if (!src || src.status !== 'verified' || !src.locator.trim()) {
         const alreadyRecorded = items.some(
           (i) => i.scene_number === scene.scene_number && i.citation_id === id && !i.passed,
         );
@@ -162,37 +162,36 @@ export function verifyStoryboardCitations(input: VerifyCitationsInput): Citation
             citation_id: id,
             claim_text: scene.spoken_line.slice(0, 140),
             source_title: src?.title ?? null,
-            locator: src?.locator ?? null,
+            locator: src?.locator?.trim() ? src.locator : null,
             passed: false,
             failure_reason: !src
               ? `Scene citation "${id}" not found in source store`
-              : `Scene citation "${id}" points to ${src.status} source`,
+              : src.status !== 'verified'
+                ? `Scene citation "${id}" points to ${src.status} source`
+                : `Scene citation "${id}" is missing a page/section locator`,
           });
         }
       }
     }
   }
 
-  // 3. Flag clinical/financial factual claims in spoken lines that lack any [CITE:id] marker.
+  // 3. Flag clinical/financial factual claims in spoken lines that lack any verified citation (across ALL pillars).
   const unverifiedScriptClaims: string[] = [];
+  for (const scene of input.scenes) {
+    const hasInlineCite = extractCitationIdsFromText(scene.spoken_line).length > 0;
+    const hasSceneCite = scene.citation_ids.length > 0;
+    if (!hasInlineCite && !hasSceneCite && CLINICAL_OR_FINANCIAL_CLAIM_RE.test(scene.spoken_line)) {
+      unverifiedScriptClaims.push(
+        `Scene ${scene.scene_number} (${scene.timecode}): "${scene.spoken_line.slice(0, 120)}"`,
+      );
+    }
+  }
+
+  // 4. For clinical/financial pillars, abstain/fail-closed if zero verified claims exist.
   const requiresStrictCitations =
     input.pillar === 'wellness_healthcare'
     || input.pillar === 'ai_in_healthcare'
     || input.pillar === 'finance_for_doctors';
-
-  if (requiresStrictCitations) {
-    for (const scene of input.scenes) {
-      const hasInlineCite = extractCitationIdsFromText(scene.spoken_line).length > 0;
-      const hasSceneCite = scene.citation_ids.length > 0;
-      if (!hasInlineCite && !hasSceneCite && CLINICAL_OR_FINANCIAL_CLAIM_RE.test(scene.spoken_line)) {
-        unverifiedScriptClaims.push(
-          `Scene ${scene.scene_number} (${scene.timecode}): "${scene.spoken_line.slice(0, 120)}"`,
-        );
-      }
-    }
-  }
-
-  // 4. For clinical/financial pillars, abstain/fail-closed if zero verified claims exist when claims are expected.
   const hasAnyFailure = failedCount > 0 || unverifiedScriptClaims.length > 0;
   const passed = !hasAnyFailure && (requiresStrictCitations ? verifiedCount > 0 : true);
 

@@ -197,7 +197,7 @@ export const CitationSourceSchema = z.object({
   locator: z.string().min(1).max(120),
   url_or_doi: z.string().min(1).max(400),
   passage_text: z.string().min(10).max(8000),
-  status: z.enum(['verified', 'retracted', 'repealed', 'unverified']).default('verified'),
+  status: z.enum(['verified', 'retracted', 'repealed', 'unverified']).default('unverified'),
 });
 
 export type CitationSource = z.infer<typeof CitationSourceSchema>;
@@ -264,10 +264,10 @@ export type BrandDealInfo = z.infer<typeof BrandDealInfoSchema>;
 
 export const EpisodeIdeaInputSchema = z.object({
   episode_number: z.number().int().min(1).max(9999),
-  title: z.string().min(5).max(180),
+  title: z.string().trim().min(5).max(180),
   pillar: z.enum(CREATOR_PILLARS),
   visual_theme: z.enum(VISUAL_THEMES).optional(),
-  idea_notes: z.string().min(10).max(4000),
+  idea_notes: z.string().trim().min(10).max(4000),
   target_duration_minutes: z.number().min(3).max(20).default(8),
   year: z.number().int().min(2025).max(2100).default(2027),
   sources: z.array(CitationSourceSchema).default([]),

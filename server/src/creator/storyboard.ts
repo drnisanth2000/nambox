@@ -93,9 +93,65 @@ export function generateEpisodeStoryboard(
     ? `Try just one of these three workflows this week, comment "${leadKeyword}" for the free checklist, and subscribe for the next evidence-backed breakdown.`
     : `Try just one of these three workflows this week, keep the human approval gate firmly in your hands, and subscribe for the next evidence-backed breakdown.`;
 
+  const pillarCopy: Record<
+    EpisodeIdeaInput['pillar'],
+    {
+      hookLead: string;
+      chartLine: string;
+      chartWhat: string;
+      timelineLine: string;
+      guardrailLine: string;
+      boardLine: string;
+      brollLine: string;
+      brollHow: string;
+    }
+  > = {
+    ai_in_healthcare: {
+      hookLead: `Most busy clinicians assume adopting AI means risking patient privacy — today we break down ${input.title}.`,
+      chartLine: `When you map where clinical admin time actually leaks during a workday, three repeatable bottlenecks dominate — and none require uploading private records to public tools.`,
+      chartWhat: 'Editorial Bar Chart — Clinical Admin Time Saved vs. Privacy Risk',
+      timelineLine: `Here is how the privacy-first medical workflow evolved from manual paperwork to local de-identification and human-approved drafts.`,
+      guardrailLine: `Pause here — this is the single guardrail that protects you and your patients. Never paste identifiable records into an external prompt; strip identifiers first, then review every draft yourself.`,
+      boardLine: `Put all three practical workflows on one board: first, de-identified literature synthesis; second, structured template drafting; third, verified citation checks before anything leaves your desk.`,
+      brollLine: `Picture finishing your evening rounds with clean, cited notes already organized — without staying up past midnight fighting formatting.`,
+      brollHow: `Google Flow/Veo 16:9 B-roll: warm evening desk lamp over open notebook and clean laptop screen (no readable patient text), overlaid with subtle 35mm editorial grain and lower-third takeaway.`,
+    },
+    wellness_healthcare: {
+      hookLead: `Most wellness advice online trades on hype rather than clinical evidence — today we break down ${input.title}.`,
+      chartLine: `When you separate measurable health outcomes from social-media noise, three high-leverage daily habits account for most of the real gain.`,
+      chartWhat: 'Editorial Bar Chart — Evidence Strength vs. Daily Effort',
+      timelineLine: `Here is how modern preventive guidance evolved from rigid one-size-fits-all rules to sustainable, evidence-backed routines.`,
+      guardrailLine: `Pause here — this is the clinical safety guardrail to keep in mind. Educational frameworks support better conversations with your doctor, never self-diagnosis or stopping prescribed care.`,
+      boardLine: `Put the three evidence-backed pillars on one board: baseline measurement, consistent daily habit loops, and periodic clinical review.`,
+      brollLine: `Picture a calmer morning routine grounded in clear clinical evidence rather than conflicting headlines.`,
+      brollHow: `Google Flow/Veo 16:9 B-roll: soft morning light across a clean desk, water glass, and open journal, overlaid with subtle 35mm editorial grain and lower-third takeaway.`,
+    },
+    finance_for_doctors: {
+      hookLead: `Busy doctors work long hours yet rarely have a clean system for personal wealth — today we break down ${input.title}.`,
+      chartLine: `When you audit where physician cashflow quietly leaks over a decade, three avoidable friction points dominate: unallocated idle cash, fee drag, and tax inefficiency.`,
+      chartWhat: 'Editorial Bar Chart — Long-Term Compounding vs. Fee & Tax Drag',
+      timelineLine: `Here is how a resilient doctor-finance plan progresses from early practice stability to automated long-term wealth building.`,
+      guardrailLine: `Pause here — this is the financial guardrail that protects your family. Keep emergency reserves liquid, verify every fee and tax rule, and confirm major moves with a qualified advisor.`,
+      boardLine: `Put the three practical steps on one board: automate savings on salary day, simplify asset allocation, and review compliance once a quarter.`,
+      brollLine: `Picture ending the financial year with clean records, predictable cashflow, and zero last-minute spreadsheet panic.`,
+      brollHow: `Google Flow/Veo 16:9 B-roll: warm lamp over a tidy ledger, pen, and minimalist desk setup (no sensitive account numbers), overlaid with subtle 35mm editorial grain and lower-third takeaway.`,
+    },
+    health_and_spirituality: {
+      hookLead: `Modern medicine excels at acute care, yet many people still feel chronically depleted — today we explore ${input.title}.`,
+      chartLine: `When you look at both physiological stress markers and contemplative traditions side by side, three simple daily practices consistently restore clarity.`,
+      chartWhat: 'Editorial Bar Chart — Stress Recovery & Consistency Over Time',
+      timelineLine: `Here is how timeless contemplative practices and modern behavioral neuroscience converged on breath, attention, and purposeful rest.`,
+      guardrailLine: `Pause here — this is the balanced guardrail to remember. Contemplative practice deepens resilience alongside evidence-based medical care, never as a replacement for it.`,
+      boardLine: `Put the three practices on one board: a brief stillness anchor, mindful transitions between work blocks, and intentional evening reflection.`,
+      brollLine: `Picture closing a demanding day with a quiet mind, steady breath, and renewed presence for the people who matter most.`,
+      brollHow: `Google Flow/Veo 16:9 B-roll: warm sunset light through a quiet window over a calm reading corner, overlaid with subtle 35mm editorial grain and lower-third takeaway.`,
+    },
+  };
+  const copy = pillarCopy[input.pillar];
+
   const rawScenes: Array<Omit<StoryboardScene, 'scene_number' | 'start_seconds' | 'end_seconds' | 'timecode'>> = [
     {
-      spoken_line: `Most busy professionals assume adopting new tools means risking everything they built — today we break down ${input.title}.`,
+      spoken_line: copy.hookLead,
       visual_type: 'avatar_hook',
       visual_what: 'Presenter Hook + Editorial Title Lower-Third',
       exact_on_screen_how: `HeyGen Avatar 6 centered over ${visualTheme} (${brand.palette.paper_bg}) backdrop; bold ${brand.typography.headline_font} kinetic title card slides in with coral underline (${brand.palette.accent_coral}).`,
@@ -117,10 +173,10 @@ export function generateEpisodeStoryboard(
       citation_ids: citeList(src0),
     },
     {
-      spoken_line: `When you map where time actually leaks during a workday, three repeatable bottlenecks dominate — and none of them require uploading private details to public tools.${citeTag(src0)}`,
+      spoken_line: `${copy.chartLine}${citeTag(src0)}`,
       visual_type: 'animated_chart',
-      visual_what: 'Editorial Bar Chart — Time Saved vs. Risk Exposure',
-      exact_on_screen_how: `HyperFrames animated_chart on subtle ${brand.palette.grid_line} graph grid: 3 vertical bars animate up in teal (${brand.palette.accent_teal}) comparing administrative load before/after structured workflows, with source footer.`,
+      visual_what: copy.chartWhat,
+      exact_on_screen_how: `HyperFrames animated_chart on subtle ${brand.palette.grid_line} graph grid: 3 vertical bars animate up in teal (${brand.palette.accent_teal}) comparing key metrics before/after structured practice, with source footer.`,
       asset_source: 'hyperframes_template',
       sfx: 'soft_wooden_ticks + gentle_riser',
       status: 'draft',
@@ -128,7 +184,7 @@ export function generateEpisodeStoryboard(
       citation_ids: citeList(src0),
     },
     {
-      spoken_line: `Here is how the modern privacy-first workflow evolved from manual paperwork to local de-identification and human-approved drafts.${citeTag(src1)}`,
+      spoken_line: `${copy.timelineLine}${citeTag(src1)}`,
       visual_type: 'timeline',
       visual_what: 'Horizontal Editorial Timeline Ribbon',
       exact_on_screen_how: `HyperFrames timeline template: horizontal ink ribbon (${brand.palette.ink_primary}) scrolls across 3 dated milestones with polaroid-style callout pins and coral date pills (${brand.palette.accent_coral}).`,
@@ -139,7 +195,7 @@ export function generateEpisodeStoryboard(
       citation_ids: citeList(src1),
     },
     {
-      spoken_line: `Pause here — this is the single guardrail that protects you. Never paste identifiable records into an external prompt; strip identifiers first, then review every draft yourself.${citeTag(src1)}`,
+      spoken_line: `${copy.guardrailLine}${citeTag(src1)}`,
       visual_type: 'avatar_hook',
       visual_what: 'Presenter Core Insight + Split Callout Card',
       exact_on_screen_how: `HeyGen Avatar 6 framed left-third; right-side paper card lists the 3-step guardrail checklist with crisp checkmarks appearing in sync with narration.`,
@@ -150,7 +206,7 @@ export function generateEpisodeStoryboard(
       citation_ids: citeList(src1),
     },
     {
-      spoken_line: `Put all three practical workflows on one board: first, de-identified literature synthesis; second, structured template drafting; third, verified citation checks before anything goes out.${citeTag(src2)}`,
+      spoken_line: `${copy.boardLine}${citeTag(src2)}`,
       visual_type: 'cutout_board',
       visual_what: 'Vox Cutout Pinboard + Red/Amber Directional Arrows',
       exact_on_screen_how: `HyperFrames cutout_board template (optional 10fps stop-motion collage jitter): 3 paper cutout cards pinned onto warm grain board, connected by hand-drawn animated SVG arrows showing the exact step-by-step flow.`,
@@ -161,10 +217,10 @@ export function generateEpisodeStoryboard(
       citation_ids: citeList(src2),
     },
     {
-      spoken_line: `Picture finishing your evening rounds with clean, cited notes already organized — without staying up past midnight fighting formatting.${citeTag(src2)}`,
+      spoken_line: `${copy.brollLine}${citeTag(src2)}`,
       visual_type: 'broll_veo',
-      visual_what: 'Cinematic AI B-Roll — Calm Desk & Paper Notebook',
-      exact_on_screen_how: `Google Flow/Veo 16:9 B-roll: warm evening desk lamp over open notebook and clean laptop screen (no readable patient text), overlaid with subtle 35mm editorial grain and lower-third takeaway.`,
+      visual_what: 'Cinematic AI B-Roll — Editorial Atmosphere',
+      exact_on_screen_how: copy.brollHow,
       asset_source: 'google_veo_flow',
       sfx: 'warm_lyria_acoustic_swell',
       status: 'draft',
@@ -228,7 +284,8 @@ export function generateEpisodeStoryboard(
   const claims: ClaimCitation[] = input.claims
     ? input.claims
     : input.sources.map((src, idx) => {
-        const sceneNum = Math.min(scenes.length, idx === 0 ? 2 : idx === 1 ? 4 : 6);
+        const citingScene = scenes.find((s) => s.citation_ids.includes(src.id));
+        const sceneNum = citingScene?.scene_number ?? Math.min(scenes.length, idx === 0 ? 2 : idx === 1 ? 4 : 6);
         const excerpt = src.passage_text.trim().slice(0, Math.min(src.passage_text.trim().length, 160));
         return {
           claim_text: `Evidence backing ${src.title}`,

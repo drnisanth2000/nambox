@@ -88,7 +88,7 @@ export function mountCreatorPackRoutes(api: Hono, deps: CreatorPackRouteDeps = {
     if (!deps.service) {
       return c.json({ code: 'not_built', message: 'Creator Pack is not configured on this server' }, 501);
     }
-    const episodeId = c.req.param('episodeId')?.trim() ?? '';
+    const episodeId = (c.req.param('episodeId')?.trim() ?? '').toLowerCase();
     if (!UUID_RE.test(episodeId)) {
       return c.json({ code: 'invalid_params', message: 'episodeId must be a valid UUID' }, 422);
     }
@@ -104,7 +104,7 @@ export function mountCreatorPackRoutes(api: Hono, deps: CreatorPackRouteDeps = {
     if (!deps.service) {
       return c.json({ code: 'not_built', message: 'Creator Pack is not configured on this server' }, 501);
     }
-    const episodeId = c.req.param('episodeId')?.trim() ?? '';
+    const episodeId = (c.req.param('episodeId')?.trim() ?? '').toLowerCase();
     if (!UUID_RE.test(episodeId)) {
       return c.json({ code: 'invalid_params', message: 'episodeId must be a valid UUID' }, 422);
     }

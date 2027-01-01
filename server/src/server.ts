@@ -100,7 +100,7 @@ import {
   McpOAuthService,
   SecretStoreMcpOAuthStore,
 } from './mcp/index.js';
-import { createDbCreatorPackStore, CreatorPackService } from './creator/index.js';
+import { buildDefaultAvatarConfig, createDbCreatorPackStore, CreatorPackService } from './creator/index.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -668,9 +668,19 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           source: createPgSemanticSearchSource(sql, tenantId),
         }),
       };
+      const heygenAvatarId = env.NAMBOX_HEYGEN_AVATAR_ID?.trim() || '';
+      const heygenVoiceId = env.NAMBOX_HEYGEN_VOICE_ID?.trim() || '';
+      const creatorAvatarConfig = heygenAvatarId && heygenVoiceId
+        ? {
+            ...buildDefaultAvatarConfig(),
+            avatar_id: heygenAvatarId,
+            voice_id: heygenVoiceId,
+          }
+        : null;
       appOpts.creator = {
         service: new CreatorPackService({
           store: createDbCreatorPackStore(sql, tenantId, appOpts.records as ServerApi),
+          avatarConfig: creatorAvatarConfig,
           requireConfiguredAvatar: true,
           onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, tenantId),
         }),

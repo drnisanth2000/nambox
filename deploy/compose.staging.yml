@@ -49,6 +49,8 @@ services:
       NAMBOX_EXPECTED_ORIGIN: ${STAGING_NAMBOX_EXPECTED_ORIGIN:-https://staging.nambox.example.test}
       NAMBOX_BOOTSTRAP_TOKEN: ${STAGING_NAMBOX_BOOTSTRAP_TOKEN:-}
       PRESIDIO_URL: http://presidio_staging:3000
+      NAMBOX_HEYGEN_AVATAR_ID: ${NAMBOX_HEYGEN_AVATAR_ID:-}
+      NAMBOX_HEYGEN_VOICE_ID: ${NAMBOX_HEYGEN_VOICE_ID:-}
       NAMBOX_STAGED_ATTACHMENTS_DIR: /data/staged_attachments
     volumes:
       - nambox_staged_attachments:/data/staged_attachments

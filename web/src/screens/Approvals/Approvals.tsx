@@ -670,15 +670,19 @@ export function ActionParams({
         rows.push({ label: 'Course / Book', value: str(p.course_or_book_module) })
       }
       rows.push({ label: 'Folder', value: str(p.folder_path) })
-      rows.push({ label: 'Pacing', value: `${str(p.scene_count)} scenes · ${durationMin} · Avatar 6 ${avatarPct}` })
+      const sceneCount = typeof p.scene_count === 'number' ? String(p.scene_count) : '—'
+      const estCredits = typeof p.estimated_heygen_credits === 'number' ? String(p.estimated_heygen_credits) : '—'
+      const maxCredits = typeof p.max_credits_per_episode === 'number' ? String(p.max_credits_per_episode) : '—'
+      const verifiedCites = typeof p.verified_citations === 'number' ? String(p.verified_citations) : '0'
+      rows.push({ label: 'Pacing', value: `${sceneCount} scenes · ${durationMin} · Avatar 6 ${avatarPct}` })
       rows.push({
         label: 'HeyGen credits',
-        value: `${str(p.estimated_heygen_credits)} / ${str(p.max_credits_per_episode)} episode cap`,
+        value: `${estCredits} / ${maxCredits} episode cap`,
       })
       rows.push({
         label: 'Citation check',
         value: p.citation_check_passed === true
-          ? `PASSED (${str(p.verified_citations)} verified citations)`
+          ? `PASSED (${verifiedCites} verified citations)`
           : 'BLOCKED — unverified claims',
       })
       rows.push({

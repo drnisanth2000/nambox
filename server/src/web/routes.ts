@@ -44,6 +44,11 @@ import { mountRouterV2Routes, type RouterV2RouteDeps } from '../router/routes.js
 import { mountViewsRoutes, type ViewsRouteDeps } from '../views/routes.js';
 import { mountZohoRoutes, type ZohoRouteDeps } from '../zoho/routes.js';
 import { mountLiveAiRoutes, type LiveAiRouteDeps } from '../ai/live/routes.js';
+import {
+  DEFAULT_AI_PROMPTS,
+  LOCKED_TRIAGE_GUARDRAILS,
+  MAX_AI_PROMPT_LENGTH,
+} from '../ai/live/prompts.js';
 import { isPhiOrProtectedRecord, PhiLocalOnlyError } from '../ai/live/liveIntelligence.js';
 import { mountCalendarRoutes, type CalendarRouteDeps } from '../calendar/routes.js';
 import {
@@ -264,6 +269,9 @@ export interface ApiRouterDeps {
     | 'saveGDriveReadonlySettings'
     | 'saveSealedPdfPassword'
     | 'removeSealedPdfPassword'
+    | 'getAiPromptsConfig'
+    | 'setAiPromptsConfig'
+    | 'resetAiPromptsConfig'
   >>;
   /** Optional canonical Postgres-backed tenant TaxonomyService (R3-04, D1, D2). */
   taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig' | 'saveTaxonomyConfig' | 'addTaxonomyItem'>
@@ -1489,6 +1497,46 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     if (!deps.settingsConfig) return notBuiltResponse(c);
     const body = await readJsonObject(c);
     return c.json(await deps.settingsConfig.testAiProviderConnection(body));
+  });
+
+  api.get('/settings/ai-prompts', async (c) => {
+    if (!deps.settingsConfig?.getAiPromptsConfig) return notBuiltResponse(c);
+    const tid = deps.tenantId ?? 'default-tenant';
+    const prompts = await deps.settingsConfig.getAiPromptsConfig(tid);
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      prompts,
+      defaults: DEFAULT_AI_PROMPTS,
+      locked_guardrails: LOCKED_TRIAGE_GUARDRAILS,
+      max_length: MAX_AI_PROMPT_LENGTH,
+    });
+  });
+
+  api.put('/settings/ai-prompts', async (c) => {
+    if (!deps.settingsConfig?.setAiPromptsConfig) return notBuiltResponse(c);
+    const body = await readJsonObject(c);
+    const tid = deps.tenantId ?? 'default-tenant';
+    const prompts = await deps.settingsConfig.setAiPromptsConfig(tid, body, { id: tid, kind: 'owner' });
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      prompts,
+      defaults: DEFAULT_AI_PROMPTS,
+      locked_guardrails: LOCKED_TRIAGE_GUARDRAILS,
+      max_length: MAX_AI_PROMPT_LENGTH,
+    });
+  });
+
+  api.post('/settings/ai-prompts/reset', async (c) => {
+    if (!deps.settingsConfig?.resetAiPromptsConfig) return notBuiltResponse(c);
+    const tid = deps.tenantId ?? 'default-tenant';
+    const prompts = await deps.settingsConfig.resetAiPromptsConfig(tid, { id: tid, kind: 'owner' });
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      prompts,
+      defaults: DEFAULT_AI_PROMPTS,
+      locked_guardrails: LOCKED_TRIAGE_GUARDRAILS,
+      max_length: MAX_AI_PROMPT_LENGTH,
+    });
   });
 
   api.get('/settings/taxonomy', async (c) => {

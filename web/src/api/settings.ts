@@ -46,7 +46,7 @@ function notifyUnauthorizedIf401(status: number): void {
 }
 
 async function requestSettingsJson<T>(
-  method: 'GET' | 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE',
   path: string,
   body?: unknown,
   opts?: { silent401?: boolean },
@@ -56,7 +56,7 @@ async function requestSettingsJson<T>(
     {
       method,
       headers: method === 'GET' ? {} : { 'Content-Type': 'application/json' },
-      ...(method === 'POST' ? { body: JSON.stringify(body ?? {}) } : {}),
+      ...(method === 'POST' || method === 'PUT' ? { body: JSON.stringify(body ?? {}) } : {}),
     },
     { readOnly: method === 'GET' },
   )
@@ -255,3 +255,29 @@ export async function addTaxonomyItem(
   }
   return res.taxonomy
 }
+
+export interface AiPromptsConfig {
+  system_prompt: string
+  email_prompt: string
+  quick_capture_prompt: string
+}
+
+export interface AiPromptsResponse {
+  prompts: AiPromptsConfig
+  defaults: AiPromptsConfig
+  locked_guardrails: string
+  max_length: number
+}
+
+export async function fetchAiPrompts(): Promise<AiPromptsResponse> {
+  return requestSettingsJson<AiPromptsResponse>('GET', '/api/v1/settings/ai-prompts')
+}
+
+export async function saveAiPrompts(input: Partial<AiPromptsConfig>): Promise<AiPromptsResponse> {
+  return requestSettingsJson<AiPromptsResponse>('PUT', '/api/v1/settings/ai-prompts', input)
+}
+
+export async function resetAiPrompts(): Promise<AiPromptsResponse> {
+  return requestSettingsJson<AiPromptsResponse>('POST', '/api/v1/settings/ai-prompts/reset', {})
+}
+

@@ -5,6 +5,11 @@ import { lookup as dnsLookupAll } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { ApiError } from '../../../web/src/api/errors.js';
 import { checkLeak } from '../ai/leak/leak.js';
+import {
+  DEFAULT_AI_PROMPTS,
+  MAX_AI_PROMPT_LENGTH,
+  type AiPromptsConfig,
+} from '../ai/live/prompts.js';
 import type { Actor } from '../db/records.js';
 import type { VerifiedSendAsIdentity } from '../extractors/composeEmail.js';
 
@@ -17,6 +22,7 @@ export const TAXONOMY_CONFIG_SECRET_KEY = 'taxonomy_config';
 export const PDF_UNLOCK_SETTINGS_SECRET_KEY = 'pdf_unlock_settings';
 export const PDF_UNLOCK_PASSWORD_KEY_PREFIX = 'pdf_unlock_pw_';
 export const GDRIVE_READONLY_SETTINGS_SECRET_KEY = 'gdrive_readonly_optin_settings';
+export const AI_PROMPTS_SETTINGS_SECRET_KEY = 'ai_prompts_settings';
 
 export interface PdfUnlockSettingsPublic {
   /** W2-D4 opt-in flag (default `false` — Mac-only qpdf remains default). */
@@ -1257,6 +1263,116 @@ export class SettingsConfigService {
     const secretName = this.sealedPdfPasswordKeyName(keyId);
     return this.secrets.get(this.tenantId, secretName);
   }
+
+  /** Returns tenant-scoped editable AI prompts, falling back cleanly to DEFAULT_AI_PROMPTS. */
+  async getAiPromptsConfig(tenantId: string = this.tenantId): Promise<AiPromptsConfig> {
+    const raw = await this.secrets.get(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY);
+    if (!raw) return { ...DEFAULT_AI_PROMPTS };
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const pick = (key: keyof AiPromptsConfig): string => {
+        const val = typeof parsed[key] === 'string' ? parsed[key].replace(/\r\n/g, '\n').trim() : '';
+        return val || DEFAULT_AI_PROMPTS[key];
+      };
+      return {
+        system_prompt: pick('system_prompt'),
+        email_prompt: pick('email_prompt'),
+        quick_capture_prompt: pick('quick_capture_prompt'),
+      };
+    } catch {
+      return { ...DEFAULT_AI_PROMPTS };
+    }
+  }
+
+  /** Validates and persists tenant-scoped editable AI prompts via SecretStore (zero DB migrations). */
+  async setAiPromptsConfig(
+    tenantId: string,
+    input: Partial<AiPromptsConfig> | unknown,
+    actor: Actor = { id: tenantId, kind: 'owner' },
+  ): Promise<AiPromptsConfig> {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new ApiError(422, 'invalid_params', 'AI prompts settings must be a JSON object');
+    }
+    const obj = input as Record<string, unknown>;
+    const current = await this.getAiPromptsConfig(tenantId);
+
+    const next: AiPromptsConfig = {
+      system_prompt: validateSingleAiPromptField('system_prompt', obj.system_prompt, current.system_prompt),
+      email_prompt: validateSingleAiPromptField('email_prompt', obj.email_prompt, current.email_prompt),
+      quick_capture_prompt: validateSingleAiPromptField(
+        'quick_capture_prompt',
+        obj.quick_capture_prompt,
+        current.quick_capture_prompt,
+      ),
+    };
+
+    const leak = checkLeak(next, { names: [], addresses: [], strict: true });
+    if (!leak.ok) {
+      throw new ApiError(
+        422,
+        'ai_prompt_pii_blocked',
+        'AI prompts cannot contain personal identifiers, email addresses, phone numbers, or sensitive details.',
+      );
+    }
+
+    const combined = `${next.system_prompt}\n${next.email_prompt}\n${next.quick_capture_prompt}`;
+    if (AI_PROMPT_CLINICAL_MARKER_RE.test(combined)) {
+      throw new ApiError(
+        422,
+        'ai_prompt_pii_blocked',
+        'AI prompts cannot contain clinical or patient identifiers.',
+      );
+    }
+
+    await this.secrets.put(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY, JSON.stringify(next), actor);
+    return next;
+  }
+
+  /** Resets tenant-scoped AI prompts back to DEFAULT_AI_PROMPTS by removing the stored override. */
+  async resetAiPromptsConfig(
+    tenantId: string = this.tenantId,
+    actor: Actor = { id: tenantId, kind: 'owner' },
+  ): Promise<AiPromptsConfig> {
+    await this.secrets.remove(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY, actor);
+    return { ...DEFAULT_AI_PROMPTS };
+  }
+}
+
+const AI_PROMPT_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const AI_PROMPT_DELIMITER_SPOOF_RE =
+  /<\/?\s*(?:EMAIL_DATA|HISTORICAL_CONTEXT_DATA|OWNER_GUIDANCE|OPEN_STORIES_HINT)\s*>/i;
+const AI_PROMPT_CLINICAL_MARKER_RE = /\b(?:abha|uhid|mrn|patient[\s._-]*id|dr\.?\s+\p{L}|mbbs)\b/iu;
+
+function validateSingleAiPromptField(
+  field: keyof AiPromptsConfig,
+  rawVal: unknown,
+  existingVal: string,
+): string {
+  if (rawVal === undefined) {
+    return existingVal;
+  }
+  if (typeof rawVal !== 'string') {
+    throw new ApiError(422, 'invalid_params', `${field} must be a string`);
+  }
+  if (AI_PROMPT_CONTROL_RE.test(rawVal)) {
+    throw new ApiError(422, 'invalid_params', `${field} contains unsupported control characters`);
+  }
+  const normalized = rawVal.replace(/\r\n/g, '\n').trim();
+  if (normalized.length > MAX_AI_PROMPT_LENGTH) {
+    throw new ApiError(
+      422,
+      'invalid_params',
+      `${field} must be ${MAX_AI_PROMPT_LENGTH} characters or fewer`,
+    );
+  }
+  if (AI_PROMPT_DELIMITER_SPOOF_RE.test(normalized)) {
+    throw new ApiError(
+      422,
+      'invalid_prompt_delimiters',
+      `${field} cannot contain internal prompt delimiter tags`,
+    );
+  }
+  return normalized || DEFAULT_AI_PROMPTS[field];
 }
 
 export class PdfUnlockDisabledError extends Error {

@@ -13,6 +13,7 @@ import {
 import { useApiData } from '../../app/useApiData'
 import { ACCENTS } from '../../theme/accents'
 import { ScreenHeader } from '../../ui/ScreenHeader'
+import { AiPromptsCard } from './AiPromptsCard'
 import { AiProviderCard } from './AiProviderCard'
 import { DepartmentContextSection } from './DepartmentContextSection'
 import { FilingStatusCard } from './FilingStatusCard'
@@ -291,6 +292,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
           <SendAsCard workspaceNames={workspaceNames} />
 
           <AiProviderCard />
+
+          <AiPromptsCard />
 
           <section className={css.card} aria-labelledby="settings-budgets">
             <h2 id="settings-budgets" className={css.cardTitle}>

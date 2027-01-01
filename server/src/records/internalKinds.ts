@@ -13,6 +13,7 @@ export const INTERNAL_RECORD_KINDS_LIST = [
   'department_context_card',
   'ml_model_weights',
   'parser_template',
+  'mcp_client',
   'vault_item',
 ] as const;
 

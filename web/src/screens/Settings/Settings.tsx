@@ -16,6 +16,7 @@ import { ScreenHeader } from '../../ui/ScreenHeader'
 import { AiProviderCard } from './AiProviderCard'
 import { DepartmentContextSection } from './DepartmentContextSection'
 import { FilingStatusCard } from './FilingStatusCard'
+import { McpAccessCard } from './McpAccessCard'
 import { PillColorsCard } from './PillColorsCard'
 import { RollingContextCard } from './RollingContextCard'
 import { SendAsCard } from './SendAsCard'
@@ -535,6 +536,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
           <DepartmentContextSection />
 
           <ShortcutCard />
+
+          <McpAccessCard workspaceNames={workspaceNames} />
 
           <section className={css.card} aria-labelledby="settings-theme">
             <h2 id="settings-theme" className={css.cardTitle}>

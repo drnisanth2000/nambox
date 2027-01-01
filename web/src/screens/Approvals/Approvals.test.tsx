@@ -145,6 +145,28 @@ describe('Approvals', () => {
         invoice_number: 'INV-4471',
         phone_context_note: 'Confirmed via phone call',
       }),
+      makeAction('a-mcp-cap', 'mcp.capture', {
+        title: 'Synthetic MCP note',
+        text: 'Captured via MCP client',
+        workspace: 'Personal',
+        mcp_client_id: '01950000-0000-7000-8000-000000000501',
+        mcp_client_name: 'Claude Desktop',
+      }),
+      makeAction('a-mcp-task', 'mcp.task', {
+        title: 'Synthetic MCP task',
+        notes: 'Follow up next week',
+        workspace: 'Personal',
+        mcp_client_id: '01950000-0000-7000-8000-000000000501',
+        mcp_client_name: 'Claude Desktop',
+      }),
+      makeAction('a-mcp-draft', 'mcp.reply_draft', {
+        mail_id: '01950000-0000-7000-8000-000000000502',
+        subject: 'Re: Synthetic thread',
+        body: 'Thanks for the update.',
+        workspace: 'Personal',
+        mcp_client_id: '01950000-0000-7000-8000-000000000501',
+        mcp_client_name: 'Claude Desktop',
+      }),
       makeAction('a-ctx-diff', 'context.update_diff', {
         target_kind: 'department',
         workspace_key: 'company',

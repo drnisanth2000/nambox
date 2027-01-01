@@ -48,6 +48,9 @@ const ACTION_LABEL: Record<ActionType, string> = {
   'file.cleanup': 'Clean up filed PDFs',
   'agent.handoff': 'Open in Agent project',
   'zoho.file_deal': 'File deal to Zoho',
+  'mcp.capture': 'Save MCP capture note',
+  'mcp.task': 'Save MCP task',
+  'mcp.reply_draft': 'Save MCP reply draft',
   'context.update_diff': 'Update context overlay',
 }
 

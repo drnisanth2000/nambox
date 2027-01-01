@@ -15,6 +15,7 @@ import {
   SerializedPresidioClient,
   suggestForImportedMail,
 } from './ai/suggestions.js';
+import { CustomCodebookStore } from './ai/live/liveIntelligence.js';
 import { createApp, type AppOptions } from './app.js';
 import { AuthService } from './auth/index.js';
 import { ensureRegistryFacets } from './db/bootstrap.js';
@@ -84,6 +85,11 @@ import {
 import { CommittedAuditFeed, EventBus } from './web/events.js';
 import { listen } from './web/listen.js';
 import { createDbZohoDealStore, zohoParserConfigFromEnv } from './zoho/index.js';
+import {
+  createPgMcpDataBackend,
+  McpOAuthService,
+  SecretStoreMcpOAuthStore,
+} from './mcp/index.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -531,7 +537,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         service: new ViewsService({ sql, tenantId, clock: systemClock }),
       };
       const captureLimiter = new SlidingWindowRateLimiter();
-      clearCaptureLimiterOnShutdown = () => captureLimiter.clear();
+      const mcpLimiter = new SlidingWindowRateLimiter();
+      const mcpOAuth = new McpOAuthService({
+        store: new SecretStoreMcpOAuthStore(secrets, tenantId, sql),
+        baseUrl: expectedOrigin,
+        sql,
+        tenantId,
+      });
+      clearCaptureLimiterOnShutdown = () => {
+        captureLimiter.clear();
+        mcpLimiter.clear();
+        mcpOAuth.clearCache();
+      };
       appOpts.capture = {
         tokens: new CaptureTokenService({
           store: new SecretStoreCaptureTokenStore(secrets, tenantId, sql),
@@ -539,6 +556,14 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         }),
         persistence: createDbCapturePersistence(sql, tenantId),
         rateLimiter: captureLimiter,
+      };
+      const mcpCodebookStore = new CustomCodebookStore(secrets, tenantId);
+      appOpts.mcp = {
+        oauth: mcpOAuth,
+        backend: createPgMcpDataBackend(sql, tenantId, {
+          loadCustomTerms: () => mcpCodebookStore.list(),
+        }),
+        rateLimiter: mcpLimiter,
       };
       appOpts.zoho = {
         store: createDbZohoDealStore(sql, tenantId),

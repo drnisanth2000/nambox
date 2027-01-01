@@ -95,6 +95,7 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.inboxDrop !== undefined
     || opts.semanticSearch !== undefined
     || opts.mcp !== undefined
+    || opts.creator !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
       ...(opts.records !== undefined ? { records: opts.records } : {}),
@@ -145,6 +146,7 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.inboxDrop !== undefined ? { inboxDrop: opts.inboxDrop } : {}),
       ...(opts.semanticSearch !== undefined ? { semanticSearch: opts.semanticSearch } : {}),
       ...(opts.mcp !== undefined ? { mcp: opts.mcp } : {}),
+      ...(opts.creator !== undefined ? { creator: opts.creator } : {}),
     }));
   }
 

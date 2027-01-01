@@ -257,6 +257,34 @@ const SHAPES: Record<FirstReleaseActionType | McpActionType, Shape> = {
       source_record_ids: list(uuid),
     },
   },
+  'creator.approve_production': {
+    required: {
+      episode_id: uuid,
+      episode_code: (v) => typeof v === 'string' && /^EP\d{3,}$/.test(v),
+      title: headerText,
+      pillar: oneOf('wellness_healthcare', 'ai_in_healthcare', 'finance_for_doctors', 'health_and_spirituality'),
+      visual_theme: oneOf('vox_paper', 'magnates_dark'),
+      folder_path: text,
+      scene_count: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 100,
+      total_duration_seconds: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 30 && v <= 7200,
+      avatar_screen_ratio: (v) => typeof v === 'number' && v >= 0 && v <= 1,
+      estimated_heygen_credits: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+      max_credits_per_episode: (v) => typeof v === 'number' && Number.isFinite(v) && v > 0,
+      citation_check_passed: bool,
+      verified_citations: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0,
+      is_brand_deal: bool,
+      disclosure_attached: bool,
+      contains_synthetic_media: bool,
+      sgi_disclosure_attached: bool,
+      affiliate_count: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 10,
+      storyboard_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
+      docx_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
+      target_platforms: list(oneOf('youtube_16x9', 'youtube_shorts', 'linkedin', 'facebook', 'x', 'instagram_reels'), 1),
+    },
+    optional: {
+      course_or_book_module: headerText,
+    },
+  },
 };
 
 /**
@@ -351,6 +379,26 @@ export function checkActionParams(type: ActionType, params: Params): Params {
       normalized.source_record_ids = [...new Set((params.source_record_ids as string[]).map((id) => id.toLowerCase()))].sort();
     }
     return normalized;
+  }
+  if (type === 'creator.approve_production') {
+    if (params.citation_check_passed !== true) {
+      throw invalid('Creator episode cannot be approved for production until citation checks pass (Decisions 45–47)');
+    }
+    if ((params.estimated_heygen_credits as number) > (params.max_credits_per_episode as number)) {
+      throw invalid('Estimated HeyGen credits exceed the episode spending cap (Decision 138)');
+    }
+    if (params.is_brand_deal === true && params.disclosure_attached !== true) {
+      throw invalid('Brand deal episodes require ASCI (India) / FTC (US) paid-partnership disclosure before approval (Decision 34)');
+    }
+    if (params.contains_synthetic_media === true && params.sgi_disclosure_attached !== true) {
+      throw invalid('Synthetic media episodes require ASCI SGI / MeitY AI-labelling disclosure before approval');
+    }
+    return {
+      ...params,
+      episode_id: (params.episode_id as string).toLowerCase(),
+      storyboard_sha256: (params.storyboard_sha256 as string).toLowerCase(),
+      docx_sha256: (params.docx_sha256 as string).toLowerCase(),
+    };
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {
     return { ...params, mail_ids: [...(params.mail_ids as string[])].sort() };

@@ -377,6 +377,7 @@ export class SettingsConfigService {
   private readonly fetchImpl: typeof fetch;
   private readonly dnsLookup: DnsLookupFn;
   private providerStateQueue: Promise<unknown> = Promise.resolve();
+  private promptsStateQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: SettingsConfigServiceOptions) {
     this.secrets = opts.secrets;
@@ -391,6 +392,13 @@ export class SettingsConfigService {
   private serializeProviderState<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.providerStateQueue.then(fn, fn);
     this.providerStateQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /** Serializes concurrent mutations to AI_PROMPTS_SETTINGS_SECRET_KEY so partial updates never clobber each other. */
+  private serializePromptsState<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.promptsStateQueue.then(fn, fn);
+    this.promptsStateQueue = run.then(() => undefined, () => undefined);
     return run;
   }
 
@@ -1294,38 +1302,40 @@ export class SettingsConfigService {
       throw new ApiError(422, 'invalid_params', 'AI prompts settings must be a JSON object');
     }
     const obj = input as Record<string, unknown>;
-    const current = await this.getAiPromptsConfig(tenantId);
+    return this.serializePromptsState(async () => {
+      const current = await this.getAiPromptsConfig(tenantId);
 
-    const next: AiPromptsConfig = {
-      system_prompt: validateSingleAiPromptField('system_prompt', obj.system_prompt, current.system_prompt),
-      email_prompt: validateSingleAiPromptField('email_prompt', obj.email_prompt, current.email_prompt),
-      quick_capture_prompt: validateSingleAiPromptField(
-        'quick_capture_prompt',
-        obj.quick_capture_prompt,
-        current.quick_capture_prompt,
-      ),
-    };
+      const next: AiPromptsConfig = {
+        system_prompt: validateSingleAiPromptField('system_prompt', obj.system_prompt, current.system_prompt),
+        email_prompt: validateSingleAiPromptField('email_prompt', obj.email_prompt, current.email_prompt),
+        quick_capture_prompt: validateSingleAiPromptField(
+          'quick_capture_prompt',
+          obj.quick_capture_prompt,
+          current.quick_capture_prompt,
+        ),
+      };
 
-    const leak = checkLeak(next, { names: [], addresses: [], strict: true });
-    if (!leak.ok) {
-      throw new ApiError(
-        422,
-        'ai_prompt_pii_blocked',
-        'AI prompts cannot contain personal identifiers, email addresses, phone numbers, or sensitive details.',
-      );
-    }
+      const leak = checkLeak(next, { names: [], addresses: [], strict: true });
+      if (!leak.ok) {
+        throw new ApiError(
+          422,
+          'ai_prompt_pii_blocked',
+          'AI prompts cannot contain personal identifiers, email addresses, phone numbers, or sensitive details.',
+        );
+      }
 
-    const combined = `${next.system_prompt}\n${next.email_prompt}\n${next.quick_capture_prompt}`;
-    if (AI_PROMPT_CLINICAL_MARKER_RE.test(combined)) {
-      throw new ApiError(
-        422,
-        'ai_prompt_pii_blocked',
-        'AI prompts cannot contain clinical or patient identifiers.',
-      );
-    }
+      const combined = `${next.system_prompt}\n${next.email_prompt}\n${next.quick_capture_prompt}`;
+      if (AI_PROMPT_CLINICAL_MARKER_RE.test(combined)) {
+        throw new ApiError(
+          422,
+          'ai_prompt_pii_blocked',
+          'AI prompts cannot contain clinical or patient identifiers.',
+        );
+      }
 
-    await this.secrets.put(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY, JSON.stringify(next), actor);
-    return next;
+      await this.secrets.put(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY, JSON.stringify(next), actor);
+      return next;
+    });
   }
 
   /** Resets tenant-scoped AI prompts back to DEFAULT_AI_PROMPTS by removing the stored override. */
@@ -1333,14 +1343,16 @@ export class SettingsConfigService {
     tenantId: string = this.tenantId,
     actor: Actor = { id: tenantId, kind: 'owner' },
   ): Promise<AiPromptsConfig> {
-    await this.secrets.remove(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY, actor);
-    return { ...DEFAULT_AI_PROMPTS };
+    return this.serializePromptsState(async () => {
+      await this.secrets.remove(tenantId, AI_PROMPTS_SETTINGS_SECRET_KEY, actor);
+      return { ...DEFAULT_AI_PROMPTS };
+    });
   }
 }
 
-const AI_PROMPT_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const AI_PROMPT_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]|\p{Cf}/u;
 const AI_PROMPT_DELIMITER_SPOOF_RE =
-  /<\/?\s*(?:EMAIL_DATA|HISTORICAL_CONTEXT_DATA|OWNER_GUIDANCE|OPEN_STORIES_HINT)\s*>/i;
+  /<\s*\/?\s*(?:EMAIL_DATA|HISTORICAL_CONTEXT_DATA|OWNER_GUIDANCE|OPEN_STORIES_HINT)(?:[\s/>]|$)/i;
 const AI_PROMPT_CLINICAL_MARKER_RE = /\b(?:abha|uhid|mrn|patient[\s._-]*id|dr\.?\s+\p{L}|mbbs)\b/iu;
 
 function validateSingleAiPromptField(
@@ -1354,22 +1366,23 @@ function validateSingleAiPromptField(
   if (typeof rawVal !== 'string') {
     throw new ApiError(422, 'invalid_params', `${field} must be a string`);
   }
+  const normalized = rawVal.replace(/\r\n/g, '\n').trim();
+  const spoofCheck = normalized.normalize('NFKC').replace(/\p{Cf}/gu, '');
+  if (AI_PROMPT_DELIMITER_SPOOF_RE.test(spoofCheck)) {
+    throw new ApiError(
+      422,
+      'invalid_prompt_delimiters',
+      `${field} cannot contain internal prompt delimiter tags`,
+    );
+  }
   if (AI_PROMPT_CONTROL_RE.test(rawVal)) {
     throw new ApiError(422, 'invalid_params', `${field} contains unsupported control characters`);
   }
-  const normalized = rawVal.replace(/\r\n/g, '\n').trim();
   if (normalized.length > MAX_AI_PROMPT_LENGTH) {
     throw new ApiError(
       422,
       'invalid_params',
       `${field} must be ${MAX_AI_PROMPT_LENGTH} characters or fewer`,
-    );
-  }
-  if (AI_PROMPT_DELIMITER_SPOOF_RE.test(normalized)) {
-    throw new ApiError(
-      422,
-      'invalid_prompt_delimiters',
-      `${field} cannot contain internal prompt delimiter tags`,
     );
   }
   return normalized || DEFAULT_AI_PROMPTS[field];

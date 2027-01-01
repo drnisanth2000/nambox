@@ -419,9 +419,13 @@ async function persistRedactedTransparency(
 }
 
 function isQuickCaptureRecord(record: RecordView): boolean {
-  if (record.kind === 'note') return true;
   const f = record.current.fields ?? {};
-  return f.source === 'quick_capture' || f.record_kind === 'capture';
+  if (f.source === 'quick_capture' || f.record_kind === 'capture') return true;
+  if (record.kind === 'note') {
+    const rk = typeof f.record_kind === 'string' ? f.record_kind.trim().toLowerCase() : '';
+    return rk === '' || rk === 'capture';
+  }
+  return false;
 }
 
 export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {

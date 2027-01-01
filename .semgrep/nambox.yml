@@ -1,0 +1,92 @@
+rules:
+  - id: nambox-no-dangerously-set-inner-html
+    languages: [typescript, javascript]
+    severity: ERROR
+    paths:
+      include:
+        - web/src/**
+    message: >-
+      Avoid dangerouslySetInnerHTML in web/src/ to prevent XSS. Render
+      structured React elements instead.
+    pattern-either:
+      - pattern: <$EL ... dangerouslySetInnerHTML={...} ... />
+      - pattern: <$EL ... dangerouslySetInnerHTML={...} ...>...</$EL>
+      - pattern: |
+          { ..., dangerouslySetInnerHTML: $VAL, ... }
+    metadata:
+      category: security
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation"
+
+  - id: nambox-no-eval-or-new-function
+    languages: [typescript, javascript]
+    severity: ERROR
+    paths:
+      include:
+        - server/src/**
+        - web/src/**
+    message: >-
+      Dynamic code execution via eval() or new Function() is forbidden in
+      NamBox (CWE-95).
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: window.eval(...)
+      - pattern: globalThis.eval(...)
+      - pattern: new Function(...)
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"
+
+  - id: nambox-audit-owner-null-actor
+    languages: [typescript, javascript]
+    severity: ERROR
+    paths:
+      include:
+        - server/src/**
+    message: >-
+      Audit event with actorKind/actor_kind 'owner' must supply a non-null
+      actorId/actor_id (violates Postgres audit_events_check constraint).
+    pattern-either:
+      - pattern: |
+          { actorKind: "owner", actorId: null }
+      - pattern: |
+          { actor_kind: "owner", actor_id: null }
+    metadata:
+      category: correctness
+      subcategory:
+        - audit
+
+  - id: nambox-no-raw-http-gdrive-auth
+    languages: [typescript, javascript, python]
+    severity: ERROR
+    paths:
+      include:
+        - server/src/**
+        - web/src/**
+        - mac/**
+        - presidio/**
+        - finance-worker/**
+        - pdf-unlock/**
+    message: >-
+      Google OAuth endpoints must use https://accounts.google.com, never raw
+      http://accounts.google.com.
+    pattern-regex: 'http://accounts\.google\.com'
+    metadata:
+      category: security
+      cwe: "CWE-319: Cleartext Transmission of Sensitive Information"
+
+  - id: nambox-no-sandbox-empty-iframe
+    languages: [typescript, javascript]
+    severity: ERROR
+    paths:
+      include:
+        - web/src/**
+    message: >-
+      Do not use an empty sandbox="" attribute on <iframe> in web/src/; it
+      breaks Chromium/Safari built-in PDF viewers (see PR #202).
+    pattern-either:
+      - pattern: <iframe ... sandbox="" ... />
+      - pattern: <iframe ... sandbox="" ...>...</iframe>
+      - pattern: <iframe ... sandbox={""} ... />
+      - pattern: <iframe ... sandbox={""} ...>...</iframe>
+    metadata:
+      category: correctness

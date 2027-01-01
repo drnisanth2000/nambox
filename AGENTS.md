@@ -194,8 +194,10 @@ resolve it yourself.
      upfront authorizes an autonomous wave/goal (e.g. `/goal Run Wave C
      autonomously`), agents may automatically mark PRs Ready and squash-merge
      (`gh pr merge --squash --delete-branch`) without per-PR prompts once **all**
-     gates pass: 11/11 CI green (9 jobs in `checks.yml` incl. Semgrep OSS + 2
-     CodeQL jobs), Playwright 3-viewport E2E pass (code PRs),
+     gates pass: every applicable CI check green (11/11 base checks: 9 jobs in
+     `checks.yml` incl. Semgrep OSS + 2 CodeQL jobs, plus `unsigned dmg (Apple
+     silicon)` from `.github/workflows/mac-dmg.yml` when `mac/**` changes),
+     Playwright 3-viewport E2E pass (code PRs),
      independent adversarial review `CLEAN` (`0 Critical, 0 Major`), risk-tiered
      CodeRabbit pass/re-review complete, and `0` unresolved review threads.
      Always **stop and ask the owner** only on the 4 hard triggers: (a) a new

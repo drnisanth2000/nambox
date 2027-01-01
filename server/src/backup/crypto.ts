@@ -82,7 +82,7 @@ export function decryptBackup(sealed: Buffer, keyring: Keyring): Buffer {
   const ciphertext = sealed.subarray(ciphertextStart);
 
   try {
-    const decipher = createDecipheriv('aes-256-gcm', key, nonce);
+    const decipher = createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: AUTH_TAG_BYTES });
     decipher.setAAD(header);
     decipher.setAuthTag(authTag);
     const compressed = Buffer.concat([decipher.update(ciphertext), decipher.final()]);

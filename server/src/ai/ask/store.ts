@@ -131,7 +131,7 @@ export class AiExchangeStore {
     if (!this.o.keyring) throw new Error('Keyring is required to open encrypted patient AI exchanges');
     const key = this.o.keyring.key(blob.key_version);
     if (!key) throw new Error('Encryption key version not found');
-    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(blob.nonce, 'base64'));
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(blob.nonce, 'base64'), { authTagLength: 16 });
     decipher.setAAD(aad(this.o.tenantId, mailId, blob.key_version));
     decipher.setAuthTag(Buffer.from(blob.auth_tag, 'base64'));
     return Buffer.concat([decipher.update(Buffer.from(blob.ciphertext, 'base64')), decipher.final()]).toString('utf8');

@@ -119,7 +119,7 @@ export class SecretStore {
     const key = this.keyring.key(row.key_version);
     if (!key) throw new SecretUnreadable(name);
     try {
-      const decipher = createDecipheriv('aes-256-gcm', key, row.nonce);
+      const decipher = createDecipheriv('aes-256-gcm', key, row.nonce, { authTagLength: 16 });
       decipher.setAAD(additionalData(tenantId, name, row.key_version));
       decipher.setAuthTag(row.auth_tag);
       return Buffer.concat([decipher.update(row.ciphertext), decipher.final()]).toString('utf8');

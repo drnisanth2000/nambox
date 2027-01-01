@@ -50,6 +50,8 @@ export function escapeMdxText(value: string): string {
     .replace(/\\/g, '\\\\')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
+    .replace(/\[/g, '&#91;')
+    .replace(/\]/g, '&#93;')
     .replace(/\{/g, '&#123;')
     .replace(/\}/g, '&#125;');
   return /^\s*(?:import|export)\b/i.test(escaped) ? `&#8203;${escaped}` : escaped;

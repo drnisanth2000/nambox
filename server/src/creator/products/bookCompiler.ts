@@ -1,13 +1,15 @@
 // NamBox Creator Pack (Block 6) — Playlist -> Amazon KDP/Pothi Book & Sellable AI Skill Pack Compiler.
 // - Enforces fail-closed citation & uniqueness gate (Decisions 45–47) across all included episodes.
-// - Compiles 1–24 canonical Markdown episodes (Decision 100) into a print-ready book manuscript + unified bibliography.
-// - Also compiles episode playbooks into a clean-room sellable `SKILL.md` digital product bundle.
+// - Rejects conflicting citation IDs across episodes (same id, different url_or_doi/title) -> 422.
+// - Resolves inline `[CITE:<id>]` tags to numbered `[N]` bibliography links in both Book and Skill Pack outputs.
+// - Preserves episode disclaimers and verified references in both Book manuscripts and `SKILL.md` bundles.
 import { createHash } from 'node:crypto';
 import {
   assertEpisodesVerifiedAndUnique,
   BookCompileInputSchema,
   CreatorProductsError,
   formatInrExact,
+  type PlaylistEpisodeSource,
   type VerifiedCitationRef,
 } from './types.js';
 
@@ -41,6 +43,50 @@ export interface CompiledSkillPack {
   requires_owner_approval: true;
 }
 
+function collectUnifiedCitationsAndDisclaimers(sorted: readonly PlaylistEpisodeSource[]): {
+  citations: VerifiedCitationRef[];
+  citationNumberById: Map<string, number>;
+  disclaimers: string[];
+} {
+  const citationsById = new Map<string, VerifiedCitationRef>();
+  const disclaimers = new Set<string>();
+
+  for (const ep of sorted) {
+    disclaimers.add(ep.disclaimer);
+    for (const c of ep.verified_citations) {
+      const prev = citationsById.get(c.id);
+      if (prev) {
+        if (prev.url_or_doi !== c.url_or_doi || prev.title !== c.title) {
+          throw new CreatorProductsError(
+            422,
+            'conflicting_citation_id',
+            `Conflicting citation ID "${c.id}" across episodes ("${prev.title}" vs "${c.title}")`,
+          );
+        }
+      } else {
+        citationsById.set(c.id, c);
+      }
+    }
+  }
+
+  const citations = [...citationsById.values()];
+  const citationNumberById = new Map<string, number>();
+  citations.forEach((c, idx) => citationNumberById.set(c.id, idx + 1));
+
+  return {
+    citations,
+    citationNumberById,
+    disclaimers: [...disclaimers],
+  };
+}
+
+function resolveInlineCitations(body: string, citationNumberById: Map<string, number>): string {
+  return body.replace(/\[CITE:([A-Za-z0-9_-]+)\]/g, (full, id: string) => {
+    const num = citationNumberById.get(id);
+    return num !== undefined ? `[${num}]` : full;
+  });
+}
+
 export function compilePlaylistToBookManuscript(
   rawInput: unknown,
   options: { now?: Date } = {},
@@ -55,15 +101,7 @@ export function compilePlaylistToBookManuscript(
 
   const now = options.now ?? new Date();
   const sorted = [...input.episodes].sort((a, b) => a.module_number - b.module_number);
-
-  const citationsById = new Map<string, VerifiedCitationRef>();
-  const disclaimers = new Set<string>();
-  for (const ep of sorted) {
-    disclaimers.add(ep.disclaimer);
-    for (const c of ep.verified_citations) {
-      if (!citationsById.has(c.id)) citationsById.set(c.id, c);
-    }
-  }
+  const { citations, citationNumberById, disclaimers } = collectUnifiedCitationsAndDisclaimers(sorted);
 
   const lines: string[] = [
     `# ${input.book_title}`,
@@ -78,7 +116,7 @@ export function compilePlaylistToBookManuscript(
     '',
     '## Important Disclaimers',
     '',
-    ...[...disclaimers].map((d) => `- ${d}`),
+    ...disclaimers.map((d) => `- ${d}`),
     '',
     '## Table of Contents',
     '',
@@ -91,17 +129,16 @@ export function compilePlaylistToBookManuscript(
   sorted.forEach((ep, idx) => {
     lines.push(`## Chapter ${idx + 1}: ${ep.title}`);
     lines.push('');
-    lines.push(ep.markdown_body.trim());
+    lines.push(resolveInlineCitations(ep.markdown_body.trim(), citationNumberById));
     lines.push('');
     lines.push('---');
     lines.push('');
   });
 
   lines.push('## Verified References & Bibliography', '');
-  const allCitations = [...citationsById.values()];
-  allCitations.forEach((c, idx) => {
+  citations.forEach((c, idx) => {
     lines.push(
-      `${idx + 1}. **${c.title}** — ${c.publication} (${c.year}), ${c.locator}. ${c.url_or_doi}`,
+      `[${idx + 1}] **${c.title}** — ${c.publication} (${c.year}), ${c.locator}. ${c.url_or_doi}`,
     );
   });
   lines.push('');
@@ -119,7 +156,7 @@ export function compilePlaylistToBookManuscript(
     price_paise: input.price_paise,
     price_display: formatInrExact(input.price_paise),
     chapter_count: sorted.length,
-    total_citations: allCitations.length,
+    total_citations: citations.length,
     manuscript_markdown: manuscript,
     manuscript_sha256: sha,
     compiled_at: now.toISOString(),
@@ -141,6 +178,7 @@ export function compilePlaylistToSkillPack(
 
   const now = options.now ?? new Date();
   const sorted = [...input.episodes].sort((a, b) => a.module_number - b.module_number);
+  const { citations, citationNumberById, disclaimers } = collectUnifiedCitationsAndDisclaimers(sorted);
   const skillSlug =
     input.book_title
       .toLowerCase()
@@ -158,14 +196,24 @@ export function compilePlaylistToSkillPack(
     '',
     `Author: ${input.author_name}`,
     '',
+    '## Important Disclaimers',
+    '',
+    ...disclaimers.map((d) => `- ${d}`),
+    '',
     '## Included Workflows',
     '',
     ...sorted.flatMap((ep, idx) => [
       `### Module ${idx + 1}: ${ep.title}`,
       '',
-      ep.markdown_body.trim(),
+      resolveInlineCitations(ep.markdown_body.trim(), citationNumberById),
       '',
     ]),
+    '## Verified References',
+    '',
+    ...citations.map(
+      (c, idx) => `[${idx + 1}] **${c.title}** — ${c.publication} (${c.year}), ${c.locator}. ${c.url_or_doi}`,
+    ),
+    '',
   ];
 
   const skillMd = lines.join('\n');

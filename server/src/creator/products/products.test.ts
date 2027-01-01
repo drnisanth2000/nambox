@@ -94,7 +94,35 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
     );
     expect(skill.skill_slug).toBe('ai-workflow-mastery-for-busy-doctors');
     expect(skill.skill_md).toContain('---');
+    expect(skill.skill_md).toContain('## Important Disclaimers');
+    expect(skill.skill_md).toContain('Educational content only');
+    expect(skill.skill_md).toContain('## Verified References');
+    expect(skill.skill_md).toContain('[1] **Synthetic Clinical De-Identification Standards**');
     expect(skill.requires_owner_approval).toBe(true);
+
+    // Conflicting citation ID across two episodes must fail with 422
+    expect(() =>
+      compilePlaylistToBookManuscript({
+        playlist_id: 'PL-CONFLICT',
+        book_title: 'Conflicting Citation Book',
+        subtitle: 'Must reject conflicting IDs',
+        author_name: 'Dr. Test',
+        author_credentials: 'MD',
+        price_paise: 49900,
+        episodes: [
+          SAMPLE_EPISODES[0]!,
+          {
+            ...SAMPLE_EPISODES[1]!,
+            verified_citations: [
+              {
+                ...SAMPLE_EPISODES[1]!.verified_citations[0]!,
+                id: 'SYN-DPDP-2026', // Same ID as EP002, different source!
+              },
+            ],
+          },
+        ],
+      }),
+    ).toThrow(/Conflicting citation ID/i);
   });
 
   it('compiles an Astro Course Sales Page with safe is:inline JSON-LD, MDX escaping, exact paise precision, and blocks unverified/duplicate episodes', () => {
@@ -102,7 +130,7 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
       {
         course_slug: 'ai-workflow-mastery-doctors',
         course_title: 'AI Workflow Mastery {process.env} </script>',
-        subtitle: 'import evil from "./x"; Save 5 hours <img src=x onerror=1>',
+        subtitle: 'import evil from "./x"; [Read more](javascript:alert%281%29) <img src=x onerror=1>',
         instructor_name: 'Dr. Synthetic Author',
         price_paise: 1_499_950, // ₹14,999.50
         checkout_provider: 'razorpay',
@@ -115,11 +143,13 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
     expect(course.file_path).toBe('src/content/courses/ai-workflow-mastery-doctors.mdx');
     expect(course.price_display).toBe('₹14,999.50');
     expect(course.requires_owner_approval).toBe(true);
-    // MDX body (after YAML frontmatter) must escape `<`, `>`, `{`, `}` and neutralize leading `import`
-    const mdxBody = course.mdx_content.replace(/^---\n[\s\S]+?\n---\n/, '');
-    expect(mdxBody).toContain('# AI Workflow Mastery &#123;process.env&#125; &lt;/script&gt;');
-    expect(mdxBody).toContain('&#8203;import evil');
-    expect(mdxBody).not.toContain('<img src=x');
+    // MDX markdown body (after frontmatter & JSON-LD script) must escape `<`, `>`, `[`, `]`, `{`, `}` and neutralize leading `import`
+    const mdxMarkdown = course.mdx_content.replace(/^---\n[\s\S]+?\n---\n[\s\S]*?<script[^>]*\/>\n/, '');
+    expect(mdxMarkdown).toContain('# AI Workflow Mastery &#123;process.env&#125; &lt;/script&gt;');
+    expect(mdxMarkdown).toContain('&#8203;import evil');
+    expect(mdxMarkdown).toContain('&#91;Read more&#93;');
+    expect(mdxMarkdown).not.toContain('[Read more](javascript:');
+    expect(mdxMarkdown).not.toContain('<img src=x');
 
     // Verify `is:inline set:html={...}` JSON-LD parses cleanly
     const ldMatch = course.mdx_content.match(

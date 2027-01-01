@@ -52,6 +52,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'mcp.reply_draft': 'Save MCP reply draft',
   'context.update_diff': 'Update context overlay',
   'creator.approve_production': 'Approve Creator episode production',
+  'creator.publish_episode': 'Publish Creator episode & syndicate blog',
   'browser.open': 'Open in browser',
   'email.send': 'Send email',
   'archive.copy': 'Copy to archive',
@@ -704,6 +705,33 @@ export function ActionParams({
       }
       if (str(p.docx_sha256)) {
         rows.push({ label: 'Script .docx hash', value: `${str(p.docx_sha256).slice(0, 16)}…` })
+      }
+      break
+    }
+    case 'creator.publish_episode': {
+      rows.push({ label: 'Episode', value: `${str(p.episode_code)} — ${str(p.title)}` })
+      rows.push({
+        label: 'Rendered pack',
+        value: `16:9 Master · ${str(p.shorts_count)} Shorts · ${str(p.carousel_slides_count)} Carousel slides · ${str(p.thumbnail_variants_count)} A/B thumbnails`,
+      })
+      rows.push({
+        label: 'ASCI SGI / AI media',
+        value: p.contains_synthetic_media === true
+          ? (p.sgi_disclosure_attached === true ? 'Synthetic — ASCI SGI & YouTube flag attached' : 'Synthetic — SGI DISCLOSURE MISSING')
+          : 'None',
+      })
+      rows.push({
+        label: 'Brand deal / ASCI-FTC',
+        value: p.is_brand_deal === true
+          ? (p.disclosure_attached === true ? 'Sponsored — ASCI/FTC disclosure attached' : 'Sponsored — DISCLOSURE MISSING')
+          : 'Editorial (non-sponsored)',
+      })
+      if (Array.isArray(p.target_platforms) && p.target_platforms.length > 0) {
+        rows.push({ label: 'Publish to', value: p.target_platforms.join(', ') })
+      }
+      rows.push({ label: 'Auto-archive to', value: str(p.archive_path) })
+      if (str(p.youtube_mp4_sha256)) {
+        rows.push({ label: 'Master MP4 hash', value: `${str(p.youtube_mp4_sha256).slice(0, 16)}…` })
       }
       break
     }

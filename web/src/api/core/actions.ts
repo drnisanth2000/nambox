@@ -285,6 +285,26 @@ const SHAPES: Record<FirstReleaseActionType | McpActionType, Shape> = {
       course_or_book_module: headerText,
     },
   },
+  'creator.publish_episode': {
+    required: {
+      episode_id: uuid,
+      episode_code: (v) => typeof v === 'string' && /^EP\d{3,}$/.test(v),
+      title: headerText,
+      folder_path: text,
+      archive_path: text,
+      youtube_mp4_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
+      social_posts_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
+      astro_mdx_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
+      shorts_count: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 20,
+      carousel_slides_count: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 20,
+      thumbnail_variants_count: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 5,
+      contains_synthetic_media: bool,
+      sgi_disclosure_attached: bool,
+      is_brand_deal: bool,
+      disclosure_attached: bool,
+      target_platforms: list(oneOf('youtube_16x9', 'youtube_shorts', 'linkedin', 'facebook', 'x', 'instagram_reels'), 1),
+    },
+  },
 };
 
 /**
@@ -398,6 +418,21 @@ export function checkActionParams(type: ActionType, params: Params): Params {
       episode_id: (params.episode_id as string).toLowerCase(),
       storyboard_sha256: (params.storyboard_sha256 as string).toLowerCase(),
       docx_sha256: (params.docx_sha256 as string).toLowerCase(),
+    };
+  }
+  if (type === 'creator.publish_episode') {
+    if (params.is_brand_deal === true && params.disclosure_attached !== true) {
+      throw invalid('Brand deal episodes require ASCI (India) / FTC (US) paid-partnership disclosure before publishing (Decision 34)');
+    }
+    if (params.contains_synthetic_media === true && params.sgi_disclosure_attached !== true) {
+      throw invalid('Synthetic media episodes require ASCI SGI / MeitY AI-labelling disclosure before publishing');
+    }
+    return {
+      ...params,
+      episode_id: (params.episode_id as string).toLowerCase(),
+      youtube_mp4_sha256: (params.youtube_mp4_sha256 as string).toLowerCase(),
+      social_posts_sha256: (params.social_posts_sha256 as string).toLowerCase(),
+      astro_mdx_sha256: (params.astro_mdx_sha256 as string).toLowerCase(),
     };
   }
   if (type === 'mail.trash_batch' || type === 'mail.untrash_batch') {

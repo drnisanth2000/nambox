@@ -26,6 +26,7 @@ const AUDIT_ACTION_LABELS: Readonly<Record<string, string>> = {
   'gdrive_drop.import': 'Imported from Drive Inbox-Drop',
   'doc.export_gdrive': 'Exported document to Google Drive',
   'creator.approve_production': 'Approved Creator episode production',
+  'creator.publish_episode': 'Published Creator episode',
   'auth.login': 'Signed in',
   'auth.logout': 'Signed out',
   'auth.passkey_register': 'Registered passkey',

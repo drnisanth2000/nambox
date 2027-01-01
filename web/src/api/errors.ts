@@ -31,7 +31,9 @@ export type ApiErrorCode =
   | 'invalid_key' // PROVISIONAL: an idempotency key that is empty or longer than 200 characters
   | 'key_reused' // PROVISIONAL: an idempotency key first used by a different method
   | 'phi_not_stored' // PROVISIONAL: the server refuses a PHI facet until encrypted facets have storage
-  | 'send_as_unverified'; // PROVISIONAL: from_address is not a verified send-as in Gmail (B4)
+  | 'send_as_unverified' // PROVISIONAL: from_address is not a verified send-as in Gmail (B4)
+  | 'invalid_prompt_delimiters' // Editable AI prompts cannot spoof internal delimiter tags
+  | 'ai_prompt_pii_blocked'; // Editable AI prompts cannot contain PII/PHI or clinical identifiers
 
 export interface ApiErrorExtra {
   facet?: string;

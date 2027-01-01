@@ -52,10 +52,15 @@ import {
 } from './liveIntelligence.js';
 import {
   buildUntrustedEmailPrompt,
+  composeRedraftSystemPrompt,
+  composeResummarizeSystemPrompt,
+  composeReviseSystemPrompt,
+  composeTriageSystemPrompt,
+  DEFAULT_AI_PROMPTS,
   REDRAFT_SYSTEM_PROMPT,
   RESUMMARIZE_SYSTEM_PROMPT,
   REVISE_SYSTEM_PROMPT,
-  TRIAGE_SYSTEM_PROMPT,
+  type AiPromptsConfig,
 } from './prompts.js';
 import {
   clampProposalToTaxonomy,
@@ -89,7 +94,10 @@ export interface LiveAiRouteDeps {
     | 'deleteAiProvider'
     | 'testSavedAiProvider'
     | 'resolveActiveProviderCredentials'
-  > & Partial<Pick<SettingsConfigService, 'getPatientLocalOnly' | 'setPatientLocalOnly' | 'getTaxonomyConfig'>>;
+  > & Partial<Pick<
+    SettingsConfigService,
+    'getPatientLocalOnly' | 'setPatientLocalOnly' | 'getTaxonomyConfig' | 'getAiPromptsConfig'
+  >>;
   taxonomy?: Pick<TaxonomyService, 'getTaxonomyConfig'>;
   secrets?: SecretStoreLike;
   records?: Pick<NamBoxApi, 'getRecord' | 'queryRecords' | 'editRecord'>;
@@ -410,6 +418,16 @@ async function persistRedactedTransparency(
   }
 }
 
+function isQuickCaptureRecord(record: RecordView): boolean {
+  const f = record.current.fields ?? {};
+  if (f.source === 'quick_capture' || f.record_kind === 'capture') return true;
+  if (record.kind === 'note') {
+    const rk = typeof f.record_kind === 'string' ? f.record_kind.trim().toLowerCase() : '';
+    return rk === '' || rk === 'capture';
+  }
+  return false;
+}
+
 export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
   const tenantId = deps.tenantId ?? 'default-tenant';
   const codebookStore = deps.secrets ? new CustomCodebookStore(deps.secrets, tenantId) : null;
@@ -420,6 +438,13 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     if (deps.taxonomy) return deps.taxonomy.getTaxonomyConfig();
     if (deps.settingsConfig?.getTaxonomyConfig) return deps.settingsConfig.getTaxonomyConfig();
     return null;
+  };
+
+  const loadAiPrompts = async (): Promise<AiPromptsConfig> => {
+    if (deps.settingsConfig?.getAiPromptsConfig) {
+      return deps.settingsConfig.getAiPromptsConfig(tenantId);
+    }
+    return { ...DEFAULT_AI_PROMPTS };
   };
 
   const getPatientLocalOnly = async (): Promise<boolean> => {
@@ -925,6 +950,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
     const taxonomy = await loadTaxonomy();
+    const aiPrompts = await loadAiPrompts();
+    const ownerGuidance = isQuickCaptureRecord(record)
+      ? aiPrompts.quick_capture_prompt
+      : aiPrompts.email_prompt;
     const mail = getMailFields(record);
     const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
       deliveredTo: mail.deliveredTo,
@@ -951,6 +980,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         redactedTitle,
         redactedSender,
         redactedBody,
+        ownerGuidance,
         recipientContextLine: codebook.getRecipientContextLine(),
         ...(historicalContextBlock ? { historicalContextBlock } : {}),
         extraLines: [`Owner instruction: ${redactedInstruction}`],
@@ -985,7 +1015,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
       const aiRes = await callOpenAiCompatibleChat({
         provider,
-        systemPrompt: REVISE_SYSTEM_PROMPT,
+        systemPrompt: composeReviseSystemPrompt(aiPrompts.system_prompt),
         redactedUserPrompt: finalRedactedPrompt,
         fallbackText: fallbackNote,
         responseFormatJson: true,
@@ -1091,6 +1121,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
     const taxonomy = await loadTaxonomy();
+    const aiPrompts = await loadAiPrompts();
+    const ownerGuidance = isQuickCaptureRecord(record)
+      ? aiPrompts.quick_capture_prompt
+      : aiPrompts.email_prompt;
     const mail = getMailFields(record);
     const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
       deliveredTo: mail.deliveredTo,
@@ -1112,6 +1146,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         redactedTitle,
         redactedSender,
         redactedBody,
+        ownerGuidance,
         recipientContextLine: codebook.getRecipientContextLine(),
         extraLines: [`Retention mode: ${retention}`],
       });
@@ -1122,7 +1157,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
       const aiRes = await callOpenAiCompatibleChat({
         provider,
-        systemPrompt: RESUMMARIZE_SYSTEM_PROMPT,
+        systemPrompt: composeResummarizeSystemPrompt(aiPrompts.system_prompt),
         redactedUserPrompt,
         fallbackText: fallbackSummary,
         ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
@@ -1186,6 +1221,10 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
     const taxonomy = await loadTaxonomy();
+    const aiPrompts = await loadAiPrompts();
+    const ownerGuidance = isQuickCaptureRecord(record)
+      ? aiPrompts.quick_capture_prompt
+      : aiPrompts.email_prompt;
     const mail = getMailFields(record);
     const matchedProfile = matchRecipientProfile(taxonomy?.recipient_profiles, {
       deliveredTo: mail.deliveredTo,
@@ -1210,6 +1249,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         redactedTitle,
         redactedSender,
         redactedBody,
+        ownerGuidance,
         recipientContextLine: codebook.getRecipientContextLine(),
         extraLines: [
           `Tone: ${redactedTone}`,
@@ -1223,7 +1263,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
       const aiRes = await callOpenAiCompatibleChat({
         provider,
-        systemPrompt: REDRAFT_SYSTEM_PROMPT,
+        systemPrompt: composeRedraftSystemPrompt(aiPrompts.system_prompt),
         redactedUserPrompt,
         fallbackText: JSON.stringify(det),
         responseFormatJson: true,
@@ -1369,6 +1409,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
     candidateId: string;
     customTerms: readonly CustomCodebookTerm[];
     taxonomy: TaxonomyConfig | null;
+    aiPrompts: AiPromptsConfig;
     primaryProvider: ResolvedAiProviderCredentials | null;
     decisionProvider: ResolvedAiProviderCredentials | null;
     forceSingle: boolean;
@@ -1393,7 +1434,8 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
       }
   > => {
     const rec = await deps.records!.getRecord(params.candidateId);
-    if (rec.kind !== 'mail' || rec.current.trashed) {
+    const isQuickCapture = isQuickCaptureRecord(rec);
+    if ((rec.kind !== 'mail' && !isQuickCapture) || rec.current.trashed) {
       return { status: 'skipped_other' };
     }
     if (isPhiOrProtectedRecord(rec)) {
@@ -1611,10 +1653,16 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         }
       }
 
+      const ownerGuidance = isQuickCapture
+        ? params.aiPrompts.quick_capture_prompt
+        : params.aiPrompts.email_prompt;
+      const triageSystemPrompt = composeTriageSystemPrompt(params.aiPrompts.system_prompt);
+
       const defaultPrompt = buildUntrustedEmailPrompt({
         redactedTitle,
         redactedSender,
         redactedBody,
+        ownerGuidance,
         recipientContextLine: codebook.getRecipientContextLine(),
         ...(openStoriesBlock ? { openStoriesBlock } : {}),
         ...(historicalContextBlock ? { historicalContextBlock } : {}),
@@ -1661,7 +1709,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         if (allowed) {
           decisionAiRes = await callOpenAiCompatibleChat({
             provider: params.decisionProvider,
-            systemPrompt: TRIAGE_SYSTEM_PROMPT,
+            systemPrompt: triageSystemPrompt,
             redactedUserPrompt: finalRedactedPrompt,
             fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
             responseFormatJson: true,
@@ -1703,7 +1751,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
         if (allowed) {
           mainAiRes = await callOpenAiCompatibleChat({
             provider: params.primaryProvider,
-            systemPrompt: TRIAGE_SYSTEM_PROMPT,
+            systemPrompt: triageSystemPrompt,
             redactedUserPrompt: finalRedactedPrompt,
             fallbackText: `${local.rationale} Suggested workspace: ${local.workspace} (${local.disposition}).`,
             responseFormatJson: true,
@@ -1983,6 +2031,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
 
     const customTerms = codebookStore ? await codebookStore.list() : [];
     const taxonomy = await loadTaxonomy();
+    const aiPrompts = await loadAiPrompts();
     const primaryProvider = deps.settingsConfig
       ? await deps.settingsConfig.resolveActiveProviderCredentials('primary')
       : null;
@@ -2134,6 +2183,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
                 candidateId,
                 customTerms,
                 taxonomy,
+                aiPrompts,
                 primaryProvider,
                 decisionProvider,
                 forceSingle: false,
@@ -2185,6 +2235,7 @@ export function mountLiveAiRoutes(api: Hono, deps: LiveAiRouteDeps): void {
           candidateId,
           customTerms,
           taxonomy,
+          aiPrompts,
           primaryProvider,
           decisionProvider,
           forceSingle,

@@ -74,6 +74,7 @@ const ACTION_TITLES: Record<ActionType, string> = {
   'mcp.reply_draft': 'Save MCP Reply Draft',
   'context.update_diff': 'Update Context Overlay',
   'creator.approve_production': 'Approve Episode Production',
+  'creator.publish_episode': 'Publish Episode & Syndicate Blog',
   'browser.open': 'Open Link',
   'email.send': 'Send Email',
   'archive.copy': 'Copy to Archive',

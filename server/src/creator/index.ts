@@ -6,3 +6,4 @@ export * from './storyboard.js';
 export * from './docx.js';
 export * from './service.js';
 export * from './routes.js';
+export * from './worker/index.js';

@@ -1,0 +1,50 @@
+name: creator-production-worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_code:
+        description: "Episode code to render (e.g. EP001)"
+        required: true
+        default: "EP001"
+      dry_run:
+        description: "Run synthetic zero-credit dry-run validation"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  produce:
+    name: Cloud Production Worker (HeyGen + Google Ultra + HyperFrames + FFmpeg)
+    runs-on: ubuntu-latest
+    env:
+      HYPERFRAMES_TELEMETRY: "0"
+      CREATOR_EPISODE_CODE: ${{ inputs.episode_code }}
+      CREATOR_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: server/.nvmrc
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            web/package-lock.json
+      - name: Install server & shared contract dependencies
+        run: |
+          npm --prefix server ci
+          npm --prefix web ci
+      - name: Verify FFmpeg availability on cloud runner
+        run: ffmpeg -version | head -n 1
+      - name: Run Block 2 Cloud Production Worker dry-run
+        if: ${{ inputs.dry_run == true }}
+        working-directory: server
+        run: npx vitest run src/creator/worker/worker.test.ts
+      - name: Fail closed on live mode until Block 3 storage/CLI secrets are wired
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          echo "ERROR: Live cloud production (dry_run=false) requires Block 3 Google Drive & secret wiring." >&2
+          exit 1

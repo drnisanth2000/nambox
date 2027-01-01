@@ -39,7 +39,7 @@ export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.
   | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam' | 'mail.unsubscribe';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
   | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal' | 'doc.export_gdrive' | 'context.update_diff'
-  | 'creator.approve_production';
+  | 'creator.approve_production' | 'creator.publish_episode';
 export type McpActionType = 'mcp.capture' | 'mcp.task' | 'mcp.reply_draft';
 export type ActionType = LegacyActionType | FirstReleaseActionType | McpActionType;
 
@@ -203,6 +203,25 @@ export interface ActionParamsByType {
     course_or_book_module?: string;
     storyboard_sha256: string;
     docx_sha256: string;
+    target_platforms: string[];
+  };
+  /** Creator Pack Block 2 -> Block 3: Approval Gate #2 before multi-platform publish & Astro syndication. */
+  'creator.publish_episode': {
+    episode_id: string;
+    episode_code: string;
+    title: string;
+    folder_path: string;
+    archive_path: string;
+    youtube_mp4_sha256: string;
+    social_posts_sha256: string;
+    astro_mdx_sha256: string;
+    shorts_count: number;
+    carousel_slides_count: number;
+    thumbnail_variants_count: number;
+    contains_synthetic_media: boolean;
+    sgi_disclosure_attached: boolean;
+    is_brand_deal: boolean;
+    disclosure_attached: boolean;
     target_platforms: string[];
   };
 }

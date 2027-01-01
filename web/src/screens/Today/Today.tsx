@@ -54,6 +54,7 @@ const ACTION_LABEL: Record<ActionType, string> = {
   'mcp.reply_draft': 'Save MCP reply draft',
   'context.update_diff': 'Update context overlay',
   'creator.approve_production': 'Approve Creator episode production',
+  'creator.publish_episode': 'Publish Creator episode & syndicate blog',
 }
 
 /** Reads every page of mail until the cursor ends, guarding against a repeated cursor. */

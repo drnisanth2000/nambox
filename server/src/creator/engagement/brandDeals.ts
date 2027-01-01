@@ -80,8 +80,19 @@ export function analyzeBrandDealProposal(
     });
   }
 
-  // 2. AI-likeness / perpetual usage rights check (all unique clauses reported)
-  const aiMatches = [...new Set([...normalizedContract.matchAll(AI_LIKENESS_RED_FLAG_RE)].map((m) => m[0].toLowerCase()))];
+  // 2. AI-likeness / perpetual usage rights check (skip negated protective clauses like "without AI training rights")
+  const NEGATED_PREFIX_RE = /\b(?:no|not|without|prohibits?|forbids?|excludes?|never)\s+(?:any\s+)?$/i;
+  const aiMatches = [
+    ...new Set(
+      [...normalizedContract.matchAll(AI_LIKENESS_RED_FLAG_RE)]
+        .filter((m) => {
+          const idx = m.index ?? 0;
+          const prefix = normalizedContract.slice(Math.max(0, idx - 40), idx);
+          return !NEGATED_PREFIX_RE.test(prefix);
+        })
+        .map((m) => m[0].toLowerCase()),
+    ),
+  ];
   for (const clause of aiMatches) {
     redFlags.push({
       severity: 'critical',

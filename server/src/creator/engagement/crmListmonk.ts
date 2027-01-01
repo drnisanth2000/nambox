@@ -4,7 +4,10 @@
 //   and resets consent when a contact's email address changes unless re-recorded.
 // - Fails closed in live mode if Listmonk baseUrl, allowedHosts, or credentials are missing.
 import { createHash } from 'node:crypto';
+import type { Sql } from 'postgres';
 import { z } from 'zod';
+import { createRecord } from '../../db/records.js';
+import { withTenant } from '../../db/tenant.js';
 import {
   assertSafeHttpsUrl,
   CreatorEngagementError,
@@ -42,6 +45,56 @@ function normalizeEmail(email: string | null | undefined): string | null | undef
   return email.trim().toLowerCase();
 }
 
+function buildMergedContact(
+  input: UpsertCrmContactInput,
+  existing: CrmContactRecord | null,
+  now: Date,
+): CrmContactRecord {
+  const cleanName = sanitizeSingleLine(input.name);
+  const cleanHandle = sanitizeSingleLine(input.handle);
+  const key = `${input.platform}:${cleanHandle.toLowerCase()}`;
+  const ts = now.toISOString();
+  const contactId =
+    existing?.contact_id
+    ?? `crm_${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
+
+  const normalizedEmail = normalizeEmail(input.email);
+  const nextEmail = normalizedEmail !== undefined ? normalizedEmail : (existing?.email ?? null);
+  const emailChanged = normalizedEmail !== undefined && normalizedEmail !== (existing?.email ?? null);
+
+  // DPDP Act 2023: never carry consent or old Listmonk subscriber ID forward to a new or cleared email address
+  const nextConsent = emailChanged
+    ? (nextEmail === null ? false : input.dpdp_consent_recorded === true)
+    : (input.dpdp_consent_recorded ?? existing?.dpdp_consent_recorded ?? false);
+  const nextSubscriberId = emailChanged
+    ? (input.listmonk_subscriber_id ?? null)
+    : (input.listmonk_subscriber_id !== undefined
+      ? input.listmonk_subscriber_id
+      : (existing?.listmonk_subscriber_id ?? null));
+
+  return CrmContactRecordSchema.parse({
+    contact_id: contactId,
+    record_kind: 'creator_crm_contact',
+    name: cleanName,
+    handle: cleanHandle,
+    platform: input.platform,
+    email: nextEmail,
+    dpdp_consent_recorded: nextConsent,
+    stage: input.stage ?? existing?.stage ?? 'lead',
+    lead_magnet_keyword:
+      input.lead_magnet_keyword !== undefined
+        ? input.lead_magnet_keyword
+        : (existing?.lead_magnet_keyword ?? null),
+    listmonk_subscriber_id: nextSubscriberId,
+    cal_booking_url:
+      input.cal_booking_url !== undefined
+        ? input.cal_booking_url
+        : (existing?.cal_booking_url ?? null),
+    created_at: existing?.created_at ?? ts,
+    updated_at: ts,
+  });
+}
+
 export function createInMemoryCreatorCrmStore(): CreatorCrmStore {
   const byKey = new Map<string, CrmContactRecord>();
 
@@ -50,49 +103,8 @@ export function createInMemoryCreatorCrmStore(): CreatorCrmStore {
 
   return {
     async upsertContact(input, now = new Date()) {
-      const cleanName = sanitizeSingleLine(input.name);
-      const cleanHandle = sanitizeSingleLine(input.handle);
-      const key = makeKey(input.platform, cleanHandle);
-      const existing = byKey.get(key);
-      const ts = now.toISOString();
-      const contactId =
-        existing?.contact_id
-        ?? `crm_${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
-
-      const normalizedEmail = normalizeEmail(input.email);
-      const nextEmail = normalizedEmail !== undefined ? normalizedEmail : (existing?.email ?? null);
-      const emailChanged = normalizedEmail !== undefined && normalizedEmail !== (existing?.email ?? null);
-
-      // DPDP Act 2023: never carry consent forward to a new or cleared email address
-      const nextConsent = emailChanged
-        ? (nextEmail === null ? false : input.dpdp_consent_recorded === true)
-        : (input.dpdp_consent_recorded ?? existing?.dpdp_consent_recorded ?? false);
-
-      const record = CrmContactRecordSchema.parse({
-        contact_id: contactId,
-        record_kind: 'creator_crm_contact',
-        name: cleanName,
-        handle: cleanHandle,
-        platform: input.platform,
-        email: nextEmail,
-        dpdp_consent_recorded: nextConsent,
-        stage: input.stage ?? existing?.stage ?? 'lead',
-        lead_magnet_keyword:
-          input.lead_magnet_keyword !== undefined
-            ? input.lead_magnet_keyword
-            : (existing?.lead_magnet_keyword ?? null),
-        listmonk_subscriber_id:
-          input.listmonk_subscriber_id !== undefined
-            ? input.listmonk_subscriber_id
-            : (existing?.listmonk_subscriber_id ?? null),
-        cal_booking_url:
-          input.cal_booking_url !== undefined
-            ? input.cal_booking_url
-            : (existing?.cal_booking_url ?? null),
-        created_at: existing?.created_at ?? ts,
-        updated_at: ts,
-      });
-
+      const key = makeKey(input.platform, input.handle);
+      const record = buildMergedContact(input, byKey.get(key) ?? null, now);
       if (byKey.has(key)) byKey.delete(key);
       byKey.set(key, record);
       while (byKey.size > MAX_IN_MEMORY_CONTACTS) {
@@ -109,6 +121,84 @@ export function createInMemoryCreatorCrmStore(): CreatorCrmStore {
     async listContacts(stage) {
       const all = [...byKey.values()];
       return stage ? all.filter((c) => c.stage === stage) : all;
+    },
+  };
+}
+
+/**
+ * Durable Postgres CRM store persisting contacts into canonical `records` / `record_versions`
+ * (`record_kind: 'creator_crm_contact'`, zero new tables per V2-25).
+ */
+export function createDbCreatorCrmStore(sql: Sql, tenantId: string): CreatorCrmStore {
+  const hydrate = (fields: Record<string, unknown>): CrmContactRecord | null => {
+    const parsed = CrmContactRecordSchema.safeParse(fields.crm_contact);
+    return parsed.success ? parsed.data : null;
+  };
+
+  return {
+    async findContactByHandle(platform, handle) {
+      const normalizedHandle = sanitizeSingleLine(handle).toLowerCase();
+      return withTenant(sql, tenantId, async (tx) => {
+        const rows = await tx<{ fields: Record<string, unknown> }[]>`
+          SELECT rv.fields
+          FROM records r
+          JOIN record_versions rv ON rv.id = r.current_version_id AND rv.tenant_id = r.tenant_id
+          WHERE r.kind = 'note'
+            AND rv.trashed = false
+            AND rv.fields->>'record_kind' = 'creator_crm_contact'
+            AND rv.fields->>'platform' = ${platform}
+            AND lower(rv.fields->>'handle') = ${normalizedHandle}
+          ORDER BY rv.created_at DESC
+          LIMIT 1
+        `;
+        return rows[0] ? hydrate(rows[0].fields) : null;
+      });
+    },
+
+    async upsertContact(input, now = new Date()) {
+      const existing = await this.findContactByHandle(input.platform, input.handle);
+      const record = buildMergedContact(input, existing, now);
+      await withTenant(sql, tenantId, async (tx) => {
+        await createRecord(tx, tenantId, {
+          kind: 'note',
+          content: {
+            fields: {
+              title: `${record.name} (${record.handle})`,
+              record_kind: 'creator_crm_contact',
+              contact_id: record.contact_id,
+              platform: record.platform,
+              handle: record.handle,
+              stage: record.stage,
+              crm_contact: record as unknown as import('../../db/canonical.js').Json,
+            },
+            body: `Creator CRM contact ${record.name} (${record.platform} ${record.handle}) — stage: ${record.stage}`,
+            trashed: false,
+            attachments: [],
+          },
+          actor: { kind: 'system', id: null },
+          source: 'import',
+          action: 'record.create',
+        });
+      });
+      return record;
+    },
+
+    async listContacts(stage) {
+      return withTenant(sql, tenantId, async (tx) => {
+        const rows = await tx<{ fields: Record<string, unknown> }[]>`
+          SELECT DISTINCT ON (rv.fields->>'contact_id') rv.fields
+          FROM records r
+          JOIN record_versions rv ON rv.id = r.current_version_id AND rv.tenant_id = r.tenant_id
+          WHERE r.kind = 'note'
+            AND rv.trashed = false
+            AND rv.fields->>'record_kind' = 'creator_crm_contact'
+          ORDER BY rv.fields->>'contact_id', rv.created_at DESC
+        `;
+        const contacts = rows
+          .map((r) => hydrate(r.fields))
+          .filter((c): c is CrmContactRecord => c !== null);
+        return stage ? contacts.filter((c) => c.stage === stage) : contacts;
+      });
     },
   };
 }

@@ -233,6 +233,19 @@ describe('Creator Pack Block 5 — Engagement, Comment-to-DM, CRM/Listmonk & Bra
     expect(crlfDeal.red_flags.some((f) => f.code === 'clinical_or_financial_ethics_red_flag')).toBe(true);
     expect(crlfDeal.red_flags.find((f) => f.code === 'below_rate_card_floor')?.message).toContain('34,999.90');
 
+    // 2b. Protective negated clause ("without AI training rights") is NOT falsely flagged as reject_unsafe
+    const protectiveDeal = analyzeBrandDealProposal({
+      sponsor_name: 'Clean MedTech Co',
+      contact_email: 'partners@example.test',
+      deliverable: 'youtube_60s_integration',
+      offered_fee_paise: 4_000_000,
+      exclusivity_days: 30,
+      contract_excerpt: '60-day organic usage window without AI training rights and full ASCI/FTC disclosure.',
+      allows_asci_ftc_disclosure: true,
+    });
+    expect(protectiveDeal.verdict).toBe('approve_or_counter');
+    expect(protectiveDeal.red_flags).toEqual([]);
+
     // 3. Comment-to-DM: transient CRM failure rolls back dedup; existing client_won stage preserved; `#AI` matched; `$& {{url}}` not expanded
     const crmStore = createInMemoryCreatorCrmStore();
     await crmStore.upsertContact({
@@ -241,10 +254,11 @@ describe('Creator Pack Block 5 — Engagement, Comment-to-DM, CRM/Listmonk & Bra
       platform: 'instagram',
       email: 'old@example.test',
       dpdp_consent_recorded: true,
+      listmonk_subscriber_id: 99,
       stage: 'client_won',
     });
 
-    // Updating email to a new address resets DPDP consent unless explicitly re-recorded
+    // Updating email to a new address resets DPDP consent AND clears stale listmonk_subscriber_id
     const emailUpdated = await crmStore.upsertContact({
       name: 'Dr. Existing Client',
       handle: '@dr_client',
@@ -252,6 +266,7 @@ describe('Creator Pack Block 5 — Engagement, Comment-to-DM, CRM/Listmonk & Bra
       email: 'new@example.test',
     });
     expect(emailUpdated.dpdp_consent_recorded).toBe(false);
+    expect(emailUpdated.listmonk_subscriber_id).toBeNull();
 
     let failOnce = true;
     const flakyStore = {

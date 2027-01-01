@@ -56,6 +56,7 @@ const MAX_SEEN_EVENTS = 5000;
 
 export function createCommentToDmEngine(opts: CommentToDmEngineOptions) {
   const seenEvents = new Set<string>();
+  const inFlightEvents = new Set<string>();
   const validatedRules = opts.rules.map((r) => LeadMagnetRuleSchema.parse(r));
   const now = opts.now ?? (() => new Date());
 
@@ -77,7 +78,7 @@ export function createCommentToDmEngine(opts: CommentToDmEngineOptions) {
       const event = parsed.data;
 
       const dedupKey = `${event.platform}:${event.event_id}`;
-      if (seenEvents.has(dedupKey)) {
+      if (inFlightEvents.has(dedupKey) || seenEvents.has(dedupKey)) {
         return {
           matched: false,
           deduplicated: true,
@@ -87,15 +88,16 @@ export function createCommentToDmEngine(opts: CommentToDmEngineOptions) {
           crm_contact: null,
         };
       }
-      seenEvents.add(dedupKey);
-      while (seenEvents.size > MAX_SEEN_EVENTS) {
-        const oldest = seenEvents.values().next().value;
-        if (oldest !== undefined) seenEvents.delete(oldest);
-      }
+      inFlightEvents.add(dedupKey);
 
       try {
         const matchedRule = matchLeadMagnetKeyword(event.comment_text, validatedRules);
         if (!matchedRule) {
+          seenEvents.add(dedupKey);
+          while (seenEvents.size > MAX_SEEN_EVENTS) {
+            const oldest = seenEvents.values().next().value;
+            if (oldest !== undefined) seenEvents.delete(oldest);
+          }
           return {
             matched: false,
             deduplicated: false,
@@ -142,6 +144,12 @@ export function createCommentToDmEngine(opts: CommentToDmEngineOptions) {
           );
         }
 
+        seenEvents.add(dedupKey);
+        while (seenEvents.size > MAX_SEEN_EVENTS) {
+          const oldest = seenEvents.values().next().value;
+          if (oldest !== undefined) seenEvents.delete(oldest);
+        }
+
         return {
           matched: true,
           deduplicated: false,
@@ -156,10 +164,8 @@ export function createCommentToDmEngine(opts: CommentToDmEngineOptions) {
           },
           crm_contact: contact,
         };
-      } catch (err) {
-        // Roll back dedup key on transient failure so webhook retries are not permanently dropped
-        seenEvents.delete(dedupKey);
-        throw err;
+      } finally {
+        inFlightEvents.delete(dedupKey);
       }
     },
   };

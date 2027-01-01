@@ -210,7 +210,11 @@ export function generateEpisodeStoryboard(
   const withinCreditCap = estimatedHeygenCredits <= avatar.max_credits_per_episode;
 
   const containsSyntheticMedia = scenes.some(
-    (s) => s.asset_source === 'heygen_avatar6' || s.asset_source === 'google_veo_flow' || s.asset_source === 'google_whisk',
+    (s) =>
+      s.asset_source === 'heygen_avatar6'
+      || s.asset_source === 'google_veo_flow'
+      || s.asset_source === 'google_nano_banana'
+      || s.asset_source === 'google_whisk',
   );
   const syntheticMedia = {
     contains_synthetic_media: containsSyntheticMedia,

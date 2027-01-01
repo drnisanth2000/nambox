@@ -44,6 +44,7 @@ export const ASSET_SOURCES = [
   'heygen_avatar6',
   'hyperframes_template',
   'google_veo_flow',
+  'google_nano_banana',
   'google_whisk',
   'research_paper_pdf',
   'brand_library',

@@ -19,7 +19,7 @@ description: Architecture, locked tool stack, compliance gates (ASCI SGI Dec 29 
   - **Moonshot Pro (`makemoonshot.co`) — Month-1 Learn-Then-Cancel:** Study signature presets in Month 1 (`paper_hook`, `marginalia`, `big_figure`, `riso_schematic`/`blackboard`, `kraft_gallery`, `behind_person_captions`, `editorial_grain`/`desi_bold`), port them into HyperFrames HTML/CSS/GSAP, then cancel Moonshot Pro for $0/render agency margins.
   - **Canva Pro:** Optional 60-sec manual thumbnail/cover polish only — never browser-automated.
 - **3-Layer FFmpeg Audio Mix:** Voiceover `-14 LUFS` (top) > Micro SFX `-22 to -26 dB` (subtle nudges) > Royalty-free Music Bed `-28 to -32 dB` (`sidechaincompress` ducking). Music strictly from **YouTube Audio Library / Google Lyria** (never commercial YouTube Music).
-- **B-Roll & Research:** Google AI Ultra (Gemini API, NotebookLM, Flow/Veo, Whisk, 30 TB Drive).
+- **B-Roll, Cutouts, Thumbnails & Research:** Google AI Ultra (Gemini API, NotebookLM, **Flow/Veo** for 20–25% B-roll, **Nano Banana / Whisk** for 3 A/B thumbnails & editorial cutouts, 30 TB Drive).
 - **Cloud Compute & Publishing:** Google Cloud Run Free Tier / GitHub Actions + self-hosted **Postiz** (or official OAuth APIs) for YouTube (16:9 + Shorts), LinkedIn, Facebook, X, Instagram Reels.
 
 ## Fail-Closed Compliance Gates

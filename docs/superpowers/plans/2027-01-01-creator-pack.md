@@ -40,7 +40,7 @@ The Creator Pack turns NamBox into a cloud-automated, minimal-intervention edito
   - **Voiceover (HeyGen PVC):** `-14 LUFS` (always sits on top)
   - **Micro SFX (paper rustle, marker stroke, pin click, soft whoosh):** `-22 to -26 dB` (nudges eye movement without competing with narration)
   - **Royalty-Free Music Bed (YouTube Audio Library / Google Lyria ONLY — never commercial YouTube Music):** `-28 to -32 dB` with FFmpeg `sidechaincompress` ducking under speech
-- **AI B-Roll & Research:** **Google AI Ultra** (Gemini API, NotebookLM, Google Flow/Veo, Whisk, 30 TB Google Drive) + optional Adobe CC polish.
+- **AI B-Roll, Cutouts, Thumbnails & Research:** **Google AI Ultra** (Gemini API, NotebookLM, **Google Flow/Veo** for 20–25% cinematic B-roll, **Nano Banana / Whisk** for 3 A/B thumbnail artworks & editorial cutouts, 30 TB Google Drive) + optional Adobe CC polish.
 - **Cloud Execution:** Google Cloud Run Free Tier or GitHub Actions (~$0–$3/mo, zero laptop babysitting).
 - **Multi-Platform Publisher:** Self-hosted **Postiz** (or official OAuth APIs) for **YouTube (16:9 + Shorts), LinkedIn, Facebook, X, Instagram (Reels)**.
 - **Blog, Lead-Magnet & Course Web Stack:** **Astro (`astro.build`)** on **Cloudflare Pages (\$0/mo)** — Git-committed MDX content collections (`src/content/blog/`), 0 KB JS default, 100/100 mobile speed, `MedicalWebPage`/`FAQPage` JSON-LD E-E-A-T/AEO/GEO schema.

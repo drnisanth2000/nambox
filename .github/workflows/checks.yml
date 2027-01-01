@@ -142,4 +142,33 @@ jobs:
           file: pdf-unlock/Dockerfile
           platforms: linux/arm64
           push: false
+  semgrep:
+    name: Semgrep OSS security scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install semgrep
+        run: python3 -m pip install --no-cache-dir semgrep==1.190.0
+      - name: validate NamBox custom rules
+        run: semgrep --validate --config .semgrep/nambox.yml --metrics=off
+      - name: run Semgrep OSS scan
+        run: |
+          # Exclude gcm-no-tag-length until existing AES-256-GCM decipher calls specify authTagLength in a dedicated crypto PR.
+          semgrep \
+            --config .semgrep/nambox.yml \
+            --config p/javascript \
+            --config p/typescript \
+            --config p/security-audit \
+            --config p/python \
+            --exclude-rule javascript.node-crypto.security.gcm-no-tag-length.gcm-no-tag-length \
+            --severity ERROR \
+            --error \
+            --exclude='**/node_modules/**' \
+            --exclude='**/dist/**' \
+            --exclude='design/screens/**' \
+            --metrics=off
+
 

@@ -296,7 +296,7 @@ export class StagedAttachmentStore {
     const iv = blob.subarray(4, 4 + IV_BYTES);
     const tag = blob.subarray(4 + IV_BYTES, 4 + IV_BYTES + TAG_BYTES);
     const ciphertext = blob.subarray(4 + IV_BYTES + TAG_BYTES);
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_BYTES });
     decipher.setAAD(Buffer.from(`nambox-staged:${tenantId}:${attachmentId}:${sha256}`, 'utf8'));
     decipher.setAuthTag(tag);
     try {

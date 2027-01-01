@@ -37,7 +37,7 @@ function makeEncryptedMemorySecretStore(): {
     async get(tenantId, name) {
       const row = rawCiphertexts.get(`${tenantId}:${name}`);
       if (!row) return null;
-      const decipher = createDecipheriv('aes-256-gcm', key, row.nonce);
+      const decipher = createDecipheriv('aes-256-gcm', key, row.nonce, { authTagLength: 16 });
       decipher.setAAD(Buffer.from(`${tenantId}|${name}`, 'utf8'));
       decipher.setAuthTag(row.authTag);
       return Buffer.concat([decipher.update(row.ciphertext), decipher.final()]).toString('utf8');

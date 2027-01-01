@@ -158,7 +158,7 @@ export function decryptPhiFromDb(
   if (!key) {
     throw new Error(`No keyring key for version ${env.key_version}`);
   }
-  const fieldsDecipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
+  const fieldsDecipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'), { authTagLength: 16 });
   fieldsDecipher.setAuthTag(Buffer.from(env.tag, 'base64'));
   const fieldsPlain = Buffer.concat([
     fieldsDecipher.update(Buffer.from(env.ciphertext, 'base64')),
@@ -186,7 +186,7 @@ export function decryptPhiFromDb(
     const bodyIv = buf.subarray(4, 16);
     const bodyTag = buf.subarray(16, 32);
     const bodyCiphertext = buf.subarray(32);
-    const bodyDecipher = createDecipheriv('aes-256-gcm', bodyKey, bodyIv);
+    const bodyDecipher = createDecipheriv('aes-256-gcm', bodyKey, bodyIv, { authTagLength: 16 });
     bodyDecipher.setAuthTag(bodyTag);
     body = Buffer.concat([bodyDecipher.update(bodyCiphertext), bodyDecipher.final()]).toString('utf8');
   }

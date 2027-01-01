@@ -156,14 +156,12 @@ jobs:
         run: semgrep --validate --config .semgrep/nambox.yml --metrics=off
       - name: run Semgrep OSS scan
         run: |
-          # Exclude gcm-no-tag-length until existing AES-256-GCM decipher calls specify authTagLength in a dedicated crypto PR.
           semgrep \
             --config .semgrep/nambox.yml \
             --config p/javascript \
             --config p/typescript \
             --config p/security-audit \
             --config p/python \
-            --exclude-rule javascript.node-crypto.security.gcm-no-tag-length.gcm-no-tag-length \
             --severity ERROR \
             --error \
             --exclude='**/node_modules/**' \

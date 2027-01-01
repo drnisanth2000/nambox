@@ -18,8 +18,9 @@ The First Release, V2 Core (`GB1`–`GB10`), Round-3 Architecture & QA
 Waves 1–5 (`R3-01`–`R3-22`, Decisions `D1`–`D19`), and Wave 2 (`V2.1`,
 Decisions `W2-D1`–`W2-D7`, **100% Landed**) codebases are implemented across
 `server/`, `web/`, `mac/`, `presidio/`, `zoho-worker/`, `finance-worker/`,
-`pdf-unlock/`, and `deploy/` (with automated tests and 8 required CI jobs in
-`.github/workflows/checks.yml`). The build goes in milestones, each a GitHub
+`pdf-unlock/`, and `deploy/` (with automated tests and 11 CI checks: 9 jobs in
+`.github/workflows/checks.yml` including Semgrep OSS + 2 jobs in
+`.github/workflows/codeql.yml`). The build goes in milestones, each a GitHub
 milestone:
 
 | Milestone | Scope |
@@ -193,7 +194,8 @@ resolve it yourself.
      upfront authorizes an autonomous wave/goal (e.g. `/goal Run Wave C
      autonomously`), agents may automatically mark PRs Ready and squash-merge
      (`gh pr merge --squash --delete-branch`) without per-PR prompts once **all**
-     gates pass: 8/8 CI green, Playwright 3-viewport E2E pass (code PRs),
+     gates pass: 11/11 CI green (9 jobs in `checks.yml` incl. Semgrep OSS + 2
+     CodeQL jobs), Playwright 3-viewport E2E pass (code PRs),
      independent adversarial review `CLEAN` (`0 Critical, 0 Major`), risk-tiered
      CodeRabbit pass/re-review complete, and `0` unresolved review threads.
      Always **stop and ask the owner** only on the 4 hard triggers: (a) a new

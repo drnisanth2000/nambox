@@ -40,6 +40,8 @@ const SAFE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]{1,80}$/;
 const CLOSED_FRONTMATTER_RE = /^---\r?\n[\s\S]+?\r?\n---(?:\r?\n|$)/;
 const STRICT_JSON_LD_SCRIPT_RE = /<script\s+type=["']application\/ld\+json["']\s*>([\s\S]*?)<\/script>/gi;
+const STRICT_ASTRO_INLINE_JSON_LD_RE =
+  /<script\s+type=["']application\/ld\+json["']\s+is:inline\s+set:html=\{("(?:\\.|[^"\\])*")\}\s*\/>/gi;
 const DANGEROUS_HTML_TAG_RE = /<(?:iframe|object|embed|svg|style|form|base|meta|link)\b/i;
 const INLINE_EVENT_HANDLER_RE = /\bon[a-z]+\s*=/i;
 const DANGEROUS_URI_RE = /\b(?:javascript|vbscript|data)\s*:/i;
@@ -57,10 +59,28 @@ export function assertSafeYoutubeUrl(rawUrl: string): string {
   return str;
 }
 
+function assertValidJsonLdBody(jsonBody: string): void {
+  if (!jsonBody || /<\/script/i.test(jsonBody)) {
+    throw new PublishGateError(422, 'unsafe_astro_mdx', 'Invalid JSON-LD script block in Astro MDX');
+  }
+  try {
+    const parsed: unknown = JSON.parse(jsonBody);
+    if (typeof parsed !== 'object' || parsed === null) {
+      throw new Error('JSON-LD must be an object or array');
+    }
+  } catch {
+    throw new PublishGateError(
+      422,
+      'unsafe_astro_mdx',
+      'JSON-LD script block in Astro MDX must be strictly valid JSON',
+    );
+  }
+}
+
 /**
  * Validates MDX payload before committing to Astro repo:
  * - Requires closed YAML frontmatter (`---\n...\n---`)
- * - Allows ONLY `<script type="application/ld+json">` with valid `JSON.parse()` body (zero JS/JSX)
+ * - Allows ONLY `<script type="application/ld+json">` (or Astro `is:inline set:html={...}`) with valid `JSON.parse()` body
  * - Blocks raw `<script>`, `<iframe`, `<svg`, `<style`, inline `on*=` handlers, `javascript:`/`data:` URIs,
  *   and top-level MDX `import`/`export` statements.
  */
@@ -78,23 +98,22 @@ export function validateAstroMdxPayload(slug: string, mdxContent: string): void 
   }
 
   // Strip & validate allowed JSON-LD script blocks first
-  const stripped = trimmed.replace(STRICT_JSON_LD_SCRIPT_RE, (_full, inner: string) => {
-    const jsonBody = inner.trim();
-    if (!jsonBody || /<\/script/i.test(jsonBody)) {
-      throw new PublishGateError(422, 'unsafe_astro_mdx', 'Invalid JSON-LD script block in Astro MDX');
-    }
+  const strippedInline = trimmed.replace(STRICT_ASTRO_INLINE_JSON_LD_RE, (_full, encodedJsonStr: string) => {
+    let decoded: unknown;
     try {
-      const parsed: unknown = JSON.parse(jsonBody);
-      if (typeof parsed !== 'object' || parsed === null) {
-        throw new Error('JSON-LD must be an object or array');
-      }
+      decoded = JSON.parse(encodedJsonStr);
     } catch {
-      throw new PublishGateError(
-        422,
-        'unsafe_astro_mdx',
-        'JSON-LD script block in Astro MDX must be strictly valid JSON',
-      );
+      throw new PublishGateError(422, 'unsafe_astro_mdx', 'Invalid set:html JSON-LD string literal in Astro MDX');
     }
+    if (typeof decoded !== 'string') {
+      throw new PublishGateError(422, 'unsafe_astro_mdx', 'Invalid set:html JSON-LD string literal in Astro MDX');
+    }
+    assertValidJsonLdBody(decoded.trim());
+    return '';
+  });
+
+  const stripped = strippedInline.replace(STRICT_JSON_LD_SCRIPT_RE, (_full, inner: string) => {
+    assertValidJsonLdBody(inner.trim());
     return '';
   });
 

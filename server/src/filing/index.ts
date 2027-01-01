@@ -25,6 +25,7 @@ export {
   DEFAULT_GDRIVE_TIMEOUT_MS,
   GDRIVE_AUTH_ENDPOINT,
   GDRIVE_FILES_ENDPOINT,
+  GDRIVE_READONLY_SCOPE,
   GDRIVE_REQUIRED_SCOPE,
   GDRIVE_TOKEN_SECRET_NAME,
   GDRIVE_UPLOAD_ENDPOINT,
@@ -34,10 +35,12 @@ export {
   GDriveApiError,
   GDriveScopeError,
   HttpGDriveClient,
+  assertAllowedDriveScope,
   assertDriveFileScopeOnly,
   buildDriveAuthUrl,
   createDrivePkceState,
   deleteGDriveToken,
+  hasDriveReadonlyScope,
   hashPdfBytes,
   loadGDriveToken,
   saveGDriveToken,
@@ -77,4 +80,9 @@ export {
   type ServerPdfUnlockRequest,
   type ServerPdfUnlockResponse,
 } from './serverPdfUnlock.js';
-export { mountFilingRoutes, type FilingRouteDeps } from './routes.js';
+export {
+  DrivePkceStore,
+  mountFilingRoutes,
+  type DrivePkceEntry,
+  type FilingRouteDeps,
+} from './routes.js';

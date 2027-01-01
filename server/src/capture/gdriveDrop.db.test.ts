@@ -280,4 +280,79 @@ describe('Google Drive Inbox-Drop real Postgres integration (W2-D7, RLS, §11 ap
     ).rejects.toThrow(/already executing/i);
     await store.releaseDocExportClaim(pB.id);
   });
+
+  it('persists PUT /api/v1/inbox-drop/settings in real Postgres via SettingsConfigService and preserves audit chain integrity', async () => {
+    const { randomBytes } = await import('node:crypto');
+    const { Keyring, SecretStore } = await import('../secrets/index.js');
+    const { SettingsConfigService } = await import('../setup/SettingsConfigService.js');
+    const { GDRIVE_REQUIRED_SCOPE } = await import('../filing/index.js');
+
+    const appSql = db.as('nambox_app');
+    const keyring = new Keyring([{ version: 1, key: randomBytes(32) }]);
+    const secrets = new SecretStore(appSql, keyring);
+    const settingsConfig = new SettingsConfigService({ secrets, tenantId });
+    const serverApi = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const gdrive = new FakeGDriveClient();
+    const store = createDbGDriveDropStore(appSql, tenantId, serverApi);
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+      allowGDriveReadonly: async () => (await settingsConfig.getGDriveReadonlySettings()).allow_gdrive_readonly,
+      getConnectedScope: async () => GDRIVE_REQUIRED_SCOPE,
+    });
+    const app = createApp({
+      tenantId,
+      settingsConfig,
+      inboxDrop: { service },
+    });
+
+    // Enable opt-in -> persisted in real Postgres SecretStore
+    const enableRes = await app.request('/api/v1/inbox-drop/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ allow_gdrive_readonly: true }),
+    });
+    expect(enableRes.status).toBe(200);
+    expect(await enableRes.json()).toEqual({
+      allow_gdrive_readonly: true,
+      has_readonly_scope: false,
+      scope: GDRIVE_REQUIRED_SCOPE,
+      reconnect_required: true,
+    });
+
+    // GET /api/v1/inbox-drop/status reads persisted true
+    const statusAfterEnable = await app.request('/api/v1/inbox-drop/status');
+    expect(statusAfterEnable.status).toBe(200);
+    expect(await statusAfterEnable.json()).toMatchObject({
+      connected: true,
+      allow_gdrive_readonly: true,
+      has_readonly_scope: false,
+      scope: GDRIVE_REQUIRED_SCOPE,
+    });
+
+    // Disable opt-in -> persisted false
+    const disableRes = await app.request('/api/v1/inbox-drop/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ allow_gdrive_readonly: false }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect(await disableRes.json()).toEqual({
+      allow_gdrive_readonly: false,
+      has_readonly_scope: false,
+      scope: GDRIVE_REQUIRED_SCOPE,
+      reconnect_required: false,
+    });
+
+    const statusAfterDisable = await app.request('/api/v1/inbox-drop/status');
+    expect(statusAfterDisable.status).toBe(200);
+    expect(await statusAfterDisable.json()).toMatchObject({
+      allow_gdrive_readonly: false,
+      has_readonly_scope: false,
+    });
+
+    const chain = await withTenant(appSql, tenantId, (tx) => verifyAuditChain(tx));
+    expect(chain.ok).toBe(true);
+  });
 });

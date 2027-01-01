@@ -16,10 +16,16 @@ export const OPENROUTER_API_KEY_SECRET_KEY = 'openrouter_api_key';
 export const TAXONOMY_CONFIG_SECRET_KEY = 'taxonomy_config';
 export const PDF_UNLOCK_SETTINGS_SECRET_KEY = 'pdf_unlock_settings';
 export const PDF_UNLOCK_PASSWORD_KEY_PREFIX = 'pdf_unlock_pw_';
+export const GDRIVE_READONLY_SETTINGS_SECRET_KEY = 'gdrive_readonly_optin_settings';
 
 export interface PdfUnlockSettingsPublic {
   /** W2-D4 opt-in flag (default `false` — Mac-only qpdf remains default). */
   allow_server_pdf_unlock: boolean;
+}
+
+export interface GDriveReadonlySettings {
+  /** Explicit opt-in flag for Google Drive `drive.readonly` scope (default `false` — `drive.file` only). */
+  allow_gdrive_readonly: boolean;
 }
 
 export const OPENROUTER_DEFAULT_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -1185,6 +1191,39 @@ export class SettingsConfigService {
     await this.secrets.put(
       this.tenantId,
       PDF_UNLOCK_SETTINGS_SECRET_KEY,
+      JSON.stringify(next),
+      this.ownerActor,
+    );
+    return next;
+  }
+
+  /** Returns tenant opt-in flag for Google Drive `drive.readonly` scope (default `false`). */
+  async getGDriveReadonlySettings(): Promise<GDriveReadonlySettings> {
+    const raw = await this.secrets.get(this.tenantId, GDRIVE_READONLY_SETTINGS_SECRET_KEY);
+    if (!raw) return { allow_gdrive_readonly: false };
+    try {
+      const parsed = JSON.parse(raw) as { allow_gdrive_readonly?: unknown };
+      return { allow_gdrive_readonly: parsed.allow_gdrive_readonly === true };
+    } catch {
+      return { allow_gdrive_readonly: false };
+    }
+  }
+
+  /** Persists tenant opt-in flag for Google Drive `drive.readonly` scope via SecretStore. */
+  async saveGDriveReadonlySettings(raw: unknown): Promise<GDriveReadonlySettings> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new ApiError(422, 'invalid_params', 'Google Drive Inbox-Drop settings must be a JSON object');
+    }
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.allow_gdrive_readonly !== 'boolean') {
+      throw new ApiError(422, 'invalid_params', 'allow_gdrive_readonly must be a boolean');
+    }
+    const next: GDriveReadonlySettings = {
+      allow_gdrive_readonly: obj.allow_gdrive_readonly,
+    };
+    await this.secrets.put(
+      this.tenantId,
+      GDRIVE_READONLY_SETTINGS_SECRET_KEY,
       JSON.stringify(next),
       this.ownerActor,
     );

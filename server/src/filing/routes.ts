@@ -5,13 +5,18 @@ import type { FilingTarget, NamBoxApi } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { Actor } from '../db/records.js';
 import {
+  assertAllowedDriveScope,
   buildDriveAuthUrl,
   createDrivePkceState,
   deleteGDriveToken,
+  GDRIVE_READONLY_SCOPE,
   GDRIVE_REQUIRED_SCOPE,
   GDriveApiError,
   GDriveScopeError,
+  hasDriveReadonlyScope,
   loadGDriveToken,
+  saveGDriveToken,
+  verifyOAuthState,
   wipeBuffer,
   type GDriveClient,
   type GDriveSecretStore,
@@ -27,16 +32,100 @@ import {
 } from './orchestrator.js';
 import { ServerPdfUnlockError, type ServerPdfUnlocker } from './serverPdfUnlock.js';
 
+export interface DrivePkceEntry {
+  codeVerifier: string;
+  allowReadonly: boolean;
+  expiresAt: number;
+}
+
+/**
+ * Bounded, single-use in-memory PKCE store for Google Drive OAuth callbacks (V2-25).
+ * Enforces constant-time state lookup via `verifyOAuthState`, 10-minute TTL, max 50 entries,
+ * and immediate deletion on consume.
+ */
+export class DrivePkceStore {
+  private readonly entries = new Map<string, DrivePkceEntry>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+  private readonly now: () => number;
+
+  constructor(opts: { maxEntries?: number; ttlMs?: number; now?: () => number } = {}) {
+    this.maxEntries = opts.maxEntries ?? 50;
+    this.ttlMs = opts.ttlMs ?? 10 * 60_000;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  private prune(currentNow: number): void {
+    for (const [k, v] of this.entries) {
+      if (v.expiresAt <= currentNow) {
+        this.entries.delete(k);
+      }
+    }
+  }
+
+  put(state: string, codeVerifier: string, allowReadonly = false): void {
+    const currentNow = this.now();
+    this.prune(currentNow);
+    if (!this.entries.has(state) && this.entries.size >= this.maxEntries) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.entries.delete(oldestKey);
+      }
+    }
+    this.entries.set(state, {
+      codeVerifier,
+      allowReadonly,
+      expiresAt: currentNow + this.ttlMs,
+    });
+  }
+
+  consume(receivedState: string): DrivePkceEntry | null {
+    if (!receivedState) return null;
+    const currentNow = this.now();
+    let matchedKey: string | null = null;
+    let matchedEntry: DrivePkceEntry | null = null;
+    for (const [storedState, entry] of this.entries) {
+      if (verifyOAuthState(storedState, receivedState)) {
+        matchedKey = storedState;
+        matchedEntry = entry;
+      }
+    }
+    if (matchedKey !== null) {
+      this.entries.delete(matchedKey);
+    }
+    this.prune(currentNow);
+    if (!matchedEntry || matchedEntry.expiresAt <= currentNow) {
+      return null;
+    }
+    return matchedEntry;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
 export interface FilingRouteDeps {
   records?: Pick<NamBoxApi, 'createActionProposal'>;
   secretStore?: GDriveSecretStore;
   tenantId?: string;
   gdrive?: GDriveClient;
   oauthClientId?: string;
+  oauthClientSecret?: string;
   oauthRedirectUri?: string;
+  /** Bounded single-use PKCE store for `/filing/drive/auth-url` and `/filing/drive/callback`. */
+  pkceStore?: DrivePkceStore;
+  /** Injectable fetch implementation for Google OAuth token exchange in tests. */
+  oauthTokenFetch?: typeof globalThis.fetch;
   rootFolderName?: string;
   /** Whether a Mac helper device is available/paired. */
   macAvailable?: boolean | (() => boolean | Promise<boolean>);
+  /** Explicit tenant opt-in flag for Google Drive `drive.readonly` scope (default false). */
+  allowGDriveReadonly?: boolean | (() => boolean | Promise<boolean>);
   /** W2-D4 opt-in flag for server-side in-memory PDF unlock (default false). */
   allowServerPdfUnlock?: boolean | (() => Promise<boolean>);
   /** W2-D4 optional in-memory PyMuPDF unlock client (only used when opted in). */
@@ -49,7 +138,7 @@ export interface FilingRouteDeps {
     opts?: { unlockedPdfBytes?: Buffer },
   ) => Promise<ExecuteFilingOutcome>;
   /** Called with generated PKCE verifier (never returned in HTTP response). */
-  onPkceCreated?: (state: string, codeVerifier: string) => void | Promise<void>;
+  onPkceCreated?: (state: string, codeVerifier: string, meta?: { allowReadonly: boolean }) => void | Promise<void>;
   /** Called after token removal and cache flush on disconnect. */
   onDisconnected?: () => void | Promise<void>;
   /** Optional hook fired after POST /filing/propose creates a pending proposal (e.g. SSE invalidation). */
@@ -100,12 +189,16 @@ async function readJson(c: Context): Promise<{ ok: true; value: Record<string, u
  * - GET  `/filing/status`
  * - POST `/filing/preview`
  * - POST `/filing/drive/auth-url`
+ * - GET  `/filing/drive/callback`
+ * - POST `/filing/drive/callback`
  * - POST `/filing/drive/disconnect`
  * - POST `/filing/propose`
  */
 export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
   const rootFolderName = deps.rootFolderName ?? deps.gdrive?.getStatus().rootFolderName ?? DEFAULT_FILING_ROOT;
   const actor: Actor = deps.actor ?? (deps.tenantId ? { id: deps.tenantId, kind: 'owner' } : { id: null, kind: 'system' });
+  const oauthTokenFetch = deps.oauthTokenFetch ?? ((...args) => globalThis.fetch(...args));
+  let disconnectEpoch = 0;
 
   api.get('/filing/status', async (c) => {
     let connected = false;
@@ -134,6 +227,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
       gdrive: {
         connected,
         scope,
+        has_readonly_scope: connected && hasDriveReadonlyScope(scope),
         root_folder_name: resolvedRoot,
       },
       mac: {
@@ -188,6 +282,12 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         422,
       );
     }
+    if (body.include_readonly !== undefined && typeof body.include_readonly !== 'boolean') {
+      return c.json(
+        { code: 'invalid_params', message: 'include_readonly must be a boolean.' },
+        422,
+      );
+    }
     const clientId = deps.oauthClientId?.trim();
     const redirectUri = deps.oauthRedirectUri?.trim();
     if (!clientId || !redirectUri) {
@@ -196,28 +296,56 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         503,
       );
     }
-    if (!deps.onPkceCreated) {
+    if (!deps.pkceStore && !deps.onPkceCreated) {
       return c.json(
         { code: 'gdrive_oauth_not_configured', message: 'Google Drive OAuth PKCE storage is not configured on this server.' },
         503,
       );
     }
 
+    const allowReadonly = typeof deps.allowGDriveReadonly === 'function'
+      ? Boolean(await deps.allowGDriveReadonly())
+      : deps.allowGDriveReadonly === true;
+    const requestedScopeHasReadonly = typeof body.scope === 'string' && hasDriveReadonlyScope(body.scope);
+    if ((body.include_readonly === true || requestedScopeHasReadonly) && !allowReadonly) {
+      return c.json(
+        {
+          code: 'invalid_scope',
+          message: 'Enable the Inbox-Drop drive.readonly opt-in in Settings first.',
+        },
+        422,
+      );
+    }
+
+    const effectiveAllowReadonly = allowReadonly && body.include_readonly !== false;
+    const rawScope = typeof body.scope === 'string'
+      ? (body.include_readonly === true ? `${body.scope} ${GDRIVE_READONLY_SCOPE}` : body.scope)
+      : (effectiveAllowReadonly
+        ? `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`
+        : GDRIVE_REQUIRED_SCOPE);
+
     const pkce = createDrivePkceState();
     try {
+      const normalizedScope = assertAllowedDriveScope(rawScope, {
+        allowReadonly: effectiveAllowReadonly,
+      });
       const authUrl = buildDriveAuthUrl({
         clientId,
         redirectUri,
         codeChallenge: pkce.codeChallenge,
         state: pkce.state,
-        ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
+        scope: normalizedScope,
+        allowReadonly: effectiveAllowReadonly,
       });
-      await deps.onPkceCreated(pkce.state, pkce.codeVerifier);
+      deps.pkceStore?.put(pkce.state, pkce.codeVerifier, effectiveAllowReadonly);
+      await deps.onPkceCreated?.(pkce.state, pkce.codeVerifier, {
+        allowReadonly: effectiveAllowReadonly,
+      });
       // Never return code_verifier over HTTP.
       return c.json({
         auth_url: authUrl,
         state: pkce.state,
-        scope: GDRIVE_REQUIRED_SCOPE,
+        scope: normalizedScope,
         code_challenge_method: pkce.codeChallengeMethod,
       });
     } catch (err) {
@@ -228,15 +356,194 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     }
   });
 
+  type DriveCallbackExchangeOutcome =
+    | { ok: true; scope: string; hasReadonlyScope: boolean }
+    | { ok: false; status: 400 | 409 | 422 | 502 | 503; code: string; message: string };
+
+  async function completeDriveOAuthCallback(
+    code: string,
+    state: string,
+  ): Promise<DriveCallbackExchangeOutcome> {
+    const trimmedCode = code.trim();
+    const trimmedState = state.trim();
+    if (!trimmedCode || !trimmedState) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_oauth_callback',
+        message: 'Google Drive OAuth callback requires non-empty code and state.',
+      };
+    }
+    const clientId = deps.oauthClientId?.trim();
+    const clientSecret = deps.oauthClientSecret?.trim();
+    const redirectUri = deps.oauthRedirectUri?.trim();
+    if (!clientId || !clientSecret || !redirectUri || !deps.pkceStore || !deps.secretStore || !deps.tenantId) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'gdrive_oauth_not_configured',
+        message: 'Google Drive OAuth callback is not configured on this server.',
+      };
+    }
+
+    const pkce = deps.pkceStore.consume(trimmedState);
+    if (!pkce) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'invalid_oauth_state',
+        message: 'Invalid or expired Google Drive OAuth state. Please try connecting again.',
+      };
+    }
+
+    const epoch = disconnectEpoch;
+    let tokenRes: Response;
+    try {
+      tokenRes = await oauthTokenFetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code: trimmedCode,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          code_verifier: pkce.codeVerifier,
+          grant_type: 'authorization_code',
+        }).toString(),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: 'gdrive_token_exchange_failed',
+        message: 'Google Drive token exchange failed. Please try connecting again.',
+      };
+    }
+    if (!tokenRes.ok) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'gdrive_token_exchange_failed',
+        message: 'Google Drive token exchange failed. Please try connecting again.',
+      };
+    }
+    const tokenJson = (await tokenRes.json().catch(() => null)) as {
+      access_token?: unknown;
+      refresh_token?: unknown;
+      expires_in?: unknown;
+      scope?: unknown;
+    } | null;
+    if (!tokenJson || typeof tokenJson.access_token !== 'string' || !tokenJson.access_token) {
+      return {
+        ok: false,
+        status: 502,
+        code: 'gdrive_token_exchange_failed',
+        message: 'Google Drive token exchange did not return an access token.',
+      };
+    }
+
+    const tenantAllowsReadonly = typeof deps.allowGDriveReadonly === 'function'
+      ? Boolean(await deps.allowGDriveReadonly())
+      : deps.allowGDriveReadonly === true;
+    const allowReadonly = pkce.allowReadonly && tenantAllowsReadonly;
+    const rawScope = typeof tokenJson.scope === 'string' ? tokenJson.scope : '';
+    const expiresAt = typeof tokenJson.expires_in === 'number' && tokenJson.expires_in > 0
+      ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString()
+      : undefined;
+
+    if (disconnectEpoch !== epoch) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'gdrive_disconnected',
+        message: 'Google Drive was disconnected while authorization was completing.',
+      };
+    }
+
+    let normalizedScope: string;
+    try {
+      normalizedScope = assertAllowedDriveScope(rawScope, { allowReadonly });
+      await saveGDriveToken(
+        deps.secretStore,
+        deps.tenantId,
+        {
+          access_token: tokenJson.access_token,
+          ...(typeof tokenJson.refresh_token === 'string' && tokenJson.refresh_token
+            ? { refresh_token: tokenJson.refresh_token }
+            : {}),
+          scope: normalizedScope,
+          ...(expiresAt ? { expires_at: expiresAt } : {}),
+          root_folder_name: rootFolderName,
+        },
+        actor,
+        { allowReadonly },
+      );
+    } catch (err) {
+      if (err instanceof GDriveScopeError) {
+        return {
+          ok: false,
+          status: 422,
+          code: 'invalid_scope',
+          message: err.message,
+        };
+      }
+      throw err;
+    }
+
+    deps.gdrive?.clearCache();
+    return {
+      ok: true,
+      scope: normalizedScope,
+      hasReadonlyScope: hasDriveReadonlyScope(normalizedScope),
+    };
+  }
+
+  api.get('/filing/drive/callback', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const oauthError = c.req.query('error')?.trim();
+    if (oauthError) {
+      return c.redirect('/settings', 302);
+    }
+    const code = c.req.query('code') ?? '';
+    const state = c.req.query('state') ?? '';
+    const outcome = await completeDriveOAuthCallback(code, state);
+    if (!outcome.ok) {
+      return c.json({ code: outcome.code, message: outcome.message }, outcome.status);
+    }
+    return c.redirect('/settings', 302);
+  });
+
+  api.post('/filing/drive/callback', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const parsed = await readJson(c);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.value;
+    const code = typeof body.code === 'string' ? body.code : '';
+    const state = typeof body.state === 'string' ? body.state : '';
+    const outcome = await completeDriveOAuthCallback(code, state);
+    if (!outcome.ok) {
+      return c.json({ code: outcome.code, message: outcome.message }, outcome.status);
+    }
+    return c.json({
+      ok: true,
+      connected: true,
+      scope: outcome.scope,
+      has_readonly_scope: outcome.hasReadonlyScope,
+    });
+  });
+
   api.post('/filing/drive/disconnect', async (c) => {
     const parsed = await readJson(c);
     if (!parsed.ok) return parsed.response;
+    disconnectEpoch += 1;
     let removed = false;
     if (deps.secretStore && deps.tenantId) {
       removed = await deleteGDriveToken(deps.secretStore, deps.tenantId, actor);
     }
     const cacheCleared = Boolean(deps.gdrive);
     deps.gdrive?.clearCache();
+    deps.pkceStore?.clear();
     await deps.onDisconnected?.();
     return c.json({
       ok: true,

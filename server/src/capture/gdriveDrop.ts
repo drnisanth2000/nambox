@@ -23,9 +23,11 @@ import { withTenant } from '../db/tenant.js';
 import {
   assertAllowedFilingPath,
   type CaCategory,
+  GDRIVE_REQUIRED_SCOPE,
   GDriveApiError,
   type GDriveClient,
   type GDriveListedFile,
+  hasDriveReadonlyScope,
   hashPdfBytes,
   MAX_GDRIVE_DROP_FILE_BYTES,
   sanitizePathSegment,
@@ -176,6 +178,9 @@ export interface GDriveDropStatus {
   last_sync_result: Omit<GDriveDropSyncResult, 'records'> | null;
   synced_count: number;
   pdf_text_extraction_enabled: boolean;
+  allow_gdrive_readonly: boolean;
+  has_readonly_scope: boolean;
+  scope: string;
 }
 
 const MONTH_MAP: Record<string, number> = {
@@ -533,6 +538,8 @@ export interface GDriveInboxDropServiceOptions {
   folderPath?: string;
   serverPdfUnlocker?: ServerPdfUnlocker;
   allowServerPdfUnlock?: () => Promise<boolean>;
+  allowGDriveReadonly?: () => Promise<boolean>;
+  getConnectedScope?: () => Promise<string | null>;
   onRecordChanged?: (recordId: string) => void;
   onActionProposalCreated?: () => void;
   now?: () => Date;
@@ -545,6 +552,8 @@ export class GDriveInboxDropService {
   private readonly folderPath: string;
   private readonly serverPdfUnlocker: ServerPdfUnlocker | undefined;
   private readonly allowServerPdfUnlock: (() => Promise<boolean>) | undefined;
+  private readonly allowGDriveReadonly: (() => Promise<boolean>) | undefined;
+  private readonly getConnectedScope: (() => Promise<string | null>) | undefined;
   private readonly onRecordChanged: ((recordId: string) => void) | undefined;
   private readonly onActionProposalCreated: (() => void) | undefined;
   private readonly now: () => Date;
@@ -563,6 +572,8 @@ export class GDriveInboxDropService {
     this.folderPath = assertAllowedFilingPath(opts.folderPath ?? INBOX_DROP_FOLDER_PATH);
     this.serverPdfUnlocker = opts.serverPdfUnlocker;
     this.allowServerPdfUnlock = opts.allowServerPdfUnlock;
+    this.allowGDriveReadonly = opts.allowGDriveReadonly;
+    this.getConnectedScope = opts.getConnectedScope;
     this.onRecordChanged = opts.onRecordChanged;
     this.onActionProposalCreated = opts.onActionProposalCreated;
     this.now = opts.now ?? (() => new Date());
@@ -602,6 +613,11 @@ export class GDriveInboxDropService {
     const pdfEnabled = Boolean(
       this.serverPdfUnlocker && (await this.allowServerPdfUnlock?.().catch(() => false)),
     );
+    const allowReadonly = Boolean(await this.allowGDriveReadonly?.().catch(() => false));
+    const connectedScope = connected
+      ? (await this.getConnectedScope?.().catch(() => null)) || this.gdrive.getStatus().scope || GDRIVE_REQUIRED_SCOPE
+      : GDRIVE_REQUIRED_SCOPE;
+    const hasReadonlyScope = connected && hasDriveReadonlyScope(connectedScope);
     return {
       connected,
       folder_path: this.folderPath,
@@ -610,6 +626,9 @@ export class GDriveInboxDropService {
       last_sync_result: this.lastSyncResult,
       synced_count: stats.count,
       pdf_text_extraction_enabled: pdfEnabled,
+      allow_gdrive_readonly: allowReadonly,
+      has_readonly_scope: hasReadonlyScope,
+      scope: connectedScope,
     };
   }
 

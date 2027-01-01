@@ -260,6 +260,8 @@ export interface ApiRouterDeps {
     | 'resolveActiveProviderCredentials'
     | 'getPdfUnlockSettings'
     | 'savePdfUnlockSettings'
+    | 'getGDriveReadonlySettings'
+    | 'saveGDriveReadonlySettings'
     | 'saveSealedPdfPassword'
     | 'removeSealedPdfPassword'
   >>;
@@ -466,6 +468,37 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
       }
       const token = readSessionCookie(c.req.header('cookie'));
       if (!token) {
+        if (
+          c.req.method.toUpperCase() === 'GET'
+          && normalizeApiPath(c.req.path).replace(/\/+$/, '') === '/filing/drive/callback'
+        ) {
+          const code = c.req.query('code')?.trim() ?? '';
+          const state = c.req.query('state')?.trim() ?? '';
+          const continueHref = code && state
+            ? `/api/v1/filing/drive/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`
+            : '/settings';
+          const safeHref = continueHref
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#39;');
+          c.header(
+            'Content-Security-Policy',
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+          );
+          c.header('Cache-Control', 'no-store');
+          c.header('Referrer-Policy', 'no-referrer');
+          return c.html(
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Complete Google Drive connection</title></head>'
+            + '<body style="font-family:system-ui,sans-serif;max-width:480px;margin:64px auto;padding:0 16px;">'
+            + '<h1>Complete Google Drive connection</h1>'
+            + '<p>Click below to finish connecting Google Drive inside your NamBox session.</p>'
+            + `<p><a href="${safeHref}">Complete Google Drive connection</a></p>`
+            + '</body></html>',
+            200,
+          );
+        }
         return c.json({ code: 'unauthenticated', message: 'Sign in with your passkey to continue' }, 401);
       }
       const cached = sessionCache.getWithStatus(token);
@@ -1378,6 +1411,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.devices
       ? { macAvailable: async () => (await deps.devices!.listDevices()).some((d) => d.revoked_at === null) }
       : {}),
+    ...(deps.settingsConfig?.getGDriveReadonlySettings
+      ? {
+          allowGDriveReadonly: async () =>
+            (await deps.settingsConfig!.getGDriveReadonlySettings!()).allow_gdrive_readonly,
+        }
+      : {}),
     onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.filing,
   });
@@ -1791,6 +1830,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   mountGDriveDropRoutes(api, {
+    ...(deps.settingsConfig?.saveGDriveReadonlySettings
+      ? {
+          saveReadonlySetting: (allow: boolean) =>
+            deps.settingsConfig!.saveGDriveReadonlySettings!({ allow_gdrive_readonly: allow }),
+        }
+      : {}),
     ...deps.inboxDrop,
   });
 

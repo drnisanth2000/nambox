@@ -66,11 +66,15 @@ import {
 import {
   createDbFilingStore,
   createHttpServerPdfUnlocker,
+  DrivePkceStore,
   executeApprovedFiling,
   GDriveApiError,
+  GDriveScopeError,
+  hasDriveReadonlyScope,
   HttpGDriveClient,
   loadGDriveToken,
   saveGDriveToken,
+  type GDriveSecretStore,
 } from './filing/index.js';
 import { SnippetService } from './snippets/index.js';
 import { StoryService } from './stories/index.js';
@@ -113,6 +117,108 @@ export function parseAllowedHosts(raw: string | undefined): string[] | undefined
     }
   }
   return hosts.length > 0 ? [...new Set(hosts)] : undefined;
+}
+
+export interface GDriveAccessTokenGetterOptions {
+  secrets: GDriveSecretStore;
+  tenantId: string;
+  allowGDriveReadonly: () => Promise<boolean>;
+  gdriveClientId?: string;
+  gdriveClientSecret?: string;
+  fetchFn?: typeof globalThis.fetch;
+  now?: () => number;
+}
+
+/**
+ * Resolves a valid Google Drive access token, refreshing when within 60s of expiry.
+ * Preserves an already-stored token's `drive.readonly` scope during refresh even if the
+ * owner toggled opt-in off before reconnecting, while never allowing refresh to elevate a
+ * `drive.file`-only token when opt-in is `false` (fails closed with 401 GDriveApiError).
+ */
+export function createGDriveAccessTokenGetter(
+  opts: GDriveAccessTokenGetterOptions,
+): () => Promise<string> {
+  const fetchFn = opts.fetchFn ?? ((...args) => globalThis.fetch(...args));
+  const now = opts.now ?? (() => Date.now());
+
+  return async () => {
+    const token = await loadGDriveToken(opts.secrets, opts.tenantId);
+    if (!token?.access_token) {
+      throw new GDriveApiError('Google Drive is not connected for this tenant.', 401);
+    }
+    const expMs = token.expires_at ? Date.parse(token.expires_at) : Number.NaN;
+    const needsRefresh = !Number.isNaN(expMs) && expMs <= now() + 60_000;
+    if (!needsRefresh) {
+      return token.access_token;
+    }
+    if (!token.refresh_token || !opts.gdriveClientId || !opts.gdriveClientSecret) {
+      throw new GDriveApiError(
+        'Google Drive access token expired; please reconnect Google Drive in Settings.',
+        401,
+      );
+    }
+    const refreshRes = await fetchFn('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: opts.gdriveClientId,
+        client_secret: opts.gdriveClientSecret,
+        refresh_token: token.refresh_token,
+        grant_type: 'refresh_token',
+      }).toString(),
+    });
+    if (!refreshRes.ok) {
+      throw new GDriveApiError(
+        'Google Drive token refresh failed; please reconnect Google Drive in Settings.',
+        401,
+      );
+    }
+    const refreshed = (await refreshRes.json()) as {
+      access_token?: string;
+      expires_in?: number;
+      scope?: string;
+    };
+    if (!refreshed.access_token) {
+      throw new GDriveApiError(
+        'Google Drive token refresh returned no access token; please reconnect Google Drive.',
+        401,
+      );
+    }
+    const nextExpiresAt = typeof refreshed.expires_in === 'number' && refreshed.expires_in > 0
+      ? new Date(now() + refreshed.expires_in * 1000).toISOString()
+      : token.expires_at;
+    const latest = await loadGDriveToken(opts.secrets, opts.tenantId);
+    if (!latest) {
+      throw new GDriveApiError('Google Drive was disconnected during token refresh.', 401);
+    }
+    if (latest.access_token !== token.access_token || latest.scope !== token.scope) {
+      return latest.access_token;
+    }
+    const allowReadonly = (await opts.allowGDriveReadonly()) || hasDriveReadonlyScope(token.scope);
+    try {
+      await saveGDriveToken(
+        opts.secrets,
+        opts.tenantId,
+        {
+          ...token,
+          access_token: refreshed.access_token,
+          ...(nextExpiresAt ? { expires_at: nextExpiresAt } : {}),
+          ...(refreshed.scope ? { scope: refreshed.scope } : {}),
+        },
+        { kind: 'system', id: null },
+        { allowReadonly },
+      );
+    } catch (err) {
+      if (err instanceof GDriveScopeError) {
+        throw new GDriveApiError(
+          'Google Drive token scope changed; please reconnect Google Drive in Settings.',
+          401,
+        );
+      }
+      throw err;
+    }
+    return refreshed.access_token;
+  };
 }
 
 function constantTimeEquals(a: string | null, b: string): boolean {
@@ -324,6 +430,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         : undefined;
       const allowServerPdfUnlock = async () =>
         (await settingsConfig.getPdfUnlockSettings()).allow_server_pdf_unlock;
+      const allowGDriveReadonly = async () =>
+        (await settingsConfig.getGDriveReadonlySettings()).allow_gdrive_readonly;
       const resolvePdfPassword = async (proposal: { params: Record<string, unknown> }) => {
         const hash = typeof proposal.params.attachment_hash === 'string'
           ? proposal.params.attachment_hash.trim().toLowerCase()
@@ -336,73 +444,26 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       };
       const filingStore = createDbFilingStore(sql, tenantId, appOpts.records as ServerApi);
       const gdriveClient = new HttpGDriveClient({
-        getAccessToken: async () => {
-          const token = await loadGDriveToken(secrets, tenantId);
-          if (!token?.access_token) {
-            throw new GDriveApiError('Google Drive is not connected for this tenant.', 401);
-          }
-          const expMs = token.expires_at ? Date.parse(token.expires_at) : Number.NaN;
-          const needsRefresh = !Number.isNaN(expMs) && expMs <= Date.now() + 60_000;
-          if (!needsRefresh) {
-            return token.access_token;
-          }
-          if (!token.refresh_token || !gdriveClientId || !gdriveClientSecret) {
-            throw new GDriveApiError(
-              'Google Drive access token expired; please reconnect Google Drive in Settings.',
-              401,
-            );
-          }
-          const refreshRes = await fetch('https://oauth2.googleapis.com/token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              client_id: gdriveClientId,
-              client_secret: gdriveClientSecret,
-              refresh_token: token.refresh_token,
-              grant_type: 'refresh_token',
-            }).toString(),
-          });
-          if (!refreshRes.ok) {
-            throw new GDriveApiError(
-              'Google Drive token refresh failed; please reconnect Google Drive in Settings.',
-              401,
-            );
-          }
-          const refreshed = (await refreshRes.json()) as {
-            access_token?: string;
-            expires_in?: number;
-            scope?: string;
-          };
-          if (!refreshed.access_token) {
-            throw new GDriveApiError(
-              'Google Drive token refresh returned no access token; please reconnect Google Drive.',
-              401,
-            );
-          }
-          const nextExpiresAt = typeof refreshed.expires_in === 'number' && refreshed.expires_in > 0
-            ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
-            : token.expires_at;
-          await saveGDriveToken(
-            secrets,
-            tenantId,
-            {
-              ...token,
-              access_token: refreshed.access_token,
-              ...(nextExpiresAt ? { expires_at: nextExpiresAt } : {}),
-              ...(refreshed.scope ? { scope: refreshed.scope } : {}),
-            },
-            { kind: 'system', id: null },
-          );
-          return refreshed.access_token;
-        },
+        getAccessToken: createGDriveAccessTokenGetter({
+          secrets,
+          tenantId,
+          allowGDriveReadonly,
+          ...(gdriveClientId ? { gdriveClientId } : {}),
+          ...(gdriveClientSecret ? { gdriveClientSecret } : {}),
+        }),
       });
+      const gdriveOAuthReady = Boolean(gdriveClientId && gdriveClientSecret && gdriveRedirectUri);
+      const gdrivePkceStore = gdriveOAuthReady ? new DrivePkceStore() : undefined;
       appOpts.filing = {
         secretStore: secrets,
         tenantId,
         gdrive: gdriveClient,
         macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
+        allowGDriveReadonly,
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
+        ...(gdriveClientSecret ? { oauthClientSecret: gdriveClientSecret } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
+        ...(gdrivePkceStore ? { pkceStore: gdrivePkceStore } : {}),
         ...(serverPdfUnlocker
           ? {
               serverPdfUnlocker,
@@ -585,6 +646,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         gdrive: gdriveClient,
         store: createDbGDriveDropStore(sql, tenantId, appOpts.records as ServerApi),
         isConnected: async () => Boolean(await loadGDriveToken(secrets, tenantId)),
+        allowGDriveReadonly,
+        getConnectedScope: async () => (await loadGDriveToken(secrets, tenantId))?.scope ?? null,
         ...(serverPdfUnlocker
           ? {
               serverPdfUnlocker,

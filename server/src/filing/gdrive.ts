@@ -16,6 +16,7 @@ import {
 } from './indiaFy.js';
 
 export const GDRIVE_REQUIRED_SCOPE = 'https://www.googleapis.com/auth/drive.file' as const;
+export const GDRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly' as const;
 export const GDRIVE_TOKEN_SECRET_NAME = 'gdrive_oauth_token' as const;
 export const GDRIVE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 export const GDRIVE_FILES_ENDPOINT = 'https://www.googleapis.com/drive/v3/files';
@@ -56,6 +57,53 @@ export function assertDriveFileScopeOnly(scope: string): typeof GDRIVE_REQUIRED_
   return GDRIVE_REQUIRED_SCOPE;
 }
 
+/** Returns true when `scope` contains the opt-in `drive.readonly` OAuth scope token. */
+export function hasDriveReadonlyScope(scope: string): boolean {
+  if (typeof scope !== 'string') return false;
+  return scope.trim().split(/\s+/).includes(GDRIVE_READONLY_SCOPE);
+}
+
+/**
+ * Enforces allowed Google Drive OAuth scopes:
+ * - Default (`allowReadonly !== true`): delegates strictly to `assertDriveFileScopeOnly` (`drive.file` ONLY).
+ * - Opt-in (`allowReadonly === true`): accepts ONLY `{ drive.file }` or `{ drive.file, drive.readonly }`,
+ *   normalizing order to `drive.file` or `drive.file drive.readonly`, and still rejects empty scopes,
+ *   `drive.readonly` alone, broad `drive` write-all, `drive.metadata`, or any extra scope.
+ */
+export function assertAllowedDriveScope(
+  scope: string,
+  opts?: { allowReadonly?: boolean },
+): string {
+  if (opts?.allowReadonly !== true) {
+    return assertDriveFileScopeOnly(scope);
+  }
+  if (typeof scope !== 'string') {
+    throw new GDriveScopeError('Google Drive OAuth scope must be a string.');
+  }
+  const scopes = [...new Set(scope.trim().split(/\s+/).filter(Boolean))];
+  if (scopes.length === 0) {
+    throw new GDriveScopeError(
+      `Google Drive OAuth scope must be "${GDRIVE_REQUIRED_SCOPE}" or "${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}".`,
+    );
+  }
+  const allowed = new Set<string>([GDRIVE_REQUIRED_SCOPE, GDRIVE_READONLY_SCOPE]);
+  for (const token of scopes) {
+    if (!allowed.has(token)) {
+      throw new GDriveScopeError(
+        `Only "${GDRIVE_REQUIRED_SCOPE}" (and opt-in "${GDRIVE_READONLY_SCOPE}") are allowed.`,
+      );
+    }
+  }
+  if (!scopes.includes(GDRIVE_REQUIRED_SCOPE)) {
+    throw new GDriveScopeError(
+      `Google Drive OAuth scope must include "${GDRIVE_REQUIRED_SCOPE}".`,
+    );
+  }
+  return scopes.includes(GDRIVE_READONLY_SCOPE)
+    ? `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`
+    : GDRIVE_REQUIRED_SCOPE;
+}
+
 export interface DrivePkceState {
   state: string;
   codeVerifier: string;
@@ -84,15 +132,18 @@ export function verifyOAuthState(expectedState: string, receivedState: string): 
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-/** Builds a Google OAuth 2.0 authorization URL locked to `drive.file` + PKCE `S256`. */
+/** Builds a Google OAuth 2.0 authorization URL locked to allowed Drive scopes + PKCE `S256`. */
 export function buildDriveAuthUrl(opts: {
   clientId: string;
   redirectUri: string;
   codeChallenge: string;
   state: string;
   scope?: string;
+  allowReadonly?: boolean;
 }): string {
-  const scope = assertDriveFileScopeOnly(opts.scope ?? GDRIVE_REQUIRED_SCOPE);
+  const scope = assertAllowedDriveScope(opts.scope ?? GDRIVE_REQUIRED_SCOPE, {
+    allowReadonly: opts.allowReadonly === true,
+  });
   if (!opts.clientId.trim()) throw new Error('Google OAuth clientId is required.');
   if (!opts.redirectUri.trim()) throw new Error('Google OAuth redirectUri is required.');
   if (!opts.codeChallenge.trim()) throw new Error('PKCE codeChallenge is required.');
@@ -129,11 +180,14 @@ export async function saveGDriveToken(
   tenantId: string,
   token: StoredGDriveToken,
   actor: Actor,
+  opts?: { allowReadonly?: boolean },
 ): Promise<void> {
   if (!token.access_token || typeof token.access_token !== 'string') {
     throw new Error('Google Drive token requires a non-empty access_token.');
   }
-  const scope = assertDriveFileScopeOnly(token.scope);
+  const scope = assertAllowedDriveScope(token.scope, {
+    allowReadonly: opts?.allowReadonly === true,
+  });
   const payload: StoredGDriveToken = {
     access_token: token.access_token,
     scope,
@@ -149,6 +203,7 @@ export async function saveGDriveToken(
 export async function loadGDriveToken(
   store: GDriveSecretStore,
   tenantId: string,
+  opts?: { allowReadonly?: boolean },
 ): Promise<StoredGDriveToken | null> {
   const raw = await store.get(tenantId, GDRIVE_TOKEN_SECRET_NAME);
   if (!raw) return null;
@@ -165,7 +220,10 @@ export async function loadGDriveToken(
   if (typeof obj.access_token !== 'string' || !obj.access_token) {
     throw new Error('Stored Google Drive token is missing access_token.');
   }
-  const scope = assertDriveFileScopeOnly(typeof obj.scope === 'string' ? obj.scope : '');
+  const allowReadonly = opts?.allowReadonly ?? true;
+  const scope = assertAllowedDriveScope(typeof obj.scope === 'string' ? obj.scope : '', {
+    allowReadonly,
+  });
   return {
     access_token: obj.access_token,
     scope,

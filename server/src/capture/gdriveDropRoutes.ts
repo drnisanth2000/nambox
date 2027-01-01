@@ -48,11 +48,17 @@ export function mountGDriveDropRoutes(api: Hono, deps: GDriveDropRouteDeps = {})
       throw new ApiError(422, 'invalid_params', 'allow_gdrive_readonly must be a boolean');
     }
 
+    let connected = false;
+    let hasReadonlyScope = false;
+    let scope: string = GDRIVE_REQUIRED_SCOPE;
+    if (deps.service) {
+      const preStatus = await deps.service.getStatus();
+      connected = preStatus.connected;
+      hasReadonlyScope = preStatus.has_readonly_scope;
+      scope = preStatus.scope;
+    }
+
     const saved = await deps.saveReadonlySetting(obj.allow_gdrive_readonly);
-    const status = deps.service ? await deps.service.getStatus() : null;
-    const connected = status?.connected ?? false;
-    const hasReadonlyScope = status?.has_readonly_scope ?? false;
-    const scope = status?.scope ?? GDRIVE_REQUIRED_SCOPE;
     c.header('Cache-Control', 'no-store');
     return c.json({
       allow_gdrive_readonly: saved.allow_gdrive_readonly,

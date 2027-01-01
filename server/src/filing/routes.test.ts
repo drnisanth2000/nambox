@@ -494,4 +494,164 @@ describe('Filing HTTP routes (GB5)', () => {
       mac: { available: true },
     });
   });
+
+  it('completes full PKCE OAuth flow via POST and GET /filing/drive/callback, enforces single-use state and scopes, and renders SameSite continuation', async () => {
+    const { DrivePkceStore } = await import('./routes.js');
+    const { createApiRouter } = await import('../web/routes.js');
+
+    const secrets = new Map<string, string>();
+    const tenantId = '0190e000-0000-7000-8000-000000000088';
+    const secretStore = {
+      async put(_t: string, name: string, value: string) {
+        secrets.set(name, value);
+      },
+      async get(_t: string, name: string) {
+        return secrets.get(name) ?? null;
+      },
+      async remove(_t: string, name: string) {
+        return secrets.delete(name);
+      },
+    };
+    const gdrive = new FakeGDriveClient('NamBox');
+    const pkceStore = new DrivePkceStore();
+    let allowReadonly = false;
+    let nextTokenScope: string = GDRIVE_REQUIRED_SCOPE;
+    const seenExchangeBodies: URLSearchParams[] = [];
+
+    const oauthTokenFetch: typeof globalThis.fetch = async (_url, init) => {
+      seenExchangeBodies.push(new URLSearchParams(String(init?.body ?? '')));
+      return new Response(
+        JSON.stringify({
+          access_token: 'synthetic-exchanged-access-token',
+          refresh_token: 'synthetic-exchanged-refresh-token',
+          expires_in: 3600,
+          scope: nextTokenScope,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const api = new Hono();
+    mountFilingRoutes(api, {
+      secretStore,
+      tenantId,
+      gdrive,
+      oauthClientId: 'synthetic-client.apps.example.test',
+      oauthClientSecret: 'synthetic-client-secret',
+      oauthRedirectUri: 'https://nambox.example.test/api/v1/filing/drive/callback',
+      pkceStore,
+      oauthTokenFetch,
+      allowGDriveReadonly: async () => allowReadonly,
+    });
+    const app = new Hono();
+    app.route('/api/v1', api);
+
+    // 1. Standard drive.file POST callback flow
+    const authRes1 = await app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(authRes1.status).toBe(200);
+    const auth1 = (await authRes1.json()) as { state: string; scope: string };
+    expect(auth1.scope).toBe(GDRIVE_REQUIRED_SCOPE);
+    expect(pkceStore.size).toBe(1);
+
+    gdrive.cache.set('NamBox/Old', 'stale-folder-id');
+    const cb1 = await app.request('/api/v1/filing/drive/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'auth-code-1', state: auth1.state }),
+    });
+    expect(cb1.status).toBe(200);
+    expect(await cb1.json()).toEqual({
+      ok: true,
+      connected: true,
+      scope: GDRIVE_REQUIRED_SCOPE,
+      has_readonly_scope: false,
+    });
+    expect(gdrive.cache.size).toBe(0);
+    expect(seenExchangeBodies[0]?.get('code_verifier')).toBeTruthy();
+
+    // Replaying the consumed state MUST fail with 400
+    const replayRes = await app.request('/api/v1/filing/drive/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'auth-code-1', state: auth1.state }),
+    });
+    expect(replayRes.status).toBe(400);
+    expect(await replayRes.json()).toMatchObject({ code: 'invalid_oauth_state' });
+
+    // Unknown state MUST fail with 400
+    const unknownRes = await app.request('/api/v1/filing/drive/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'auth-code-x', state: 'unknown-state' }),
+    });
+    expect(unknownRes.status).toBe(400);
+
+    // 2. Opt-in drive.file + drive.readonly GET callback redirects 302 to /settings
+    allowReadonly = true;
+    const combinedScope = `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`;
+    nextTokenScope = combinedScope;
+    const authRes2 = await app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_readonly: true }),
+    });
+    expect(authRes2.status).toBe(200);
+    const auth2 = (await authRes2.json()) as { state: string; scope: string };
+    expect(auth2.scope).toBe(combinedScope);
+
+    const cb2 = await app.request(
+      `/api/v1/filing/drive/callback?code=auth-code-2&state=${encodeURIComponent(auth2.state)}`,
+    );
+    expect(cb2.status).toBe(302);
+    expect(cb2.headers.get('location')).toBe('/settings');
+
+    const status2 = await app.request('/api/v1/filing/status');
+    expect(await status2.json()).toMatchObject({
+      gdrive: { connected: true, scope: combinedScope, has_readonly_scope: true },
+    });
+
+    // 3. Unexpected broad scope from token endpoint MUST fail closed with 422
+    nextTokenScope = 'https://www.googleapis.com/auth/drive';
+    const authRes3 = await app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_readonly: true }),
+    });
+    const auth3 = (await authRes3.json()) as { state: string };
+    const cb3 = await app.request('/api/v1/filing/drive/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'auth-code-3', state: auth3.state }),
+    });
+    expect(cb3.status).toBe(422);
+    expect(await cb3.json()).toMatchObject({ code: 'invalid_scope' });
+
+    // 4. Cross-site GET /filing/drive/callback without SameSite=Strict cookie renders strict-CSP HTML continuation link
+    const authedApi = createApiRouter({
+      auth: {
+        verifySession: async () => null,
+      } as unknown as import('../auth/index.js').AuthService,
+      filing: {
+        secretStore,
+        tenantId,
+        gdrive,
+        oauthClientId: 'synthetic-client.apps.example.test',
+        oauthClientSecret: 'synthetic-client-secret',
+        oauthRedirectUri: 'https://nambox.example.test/api/v1/filing/drive/callback',
+        pkceStore,
+        oauthTokenFetch,
+      },
+    });
+    const contRes = await authedApi.request('/filing/drive/callback?code=c1&state=s1');
+    expect(contRes.status).toBe(200);
+    expect(contRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    expect(contRes.headers.get('cache-control')).toBe('no-store');
+    const html = await contRes.text();
+    expect(html).toContain('/api/v1/filing/drive/callback?code=c1&amp;state=s1');
+    expect(html).toContain('Complete Google Drive connection');
+  });
 });

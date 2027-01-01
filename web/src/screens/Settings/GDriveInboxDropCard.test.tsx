@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { GDriveInboxDropCard } from './GDriveInboxDropCard'
 
 afterEach(() => {
@@ -392,24 +392,26 @@ describe('GDriveInboxDropCard', () => {
     })
 
     // Now the stale deferred loadStatus() resolves with allow_gdrive_readonly: false
-    resolveDeferredFollowUp({
-      connected: true,
-      folder_path: 'NamBox/Inbox-Drop',
-      folder_id: 'folder-1',
-      last_sync_at: '2026-06-15T10:30:00.000Z',
-      last_sync_result: null,
-      synced_count: 1,
-      pdf_text_extraction_enabled: false,
-      allow_gdrive_readonly: false,
-      has_readonly_scope: false,
-      scope: 'https://www.googleapis.com/auth/drive.file',
+    await act(async () => {
+      resolveDeferredFollowUp({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: '2026-06-15T10:30:00.000Z',
+        last_sync_result: null,
+        synced_count: 1,
+        pdf_text_extraction_enabled: false,
+        allow_gdrive_readonly: false,
+        has_readonly_scope: false,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+      })
+      await Promise.resolve()
+      await Promise.resolve()
     })
 
-    // Flush microtasks and confirm stale response did NOT overwrite opt-in toggle or reconnect CTA
-    await waitFor(() => {
-      expect(checkbox.checked).toBe(true)
-      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
-    })
+    // Confirm stale response did NOT overwrite opt-in toggle or reconnect CTA
+    expect(checkbox.checked).toBe(true)
+    expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
   })
 
   it('keeps checkbox enabled and checked when syncNow finishes before in-flight updateSettings and stale follow-up loadStatus resolves last', async () => {
@@ -497,22 +499,25 @@ describe('GDriveInboxDropCard', () => {
     })
 
     // 5. Stale follow-up loadStatus resolves with allow_gdrive_readonly: false -> must be discarded
-    resolveFollowUp({
-      connected: true,
-      folder_path: 'NamBox/Inbox-Drop',
-      folder_id: 'folder-1',
-      last_sync_at: '2026-06-15T10:30:00.000Z',
-      last_sync_result: null,
-      synced_count: 1,
-      pdf_text_extraction_enabled: false,
-      allow_gdrive_readonly: false,
-      has_readonly_scope: false,
-      scope: 'https://www.googleapis.com/auth/drive.file',
+    await act(async () => {
+      resolveFollowUp({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: '2026-06-15T10:30:00.000Z',
+        last_sync_result: null,
+        synced_count: 1,
+        pdf_text_extraction_enabled: false,
+        allow_gdrive_readonly: false,
+        has_readonly_scope: false,
+        scope: 'https://www.googleapis.com/auth/drive.file',
+      })
+      await Promise.resolve()
+      await Promise.resolve()
     })
-    await waitFor(() => {
-      expect(checkbox.disabled).toBe(false)
-      expect(checkbox.checked).toBe(true)
-      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
-    })
+
+    expect(checkbox.disabled).toBe(false)
+    expect(checkbox.checked).toBe(true)
+    expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
   })
 })

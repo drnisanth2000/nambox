@@ -66,6 +66,7 @@ import {
 import {
   createDbFilingStore,
   createHttpServerPdfUnlocker,
+  DrivePkceStore,
   executeApprovedFiling,
   GDriveApiError,
   GDriveScopeError,
@@ -444,6 +445,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           ...(gdriveClientSecret ? { gdriveClientSecret } : {}),
         }),
       });
+      const gdriveOAuthReady = Boolean(gdriveClientId && gdriveClientSecret && gdriveRedirectUri);
+      const gdrivePkceStore = gdriveOAuthReady ? new DrivePkceStore() : undefined;
       appOpts.filing = {
         secretStore: secrets,
         tenantId,
@@ -451,7 +454,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
         allowGDriveReadonly,
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
+        ...(gdriveClientSecret ? { oauthClientSecret: gdriveClientSecret } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
+        ...(gdrivePkceStore ? { pkceStore: gdrivePkceStore } : {}),
         ...(serverPdfUnlocker
           ? {
               serverPdfUnlocker,

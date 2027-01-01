@@ -80,4 +80,9 @@ export {
   type ServerPdfUnlockRequest,
   type ServerPdfUnlockResponse,
 } from './serverPdfUnlock.js';
-export { mountFilingRoutes, type FilingRouteDeps } from './routes.js';
+export {
+  DrivePkceStore,
+  mountFilingRoutes,
+  type DrivePkceEntry,
+  type FilingRouteDeps,
+} from './routes.js';

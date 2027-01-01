@@ -176,5 +176,58 @@ describe('server entrypoint (F2)', () => {
         && err.status === 401
         && /token scope changed/i.test(err.message),
     );
+
+    // Case 3: File-only reconnect completes while a stale drive.readonly refresh is in flight -> never overwrites reconnect
+    await saveGDriveToken(
+      secrets,
+      tenantId,
+      {
+        access_token: 'old-readonly-token',
+        refresh_token: 'synthetic-refresh-token',
+        scope: combinedScope,
+        expires_at: expiredAt,
+      },
+      { kind: 'owner', id: tenantId },
+      { allowReadonly: true },
+    );
+
+    const fetchDuringReconnect = vi.fn(async () => {
+      // Simulate owner reconnecting with least-privilege drive.file while refresh is in flight
+      await saveGDriveToken(
+        secrets,
+        tenantId,
+        {
+          access_token: 'fresh-file-only-token',
+          refresh_token: 'new-refresh-token',
+          scope: GDRIVE_REQUIRED_SCOPE,
+          expires_at: '2026-12-31T13:00:00.000Z',
+        },
+        { kind: 'owner', id: tenantId },
+        { allowReadonly: false },
+      );
+      return new Response(
+        JSON.stringify({
+          access_token: 'stale-readonly-refreshed-token',
+          expires_in: 3600,
+          scope: combinedScope,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    });
+    const getTokenDuringReconnect = createGDriveAccessTokenGetter({
+      secrets,
+      tenantId,
+      allowGDriveReadonly: async () => false,
+      gdriveClientId: 'synthetic-client-id',
+      gdriveClientSecret: 'synthetic-client-secret',
+      fetchFn: fetchDuringReconnect as unknown as typeof globalThis.fetch,
+      now: () => fixedNow,
+    });
+
+    const returned = await getTokenDuringReconnect();
+    expect(returned).toBe('fresh-file-only-token');
+    const storedAfterRace = await loadGDriveToken(secrets, tenantId);
+    expect(storedAfterRace?.access_token).toBe('fresh-file-only-token');
+    expect(storedAfterRace?.scope).toBe(GDRIVE_REQUIRED_SCOPE);
   });
 });

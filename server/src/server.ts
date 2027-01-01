@@ -187,6 +187,13 @@ export function createGDriveAccessTokenGetter(
     const nextExpiresAt = typeof refreshed.expires_in === 'number' && refreshed.expires_in > 0
       ? new Date(now() + refreshed.expires_in * 1000).toISOString()
       : token.expires_at;
+    const latest = await loadGDriveToken(opts.secrets, opts.tenantId);
+    if (!latest) {
+      throw new GDriveApiError('Google Drive was disconnected during token refresh.', 401);
+    }
+    if (latest.access_token !== token.access_token || latest.scope !== token.scope) {
+      return latest.access_token;
+    }
     const allowReadonly = (await opts.allowGDriveReadonly()) || hasDriveReadonlyScope(token.scope);
     try {
       await saveGDriveToken(

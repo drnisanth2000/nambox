@@ -654,4 +654,96 @@ describe('Filing HTTP routes (GB5)', () => {
     expect(html).toContain('/api/v1/filing/drive/callback?code=c1&amp;state=s1');
     expect(html).toContain('Complete Google Drive connection');
   });
+
+  it('returns 502 on oauthTokenFetch transport error and 409 without saving when disconnected mid-callback', async () => {
+    const { DrivePkceStore } = await import('./routes.js');
+    const secrets = new Map<string, string>();
+    const tenantId = '0190e000-0000-7000-8000-000000000089';
+    const secretStore = {
+      async put(_t: string, name: string, value: string) {
+        secrets.set(name, value);
+      },
+      async get(_t: string, name: string) {
+        return secrets.get(name) ?? null;
+      },
+      async remove(_t: string, name: string) {
+        return secrets.delete(name);
+      },
+    };
+    const pkceStore = new DrivePkceStore();
+    let mode: 'reject' | 'disconnect_mid_flight' = 'reject';
+    let appRef!: Hono;
+
+    const oauthTokenFetch: typeof globalThis.fetch = async () => {
+      if (mode === 'reject') {
+        throw new TypeError('fetch failed');
+      }
+      // Trigger disconnect while token exchange is in flight
+      await appRef.request('/api/v1/filing/drive/disconnect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      return new Response(
+        JSON.stringify({
+          access_token: 'late-callback-token',
+          scope: GDRIVE_REQUIRED_SCOPE,
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const api = new Hono();
+    mountFilingRoutes(api, {
+      secretStore,
+      tenantId,
+      oauthClientId: 'synthetic-client.apps.example.test',
+      oauthClientSecret: 'synthetic-client-secret',
+      oauthRedirectUri: 'https://nambox.example.test/api/v1/filing/drive/callback',
+      pkceStore,
+      oauthTokenFetch,
+    });
+    appRef = new Hono();
+    appRef.route('/api/v1', api);
+
+    // 1. Transport error returns 502 gdrive_token_exchange_failed (never 500)
+    const auth1 = (await (
+      await appRef.request('/api/v1/filing/drive/auth-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string };
+
+    const errRes = await appRef.request('/api/v1/filing/drive/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'code-net-err', state: auth1.state }),
+    });
+    expect(errRes.status).toBe(502);
+    expect(await errRes.json()).toEqual({
+      code: 'gdrive_token_exchange_failed',
+      message: 'Google Drive token exchange failed. Please try connecting again.',
+    });
+
+    // 2. Concurrent disconnect during oauthTokenFetch aborts with 409 gdrive_disconnected without saving
+    mode = 'disconnect_mid_flight';
+    const auth2 = (await (
+      await appRef.request('/api/v1/filing/drive/auth-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { state: string };
+
+    const raceRes = await appRef.request('/api/v1/filing/drive/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'code-race', state: auth2.state }),
+    });
+    expect(raceRes.status).toBe(409);
+    expect(await raceRes.json()).toMatchObject({ code: 'gdrive_disconnected' });
+    expect(secrets.has(GDRIVE_TOKEN_SECRET_NAME)).toBe(false);
+  });
 });

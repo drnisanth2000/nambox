@@ -198,6 +198,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
   const rootFolderName = deps.rootFolderName ?? deps.gdrive?.getStatus().rootFolderName ?? DEFAULT_FILING_ROOT;
   const actor: Actor = deps.actor ?? (deps.tenantId ? { id: deps.tenantId, kind: 'owner' } : { id: null, kind: 'system' });
   const oauthTokenFetch = deps.oauthTokenFetch ?? ((...args) => globalThis.fetch(...args));
+  let disconnectEpoch = 0;
 
   api.get('/filing/status', async (c) => {
     let connected = false;
@@ -357,7 +358,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
 
   type DriveCallbackExchangeOutcome =
     | { ok: true; scope: string; hasReadonlyScope: boolean }
-    | { ok: false; status: 400 | 422 | 502 | 503; code: string; message: string };
+    | { ok: false; status: 400 | 409 | 422 | 502 | 503; code: string; message: string };
 
   async function completeDriveOAuthCallback(
     code: string,
@@ -395,19 +396,30 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
       };
     }
 
-    const tokenRes = await oauthTokenFetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        code: trimmedCode,
-        client_id: clientId,
-        client_secret: clientSecret,
-        redirect_uri: redirectUri,
-        code_verifier: pkce.codeVerifier,
-        grant_type: 'authorization_code',
-      }).toString(),
-      signal: AbortSignal.timeout(15_000),
-    });
+    const epoch = disconnectEpoch;
+    let tokenRes: Response;
+    try {
+      tokenRes = await oauthTokenFetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code: trimmedCode,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          code_verifier: pkce.codeVerifier,
+          grant_type: 'authorization_code',
+        }).toString(),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        code: 'gdrive_token_exchange_failed',
+        message: 'Google Drive token exchange failed. Please try connecting again.',
+      };
+    }
     if (!tokenRes.ok) {
       return {
         ok: false,
@@ -439,6 +451,15 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
     const expiresAt = typeof tokenJson.expires_in === 'number' && tokenJson.expires_in > 0
       ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString()
       : undefined;
+
+    if (disconnectEpoch !== epoch) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'gdrive_disconnected',
+        message: 'Google Drive was disconnected while authorization was completing.',
+      };
+    }
 
     let normalizedScope: string;
     try {
@@ -515,6 +536,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
   api.post('/filing/drive/disconnect', async (c) => {
     const parsed = await readJson(c);
     if (!parsed.ok) return parsed.response;
+    disconnectEpoch += 1;
     let removed = false;
     if (deps.secretStore && deps.tenantId) {
       removed = await deleteGDriveToken(deps.secretStore, deps.tenantId, actor);

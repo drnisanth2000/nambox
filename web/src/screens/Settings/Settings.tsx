@@ -16,6 +16,7 @@ import { ScreenHeader } from '../../ui/ScreenHeader'
 import { AiProviderCard } from './AiProviderCard'
 import { DepartmentContextSection } from './DepartmentContextSection'
 import { FilingStatusCard } from './FilingStatusCard'
+import { GDriveInboxDropCard } from './GDriveInboxDropCard'
 import { McpAccessCard } from './McpAccessCard'
 import { PillColorsCard } from './PillColorsCard'
 import { RollingContextCard } from './RollingContextCard'
@@ -528,6 +529,8 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
 
         <div className={css.column}>
           <FilingStatusCard hasActiveMacDevice={hasActiveMacDevice} />
+
+          <GDriveInboxDropCard />
 
           <TaxonomyCard />
 

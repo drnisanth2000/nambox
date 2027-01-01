@@ -848,9 +848,11 @@ export class ServerApi implements NamBoxApi {
                   ? 'approved; the Mac helper carries it out'
                   : a.action_type === 'zoho.file_deal'
                     ? 'approved; ready for Zoho filing'
-                    : a.action_type === 'context.update_diff'
-                      ? 'approved; ready to apply context diff'
-                      : 'approved; the mail runner carries it out' });
+                    : a.action_type === 'doc.export_gdrive'
+                      ? 'approved; ready for Google Drive document export'
+                      : a.action_type === 'context.update_diff'
+                        ? 'approved; ready to apply context diff'
+                        : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -996,9 +998,9 @@ export class ServerApi implements NamBoxApi {
           return;
         }
       }
-    } else if (a.action_type === 'zoho.file_deal') {
-      // V2-27: Zoho filing is carried out explicitly after approval via /api/v1/zoho/deals/:id/advance;
-      // leave outcome = null here instead of fabricating a synthetic 'committed' receipt.
+    } else if (a.action_type === 'zoho.file_deal' || a.action_type === 'doc.export_gdrive') {
+      // V2-27 / W2-D7: External filing/export is carried out explicitly after approval via its
+      // dedicated execution endpoint; leave outcome = null here instead of fabricating a synthetic receipt.
       return;
     } else if (a.action_type === 'context.update_diff') {
       // V2-38: Context diff updates are applied explicitly after approval via /api/v1/context/diffs/:proposalId/apply;
@@ -1210,6 +1212,36 @@ export class ServerApi implements NamBoxApi {
     });
   }
 
+  /**
+   * W2-D7: Settles an approved `doc.export_gdrive` action proposal once the document upload
+   * to Google Drive succeeds, recording its real provider receipt, audit event (`doc.export_gdrive`),
+   * and running any dependent waiting actions. Returns false if already settled.
+   */
+  async settleDocExportAction(proposalId: string, receipt: Record<string, unknown>): Promise<boolean> {
+    return this.tx(async (tx) => {
+      await this._lockAuditHead(tx);
+      const a = await this._actionOf(tx, proposalId);
+      if (a.action_type !== 'doc.export_gdrive' || a.state !== 'approved' || a.outcome !== null) {
+        return false;
+      }
+      const jsonReceipt = receipt as { [key: string]: Json };
+      const updated = await tx`
+        UPDATE action_proposals
+           SET outcome = 'committed', receipt = ${JSON.stringify(jsonReceipt)}::text::jsonb
+         WHERE id = ${a.id} AND outcome IS NULL`;
+      if (updated.count === 0) return false;
+      await this._audit(tx, {
+        ...this._about(a),
+        outcome: 'committed',
+        contentHash: a.action_hash,
+        receipt: jsonReceipt,
+        reason: null,
+      });
+      await this._runWaiting(tx, a.id);
+      return true;
+    });
+  }
+
   /** An action that expired while still pending ends there: any approved action waiting on it fails now. */
   private async _settleExpired(tx: TransactionSql): Promise<void> {
     const now = this.clock.now();
@@ -1271,6 +1303,18 @@ export class ServerApi implements NamBoxApi {
         await tx`UPDATE action_proposals SET state = 'refused', decided_at = ${this.clock.now()},
                  owner_note = ${trimmedNote} WHERE id = ${a.id}`;
       } else {
+        const [latestClaim] = await tx<{ action: string }[]>`
+          SELECT action
+            FROM audit_events
+           WHERE tenant_id = ${this.tenantId}
+             AND detail->>'action_proposal_id' = ${a.id}
+             AND action IN ('doc.export_claimed', 'doc.export_released')
+           ORDER BY seq DESC
+           LIMIT 1`;
+        if (latestClaim?.action === 'doc.export_claimed') {
+          await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'action_already_running' });
+          throw new ApiError(409, 'proposal_not_pending', 'This action is already executing and cannot be cancelled');
+        }
         const claimed = await tx<{ id: string }[]>`
           SELECT id FROM helper_jobs WHERE action_proposal_id = ${a.id} AND state = 'claimed' LIMIT 1`;
         if (claimed.length > 0) {

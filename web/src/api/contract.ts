@@ -38,7 +38,7 @@ export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.
   | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
   | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam' | 'mail.unsubscribe';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
-  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal' | 'context.update_diff';
+  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal' | 'doc.export_gdrive' | 'context.update_diff';
 export type McpActionType = 'mcp.capture' | 'mcp.task' | 'mcp.reply_draft';
 export type ActionType = LegacyActionType | FirstReleaseActionType | McpActionType;
 
@@ -124,6 +124,17 @@ export interface ActionParamsByType {
     invoice_number?: string;
     po_number?: string;
     phone_context_note?: string;
+  };
+  /** W2-D7 Google Drive Inbox-Drop OCR -> Doc export (approval-gated §11 write). */
+  'doc.export_gdrive': {
+    source_record_id: string;
+    title: string;
+    format: 'markdown' | 'docx' | 'google_doc';
+    folder: string;
+    file_name: string;
+    markdown_body: string;
+    gdrive_source_file_id?: string;
+    suggested_category?: string;
   };
   /** V2-35 Restricted MCP proposal-only capture (creates a canonical note on owner approval). */
   'mcp.capture': {

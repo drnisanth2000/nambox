@@ -145,6 +145,15 @@ describe('Approvals', () => {
         invoice_number: 'INV-4471',
         phone_context_note: 'Confirmed via phone call',
       }),
+      makeAction('a-docexp', 'doc.export_gdrive', {
+        source_record_id: '01950000-0000-7000-8000-000000000448',
+        title: 'Workshop Notes',
+        format: 'google_doc',
+        folder: 'NamBox/Inbox-Drop/Exports',
+        file_name: 'Workshop Notes.gdoc',
+        markdown_body: '# Workshop Notes\n\nSynthetic text.',
+        suggested_category: 'Education',
+      }),
       makeAction('a-mcp-cap', 'mcp.capture', {
         title: 'Synthetic MCP note',
         text: 'Captured via MCP client',

@@ -68,6 +68,7 @@ const ACTION_TITLES: Record<ActionType, string> = {
   'file.cleanup': 'Clean Up Filed Documents',
   'agent.handoff': 'Hand Off to Agent',
   'zoho.file_deal': 'File Zoho Deal',
+  'doc.export_gdrive': 'Export Document to Drive',
   'mcp.capture': 'Save MCP Capture Note',
   'mcp.task': 'Save MCP Task',
   'mcp.reply_draft': 'Save MCP Reply Draft',

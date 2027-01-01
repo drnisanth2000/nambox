@@ -92,6 +92,8 @@ export function createApp(opts: AppOptions = {}): Hono {
     || opts.stagedAttachments !== undefined
     || opts.fetchMailAttachment !== undefined
     || opts.finance !== undefined
+    || opts.inboxDrop !== undefined
+    || opts.semanticSearch !== undefined
     || opts.mcp !== undefined
   ) {
     app.route('/api/v1', createApiRouter({
@@ -140,6 +142,8 @@ export function createApp(opts: AppOptions = {}): Hono {
       ...(opts.stagedAttachments !== undefined ? { stagedAttachments: opts.stagedAttachments } : {}),
       ...(opts.fetchMailAttachment !== undefined ? { fetchMailAttachment: opts.fetchMailAttachment } : {}),
       ...(opts.finance !== undefined ? { finance: opts.finance } : {}),
+      ...(opts.inboxDrop !== undefined ? { inboxDrop: opts.inboxDrop } : {}),
+      ...(opts.semanticSearch !== undefined ? { semanticSearch: opts.semanticSearch } : {}),
       ...(opts.mcp !== undefined ? { mcp: opts.mcp } : {}),
     }));
   }

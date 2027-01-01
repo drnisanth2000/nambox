@@ -61,6 +61,8 @@ import { mountSnippetsRoutes, type SnippetService } from '../snippets/index.js';
 import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import { mountVaultRoutes, type VaultService } from '../vault/index.js';
 import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
+import { mountGDriveDropRoutes, type GDriveDropRouteDeps } from '../capture/gdriveDropRoutes.js';
+import { mountSemanticSearchRoutes, type SemanticSearchRouteDeps } from '../search/routes.js';
 import { mountMcpAdminRoutes, type McpRouteDeps } from '../mcp/routes.js';
 import {
   StagedAttachmentError,
@@ -294,6 +296,10 @@ export interface ApiRouterDeps {
   }) => Promise<Buffer | Uint8Array | null>;
   /** Optional W2-3 CA FY Zip/CSV Export & Bank Reconciliation route dependencies. */
   finance?: CaFinanceRouteDeps;
+  /** Optional W2-D7 Google Drive Inbox-Drop (24/7) & OCR->Doc route dependencies. */
+  inboxDrop?: GDriveDropRouteDeps;
+  /** Optional V2-37 Privacy-First Hybrid Semantic Search route dependencies. */
+  semanticSearch?: SemanticSearchRouteDeps;
   /** Optional V2-35 Restricted MCP Server & OAuth 2.1 + PKCE route dependencies. */
   mcp?: McpRouteDeps;
 }
@@ -1782,6 +1788,14 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   mountCaFinanceRoutes(api, {
     ...deps.finance,
+  });
+
+  mountGDriveDropRoutes(api, {
+    ...deps.inboxDrop,
+  });
+
+  mountSemanticSearchRoutes(api, {
+    ...deps.semanticSearch,
   });
 
   if (deps.mcp) {

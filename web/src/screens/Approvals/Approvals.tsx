@@ -46,6 +46,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'file.cleanup': 'Clean up filed PDFs',
   'agent.handoff': 'Hand off to Agent project',
   'zoho.file_deal': 'File deal to Zoho',
+  'doc.export_gdrive': 'Export document to Google Drive',
   'mcp.capture': 'Save MCP capture note',
   'mcp.task': 'Save MCP task',
   'mcp.reply_draft': 'Save MCP reply draft',
@@ -627,6 +628,32 @@ export function ActionParams({
       if (str(p.invoice_number)) rows.push({ label: 'Invoice', value: str(p.invoice_number) })
       if (str(p.po_number)) rows.push({ label: 'PO', value: str(p.po_number) })
       if (str(p.phone_context_note)) rows.push({ label: 'Phone context', value: str(p.phone_context_note) })
+      break
+    }
+    case 'doc.export_gdrive': {
+      rows.push({ label: 'Document', value: str(p.title) })
+      rows.push({ label: 'Format', value: str(p.format) })
+      rows.push({ label: 'Folder', value: str(p.folder) })
+      rows.push({ label: 'File name', value: str(p.file_name) })
+      if (str(p.suggested_category)) rows.push({ label: 'Category', value: str(p.suggested_category) })
+      if (typeof p.markdown_body === 'string' && p.markdown_body.trim()) {
+        rows.push({
+          label: 'Document preview',
+          value: (
+            <pre
+              style={{
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                fontFamily: 'inherit',
+                maxHeight: 220,
+                overflowY: 'auto',
+              }}
+            >
+              {p.markdown_body}
+            </pre>
+          ),
+        })
+      }
       break
     }
     case 'mcp.capture': {

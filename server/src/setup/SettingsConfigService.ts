@@ -1320,7 +1320,7 @@ export class SettingsConfigService {
         throw new ApiError(
           422,
           'ai_prompt_pii_blocked',
-          'AI prompts cannot contain personal identifiers, email addresses, phone numbers, or sensitive details.',
+          'AI prompts cannot contain email addresses, phone numbers, account/ID numbers, or clinical identifiers.',
         );
       }
 

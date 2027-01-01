@@ -205,7 +205,9 @@ export function AiPromptsCard({
 
       <p className={css.cardLead}>
         Customize how NamBox triages emails and Quick Capture notes. Server-locked safety, Codebook
-        preservation, and JSON schema guardrails are always appended automatically.
+        preservation, and JSON schema guardrails are always appended automatically. Saved prompts are
+        sent to your active AI provider on non-clinical items — never include personal names, patient
+        details, or secrets.
       </p>
 
       {loading ? (

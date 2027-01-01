@@ -152,4 +152,71 @@ describe('AiPromptsCard', () => {
     expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
     expect(screen.queryByTestId('ai-prompts-locked-guardrails')).toBeNull()
   })
+
+  it('wipes prompts, unsaved edits, and expanded guardrails on nambox:unauthorized and ignores stale responses', async () => {
+    let resolveSave!: (value: AiPromptsResponse) => void
+    const loadPrompts = vi.fn(async () => BASE_RESPONSE)
+    const savePromptsFn = vi.fn(
+      () => new Promise<AiPromptsResponse>((resolve) => { resolveSave = resolve }),
+    )
+
+    render(<AiPromptsCard loadPrompts={loadPrompts} savePromptsFn={savePromptsFn} />)
+
+    const systemBox = await screen.findByLabelText('System Prompt') as HTMLTextAreaElement
+    fireEvent.change(systemBox, { target: { value: 'Unsaved custom prompt' } })
+
+    const toggleBtn = screen.getByRole('button', { name: /Locked safety & JSON guardrails/i })
+    fireEvent.click(toggleBtn)
+    expect(screen.getByTestId('ai-prompts-locked-guardrails')).toBeTruthy()
+
+    const saveBtn = screen.getByRole('button', { name: /Save prompts/i })
+    fireEvent.click(saveBtn)
+    expect(savePromptsFn).toHaveBeenCalledTimes(1)
+
+    // Dispatch unauthorized wipe while save is still in flight
+    window.dispatchEvent(new Event('nambox:unauthorized'))
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('System Prompt') as HTMLTextAreaElement).value).toBe('')
+      expect((screen.getByLabelText('Email Triage Prompt') as HTMLTextAreaElement).value).toBe('')
+      expect((screen.getByLabelText('Quick Capture Prompt') as HTMLTextAreaElement).value).toBe('')
+      expect(screen.queryByTestId('ai-prompts-locked-guardrails')).toBeNull()
+    })
+
+    // Completing the stale pre-wipe save must NOT restore cleared content
+    resolveSave({
+      ...BASE_RESPONSE,
+      prompts: { ...BASE_RESPONSE.prompts, system_prompt: 'Stale restored prompt' },
+    })
+    await Promise.resolve()
+    await waitFor(() => {
+      expect((screen.getByLabelText('System Prompt') as HTMLTextAreaElement).value).toBe('')
+    })
+  })
+
+  it('wipes state on CF_REAUTH_EVENT and ignores stale reset responses', async () => {
+    let resolveReset!: (value: AiPromptsResponse) => void
+    const loadPrompts = vi.fn(async () => BASE_RESPONSE)
+    const resetPromptsFn = vi.fn(
+      () => new Promise<AiPromptsResponse>((resolve) => { resolveReset = resolve }),
+    )
+
+    render(<AiPromptsCard loadPrompts={loadPrompts} resetPromptsFn={resetPromptsFn} />)
+    await screen.findByLabelText('System Prompt')
+
+    fireEvent.click(screen.getByRole('button', { name: /Reset to defaults/i }))
+    expect(resetPromptsFn).toHaveBeenCalledTimes(1)
+
+    window.dispatchEvent(new Event('nambox:cf-reauth'))
+
+    await waitFor(() => {
+      expect((screen.getByLabelText('System Prompt') as HTMLTextAreaElement).value).toBe('')
+    })
+
+    resolveReset(BASE_RESPONSE)
+    await Promise.resolve()
+    await waitFor(() => {
+      expect((screen.getByLabelText('System Prompt') as HTMLTextAreaElement).value).toBe('')
+    })
+  })
 })

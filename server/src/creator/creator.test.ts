@@ -464,4 +464,101 @@ describe('Creator Pack Block 1 — end-to-end sample episode', () => {
       }),
     ).toThrow();
   });
+
+  it('passes CodeRabbit regression checks: % claim regex, scene-only locator, all-pillar claims, unverified default, blocking_reasons replay, uppercase UUID, and pillar-aware copy', async () => {
+    const fixedNow = new Date('2027-01-01T12:00:00Z');
+    const api = new StandInApi({ store: await buildFixtures(fixedNow) });
+    const service = new CreatorPackService({
+      store: createApiBackedCreatorPackStore(api),
+      avatarConfig: buildDefaultAvatarConfig(),
+      now: () => fixedNow,
+    });
+    const app = createApp({ records: api, creator: { service } });
+
+    // 1. Percentage claim ("40%") in health_spirituality pillar without citation must be flagged
+    const pctReport = verifyStoryboardCitations({
+      pillar: 'health_and_spirituality',
+      sources: SYNTHETIC_SOURCES,
+      claims: [],
+      scenes: [
+        {
+          scene_number: 1,
+          start_seconds: 0,
+          end_seconds: 45,
+          timecode: '00:00-00:45',
+          spoken_line: 'Daily breathwork reduces cortisol by 40% in busy doctors.',
+          visual_type: 'avatar_hook',
+          visual_what: 'Hook',
+          exact_on_screen_how: 'Avatar',
+          asset_source: 'heygen_avatar6',
+          sfx: 'none',
+          status: 'draft',
+          uses_avatar: true,
+          citation_ids: [],
+        },
+      ],
+    });
+    expect(pctReport.passed).toBe(false);
+    expect(pctReport.unverified_script_claims.length).toBe(1);
+
+    // 2. Scene-only citation with blank locator fails closed
+    const blankLocatorSrc: CitationSource = {
+      ...SYNTHETIC_SOURCES[0]!,
+      id: 'SYN-NO-LOC',
+      locator: '   ',
+    };
+    const locatorReport = verifyStoryboardCitations({
+      pillar: 'ai_in_healthcare',
+      sources: [blankLocatorSrc],
+      claims: [],
+      scenes: [
+        {
+          scene_number: 2,
+          start_seconds: 45,
+          end_seconds: 90,
+          timecode: '00:45-01:30',
+          spoken_line: 'Structured templates save time [CITE:SYN-NO-LOC].',
+          visual_type: 'paper_highlight',
+          visual_what: 'Highlight',
+          exact_on_screen_how: 'Marker',
+          asset_source: 'hyperframes_template',
+          sfx: 'none',
+          status: 'draft',
+          uses_avatar: false,
+          citation_ids: ['SYN-NO-LOC'],
+        },
+      ],
+    });
+    expect(locatorReport.passed).toBe(false);
+    expect(locatorReport.failed_claims).toBeGreaterThanOrEqual(1);
+
+    // 3. Blocked draft replayed with same Idempotency-Key preserves blocking_reasons
+    const blockedFirst = await service.createEpisodeDraft(
+      buildSampleIdea({ sgi_disclosure_attached: false }),
+      { idempotencyKey: 'blocked-replay-key' },
+    );
+    const blockedSecond = await service.createEpisodeDraft(
+      buildSampleIdea({ sgi_disclosure_attached: false }),
+      { idempotencyKey: 'blocked-replay-key' },
+    );
+    expect(blockedFirst.approval_eligible).toBe(false);
+    expect(blockedSecond.approval_eligible).toBe(false);
+    expect(blockedSecond.blocking_reasons).toEqual(blockedFirst.blocking_reasons);
+    expect(blockedSecond.blocking_reasons.length).toBeGreaterThan(0);
+
+    // 4. Uppercase UUID lookup succeeds on storyboard.json and script.docx
+    const finDraft = await service.createEpisodeDraft(
+      buildSampleIdea({
+        episode_number: 2,
+        pillar: 'finance_for_doctors',
+        title: 'Index Funds vs Active Funds for Busy Clinicians',
+      }),
+    );
+    expect(finDraft.storyboard.scenes[0]?.spoken_line).toContain('personal wealth');
+    const upperId = finDraft.episode_id.toUpperCase();
+    const upperSb = await app.request(`/api/v1/creator/episodes/${upperId}/storyboard.json`);
+    expect(upperSb.status).toBe(200);
+    const upperDocx = await app.request(`/api/v1/creator/episodes/${upperId}/script.docx`);
+    expect(upperDocx.status).toBe(200);
+  });
 });

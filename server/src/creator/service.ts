@@ -49,6 +49,7 @@ export interface StoredEpisodeDraft {
   docx_size_bytes: number;
   folder_plan: EpisodeFolderPlan;
   proposal_id: string | null;
+  blocking_reasons: string[];
   idempotency_key: string | null;
   created_at: string;
 }
@@ -254,6 +255,9 @@ export function createDbCreatorPackStore(
       docx_size_bytes: Number(row.fields.docx_size_bytes ?? 0),
       folder_plan: folderPlan,
       proposal_id: typeof row.fields.proposal_id === 'string' ? row.fields.proposal_id : null,
+      blocking_reasons: Array.isArray(row.fields.blocking_reasons)
+        ? row.fields.blocking_reasons.filter((r): r is string => typeof r === 'string')
+        : [],
       idempotency_key: typeof row.fields.idempotency_key === 'string' ? row.fields.idempotency_key : null,
       created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
     };
@@ -271,6 +275,7 @@ export function createDbCreatorPackStore(
               episode_id: draft.episode_id,
               episode_code: draft.storyboard.episode_code,
               proposal_id: draft.proposal_id,
+              blocking_reasons: draft.blocking_reasons,
               idempotency_key: draft.idempotency_key,
               storyboard_sha256: draft.storyboard_sha256,
               docx_sha256: draft.docx_sha256,
@@ -437,8 +442,8 @@ export class CreatorPackService {
           storyboard_sha256: existing.storyboard_sha256,
           docx_sha256: existing.docx_sha256,
           docx_size_bytes: existing.docx_size_bytes,
-          approval_eligible: proposal !== null,
-          blocking_reasons: [],
+          approval_eligible: existing.blocking_reasons.length === 0 && proposal !== null,
+          blocking_reasons: existing.blocking_reasons,
           proposal,
         };
       }
@@ -473,6 +478,11 @@ export class CreatorPackService {
     if (!storyboard.metrics.within_credit_cap) {
       blockingReasons.push(
         `Estimated HeyGen credits (${storyboard.metrics.estimated_heygen_credits}) exceed episode spending cap (${storyboard.metrics.max_credits_per_episode})`,
+      );
+    }
+    if (storyboard.metrics.estimated_heygen_credits > effectiveAvatar.monthly_credit_budget) {
+      blockingReasons.push(
+        `Estimated HeyGen credits (${storyboard.metrics.estimated_heygen_credits}) exceed monthly credit budget (${effectiveAvatar.monthly_credit_budget})`,
       );
     }
     if (storyboard.brand_deal.is_brand_deal && !storyboard.brand_deal.disclosure_attached) {
@@ -527,6 +537,8 @@ export class CreatorPackService {
       const proposalKey = reqKey
         ? `creator-prod-${reqKey}`
         : `creator-prod-${storyboard.episode_code}-${episodeId}`;
+      // Note: proposal creation uses a deterministic idempotency_key (`creator-prod-${reqKey}`)
+      // so a retry after a transient saveDraft failure reuses the same proposal instead of duplicating it.
       proposal = await this.store.createProductionProposal({
         episode_id: episodeId,
         params,
@@ -550,6 +562,7 @@ export class CreatorPackService {
       docx_size_bytes: docxBuffer.length,
       folder_plan: folderPlan,
       proposal_id: proposal?.id ?? null,
+      blocking_reasons: blockingReasons,
       idempotency_key: reqKey,
       created_at: now.toISOString(),
     });

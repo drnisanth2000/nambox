@@ -6,7 +6,7 @@
 // Owner session authentication is enforced by the parent createApiRouter middleware.
 import type { Hono } from 'hono';
 import { ApiError } from '../../../web/src/api/errors.js';
-import { FilingPathError, GDriveApiError } from '../filing/index.js';
+import { FilingPathError, GDRIVE_REQUIRED_SCOPE, GDriveApiError } from '../filing/index.js';
 import {
   type DropDocExportFormat,
   GDriveDropError,
@@ -15,6 +15,7 @@ import {
 
 export interface GDriveDropRouteDeps {
   service?: GDriveInboxDropService;
+  saveReadonlySetting?: (allow: boolean) => Promise<{ allow_gdrive_readonly: boolean }>;
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,6 +28,38 @@ export function mountGDriveDropRoutes(api: Hono, deps: GDriveDropRouteDeps = {})
     const status = await deps.service.getStatus();
     c.header('Cache-Control', 'no-store');
     return c.json(status);
+  });
+
+  api.put('/inbox-drop/settings', async (c) => {
+    if (!deps.saveReadonlySetting) {
+      return c.json({ code: 'not_built', message: 'Google Drive Inbox-Drop settings are not configured on this server' }, 501);
+    }
+    let parsed: unknown;
+    try {
+      parsed = await c.req.json();
+    } catch {
+      return c.json({ code: 'invalid_json', message: 'The request body must be valid JSON' }, 400);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new ApiError(422, 'invalid_params', 'The request body must be a JSON object');
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.allow_gdrive_readonly !== 'boolean') {
+      throw new ApiError(422, 'invalid_params', 'allow_gdrive_readonly must be a boolean');
+    }
+
+    const saved = await deps.saveReadonlySetting(obj.allow_gdrive_readonly);
+    const status = deps.service ? await deps.service.getStatus() : null;
+    const connected = status?.connected ?? false;
+    const hasReadonlyScope = status?.has_readonly_scope ?? false;
+    const scope = status?.scope ?? GDRIVE_REQUIRED_SCOPE;
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      allow_gdrive_readonly: saved.allow_gdrive_readonly,
+      has_readonly_scope: hasReadonlyScope,
+      scope,
+      reconnect_required: connected && saved.allow_gdrive_readonly !== hasReadonlyScope,
+    });
   });
 
   api.post('/inbox-drop/sync', async (c) => {

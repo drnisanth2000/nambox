@@ -627,4 +627,106 @@ describe('Google Drive Inbox-Drop (W2-D7)', () => {
     expect(res.receipt.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(res.receipt.size_bytes).toBeGreaterThan(0);
   });
+
+  it('exposes drive.readonly opt-in state on status and validates PUT /api/v1/inbox-drop/settings with CSRF protection', async () => {
+    const { GDRIVE_READONLY_SCOPE, GDRIVE_REQUIRED_SCOPE } = await import('../filing/index.js');
+    const { SettingsConfigService } = await import('../setup/SettingsConfigService.js');
+    const { createApiRouter } = await import('../web/routes.js');
+
+    const secretsMap = new Map<string, string>();
+    const tenantId = '0190e000-0000-7000-8000-000000000077';
+    const secretStore = {
+      async get(_t: string, name: string) {
+        return secretsMap.get(name) ?? null;
+      },
+      async put(_t: string, name: string, value: string) {
+        secretsMap.set(name, value);
+      },
+      async remove(_t: string, name: string) {
+        return secretsMap.delete(name);
+      },
+    };
+    const settingsConfig = new SettingsConfigService({ secrets: secretStore, tenantId });
+
+    let tokenScope = GDRIVE_REQUIRED_SCOPE as string;
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+      allowGDriveReadonly: async () => (await settingsConfig.getGDriveReadonlySettings()).allow_gdrive_readonly,
+      getConnectedScope: async () => tokenScope,
+    });
+
+    const api = createApiRouter({
+      tenantId,
+      settingsConfig,
+      inboxDrop: { service },
+    });
+
+    // Default: allow_gdrive_readonly is false, has_readonly_scope is false, scope is drive.file
+    const initialRes = await api.request('/inbox-drop/status');
+    expect(initialRes.status).toBe(200);
+    expect(await initialRes.json()).toMatchObject({
+      connected: true,
+      allow_gdrive_readonly: false,
+      has_readonly_scope: false,
+      scope: GDRIVE_REQUIRED_SCOPE,
+    });
+
+    // Cross-site PUT is rejected with 403 CSRF
+    const csrfRes = await api.request('/inbox-drop/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+      body: JSON.stringify({ allow_gdrive_readonly: true }),
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // Non-boolean payload is rejected with 422
+    const badRes = await api.request('/inbox-drop/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ allow_gdrive_readonly: 'yes' }),
+    });
+    expect(badRes.status).toBe(422);
+
+    // Enable opt-in -> reconnect_required is true because connected token is still drive.file only
+    const enableRes = await api.request('/inbox-drop/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ allow_gdrive_readonly: true }),
+    });
+    expect(enableRes.status).toBe(200);
+    expect(await enableRes.json()).toEqual({
+      allow_gdrive_readonly: true,
+      has_readonly_scope: false,
+      scope: GDRIVE_REQUIRED_SCOPE,
+      reconnect_required: true,
+    });
+
+    // After reconnecting with drive.file + drive.readonly, status reflects has_readonly_scope: true
+    tokenScope = `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`;
+    const afterReconnectRes = await api.request('/inbox-drop/status');
+    expect(afterReconnectRes.status).toBe(200);
+    expect(await afterReconnectRes.json()).toMatchObject({
+      allow_gdrive_readonly: true,
+      has_readonly_scope: true,
+      scope: `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`,
+    });
+
+    // Turning opt-in back off reports reconnect_required: true (to downgrade token)
+    const disableRes = await api.request('/inbox-drop/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: JSON.stringify({ allow_gdrive_readonly: false }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect(await disableRes.json()).toEqual({
+      allow_gdrive_readonly: false,
+      has_readonly_scope: true,
+      scope: `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`,
+      reconnect_required: true,
+    });
+  });
 });

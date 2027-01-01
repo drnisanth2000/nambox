@@ -5,12 +5,15 @@ import type { FilingTarget, NamBoxApi } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
 import type { Actor } from '../db/records.js';
 import {
+  assertAllowedDriveScope,
   buildDriveAuthUrl,
   createDrivePkceState,
   deleteGDriveToken,
+  GDRIVE_READONLY_SCOPE,
   GDRIVE_REQUIRED_SCOPE,
   GDriveApiError,
   GDriveScopeError,
+  hasDriveReadonlyScope,
   loadGDriveToken,
   wipeBuffer,
   type GDriveClient,
@@ -37,6 +40,8 @@ export interface FilingRouteDeps {
   rootFolderName?: string;
   /** Whether a Mac helper device is available/paired. */
   macAvailable?: boolean | (() => boolean | Promise<boolean>);
+  /** Explicit tenant opt-in flag for Google Drive `drive.readonly` scope (default false). */
+  allowGDriveReadonly?: boolean | (() => boolean | Promise<boolean>);
   /** W2-D4 opt-in flag for server-side in-memory PDF unlock (default false). */
   allowServerPdfUnlock?: boolean | (() => Promise<boolean>);
   /** W2-D4 optional in-memory PyMuPDF unlock client (only used when opted in). */
@@ -134,6 +139,7 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
       gdrive: {
         connected,
         scope,
+        has_readonly_scope: connected && hasDriveReadonlyScope(scope),
         root_folder_name: resolvedRoot,
       },
       mac: {
@@ -188,6 +194,12 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
         422,
       );
     }
+    if (body.include_readonly !== undefined && typeof body.include_readonly !== 'boolean') {
+      return c.json(
+        { code: 'invalid_params', message: 'include_readonly must be a boolean.' },
+        422,
+      );
+    }
     const clientId = deps.oauthClientId?.trim();
     const redirectUri = deps.oauthRedirectUri?.trim();
     if (!clientId || !redirectUri) {
@@ -203,21 +215,46 @@ export function mountFilingRoutes(api: Hono, deps: FilingRouteDeps = {}): void {
       );
     }
 
+    const allowReadonly = typeof deps.allowGDriveReadonly === 'function'
+      ? Boolean(await deps.allowGDriveReadonly())
+      : deps.allowGDriveReadonly === true;
+    const requestedScopeHasReadonly = typeof body.scope === 'string' && hasDriveReadonlyScope(body.scope);
+    if ((body.include_readonly === true || requestedScopeHasReadonly) && !allowReadonly) {
+      return c.json(
+        {
+          code: 'invalid_scope',
+          message: 'Enable the Inbox-Drop drive.readonly opt-in in Settings first.',
+        },
+        422,
+      );
+    }
+
+    const effectiveAllowReadonly = allowReadonly && body.include_readonly !== false;
+    const rawScope = typeof body.scope === 'string'
+      ? (body.include_readonly === true ? `${body.scope} ${GDRIVE_READONLY_SCOPE}` : body.scope)
+      : (effectiveAllowReadonly
+        ? `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`
+        : GDRIVE_REQUIRED_SCOPE);
+
     const pkce = createDrivePkceState();
     try {
+      const normalizedScope = assertAllowedDriveScope(rawScope, {
+        allowReadonly: effectiveAllowReadonly,
+      });
       const authUrl = buildDriveAuthUrl({
         clientId,
         redirectUri,
         codeChallenge: pkce.codeChallenge,
         state: pkce.state,
-        ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
+        scope: normalizedScope,
+        allowReadonly: effectiveAllowReadonly,
       });
       await deps.onPkceCreated(pkce.state, pkce.codeVerifier);
       // Never return code_verifier over HTTP.
       return c.json({
         auth_url: authUrl,
         state: pkce.state,
-        scope: GDRIVE_REQUIRED_SCOPE,
+        scope: normalizedScope,
         code_challenge_method: pkce.codeChallengeMethod,
       });
     } catch (err) {

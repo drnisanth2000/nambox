@@ -2,15 +2,18 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { describe, expect, it, vi } from 'vitest';
 import {
   FolderIdCache,
+  GDRIVE_READONLY_SCOPE,
   GDRIVE_REQUIRED_SCOPE,
   GDRIVE_TOKEN_SECRET_NAME,
   GDriveApiError,
   GDriveScopeError,
   HttpGDriveClient,
+  assertAllowedDriveScope,
   assertDriveFileScopeOnly,
   buildDriveAuthUrl,
   createDrivePkceState,
   deleteGDriveToken,
+  hasDriveReadonlyScope,
   loadGDriveToken,
   saveGDriveToken,
   verifyOAuthState,
@@ -282,5 +285,86 @@ describe('Google Drive least-privilege OAuth & REST client (GB5, V2-10, V2-25, V
     expect(capturedInits.every((c) => c.hasSignal)).toBe(true);
     // 2 folders (NamBox + Clinic) x (1 GET + 1 POST) = 4 total requests (deduplicated!).
     expect(dedupFetch).toHaveBeenCalledTimes(4);
+  });
+
+  it('supports explicit opt-in drive.readonly while preserving strict least-privilege defaults', async () => {
+    const combined = `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`;
+    const reversed = `${GDRIVE_READONLY_SCOPE}  ${GDRIVE_REQUIRED_SCOPE}`;
+
+    expect(hasDriveReadonlyScope(GDRIVE_REQUIRED_SCOPE)).toBe(false);
+    expect(hasDriveReadonlyScope(combined)).toBe(true);
+    expect(hasDriveReadonlyScope(reversed)).toBe(true);
+    expect(hasDriveReadonlyScope('')).toBe(false);
+
+    // Default (allowReadonly false/omitted) stays strictly drive.file ONLY
+    expect(assertAllowedDriveScope(GDRIVE_REQUIRED_SCOPE)).toBe(GDRIVE_REQUIRED_SCOPE);
+    expect(() => assertAllowedDriveScope(combined)).toThrow(GDriveScopeError);
+    expect(() => assertAllowedDriveScope(combined, { allowReadonly: false })).toThrow(GDriveScopeError);
+
+    // Opt-in (allowReadonly: true) accepts drive.file or { drive.file, drive.readonly } normalized
+    expect(assertAllowedDriveScope(GDRIVE_REQUIRED_SCOPE, { allowReadonly: true })).toBe(GDRIVE_REQUIRED_SCOPE);
+    expect(assertAllowedDriveScope(combined, { allowReadonly: true })).toBe(combined);
+    expect(assertAllowedDriveScope(reversed, { allowReadonly: true })).toBe(combined);
+
+    // Still rejects empty, drive.readonly alone, broad drive write-all, metadata, or extras
+    for (const bad of [
+      '',
+      GDRIVE_READONLY_SCOPE,
+      'https://www.googleapis.com/auth/drive',
+      `${GDRIVE_REQUIRED_SCOPE} https://www.googleapis.com/auth/drive`,
+      `${GDRIVE_REQUIRED_SCOPE} https://www.googleapis.com/auth/drive.metadata`,
+      `${combined} email`,
+    ]) {
+      expect(() => assertAllowedDriveScope(bad, { allowReadonly: true }), bad).toThrow(GDriveScopeError);
+    }
+
+    // buildDriveAuthUrl with allowReadonly: true vs false
+    const pkce = createDrivePkceState();
+    expect(() =>
+      buildDriveAuthUrl({
+        clientId: 'synthetic-client',
+        redirectUri: 'https://nambox.example.test/oauth/callback',
+        codeChallenge: pkce.codeChallenge,
+        state: pkce.state,
+        scope: combined,
+      }),
+    ).toThrow(GDriveScopeError);
+
+    const optInUrl = new URL(
+      buildDriveAuthUrl({
+        clientId: 'synthetic-client',
+        redirectUri: 'https://nambox.example.test/oauth/callback',
+        codeChallenge: pkce.codeChallenge,
+        state: pkce.state,
+        scope: reversed,
+        allowReadonly: true,
+      }),
+    );
+    expect(optInUrl.searchParams.get('scope')).toBe(combined);
+
+    // saveGDriveToken rejects drive.readonly by default, allows when allowReadonly: true
+    const { store } = makeEncryptedMemorySecretStore();
+    const tenantId = '0190e000-0000-7000-8000-000000000002';
+    await expect(
+      saveGDriveToken(
+        store,
+        tenantId,
+        { access_token: 'synthetic-tok', scope: combined },
+        { id: null, kind: 'owner' },
+      ),
+    ).rejects.toThrow(GDriveScopeError);
+
+    await saveGDriveToken(
+      store,
+      tenantId,
+      { access_token: 'synthetic-tok', scope: reversed },
+      { id: null, kind: 'owner' },
+      { allowReadonly: true },
+    );
+
+    // loadGDriveToken defaults allowReadonly=true so opted-in tokens load cleanly
+    const loaded = await loadGDriveToken(store, tenantId);
+    expect(loaded?.scope).toBe(combined);
+    await expect(loadGDriveToken(store, tenantId, { allowReadonly: false })).rejects.toThrow(GDriveScopeError);
   });
 });

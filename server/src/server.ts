@@ -324,6 +324,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         : undefined;
       const allowServerPdfUnlock = async () =>
         (await settingsConfig.getPdfUnlockSettings()).allow_server_pdf_unlock;
+      const allowGDriveReadonly = async () =>
+        (await settingsConfig.getGDriveReadonlySettings()).allow_gdrive_readonly;
       const resolvePdfPassword = async (proposal: { params: Record<string, unknown> }) => {
         const hash = typeof proposal.params.attachment_hash === 'string'
           ? proposal.params.attachment_hash.trim().toLowerCase()
@@ -382,6 +384,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
           const nextExpiresAt = typeof refreshed.expires_in === 'number' && refreshed.expires_in > 0
             ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
             : token.expires_at;
+          const allowReadonly = await allowGDriveReadonly();
           await saveGDriveToken(
             secrets,
             tenantId,
@@ -392,6 +395,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
               ...(refreshed.scope ? { scope: refreshed.scope } : {}),
             },
             { kind: 'system', id: null },
+            { allowReadonly },
           );
           return refreshed.access_token;
         },
@@ -401,6 +405,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         tenantId,
         gdrive: gdriveClient,
         macAvailable: async () => (await devicesForFiling.listDevices()).some((d) => d.revoked_at === null),
+        allowGDriveReadonly,
         ...(gdriveClientId ? { oauthClientId: gdriveClientId } : {}),
         ...(gdriveRedirectUri ? { oauthRedirectUri: gdriveRedirectUri } : {}),
         ...(serverPdfUnlocker
@@ -585,6 +590,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         gdrive: gdriveClient,
         store: createDbGDriveDropStore(sql, tenantId, appOpts.records as ServerApi),
         isConnected: async () => Boolean(await loadGDriveToken(secrets, tenantId)),
+        allowGDriveReadonly,
+        getConnectedScope: async () => (await loadGDriveToken(secrets, tenantId))?.scope ?? null,
         ...(serverPdfUnlocker
           ? {
               serverPdfUnlocker,

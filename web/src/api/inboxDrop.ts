@@ -22,6 +22,23 @@ export interface InboxDropStatus {
   last_sync_result: InboxDropSyncSummary | null
   synced_count: number
   pdf_text_extraction_enabled: boolean
+  allow_gdrive_readonly?: boolean
+  has_readonly_scope?: boolean
+  scope?: string
+}
+
+export interface InboxDropSettingsResponse {
+  allow_gdrive_readonly: boolean
+  has_readonly_scope: boolean
+  scope: string
+  reconnect_required: boolean
+}
+
+export interface DriveAuthUrlResponse {
+  auth_url: string
+  state: string
+  scope: string
+  code_challenge_method: string
 }
 
 export interface InboxDropSyncResponse extends InboxDropSyncSummary {
@@ -84,6 +101,38 @@ export async function getInboxDropStatus(): Promise<InboxDropStatus> {
     throw new Error(await readErrorMessage(res, 'Could not load Inbox-Drop status'))
   }
   return (await res.json()) as InboxDropStatus
+}
+
+export async function updateInboxDropSettings(input: {
+  allow_gdrive_readonly: boolean
+}): Promise<InboxDropSettingsResponse> {
+  const res = await namboxFetch('/api/v1/inbox-drop/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allow_gdrive_readonly: input.allow_gdrive_readonly }),
+  })
+  notifyUnauthorizedIf401(res.status)
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, 'Could not save Inbox-Drop settings'))
+  }
+  return (await res.json()) as InboxDropSettingsResponse
+}
+
+export async function requestDriveAuthUrl(opts: {
+  include_readonly?: boolean
+} = {}): Promise<DriveAuthUrlResponse> {
+  const res = await namboxFetch('/api/v1/filing/drive/auth-url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      opts.include_readonly !== undefined ? { include_readonly: opts.include_readonly } : {},
+    ),
+  })
+  notifyUnauthorizedIf401(res.status)
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, 'Could not start Google Drive reconnect'))
+  }
+  return (await res.json()) as DriveAuthUrlResponse
 }
 
 export async function syncInboxDropNow(pageSize?: number): Promise<InboxDropSyncResponse> {

@@ -3,10 +3,15 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import type { ActionProposal, ActionType } from '../../../web/src/api/contract.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
-import { FakeGDriveClient, GDRIVE_REQUIRED_SCOPE, GDRIVE_TOKEN_SECRET_NAME } from './gdrive.js';
+import {
+  FakeGDriveClient,
+  GDRIVE_READONLY_SCOPE,
+  GDRIVE_REQUIRED_SCOPE,
+  GDRIVE_TOKEN_SECRET_NAME,
+} from './gdrive.js';
 import { mountFilingRoutes } from './routes.js';
 
-function makeTestApp() {
+function makeTestApp(opts: { allowGDriveReadonly?: boolean | (() => boolean | Promise<boolean>) } = {}) {
   const secrets = new Map<string, string>();
   const tenantId = '0190e000-0000-7000-8000-000000000099';
   const secretStore = {
@@ -64,6 +69,7 @@ function makeTestApp() {
     oauthClientId: 'synthetic-client.apps.example.test',
     oauthRedirectUri: 'https://nambox.example.test/oauth/callback',
     macAvailable: true,
+    ...(opts.allowGDriveReadonly !== undefined ? { allowGDriveReadonly: opts.allowGDriveReadonly } : {}),
     onPkceCreated: (state, verifier) => {
       pkceSeen.push({ state, verifier });
     },
@@ -88,7 +94,12 @@ describe('Filing HTTP routes (GB5)', () => {
     const statusText = await statusRes.text();
     expect(statusText).not.toContain(tokenVal);
     expect(JSON.parse(statusText)).toEqual({
-      gdrive: { connected: true, scope: GDRIVE_REQUIRED_SCOPE, root_folder_name: 'NamBox' },
+      gdrive: {
+        connected: true,
+        scope: GDRIVE_REQUIRED_SCOPE,
+        has_readonly_scope: false,
+        root_folder_name: 'NamBox',
+      },
       mac: { available: true },
     });
 
@@ -407,5 +418,80 @@ describe('Filing HTTP routes (GB5)', () => {
     });
     expect(noClientRes.status).toBe(200);
     expect(await noClientRes.json()).toMatchObject({ ok: true, cache_cleared: false });
+  });
+
+  it('enforces tenant drive.readonly opt-in on POST /filing/drive/auth-url and reports has_readonly_scope on status', async () => {
+    // 1. Opt-in disabled (default): requesting include_readonly or drive.readonly scope fails closed with 422
+    const denied = makeTestApp({ allowGDriveReadonly: false });
+    const deniedFlagRes = await denied.app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_readonly: true }),
+    });
+    expect(deniedFlagRes.status).toBe(422);
+    expect(await deniedFlagRes.json()).toEqual({
+      code: 'invalid_scope',
+      message: 'Enable the Inbox-Drop drive.readonly opt-in in Settings first.',
+    });
+
+    const deniedScopeRes = await denied.app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}` }),
+    });
+    expect(deniedScopeRes.status).toBe(422);
+    expect(await deniedScopeRes.json()).toEqual({
+      code: 'invalid_scope',
+      message: 'Enable the Inbox-Drop drive.readonly opt-in in Settings first.',
+    });
+
+    // 2. Opt-in enabled: auth-url includes drive.readonly by default and when include_readonly: true
+    const allowed = makeTestApp({ allowGDriveReadonly: async () => true });
+    const expectedCombined = `${GDRIVE_REQUIRED_SCOPE} ${GDRIVE_READONLY_SCOPE}`;
+    const okRes = await allowed.app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_readonly: true }),
+    });
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { auth_url: string; scope: string };
+    expect(okJson.scope).toBe(expectedCombined);
+    expect(new URL(okJson.auth_url).searchParams.get('scope')).toBe(expectedCombined);
+
+    // Explicitly passing include_readonly: false downgrades to drive.file only
+    const downgradeRes = await allowed.app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ include_readonly: false }),
+    });
+    expect(downgradeRes.status).toBe(200);
+    const downgradeJson = (await downgradeRes.json()) as { auth_url: string; scope: string };
+    expect(downgradeJson.scope).toBe(GDRIVE_REQUIRED_SCOPE);
+    expect(new URL(downgradeJson.auth_url).searchParams.get('scope')).toBe(GDRIVE_REQUIRED_SCOPE);
+
+    // Broad write-all scope is STILL rejected even when opt-in is enabled
+    const broadRes = await allowed.app.request('/api/v1/filing/drive/auth-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope: 'https://www.googleapis.com/auth/drive' }),
+    });
+    expect(broadRes.status).toBe(422);
+
+    // Status reflects actual connected token scope and has_readonly_scope: true
+    allowed.secrets.set(
+      GDRIVE_TOKEN_SECRET_NAME,
+      JSON.stringify({ access_token: 'synthetic-tok', scope: expectedCombined, root_folder_name: 'NamBox' }),
+    );
+    const statusRes = await allowed.app.request('/api/v1/filing/status');
+    expect(statusRes.status).toBe(200);
+    expect(await statusRes.json()).toEqual({
+      gdrive: {
+        connected: true,
+        scope: expectedCombined,
+        has_readonly_scope: true,
+        root_folder_name: 'NamBox',
+      },
+      mac: { available: true },
+    });
   });
 });

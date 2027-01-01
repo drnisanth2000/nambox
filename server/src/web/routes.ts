@@ -260,6 +260,8 @@ export interface ApiRouterDeps {
     | 'resolveActiveProviderCredentials'
     | 'getPdfUnlockSettings'
     | 'savePdfUnlockSettings'
+    | 'getGDriveReadonlySettings'
+    | 'saveGDriveReadonlySettings'
     | 'saveSealedPdfPassword'
     | 'removeSealedPdfPassword'
   >>;
@@ -1378,6 +1380,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
     ...(deps.devices
       ? { macAvailable: async () => (await deps.devices!.listDevices()).some((d) => d.revoked_at === null) }
       : {}),
+    ...(deps.settingsConfig?.getGDriveReadonlySettings
+      ? {
+          allowGDriveReadonly: async () =>
+            (await deps.settingsConfig!.getGDriveReadonlySettings!()).allow_gdrive_readonly,
+        }
+      : {}),
     onProposalCreated: () => eventBus.publish('actions.changed', undefined, deps.tenantId),
     ...deps.filing,
   });
@@ -1791,6 +1799,12 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
   });
 
   mountGDriveDropRoutes(api, {
+    ...(deps.settingsConfig?.saveGDriveReadonlySettings
+      ? {
+          saveReadonlySetting: (allow: boolean) =>
+            deps.settingsConfig!.saveGDriveReadonlySettings!({ allow_gdrive_readonly: allow }),
+        }
+      : {}),
     ...deps.inboxDrop,
   });
 

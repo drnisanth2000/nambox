@@ -149,4 +149,123 @@ describe('GDriveInboxDropCard', () => {
     })
     expect(screen.queryByRole('alert')).toBeNull()
   })
+
+  it('toggles drive.readonly opt-in, shows reconnect CTA on mismatch, and navigates to auth_url', async () => {
+    const loadStatus = vi.fn(async () => ({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: null,
+      last_sync_result: null,
+      synced_count: 2,
+      pdf_text_extraction_enabled: false,
+      allow_gdrive_readonly: false,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+    }))
+    const updateSettings = vi.fn(async ({ allow_gdrive_readonly }: { allow_gdrive_readonly: boolean }) => ({
+      allow_gdrive_readonly,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+      reconnect_required: allow_gdrive_readonly,
+    }))
+    const requestAuthUrl = vi.fn(async () => ({
+      auth_url: 'https://accounts.google.com/o/oauth2/v2/auth?scope=drive.file+drive.readonly',
+      state: 'state-1',
+      scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly',
+      code_challenge_method: 'S256',
+    }))
+    const navigateToAuthUrl = vi.fn()
+
+    render(
+      <GDriveInboxDropCard
+        loadStatus={loadStatus}
+        updateSettings={updateSettings}
+        requestAuthUrl={requestAuthUrl}
+        navigateToAuthUrl={navigateToAuthUrl}
+      />,
+    )
+
+    await screen.findByRole('button', { name: /Sync Inbox-Drop now/i })
+    expect(screen.getByTestId('inbox-drop-scope-badge').textContent).toBe('drive.file')
+    expect(screen.queryByTestId('inbox-drop-reconnect-callout')).toBeNull()
+
+    const checkbox = screen.getByRole('checkbox', {
+      name: /Allow reading manually uploaded Drive files/i,
+    }) as HTMLInputElement
+    expect(checkbox.checked).toBe(false)
+
+    fireEvent.click(checkbox)
+
+    await waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({ allow_gdrive_readonly: true })
+      expect(screen.getByTestId('inbox-drop-reconnect-callout')).toBeTruthy()
+    })
+
+    const reconnectBtn = screen.getByRole('button', { name: /Reconnect Google Drive to apply scope/i })
+    fireEvent.click(reconnectBtn)
+
+    await waitFor(() => {
+      expect(requestAuthUrl).toHaveBeenCalledWith({ include_readonly: true })
+      expect(navigateToAuthUrl).toHaveBeenCalledWith(
+        'https://accounts.google.com/o/oauth2/v2/auth?scope=drive.file+drive.readonly',
+      )
+    })
+  })
+
+  it('shows a calm error alert if Drive OAuth is not configured (503) when reconnecting', async () => {
+    const loadStatus = vi.fn(async () => ({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: null,
+      last_sync_result: null,
+      synced_count: 0,
+      pdf_text_extraction_enabled: false,
+      allow_gdrive_readonly: true,
+      has_readonly_scope: false,
+      scope: 'https://www.googleapis.com/auth/drive.file',
+    }))
+    const requestAuthUrl = vi.fn(async () => {
+      throw new Error('Google Drive OAuth is not configured on this server.')
+    })
+
+    render(<GDriveInboxDropCard loadStatus={loadStatus} requestAuthUrl={requestAuthUrl} />)
+
+    const reconnectBtn = await screen.findByRole('button', { name: /Reconnect Google Drive to apply scope/i })
+    fireEvent.click(reconnectBtn)
+
+    await waitFor(() => {
+      const alert = screen.getByRole('alert')
+      expect(alert.textContent).toContain('Google Drive OAuth is not configured on this server.')
+    })
+  })
+
+  it('wipes card state deterministically on CF_REAUTH_EVENT and nambox:unauthorized (V2-25)', async () => {
+    const { CF_REAUTH_EVENT } = await import('../../api/http/transport')
+    const loadStatus = vi.fn(async () => ({
+      connected: true,
+      folder_path: 'NamBox/Inbox-Drop',
+      folder_id: 'folder-1',
+      last_sync_at: '2026-06-15T10:00:00.000Z',
+      last_sync_result: null,
+      synced_count: 5,
+      pdf_text_extraction_enabled: true,
+      allow_gdrive_readonly: true,
+      has_readonly_scope: true,
+      scope: 'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.readonly',
+    }))
+
+    render(<GDriveInboxDropCard loadStatus={loadStatus} />)
+
+    await screen.findByRole('button', { name: /Sync Inbox-Drop now/i })
+    expect(screen.getByTestId('inbox-drop-scope-badge').textContent).toBe('drive.file + drive.readonly')
+
+    window.dispatchEvent(new CustomEvent(CF_REAUTH_EVENT))
+
+    await waitFor(() => {
+      expect(screen.getByText('Connect Google Drive first')).toBeTruthy()
+      expect(screen.getByTestId('inbox-drop-scope-badge').textContent).toBe('drive.file')
+    })
+  })
 })

@@ -80,8 +80,9 @@ export function scoreOutlierVideos(
 
     for (const v of channelVideos) {
       if (v.views < minViews) continue;
-      const ratio = Number((v.views / median).toFixed(2));
-      if (!Number.isFinite(ratio) || ratio < minRatio) continue;
+      const rawRatio = v.views / median;
+      if (!Number.isFinite(rawRatio) || rawRatio < minRatio) continue;
+      const ratio = Number(rawRatio.toFixed(2));
       const cleanTitle = v.title.trim().slice(0, 180);
       const cleanChannelTitle = (v.channel_title.trim() || v.channel_id).slice(0, 120);
       const pillar = classifyPillarFromTitle(cleanTitle);
@@ -176,8 +177,13 @@ export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions =
       channelIds: readonly string[],
       scanOpts: { minOutlierRatio?: number; minViews?: number; limit?: number } = {},
     ): Promise<OutlierCandidate[]> {
+      const uniqueChannels = [...new Set(channelIds.map((c) => c.trim()).filter(Boolean))];
       if (dryRun) {
-        return scoreOutlierVideos(SYNTHETIC_CHANNEL_VIDEOS, scanOpts);
+        const subset =
+          uniqueChannels.length > 0
+            ? SYNTHETIC_CHANNEL_VIDEOS.filter((v) => uniqueChannels.includes(v.channel_id))
+            : SYNTHETIC_CHANNEL_VIDEOS;
+        return scoreOutlierVideos(subset, scanOpts);
       }
 
       const apiKey = opts.apiKey?.trim();
@@ -189,7 +195,6 @@ export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions =
         );
       }
 
-      const uniqueChannels = [...new Set(channelIds.map((c) => c.trim()).filter(Boolean))];
       if (uniqueChannels.length === 0 || uniqueChannels.length > 25) {
         throw new CreatorAnalyticsError(422, 'invalid_channel_list', 'Provide between 1 and 25 unique channel IDs');
       }

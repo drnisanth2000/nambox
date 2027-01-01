@@ -48,7 +48,16 @@ export function buildWeeklyAnalyticsScorecard(
   if (Number.isNaN(now.getTime())) {
     throw new CreatorAnalyticsError(422, 'invalid_date', 'Invalid scorecard timestamp');
   }
-  const snapshots = rawSnapshots.map((s) => EpisodeMetricsSnapshotSchema.parse(s));
+  const parsedSnapshots = rawSnapshots.map((s) => EpisodeMetricsSnapshotSchema.parse(s));
+  // Deduplicate by episode_code (preferring 7d over 48h) so episodes_analyzed counts distinct episodes
+  const byEpisode = new Map<string, EpisodeMetricsSnapshot>();
+  for (const s of parsedSnapshots) {
+    const existing = byEpisode.get(s.episode_code);
+    if (!existing || (existing.window === '48h' && s.window === '7d')) {
+      byEpisode.set(s.episode_code, s);
+    }
+  }
+  const snapshots = [...byEpisode.values()];
   const outliers = rawOutliers
     .map((o) => OutlierCandidateSchema.parse(o))
     .sort((a, b) => b.outlier_ratio - a.outlier_ratio || b.views - a.views);

@@ -45,7 +45,7 @@ describe('Creator Pack Block 4 — Notion Kanban, YouTube Outlier Engine & Weekl
   it('runs the full 6-stage Notion Kanban lifecycle and promotes outliers idempotently without duplicates', async () => {
     const adapter = createNotionKanbanAdapter({ dryRun: true, now: () => FIXED_NOW });
     const scanner = createYoutubeOutlierScanner({ dryRun: true });
-    const outliers = await scanner.scanChannels(['UC_SYN_HEALTH_AI']);
+    const outliers = await scanner.scanChannels(['UC_SYN_HEALTH_AI', 'UC_SYN_DOC_FIN']);
 
     const firstSync = await syncOutliersToNotionBacklog(adapter, outliers);
     expect(firstSync.promoted).toHaveLength(2);
@@ -228,7 +228,9 @@ describe('Creator Pack Block 4 — Notion Kanban, YouTube Outlier Engine & Weekl
         ytRequests.push({ url, headerKey: headers.get('X-Goog-Api-Key') });
         if (url.includes('/search')) {
           return new Response(
-            JSON.stringify({ items: [{ id: { videoId: 'vidOk001' } }, { id: { videoId: 'vidBad2' } }] }),
+            JSON.stringify({
+              items: [{ id: { videoId: 'vidOk001' } }, { id: { videoId: 'vidBase1' } }, { id: { videoId: 'vidBad2' } }],
+            }),
             { status: 200 },
           );
         }
@@ -239,6 +241,11 @@ describe('Creator Pack Block 4 — Notion Kanban, YouTube Outlier Engine & Weekl
                 id: 'vidOk001',
                 snippet: { title: 'AI Workflow for Busy Doctors', channelTitle: 'SynCh', publishedAt: FIXED_NOW.toISOString() },
                 statistics: { viewCount: '50000' },
+              },
+              {
+                id: 'vidBase1',
+                snippet: { title: 'Clinic Notes Overview', channelTitle: 'SynCh', publishedAt: FIXED_NOW.toISOString() },
+                statistics: { viewCount: '10000' },
               },
               {
                 id: 'vidBad2',
@@ -262,7 +269,9 @@ describe('Creator Pack Block 4 — Notion Kanban, YouTube Outlier Engine & Weekl
       expect(r.url).not.toContain('key=');
       expect(r.headerKey).toBe('synthetic_yt_key_never_in_url');
     }
-    expect(scanned.length).toBeGreaterThanOrEqual(0);
+    expect(scanned).toHaveLength(1);
+    expect(scanned[0]?.video_id).toBe('vidOk001');
+    expect(scanned[0]?.outlier_ratio).toBe(5);
 
     // 3. >1000x outlier promotes cleanly into dry-run Notion adapter without ZodError
     const dryAdapter = createNotionKanbanAdapter({ dryRun: true, now: () => FIXED_NOW });

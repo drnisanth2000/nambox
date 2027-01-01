@@ -1,7 +1,8 @@
 // NamBox Creator Pack (Block 4) — Thin Notion Kanban Adapter.
 // Syncs `Backlog -> Ready to Script -> Awaiting Approval -> Rendering -> Scheduled -> Published & Archived`
 // via official Notion REST API (Decisions 42–44, zero browser bots, zero bloat in NamBox core).
-// In live mode (`dryRun: false`), queries Notion DB directly so deduplication survives server restarts.
+// In live mode (`dryRun: false`), queries Notion DB directly with cursor pagination so deduplication
+// survives server restarts, persists Notes & PlaylistID, and performs stage-only PATCH on transitions.
 import { createHash } from 'node:crypto';
 import { CREATOR_PILLARS, type CreatorPillar } from '../types.js';
 import {
@@ -65,7 +66,9 @@ export interface NotionAdapterOptions {
 }
 
 const NOTION_UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+const EPISODE_CODE_RE = /^EP\d{3,}$/;
 const MAX_IN_MEMORY_CARDS = 500;
+const MAX_LIST_PAGES = 10;
 
 function assertValidNotionId(value: string, label: string): string {
   const trimmed = value.trim();
@@ -75,24 +78,37 @@ function assertValidNotionId(value: string, label: string): string {
   return trimmed;
 }
 
+interface RichTextItem {
+  plain_text?: string;
+  text?: { content?: string };
+}
+
 interface RawNotionPage {
   id?: string;
   last_edited_time?: string;
   properties?: {
-    Title?: { title?: Array<{ plain_text?: string; text?: { content?: string } }> };
+    Title?: { title?: RichTextItem[] };
     Pillar?: { select?: { name?: string } | null };
     Stage?: { select?: { name?: string } | null };
     Priority?: { select?: { name?: string } | null };
     OutlierScore?: { number?: number | null };
     SourceURL?: { url?: string | null };
-    EpisodeCode?: { rich_text?: Array<{ plain_text?: string; text?: { content?: string } }> };
+    EpisodeCode?: { rich_text?: RichTextItem[] };
+    PlaylistID?: { rich_text?: RichTextItem[] };
+    Notes?: { rich_text?: RichTextItem[] };
   };
+}
+
+function joinRichText(items: RichTextItem[] | undefined): string {
+  if (!Array.isArray(items) || items.length === 0) return '';
+  return items.map((i) => i.plain_text ?? i.text?.content ?? '').join('');
 }
 
 function hydrateNotionPage(page: RawNotionPage, fallbackNowIso: string): NotionTopicCard | null {
   if (!page.id || !NOTION_UUID_RE.test(page.id)) return null;
   const props = page.properties ?? {};
-  const title = props.Title?.title?.[0]?.plain_text ?? props.Title?.title?.[0]?.text?.content ?? 'Untitled Topic';
+  const rawTitle = joinRichText(props.Title?.title).trim();
+  const title = rawTitle.length >= 3 ? rawTitle.slice(0, 160) : 'Untitled Topic';
   const rawPillar = props.Pillar?.select?.name;
   const pillar: CreatorPillar = (CREATOR_PILLARS as readonly string[]).includes(rawPillar ?? '')
     ? (rawPillar as CreatorPillar)
@@ -105,22 +121,21 @@ function hydrateNotionPage(page: RawNotionPage, fallbackNowIso: string): NotionT
   const priority: TopicPriority = (TOPIC_PRIORITIES as readonly string[]).includes(rawPriority ?? '')
     ? (rawPriority as TopicPriority)
     : 'medium';
-  const epCode =
-    props.EpisodeCode?.rich_text?.[0]?.plain_text
-    ?? props.EpisodeCode?.rich_text?.[0]?.text?.content
-    ?? null;
+  const epCode = joinRichText(props.EpisodeCode?.rich_text).trim() || null;
+  const playlistId = joinRichText(props.PlaylistID?.rich_text).trim().slice(0, 80) || null;
+  const notes = joinRichText(props.Notes?.rich_text).slice(0, 2000);
 
   const parsed = NotionTopicCardSchema.safeParse({
     id: page.id,
-    title: title.trim().length >= 3 ? title.trim().slice(0, 160) : 'Untitled Topic',
+    title,
     pillar,
     stage,
     priority,
     outlier_score: typeof props.OutlierScore?.number === 'number' ? props.OutlierScore.number : null,
     source_video_url: props.SourceURL?.url ?? null,
-    episode_code: epCode && /^EP\d{3,}$/.test(epCode) ? epCode : null,
-    playlist_id: null,
-    notes: '',
+    episode_code: epCode && EPISODE_CODE_RE.test(epCode) ? epCode : null,
+    playlist_id: playlistId,
+    notes,
     updated_at: page.last_edited_time ?? fallbackNowIso,
   });
   return parsed.success ? parsed.data : null;
@@ -167,26 +182,41 @@ export function createNotionKanbanAdapter(opts: NotionAdapterOptions = {}): Noti
     async listTopics(stage) {
       if (!dryRun) {
         const { token, databaseId } = requireLiveConfig();
-        const res = await fetchFn(`https://api.notion.com/v1/databases/${encodeURIComponent(databaseId)}/query`, {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.timeout(timeoutMs),
-          headers: notionHeaders(token),
-          body: JSON.stringify({
-            page_size: 100,
-            ...(stage ? { filter: { property: 'Stage', select: { equals: stage } } } : {}),
-          }),
-        });
-        if (!res.ok) {
-          throw new CreatorAnalyticsError(412, 'notion_api_failed', `Notion database query failed (HTTP ${res.status})`);
-        }
-        const json = (await res.json()) as { results?: RawNotionPage[] };
         const ts = now().toISOString();
-        const hydrated = (json.results ?? [])
-          .map((p) => hydrateNotionPage(p, ts))
-          .filter((c): c is NotionTopicCard => c !== null);
-        for (const c of hydrated) storeCard(c);
-        return hydrated;
+        const allHydrated: NotionTopicCard[] = [];
+        let cursor: string | undefined;
+
+        for (let pageNum = 0; pageNum < MAX_LIST_PAGES; pageNum += 1) {
+          const res = await fetchFn(`https://api.notion.com/v1/databases/${encodeURIComponent(databaseId)}/query`, {
+            method: 'POST',
+            redirect: 'error',
+            signal: AbortSignal.timeout(timeoutMs),
+            headers: notionHeaders(token),
+            body: JSON.stringify({
+              page_size: 100,
+              ...(cursor ? { start_cursor: cursor } : {}),
+              ...(stage ? { filter: { property: 'Stage', select: { equals: stage } } } : {}),
+            }),
+          });
+          if (!res.ok) {
+            throw new CreatorAnalyticsError(412, 'notion_api_failed', `Notion database query failed (HTTP ${res.status})`);
+          }
+          const json = (await res.json()) as {
+            results?: RawNotionPage[];
+            has_more?: boolean;
+            next_cursor?: string | null;
+          };
+          for (const p of json.results ?? []) {
+            const c = hydrateNotionPage(p, ts);
+            if (c) {
+              storeCard(c);
+              allHydrated.push(c);
+            }
+          }
+          if (!json.has_more || !json.next_cursor) break;
+          cursor = json.next_cursor;
+        }
+        return allHydrated;
       }
 
       const all = [...cards.values()];
@@ -230,10 +260,12 @@ export function createNotionKanbanAdapter(opts: NotionAdapterOptions = {}): Noti
         : null;
       const existing = (input.id ? cards.get(input.id) : null) ?? existingByUrl;
 
+      // Include source_video_url in dry-run identity so two distinct URLs with the same title never collide
+      const identitySeed = `${input.pillar}:${input.title.toLowerCase()}:${input.source_video_url?.trim() ?? ''}`;
       const deterministicId =
         existing?.id
         ?? input.id
-        ?? `notion_${createHash('sha256').update(`${input.pillar}:${input.title.toLowerCase()}`).digest('hex').slice(0, 16)}`;
+        ?? `notion_${createHash('sha256').update(identitySeed).digest('hex').slice(0, 16)}`;
 
       const card = NotionTopicCardSchema.parse({
         id: deterministicId,
@@ -273,6 +305,8 @@ export function createNotionKanbanAdapter(opts: NotionAdapterOptions = {}): Noti
               ...(card.outlier_score !== null ? { OutlierScore: { number: card.outlier_score } } : {}),
               ...(card.source_video_url ? { SourceURL: { url: card.source_video_url } } : {}),
               ...(card.episode_code ? { EpisodeCode: { rich_text: [{ text: { content: card.episode_code } }] } } : {}),
+              ...(card.playlist_id ? { PlaylistID: { rich_text: [{ text: { content: card.playlist_id } }] } } : {}),
+              ...(card.notes ? { Notes: { rich_text: [{ text: { content: card.notes.slice(0, 2000) } }] } } : {}),
             },
           }),
         });
@@ -301,23 +335,17 @@ export function createNotionKanbanAdapter(opts: NotionAdapterOptions = {}): Noti
     },
 
     async transitionStage(cardId, event, episodeCode) {
-      const nextStage = mapLifecycleEventToStage(event);
-      const existing = cards.get(cardId);
-      if (existing) {
-        return this.upsertTopic({
-          id: existing.id,
-          title: existing.title,
-          pillar: existing.pillar,
-          stage: nextStage,
-          priority: existing.priority,
-          outlier_score: existing.outlier_score,
-          source_video_url: existing.source_video_url,
-          episode_code: episodeCode ?? existing.episode_code,
-          playlist_id: existing.playlist_id,
-          notes: existing.notes,
-        });
+      if (episodeCode !== undefined && !EPISODE_CODE_RE.test(episodeCode)) {
+        throw new CreatorAnalyticsError(
+          422,
+          'invalid_episode_code',
+          `Invalid episodeCode "${episodeCode}" (expected EP### format)`,
+        );
       }
 
+      const nextStage = mapLifecycleEventToStage(event);
+
+      // In live mode, ALWAYS perform a stage-only PATCH (even for cached cards) so user edits in Notion are preserved
       if (!dryRun) {
         const { token } = requireLiveConfig();
         const safePageId = assertValidNotionId(cardId, 'pageId');
@@ -349,12 +377,31 @@ export function createNotionKanbanAdapter(opts: NotionAdapterOptions = {}): Noti
             'Notion stage transition response missing valid page data',
           );
         }
-        const updated = { ...hydrated, stage: nextStage, ...(episodeCode ? { episode_code: episodeCode } : {}) };
+        const updated = NotionTopicCardSchema.parse({
+          ...hydrated,
+          stage: nextStage,
+          ...(episodeCode ? { episode_code: episodeCode } : {}),
+        });
         storeCard(updated);
         return updated;
       }
 
-      throw new CreatorAnalyticsError(404, 'notion_card_not_found', `Notion topic card not found: ${cardId}`);
+      const existing = cards.get(cardId);
+      if (!existing) {
+        throw new CreatorAnalyticsError(404, 'notion_card_not_found', `Notion topic card not found: ${cardId}`);
+      }
+      return this.upsertTopic({
+        id: existing.id,
+        title: existing.title,
+        pillar: existing.pillar,
+        stage: nextStage,
+        priority: existing.priority,
+        outlier_score: existing.outlier_score,
+        source_video_url: existing.source_video_url,
+        episode_code: episodeCode ?? existing.episode_code,
+        playlist_id: existing.playlist_id,
+        notes: existing.notes,
+      });
     },
   };
 }

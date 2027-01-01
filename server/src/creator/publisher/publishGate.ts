@@ -160,6 +160,7 @@ export interface VerifiedPublishApproval {
   params: ActionParamsByType['creator.publish_episode'];
   episode_dir_abs: string;
   archive_dir_abs: string;
+  verified_youtube_mp4_bytes: Buffer | null;
   verified_social_posts_raw: string | null;
   verified_blog_post_mdx: string | null;
 }
@@ -240,6 +241,7 @@ export async function verifyPublishApprovalGate(
     mustExist: false,
   });
 
+  let verifiedYoutubeMp4Bytes: Buffer | null = null;
   let verifiedSocialPostsRaw: string | null = null;
   let verifiedBlogPostMdx: string | null = null;
 
@@ -257,6 +259,7 @@ export async function verifyPublishApprovalGate(
         `Video artifact SHA-256 mismatch (approved=${params.youtube_mp4_sha256}, disk=${mp4Sha})`,
       );
     }
+    verifiedYoutubeMp4Bytes = mp4Bytes;
 
     // 2. Verify social_posts.json
     const socialPath = await resolveSafeRealPath(episodeDirAbs, '04_final_exports/social_posts.json', {
@@ -295,6 +298,7 @@ export async function verifyPublishApprovalGate(
     params,
     episode_dir_abs: episodeDirAbs,
     archive_dir_abs: archiveDirAbs,
+    verified_youtube_mp4_bytes: verifiedYoutubeMp4Bytes,
     verified_social_posts_raw: verifiedSocialPostsRaw,
     verified_blog_post_mdx: verifiedBlogPostMdx,
   };

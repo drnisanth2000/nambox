@@ -47,12 +47,23 @@ export async function loadExistingPublishManifest(episodeDirAbs: string): Promis
       mustExist: true,
     });
     const raw = (await readFileNoFollow(manifestPath)).toString('utf8');
-    return JSON.parse(raw) as PublishManifest;
-  } catch (err) {
-    if (err instanceof PublishGateError && err.code === 'path_escape') {
-      throw err;
+    try {
+      return JSON.parse(raw) as PublishManifest;
+    } catch {
+      throw new PublishGateError(
+        412,
+        'corrupt_publish_manifest',
+        'Existing publish_manifest.json is corrupted — refusing to retry to prevent double-posting',
+      );
     }
-    return null;
+  } catch (err) {
+    if (err instanceof PublishGateError && err.code === 'missing_artifact') {
+      return null;
+    }
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return null;
+    }
+    throw err;
   }
 }
 

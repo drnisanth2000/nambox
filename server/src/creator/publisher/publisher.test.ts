@@ -128,6 +128,7 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
         isKillSwitchOn: async () => (await api.getKillSwitch()).on,
         publisher: spyPublisher,
         astroOptions: { dryRun: true, repo: 'owner/astro-blog', siteBaseUrl: 'https://blog.example-domain.test' },
+        allowDryRunArchive: true,
         now: () => FIXED_NOW,
         onSettled: async ({ outcome }) => {
           settledOutcome = outcome;
@@ -201,6 +202,7 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
         isKillSwitchOn: async () => killSwitch,
         publisher,
         astroOptions: { dryRun: true },
+        allowDryRunArchive: true,
         now: () => FIXED_NOW,
       });
 
@@ -273,6 +275,7 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
           workspaceRoot: root,
           isKillSwitchOn: async () => false,
           astroOptions: { dryRun: true },
+          allowDryRunArchive: true,
         }),
       ).rejects.toMatchObject({ status: 409, code: 'archive_destination_exists' });
       const activeManifest = JSON.parse(await readFile(join(epDir, 'publish_manifest.json'), 'utf8')) as {
@@ -286,7 +289,10 @@ describe('Creator Pack Block 3 — Multi-Platform Publisher, Astro MDX & Auto-Ar
       expect(() => assertSafePublishEndpointUrl('https://10.0.0.1/v1', ['10.0.0.1'])).toThrow(PublishGateError);
       expect(() => assertSafePublishEndpointUrl('https://api.github.com:8443/repos', ['api.github.com'])).toThrow(PublishGateError);
 
-      // 6. Hardened MDX XSS & YouTube URL checks
+      // 6. Hardened MDX XSS & YouTube URL checks (and valid prose 'Patient data: safe AI' allowed)
+      expect(() =>
+        validateAstroMdxPayload('patient-data-ai', '---\ntitle: "Patient data: safe AI workflows"\n---\nSafe body.'),
+      ).not.toThrow();
       expect(() => validateAstroMdxPayload('slug', '---\ntitle: "Unclosed')).toThrow(PublishGateError);
       expect(() =>
         validateAstroMdxPayload('slug', '---\ntitle: "X"\n---\n<script type="application/ld+json">{alert(1)}</script>'),

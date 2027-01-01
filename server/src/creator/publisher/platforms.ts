@@ -24,6 +24,7 @@ export interface PlatformPublishRequest {
   platform: TargetPlatform;
   caption: string;
   media_path: string;
+  verified_media_bytes?: Buffer | null;
   contains_synthetic_media: boolean;
   is_brand_deal: boolean;
   disclosure_attached: boolean;
@@ -42,7 +43,11 @@ export interface PostizPublisherOptions {
   allowedPostizHosts?: readonly string[];
   integrationIds?: Partial<Record<TargetPlatform, string>>;
   /** Optional media uploader returning a Postiz media `{ id, path }` reference for video platforms. */
-  uploadMedia?: (mediaPath: string, platform: TargetPlatform) => Promise<{ id: string; path: string }>;
+  uploadMedia?: (
+    mediaPath: string,
+    platform: TargetPlatform,
+    verifiedBytes?: Buffer | null,
+  ) => Promise<{ id: string; path: string }>;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   now?: () => Date;
@@ -172,9 +177,18 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
             `Live video publish for "${req.platform}" requires uploadMedia handler to attach ${req.media_path}`,
           );
         }
-        const uploaded = await opts.uploadMedia(req.media_path, req.platform);
+        const uploaded = await opts.uploadMedia(req.media_path, req.platform, req.verified_media_bytes);
         mediaAttachments = [uploaded];
       }
+
+const POSTIZ_PROVIDER_TYPE: Record<TargetPlatform, string> = {
+  youtube_16x9: 'youtube',
+  youtube_shorts: 'youtube',
+  linkedin: 'linkedin',
+  facebook: 'facebook',
+  x: 'x',
+  instagram_reels: 'instagram',
+};
 
       const payload = {
         type: req.scheduled_at ? 'schedule' : 'now',
@@ -191,6 +205,7 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
               },
             ],
             settings: {
+              __type: POSTIZ_PROVIDER_TYPE[req.platform],
               ...(isYoutube
                 ? {
                     title: req.title.slice(0, 100),
@@ -224,19 +239,29 @@ export function createMultiPlatformPublisher(opts: PostizPublisherOptions = {}):
         );
       }
 
-      const body = (await res.json()) as {
+      type PostizPostItem = {
         id?: string;
         postId?: string;
         releaseURL?: string;
         url?: string;
       };
-      const postId = body.postId || body.id || `${req.episode_code}_${req.platform}`;
-      const postUrl = sanitizeReturnedPostUrl(body.releaseURL || body.url, req.platform, postId);
+      const rawBody = (await res.json()) as PostizPostItem | PostizPostItem[];
+      const item: PostizPostItem = Array.isArray(rawBody) ? (rawBody[0] ?? {}) : rawBody;
+      const postId = item.postId || item.id;
+      if (!postId) {
+        throw new PublishGateError(
+          412,
+          'platform_publish_failed',
+          `Postiz publish response for ${req.platform} missing postId`,
+        );
+      }
+      const hasLiveUrl = Boolean(item.releaseURL || item.url);
+      const postUrl = sanitizeReturnedPostUrl(item.releaseURL || item.url, req.platform, postId);
 
       return {
         platform: req.platform,
         provider: 'postiz',
-        status: req.scheduled_at ? 'scheduled' : 'published',
+        status: req.scheduled_at || !hasLiveUrl ? 'scheduled' : 'published',
         post_id: postId,
         post_url: postUrl,
         published_at: ts,

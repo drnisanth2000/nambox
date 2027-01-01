@@ -44,7 +44,8 @@ const STRICT_ASTRO_INLINE_JSON_LD_RE =
   /<script\s+type=["']application\/ld\+json["']\s+is:inline\s+set:html=\{("(?:\\.|[^"\\])*")\}\s*\/>/gi;
 const DANGEROUS_HTML_TAG_RE = /<(?:iframe|object|embed|svg|style|form|base|meta|link)\b/i;
 const INLINE_EVENT_HANDLER_RE = /\bon[a-z]+\s*=/i;
-const DANGEROUS_URI_RE = /\b(?:javascript|vbscript|data)\s*:/i;
+const DANGEROUS_URI_RE =
+  /(?:\]\(\s*|\b(?:href|src|action|formaction)\s*=\s*["']?\s*)(?:javascript|vbscript|data)\s*:/i;
 const MDX_ESM_RE = /^\s*(?:import|export)\s+/m;
 
 /**

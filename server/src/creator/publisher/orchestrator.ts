@@ -35,6 +35,8 @@ export interface RunEpisodePublishInput {
   postizOptions?: PostizPublisherOptions;
   astroOptions?: AstroPublisherOptions;
   syndicateAstro?: boolean;
+  /** Default false so dry-run validation runs never move active episodes into 99_archive/. */
+  allowDryRunArchive?: boolean;
   scheduledAt?: string;
   verifyArtifactsOnDisk?: boolean;
   now?: () => Date;
@@ -90,7 +92,7 @@ function deriveSlugFromFolder(folderPath: string): string {
 
 function selectMediaPathForPlatform(platform: TargetPlatform, folderPath: string): string {
   if (platform === 'youtube_shorts' || platform === 'instagram_reels') {
-    return `${folderPath}/04_final_exports/shorts_9x16_clip1.mp4`;
+    return `${folderPath}/04_final_exports/shorts_9x16_01.mp4`;
   }
   return `${folderPath}/04_final_exports/youtube_16x9.mp4`;
 }
@@ -172,7 +174,6 @@ export async function runEpisodePublishPipeline(
   for (const platform of params.target_platforms as TargetPlatform[]) {
     if (completedByPlatform.has(platform)) continue;
     if (await input.isKillSwitchOn()) {
-      // Persist already-succeeded receipts BEFORE aborting so resuming never double-posts!
       await persistPartialManifest(episodeDirAbs, buildSnapshot(false));
       throw new PublishGateError(
         423,
@@ -192,12 +193,15 @@ export async function runEpisodePublishPipeline(
         platform,
         caption: copy.text,
         media_path: selectMediaPathForPlatform(platform, params.folder_path),
+        verified_media_bytes: platform === 'youtube_16x9' ? verified.verified_youtube_mp4_bytes : null,
         contains_synthetic_media: params.contains_synthetic_media,
         is_brand_deal: params.is_brand_deal,
         disclosure_attached: params.disclosure_attached,
         ...(input.scheduledAt ? { scheduled_at: input.scheduledAt } : {}),
       });
       completedByPlatform.set(platform, receipt);
+      // Persist checkpoint immediately after each committed receipt so crashes never double-post
+      await persistPartialManifest(episodeDirAbs, buildSnapshot(false));
     } catch (err) {
       failedPlatforms.push({
         platform,
@@ -232,6 +236,7 @@ export async function runEpisodePublishPipeline(
         mdx_content: mdxContent,
         ...(ytUrl ? { youtube_url: ytUrl } : {}),
       });
+      await persistPartialManifest(episodeDirAbs, buildSnapshot(false));
     } catch (err) {
       astroError = err instanceof Error ? err.message : String(err);
     }
@@ -241,13 +246,19 @@ export async function runEpisodePublishPipeline(
     failedPlatforms.length === 0
     && (params.target_platforms as TargetPlatform[]).every((p) => completedByPlatform.has(p));
   const astroSucceeded = !shouldSyndicateAstro || (astroReceipt !== null && astroError === null);
-  const allTargetsSucceeded = allPlatformsSucceeded && astroSucceeded;
+  const containsDryRunReceipts =
+    [...completedByPlatform.values()].some((r) => r.provider === 'dry_run')
+    || astroReceipt?.provider === 'dry_run';
+  const eligibleForArchive =
+    allPlatformsSucceeded
+    && astroSucceeded
+    && (!containsDryRunReceipts || input.allowDryRunArchive === true);
 
   const persisted = await persistManifestAndMaybeArchive({
     workspaceRoot: input.workspaceRoot,
     folderPath: params.folder_path,
     archivePath: params.archive_path,
-    manifest: buildSnapshot(allTargetsSucceeded),
+    manifest: buildSnapshot(eligibleForArchive),
   });
 
   if (input.onSettled) {

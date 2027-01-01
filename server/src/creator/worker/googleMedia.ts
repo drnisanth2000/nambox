@@ -256,12 +256,19 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
       name?: string;
       done?: boolean;
       error?: { message?: string };
-      response?: { generatedVideos?: Array<{ video?: { uri?: string } }> };
+      response?: {
+        generateVideoResponse?: { generatedSamples?: Array<{ video?: { uri?: string } }> };
+        generatedVideos?: Array<{ video?: { uri?: string } }>;
+      };
     };
+    const extractVeoUri = (op: VeoOpResponse): string | undefined =>
+      op.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri
+      ?? op.response?.generatedVideos?.[0]?.video?.uri;
+
     let opJson = (await res.json()) as VeoOpResponse;
 
     // Poll LRO until done if no video URI is immediately returned.
-    if (!opJson.response?.generatedVideos?.[0]?.video?.uri && opJson.name) {
+    if (!extractVeoUri(opJson) && opJson.name) {
       if (!/^[A-Za-z0-9_./-]+$/.test(opJson.name) || opJson.name.includes('..')) {
         throw new Error('Google Veo returned an invalid LRO operation name');
       }
@@ -284,7 +291,7 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
       }
     }
 
-    const uri = opJson.response?.generatedVideos?.[0]?.video?.uri;
+    const uri = extractVeoUri(opJson);
     if (!uri) {
       throw new Error('Google Veo LRO did not produce a downloadable video URI');
     }

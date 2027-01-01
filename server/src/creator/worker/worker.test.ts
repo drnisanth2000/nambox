@@ -160,7 +160,8 @@ describe('Creator Pack Block 2 — Cloud Production Worker end-to-end', () => {
       expect(social.platforms.youtube_16x9.description).toContain('AIGUIDE');
 
       const astroMdx = await readFile(result.stitch.astro_blog_mdx_path, 'utf8');
-      expect(astroMdx).toContain('"@type": "MedicalWebPage"');
+      expect(astroMdx).toContain('is:inline set:html=');
+      expect(astroMdx).toContain('MedicalWebPage');
       expect(astroMdx).toContain('containsSyntheticMedia: true');
       expect(astroMdx).toContain('## Verified References');
 
@@ -381,11 +382,11 @@ describe('Creator Pack Block 2 — Cloud Production Worker end-to-end', () => {
       ],
     };
     const mdx = buildAstroBlogMdx(xssDoc, buildDefaultBrandGuide());
-    const scriptStart = mdx.indexOf('<script type="application/ld+json">');
-    const scriptEnd = mdx.indexOf('</script>', scriptStart);
-    const jsonLdBlock = mdx.slice(scriptStart, scriptEnd);
-    expect(jsonLdBlock).not.toContain('</script>');
-    expect(jsonLdBlock).toContain('\\u003c/script\\u003e');
+    const ldMatch = mdx.match(/<script type="application\/ld\+json" is:inline set:html=\{("(?:\\.|[^"\\])*")\} \/>/);
+    expect(ldMatch).not.toBeNull();
+    const jsonLdStr = JSON.parse(ldMatch![1]!) as string;
+    expect(jsonLdStr).not.toContain('</script>');
+    expect(jsonLdStr).toContain('\\u003c/script\\u003e');
     expect(mdx).not.toContain('[Source](javascript:');
   });
 });

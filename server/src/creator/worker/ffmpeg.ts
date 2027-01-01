@@ -148,6 +148,7 @@ export function buildSocialPostsPayload(doc: StoryboardDocument): Record<string,
           `2/ ${doc.scenes[1]?.spoken_line.replace(/\[CITE:[A-Za-z0-9_-]+\]/g, '').trim().slice(0, 240) ?? ''}`,
           `3/ ${doc.scenes[4]?.spoken_line.replace(/\[CITE:[A-Za-z0-9_-]+\]/g, '').trim().slice(0, 240) ?? ''}`,
           `4/ Full sources & breakdown${leadCta ? ` — ${leadCta.trim()}` : '.'}`,
+          `5/ ${doc.disclaimer.slice(0, 260)}`,
         ],
       },
       instagram_reels: {
@@ -169,8 +170,17 @@ function safeHttpLink(label: string, rawUrl: string): string {
   return `${label}: \`${rawUrl.replace(/`/g, '')}\``;
 }
 
+function escapeMdxBodyText(text: string): string {
+  return text
+    .replace(/\\/g, '\\\\')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\{/g, '&#123;')
+    .replace(/\}/g, '&#125;');
+}
+
 function serializeSafeJsonLd(obj: unknown): string {
-  return JSON.stringify(obj, null, 2)
+  return JSON.stringify(obj)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
     .replace(/&/g, '\\u0026')
@@ -199,16 +209,22 @@ export function buildAstroBlogMdx(doc: StoryboardDocument, brand: BrandGuide): s
   };
 
   const sections = doc.scenes
-    .map((s) => `## ${s.visual_what}\n\n${s.spoken_line.replace(/\[CITE:[A-Za-z0-9_-]+\]/g, '').trim()}\n`)
+    .map(
+      (s) =>
+        `## ${escapeMdxBodyText(s.visual_what)}\n\n${escapeMdxBodyText(s.spoken_line.replace(/\[CITE:[A-Za-z0-9_-]+\]/g, '').trim())}\n`,
+    )
     .join('\n');
 
   const citationsMd = doc.sources
-    .map((s) => `- **${s.title}** — ${s.authors} (*${s.publication}*, ${s.year}, ${s.locator}). ${safeHttpLink('Source', s.url_or_doi)}`)
+    .map(
+      (s) =>
+        `- **${escapeMdxBodyText(s.title)}** — ${escapeMdxBodyText(s.authors)} (*${escapeMdxBodyText(s.publication)}*, ${s.year}, ${escapeMdxBodyText(s.locator)}). ${safeHttpLink('Source', s.url_or_doi)}`,
+    )
     .join('\n');
 
   const affiliatesMd = doc.affiliate_placements.length > 0
-    ? `\n## Tools & Resources Mentioned\n\n*${brand.disclaimers.affiliate_asci_ftc}*\n\n`
-      + doc.affiliate_placements.map((a) => `- ${safeHttpLink(a.product_name, a.affiliate_url)}`).join('\n')
+    ? `\n## Tools & Resources Mentioned\n\n*${escapeMdxBodyText(brand.disclaimers.affiliate_asci_ftc)}*\n\n`
+      + doc.affiliate_placements.map((a) => `- ${safeHttpLink(escapeMdxBodyText(a.product_name), a.affiliate_url)}`).join('\n')
       + '\n'
     : '';
 
@@ -221,11 +237,9 @@ publishedAt: ${JSON.stringify(doc.created_at)}
 containsSyntheticMedia: ${doc.synthetic_media.contains_synthetic_media}
 ---
 
-<script type="application/ld+json">
-${serializeSafeJsonLd(jsonLd)}
-</script>
+<script type="application/ld+json" is:inline set:html={${JSON.stringify(serializeSafeJsonLd(jsonLd))}} />
 
-> **Disclaimer:** ${doc.disclaimer}
+> **Disclaimer:** ${escapeMdxBodyText(doc.disclaimer)}
 
 ${sections}
 ${affiliatesMd}

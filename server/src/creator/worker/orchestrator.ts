@@ -167,10 +167,6 @@ export async function runCloudProductionJob(
   const scenesDir = join(episodeDir, '03_vox_scenes');
   const exportsDir = join(episodeDir, '04_final_exports');
 
-  for (const dir of [imagesDir, videosDir, audioDir, scenesDir, exportsDir]) {
-    await mkdir(dir, { recursive: true });
-  }
-
   const heygen = input.heygen_client ?? new DryRunHeyGenClient();
   const googleMedia = input.google_media_client ?? new DryRunGoogleMediaClient();
   const hyperframes = input.hyperframes_renderer ?? new DryRunHyperframesRenderer();
@@ -179,10 +175,20 @@ export async function runCloudProductionJob(
   let spentCredits = 0;
 
   try {
+    for (const dir of [imagesDir, videosDir, audioDir, scenesDir, exportsDir]) {
+      await mkdir(dir, { recursive: true });
+    }
+
     // 2. Render HeyGen Avatar 6 clips strictly for `uses_avatar === true` scenes (~35–40%)
     const heygenRenders: HeyGenRenderResult[] = [];
     for (const scene of storyboard.scenes.filter((s) => s.uses_avatar)) {
       await assertKillSwitchOff(input.is_kill_switch_on);
+      const sceneDurationSec = Math.max(0, scene.end_seconds - scene.start_seconds);
+      const estimatedSceneCredits = Number(
+        ((sceneDurationSec / 60) * avatar.credits_per_avatar_minute).toFixed(2),
+      );
+      // Account conservatively before provider call so a post-render download failure never falsely refunds spent credits
+      spentCredits = Number((spentCredits + estimatedSceneCredits).toFixed(2));
       const rendered = await heygen.renderAvatarScene({
         episode_code: storyboard.episode_code,
         scene,
@@ -190,7 +196,7 @@ export async function runCloudProductionJob(
         output_dir: videosDir,
         alpha_matte: scene.visual_type === 'avatar_hook',
       });
-      spentCredits = Number((spentCredits + rendered.credits_charged).toFixed(2));
+      spentCredits = Number((spentCredits - estimatedSceneCredits + rendered.credits_charged).toFixed(2));
       heygenRenders.push(rendered);
     }
 

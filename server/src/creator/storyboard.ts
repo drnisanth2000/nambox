@@ -347,7 +347,7 @@ export function renderStoryboardMarkdown(doc: StoryboardDocument): string {
   lines.push('| Scene # | Time | Spoken Line | Visual Type (What) | Exact On-Screen Content (How) | Asset Source | SFX | Status |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
   for (const s of doc.scenes) {
-    const esc = (v: string) => v.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+    const esc = (v: string) => v.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
     lines.push(
       `| ${s.scene_number} | ${s.timecode} | ${esc(s.spoken_line)} | ${esc(`${s.visual_type} — ${s.visual_what}`)} | ${esc(s.exact_on_screen_how)} | ${esc(s.asset_source)} | ${esc(s.sfx)} | ${s.status} |`,
     );

@@ -264,7 +264,10 @@ const SHAPES: Record<FirstReleaseActionType | McpActionType, Shape> = {
       title: headerText,
       pillar: oneOf('wellness_healthcare', 'ai_in_healthcare', 'finance_for_doctors', 'health_and_spirituality'),
       visual_theme: oneOf('vox_paper', 'magnates_dark'),
-      folder_path: text,
+      folder_path: (v) =>
+        typeof v === 'string'
+        && /^02_active_episodes\/[A-Za-z0-9_/-]+$/.test(v)
+        && !v.includes('..'),
       scene_count: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 100,
       total_duration_seconds: (v) => typeof v === 'number' && Number.isInteger(v) && v >= 30 && v <= 7200,
       avatar_screen_ratio: (v) => typeof v === 'number' && v >= 0 && v <= 1,

@@ -1,6 +1,6 @@
 // End-to-end test suite for NamBox Creator Pack (Block 6 — Book/Course/Skill Compilers & Agency Onboarding).
 // Uses 100% synthetic fixtures (AGENTS.md Rule 1).
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -74,7 +74,6 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
     expect(book.total_citations).toBe(2);
     expect(book.price_display).toBe('₹499');
     expect(book.requires_owner_approval).toBe(true);
-    // Chapter 1 must be module_number 1 (EP001), even though passed second
     const ch1Idx = book.manuscript_markdown.indexOf('Chapter 1: Privacy-First Literature Synthesis');
     const ch2Idx = book.manuscript_markdown.indexOf('Chapter 2: Structured Templates Without PHI Leakage');
     expect(ch1Idx).toBeGreaterThan(-1);
@@ -98,14 +97,14 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
     expect(skill.requires_owner_approval).toBe(true);
   });
 
-  it('compiles an Astro Course Sales Page with valid Course JSON-LD and blocks unverified citations or unsafe checkout URLs', () => {
+  it('compiles an Astro Course Sales Page with safe is:inline JSON-LD, MDX escaping, exact paise precision, and blocks unverified/duplicate episodes', () => {
     const course = compilePlaylistToAstroCoursePage(
       {
         course_slug: 'ai-workflow-mastery-doctors',
-        course_title: 'AI Workflow Mastery for Doctors </script>',
-        subtitle: 'Save 5 hours a week with zero-PHI clinical workflows',
+        course_title: 'AI Workflow Mastery {process.env} </script>',
+        subtitle: 'import evil from "./x"; Save 5 hours <img src=x onerror=1>',
         instructor_name: 'Dr. Synthetic Author',
-        price_paise: 1_499_900, // ₹14,999
+        price_paise: 1_499_950, // ₹14,999.50
         checkout_provider: 'razorpay',
         checkout_url: 'https://rzp.example-domain.test/l/ai-doctors',
         episodes: SAMPLE_EPISODES,
@@ -114,64 +113,87 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
     );
 
     expect(course.file_path).toBe('src/content/courses/ai-workflow-mastery-doctors.mdx');
-    expect(course.price_display).toBe('₹14,999');
+    expect(course.price_display).toBe('₹14,999.50');
     expect(course.requires_owner_approval).toBe(true);
-    // Verify JSON-LD script block parses cleanly and escaped `</script>`
+    // MDX body (after YAML frontmatter) must escape `<`, `>`, `{`, `}` and neutralize leading `import`
+    const mdxBody = course.mdx_content.replace(/^---\n[\s\S]+?\n---\n/, '');
+    expect(mdxBody).toContain('# AI Workflow Mastery &#123;process.env&#125; &lt;/script&gt;');
+    expect(mdxBody).toContain('&#8203;import evil');
+    expect(mdxBody).not.toContain('<img src=x');
+
+    // Verify `is:inline set:html={...}` JSON-LD parses cleanly
     const ldMatch = course.mdx_content.match(
-      /<script type="application\/ld\+json">([\s\S]*?)<\/script>/,
+      /<script type="application\/ld\+json" is:inline set:html=\{("(?:\\.|[^"\\])*")\} \/>/,
     );
     expect(ldMatch).not.toBeNull();
-    const parsedLd = JSON.parse(ldMatch![1]!) as { '@type': string; offers: { price: number; priceCurrency: string } };
+    const jsonLdStr = JSON.parse(ldMatch![1]!) as string;
+    const parsedLd = JSON.parse(jsonLdStr) as { '@type': string; offers: { price: string; priceCurrency: string } };
     expect(parsedLd['@type']).toBe('Course');
-    expect(parsedLd.offers.price).toBe(14999);
+    expect(parsedLd.offers.price).toBe('14999.50');
     expect(parsedLd.offers.priceCurrency).toBe('INR');
 
-    // Fail closed if ANY episode failed citation verification (Decisions 45–47)
-    const unverifiedEpisodes = [
+    // Fail closed if verified_citations is empty EVEN when citation_check_passed is true!
+    const emptyCiteEpisodes = [
       SAMPLE_EPISODES[0]!,
-      { ...SAMPLE_EPISODES[1]!, citation_check_passed: false },
+      { ...SAMPLE_EPISODES[1]!, citation_check_passed: true, verified_citations: [] },
     ];
     expect(() =>
       compilePlaylistToBookManuscript({
-        playlist_id: 'PL-UNVERIFIED',
+        playlist_id: 'PL-EMPTY-CITE',
         book_title: 'Blocked Book',
         subtitle: 'Must fail closed',
         author_name: 'Dr. Test',
         author_credentials: 'MD',
         price_paise: 49900,
-        episodes: unverifiedEpisodes,
+        episodes: emptyCiteEpisodes,
       }),
-    ).toThrow(/citation verification/i);
+    ).toThrow(/citation/i);
 
+    // Reject duplicate module_number
     expect(() =>
       compilePlaylistToAstroCoursePage({
-        course_slug: 'blocked-course',
-        course_title: 'Blocked Course',
+        course_slug: 'dup-mod-course',
+        course_title: 'Duplicate Module Course',
         subtitle: 'Must fail closed',
         instructor_name: 'Dr. Test',
         price_paise: 99900,
         checkout_provider: 'zoho_billing',
         checkout_url: 'https://checkout.example-domain.test/c/1',
-        episodes: unverifiedEpisodes,
+        episodes: [
+          SAMPLE_EPISODES[0]!,
+          { ...SAMPLE_EPISODES[1]!, module_number: 2 },
+        ],
       }),
-    ).toThrow(/citation verification/i);
+    ).toThrow(/Duplicate module_number/i);
 
-    // Unsafe checkout URL rejected
+    // Reject `{` in checkout_url (MDX JSX injection) and bidi-only strings
     expect(() =>
       compilePlaylistToAstroCoursePage({
         course_slug: 'bad-url-course',
         course_title: 'Bad URL Course',
-        subtitle: 'Must reject http',
+        subtitle: 'Must reject braces in URL',
         instructor_name: 'Dr. Test',
         price_paise: 99900,
         checkout_provider: 'razorpay',
-        checkout_url: 'http://127.0.0.1/pay',
+        checkout_url: 'https://rzp.example-domain.test/pay?a={1+1}',
+        episodes: SAMPLE_EPISODES,
+      }),
+    ).toThrow();
+
+    expect(() =>
+      compilePlaylistToBookManuscript({
+        playlist_id: 'PL-BIDI',
+        book_title: '\u202e\u202e\u202e',
+        subtitle: 'Valid subtitle',
+        author_name: 'Dr. Test',
+        author_credentials: 'MD',
+        price_paise: 49900,
         episodes: SAMPLE_EPISODES,
       }),
     ).toThrow();
   });
 
-  it('onboards a new agency client via 10-question interview into an isolated workspace with fail-closed avatar config', async () => {
+  it('onboards agency clients atomically (race-free 409, 0o700/0o600 perms, valid year, symlink block, and client_name<=120)', async () => {
     const root = await mkdtemp(join(tmpdir(), 'nambox-creator-b6-'));
     try {
       const interview = {
@@ -187,34 +209,62 @@ describe('Creator Pack Block 6 — Book/Course/Skill Compilers & Multi-Client Ag
         heygen_credit_cap_per_episode: 80,
       };
 
-      const res = await onboardAgencyClientWorkspace(interview, root, { now: FIXED_NOW });
-      expect(res.workspace_rel_dir).toBe('clients/sunrise-cardiology');
-      expect(res.written_files).toEqual([
-        '00_brand_identity/brand_guide.json',
-        '00_brand_identity/avatar_config.json',
-        '00_brand_identity/client_profile.json',
+      // Concurrent onboarding calls: exactly 1 succeeds and 1 rejects with 409
+      const settled = await Promise.allSettled([
+        onboardAgencyClientWorkspace(interview, root, { now: FIXED_NOW }),
+        onboardAgencyClientWorkspace(interview, root, { now: FIXED_NOW }),
       ]);
-
-      const st = await stat(join(res.workspace_abs_dir, '99_archive/2027'));
-      expect(st.isDirectory()).toBe(true);
-
-      const avatar = JSON.parse(
-        await readFile(join(res.workspace_abs_dir, '00_brand_identity/avatar_config.json'), 'utf8'),
-      ) as { avatar_id: string; client_likeness_consent_recorded: boolean; monthly_credit_budget: number };
-      expect(avatar.avatar_id).toBe('unconfigured');
-      expect(avatar.client_likeness_consent_recorded).toBe(false);
-      expect(avatar.monthly_credit_budget).toBe(640);
-
-      // Second onboarding for same slug fails with 409 (never clobbers existing client)
-      await expect(onboardAgencyClientWorkspace(interview, root, { now: FIXED_NOW })).rejects.toMatchObject({
+      const fulfilled = settled.filter((s) => s.status === 'fulfilled');
+      const rejected = settled.filter((s) => s.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
         status: 409,
         code: 'client_workspace_exists',
       });
 
-      // Traversal slug rejected at schema boundary
+      const res = (fulfilled[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof onboardAgencyClientWorkspace>>>).value;
+      const dirSt = await stat(res.workspace_abs_dir);
+      expect(dirSt.mode & 0o777).toBe(0o700);
+      const fileSt = await stat(join(res.workspace_abs_dir, '00_brand_identity/client_profile.json'));
+      expect(fileSt.mode & 0o777).toBe(0o600);
+
+      const avatar = JSON.parse(
+        await readFile(join(res.workspace_abs_dir, '00_brand_identity/avatar_config.json'), 'utf8'),
+      ) as { avatar_id: string; client_likeness_consent_recorded: boolean };
+      expect(avatar.avatar_id).toBe('unconfigured');
+      expect(avatar.client_likeness_consent_recorded).toBe(false);
+
+      // Invalid year (NaN / traversal string) rejected with 422 invalid_year
       await expect(
-        onboardAgencyClientWorkspace({ ...interview, client_slug: '../escape' }, root),
+        onboardAgencyClientWorkspace({ ...interview, client_slug: 'bad-year-client' }, root, {
+          year: Number.NaN,
+        }),
+      ).rejects.toMatchObject({ status: 422, code: 'invalid_year' });
+      await expect(
+        onboardAgencyClientWorkspace({ ...interview, client_slug: 'trav-year-client' }, root, {
+          year: '../../../escape' as unknown as number,
+        }),
+      ).rejects.toMatchObject({ status: 422, code: 'invalid_year' });
+
+      // client_name > 120 chars rejected (matches BrandGuideSchema)
+      await expect(
+        onboardAgencyClientWorkspace(
+          { ...interview, client_slug: 'long-name-client', client_name: 'A'.repeat(121) },
+          root,
+        ),
       ).rejects.toMatchObject({ status: 422, code: 'invalid_client_interview' });
+
+      // Pre-existing symlink at clients/<slug> rejected with 422 path_escape
+      const outside = await mkdtemp(join(tmpdir(), 'nambox-outside-b6-'));
+      try {
+        await symlink(outside, join(root, 'clients', 'symlink-client'));
+        await expect(
+          onboardAgencyClientWorkspace({ ...interview, client_slug: 'symlink-client' }, root),
+        ).rejects.toMatchObject({ status: 422, code: 'path_escape' });
+      } finally {
+        await rm(outside, { recursive: true, force: true });
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }

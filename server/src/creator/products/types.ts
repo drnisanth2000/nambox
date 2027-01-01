@@ -32,6 +32,13 @@ export function sanitizeSingleLineText(value: string): string {
     .trim();
 }
 
+function sanitizedString(min: number, max: number) {
+  return z
+    .string()
+    .transform((v) => sanitizeSingleLineText(v))
+    .pipe(z.string().min(min).max(max));
+}
+
 const FORBIDDEN_SUFFIXES = [
   '.local',
   '.internal',
@@ -69,8 +76,9 @@ export function assertSafePublicHttpsUrl(rawUrl: string): URL {
   if (bare === 'localhost' || FORBIDDEN_SUFFIXES.some((s) => bare.endsWith(s))) {
     throw new CreatorProductsError(422, 'unsafe_url', `Host "${host}" is forbidden`);
   }
-  if (/[\s()<>[\]"'`]/.test(parsed.toString())) {
-    throw new CreatorProductsError(422, 'unsafe_url', 'URL contains unsafe Markdown/HTML characters');
+  // Block Markdown/HTML/MDX expression characters including `{`, `}`, `\`
+  if (/[\s()<>[\]{}\\"'`]/.test(parsed.toString())) {
+    throw new CreatorProductsError(422, 'unsafe_url', 'URL contains unsafe Markdown/MDX characters');
   }
   return parsed;
 }
@@ -85,11 +93,11 @@ const SafePublicHttpsUrlSchema = z.string().url().refine((u) => {
 }, 'URL must be a safe public https: URL');
 
 export const VerifiedCitationRefSchema = z.object({
-  id: z.string().trim().min(2).max(60),
-  title: z.string().trim().min(3).max(240),
-  publication: z.string().trim().min(2).max(160),
+  id: sanitizedString(2, 60),
+  title: sanitizedString(3, 240),
+  publication: sanitizedString(2, 160),
   year: z.number().int().min(1900).max(2100),
-  locator: z.string().trim().min(1).max(120),
+  locator: sanitizedString(1, 120),
   url_or_doi: SafePublicHttpsUrlSchema,
 });
 export type VerifiedCitationRef = z.infer<typeof VerifiedCitationRefSchema>;
@@ -97,21 +105,21 @@ export type VerifiedCitationRef = z.infer<typeof VerifiedCitationRefSchema>;
 export const PlaylistEpisodeSourceSchema = z.object({
   episode_code: z.string().regex(/^EP\d{3,}$/),
   module_number: z.number().int().min(1).max(100),
-  title: z.string().trim().min(3).max(160),
+  title: sanitizedString(3, 160),
   pillar: z.enum(CREATOR_PILLARS),
   markdown_body: z.string().trim().min(20).max(100_000),
   verified_citations: z.array(VerifiedCitationRefSchema),
   citation_check_passed: z.boolean(),
-  disclaimer: z.string().trim().min(10).max(1000),
+  disclaimer: sanitizedString(10, 1000),
 });
 export type PlaylistEpisodeSource = z.infer<typeof PlaylistEpisodeSourceSchema>;
 
 export const BookCompileInputSchema = z.object({
-  playlist_id: z.string().trim().min(2).max(80),
-  book_title: z.string().trim().min(3).max(160),
-  subtitle: z.string().trim().min(3).max(200),
-  author_name: z.string().trim().min(2).max(120),
-  author_credentials: z.string().trim().min(2).max(160),
+  playlist_id: sanitizedString(2, 80),
+  book_title: sanitizedString(3, 160),
+  subtitle: sanitizedString(3, 200),
+  author_name: sanitizedString(2, 120),
+  author_credentials: sanitizedString(2, 160),
   isbn_optional: z.string().trim().regex(/^[0-9X-]{10,17}$/).optional(),
   price_paise: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   episodes: z.array(PlaylistEpisodeSourceSchema).min(1).max(24),
@@ -120,9 +128,9 @@ export type BookCompileInput = z.infer<typeof BookCompileInputSchema>;
 
 export const CourseSalesPageInputSchema = z.object({
   course_slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,80}$/),
-  course_title: z.string().trim().min(3).max(160),
-  subtitle: z.string().trim().min(3).max(220),
-  instructor_name: z.string().trim().min(2).max(120),
+  course_title: sanitizedString(3, 160),
+  subtitle: sanitizedString(3, 220),
+  instructor_name: sanitizedString(2, 120),
   price_paise: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   checkout_provider: z.enum(CHECKOUT_PROVIDERS),
   checkout_url: SafePublicHttpsUrlSchema,
@@ -132,11 +140,11 @@ export type CourseSalesPageInput = z.infer<typeof CourseSalesPageInputSchema>;
 
 /** 10-question Client Onboarding Interview for isolated Agency Client Workspaces. */
 export const AgencyClientInterviewSchema = z.object({
-  client_name: z.string().trim().min(2).max(140),
+  client_name: sanitizedString(2, 120),
   client_slug: z.string().regex(/^[a-z0-9][a-z0-9-]{1,60}$/),
-  contact_name: z.string().trim().min(2).max(120),
+  contact_name: sanitizedString(2, 120),
   contact_email: z.string().email().max(254),
-  province_or_city: z.string().trim().min(2).max(100),
+  province_or_city: sanitizedString(2, 100),
   primary_pillars: z.array(z.enum(CREATOR_PILLARS)).min(1).max(4),
   visual_theme: z.enum(VISUAL_THEMES),
   brand_primary_hex: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
@@ -145,9 +153,54 @@ export const AgencyClientInterviewSchema = z.object({
 });
 export type AgencyClientInterview = z.infer<typeof AgencyClientInterviewSchema>;
 
+/**
+ * Shared fail-closed citation & uniqueness gate for Book, Skill Pack, and Course compilers (Decisions 45–47).
+ */
+export function assertEpisodesVerifiedAndUnique(episodes: readonly PlaylistEpisodeSource[]): void {
+  const unverified = episodes.filter((e) => !e.citation_check_passed || e.verified_citations.length === 0);
+  if (unverified.length > 0) {
+    const codes = unverified.map((e) => e.episode_code).join(', ');
+    throw new CreatorProductsError(
+      403,
+      'unverified_episode_citations',
+      `Compilation blocked: episodes [${codes}] lack verified code-checked citations (Decisions 45–47)`,
+    );
+  }
+
+  const seenModules = new Set<number>();
+  const seenCodes = new Set<string>();
+  for (const ep of episodes) {
+    if (seenModules.has(ep.module_number)) {
+      throw new CreatorProductsError(
+        422,
+        'duplicate_module_number',
+        `Duplicate module_number ${ep.module_number} in playlist episodes`,
+      );
+    }
+    if (seenCodes.has(ep.episode_code)) {
+      throw new CreatorProductsError(
+        422,
+        'duplicate_episode_code',
+        `Duplicate episode_code "${ep.episode_code}" in playlist episodes`,
+      );
+    }
+    seenModules.add(ep.module_number);
+    seenCodes.add(ep.episode_code);
+  }
+}
+
 export function formatInrExact(paise: number): string {
-  const rupees = Math.trunc(paise / 100);
-  const rem = Math.abs(paise % 100);
+  const big = BigInt(paise);
+  const rupees = Number(big / 100n);
+  const rem = Number(big % 100n);
   const base = `₹${rupees.toLocaleString('en-IN')}`;
-  return rem === 0 ? base : `${base}.${String(rem).padStart(2, '0')}`;
+  return rem === 0 ? base : `${base}.${String(Math.abs(rem)).padStart(2, '0')}`;
+}
+
+export function formatPaiseAsDecimalString(paise: number): string {
+  const big = BigInt(paise);
+  const rupees = big / 100n;
+  const rem = big % 100n;
+  const absRem = rem < 0n ? -rem : rem;
+  return `${rupees.toString()}.${absRem.toString().padStart(2, '0')}`;
 }

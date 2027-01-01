@@ -1,16 +1,18 @@
 // NamBox Creator Pack (Block 6) — Playlist -> Astro (`astro.build`) Course Sales Page Compiler.
 // Outputs a ready-to-commit `.mdx` file (`src/content/courses/<slug>.mdx`) with:
 //   - JSON-escaped YAML frontmatter (zero YAML injection)
-//   - Validated `Course` Schema.org JSON-LD (`</script` escaped via `\u003c/script`)
-//   - Exact INR paise pricing + Razorpay / Zoho Billing checkout link
-//   - Fail-closed citation verification across all included playlist modules
+//   - Validated `Course` Schema.org JSON-LD emitted via `is:inline set:html={...}` (zero JSX eval)
+//   - MDX-escaped body text (escapes `<`, `>`, `{`, `}`, `\`, and neutralizes leading `import`/`export`)
+//   - Exact BigInt paise decimal pricing + Razorpay / Zoho Billing checkout link
+//   - Fail-closed citation & module uniqueness verification across all included playlist modules
 import { createHash } from 'node:crypto';
 import {
+  assertEpisodesVerifiedAndUnique,
   assertSafePublicHttpsUrl,
   CourseSalesPageInputSchema,
   CreatorProductsError,
   formatInrExact,
-  sanitizeSingleLineText,
+  formatPaiseAsDecimalString,
 } from './types.js';
 
 export interface CompiledAstroCoursePage {
@@ -34,7 +36,23 @@ function safeJsonLd(obj: unknown): string {
   return JSON.stringify(obj)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * Escapes arbitrary text for safe interpolation inside an Astro `.mdx` body:
+ * prevents JSX `{expr}` evaluation, raw HTML/script tags, and top-level MDX `import`/`export` statements.
+ */
+export function escapeMdxText(value: string): string {
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/\{/g, '&#123;')
+    .replace(/\}/g, '&#125;');
+  return /^\s*(?:import|export)\b/i.test(escaped) ? `&#8203;${escaped}` : escaped;
 }
 
 export function compilePlaylistToAstroCoursePage(
@@ -47,39 +65,27 @@ export function compilePlaylistToAstroCoursePage(
     throw new CreatorProductsError(422, 'invalid_course_input', msg);
   }
   const input = parsed.data;
-
-  const unverified = input.episodes.filter((e) => !e.citation_check_passed);
-  if (unverified.length > 0) {
-    const codes = unverified.map((e) => e.episode_code).join(', ');
-    throw new CreatorProductsError(
-      403,
-      'unverified_episode_citations',
-      `Course compilation blocked: episodes [${codes}] failed citation verification (Decisions 45–47)`,
-    );
-  }
+  assertEpisodesVerifiedAndUnique(input.episodes);
 
   const now = options.now ?? new Date();
   const safeCheckoutUrl = assertSafePublicHttpsUrl(input.checkout_url).toString();
   const sorted = [...input.episodes].sort((a, b) => a.module_number - b.module_number);
 
-  const courseTitle = sanitizeSingleLineText(input.course_title);
-  const subtitle = sanitizeSingleLineText(input.subtitle);
-  const instructor = sanitizeSingleLineText(input.instructor_name);
   const priceDisplay = formatInrExact(input.price_paise);
-  const priceInrNumeric = Number((input.price_paise / 100).toFixed(2));
+  const priceDecimalString = formatPaiseAsDecimalString(input.price_paise);
 
   const jsonLd = {
     '@context': 'https://schema.org',
     '@type': 'Course',
-    name: courseTitle,
-    description: subtitle,
+    name: input.course_title,
+    description: input.subtitle,
     provider: {
       '@type': 'Person',
-      name: instructor,
+      name: input.instructor_name,
     },
     offers: {
       '@type': 'Offer',
-      price: priceInrNumeric,
+      price: priceDecimalString,
       priceCurrency: 'INR',
       url: safeCheckoutUrl,
       availability: 'https://schema.org/InStock',
@@ -90,13 +96,13 @@ export function compilePlaylistToAstroCoursePage(
     },
   };
 
-  const disclaimers = [...new Set(sorted.map((e) => sanitizeSingleLineText(e.disclaimer)))];
+  const disclaimers = [...new Set(sorted.map((e) => e.disclaimer))];
 
   const lines: string[] = [
     '---',
-    `title: ${JSON.stringify(courseTitle)}`,
-    `subtitle: ${JSON.stringify(subtitle)}`,
-    `instructor: ${JSON.stringify(instructor)}`,
+    `title: ${JSON.stringify(input.course_title)}`,
+    `subtitle: ${JSON.stringify(input.subtitle)}`,
+    `instructor: ${JSON.stringify(input.instructor_name)}`,
     `priceDisplay: ${JSON.stringify(priceDisplay)}`,
     `pricePaise: ${input.price_paise}`,
     `checkoutProvider: ${JSON.stringify(input.checkout_provider)}`,
@@ -105,13 +111,13 @@ export function compilePlaylistToAstroCoursePage(
     `compiledAt: ${JSON.stringify(now.toISOString())}`,
     '---',
     '',
-    `<script type="application/ld+json">${safeJsonLd(jsonLd)}</script>`,
+    `<script type="application/ld+json" is:inline set:html={${JSON.stringify(safeJsonLd(jsonLd))}} />`,
     '',
-    `# ${courseTitle}`,
+    `# ${escapeMdxText(input.course_title)}`,
     '',
-    subtitle,
+    escapeMdxText(input.subtitle),
     '',
-    `**Instructor:** ${instructor} · **Investment:** ${priceDisplay} · **Modules:** ${sorted.length}`,
+    `**Instructor:** ${escapeMdxText(input.instructor_name)} · **Investment:** ${priceDisplay} · **Modules:** ${sorted.length}`,
     '',
     `[Enroll Now (${priceDisplay})](${safeCheckoutUrl})`,
     '',
@@ -119,12 +125,12 @@ export function compilePlaylistToAstroCoursePage(
     '',
     ...sorted.map(
       (ep, idx) =>
-        `${idx + 1}. **Module ${idx + 1}: ${sanitizeSingleLineText(ep.title)}** (${ep.episode_code} — ${ep.verified_citations.length} verified sources)`,
+        `${idx + 1}. **Module ${idx + 1}: ${escapeMdxText(ep.title)}** (${ep.episode_code} — ${ep.verified_citations.length} verified sources)`,
     ),
     '',
     '## Disclaimers',
     '',
-    ...disclaimers.map((d) => `- ${d}`),
+    ...disclaimers.map((d) => `- ${escapeMdxText(d)}`),
     '',
   ];
 
@@ -136,7 +142,7 @@ export function compilePlaylistToAstroCoursePage(
     product_type: 'astro_course_page',
     course_slug: input.course_slug,
     file_path: `src/content/courses/${input.course_slug}.mdx`,
-    course_title: courseTitle,
+    course_title: input.course_title,
     price_paise: input.price_paise,
     price_display: priceDisplay,
     checkout_provider: input.checkout_provider,

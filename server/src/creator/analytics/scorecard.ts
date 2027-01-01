@@ -2,7 +2,9 @@
 import { VISUAL_THEMES, type CreatorPillar, type VisualTheme } from '../types.js';
 import type { NotionKanbanAdapter } from './notion.js';
 import {
+  CreatorAnalyticsError,
   EpisodeMetricsSnapshotSchema,
+  OutlierCandidateSchema,
   WeeklyScorecardSchema,
   type EpisodeMetricsSnapshot,
   type HookAngle,
@@ -12,7 +14,6 @@ import {
 } from './types.js';
 
 function episodeCompositeScore(s: EpisodeMetricsSnapshot): number {
-  // Weighted score balancing reach, retention, click-through, blog SEO, and lead/affiliate conversion
   return (
     s.youtube_views * 0.01
     + s.youtube_ctr_pct * 12
@@ -40,11 +41,17 @@ function pickTopKey<T extends string>(totals: Map<T, number>): T | null {
 
 export function buildWeeklyAnalyticsScorecard(
   rawSnapshots: readonly EpisodeMetricsSnapshot[],
-  outliers: readonly OutlierCandidate[],
+  rawOutliers: readonly OutlierCandidate[],
   options: { windowDays?: number; now?: Date } = {},
 ): WeeklyScorecard {
   const now = options.now ?? new Date();
+  if (Number.isNaN(now.getTime())) {
+    throw new CreatorAnalyticsError(422, 'invalid_date', 'Invalid scorecard timestamp');
+  }
   const snapshots = rawSnapshots.map((s) => EpisodeMetricsSnapshotSchema.parse(s));
+  const outliers = rawOutliers
+    .map((o) => OutlierCandidateSchema.parse(o))
+    .sort((a, b) => b.outlier_ratio - a.outlier_ratio || b.views - a.views);
 
   const pillarScores = new Map<CreatorPillar, number>();
   const themeScores = new Map<VisualTheme, number>();
@@ -61,7 +68,6 @@ export function buildWeeklyAnalyticsScorecard(
   const winningTheme = pickTopKey(themeScores);
   const winningHook = pickTopKey(hookScores);
 
-  // Normalize theme weights across all VisualThemes (bounded floor so exploration never collapses to 0)
   const rawThemeTotal = VISUAL_THEMES.reduce((sum, t) => sum + (themeScores.get(t) ?? 0), 0);
   const themeWeights = {} as Record<VisualTheme, number>;
   if (rawThemeTotal <= 0) {
@@ -117,7 +123,11 @@ export async function syncOutliersToNotionBacklog(
   outliers: readonly OutlierCandidate[],
   options: { maxToPromote?: number } = {},
 ): Promise<{ promoted: NotionTopicCard[]; skipped_existing: number }> {
-  const maxPromote = Math.max(1, Math.min(options.maxToPromote ?? 5, 20));
+  const rawMax =
+    typeof options.maxToPromote === 'number' && Number.isFinite(options.maxToPromote)
+      ? Math.trunc(options.maxToPromote)
+      : 5;
+  const maxPromote = Math.max(1, Math.min(rawMax, 20));
   const promoted: NotionTopicCard[] = [];
   let skippedExisting = 0;
 
@@ -128,7 +138,7 @@ export async function syncOutliersToNotionBacklog(
       continue;
     }
     const card = await adapter.upsertTopic({
-      title: outlier.title.slice(0, 160),
+      title: outlier.title.trim().slice(0, 160),
       pillar: outlier.pillar,
       stage: 'Backlog',
       priority: outlier.outlier_ratio >= 4.0 ? 'high' : 'medium',

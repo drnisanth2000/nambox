@@ -1,6 +1,7 @@
 // NamBox Creator Pack (Block 4) — Free YouTube Data API v3 Outlier Engine (replaces paid VidIQ).
 // Computes `outlier_ratio = views / channel_median_views` across competitor/niche channels
 // within the free 10,000 units/day YouTube Data API v3 quota.
+// Passes YouTube API key via `X-Goog-Api-Key` header (never query string — AGENTS.md Rule 2).
 import type { CreatorPillar } from '../types.js';
 import {
   CreatorAnalyticsError,
@@ -16,6 +17,9 @@ export interface RawChannelVideoStat {
   published_at: string;
   views: number;
 }
+
+const SAFE_CHANNEL_ID_RE = /^[A-Za-z0-9_-]{6,60}$/;
+const SAFE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{3,40}$/;
 
 export function computeMedian(values: readonly number[]): number {
   const clean = values.filter((v) => Number.isFinite(v) && v >= 0).sort((a, b) => a - b);
@@ -43,15 +47,29 @@ export function scoreOutlierVideos(
   videos: readonly RawChannelVideoStat[],
   options: { minOutlierRatio?: number; minViews?: number; limit?: number } = {},
 ): OutlierCandidate[] {
-  const minRatio = options.minOutlierRatio ?? 3.0;
-  const minViews = options.minViews ?? 1000;
-  const limit = Math.max(1, Math.min(options.limit ?? 20, 100));
+  const minRatio =
+    typeof options.minOutlierRatio === 'number' && Number.isFinite(options.minOutlierRatio) && options.minOutlierRatio >= 0
+      ? options.minOutlierRatio
+      : 3.0;
+  const minViews =
+    typeof options.minViews === 'number' && Number.isFinite(options.minViews) && options.minViews >= 0
+      ? Math.trunc(options.minViews)
+      : 1000;
+  const rawLimit =
+    typeof options.limit === 'number' && Number.isFinite(options.limit)
+      ? Math.trunc(options.limit)
+      : 20;
+  const limit = Math.max(1, Math.min(rawLimit, 100));
 
-  // Group by channel so each video is normalized against its own channel's baseline median
+  // Deduplicate by video_id and filter invalid view counts
+  const seenVideoIds = new Set<string>();
   const byChannel = new Map<string, RawChannelVideoStat[]>();
   for (const v of videos) {
+    if (!SAFE_VIDEO_ID_RE.test(v.video_id) || seenVideoIds.has(v.video_id)) continue;
+    if (!Number.isFinite(v.views) || v.views < 0) continue;
+    seenVideoIds.add(v.video_id);
     const list = byChannel.get(v.channel_id) ?? [];
-    list.push(v);
+    list.push({ ...v, views: Math.trunc(v.views) });
     byChannel.set(v.channel_id, list);
   }
 
@@ -63,23 +81,26 @@ export function scoreOutlierVideos(
     for (const v of channelVideos) {
       if (v.views < minViews) continue;
       const ratio = Number((v.views / median).toFixed(2));
-      if (ratio < minRatio) continue;
-      const pillar = classifyPillarFromTitle(v.title);
-      candidates.push(
-        OutlierCandidateSchema.parse({
-          video_id: v.video_id,
-          channel_id: v.channel_id,
-          channel_title: v.channel_title,
-          title: v.title,
-          published_at: v.published_at,
-          views: v.views,
-          channel_median_views: median,
-          outlier_ratio: ratio,
-          pillar,
-          suggested_hook: `Evidence-backed breakdown for busy doctors: ${v.title.slice(0, 120)}`,
-          video_url: `https://www.youtube.com/watch?v=${encodeURIComponent(v.video_id)}`,
-        }),
-      );
+      if (!Number.isFinite(ratio) || ratio < minRatio) continue;
+      const cleanTitle = v.title.trim().slice(0, 180);
+      const cleanChannelTitle = (v.channel_title.trim() || v.channel_id).slice(0, 120);
+      const pillar = classifyPillarFromTitle(cleanTitle);
+      const parsed = OutlierCandidateSchema.safeParse({
+        video_id: v.video_id,
+        channel_id: v.channel_id,
+        channel_title: cleanChannelTitle,
+        title: cleanTitle,
+        published_at: v.published_at,
+        views: v.views,
+        channel_median_views: median,
+        outlier_ratio: ratio,
+        pillar,
+        suggested_hook: `Evidence-backed breakdown for busy doctors: ${cleanTitle.slice(0, 120)}`,
+        video_url: `https://www.youtube.com/watch?v=${encodeURIComponent(v.video_id)}`,
+      });
+      if (parsed.success) {
+        candidates.push(parsed.data);
+      }
     }
   }
 
@@ -145,8 +166,6 @@ const SYNTHETIC_CHANNEL_VIDEOS: RawChannelVideoStat[] = [
   },
 ];
 
-const SAFE_CHANNEL_ID_RE = /^[A-Za-z0-9_-]{6,60}$/;
-
 export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions = {}) {
   const dryRun = opts.dryRun ?? true;
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
@@ -169,14 +188,16 @@ export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions =
           'Live YouTube Outlier Scanner requires a YouTube Data API v3 key',
         );
       }
-      if (channelIds.length === 0 || channelIds.length > 25) {
-        throw new CreatorAnalyticsError(422, 'invalid_channel_list', 'Provide between 1 and 25 channel IDs');
+
+      const uniqueChannels = [...new Set(channelIds.map((c) => c.trim()).filter(Boolean))];
+      if (uniqueChannels.length === 0 || uniqueChannels.length > 25) {
+        throw new CreatorAnalyticsError(422, 'invalid_channel_list', 'Provide between 1 and 25 unique channel IDs');
       }
 
+      const apiHeaders = { 'X-Goog-Api-Key': apiKey };
       const allRaw: RawChannelVideoStat[] = [];
 
-      for (const rawId of channelIds) {
-        const channelId = rawId.trim();
+      for (const channelId of uniqueChannels) {
         if (!SAFE_CHANNEL_ID_RE.test(channelId)) {
           throw new CreatorAnalyticsError(422, 'invalid_channel_id', `Invalid YouTube channel ID: "${channelId}"`);
         }
@@ -187,12 +208,12 @@ export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions =
         searchUrl.searchParams.set('type', 'video');
         searchUrl.searchParams.set('order', 'date');
         searchUrl.searchParams.set('maxResults', '15');
-        searchUrl.searchParams.set('key', apiKey);
 
         const searchRes = await fetchFn(searchUrl.toString(), {
           method: 'GET',
           redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs),
+          headers: apiHeaders,
         });
         if (!searchRes.ok) {
           throw new CreatorAnalyticsError(
@@ -202,25 +223,26 @@ export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions =
           );
         }
         const searchJson = (await searchRes.json()) as {
-          items?: Array<{
-            id?: { videoId?: string };
-            snippet?: { title?: string; channelTitle?: string; publishedAt?: string };
-          }>;
+          items?: Array<{ id?: { videoId?: string } }>;
         };
-        const videoIds = (searchJson.items ?? [])
-          .map((i) => i.id?.videoId)
-          .filter((id): id is string => typeof id === 'string' && id.length > 0);
+        const videoIds = [
+          ...new Set(
+            (searchJson.items ?? [])
+              .map((i) => i.id?.videoId)
+              .filter((id): id is string => typeof id === 'string' && SAFE_VIDEO_ID_RE.test(id)),
+          ),
+        ].slice(0, 50);
         if (videoIds.length === 0) continue;
 
         const videosUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
         videosUrl.searchParams.set('part', 'snippet,statistics');
         videosUrl.searchParams.set('id', videoIds.join(','));
-        videosUrl.searchParams.set('key', apiKey);
 
         const videosRes = await fetchFn(videosUrl.toString(), {
           method: 'GET',
           redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs),
+          headers: apiHeaders,
         });
         if (!videosRes.ok) {
           throw new CreatorAnalyticsError(
@@ -237,7 +259,9 @@ export function createYoutubeOutlierScanner(opts: YoutubeOutlierScannerOptions =
           }>;
         };
         for (const item of videosJson.items ?? []) {
-          if (!item.id || !item.snippet?.title || !item.snippet.publishedAt) continue;
+          if (!item.id || !SAFE_VIDEO_ID_RE.test(item.id) || !item.snippet?.title || !item.snippet.publishedAt) {
+            continue;
+          }
           allRaw.push({
             video_id: item.id,
             channel_id: channelId,

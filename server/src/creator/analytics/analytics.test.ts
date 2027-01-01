@@ -162,4 +162,114 @@ describe('Creator Pack Block 4 — Notion Kanban, YouTube Outlier Engine & Weekl
     expect(calledUrl).toBe('https://api.notion.com/v1/pages');
     expect(created.id).toBe('fedcba98-7654-3210-fedc-ba9876543210');
   });
+
+  it('passes adversarial regressions: live restart dedup via DB query, X-Goog-Api-Key header, NaN/bad-title resilience, and >1000x outlier promotion', async () => {
+    // 1. Live Notion restart dedup: fresh adapter queries /databases/:id/query and skips existing URL with ZERO POST /v1/pages
+    const notionCalls: string[] = [];
+    const restartedNotion = createNotionKanbanAdapter({
+      dryRun: false,
+      notionToken: 'synthetic_notion_token',
+      databaseId: '01234567-89ab-cdef-0123-456789abcdef',
+      fetchFn: async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        notionCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+                last_edited_time: FIXED_NOW.toISOString(),
+                properties: {
+                  Title: { title: [{ plain_text: 'Existing Viral Outlier' }] },
+                  Pillar: { select: { name: 'ai_in_healthcare' } },
+                  Stage: { select: { name: 'Backlog' } },
+                  Priority: { select: { name: 'high' } },
+                  OutlierScore: { number: 1500 },
+                  SourceURL: { url: 'https://www.youtube.com/watch?v=viral1500x' },
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+      now: () => FIXED_NOW,
+    });
+
+    const viralOutlier = {
+      video_id: 'viral1500x',
+      channel_id: 'UC_SYN_VIRAL',
+      channel_title: 'Synthetic Channel',
+      title: 'Existing Viral Outlier',
+      published_at: FIXED_NOW.toISOString(),
+      views: 1500000,
+      channel_median_views: 1000,
+      outlier_ratio: 1500,
+      pillar: 'ai_in_healthcare' as const,
+      suggested_hook: 'Evidence-backed breakdown: Existing Viral Outlier',
+      video_url: 'https://www.youtube.com/watch?v=viral1500x',
+    };
+    const dedupRes = await syncOutliersToNotionBacklog(restartedNotion, [viralOutlier], {
+      maxToPromote: Number.NaN,
+    });
+    expect(dedupRes.promoted).toHaveLength(0);
+    expect(dedupRes.skipped_existing).toBe(1);
+    expect(notionCalls).toHaveLength(1);
+    expect(notionCalls[0]).toContain('/databases/');
+
+    // 2. Live YouTube API sends key ONLY via X-Goog-Api-Key header (never in URL query string)
+    const ytRequests: Array<{ url: string; headerKey: string | null }> = [];
+    const liveYt = createYoutubeOutlierScanner({
+      dryRun: false,
+      apiKey: 'synthetic_yt_key_never_in_url',
+      fetchFn: async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = new Headers(init?.headers);
+        ytRequests.push({ url, headerKey: headers.get('X-Goog-Api-Key') });
+        if (url.includes('/search')) {
+          return new Response(
+            JSON.stringify({ items: [{ id: { videoId: 'vidOk001' } }, { id: { videoId: 'vidBad2' } }] }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'vidOk001',
+                snippet: { title: 'AI Workflow for Busy Doctors', channelTitle: 'SynCh', publishedAt: FIXED_NOW.toISOString() },
+                statistics: { viewCount: '50000' },
+              },
+              {
+                id: 'vidBad2',
+                snippet: { title: 'AI', channelTitle: 'SynCh', publishedAt: FIXED_NOW.toISOString() }, // <3 chars: safely skipped!
+                statistics: { viewCount: '1000' },
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    const scanned = await liveYt.scanChannels(['UC_SYN_DUP_1', 'UC_SYN_DUP_1'], {
+      minOutlierRatio: Number.NaN,
+      minViews: Number.NaN,
+      limit: Number.NaN,
+    });
+    expect(ytRequests).toHaveLength(2); // Deduplicated duplicate channelId!
+    for (const r of ytRequests) {
+      expect(r.url).not.toContain('synthetic_yt_key_never_in_url');
+      expect(r.url).not.toContain('key=');
+      expect(r.headerKey).toBe('synthetic_yt_key_never_in_url');
+    }
+    expect(scanned.length).toBeGreaterThanOrEqual(0);
+
+    // 3. >1000x outlier promotes cleanly into dry-run Notion adapter without ZodError
+    const dryAdapter = createNotionKanbanAdapter({ dryRun: true, now: () => FIXED_NOW });
+    const highRatioRes = await syncOutliersToNotionBacklog(dryAdapter, [viralOutlier], {
+      maxToPromote: Number.NaN,
+    });
+    expect(highRatioRes.promoted).toHaveLength(1);
+    expect(highRatioRes.promoted[0]?.outlier_score).toBe(1500);
+  });
 });

@@ -173,4 +173,80 @@ describe('Privacy-First Hybrid Semantic Search real Postgres integration (V2-37,
     expect(res.results.some((r) => r.record_id === oldCreated.recordId)).toBe(true);
     expect(res.results[0]?.record_id).toBe(oldCreated.recordId);
   });
+
+  it('prioritizes exact-title older match and includes metadata-only tag/sender matches ahead of partial-token newer records (Item #4)', async () => {
+    const appSql = db.as('nambox_app');
+    const exactOld = await withTenant(appSql, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'note',
+        content: {
+          fields: {
+            title: 'quarterly tds filing',
+            workspaces: ['Finance'],
+            occurred_at: '2022-01-15T00:00:00.000Z',
+          },
+          body: 'Old exact-title record.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: tenantId, kind: 'owner' },
+        source: 'create',
+        action: 'record.create',
+      }),
+    );
+
+    const metadataOnly = await withTenant(appSql, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'mail',
+        content: {
+          fields: {
+            title: 'Routine Check-in',
+            sender_name: 'Nambi CA Desk',
+            tags: ['zoho-amc-renewal'],
+            workspaces: ['Finance'],
+            occurred_at: '2022-02-15T00:00:00.000Z',
+          },
+          body: 'General hello with no matching keywords in body.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: tenantId, kind: 'owner' },
+        source: 'create',
+        action: 'record.create',
+      }),
+    );
+
+    // Seed 5 newer partial-token records ("quarterly" only) that would otherwise crowd out maxCandidates: 3
+    for (let i = 0; i < 5; i += 1) {
+      await withTenant(appSql, tenantId, (tx) =>
+        createRecord(tx, tenantId, {
+          kind: 'note',
+          content: {
+            fields: {
+              title: `Quarterly Standup Note ${i}`,
+              workspaces: ['Finance'],
+              occurred_at: `2026-09-0${i + 1}T00:00:00.000Z`,
+            },
+            body: 'Quarterly team sync.',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: tenantId, kind: 'owner' },
+          source: 'create',
+          action: 'record.create',
+        }),
+      );
+    }
+
+    const service = new HybridSemanticSearchService({
+      source: createPgSemanticSearchSource(appSql, tenantId),
+      maxCandidates: 3,
+    });
+
+    const exactRes = await service.search({ query: 'quarterly tds filing', workspace: 'Finance' });
+    expect(exactRes.results[0]?.record_id).toBe(exactOld.recordId);
+
+    const metaRes = await service.search({ query: 'zoho-amc-renewal', workspace: 'Finance' });
+    expect(metaRes.results[0]?.record_id).toBe(metadataOnly.recordId);
+  });
 });

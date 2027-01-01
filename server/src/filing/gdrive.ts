@@ -636,7 +636,7 @@ export class HttpGDriveClient implements GDriveClient {
     return {
       fileId: item.id,
       name: typeof item.name === 'string' && item.name ? item.name : 'Document',
-      folderPath: this.rootFolderName,
+      folderPath: '',
       sha256: typeof item.sha256Checksum === 'string' ? item.sha256Checksum : '',
       sizeBytes,
       ...(typeof item.webViewLink === 'string' ? { webViewLink: item.webViewLink } : {}),

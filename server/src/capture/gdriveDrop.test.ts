@@ -550,4 +550,81 @@ describe('Google Drive Inbox-Drop (W2-D7)', () => {
     expect(gdrive.uploadCalls).toBe(1);
     expect(retried.receipt.gdrive_file_id).toMatch(/^gdrive-doc-/);
   });
+
+  it('aborts with 423 and releases claim if Kill Switch is toggled ON while findFileByAppProperty is pending (Item #1)', async () => {
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'ks-race-source-1',
+      name: 'ks_race.txt',
+      mimeType: 'text/plain',
+      bytes: Buffer.from('Kill switch mid-lookup test', 'utf8'),
+    });
+
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+    });
+    const synced = await service.syncNow();
+    const { proposal } = await service.proposeOcrDocExport(synced.records[0]!.record_id, {
+      format: 'markdown',
+    });
+    store.approveProposal(proposal.id);
+
+    // Toggle kill switch ON while findFileByAppProperty is in flight
+    gdrive.findFileByAppProperty = async () => {
+      store.killSwitchOn = true;
+      return null;
+    };
+
+    await expect(service.executeApprovedDocExport(proposal.id)).rejects.toThrow(/Kill switch is on/i);
+    expect(gdrive.uploadCalls).toBe(0);
+    // Claim was released cleanly (receipt is null, outcome is null)
+    const p = await store.getDocExportProposal(proposal.id);
+    expect(p?.outcome).toBeNull();
+    expect(p?.receipt).toBeNull();
+  });
+
+  it('preserves approved folder_path and locally computed sha256 when Drive lookup omits checksum/subfolder (Items #2, #3)', async () => {
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'gdoc-reconcile-source',
+      name: 'gdoc_notes.txt',
+      mimeType: 'text/plain',
+      bytes: Buffer.from('Native Google Doc reconciliation test', 'utf8'),
+    });
+
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+    });
+    const synced = await service.syncNow();
+    const { proposal } = await service.proposeOcrDocExport(synced.records[0]!.record_id, {
+      format: 'google_doc',
+      folder: 'NamBox/Inbox-Drop/Exports',
+    });
+    store.approveProposal(proposal.id);
+
+    // Simulate Drive lookup finding a native Google Doc with empty sha256 and empty folderPath
+    gdrive.findFileByAppProperty = async () => ({
+      fileId: 'gdrive-native-doc-99',
+      name: 'gdoc notes.gdoc',
+      folderPath: '',
+      sha256: '',
+      sizeBytes: 0,
+    });
+
+    const res = await service.executeApprovedDocExport(proposal.id);
+    expect(res.outcome).toBe('committed');
+    expect(gdrive.uploadCalls).toBe(0);
+    expect(res.receipt.gdrive_file_id).toBe('gdrive-native-doc-99');
+    expect(res.receipt.folder_path).toBe('NamBox/Inbox-Drop/Exports');
+    expect(res.receipt.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(res.receipt.size_bytes).toBeGreaterThan(0);
+  });
 });

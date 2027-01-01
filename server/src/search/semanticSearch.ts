@@ -47,6 +47,7 @@ export interface SemanticSearchSource {
     workspace?: string;
     maxCandidates: number;
     queryTokens?: readonly string[];
+    rawQuery?: string;
   }): Promise<SearchableDocument[]>;
 }
 
@@ -257,6 +258,7 @@ export class HybridSemanticSearchService {
       ...(workspace ? { workspace } : {}),
       maxCandidates: this.maxCandidates,
       queryTokens,
+      rawQuery: query,
     });
 
     // Defense-in-depth hard privacy filter BEFORE any tokenization, IDF, or scoring (Decision 86/96).
@@ -395,8 +397,10 @@ function escapeLikePattern(token: string): string {
  */
 export function createPgSemanticSearchSource(sql: Sql, tenantId: string): SemanticSearchSource {
   return {
-    async loadCandidates({ workspace, maxCandidates, queryTokens }) {
+    async loadCandidates({ workspace, maxCandidates, queryTokens, rawQuery }) {
       const cap = Math.max(1, Math.min(MAX_CANDIDATE_RECORDS, maxCandidates));
+      const trimmedRawQuery = (rawQuery ?? '').trim();
+      const fullQueryPattern = trimmedRawQuery.length >= 2 ? escapeLikePattern(trimmedRawQuery) : null;
       const patterns = [...new Set((queryTokens ?? []).filter((t) => t.length >= 2))]
         .sort((a, b) => b.length - a.length)
         .slice(0, 6)
@@ -467,19 +471,46 @@ export function createPgSemanticSearchSource(sql: Sql, tenantId: string): Semant
                    ${wsClause}
               ),
               matched AS (
-                SELECT *, 0 AS priority
+                SELECT *,
+                       CASE
+                         WHEN ${trimmedRawQuery} <> ''
+                           AND lower(btrim(coalesce(
+                             nullif(btrim(coalesce(fields->>'title', '')), ''),
+                             nullif(btrim(coalesce(fields->>'subject', '')), ''),
+                             nullif(btrim(coalesce(fields->>'drop_filename', '')), ''),
+                             ''
+                           ))) = lower(btrim(${trimmedRawQuery}))
+                         THEN 0
+                         WHEN ${fullQueryPattern}::text IS NOT NULL AND (
+                           coalesce(fields->>'title', '') ILIKE ${fullQueryPattern}
+                           OR coalesce(fields->>'subject', '') ILIKE ${fullQueryPattern}
+                           OR coalesce(fields->>'drop_filename', '') ILIKE ${fullQueryPattern}
+                           OR coalesce(body, '') ILIKE ${fullQueryPattern}
+                         )
+                         THEN 1
+                         ELSE 2
+                       END AS priority
                   FROM eligible
                  WHERE (
                    coalesce(fields->>'title', '')
                    || ' ' || coalesce(fields->>'subject', '')
                    || ' ' || coalesce(fields->>'drop_filename', '')
+                   || ' ' || coalesce(fields->>'kept_summary', '')
+                   || ' ' || coalesce(fields->>'summary', '')
+                   || ' ' || coalesce(fields->>'ocr_text', '')
+                   || ' ' || coalesce(fields->>'sender', '')
+                   || ' ' || coalesce(fields->>'sender_name', '')
+                   || ' ' || coalesce(array_to_string(tags, ' '), '')
+                   || ' ' || coalesce(array_to_string(workspaces, ' '), '')
+                   || ' ' || coalesce((fields->'tags')::text, '')
+                   || ' ' || coalesce((fields->'workspaces')::text, '')
                    || ' ' || coalesce(body, '')
                  ) ILIKE ANY(${patterns}::text[])
-                 ORDER BY coalesce(occurred_at, created_at) DESC
+                 ORDER BY priority ASC, coalesce(occurred_at, created_at) DESC
                  LIMIT ${cap}
               ),
               recent AS (
-                SELECT *, 1 AS priority
+                SELECT *, 3 AS priority
                   FROM eligible
                  ORDER BY coalesce(occurred_at, created_at) DESC
                  LIMIT ${cap}

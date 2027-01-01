@@ -3,6 +3,7 @@
 // Held possible patient mail is never surfaced beyond its generic held title.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { SlimRecordItem } from '../api/contract'
+import { CF_REAUTH_EVENT } from '../api/http/transport'
 import { GMAIL_TABS, type WorkspaceOption } from '../api/mailV2'
 import { runSemanticSearch, type SemanticSearchHit } from '../api/inboxDrop'
 import { listStories, type LivingStoryItem } from '../api/wave5'
@@ -123,6 +124,25 @@ function OpenCommandPalette({
     }, delay)
     return () => clearTimeout(timer)
   }, [query, semanticMode, v2Api])
+
+  // V2-25: Deterministically wipe cached search results on record erasure, CF re-auth, or 401.
+  useEffect(() => {
+    const wipeSearchState = () => {
+      searchSeqRef.current += 1
+      setRecordHits([])
+      setStoryHits([])
+      setSemanticResult({ query: '', hits: [] })
+      setSemanticFallback(false)
+    }
+    window.addEventListener('nambox:record-erased', wipeSearchState)
+    window.addEventListener(CF_REAUTH_EVENT, wipeSearchState)
+    window.addEventListener('nambox:unauthorized', wipeSearchState)
+    return () => {
+      window.removeEventListener('nambox:record-erased', wipeSearchState)
+      window.removeEventListener(CF_REAUTH_EVENT, wipeSearchState)
+      window.removeEventListener('nambox:unauthorized', wipeSearchState)
+    }
+  }, [])
 
   useEffect(() => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null

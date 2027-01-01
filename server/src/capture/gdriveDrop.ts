@@ -26,6 +26,7 @@ import {
   GDriveApiError,
   type GDriveClient,
   type GDriveListedFile,
+  hashPdfBytes,
   MAX_GDRIVE_DROP_FILE_BYTES,
   sanitizePathSegment,
   type ServerPdfUnlocker,
@@ -890,33 +891,51 @@ export class GDriveInboxDropService {
           ? await this.gdrive.findFileByAppProperty('nambox_proposal_id', proposal.id)
           : null;
 
-        if (!uploaded) {
-          let bytes: Buffer | null = format === 'docx'
-            ? buildMinimalDocxBuffer(markdownBody)
-            : Buffer.from(markdownBody, 'utf8');
-          try {
+        let localBytes: Buffer | null = format === 'docx'
+          ? buildMinimalDocxBuffer(markdownBody)
+          : Buffer.from(markdownBody, 'utf8');
+        let payloadSha256 = '';
+        let payloadSizeBytes = 0;
+        try {
+          payloadSha256 = hashPdfBytes(localBytes);
+          payloadSizeBytes = localBytes.byteLength;
+          if (!uploaded) {
+            // Re-check Kill Switch right before external Drive egress in case it was engaged
+            // while findFileByAppProperty was in flight.
+            if (await this.store.isKillSwitchOn()) {
+              throw new GDriveDropError(423, 'kill_switch_on', 'Kill switch is on — external Google Drive exports are paused');
+            }
             uploaded = await this.gdrive.uploadDocument({
               folderPath: folder,
               fileName,
               mimeType: uploadMimeType,
               targetMimeType,
-              bytes,
+              bytes: localBytes,
               appProperties: { nambox_proposal_id: proposal.id },
             });
-          } finally {
-            wipeBuffer(bytes);
-            bytes = null;
           }
+        } finally {
+          wipeBuffer(localBytes);
+          localBytes = null;
         }
+
+        // Preserve the approved subfolder path unless Drive returned an explicit subfolder path,
+        // and fall back to the locally computed SHA-256 digest for native Google Docs that omit checksums.
+        const resolvedFolderPath =
+          uploaded.folderPath && uploaded.folderPath.includes('/')
+            ? uploaded.folderPath
+            : folder;
+        const resolvedSha256 = uploaded.sha256 || payloadSha256;
+        const resolvedSizeBytes = uploaded.sizeBytes > 0 ? uploaded.sizeBytes : payloadSizeBytes;
 
         const receipt: DocExportExecutionReceipt = {
           provider: 'gdrive',
           gdrive_file_id: uploaded.fileId,
-          folder_path: uploaded.folderPath || folder,
+          folder_path: resolvedFolderPath,
           file_name: uploaded.name || fileName,
           format,
-          sha256: uploaded.sha256,
-          size_bytes: uploaded.sizeBytes,
+          sha256: resolvedSha256,
+          size_bytes: resolvedSizeBytes,
           ...(uploaded.webViewLink ? { web_view_link: uploaded.webViewLink } : {}),
           at: this.now().toISOString(),
         };

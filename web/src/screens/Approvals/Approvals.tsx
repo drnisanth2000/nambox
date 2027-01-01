@@ -713,10 +713,11 @@ export function ActionParams({
       break
     }
     case 'creator.publish_episode': {
+      const fmtNum = (v: unknown) => (typeof v === 'number' ? String(v) : '—')
       rows.push({ label: 'Episode', value: `${str(p.episode_code)} — ${str(p.title)}` })
       rows.push({
         label: 'Rendered pack',
-        value: `16:9 Master · ${str(p.shorts_count)} Shorts · ${str(p.carousel_slides_count)} Carousel slides · ${str(p.thumbnail_variants_count)} A/B thumbnails`,
+        value: `16:9 Master · ${fmtNum(p.shorts_count)} Shorts · ${fmtNum(p.carousel_slides_count)} Carousel slides · ${fmtNum(p.thumbnail_variants_count)} A/B thumbnails`,
       })
       rows.push({
         label: 'ASCI SGI / AI media',

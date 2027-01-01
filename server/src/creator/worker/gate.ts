@@ -133,7 +133,28 @@ export async function downloadBoundedMediaBytes(
   }
   const contentLen = Number(res.headers.get('content-length') ?? '0');
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    await res.body?.cancel().catch(() => {});
     throw new ProductionGateError(422, 'media_too_large', `Media file exceeds ${maxBytes} byte cap`);
+  }
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ProductionGateError(422, 'media_too_large', `Media file exceeds ${maxBytes} byte cap`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+      return Buffer.concat(chunks, total);
+    } finally {
+      reader.releaseLock();
+    }
   }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length > maxBytes) {
@@ -207,12 +228,25 @@ export async function verifyAndReserveProductionGate(
     throw new ProductionGateError(422, 'missing_sgi_disclosure', 'India ASCI SGI synthetic-media disclosure is required');
   }
 
-  const estimated = storyboard.metrics.estimated_heygen_credits;
-  if (estimated > avatarConfig.max_credits_per_episode) {
+  // Recompute actual execution cost from avatarConfig so a higher runtime rate cannot bypass approved estimate
+  const avatarSec = storyboard.scenes
+    .filter((s) => s.uses_avatar)
+    .reduce((sum, s) => sum + Math.max(0, s.end_seconds - s.start_seconds), 0);
+  const computedCost = Number(((avatarSec / 60) * avatarConfig.credits_per_avatar_minute).toFixed(2));
+  const approvedEstimate = storyboard.metrics.estimated_heygen_credits;
+  if (computedCost > approvedEstimate + 0.05) {
+    throw new ProductionGateError(
+      403,
+      'execution_cost_exceeds_approved_estimate',
+      `Runtime HeyGen cost (${computedCost}) exceeds approved estimate (${approvedEstimate})`,
+    );
+  }
+  const creditsToReserve = Math.max(approvedEstimate, computedCost);
+  if (creditsToReserve > avatarConfig.max_credits_per_episode) {
     throw new ProductionGateError(
       403,
       'episode_credit_cap_exceeded',
-      `Estimated HeyGen credits (${estimated}) exceed per-episode cap (${avatarConfig.max_credits_per_episode})`,
+      `Estimated HeyGen credits (${creditsToReserve}) exceed per-episode cap (${avatarConfig.max_credits_per_episode})`,
     );
   }
 
@@ -221,7 +255,7 @@ export async function verifyAndReserveProductionGate(
   const reservation = await creditLedger.tryReserveCredits(
     yearMonth,
     storyboard.episode_code,
-    estimated,
+    creditsToReserve,
     avatarConfig.monthly_credit_budget,
   );
 
@@ -230,7 +264,7 @@ export async function verifyAndReserveProductionGate(
     action_hash: proposal.action_hash,
     storyboard_sha256: actualStoryboardSha,
     year_month: yearMonth,
-    reserved_credits: estimated,
+    reserved_credits: creditsToReserve,
     remaining_monthly_credits: reservation.remaining_monthly_credits,
   };
 }

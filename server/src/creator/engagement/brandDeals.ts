@@ -1,13 +1,14 @@
 // NamBox Creator Pack (Block 5) — Brand-Deal Proposal Analyzer & Outbound Agency Pitch Drafts.
 // - Rate-card floor check in exact integer paise (zero floating-point currency math).
-// - AI-likeness & perpetual-rights red-flag detector (protects owner's Digital Twin / Avatar 6 & voice clone).
+// - Unicode-normalized multi-match AI-likeness & perpetual-rights red-flag detector.
 // - Clinical/financial ethics red-flag detector + mandatory ASCI/FTC disclosure enforcement (Decision 34).
-// - Generates human-reviewable counter-offer & agency pitch drafts (never auto-sent — AGENTS.md Rule 3).
+// - CRLF-sanitized subjects & human-reviewable drafts (never auto-sent — AGENTS.md Rule 3).
 import {
   assertSafeHttpsUrl,
   BrandDealAnalysisSchema,
   BrandDealProposalInputSchema,
   CreatorEngagementError,
+  sanitizeSingleLine,
   type BrandDealAnalysis,
   type BrandDealDeliverable,
   type BrandDealRedFlag,
@@ -23,15 +24,26 @@ export const DEFAULT_RATE_CARD_PAISE: RateCardPaise = {
   newsletter_spotlight: 1_000_000, // ₹10,000
 };
 
+const MAX_SAFE_FLOOR_PAISE = Math.floor(Number.MAX_SAFE_INTEGER / 135);
+
 const AI_LIKENESS_RED_FLAG_RE =
-  /\b(in perpetuity|perpetual(?:\s+worldwide)?\s+rights?|irrevocable\s+likeness|train\s+ai|clone\s+voice|digital\s+likeness|synthetic\s+avatar\s+rights|unrestricted\s+paid\s+ads?)\b/i;
+  /\b(in\s+perpetuity|perpetual(?:\s+\w+){0,3}\s+(?:rights?|license|usage)|irrevocable\s+(?:worldwide\s+)?(?:rights?|license|likeness)|train\s+ai|ai\s+training|clone\s+voice|voice\s+cloning|digital\s+(?:likeness|twin)|synthetic\s+avatar(?:\s+rights?)?|unrestricted\s+paid\s+ads?)\b/gi;
 
 const UNETHICAL_CLAIM_RED_FLAG_RE =
-  /\b(guaranteed\s+returns?|100%\s+cure|miracle\s+cure|no\s+disclosure|hide\s+sponsorship|secret\s+ad)\b/i;
+  /\b(guaranteed\s+(?:returns?|profit)|risk\s+free\s+returns?|100%\s+(?:effective\s+)?cure|miracle\s+cure|(?:no|without|omit|skip)\s+disclosure|(?:hide|undisclosed)\s+sponsorship|secret\s+ad)\b/gi;
+
+function normalizeContractForScan(text: string): string {
+  return text
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[-/,]+/g, ' ')
+    .replace(/\s+/g, ' ');
+}
 
 function formatInrFromPaise(paise: number): string {
-  const rupees = Math.round(paise / 100);
-  return `₹${rupees.toLocaleString('en-IN')}`;
+  const rupees = Math.trunc(paise / 100);
+  const remPaise = Math.abs(paise % 100);
+  const base = `₹${rupees.toLocaleString('en-IN')}`;
+  return remPaise === 0 ? base : `${base}.${String(remPaise).padStart(2, '0')}`;
 }
 
 export function analyzeBrandDealProposal(
@@ -44,7 +56,18 @@ export function analyzeBrandDealProposal(
     throw new CreatorEngagementError(422, 'invalid_brand_deal_proposal', msg);
   }
   const input = parsed.data;
+  const cleanSponsor = sanitizeSingleLine(input.sponsor_name);
   const floorPaise = rateCard[input.deliverable];
+  if (
+    typeof floorPaise !== 'number'
+    || !Number.isSafeInteger(floorPaise)
+    || floorPaise < 0
+    || floorPaise > MAX_SAFE_FLOOR_PAISE
+  ) {
+    throw new CreatorEngagementError(422, 'invalid_rate_card', `Invalid rate card floor for ${input.deliverable}`);
+  }
+
+  const normalizedContract = normalizeContractForScan(input.contract_excerpt);
   const redFlags: BrandDealRedFlag[] = [];
 
   // 1. Mandatory ASCI (India) / FTC (US) disclosure check (Decision 34)
@@ -57,23 +80,25 @@ export function analyzeBrandDealProposal(
     });
   }
 
-  // 2. AI-likeness / perpetual usage rights check
-  const aiMatch = input.contract_excerpt.match(AI_LIKENESS_RED_FLAG_RE);
-  if (aiMatch) {
+  // 2. AI-likeness / perpetual usage rights check (all unique clauses reported)
+  const aiMatches = [...new Set([...normalizedContract.matchAll(AI_LIKENESS_RED_FLAG_RE)].map((m) => m[0].toLowerCase()))];
+  for (const clause of aiMatches) {
     redFlags.push({
       severity: 'critical',
       code: 'ai_likeness_or_perpetual_rights',
-      message: `Contract contains dangerous likeness/perpetual rights clause ("${aiMatch[0]}") — must cap usage at 90 days and forbid AI/voice training.`,
+      message: `Contract contains dangerous likeness/perpetual rights clause ("${clause}") — must cap usage at 90 days and forbid AI/voice training.`,
     });
   }
 
-  // 3. Clinical / financial ethics conflict check
-  const ethicsMatch = input.contract_excerpt.match(UNETHICAL_CLAIM_RED_FLAG_RE);
-  if (ethicsMatch) {
+  // 3. Clinical / financial ethics conflict check (all unique clauses reported)
+  const ethicsMatches = [
+    ...new Set([...normalizedContract.matchAll(UNETHICAL_CLAIM_RED_FLAG_RE)].map((m) => m[0].toLowerCase())),
+  ];
+  for (const clause of ethicsMatches) {
     redFlags.push({
       severity: 'critical',
       code: 'clinical_or_financial_ethics_red_flag',
-      message: `Proposal requests unethical/non-compliant claim ("${ethicsMatch[0]}") — reject immediately to protect clinical credibility.`,
+      message: `Proposal requests unethical/non-compliant claim ("${clause}") — reject immediately to protect clinical credibility.`,
     });
   }
 
@@ -86,12 +111,10 @@ export function analyzeBrandDealProposal(
     });
   }
 
-  // 5. Rate-card floor check (exact integer paise)
+  // 5. Rate-card floor check (exact integer paise ceiling math)
   const exclusivityMultiplierNum = input.exclusivity_days > 90 ? 135 : 100;
-  const recommendedCounterPaise = Math.max(
-    input.offered_fee_paise,
-    Math.ceil((floorPaise * exclusivityMultiplierNum) / 100),
-  );
+  const upliftedFloorPaise = Math.floor((floorPaise * exclusivityMultiplierNum + 99) / 100);
+  const recommendedCounterPaise = Math.max(input.offered_fee_paise, upliftedFloorPaise);
   if (input.offered_fee_paise < floorPaise) {
     redFlags.push({
       severity: 'major',
@@ -110,13 +133,13 @@ export function analyzeBrandDealProposal(
 
   const draftSubject =
     verdict === 'reject_unsafe'
-      ? `Re: Partnership Inquiry — ${input.sponsor_name} (Compliance & Rights Requirements)`
-      : `Re: Partnership Proposal — ${input.sponsor_name} (${input.deliverable.replace(/_/g, ' ')})`;
+      ? `Re: Partnership Inquiry — ${cleanSponsor} (Compliance & Rights Requirements)`
+      : `Re: Partnership Proposal — ${cleanSponsor} (${input.deliverable.replace(/_/g, ' ')})`;
 
   const draftBody =
     verdict === 'reject_unsafe'
       ? [
-          `Hi ${input.sponsor_name} team,`,
+          `Hi ${cleanSponsor} team,`,
           '',
           'Thank you for reaching out. We maintain strict clinical/editorial standards and ASCI/FTC compliance across all channels.',
           'We cannot accept the current terms due to the following blockers:',
@@ -127,7 +150,7 @@ export function analyzeBrandDealProposal(
           '[Draft prepared by NamBox — awaiting owner approval before sending]',
         ].join('\n')
       : [
-          `Hi ${input.sponsor_name} team,`,
+          `Hi ${cleanSponsor} team,`,
           '',
           `Thank you for the ${input.deliverable.replace(/_/g, ' ')} proposal.`,
           `Our standard rate for this deliverable (including full ASCI/FTC paid-partnership disclosure and a 60-day organic usage window without AI training rights) is ${formatInrFromPaise(recommendedCounterPaise)}.`,
@@ -141,7 +164,7 @@ export function analyzeBrandDealProposal(
         ].join('\n');
 
   return BrandDealAnalysisSchema.parse({
-    sponsor_name: input.sponsor_name,
+    sponsor_name: cleanSponsor,
     deliverable: input.deliverable,
     offered_fee_paise: input.offered_fee_paise,
     rate_card_floor_paise: floorPaise,
@@ -173,11 +196,18 @@ export function generateOutboundAgencyPitchDraft(
   calBookingUrl: string,
 ): OutboundAgencyPitchDraft {
   const safeCal = assertSafeHttpsUrl(calBookingUrl).toString();
-  const cleanName = prospect.clinic_or_brand_name.trim();
-  const cleanContact = prospect.contact_name.trim();
-  const cleanCity = prospect.province_or_city.trim();
-  if (cleanName.length < 2 || cleanContact.length < 2 || cleanCity.length < 2) {
-    throw new CreatorEngagementError(422, 'invalid_prospect', 'Prospect name, contact, and city are required');
+  const cleanName = sanitizeSingleLine(prospect.clinic_or_brand_name);
+  const cleanContact = sanitizeSingleLine(prospect.contact_name);
+  const cleanCity = sanitizeSingleLine(prospect.province_or_city);
+  if (
+    cleanName.length < 2
+    || cleanName.length > 140
+    || cleanContact.length < 2
+    || cleanContact.length > 140
+    || cleanCity.length < 2
+    || cleanCity.length > 100
+  ) {
+    throw new CreatorEngagementError(422, 'invalid_prospect', 'Prospect name, contact, and city must be 2–140 chars');
   }
 
   return {

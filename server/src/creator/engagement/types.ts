@@ -34,6 +34,26 @@ export class CreatorEngagementError extends Error {
   }
 }
 
+/**
+ * Strips CR/LF, ASCII control chars, and Unicode bidirectional override chars (prevents CRLF/header injection).
+ */
+export function sanitizeSingleLine(value: string): string {
+  return value
+    .replace(/[\r\n\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const FORBIDDEN_HOST_SUFFIXES = [
+  '.local',
+  '.internal',
+  '.localhost',
+  '.localdomain',
+  '.home.arpa',
+  '.lan',
+  '.corp',
+];
+
 export function assertSafeHttpsUrl(rawUrl: string, allowedHostSuffixes?: readonly string[]): URL {
   let parsed: URL;
   try {
@@ -51,22 +71,23 @@ export function assertSafeHttpsUrl(rawUrl: string, allowedHostSuffixes?: readonl
     throw new CreatorEngagementError(422, 'unsafe_url', `URL must use standard HTTPS port 443 (got ${parsed.port})`);
   }
   const host = parsed.hostname.toLowerCase();
+  if (host.endsWith('.')) {
+    throw new CreatorEngagementError(422, 'unsafe_url', `FQDN trailing-dot host "${host}" is forbidden`);
+  }
   const bareHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   if (isIP(bareHost) !== 0) {
     throw new CreatorEngagementError(422, 'unsafe_url', `IP literal host "${host}" is forbidden`);
   }
-  if (
-    bareHost === 'localhost'
-    || bareHost.endsWith('.local')
-    || bareHost.endsWith('.internal')
-    || bareHost.endsWith('.localhost')
-  ) {
+  if (!bareHost.includes('.')) {
+    throw new CreatorEngagementError(422, 'unsafe_url', `Single-label internal host "${host}" is forbidden`);
+  }
+  if (bareHost === 'localhost' || FORBIDDEN_HOST_SUFFIXES.some((s) => bareHost.endsWith(s))) {
     throw new CreatorEngagementError(422, 'unsafe_url', `Host "${host}" is forbidden`);
   }
   if (allowedHostSuffixes && allowedHostSuffixes.length > 0) {
     const normalized = allowedHostSuffixes
-      .map((s) => s.trim().toLowerCase())
-      .filter((s) => s.length > 0 && isIP(s) === 0);
+      .map((s) => s.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
+      .filter((s) => s.length > 0 && s.includes('.') && isIP(s) === 0);
     const ok = normalized.some((s) => bareHost === s || bareHost.endsWith(`.${s}`));
     if (!ok) {
       throw new CreatorEngagementError(422, 'unsafe_url', `Host "${host}" is not allowlisted`);
@@ -126,7 +147,7 @@ export const BrandDealProposalInputSchema = z.object({
   sponsor_name: z.string().trim().min(2).max(140),
   contact_email: z.string().email(),
   deliverable: z.enum(BRAND_DEAL_DELIVERABLES),
-  offered_fee_paise: z.number().int().min(0),
+  offered_fee_paise: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
   exclusivity_days: z.number().int().min(0).max(3650).default(0),
   contract_excerpt: z.string().trim().min(10).max(10000),
   allows_asci_ftc_disclosure: z.boolean(),

@@ -1,12 +1,15 @@
 // NamBox Creator Pack (Block 5) — NamBox Canonical CRM Store (V2-25) & Listmonk REST API Drip Client.
 // - Zero new Postgres tables: contacts map cleanly to canonical `records` (`record_kind: 'creator_crm_contact'`).
-// - Enforces India DPDP Act 2023 explicit consent (`dpdp_consent_recorded: true`) before adding any email to Listmonk.
-// - Fails closed in live mode if Listmonk base URL or credentials are missing; enforces HTTPS & no IP literals.
+// - Enforces India DPDP Act 2023 explicit consent (`dpdp_consent_recorded: true`) before adding any email to Listmonk,
+//   and resets consent when a contact's email address changes unless re-recorded.
+// - Fails closed in live mode if Listmonk baseUrl, allowedHosts, or credentials are missing.
 import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import {
   assertSafeHttpsUrl,
   CreatorEngagementError,
   CrmContactRecordSchema,
+  sanitizeSingleLine,
   type CrmContactRecord,
   type CrmStage,
   type EngagementPlatform,
@@ -31,30 +34,48 @@ export interface CreatorCrmStore {
 }
 
 const MAX_IN_MEMORY_CONTACTS = 1000;
+const EmailSchema = z.string().email().max(254);
+
+function normalizeEmail(email: string | null | undefined): string | null | undefined {
+  if (email === undefined) return undefined;
+  if (email === null) return null;
+  return email.trim().toLowerCase();
+}
 
 export function createInMemoryCreatorCrmStore(): CreatorCrmStore {
   const byKey = new Map<string, CrmContactRecord>();
 
   const makeKey = (platform: EngagementPlatform, handle: string) =>
-    `${platform}:${handle.trim().toLowerCase()}`;
+    `${platform}:${sanitizeSingleLine(handle).toLowerCase()}`;
 
   return {
     async upsertContact(input, now = new Date()) {
-      const key = makeKey(input.platform, input.handle);
+      const cleanName = sanitizeSingleLine(input.name);
+      const cleanHandle = sanitizeSingleLine(input.handle);
+      const key = makeKey(input.platform, cleanHandle);
       const existing = byKey.get(key);
       const ts = now.toISOString();
       const contactId =
         existing?.contact_id
         ?? `crm_${createHash('sha256').update(key).digest('hex').slice(0, 16)}`;
 
+      const normalizedEmail = normalizeEmail(input.email);
+      const nextEmail = normalizedEmail !== undefined ? normalizedEmail : (existing?.email ?? null);
+      const emailChanged = normalizedEmail !== undefined && normalizedEmail !== (existing?.email ?? null);
+
+      // DPDP Act 2023: never carry consent forward to a new or cleared email address
+      const nextConsent = emailChanged
+        ? (nextEmail === null ? false : input.dpdp_consent_recorded === true)
+        : (input.dpdp_consent_recorded ?? existing?.dpdp_consent_recorded ?? false);
+
       const record = CrmContactRecordSchema.parse({
         contact_id: contactId,
         record_kind: 'creator_crm_contact',
-        name: input.name,
-        handle: input.handle,
+        name: cleanName,
+        handle: cleanHandle,
         platform: input.platform,
-        email: input.email !== undefined ? input.email : (existing?.email ?? null),
-        dpdp_consent_recorded: input.dpdp_consent_recorded ?? existing?.dpdp_consent_recorded ?? false,
+        email: nextEmail,
+        dpdp_consent_recorded: nextConsent,
         stage: input.stage ?? existing?.stage ?? 'lead',
         lead_magnet_keyword:
           input.lead_magnet_keyword !== undefined
@@ -120,7 +141,11 @@ export interface ListmonkSubscribeReceipt {
 export function createListmonkClient(opts: ListmonkClientOptions = {}) {
   const dryRun = opts.dryRun ?? true;
   const fetchFn = opts.fetchFn ?? globalThis.fetch;
-  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const rawTimeout = opts.timeoutMs ?? 30_000;
+  const timeoutMs =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout)
+      ? Math.max(1_000, Math.min(Math.trunc(rawTimeout), 120_000))
+      : 30_000;
 
   return {
     async subscribeWithConsent(req: ListmonkSubscribeRequest): Promise<ListmonkSubscribeReceipt> {
@@ -131,14 +156,19 @@ export function createListmonkClient(opts: ListmonkClientOptions = {}) {
           'Cannot add contact to Listmonk drip sequence without recorded DPDP Act 2023 opt-in consent',
         );
       }
+      if (/[\x00-\x1f\x7f]/.test(req.email)) {
+        throw new CreatorEngagementError(422, 'invalid_email', 'Email address contains forbidden control characters');
+      }
       const cleanEmail = req.email.trim().toLowerCase();
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      if (cleanEmail.length > 254 || !EmailSchema.safeParse(cleanEmail).success) {
         throw new CreatorEngagementError(422, 'invalid_email', 'Invalid subscriber email address');
       }
       const listIds = [...new Set(req.list_ids.filter((id) => Number.isInteger(id) && id > 0))];
       if (listIds.length === 0) {
         throw new CreatorEngagementError(422, 'invalid_list_ids', 'At least one positive Listmonk list ID is required');
       }
+
+      const cleanName = sanitizeSingleLine(req.name).slice(0, 120);
 
       if (dryRun) {
         const hashNum = Number.parseInt(
@@ -153,11 +183,26 @@ export function createListmonkClient(opts: ListmonkClientOptions = {}) {
         };
       }
 
-      if (!opts.baseUrl?.trim() || !opts.apiUser?.trim() || !opts.apiToken?.trim()) {
+      const apiUser = opts.apiUser?.trim() ?? '';
+      const apiToken = opts.apiToken?.trim() ?? '';
+      if (
+        !opts.baseUrl?.trim()
+        || !apiUser
+        || !apiToken
+        || !opts.allowedHosts
+        || opts.allowedHosts.length === 0
+      ) {
         throw new CreatorEngagementError(
           412,
           'listmonk_not_configured',
-          'Live Listmonk client requires `baseUrl`, `apiUser`, and `apiToken`',
+          'Live Listmonk client requires `baseUrl`, non-empty `allowedHosts`, `apiUser`, and `apiToken`',
+        );
+      }
+      if (/[:\r\n\x00-\x1f\x7f]/.test(apiUser) || /[\r\n\x00-\x1f\x7f]/.test(apiToken)) {
+        throw new CreatorEngagementError(
+          422,
+          'invalid_credentials',
+          'Listmonk API credentials contain forbidden characters',
         );
       }
 
@@ -166,7 +211,7 @@ export function createListmonkClient(opts: ListmonkClientOptions = {}) {
         throw new CreatorEngagementError(422, 'unsafe_url', 'Listmonk baseUrl must not contain query or fragment');
       }
       const endpoint = new URL('/api/subscribers', baseParsed.origin);
-      const basicAuth = Buffer.from(`${opts.apiUser.trim()}:${opts.apiToken.trim()}`, 'utf8').toString('base64');
+      const basicAuth = Buffer.from(`${apiUser}:${apiToken}`, 'utf8').toString('base64');
 
       const res = await fetchFn(endpoint.toString(), {
         method: 'POST',
@@ -178,7 +223,7 @@ export function createListmonkClient(opts: ListmonkClientOptions = {}) {
         },
         body: JSON.stringify({
           email: cleanEmail,
-          name: req.name.trim().slice(0, 120),
+          name: cleanName,
           status: 'enabled',
           lists: listIds,
           preconfirm_subscriptions: false,

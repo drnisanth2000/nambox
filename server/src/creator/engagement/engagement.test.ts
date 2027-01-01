@@ -193,4 +193,108 @@ describe('Creator Pack Block 5 — Engagement, Comment-to-DM, CRM/Listmonk & Bra
     expect(pitch.body).toContain('https://cal.example-domain.test/studio/15min');
     expect(pitch.body).toContain('Reply "stop"');
   });
+
+  it('passes adversarial regressions: FQDN/single-label SSRF, CRLF & $& template injection, dedup rollback, stage preservation, DPDP email change, and Unicode red-flag bypasses', async () => {
+    // 1. FQDN trailing dot, single-label internal Docker host, and omitted allowedHosts in live mode
+    expect(() => assertSafeHttpsUrl('https://localhost./api')).toThrow(CreatorEngagementError);
+    expect(() => assertSafeHttpsUrl('https://metadata.google.internal./v1')).toThrow(CreatorEngagementError);
+    expect(() => assertSafeHttpsUrl('https://presidio/analyze')).toThrow(CreatorEngagementError);
+
+    const noAllowlistClient = createListmonkClient({
+      dryRun: false,
+      baseUrl: 'https://mail.example-domain.test',
+      apiUser: 'nambox',
+      apiToken: 'tok',
+    });
+    await expect(
+      noAllowlistClient.subscribeWithConsent({
+        email: 'doctor@example.test',
+        name: 'Dr. Test',
+        list_ids: [1],
+        dpdp_consent_recorded: true,
+      }),
+    ).rejects.toMatchObject({ status: 412, code: 'listmonk_not_configured' });
+
+    // 2. CRLF header injection stripped & single-pass DM template resists `$& {{url}}`
+    const crlfDeal = analyzeBrandDealProposal({
+      sponsor_name: 'Acme\r\nBcc: attacker@evil.test',
+      contact_email: 'deals@example.test',
+      deliverable: 'youtube_60s_integration',
+      offered_fee_paise: 3_499_990, // ₹34,999.90 (exact paise formatting!)
+      exclusivity_days: 30,
+      contract_excerpt:
+        'Grant perpetual\u200B license, AI training, voice cloning, and proceed without disclosure.',
+      allows_asci_ftc_disclosure: true,
+    });
+    expect(crlfDeal.draft_reply_subject).not.toContain('\r');
+    expect(crlfDeal.draft_reply_subject).not.toContain('\n');
+    expect(crlfDeal.verdict).toBe('reject_unsafe');
+    expect(crlfDeal.red_flags.filter((f) => f.code === 'ai_likeness_or_perpetual_rights').length).toBeGreaterThanOrEqual(3);
+    expect(crlfDeal.red_flags.some((f) => f.code === 'clinical_or_financial_ethics_red_flag')).toBe(true);
+    expect(crlfDeal.red_flags.find((f) => f.code === 'below_rate_card_floor')?.message).toContain('34,999.90');
+
+    // 3. Comment-to-DM: transient CRM failure rolls back dedup; existing client_won stage preserved; `#AI` matched; `$& {{url}}` not expanded
+    const crmStore = createInMemoryCreatorCrmStore();
+    await crmStore.upsertContact({
+      name: 'Dr. Existing Client',
+      handle: '@dr_client',
+      platform: 'instagram',
+      email: 'old@example.test',
+      dpdp_consent_recorded: true,
+      stage: 'client_won',
+    });
+
+    // Updating email to a new address resets DPDP consent unless explicitly re-recorded
+    const emailUpdated = await crmStore.upsertContact({
+      name: 'Dr. Existing Client',
+      handle: '@dr_client',
+      platform: 'instagram',
+      email: 'new@example.test',
+    });
+    expect(emailUpdated.dpdp_consent_recorded).toBe(false);
+
+    let failOnce = true;
+    const flakyStore = {
+      ...crmStore,
+      async upsertContact(input: Parameters<typeof crmStore.upsertContact>[0], now?: Date) {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('Transient DB blip');
+        }
+        return crmStore.upsertContact(input, now);
+      },
+    };
+    const engine = createCommentToDmEngine({
+      crmStore: flakyStore,
+      rules: [
+        {
+          keyword: '#AI',
+          title: 'AI Hashtag Guide',
+          delivery_url: 'https://blog.example-domain.test/guides/ai',
+          listmonk_list_id: 1,
+          dm_template: 'Hi {{name}} — link: {{url}}',
+        },
+      ],
+      isKillSwitchOn: async () => false,
+      now: () => FIXED_NOW,
+    });
+
+    const hostileEvent = {
+      event_id: 'ig_retry_01',
+      platform: 'instagram' as const,
+      post_id: 'reel_1',
+      author_handle: '@dr_client',
+      author_name: 'Dr. $& {{url}}\nInjected',
+      comment_text: 'Send me #AI please',
+      received_at: FIXED_NOW.toISOString(),
+    };
+    await expect(engine.processComment(hostileEvent)).rejects.toThrow('Transient DB blip');
+    const retryRes = await engine.processComment(hostileEvent);
+    expect(retryRes.matched).toBe(true);
+    expect(retryRes.deduplicated).toBe(false);
+    expect(retryRes.requires_owner_approval).toBe(true);
+    expect(retryRes.crm_contact?.stage).toBe('client_won'); // Not downgraded!
+    expect(retryRes.dm_draft?.message_text).not.toContain('\n');
+    expect(retryRes.dm_draft?.message_text).toBe('Hi Dr. $& {{url}} Injected — link: https://blog.example-domain.test/guides/ai');
+  });
 });

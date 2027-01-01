@@ -39,7 +39,12 @@ jobs:
           npm --prefix web ci
       - name: Verify FFmpeg availability on cloud runner
         run: ffmpeg -version | head -n 1
-      - name: Run Block 2 Cloud Production Worker test / dry-run
+      - name: Run Block 2 Cloud Production Worker dry-run
         if: ${{ inputs.dry_run == true }}
         working-directory: server
         run: npx vitest run src/creator/worker/worker.test.ts
+      - name: Fail closed on live mode until Block 3 storage/CLI secrets are wired
+        if: ${{ inputs.dry_run == false }}
+        run: |
+          echo "ERROR: Live cloud production (dry_run=false) requires Block 3 Google Drive & secret wiring." >&2
+          exit 1

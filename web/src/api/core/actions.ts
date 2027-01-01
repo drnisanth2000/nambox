@@ -293,8 +293,14 @@ const SHAPES: Record<FirstReleaseActionType | McpActionType, Shape> = {
       episode_id: uuid,
       episode_code: (v) => typeof v === 'string' && /^EP\d{3,}$/.test(v),
       title: headerText,
-      folder_path: text,
-      archive_path: text,
+      folder_path: (v) =>
+        typeof v === 'string'
+        && /^02_active_episodes\/[A-Za-z0-9_/-]+$/.test(v)
+        && !v.includes('..'),
+      archive_path: (v) =>
+        typeof v === 'string'
+        && /^99_archive\/[A-Za-z0-9_/-]+$/.test(v)
+        && !v.includes('..'),
       youtube_mp4_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
       social_posts_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),
       astro_mdx_sha256: (v) => typeof v === 'string' && SHA256_HEX.test(v),

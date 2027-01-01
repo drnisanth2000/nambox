@@ -1,16 +1,14 @@
 // NamBox Creator Pack (Block 2) — Cloud Production Worker Orchestrator.
-// Executes ONLY after Approval Gate #1 (`creator.approve_production`) passes cryptographic
-// verification, credit cap reservation, ASCI/FTC + ASCI SGI checks, and Kill Switch OFF.
-// Orchestrates:
-//   1. HeyGen Avatar 6 Pro + PVC clips (strictly `uses_avatar === true` scenes)
-//   2. Google AI Ultra: Nano Banana (3 A/B thumbnails + editorial cutouts) & Flow/Veo (B-roll)
-//   3. HyperFrames (`hyperframes check` -> HTML/CSS/GSAP scenes + 7-slide 1080x1350 carousel)
-//   4. FFmpeg 3-layer audio/video stitcher (-14 LUFS voice / -24 dB SFX / -30 dB ducked music)
-//   5. Astro `blog_post.mdx` + `captions.srt` + `social_posts.json`
-//   6. Emits Approval Gate #2 (`creator.publish_episode`) bound to exact export SHA-256 hashes!
+// Hardened with:
+//   - Containment-verified workspace path resolution (prevents CWE-22 path traversal)
+//   - Kill-Switch re-check immediately before every external paid API call & proposal write
+//   - Partial credit release on failure (retains already-spent HeyGen credits in monthly ledger)
+//   - Gate #1 settlement callback (`on_production_settled`) to prevent duplicate paid runs
+//   - Non-stuck Gate #2 idempotency key (hashes all exports + per-run nonce)
+//   - Zero synthetic ASCII overwrite of live audio stems
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import type { ActionParamsByType, ActionProposal, NamBoxApi } from '../../../../web/src/api/contract.js';
 import { actionHash } from '../../../../web/src/api/hash.js';
 import { uuidv7 } from '../../db/canonical.js';
@@ -18,6 +16,7 @@ import type { AvatarConfig, BrandGuide, StoryboardDocument } from '../types.js';
 import { DryRunFfmpegExecutor, type FfmpegExecutor, type FfmpegStitchResult } from './ffmpeg.js';
 import {
   type CreditLedger,
+  ProductionGateError,
   type ProductionGateTicket,
   verifyAndReserveProductionGate,
 } from './gate.js';
@@ -101,6 +100,9 @@ export interface RunCloudProductionInput {
   credit_ledger: CreditLedger;
   is_kill_switch_on: () => Promise<boolean>;
   publish_proposal_creator: PublishProposalCreator;
+  on_production_settled?: (proposalId: string, receipt: Record<string, unknown>) => Promise<void>;
+  sfx_audio_path?: string;
+  music_bed_path?: string;
   heygen_client?: HeyGenClient;
   google_media_client?: GoogleMediaClient;
   hyperframes_renderer?: HyperframesRenderer;
@@ -125,13 +127,19 @@ export interface CloudProductionResult {
   publish_proposal: ActionProposal;
 }
 
+async function assertKillSwitchOff(isKillSwitchOn: () => Promise<boolean>): Promise<void> {
+  if (await isKillSwitchOn()) {
+    throw new ProductionGateError(423, 'kill_switch_on', 'Kill Switch turned ON — halting cloud production');
+  }
+}
+
 export async function runCloudProductionJob(
   input: RunCloudProductionInput,
 ): Promise<CloudProductionResult> {
   const now = input.now ?? new Date();
   const { storyboard, brand_guide: brand, avatar_config: avatar } = input;
 
-  // 1. Fail-closed Gate #1 verification & HeyGen credit reservation
+  // 1. Fail-closed Gate #1 verification & atomic HeyGen credit reservation
   const gateTicket = await verifyAndReserveProductionGate({
     proposal: input.proposal,
     storyboard,
@@ -141,7 +149,18 @@ export async function runCloudProductionJob(
     now,
   });
 
-  const episodeDir = join(input.workspace_root, storyboard.folder_path);
+  // Strict containment check prevents CWE-22 path traversal outside workspace_root.
+  const absRoot = resolve(input.workspace_root);
+  const episodeDir = resolve(absRoot, storyboard.folder_path);
+  if (!episodeDir.startsWith(`${absRoot}${sep}`)) {
+    await input.credit_ledger.releaseReservation(
+      gateTicket.year_month,
+      storyboard.episode_code,
+      gateTicket.reserved_credits,
+    );
+    throw new ProductionGateError(422, 'invalid_folder_path', 'Episode folder escapes workspace_root');
+  }
+
   const imagesDir = join(episodeDir, '02_raw_assets', 'images');
   const videosDir = join(episodeDir, '02_raw_assets', 'videos');
   const audioDir = join(episodeDir, '02_raw_assets', 'audio');
@@ -157,10 +176,13 @@ export async function runCloudProductionJob(
   const hyperframes = input.hyperframes_renderer ?? new DryRunHyperframesRenderer();
   const ffmpeg = input.ffmpeg_executor ?? new DryRunFfmpegExecutor();
 
+  let spentCredits = 0;
+
   try {
     // 2. Render HeyGen Avatar 6 clips strictly for `uses_avatar === true` scenes (~35–40%)
     const heygenRenders: HeyGenRenderResult[] = [];
     for (const scene of storyboard.scenes.filter((s) => s.uses_avatar)) {
+      await assertKillSwitchOff(input.is_kill_switch_on);
       const rendered = await heygen.renderAvatarScene({
         episode_code: storyboard.episode_code,
         scene,
@@ -168,12 +190,14 @@ export async function runCloudProductionJob(
         output_dir: videosDir,
         alpha_matte: scene.visual_type === 'avatar_hook',
       });
+      spentCredits = Number((spentCredits + rendered.credits_charged).toFixed(2));
       heygenRenders.push(rendered);
     }
 
     // 3. Google AI Ultra — Nano Banana (3 A/B Thumbnails + Cutouts) & Flow/Veo (B-roll)
     const thumbnails: GeneratedImageAsset[] = [];
     for (const variant of storyboard.packaging_variants) {
+      await assertKillSwitchOff(input.is_kill_switch_on);
       thumbnails.push(
         await googleMedia.generateThumbnailVariant({
           episode_code: storyboard.episode_code,
@@ -188,6 +212,7 @@ export async function runCloudProductionJob(
     const veoBroll: GeneratedBrollAsset[] = [];
     for (const scene of storyboard.scenes) {
       if (scene.visual_type === 'cutout_board' || scene.asset_source === 'google_nano_banana') {
+        await assertKillSwitchOff(input.is_kill_switch_on);
         cutouts.push(
           await googleMedia.generateEditorialCutout({
             episode_code: storyboard.episode_code,
@@ -198,6 +223,7 @@ export async function runCloudProductionJob(
         );
       }
       if (scene.asset_source === 'google_veo_flow' || scene.visual_type === 'broll_veo') {
+        await assertKillSwitchOff(input.is_kill_switch_on);
         veoBroll.push(
           await googleMedia.generateVeoBroll({
             episode_code: storyboard.episode_code,
@@ -235,12 +261,10 @@ export async function runCloudProductionJob(
       carouselSlidePaths.push(slidePath);
     }
 
-    // 5. FFmpeg 3-layer audio/video stitcher + captions.srt + social_posts.json + Astro blog_post.mdx
+    // 5. FFmpeg 3-layer audio/video stitcher (never overwrites real audio stems with ASCII placeholders)
     const voiceAudioPath = heygenRenders[0]?.audio_path ?? join(audioDir, 'voice_master.wav');
-    const sfxAudioPath = join(audioDir, 'sfx_track.wav');
-    const musicBedPath = join(audioDir, 'lyria_music_bed.wav');
-    await writeFile(sfxAudioPath, Buffer.from('SYNTHETIC_SFX_TRACK\n', 'utf8'));
-    await writeFile(musicBedPath, Buffer.from('SYNTHETIC_LYRIA_ROYALTY_FREE_BED\n', 'utf8'));
+    const sfxAudioPath = input.sfx_audio_path ?? join(audioDir, 'sfx_track.wav');
+    const musicBedPath = input.music_bed_path ?? join(audioDir, 'lyria_music_bed.wav');
 
     const sceneMp4Paths = storyboard.scenes.map((scene) => {
       if (scene.uses_avatar) {
@@ -267,6 +291,8 @@ export async function runCloudProductionJob(
     const socialPostsSha = await sha256File(stitch.social_posts_path);
     const astroMdxSha = await sha256File(stitch.astro_blog_mdx_path);
 
+    await assertKillSwitchOff(input.is_kill_switch_on);
+    const runNonce = uuidv7(now.getTime()).slice(-12);
     const publishProposal = await input.publish_proposal_creator.createPublishProposal({
       params: {
         episode_id: storyboard.episode_id,
@@ -290,9 +316,20 @@ export async function runCloudProductionJob(
         `Approval Gate #2 for ${storyboard.episode_code} ("${storyboard.title}"): `
         + `16:9 Master + ${stitch.shorts_9x16_paths.length} Shorts + ${carouselSlidePaths.length} Carousel slides + `
         + `${thumbnails.length} A/B Thumbnails + Astro MDX ready to publish across ${storyboard.target_platforms.length} platforms.`,
-      idempotency_key: `creator-pub-${storyboard.episode_code}-${youtubeMp4Sha.slice(0, 16)}`,
+      idempotency_key: `creator-pub-${storyboard.episode_code}-${youtubeMp4Sha.slice(0, 8)}-${socialPostsSha.slice(0, 8)}-${runNonce}`,
       now,
     });
+
+    if (input.on_production_settled) {
+      await input.on_production_settled(input.proposal.id, {
+        provider: 'creator_worker',
+        episode_code: storyboard.episode_code,
+        credits_spent: spentCredits,
+        publish_proposal_id: publishProposal.id,
+        youtube_mp4_sha256: youtubeMp4Sha,
+        at: now.toISOString(),
+      });
+    }
 
     return {
       gate_ticket: gateTicket,
@@ -311,11 +348,12 @@ export async function runCloudProductionJob(
       publish_proposal: publishProposal,
     };
   } catch (err) {
-    // Deterministic cleanup: release HeyGen credit reservation if production fails before completion
+    // Release ONLY unspent credits so already-burned HeyGen renders remain accounted for in the monthly cap.
+    const unspent = Math.max(0, Number((gateTicket.reserved_credits - spentCredits).toFixed(2)));
     await input.credit_ledger.releaseReservation(
       gateTicket.year_month,
       storyboard.episode_code,
-      gateTicket.reserved_credits,
+      unspent,
     );
     throw err;
   }

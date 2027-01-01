@@ -157,6 +157,27 @@ export function buildSocialPostsPayload(doc: StoryboardDocument): Record<string,
   };
 }
 
+function safeHttpLink(label: string, rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return `[${label}](${parsed.toString()})`;
+    }
+  } catch {
+    // Fall through to plain text
+  }
+  return `${label}: \`${rawUrl.replace(/`/g, '')}\``;
+}
+
+function serializeSafeJsonLd(obj: unknown): string {
+  return JSON.stringify(obj, null, 2)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 /**
  * Builds an Astro (`astro.build`) Content Collection `.mdx` blog post with
  * `MedicalWebPage` / `FAQPage` JSON-LD E-E-A-T/AEO/GEO schema, verified citations,
@@ -182,12 +203,12 @@ export function buildAstroBlogMdx(doc: StoryboardDocument, brand: BrandGuide): s
     .join('\n');
 
   const citationsMd = doc.sources
-    .map((s) => `- **${s.title}** — ${s.authors} (*${s.publication}*, ${s.year}, ${s.locator}). [Source](${s.url_or_doi})`)
+    .map((s) => `- **${s.title}** — ${s.authors} (*${s.publication}*, ${s.year}, ${s.locator}). ${safeHttpLink('Source', s.url_or_doi)}`)
     .join('\n');
 
   const affiliatesMd = doc.affiliate_placements.length > 0
     ? `\n## Tools & Resources Mentioned\n\n*${brand.disclaimers.affiliate_asci_ftc}*\n\n`
-      + doc.affiliate_placements.map((a) => `- [${a.product_name}](${a.affiliate_url})`).join('\n')
+      + doc.affiliate_placements.map((a) => `- ${safeHttpLink(a.product_name, a.affiliate_url)}`).join('\n')
       + '\n'
     : '';
 
@@ -201,7 +222,7 @@ containsSyntheticMedia: ${doc.synthetic_media.contains_synthetic_media}
 ---
 
 <script type="application/ld+json">
-${JSON.stringify(jsonLd, null, 2)}
+${serializeSafeJsonLd(jsonLd)}
 </script>
 
 > **Disclaimer:** ${doc.disclaimer}

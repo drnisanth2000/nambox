@@ -1,11 +1,12 @@
-// NamBox Creator Pack (Block 2) — Fail-closed Production Execution Gate & Credit Reservation Guard.
+// NamBox Creator Pack (Block 2) — Fail-closed Production Execution Gate & Atomic Credit Reservation Guard.
 // Enforces EVERY §11 invariant BEFORE spending a single HeyGen credit or calling an external media API:
 //   1. Kill Switch must be OFF (423)
 //   2. Proposal must be `creator.approve_production`, `state === 'approved'`, `outcome === null`
 //   3. Cryptographic `actionHash('creator.approve_production', proposal.params)` must match `proposal.action_hash`
-//   4. Exact `storyboard_sha256` must match the storyboard bytes on disk/memory
-//   5. Citations, ASCI/FTC brand-deal disclosure, and India ASCI SGI flags must all be verified
-//   6. Per-episode AND monthly HeyGen credit budgets must not be exceeded (Decision 138)
+//   4. Exact `storyboard_sha256` must match the storyboard bytes
+//   5. Strict relative `folder_path` & `archive_path` (no path traversal)
+//   6. Citations, ASCI/FTC brand-deal disclosure, and India ASCI SGI flags must all be verified
+//   7. Atomic per-episode & monthly HeyGen credit reservation (prevents TOCTOU & duplicate active runs)
 import { createHash } from 'node:crypto';
 import type { ActionProposal } from '../../../../web/src/api/contract.js';
 import { actionHash } from '../../../../web/src/api/hash.js';
@@ -24,33 +25,121 @@ export class ProductionGateError extends Error {
 
 export interface CreditLedger {
   getMonthlyCreditsUsed(yearMonth: string): Promise<number>;
-  reserveCredits(yearMonth: string, episodeCode: string, credits: number): Promise<void>;
-  releaseReservation(yearMonth: string, episodeCode: string, credits: number): Promise<void>;
+  /**
+   * Atomically checks monthly budget and reserves credits for `yearMonth:episodeCode`.
+   * Must throw ProductionGateError(409, 'duplicate_reservation', ...) if already reserved,
+   * or ProductionGateError(403, 'monthly_credit_budget_exceeded', ...) if used + credits > monthlyLimit.
+   */
+  tryReserveCredits(
+    yearMonth: string,
+    episodeCode: string,
+    credits: number,
+    monthlyLimit: number,
+  ): Promise<{ remaining_monthly_credits: number }>;
+  releaseReservation(yearMonth: string, episodeCode: string, creditsToRelease: number): Promise<void>;
 }
 
 export function createInMemoryCreditLedger(initialUsed = 0): CreditLedger {
   const byMonth = new Map<string, number>();
-  const reserved = new Set<string>();
+  const reserved = new Map<string, number>();
 
   return {
     async getMonthlyCreditsUsed(yearMonth) {
       return byMonth.get(yearMonth) ?? initialUsed;
     },
-    async reserveCredits(yearMonth, episodeCode, credits) {
+    async tryReserveCredits(yearMonth, episodeCode, credits, monthlyLimit) {
       const key = `${yearMonth}:${episodeCode}`;
-      if (reserved.has(key)) return;
+      if (reserved.has(key)) {
+        throw new ProductionGateError(
+          409,
+          'duplicate_reservation',
+          `Production credits are already reserved for ${episodeCode} in ${yearMonth}`,
+        );
+      }
       const current = byMonth.get(yearMonth) ?? initialUsed;
-      byMonth.set(yearMonth, Number((current + credits).toFixed(2)));
-      reserved.add(key);
+      if (current + credits > monthlyLimit) {
+        throw new ProductionGateError(
+          403,
+          'monthly_credit_budget_exceeded',
+          `Monthly HeyGen credit budget exceeded (${current} used + ${credits} requested > ${monthlyLimit} cap)`,
+        );
+      }
+      const nextUsed = Number((current + credits).toFixed(2));
+      byMonth.set(yearMonth, nextUsed);
+      reserved.set(key, credits);
+      return {
+        remaining_monthly_credits: Number((monthlyLimit - nextUsed).toFixed(2)),
+      };
     },
-    async releaseReservation(yearMonth, episodeCode, credits) {
+    async releaseReservation(yearMonth, episodeCode, creditsToRelease) {
       const key = `${yearMonth}:${episodeCode}`;
-      if (!reserved.has(key)) return;
+      const existing = reserved.get(key);
+      if (existing === undefined) return;
+      const safeRelease = Math.max(0, Math.min(existing, creditsToRelease));
       const current = byMonth.get(yearMonth) ?? initialUsed;
-      byMonth.set(yearMonth, Math.max(0, Number((current - credits).toFixed(2))));
+      byMonth.set(yearMonth, Math.max(0, Number((current - safeRelease).toFixed(2))));
       reserved.delete(key);
     },
   };
+}
+
+const SAFE_ACTIVE_FOLDER_RE = /^02_active_episodes\/[A-Za-z0-9_/-]+$/;
+const SAFE_ARCHIVE_FOLDER_RE = /^99_archive\/[A-Za-z0-9_/-]+$/;
+
+export function assertSafeEpisodeFolderPaths(folderPath: string, archivePath: string): void {
+  if (!SAFE_ACTIVE_FOLDER_RE.test(folderPath) || folderPath.includes('..')) {
+    throw new ProductionGateError(422, 'invalid_folder_path', `Unsafe episode folder_path: "${folderPath}"`);
+  }
+  if (!SAFE_ARCHIVE_FOLDER_RE.test(archivePath) || archivePath.includes('..')) {
+    throw new ProductionGateError(422, 'invalid_folder_path', `Unsafe episode archive_path: "${archivePath}"`);
+  }
+}
+
+/**
+ * Shared SSRF & credential-exfiltration guard for remote media downloads (HeyGen & Google AI Ultra).
+ */
+export function assertSafeMediaDownloadUrl(rawUrl: string, allowedHostSuffixes: readonly string[]): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new ProductionGateError(422, 'unsafe_download_url', 'Media download URL is malformed');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new ProductionGateError(422, 'unsafe_download_url', `Media download URL must use https: (got ${parsed.protocol})`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowed = allowedHostSuffixes.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+  if (!allowed) {
+    throw new ProductionGateError(422, 'unsafe_download_url', `Media download host "${host}" is not allowlisted`);
+  }
+  return parsed;
+}
+
+export async function downloadBoundedMediaBytes(
+  fetchFn: typeof fetch,
+  url: URL,
+  options: { headers?: Record<string, string>; maxBytes?: number; timeoutMs?: number } = {},
+): Promise<Buffer> {
+  const maxBytes = options.maxBytes ?? 256 * 1024 * 1024;
+  const res = await fetchFn(url.toString(), {
+    method: 'GET',
+    ...(options.headers ? { headers: options.headers } : {}),
+    redirect: 'error',
+    signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Media download failed with HTTP ${res.status}`);
+  }
+  const contentLen = Number(res.headers.get('content-length') ?? '0');
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new ProductionGateError(422, 'media_too_large', `Media file exceeds ${maxBytes} byte cap`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxBytes) {
+    throw new ProductionGateError(422, 'media_too_large', `Media file exceeds ${maxBytes} byte cap`);
+  }
+  return buf;
 }
 
 export interface VerifyProductionGateInput {
@@ -93,6 +182,8 @@ export async function verifyAndReserveProductionGate(
     throw new ProductionGateError(409, 'already_settled', `Production proposal already settled (${proposal.outcome})`);
   }
 
+  assertSafeEpisodeFolderPaths(storyboard.folder_path, storyboard.archive_path);
+
   const expectedActionHash = await actionHash('creator.approve_production', proposal.params);
   if (expectedActionHash !== proposal.action_hash) {
     throw new ProductionGateError(409, 'action_hash_mismatch', 'Proposal params do not match approved action_hash');
@@ -127,16 +218,12 @@ export async function verifyAndReserveProductionGate(
 
   const now = input.now ?? new Date();
   const yearMonth = now.toISOString().slice(0, 7);
-  const used = await creditLedger.getMonthlyCreditsUsed(yearMonth);
-  if (used + estimated > avatarConfig.monthly_credit_budget) {
-    throw new ProductionGateError(
-      403,
-      'monthly_credit_budget_exceeded',
-      `Monthly HeyGen credit budget exceeded (${used} used + ${estimated} requested > ${avatarConfig.monthly_credit_budget} cap)`,
-    );
-  }
-
-  await creditLedger.reserveCredits(yearMonth, storyboard.episode_code, estimated);
+  const reservation = await creditLedger.tryReserveCredits(
+    yearMonth,
+    storyboard.episode_code,
+    estimated,
+    avatarConfig.monthly_credit_budget,
+  );
 
   return {
     proposal_id: proposal.id,
@@ -144,6 +231,6 @@ export async function verifyAndReserveProductionGate(
     storyboard_sha256: actualStoryboardSha,
     year_month: yearMonth,
     reserved_credits: estimated,
-    remaining_monthly_credits: Number((avatarConfig.monthly_credit_budget - used - estimated).toFixed(2)),
+    remaining_monthly_credits: reservation.remaining_monthly_credits,
   };
 }

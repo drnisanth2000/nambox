@@ -1,9 +1,17 @@
 // NamBox Creator Pack (Block 2) — HeyGen Pro Avatar 6 + Professional Voice Clone Client.
 // Official REST API v2 via native Node 22 `fetch()` (zero new runtime npm dependencies).
-// Strictly invoked ONLY for `uses_avatar === true` scenes (~35–40% of episode runtime).
+// Enforces HTTPS allowlisted CDN downloads, `redirect: 'error'`, and bounded download size.
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { AvatarConfig, StoryboardScene } from '../types.js';
+import { assertSafeMediaDownloadUrl, downloadBoundedMediaBytes } from './gate.js';
+
+const HEYGEN_ALLOWED_DOWNLOAD_HOSTS = [
+  'heygen.com',
+  'heygen.ai',
+  'cloudfront.net',
+  'amazonaws.com',
+] as const;
 
 export interface HeyGenRenderRequest {
   episode_code: string;
@@ -123,6 +131,8 @@ export class HttpHeyGenClient implements HeyGenClient {
         'Content-Type': 'application/json',
         'X-Api-Key': this.apiKey,
       },
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
       body: JSON.stringify(payload),
     });
 
@@ -142,6 +152,8 @@ export class HttpHeyGenClient implements HeyGenClient {
         `${this.baseUrl}/v1/video_status.get?video_id=${encodeURIComponent(videoId)}`,
         {
           headers: { 'X-Api-Key': this.apiKey },
+          redirect: 'error',
+          signal: AbortSignal.timeout(30_000),
         },
       );
       if (!statusRes.ok) {
@@ -165,22 +177,17 @@ export class HttpHeyGenClient implements HeyGenClient {
       throw new Error(`HeyGen render timed out for video_id ${videoId}`);
     }
 
-    const dlRes = await this.fetchFn(videoUrl);
-    if (!dlRes.ok) {
-      throw new Error(`Failed to download HeyGen clip (HTTP ${dlRes.status})`);
-    }
-    const bytes = Buffer.from(await dlRes.arrayBuffer());
+    const safeUrl = assertSafeMediaDownloadUrl(videoUrl, HEYGEN_ALLOWED_DOWNLOAD_HOSTS);
+    const bytes = await downloadBoundedMediaBytes(this.fetchFn, safeUrl);
     const videoPath = join(req.output_dir, `heygen_scene_${pad}.mp4`);
-    const audioPath = join(req.output_dir, `heygen_scene_${pad}.wav`);
     await writeFile(videoPath, bytes);
-    // Audio track is extracted from the HeyGen MP4 by FFmpeg during stitching.
-    await writeFile(audioPath, Buffer.alloc(0));
 
     return {
       scene_number: req.scene.scene_number,
       provider_job_id: videoId,
       video_path: videoPath,
-      audio_path: audioPath,
+      // Live FFmpeg reads the audio stream directly from the HeyGen MP4 (no 0-byte placeholder WAV).
+      audio_path: videoPath,
       duration_seconds: duration,
       credits_charged: credits,
       alpha_matte: Boolean(req.alpha_matte),

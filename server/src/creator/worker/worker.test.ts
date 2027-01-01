@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { buildFixtures } from '../../../../web/src/api/standin/fixtures.js';
 import { StandInApi } from '../../../../web/src/api/standin/StandInApi.js';
 import {
+  buildDefaultAffiliateCatalog,
   buildDefaultAvatarConfig,
   buildDefaultBrandGuide,
   createApiBackedCreatorPackStore,
@@ -14,13 +15,18 @@ import {
   type CitationSource,
 } from '../index.js';
 import {
+  assertSafeMediaDownloadUrl,
+  buildAstroBlogMdx,
   buildFfmpeg3LayerFilterComplex,
   buildHyperframesSceneHtml,
   createApiPublishProposalCreator,
   createInMemoryCreditLedger,
+  DryRunHeyGenClient,
+  HttpGoogleMediaClient,
   ProductionGateError,
   runCloudProductionJob,
   runHyperframesCheck,
+  type HeyGenClient,
   type HyperframesRenderer,
 } from './index.js';
 
@@ -57,6 +63,8 @@ async function createApprovedEpisodeFixture() {
   const api = new StandInApi({ store: await buildFixtures(FIXED_NOW) });
   const service = new CreatorPackService({
     store: createApiBackedCreatorPackStore(api),
+    avatarConfig: buildDefaultAvatarConfig(),
+    affiliateCatalog: buildDefaultAffiliateCatalog(),
     now: () => FIXED_NOW,
   });
 
@@ -258,7 +266,7 @@ describe('Creator Pack Block 2 — Cloud Production Worker end-to-end', () => {
         }),
       ).rejects.toMatchObject({ code: 'kill_switch_on', status: 423 });
 
-      // 5. Downstream render failure releases reserved credits cleanly
+      // 5. Downstream render failure retains already-spent HeyGen credits (does NOT erase them from monthly budget)
       const ledger = createInMemoryCreditLedger(50);
       const failingRenderer: HyperframesRenderer = {
         async renderScene() {
@@ -280,9 +288,104 @@ describe('Creator Pack Block 2 — Cloud Production Worker end-to-end', () => {
         }),
       ).rejects.toThrow('Simulated cloud render timeout');
 
-      expect(await ledger.getMonthlyCreditsUsed('2027-01')).toBe(50);
+      // All 3 HeyGen avatar scenes completed before HyperFrames failed -> credits remain accounted for
+      expect(await ledger.getMonthlyCreditsUsed('2027-01')).toBeCloseTo(
+        50 + draft.storyboard.metrics.estimated_heygen_credits,
+        1,
+      );
+
+      // 6. Mid-run Kill Switch halts after Scene 1 without calling HeyGen for Scene 2
+      let ksOn = false;
+      let heygenCalls = 0;
+      const dryHg = new DryRunHeyGenClient();
+      const spyHeygen: HeyGenClient = {
+        async renderAvatarScene(req) {
+          heygenCalls += 1;
+          const res = await dryHg.renderAvatarScene(req);
+          ksOn = true; // Flip Kill Switch ON after Scene 1
+          return res;
+        },
+      };
+      await expect(
+        runCloudProductionJob({
+          workspace_root: tempDir,
+          proposal: approved,
+          storyboard: draft.storyboard,
+          brand_guide: brand,
+          avatar_config: avatar,
+          credit_ledger: createInMemoryCreditLedger(0),
+          is_kill_switch_on: async () => ksOn,
+          publish_proposal_creator: pubCreator,
+          heygen_client: spyHeygen,
+          now: FIXED_NOW,
+        }),
+      ).rejects.toMatchObject({ code: 'kill_switch_on', status: 423 });
+      expect(heygenCalls).toBe(1);
+
+      // 7. Path traversal rejected before any folder creation
+      const escapedDoc = { ...draft.storyboard, folder_path: '../../escaped' };
+      await expect(
+        runCloudProductionJob({
+          workspace_root: tempDir,
+          proposal: approved,
+          storyboard: escapedDoc,
+          brand_guide: brand,
+          avatar_config: avatar,
+          credit_ledger: createInMemoryCreditLedger(0),
+          is_kill_switch_on: async () => false,
+          publish_proposal_creator: pubCreator,
+        }),
+      ).rejects.toMatchObject({ code: 'invalid_folder_path', status: 422 });
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('blocks SSRF/unallowlisted media URLs, fails closed on incomplete Veo LRO, and escapes Astro MDX XSS', async () => {
+    expect(() => assertSafeMediaDownloadUrl('http://169.254.169.254/latest/meta-data', ['googleapis.com'])).toThrow(
+      /https:/,
+    );
+    expect(() => assertSafeMediaDownloadUrl('https://evil.example.test/video.mp4', ['googleapis.com'])).toThrow(
+      /not allowlisted/,
+    );
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ name: 'models/veo/operations/123', done: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    const client = new HttpGoogleMediaClient({
+      apiKey: 'synthetic-test-key',
+      pollIntervalMs: 1,
+      maxPollAttempts: 1,
+      fetchImpl: mockFetch,
+    });
+    const { draft } = await createApprovedEpisodeFixture();
+    await expect(
+      client.generateVeoBroll({
+        episode_code: 'EP001',
+        scene: draft.storyboard.scenes[6]!,
+        theme: 'vox_paper',
+        output_dir: tmpdir(),
+      }),
+    ).rejects.toThrow(/downloadable video URI/);
+
+    const xssDoc = {
+      ...draft.storyboard,
+      title: 'Test </script><script>alert(1)</script>',
+      sources: [
+        {
+          ...draft.storyboard.sources[0]!,
+          url_or_doi: 'javascript:alert(1)',
+        },
+      ],
+    };
+    const mdx = buildAstroBlogMdx(xssDoc, buildDefaultBrandGuide());
+    const scriptStart = mdx.indexOf('<script type="application/ld+json">');
+    const scriptEnd = mdx.indexOf('</script>', scriptStart);
+    const jsonLdBlock = mdx.slice(scriptStart, scriptEnd);
+    expect(jsonLdBlock).not.toContain('</script>');
+    expect(jsonLdBlock).toContain('\\u003c/script\\u003e');
+    expect(mdx).not.toContain('[Source](javascript:');
   });
 });

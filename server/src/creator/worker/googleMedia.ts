@@ -1,10 +1,17 @@
 // NamBox Creator Pack (Block 2) — Google AI Ultra Media Client:
 //   - Nano Banana / Whisk (Gemini Image API) -> 3 A/B Thumbnail base artworks + editorial cutouts
-//   - Google Flow / Veo (Video API) -> 20–25% cinematic B-roll clips
-// Official REST API via native `fetch()` (zero new runtime npm dependencies).
+//   - Google Flow / Veo (Video API) -> 20–25% cinematic B-roll clips (with real LRO polling)
+// Enforces SSRF host allowlist, `redirect: 'error'`, no API-key leakage to third-party hosts,
+// and bounded download sizes.
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PackagingVariant, StoryboardScene, VisualTheme } from '../types.js';
+import { assertSafeMediaDownloadUrl, downloadBoundedMediaBytes } from './gate.js';
+
+const GOOGLE_MEDIA_ALLOWED_HOSTS = [
+  'generativelanguage.googleapis.com',
+  'storage.googleapis.com',
+] as const;
 
 export interface GeneratedImageAsset {
   kind: 'thumbnail' | 'cutout';
@@ -47,9 +54,6 @@ export interface GoogleMediaClient {
   }): Promise<GeneratedBrollAsset>;
 }
 
-/**
- * Deterministic dry-run client for synthetic CI & offline validation.
- */
 export class DryRunGoogleMediaClient implements GoogleMediaClient {
   async generateThumbnailVariant(input: {
     episode_code: string;
@@ -118,6 +122,8 @@ export interface HttpGoogleMediaClientOptions {
   imageModel?: string;
   videoModel?: string;
   baseUrl?: string;
+  pollIntervalMs?: number;
+  maxPollAttempts?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -129,6 +135,8 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
   private readonly imageModel: string;
   private readonly videoModel: string;
   private readonly baseUrl: string;
+  private readonly pollIntervalMs: number;
+  private readonly maxPollAttempts: number;
   private readonly fetchFn: typeof fetch;
 
   constructor(opts: HttpGoogleMediaClientOptions) {
@@ -139,6 +147,8 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
     this.imageModel = opts.imageModel ?? 'gemini-2.5-flash-image';
     this.videoModel = opts.videoModel ?? 'veo-3.0-generate-preview';
     this.baseUrl = (opts.baseUrl ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+    this.pollIntervalMs = opts.pollIntervalMs ?? 5000;
+    this.maxPollAttempts = opts.maxPollAttempts ?? 60;
     this.fetchFn = opts.fetchImpl ?? fetch;
   }
 
@@ -151,6 +161,8 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
           'Content-Type': 'application/json',
           'x-goog-api-key': this.apiKey,
         },
+        redirect: 'error',
+        signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: { responseModalities: ['IMAGE'] },
@@ -228,6 +240,8 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
           'Content-Type': 'application/json',
           'x-goog-api-key': this.apiKey,
         },
+        redirect: 'error',
+        signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
           instances: [{ prompt }],
           parameters: { aspectRatio: '16:9', durationSeconds: duration },
@@ -237,15 +251,55 @@ export class HttpGoogleMediaClient implements GoogleMediaClient {
     if (!res.ok) {
       throw new Error(`Google Veo/Flow B-roll request failed with HTTP ${res.status}`);
     }
-    const opJson = (await res.json()) as { response?: { generatedVideos?: Array<{ video?: { uri?: string } }> } };
-    const uri = opJson.response?.generatedVideos?.[0]?.video?.uri;
-    if (uri) {
-      const dl = await this.fetchFn(uri, { headers: { 'x-goog-api-key': this.apiKey } });
-      if (!dl.ok) throw new Error(`Failed to download Veo clip (HTTP ${dl.status})`);
-      await writeFile(filePath, Buffer.from(await dl.arrayBuffer()));
-    } else {
-      await writeFile(filePath, Buffer.from(JSON.stringify(opJson, null, 2), 'utf8'));
+
+    type VeoOpResponse = {
+      name?: string;
+      done?: boolean;
+      error?: { message?: string };
+      response?: { generatedVideos?: Array<{ video?: { uri?: string } }> };
+    };
+    let opJson = (await res.json()) as VeoOpResponse;
+
+    // Poll LRO until done if no video URI is immediately returned.
+    if (!opJson.response?.generatedVideos?.[0]?.video?.uri && opJson.name) {
+      if (!/^[A-Za-z0-9_./-]+$/.test(opJson.name) || opJson.name.includes('..')) {
+        throw new Error('Google Veo returned an invalid LRO operation name');
+      }
+      for (let attempt = 0; attempt < this.maxPollAttempts; attempt += 1) {
+        if (opJson.done) break;
+        await new Promise((resolve) => setTimeout(resolve, this.pollIntervalMs));
+        const pollRes = await this.fetchFn(`${this.baseUrl}/${opJson.name}`, {
+          method: 'GET',
+          headers: { 'x-goog-api-key': this.apiKey },
+          redirect: 'error',
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (!pollRes.ok) {
+          throw new Error(`Google Veo LRO poll failed with HTTP ${pollRes.status}`);
+        }
+        opJson = (await pollRes.json()) as VeoOpResponse;
+        if (opJson.error?.message) {
+          throw new Error(`Google Veo render failed: ${opJson.error.message}`);
+        }
+      }
     }
+
+    const uri = opJson.response?.generatedVideos?.[0]?.video?.uri;
+    if (!uri) {
+      throw new Error('Google Veo LRO did not produce a downloadable video URI');
+    }
+
+    const safeUrl = assertSafeMediaDownloadUrl(uri, GOOGLE_MEDIA_ALLOWED_HOSTS);
+    // Only send x-goog-api-key to generativelanguage.googleapis.com, never to external/GCS hosts.
+    const downloadHeaders = safeUrl.hostname.toLowerCase() === 'generativelanguage.googleapis.com'
+      ? { 'x-goog-api-key': this.apiKey }
+      : undefined;
+    const bytes = await downloadBoundedMediaBytes(
+      this.fetchFn,
+      safeUrl,
+      downloadHeaders ? { headers: downloadHeaders } : {},
+    );
+    await writeFile(filePath, bytes);
 
     return {
       scene_number: input.scene.scene_number,

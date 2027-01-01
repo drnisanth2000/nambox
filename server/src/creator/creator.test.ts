@@ -9,8 +9,10 @@ import { StandInApi } from '../../../web/src/api/standin/StandInApi.js';
 import { checkActionParams } from '../../../web/src/api/core/actions.js';
 import { createApp } from '../app.js';
 import {
+  buildDefaultAffiliateCatalog,
   buildDefaultAvatarConfig,
   buildDefaultBrandGuide,
+  buildEpisodeDocxBuffer,
   buildEpisodeFolderPlan,
   createApiBackedCreatorPackStore,
   createInMemoryCreatorPackStore,
@@ -151,6 +153,8 @@ describe('Creator Pack Block 1 — end-to-end sample episode', () => {
     const api = new StandInApi({ store: await buildFixtures(fixedNow) });
     const service = new CreatorPackService({
       store: createApiBackedCreatorPackStore(api),
+      avatarConfig: buildDefaultAvatarConfig(),
+      affiliateCatalog: buildDefaultAffiliateCatalog(),
       now: () => new Date('2027-01-01T12:00:00Z'),
     });
     const app = createApp({
@@ -162,11 +166,13 @@ describe('Creator Pack Block 1 — end-to-end sample episode', () => {
     expect(brandRes.status).toBe(200);
     const brandJson = await brandRes.json() as {
       brand_guide: { language: string; visual_theme: string };
+      avatar_configured: boolean;
       avatar_config: { provider: string };
       affiliate_catalog: { products: unknown[] };
     };
     expect(brandJson.brand_guide.language).toBe('en');
     expect(brandJson.brand_guide.visual_theme).toBe('vox_paper');
+    expect(brandJson.avatar_configured).toBe(true);
     expect(brandJson.avatar_config.provider).toBe('heygen_pro');
     expect(brandJson.affiliate_catalog.products.length).toBeGreaterThan(0);
 
@@ -175,6 +181,7 @@ describe('Creator Pack Block 1 — end-to-end sample episode', () => {
       headers: {
         'content-type': 'application/json',
         'Sec-Fetch-Site': 'same-origin',
+        'Idempotency-Key': 'ep001-draft-retry-test',
       },
       body: JSON.stringify(buildSampleIdea()),
     });
@@ -383,5 +390,78 @@ describe('Creator Pack Block 1 — end-to-end sample episode', () => {
     expect(killed.approval_eligible).toBe(false);
     expect(killed.proposal).toBeNull();
     expect(killed.blocking_reasons.some((r) => r.includes('Kill Switch'))).toBe(true);
+  });
+
+  it('enforces fail-closed production defaults, Idempotency-Key deduplication, scene.citation_ids validation, XML control stripping, and path traversal blocks', async () => {
+    // 1. Fail-closed defaults (zero synthetic example-domain.test links or placeholder IDs)
+    const bareService = new CreatorPackService({
+      store: createInMemoryCreatorPackStore(),
+      requireConfiguredAvatar: true,
+    });
+    const identity = bareService.getBrandIdentity();
+    expect(identity.avatar_configured).toBe(false);
+    expect(identity.avatar_config).toBeNull();
+    expect(identity.affiliate_catalog.products).toEqual([]);
+
+    const bareDraft = await bareService.createEpisodeDraft(buildSampleIdea());
+    expect(bareDraft.storyboard.affiliate_placements).toEqual([]);
+    expect(bareDraft.approval_eligible).toBe(false);
+    expect(bareDraft.blocking_reasons.some((r) => r.includes('not configured'))).toBe(true);
+
+    // 2. Idempotency-Key retry returns identical draft & proposal without duplicating
+    const idemService = new CreatorPackService({
+      store: createInMemoryCreatorPackStore(),
+      avatarConfig: buildDefaultAvatarConfig(),
+      now: () => new Date('2027-01-01T12:00:00Z'),
+    });
+    const first = await idemService.createEpisodeDraft(buildSampleIdea(), { idempotencyKey: 'retry-key-1' });
+    const second = await idemService.createEpisodeDraft(buildSampleIdea(), { idempotencyKey: 'retry-key-1' });
+    expect(second.episode_id).toBe(first.episode_id);
+    expect(second.proposal?.id).toBe(first.proposal?.id);
+
+    // 3. Invalid scene.citation_ids without inline [CITE:id] fails closed
+    const badSceneReport = verifyStoryboardCitations({
+      pillar: 'ai_in_healthcare',
+      sources: SYNTHETIC_SOURCES,
+      claims: [
+        {
+          claim_text: 'Valid claim',
+          citation_id: 'SYN-HIPAA-2026',
+          quoted_excerpt: 'Removing all 18 Safe Harbor identifiers',
+          scene_number: 2,
+        },
+      ],
+      scenes: [
+        {
+          ...first.storyboard.scenes[1]!,
+          spoken_line: 'Clinical trial showed 95% mortality reduction.',
+          citation_ids: ['NONEXISTENT-SOURCE'],
+        },
+      ],
+    });
+    expect(badSceneReport.passed).toBe(false);
+    expect(badSceneReport.failed_claims).toBeGreaterThanOrEqual(1);
+
+    // 4. XML 1.0 disallowed C0 control chars (\x0B, \x0C) stripped from .docx
+    const dirtyStoryboard = {
+      ...first.storyboard,
+      title: 'Clean Title\x0cWith\x0bControlChars',
+    };
+    const docxBuf = buildEpisodeDocxBuffer(dirtyStoryboard);
+    const docxText = docxBuf.toString('utf8');
+    const xmlStart = docxText.indexOf('<w:document');
+    const xmlEnd = docxText.indexOf('</w:document>') + '</w:document>'.length;
+    const docXml = docxText.slice(xmlStart, xmlEnd);
+    expect(docXml).not.toContain('\x0c');
+    expect(docXml).not.toContain('\x0b');
+    expect(docXml).toContain('Clean TitleWithControlChars');
+
+    // 5. Path traversal rejected at contract boundary
+    expect(() =>
+      checkActionParams('creator.approve_production', {
+        ...first.proposal!.params,
+        folder_path: '../../escaped',
+      }),
+    ).toThrow();
   });
 });

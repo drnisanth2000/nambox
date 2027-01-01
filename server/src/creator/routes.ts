@@ -1,7 +1,7 @@
 // NamBox Creator Pack (Block 1) — Owner-authenticated HTTP routes:
 //   GET  /api/v1/creator/brand-identity
 //   GET  /api/v1/creator/episodes
-//   POST /api/v1/creator/episodes/draft
+//   POST /api/v1/creator/episodes/draft  (supports `Idempotency-Key` header)
 //   GET  /api/v1/creator/episodes/:episodeId/storyboard.json
 //   GET  /api/v1/creator/episodes/:episodeId/script.docx
 import type { Hono } from 'hono';
@@ -12,6 +12,7 @@ export interface CreatorPackRouteDeps {
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IDEMPOTENCY_KEY_RE = /^[\x21-\x7e]{1,128}$/;
 
 export function mountCreatorPackRoutes(api: Hono, deps: CreatorPackRouteDeps = {}): void {
   api.get('/creator/brand-identity', (c) => {
@@ -48,6 +49,19 @@ export function mountCreatorPackRoutes(api: Hono, deps: CreatorPackRouteDeps = {
     if (!deps.service) {
       return c.json({ code: 'not_built', message: 'Creator Pack is not configured on this server' }, 501);
     }
+    const rawKey = c.req.header('Idempotency-Key');
+    let idempotencyKey: string | undefined;
+    if (rawKey !== undefined) {
+      const trimmed = rawKey.trim();
+      if (!IDEMPOTENCY_KEY_RE.test(trimmed)) {
+        return c.json(
+          { code: 'invalid_params', message: 'Idempotency-Key must be 1–128 printable ASCII characters' },
+          422,
+        );
+      }
+      idempotencyKey = trimmed;
+    }
+
     let body: unknown;
     try {
       body = await c.req.json();
@@ -56,7 +70,10 @@ export function mountCreatorPackRoutes(api: Hono, deps: CreatorPackRouteDeps = {
     }
 
     try {
-      const result = await deps.service.createEpisodeDraft(body);
+      const result = await deps.service.createEpisodeDraft(
+        body,
+        idempotencyKey ? { idempotencyKey } : {},
+      );
       c.header('Cache-Control', 'no-store');
       return c.json(result, 201);
     } catch (err) {
@@ -91,12 +108,13 @@ export function mountCreatorPackRoutes(api: Hono, deps: CreatorPackRouteDeps = {
     if (!UUID_RE.test(episodeId)) {
       return c.json({ code: 'invalid_params', message: 'episodeId must be a valid UUID' }, 422);
     }
-    const draft = await deps.service.getDraft(episodeId);
-    if (!draft) {
+    const rendered = await deps.service.renderDraftDocx(episodeId);
+    if (!rendered) {
       return c.json({ code: 'not_found', message: 'Episode draft not found' }, 404);
     }
+    const { draft, buffer } = rendered;
     const fileName = `${draft.storyboard.episode_code}_${draft.storyboard.slug}_01_script_and_storyboard.docx`;
-    return new Response(new Uint8Array(draft.docx_buffer), {
+    return new Response(new Uint8Array(buffer), {
       status: 200,
       headers: {
         'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',

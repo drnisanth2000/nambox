@@ -143,10 +143,13 @@ export function verifyStoryboardCitations(input: VerifyCitationsInput): Citation
     });
   }
 
-  // 2. Verify inline [CITE:id] tags in spoken lines also resolve to verified sources.
+  // 2. Verify inline [CITE:id] tags AND declared scene.citation_ids resolve to verified sources.
   for (const scene of input.scenes) {
-    const inlineIds = extractCitationIdsFromText(scene.spoken_line);
-    for (const id of inlineIds) {
+    const allIds = new Set<string>([
+      ...extractCitationIdsFromText(scene.spoken_line),
+      ...scene.citation_ids,
+    ]);
+    for (const id of allIds) {
       const src = sourceMap.get(id);
       if (!src || src.status !== 'verified') {
         const alreadyRecorded = items.some(
@@ -162,8 +165,8 @@ export function verifyStoryboardCitations(input: VerifyCitationsInput): Citation
             locator: src?.locator ?? null,
             passed: false,
             failure_reason: !src
-              ? `Inline tag [CITE:${id}] not found in source store`
-              : `Inline tag [CITE:${id}] points to ${src.status} source`,
+              ? `Scene citation "${id}" not found in source store`
+              : `Scene citation "${id}" points to ${src.status} source`,
           });
         }
       }

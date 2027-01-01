@@ -100,7 +100,7 @@ import {
   McpOAuthService,
   SecretStoreMcpOAuthStore,
 } from './mcp/index.js';
-import { createApiBackedCreatorPackStore, CreatorPackService } from './creator/index.js';
+import { createDbCreatorPackStore, CreatorPackService } from './creator/index.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -670,7 +670,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
       };
       appOpts.creator = {
         service: new CreatorPackService({
-          store: createApiBackedCreatorPackStore(appOpts.records as ServerApi),
+          store: createDbCreatorPackStore(sql, tenantId, appOpts.records as ServerApi),
+          requireConfiguredAvatar: true,
           onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, tenantId),
         }),
       };

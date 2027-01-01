@@ -11,6 +11,8 @@ import type { StoryboardDocument } from './types.js';
 
 function escapeXml(text: string): string {
   return text
+    // Strip XML 1.0 disallowed C0 control characters (keeps \t, \n, \r).
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

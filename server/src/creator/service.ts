@@ -1,17 +1,19 @@
 // NamBox Creator Pack (Block 1) — Episode Draft & 2-Minute Phone Approval Gate Service.
-// - Zero new Postgres tables (V2-25): stores episodes via canonical records/action_proposals or
-//   an injected CreatorPackStore.
-// - Enforces Decisions 34 (ASCI/FTC brand-deal gate), India ASCI SGI / MeitY AI-labelling
-//   (eff. Dec 29, 2026), 45–47 (fail-closed citation check), and 138 (HeyGen credit spending cap
-//   + Kill Switch + exact-byte action_hash binding).
+// - Zero new Postgres tables (V2-25): persists drafts in canonical `records` / `record_versions`
+//   (`createDbCreatorPackStore`) and regenerates `.docx` deterministically on demand (zero RAM buffers).
+// - Fail-closed production defaults: empty affiliate catalog (`products: []`) and optional avatar config
+//   (no synthetic `example-domain.test` or placeholder IDs in live code).
+// - Two-case idempotency: honors `Idempotency-Key` header to deduplicate retries while allowing fresh
+//   intents after refusal/expiry.
 import { createHash } from 'node:crypto';
+import type { Sql } from 'postgres';
 import type { ActionParamsByType, ActionProposal, NamBoxApi } from '../../../web/src/api/contract.js';
 import { actionHash } from '../../../web/src/api/hash.js';
-import { uuidv7 } from '../db/canonical.js';
-import { buildDefaultAffiliateCatalog } from './affiliates.js';
+import { type Json, uuidv7 } from '../db/canonical.js';
+import { createRecord } from '../db/records.js';
+import { withTenant } from '../db/tenant.js';
 import { buildEpisodeDocxBuffer } from './docx.js';
 import {
-  buildDefaultAvatarConfig,
   buildDefaultBrandGuide,
   buildEpisodeFolderPlan,
   type EpisodeFolderPlan,
@@ -19,6 +21,7 @@ import {
 import { generateEpisodeStoryboard, renderStoryboardMarkdown } from './storyboard.js';
 import {
   EpisodeIdeaInputSchema,
+  StoryboardDocumentSchema,
   type AffiliateCatalog,
   type AvatarConfig,
   type BrandGuide,
@@ -41,11 +44,12 @@ export interface StoredEpisodeDraft {
   episode_id: string;
   storyboard: StoryboardDocument;
   markdown: string;
-  docx_buffer: Buffer;
   storyboard_sha256: string;
   docx_sha256: string;
+  docx_size_bytes: number;
   folder_plan: EpisodeFolderPlan;
   proposal_id: string | null;
+  idempotency_key: string | null;
   created_at: string;
 }
 
@@ -65,7 +69,9 @@ export interface CreateEpisodeDraftResult {
 export interface CreatorPackStore {
   saveDraft(draft: StoredEpisodeDraft): Promise<void>;
   getDraft(episodeId: string): Promise<StoredEpisodeDraft | null>;
+  findDraftByIdempotencyKey(idempotencyKey: string): Promise<StoredEpisodeDraft | null>;
   listDrafts(): Promise<StoredEpisodeDraft[]>;
+  getProposalById?(proposalId: string): Promise<ActionProposal | null>;
   isKillSwitchOn(): Promise<boolean>;
   createProductionProposal(input: {
     episode_id: string;
@@ -76,31 +82,74 @@ export interface CreatorPackStore {
   }): Promise<ActionProposal>;
 }
 
+const EMPTY_AFFILIATE_CATALOG: AffiliateCatalog = {
+  schema_version: '1.0',
+  max_placements_per_episode: 3,
+  products: [],
+};
+
+const PLANNING_AVATAR_LIMITS: AvatarConfig = {
+  schema_version: '1.0',
+  provider: 'heygen_pro',
+  avatar_model: 'avatar_6',
+  avatar_id: 'unconfigured',
+  voice_engine: 'heygen_professional_voice_clone',
+  voice_id: 'unconfigured',
+  target_avatar_ratio_min: 0.3,
+  target_avatar_ratio_max: 0.4,
+  credits_per_avatar_minute: 20,
+  monthly_credit_budget: 1000,
+  max_credits_per_episode: 85,
+};
+
+const MAX_IN_MEMORY_DRAFTS = 100;
+
 function sha256Hex(buf: Buffer | string): string {
   return createHash('sha256').update(buf).digest('hex');
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
 }
 
 export function createInMemoryCreatorPackStore(
   options: { killSwitch?: () => boolean } = {},
 ): CreatorPackStore {
   const drafts = new Map<string, StoredEpisodeDraft>();
-  const proposals = new Map<string, ActionProposal>();
+  const draftsByKey = new Map<string, string>();
+  const proposalsById = new Map<string, ActionProposal>();
+  const proposalsByKey = new Map<string, ActionProposal>();
 
   return {
     async saveDraft(draft) {
-      drafts.set(draft.episode_id, draft);
+      setBounded(drafts, draft.episode_id, draft, MAX_IN_MEMORY_DRAFTS);
+      if (draft.idempotency_key) {
+        setBounded(draftsByKey, draft.idempotency_key, draft.episode_id, MAX_IN_MEMORY_DRAFTS);
+      }
     },
     async getDraft(episodeId) {
       return drafts.get(episodeId) ?? null;
     },
+    async findDraftByIdempotencyKey(key) {
+      const id = draftsByKey.get(key);
+      return id ? (drafts.get(id) ?? null) : null;
+    },
     async listDrafts() {
       return [...drafts.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    },
+    async getProposalById(proposalId) {
+      return proposalsById.get(proposalId) ?? null;
     },
     async isKillSwitchOn() {
       return options.killSwitch ? options.killSwitch() : false;
     },
     async createProductionProposal(input) {
-      const existing = proposals.get(input.idempotency_key);
+      const existing = proposalsByKey.get(input.idempotency_key);
       if (existing) return existing;
       const id = uuidv7(input.now.getTime());
       const paramsObj = input.params as unknown as Record<string, unknown>;
@@ -122,27 +171,172 @@ export function createInMemoryCreatorPackStore(
         receipt: null,
         owner_note: null,
       };
-      proposals.set(input.idempotency_key, proposal);
+      proposalsByKey.set(input.idempotency_key, proposal);
+      proposalsById.set(proposal.id, proposal);
       return proposal;
     },
   };
 }
 
 /**
- * Wraps NamBox's canonical `NamBoxApi` (e.g. `ServerApi`) so production proposals
- * land directly in the owner's live Proposal Command Center & Outbox (`action_proposals`).
+ * Wraps `NamBoxApi` (e.g. `StandInApi` in tests) with a bounded draft cache (zero `.docx` buffers in RAM).
  */
 export function createApiBackedCreatorPackStore(api: NamBoxApi): CreatorPackStore {
   const drafts = new Map<string, StoredEpisodeDraft>();
+  const draftsByKey = new Map<string, string>();
+
   return {
     async saveDraft(draft) {
-      drafts.set(draft.episode_id, draft);
+      setBounded(drafts, draft.episode_id, draft, MAX_IN_MEMORY_DRAFTS);
+      if (draft.idempotency_key) {
+        setBounded(draftsByKey, draft.idempotency_key, draft.episode_id, MAX_IN_MEMORY_DRAFTS);
+      }
     },
     async getDraft(episodeId) {
       return drafts.get(episodeId) ?? null;
     },
+    async findDraftByIdempotencyKey(key) {
+      const id = draftsByKey.get(key);
+      return id ? (drafts.get(id) ?? null) : null;
+    },
     async listDrafts() {
       return [...drafts.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    },
+    async getProposalById(proposalId) {
+      const all = await api.listActionProposals({ include: 'all' });
+      return all.find((p) => p.id === proposalId) ?? null;
+    },
+    async isKillSwitchOn() {
+      const state = await api.getKillSwitch();
+      return state.on;
+    },
+    async createProductionProposal(input) {
+      return api.createActionProposal(
+        'creator.approve_production',
+        input.params,
+        input.rationale,
+        null,
+        input.idempotency_key,
+      );
+    },
+  };
+}
+
+/**
+ * Production Postgres store persisting episode drafts into canonical `records` / `record_versions`
+ * (zero new tables per V2-25, survives server restarts, zero `.docx` buffers held in RAM).
+ */
+export function createDbCreatorPackStore(
+  sql: Sql,
+  tenantId: string,
+  api: NamBoxApi,
+): CreatorPackStore {
+  const hydrateDraft = (row: {
+    id: string;
+    fields: Record<string, unknown>;
+    body: string;
+    created_at: Date | string;
+  }): StoredEpisodeDraft | null => {
+    const sbParsed = StoryboardDocumentSchema.safeParse(row.fields.storyboard);
+    if (!sbParsed.success) return null;
+    const storyboard = sbParsed.data;
+    const folderPlan = buildEpisodeFolderPlan(
+      Number(storyboard.episode_code.replace(/^EP/i, '')) || 1,
+      storyboard.title,
+      Number(storyboard.archive_path.split('/')[1]) || 2027,
+    );
+    return {
+      episode_id: storyboard.episode_id,
+      storyboard,
+      markdown: row.body,
+      storyboard_sha256: String(row.fields.storyboard_sha256 ?? ''),
+      docx_sha256: String(row.fields.docx_sha256 ?? ''),
+      docx_size_bytes: Number(row.fields.docx_size_bytes ?? 0),
+      folder_plan: folderPlan,
+      proposal_id: typeof row.fields.proposal_id === 'string' ? row.fields.proposal_id : null,
+      idempotency_key: typeof row.fields.idempotency_key === 'string' ? row.fields.idempotency_key : null,
+      created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    };
+  };
+
+  return {
+    async saveDraft(draft) {
+      await withTenant(sql, tenantId, async (tx) => {
+        await createRecord(tx, tenantId, {
+          kind: 'note',
+          content: {
+            fields: {
+              title: `${draft.storyboard.episode_code}: ${draft.storyboard.title}`,
+              record_kind: 'creator_episode',
+              episode_id: draft.episode_id,
+              episode_code: draft.storyboard.episode_code,
+              proposal_id: draft.proposal_id,
+              idempotency_key: draft.idempotency_key,
+              storyboard_sha256: draft.storyboard_sha256,
+              docx_sha256: draft.docx_sha256,
+              docx_size_bytes: draft.docx_size_bytes,
+              storyboard: draft.storyboard as unknown as Json,
+            },
+            body: draft.markdown,
+            trashed: false,
+            attachments: [],
+          },
+          actor: { kind: 'system', id: null },
+          source: 'import',
+          action: 'record.create',
+        });
+      });
+    },
+    async getDraft(episodeId) {
+      return withTenant(sql, tenantId, async (tx) => {
+        const rows = await tx<{ id: string; fields: Record<string, unknown>; body: string; created_at: Date }[]>`
+          SELECT r.id, rv.fields, rv.body, rv.created_at
+          FROM records r
+          JOIN record_versions rv ON rv.id = r.current_version_id AND rv.tenant_id = r.tenant_id
+          WHERE r.kind = 'note'
+            AND rv.trashed = false
+            AND rv.fields->>'record_kind' = 'creator_episode'
+            AND rv.fields->>'episode_id' = ${episodeId}
+          ORDER BY rv.created_at DESC
+          LIMIT 1
+        `;
+        return rows[0] ? hydrateDraft(rows[0]) : null;
+      });
+    },
+    async findDraftByIdempotencyKey(key) {
+      return withTenant(sql, tenantId, async (tx) => {
+        const rows = await tx<{ id: string; fields: Record<string, unknown>; body: string; created_at: Date }[]>`
+          SELECT r.id, rv.fields, rv.body, rv.created_at
+          FROM records r
+          JOIN record_versions rv ON rv.id = r.current_version_id AND rv.tenant_id = r.tenant_id
+          WHERE r.kind = 'note'
+            AND rv.trashed = false
+            AND rv.fields->>'record_kind' = 'creator_episode'
+            AND rv.fields->>'idempotency_key' = ${key}
+          ORDER BY rv.created_at DESC
+          LIMIT 1
+        `;
+        return rows[0] ? hydrateDraft(rows[0]) : null;
+      });
+    },
+    async listDrafts() {
+      return withTenant(sql, tenantId, async (tx) => {
+        const rows = await tx<{ id: string; fields: Record<string, unknown>; body: string; created_at: Date }[]>`
+          SELECT r.id, rv.fields, rv.body, rv.created_at
+          FROM records r
+          JOIN record_versions rv ON rv.id = r.current_version_id AND rv.tenant_id = r.tenant_id
+          WHERE r.kind = 'note'
+            AND rv.trashed = false
+            AND rv.fields->>'record_kind' = 'creator_episode'
+          ORDER BY rv.created_at DESC
+          LIMIT 100
+        `;
+        return rows.map(hydrateDraft).filter((d): d is StoredEpisodeDraft => d !== null);
+      });
+    },
+    async getProposalById(proposalId) {
+      const all = await api.listActionProposals({ include: 'all' });
+      return all.find((p) => p.id === proposalId) ?? null;
     },
     async isKillSwitchOn() {
       const state = await api.getKillSwitch();
@@ -163,8 +357,9 @@ export function createApiBackedCreatorPackStore(api: NamBoxApi): CreatorPackStor
 export interface CreatorPackServiceOptions {
   store: CreatorPackStore;
   brandGuide?: BrandGuide;
-  avatarConfig?: AvatarConfig;
+  avatarConfig?: AvatarConfig | null;
   affiliateCatalog?: AffiliateCatalog;
+  requireConfiguredAvatar?: boolean;
   onActionProposalCreated?: () => void;
   now?: () => Date;
 }
@@ -172,27 +367,31 @@ export interface CreatorPackServiceOptions {
 export class CreatorPackService {
   private readonly store: CreatorPackStore;
   private readonly brandGuide: BrandGuide;
-  private readonly avatarConfig: AvatarConfig;
+  private readonly avatarConfig: AvatarConfig | null;
   private readonly affiliateCatalog: AffiliateCatalog;
+  private readonly requireConfiguredAvatar: boolean;
   private readonly onActionProposalCreated: (() => void) | undefined;
   private readonly now: () => Date;
 
   constructor(opts: CreatorPackServiceOptions) {
     this.store = opts.store;
     this.brandGuide = opts.brandGuide ?? buildDefaultBrandGuide();
-    this.avatarConfig = opts.avatarConfig ?? buildDefaultAvatarConfig();
-    this.affiliateCatalog = opts.affiliateCatalog ?? buildDefaultAffiliateCatalog();
+    this.avatarConfig = opts.avatarConfig ?? null;
+    this.affiliateCatalog = opts.affiliateCatalog ?? EMPTY_AFFILIATE_CATALOG;
+    this.requireConfiguredAvatar = opts.requireConfiguredAvatar ?? false;
     this.onActionProposalCreated = opts.onActionProposalCreated;
     this.now = opts.now ?? (() => new Date());
   }
 
   getBrandIdentity(): {
     brand_guide: BrandGuide;
-    avatar_config: AvatarConfig;
+    avatar_configured: boolean;
+    avatar_config: AvatarConfig | null;
     affiliate_catalog: AffiliateCatalog;
   } {
     return {
       brand_guide: this.brandGuide,
+      avatar_configured: this.avatarConfig !== null,
       avatar_config: this.avatarConfig,
       affiliate_catalog: this.affiliateCatalog,
     };
@@ -202,31 +401,55 @@ export class CreatorPackService {
     return this.store.getDraft(episodeId);
   }
 
+  async renderDraftDocx(episodeId: string): Promise<{ draft: StoredEpisodeDraft; buffer: Buffer } | null> {
+    const draft = await this.store.getDraft(episodeId);
+    if (!draft) return null;
+    const buffer = buildEpisodeDocxBuffer(draft.storyboard);
+    return { draft, buffer };
+  }
+
   async listDrafts(): Promise<StoredEpisodeDraft[]> {
     return this.store.listDrafts();
   }
 
-  /**
-   * End-to-end Block 1 pipeline:
-   *   1. Validates EpisodeIdeaInput via Zod
-   *   2. Computes cloud folder & archive plan (`02_active_episodes/EP###_<slug>/`)
-   *   3. Generates Vox-style storyboard (`storyboard.json`) + 3 A/B packaging variants + affiliate matches + Citation Check
-   *   4. Builds pure-TS OOXML `01_script_and_storyboard.docx` with 8-column Master Production Table
-   *   5. Evaluates fail-closed gates (Citations, HeyGen credit cap, ASCI/FTC brand deal, ASCI SGI synthetic media, Kill Switch)
-   *   6. Creates a pending §11 `creator.approve_production` Proposal Card ONLY if all gates pass
-   */
-  async createEpisodeDraft(rawInput: unknown): Promise<CreateEpisodeDraftResult> {
+  async createEpisodeDraft(
+    rawInput: unknown,
+    options: { idempotencyKey?: string } = {},
+  ): Promise<CreateEpisodeDraftResult> {
     const parsed = EpisodeIdeaInputSchema.safeParse(rawInput);
     if (!parsed.success) {
       const msg = parsed.error.issues.map((i) => `${i.path.join('.') || 'input'}: ${i.message}`).join('; ');
       throw new CreatorPackError(422, 'invalid_episode_idea', msg);
     }
 
+    const reqKey = options.idempotencyKey?.trim() || null;
+    if (reqKey) {
+      const existing = await this.store.findDraftByIdempotencyKey(reqKey);
+      if (existing) {
+        const proposal = existing.proposal_id && this.store.getProposalById
+          ? await this.store.getProposalById(existing.proposal_id)
+          : null;
+        return {
+          episode_id: existing.episode_id,
+          folder_plan: existing.folder_plan,
+          storyboard: existing.storyboard,
+          markdown: existing.markdown,
+          storyboard_sha256: existing.storyboard_sha256,
+          docx_sha256: existing.docx_sha256,
+          docx_size_bytes: existing.docx_size_bytes,
+          approval_eligible: proposal !== null,
+          blocking_reasons: [],
+          proposal,
+        };
+      }
+    }
+
     const input: EpisodeIdeaInput = parsed.data;
     const now = this.now();
     const episodeId = uuidv7(now.getTime());
     const folderPlan = buildEpisodeFolderPlan(input.episode_number, input.title, input.year);
-    const storyboard = generateEpisodeStoryboard(input, this.brandGuide, this.avatarConfig, {
+    const effectiveAvatar = this.avatarConfig ?? PLANNING_AVATAR_LIMITS;
+    const storyboard = generateEpisodeStoryboard(input, this.brandGuide, effectiveAvatar, {
       episodeId,
       affiliateCatalog: this.affiliateCatalog,
       now,
@@ -239,6 +462,9 @@ export class CreatorPackService {
     const docxSha = sha256Hex(docxBuffer);
 
     const blockingReasons: string[] = [];
+    if (this.requireConfiguredAvatar && this.avatarConfig === null) {
+      blockingReasons.push('HeyGen Avatar 6 / Professional Voice Clone is not configured on this server');
+    }
     if (!storyboard.citation_report.passed) {
       blockingReasons.push(
         `Citation check failed (${storyboard.citation_report.failed_claims} failed, ${storyboard.citation_report.unverified_script_claims.length} uncited claims)`,
@@ -298,6 +524,9 @@ export class CreatorPackService {
         docx_sha256: docxSha,
         target_platforms: storyboard.target_platforms,
       };
+      const proposalKey = reqKey
+        ? `creator-prod-${reqKey}`
+        : `creator-prod-${storyboard.episode_code}-${episodeId}`;
       proposal = await this.store.createProductionProposal({
         episode_id: episodeId,
         params,
@@ -306,7 +535,7 @@ export class CreatorPackService {
           + `${storyboard.metrics.scene_count} scenes (${storyboard.visual_theme}), ${Math.round(storyboard.metrics.avatar_screen_ratio * 100)}% Avatar 6, `
           + `est. ${storyboard.metrics.estimated_heygen_credits}/${storyboard.metrics.max_credits_per_episode} HeyGen credits, `
           + `${storyboard.citation_report.verified_claims} verified citations, ${storyboard.affiliate_placements.length} affiliate matches.`,
-        idempotency_key: `creator-prod-${storyboard.episode_code}-${storyboardSha.slice(0, 16)}`,
+        idempotency_key: proposalKey,
         now,
       });
       this.onActionProposalCreated?.();
@@ -316,11 +545,12 @@ export class CreatorPackService {
       episode_id: episodeId,
       storyboard,
       markdown,
-      docx_buffer: docxBuffer,
       storyboard_sha256: storyboardSha,
       docx_sha256: docxSha,
+      docx_size_bytes: docxBuffer.length,
       folder_plan: folderPlan,
       proposal_id: proposal?.id ?? null,
+      idempotency_key: reqKey,
       created_at: now.toISOString(),
     });
 

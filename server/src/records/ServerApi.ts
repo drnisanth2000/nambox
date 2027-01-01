@@ -852,7 +852,9 @@ export class ServerApi implements NamBoxApi {
                       ? 'approved; ready for Google Drive document export'
                       : a.action_type === 'context.update_diff'
                         ? 'approved; ready to apply context diff'
-                        : 'approved; the mail runner carries it out' });
+                        : a.action_type === 'creator.approve_production'
+                          ? 'approved; ready for Creator Pack cloud production'
+                          : 'approved; the mail runner carries it out' });
       }
       return after;
     });
@@ -1005,6 +1007,10 @@ export class ServerApi implements NamBoxApi {
     } else if (a.action_type === 'context.update_diff') {
       // V2-38: Context diff updates are applied explicitly after approval via /api/v1/context/diffs/:proposalId/apply;
       // leave outcome = null here until the immutable record_version is written.
+      return;
+    } else if (a.action_type === 'creator.approve_production') {
+      // Creator Pack (Block 1 -> Block 2): Cloud production worker executes HeyGen + HyperFrames + FFmpeg
+      // after owner approval and writes the real receipt; never fabricate a synthetic receipt here.
       return;
     } else if (a.action_type === 'mcp.capture' || a.action_type === 'mcp.task') {
       // V2-35: Approved MCP capture/task proposals materialize a canonical `note` record in the approved workspace.

@@ -51,6 +51,7 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   'mcp.task': 'Save MCP task',
   'mcp.reply_draft': 'Save MCP reply draft',
   'context.update_diff': 'Update context overlay',
+  'creator.approve_production': 'Approve Creator episode production',
   'browser.open': 'Open in browser',
   'email.send': 'Send email',
   'archive.copy': 'Copy to archive',
@@ -653,6 +654,60 @@ export function ActionParams({
             </pre>
           ),
         })
+      }
+      break
+    }
+    case 'creator.approve_production': {
+      const avatarPct = typeof p.avatar_screen_ratio === 'number'
+        ? `${Math.round(p.avatar_screen_ratio * 100)}%`
+        : '—'
+      const durationMin = typeof p.total_duration_seconds === 'number'
+        ? `${(p.total_duration_seconds / 60).toFixed(1)} min`
+        : '—'
+      rows.push({ label: 'Episode', value: `${str(p.episode_code)} — ${str(p.title)}` })
+      rows.push({ label: 'Pillar & theme', value: `${str(p.pillar)} · ${str(p.visual_theme)}` })
+      if (str(p.course_or_book_module)) {
+        rows.push({ label: 'Course / Book', value: str(p.course_or_book_module) })
+      }
+      rows.push({ label: 'Folder', value: str(p.folder_path) })
+      const sceneCount = typeof p.scene_count === 'number' ? String(p.scene_count) : '—'
+      const estCredits = typeof p.estimated_heygen_credits === 'number' ? String(p.estimated_heygen_credits) : '—'
+      const maxCredits = typeof p.max_credits_per_episode === 'number' ? String(p.max_credits_per_episode) : '—'
+      const verifiedCites = typeof p.verified_citations === 'number' ? String(p.verified_citations) : '0'
+      rows.push({ label: 'Pacing', value: `${sceneCount} scenes · ${durationMin} · Avatar 6 ${avatarPct}` })
+      rows.push({
+        label: 'HeyGen credits',
+        value: `${estCredits} / ${maxCredits} episode cap`,
+      })
+      rows.push({
+        label: 'Citation check',
+        value: p.citation_check_passed === true
+          ? `PASSED (${verifiedCites} verified citations)`
+          : 'BLOCKED — unverified claims',
+      })
+      rows.push({
+        label: 'ASCI SGI / AI media',
+        value: p.contains_synthetic_media === true
+          ? (p.sgi_disclosure_attached === true ? 'Synthetic — ASCI SGI & YouTube flag attached' : 'Synthetic — SGI DISCLOSURE MISSING')
+          : 'None',
+      })
+      rows.push({
+        label: 'Brand deal / ASCI-FTC',
+        value: p.is_brand_deal === true
+          ? (p.disclosure_attached === true ? 'Sponsored — ASCI/FTC disclosure attached' : 'Sponsored — DISCLOSURE MISSING')
+          : 'Editorial (non-sponsored)',
+      })
+      if (typeof p.affiliate_count === 'number') {
+        rows.push({ label: 'Affiliate links', value: `${p.affiliate_count} matched (ASCI/FTC disclosed)` })
+      }
+      if (Array.isArray(p.target_platforms) && p.target_platforms.length > 0) {
+        rows.push({ label: 'Target platforms', value: p.target_platforms.join(', ') })
+      }
+      if (str(p.storyboard_sha256)) {
+        rows.push({ label: 'Storyboard hash', value: `${str(p.storyboard_sha256).slice(0, 16)}…` })
+      }
+      if (str(p.docx_sha256)) {
+        rows.push({ label: 'Script .docx hash', value: `${str(p.docx_sha256).slice(0, 16)}…` })
       }
       break
     }

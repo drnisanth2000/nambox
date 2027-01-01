@@ -73,6 +73,7 @@ const ACTION_TITLES: Record<ActionType, string> = {
   'mcp.task': 'Save MCP Task',
   'mcp.reply_draft': 'Save MCP Reply Draft',
   'context.update_diff': 'Update Context Overlay',
+  'creator.approve_production': 'Approve Episode Production',
   'browser.open': 'Open Link',
   'email.send': 'Send Email',
   'archive.copy': 'Copy to Archive',

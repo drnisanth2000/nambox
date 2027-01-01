@@ -67,6 +67,7 @@ import { mountStoriesRoutes, type StoryService } from '../stories/index.js';
 import { mountVaultRoutes, type VaultService } from '../vault/index.js';
 import { mountCaFinanceRoutes, type CaFinanceRouteDeps } from '../finance/caRoutes.js';
 import { mountGDriveDropRoutes, type GDriveDropRouteDeps } from '../capture/gdriveDropRoutes.js';
+import { mountCreatorPackRoutes, type CreatorPackRouteDeps } from '../creator/routes.js';
 import { mountSemanticSearchRoutes, type SemanticSearchRouteDeps } from '../search/routes.js';
 import { mountMcpAdminRoutes, type McpRouteDeps } from '../mcp/routes.js';
 import {
@@ -312,6 +313,8 @@ export interface ApiRouterDeps {
   semanticSearch?: SemanticSearchRouteDeps;
   /** Optional V2-35 Restricted MCP Server & OAuth 2.1 + PKCE route dependencies. */
   mcp?: McpRouteDeps;
+  /** Optional Creator Pack (Block 1) route dependencies. */
+  creator?: CreatorPackRouteDeps;
 }
 
 const PUBLIC_AUTH_SUFFIXES = new Set([
@@ -1889,6 +1892,10 @@ export function createApiRouter(deps: ApiRouterDeps): Hono {
 
   mountSemanticSearchRoutes(api, {
     ...deps.semanticSearch,
+  });
+
+  mountCreatorPackRoutes(api, {
+    ...deps.creator,
   });
 
   if (deps.mcp) {

@@ -38,7 +38,8 @@ export type MailActionType = 'mail.reply' | 'mail.new' | 'mail.forward' | 'mail.
   | 'mail.label_add' | 'mail.label_remove' | 'mail.mark_read' | 'mail.mark_unread'
   | 'mail.save_draft' | 'mail.trash' | 'mail.delete_forever' | 'mail.unspam' | 'mail.unsubscribe';
 export type FirstReleaseActionType = MailActionType | 'mail.trash_batch' | 'mail.untrash_batch'
-  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal' | 'doc.export_gdrive' | 'context.update_diff';
+  | 'pdf.file' | 'file.cleanup' | 'agent.handoff' | 'zoho.file_deal' | 'doc.export_gdrive' | 'context.update_diff'
+  | 'creator.approve_production';
 export type McpActionType = 'mcp.capture' | 'mcp.task' | 'mcp.reply_draft';
 export type ActionType = LegacyActionType | FirstReleaseActionType | McpActionType;
 
@@ -178,6 +179,31 @@ export interface ActionParamsByType {
     removed_lines: string[];
     rationale: string;
     source_record_ids?: string[];
+  };
+  /** Creator Pack Block 1: 2-minute phone approval gate before spending HeyGen credits (Decisions 34, 45–47, 138, India ASCI SGI). */
+  'creator.approve_production': {
+    episode_id: string;
+    episode_code: string;
+    title: string;
+    pillar: 'wellness_healthcare' | 'ai_in_healthcare' | 'finance_for_doctors' | 'health_and_spirituality';
+    visual_theme: 'vox_paper' | 'magnates_dark';
+    folder_path: string;
+    scene_count: number;
+    total_duration_seconds: number;
+    avatar_screen_ratio: number;
+    estimated_heygen_credits: number;
+    max_credits_per_episode: number;
+    citation_check_passed: boolean;
+    verified_citations: number;
+    is_brand_deal: boolean;
+    disclosure_attached: boolean;
+    contains_synthetic_media: boolean;
+    sgi_disclosure_attached: boolean;
+    affiliate_count: number;
+    course_or_book_module?: string;
+    storyboard_sha256: string;
+    docx_sha256: string;
+    target_platforms: string[];
   };
 }
 export interface ActionProposal { id: string; action_type: ActionType; params: Record<string, unknown>;

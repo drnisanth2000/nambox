@@ -104,7 +104,7 @@ describe('Google Drive Inbox-Drop (W2-D7)', () => {
     expect(pdfUnlocker.unlockInMemory).toHaveBeenCalledTimes(1);
 
     const txtRec = [...store.records.values()].find((r) => r.gdrive_file_id === 'drive-txt-1');
-    expect(txtRec?.kind).toBe('capture');
+    expect(txtRec?.kind).toBe('note');
     expect(txtRec?.ocr_text).toContain('INV-901');
     expect(txtRec?.extracted_hints?.suggested_category).toBe('Invoices & Receipts');
     expect(txtRec?.extracted_hints?.amounts_inr[0]?.amount_paise).toBe(1850000);
@@ -470,5 +470,84 @@ describe('Google Drive Inbox-Drop (W2-D7)', () => {
     expect(zipText).toContain('_rels/.rels');
     expect(zipText).toContain('word/document.xml');
     expect(zipText).toContain('Terms &amp; Conditions &lt;v2&gt; &quot;quoted&quot; &amp; &apos;single&apos;');
+  });
+
+  it('paginates HttpGDriveClient.listFolderFiles across nextPageToken pages and strips XML 1.0 control chars in docx', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            nextPageToken: 'page-2-token',
+            files: [{ id: 'file_p1', name: 'newer.txt', mimeType: 'text/plain', size: '10' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            files: [{ id: 'file_p2', name: 'older.txt', mimeType: 'text/plain', size: '12' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const client = new HttpGDriveClient({
+      getAccessToken: async () => 'synthetic-token',
+      fetchFn: fetchMock,
+    });
+    const files = await client.listFolderFiles('folder_multi', { pageSize: 1 });
+    expect(files.map((f) => f.fileId)).toEqual(['file_p1', 'file_p2']);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    const { buildMinimalDocxBuffer } = await import('./gdriveDrop.js');
+    const docx = buildMinimalDocxBuffer('Page 1\u000cPage 2\u0000\u0007OK');
+    const xmlText = docx.toString('utf8');
+    expect(xmlText).not.toContain('\u000c');
+    expect(xmlText).not.toContain('\u0007');
+    expect(xmlText).toContain('Page 1Page 2OK');
+  });
+
+  it('reconciles interrupted Drive uploads via appProperties.nambox_proposal_id on retry without uploading a duplicate', async () => {
+    const gdrive = new FakeGDriveClient();
+    const store = createMemoryGDriveDropStore();
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'retry-source-1',
+      name: 'retry_doc.txt',
+      mimeType: 'text/plain',
+      bytes: Buffer.from('Synthetic content for retry reconciliation', 'utf8'),
+    });
+
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+    });
+    const synced = await service.syncNow();
+    const { proposal } = await service.proposeOcrDocExport(synced.records[0]!.record_id, {
+      format: 'markdown',
+    });
+    store.approveProposal(proposal.id);
+
+    // Simulate DB settlement failure AFTER Drive upload succeeded on attempt 1
+    const origSettle = store.settleDocExportProposal.bind(store);
+    let failOnce = true;
+    store.settleDocExportProposal = async (id, receipt) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient DB disconnect');
+      }
+      return origSettle(id, receipt);
+    };
+
+    await expect(service.executeApprovedDocExport(proposal.id)).rejects.toThrow(/transient DB disconnect/);
+    expect(gdrive.uploadCalls).toBe(1);
+
+    // Retry reconciles the already-uploaded Drive file via appProperties — zero duplicate Drive upload!
+    const retried = await service.executeApprovedDocExport(proposal.id);
+    expect(retried.outcome).toBe('committed');
+    expect(gdrive.uploadCalls).toBe(1);
+    expect(retried.receipt.gdrive_file_id).toMatch(/^gdrive-doc-/);
   });
 });

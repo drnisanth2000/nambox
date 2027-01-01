@@ -241,4 +241,43 @@ describe('Google Drive Inbox-Drop real Postgres integration (W2-D7, RLS, §11 ap
       expect(res.status, `case ${tc.label} must return 403`).toBe(403);
     }
   });
+
+  it('enforces mutual exclusion between cancelAction and executeApprovedDocExport in Postgres', async () => {
+    const appSql = db.as('nambox_app');
+    const serverApi = new ServerApi({ sql: appSql, tenantId, clock: systemClock });
+    const gdrive = new FakeGDriveClient();
+    const store = createDbGDriveDropStore(appSql, tenantId, serverApi);
+    const service = new GDriveInboxDropService({
+      gdrive,
+      store,
+      isConnected: async () => true,
+    });
+
+    await gdrive.seedDropFile({
+      folderPath: INBOX_DROP_FOLDER_PATH,
+      fileId: 'pg-cancel-race-file',
+      name: 'cancel_race.txt',
+      mimeType: 'text/plain',
+      bytes: Buffer.from('Cancel race test', 'utf8'),
+    });
+    const synced = await service.syncNow();
+    const recId = synced.records[0]!.record_id;
+
+    // Order A: Cancel wins first -> execute returns 409 and uploads 0 times
+    const { proposal: pA } = await service.proposeOcrDocExport(recId, { format: 'markdown' });
+    await serverApi.approveAction(pA.id, pA.action_hash, `app-a-${uuidv7()}`);
+    await serverApi.cancelAction(pA.id, 'Changed mind', `cancel-a-${uuidv7()}`);
+    await expect(service.executeApprovedDocExport(pA.id)).rejects.toThrow(/already been executed/i);
+    expect(gdrive.uploadCalls).toBe(0);
+
+    // Order B: Execution claim wins first -> cancelAction fails with 409
+    const { proposal: pB } = await service.proposeOcrDocExport(recId, { format: 'markdown' });
+    await serverApi.approveAction(pB.id, pB.action_hash, `app-b-${uuidv7()}`);
+    const claimed = await store.claimDocExportProposal(pB.id);
+    expect(claimed).toBe(true);
+    await expect(
+      serverApi.cancelAction(pB.id, 'Too late', `cancel-b-${uuidv7()}`),
+    ).rejects.toThrow(/already executing/i);
+    await store.releaseDocExportClaim(pB.id);
+  });
 });

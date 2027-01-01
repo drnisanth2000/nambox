@@ -151,6 +151,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   let clearSpamCacheOnShutdown: () => void = () => {};
   let clearCaptureLimiterOnShutdown: () => void = () => {};
   let clearStagedSweepOnShutdown: () => void = () => {};
+  let stopInboxDropPollerOnShutdown: () => void = () => {};
   let stopSpamWatchdogOnShutdown: () => Promise<void> = () => Promise.resolve();
   let running;
   const eventBus = new EventBus();
@@ -580,20 +581,23 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
         tenantId,
         clock: systemClock,
       };
+      const inboxDropService = new GDriveInboxDropService({
+        gdrive: gdriveClient,
+        store: createDbGDriveDropStore(sql, tenantId, appOpts.records as ServerApi),
+        isConnected: async () => Boolean(await loadGDriveToken(secrets, tenantId)),
+        ...(serverPdfUnlocker
+          ? {
+              serverPdfUnlocker,
+              allowServerPdfUnlock,
+            }
+          : {}),
+        onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, tenantId),
+        onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, tenantId),
+      });
+      inboxDropService.startPolling();
+      stopInboxDropPollerOnShutdown = () => inboxDropService.stopPolling();
       appOpts.inboxDrop = {
-        service: new GDriveInboxDropService({
-          gdrive: gdriveClient,
-          store: createDbGDriveDropStore(sql, tenantId, appOpts.records as ServerApi),
-          isConnected: async () => Boolean(await loadGDriveToken(secrets, tenantId)),
-          ...(serverPdfUnlocker
-            ? {
-                serverPdfUnlocker,
-                allowServerPdfUnlock,
-              }
-            : {}),
-          onRecordChanged: (recordId) => eventBus.publish('records.changed', recordId, tenantId),
-          onActionProposalCreated: () => eventBus.publish('actions.changed', undefined, tenantId),
-        }),
+        service: inboxDropService,
       };
       appOpts.semanticSearch = {
         service: new HybridSemanticSearchService({
@@ -967,6 +971,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     clearSpamCacheOnShutdown();
     clearCaptureLimiterOnShutdown();
     clearStagedSweepOnShutdown();
+    stopInboxDropPollerOnShutdown();
     await stopSpamWatchdogOnShutdown().catch(() => {});
     if (mailSyncWorker) await mailSyncWorker.stop().catch(() => {});
     if (mailWorker) await mailWorker.stop().catch(() => {});
@@ -982,6 +987,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     clearSpamCacheOnShutdown();
     clearCaptureLimiterOnShutdown();
     clearStagedSweepOnShutdown();
+    stopInboxDropPollerOnShutdown();
     try {
       await Promise.allSettled([
         stopSpamWatchdogOnShutdown(),

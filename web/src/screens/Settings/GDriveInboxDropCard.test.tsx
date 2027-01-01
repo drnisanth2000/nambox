@@ -30,15 +30,26 @@ describe('GDriveInboxDropCard', () => {
   })
 
   it('shows folder status, accurate sync counts, and triggers 1-click Sync Inbox-Drop now when connected', async () => {
-    const loadStatus = vi.fn(async () => ({
-      connected: true,
-      folder_path: 'NamBox/Inbox-Drop',
-      folder_id: 'folder-1',
-      last_sync_at: '2026-06-15T10:00:00.000Z',
-      last_sync_result: null,
-      synced_count: 4,
-      pdf_text_extraction_enabled: true,
-    }))
+    const loadStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: '2026-06-15T10:00:00.000Z',
+        last_sync_result: null,
+        synced_count: 4,
+        pdf_text_extraction_enabled: true,
+      })
+      .mockResolvedValueOnce({
+        connected: true,
+        folder_path: 'NamBox/Inbox-Drop',
+        folder_id: 'folder-1',
+        last_sync_at: '2026-06-15T10:30:00.000Z',
+        last_sync_result: null,
+        synced_count: 6,
+        pdf_text_extraction_enabled: true,
+      })
     const syncNow = vi.fn(async () => ({
       folder_id: 'folder-1',
       folder_path: 'NamBox/Inbox-Drop',
@@ -68,6 +79,7 @@ describe('GDriveInboxDropCard', () => {
 
     await waitFor(() => {
       expect(syncNow).toHaveBeenCalledTimes(1)
+      expect(loadStatus).toHaveBeenCalledTimes(2)
       const statusEl = screen.getByRole('status')
       expect(statusEl.textContent).toContain('imported 2 new files')
       expect(statusEl.textContent).toContain('1 already imported')

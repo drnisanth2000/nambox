@@ -15,7 +15,9 @@
 import type { Sql } from 'postgres';
 import type { ActionProposal, NamBoxApi } from '../../../web/src/api/contract.js';
 import { ApiError } from '../../../web/src/api/errors.js';
-import { type Json, sha256Canonical, uuidv7 } from '../db/canonical.js';
+import { actionHash } from '../../../web/src/api/hash.js';
+import { appendAuditEvent } from '../db/audit.js';
+import { type Json, uuidv7 } from '../db/canonical.js';
 import { contentHash, createRecord } from '../db/records.js';
 import { withTenant } from '../db/tenant.js';
 import {
@@ -37,6 +39,7 @@ export const INBOX_DROP_EXPORT_FOLDER = 'NamBox/Inbox-Drop/Exports' as const;
 export const GDRIVE_DROP_SOURCE_CHANNEL = 'gdrive_drop' as const;
 export const MAX_DROP_OCR_TEXT_CHARS = 32_000;
 export const DEFAULT_DROP_PAGE_SIZE = 50;
+export const DEFAULT_DROP_POLL_INTERVAL_MS = 5 * 60_000;
 
 export class GDriveDropError extends Error {
   constructor(
@@ -74,7 +77,8 @@ export interface DropRecordReceipt {
   event_id: string;
   content_hash: string;
   title: string;
-  kind: 'capture';
+  kind: 'note';
+  record_kind: 'capture';
   source_channel: typeof GDRIVE_DROP_SOURCE_CHANNEL;
   gdrive_file_id: string;
   drop_filename: string;
@@ -146,6 +150,8 @@ export interface GDriveDropStore {
   createDocExportProposal(input: ProposeDocExportInput): Promise<ActionProposal>;
   getDocExportProposal(proposalId: string): Promise<ActionProposal | null>;
   isKillSwitchOn(): Promise<boolean>;
+  claimDocExportProposal(proposalId: string): Promise<boolean>;
+  releaseDocExportClaim(proposalId: string): Promise<void>;
   settleDocExportProposal(proposalId: string, receipt: DocExportExecutionReceipt): Promise<boolean>;
 }
 
@@ -412,6 +418,7 @@ function crc32(buf: Uint8Array): number {
 
 function escapeXml(raw: string): string {
   return raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
@@ -543,6 +550,7 @@ export class GDriveInboxDropService {
 
   private syncInFlight = false;
   private readonly executingProposalIds = new Set<string>();
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
   private lastFolderId: string | null = null;
   private lastSyncAt: string | null = null;
   private lastSyncResult: Omit<GDriveDropSyncResult, 'records'> | null = null;
@@ -557,6 +565,34 @@ export class GDriveInboxDropService {
     this.onRecordChanged = opts.onRecordChanged;
     this.onActionProposalCreated = opts.onActionProposalCreated;
     this.now = opts.now ?? (() => new Date());
+  }
+
+  /**
+   * Starts lightweight 24/7 cloud-first background polling (default every 5 minutes).
+   * Silently skips when Google Drive is not connected or a sync is already in flight.
+   * Unref'd so it never blocks graceful server shutdown.
+   */
+  startPolling(intervalMs = DEFAULT_DROP_POLL_INTERVAL_MS): void {
+    if (this.pollTimer) return;
+    const boundedMs = Math.max(15_000, Math.floor(intervalMs));
+    this.pollTimer = setInterval(() => {
+      if (this.syncInFlight) return;
+      void this.isConnectedFn()
+        .then((connected) => {
+          if (!connected || this.syncInFlight) return;
+          return this.syncNow().catch(() => {});
+        })
+        .catch(() => {});
+    }, boundedMs);
+    this.pollTimer.unref?.();
+  }
+
+  /** Stops the background polling timer cleanly on server shutdown. */
+  stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   async getStatus(): Promise<GDriveDropStatus> {
@@ -800,10 +836,7 @@ export class GDriveInboxDropService {
         throw new GDriveDropError(409, 'already_executed', 'This approved document export has already been executed');
       }
 
-      const expectedHash = sha256Canonical({
-        action_type: 'doc.export_gdrive',
-        params: proposal.params as Json,
-      });
+      const expectedHash = await actionHash('doc.export_gdrive', proposal.params);
       if (proposal.action_hash !== expectedHash) {
         throw new GDriveDropError(409, 'action_hash_mismatch', 'Approved document export payload no longer matches its signed hash');
       }
@@ -834,54 +867,75 @@ export class GDriveInboxDropService {
         throw new GDriveDropError(501, 'not_built', 'Google Drive document upload is not available on this client');
       }
 
-      const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-      const uploadMimeType = format === 'docx' ? DOCX_MIME : 'text/markdown; charset=UTF-8';
-      const targetMimeType =
-        format === 'google_doc'
-          ? 'application/vnd.google-apps.document'
-          : format === 'docx'
-            ? DOCX_MIME
-            : 'text/markdown';
+      // Atomically claim the approved proposal in Postgres BEFORE starting Drive egress so
+      // concurrent cancellation and execution are mutually exclusive.
+      const claimed = await this.store.claimDocExportProposal(proposal.id);
+      if (!claimed) {
+        throw new GDriveDropError(409, 'already_executed', 'This approved document export is already running, cancelled, or settled');
+      }
 
-      let bytes: Buffer | null = format === 'docx'
-        ? buildMinimalDocxBuffer(markdownBody)
-        : Buffer.from(markdownBody, 'utf8');
-      let uploaded;
       try {
-        uploaded = await this.gdrive.uploadDocument({
-          folderPath: folder,
-          fileName,
-          mimeType: uploadMimeType,
-          targetMimeType,
-          bytes,
-        });
-      } finally {
-        wipeBuffer(bytes);
-        bytes = null;
-      }
+        const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+        const uploadMimeType = format === 'docx' ? DOCX_MIME : 'text/markdown; charset=UTF-8';
+        const targetMimeType =
+          format === 'google_doc'
+            ? 'application/vnd.google-apps.document'
+            : format === 'docx'
+              ? DOCX_MIME
+              : 'text/markdown';
 
-      const receipt: DocExportExecutionReceipt = {
-        provider: 'gdrive',
-        gdrive_file_id: uploaded.fileId,
-        folder_path: uploaded.folderPath,
-        file_name: uploaded.name,
-        format,
-        sha256: uploaded.sha256,
-        size_bytes: uploaded.sizeBytes,
-        ...(uploaded.webViewLink ? { web_view_link: uploaded.webViewLink } : {}),
-        at: this.now().toISOString(),
-      };
+        // Reconcile interrupted retries: if a previous attempt already uploaded this proposal_id
+        // to Google Drive before DB settlement failed, reuse that file instead of uploading a duplicate.
+        let uploaded = typeof this.gdrive.findFileByAppProperty === 'function'
+          ? await this.gdrive.findFileByAppProperty('nambox_proposal_id', proposal.id)
+          : null;
 
-      const settled = await this.store.settleDocExportProposal(proposal.id, receipt);
-      if (!settled) {
-        throw new GDriveDropError(409, 'already_executed', 'This approved document export was already settled');
+        if (!uploaded) {
+          let bytes: Buffer | null = format === 'docx'
+            ? buildMinimalDocxBuffer(markdownBody)
+            : Buffer.from(markdownBody, 'utf8');
+          try {
+            uploaded = await this.gdrive.uploadDocument({
+              folderPath: folder,
+              fileName,
+              mimeType: uploadMimeType,
+              targetMimeType,
+              bytes,
+              appProperties: { nambox_proposal_id: proposal.id },
+            });
+          } finally {
+            wipeBuffer(bytes);
+            bytes = null;
+          }
+        }
+
+        const receipt: DocExportExecutionReceipt = {
+          provider: 'gdrive',
+          gdrive_file_id: uploaded.fileId,
+          folder_path: uploaded.folderPath || folder,
+          file_name: uploaded.name || fileName,
+          format,
+          sha256: uploaded.sha256,
+          size_bytes: uploaded.sizeBytes,
+          ...(uploaded.webViewLink ? { web_view_link: uploaded.webViewLink } : {}),
+          at: this.now().toISOString(),
+        };
+
+        const settled = await this.store.settleDocExportProposal(proposal.id, receipt);
+        if (!settled) {
+          throw new GDriveDropError(409, 'already_executed', 'This approved document export was already settled');
+        }
+        this.onActionProposalCreated?.();
+        return {
+          proposal_id: proposal.id,
+          outcome: 'committed',
+          receipt,
+        };
+      } catch (err) {
+        // Release the executing claim so retries can reconcile cleanly if settlement did not commit.
+        await this.store.releaseDocExportClaim(proposal.id).catch(() => {});
+        throw err;
       }
-      this.onActionProposalCreated?.();
-      return {
-        proposal_id: proposal.id,
-        outcome: 'committed',
-        receipt,
-      };
     } finally {
       this.executingProposalIds.delete(proposalId);
     }
@@ -905,7 +959,8 @@ export function createDbGDriveDropStore(
             FROM records r
             JOIN record_versions v ON v.id = r.current_version_id
            WHERE r.tenant_id = ${tenantId}
-             AND r.kind = 'capture'
+             AND r.kind = 'note'
+             AND v.fields->>'source_channel' = ${GDRIVE_DROP_SOURCE_CHANNEL}
              AND v.fields->>'gdrive_file_id' = ${gdriveFileId}
            LIMIT 1`;
         return row ? { record_id: row.id } : null;
@@ -932,7 +987,8 @@ export function createDbGDriveDropStore(
             FROM records r
             JOIN record_versions v ON v.id = r.current_version_id
            WHERE r.tenant_id = ${tenantId}
-             AND r.kind = 'capture'
+             AND r.kind = 'note'
+             AND v.fields->>'source_channel' = ${GDRIVE_DROP_SOURCE_CHANNEL}
              AND v.fields->>'gdrive_file_id' = ${input.gdrive_file_id}
            LIMIT 1`;
         if (existing) {
@@ -942,7 +998,8 @@ export function createDbGDriveDropStore(
             event_id: '',
             content_hash: existing.content_hash,
             title: existing.title || input.title,
-            kind: 'capture',
+            kind: 'note' as const,
+            record_kind: 'capture' as const,
             source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
             gdrive_file_id: input.gdrive_file_id,
             drop_filename: input.drop_filename,
@@ -969,7 +1026,7 @@ export function createDbGDriveDropStore(
         };
         const content = { fields, body: input.body, attachments: [], trashed: false };
         const created = await createRecord(tx, tenantId, {
-          kind: 'capture',
+          kind: 'note',
           content,
           actor: { id: null, kind: 'system' },
           source: 'import',
@@ -983,14 +1040,15 @@ export function createDbGDriveDropStore(
             },
           },
         });
-        const hash = contentHash(created.recordId, 'capture', content);
+        const hash = contentHash(created.recordId, 'note', content);
         return {
           record_id: created.recordId,
           version_id: created.versionId,
           event_id: created.eventId,
           content_hash: hash,
           title: input.title,
-          kind: 'capture',
+          kind: 'note' as const,
+          record_kind: 'capture' as const,
           source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
           gdrive_file_id: input.gdrive_file_id,
           drop_filename: input.drop_filename,
@@ -1078,7 +1136,7 @@ export function createDbGDriveDropStore(
             FROM records r
             JOIN record_versions v ON v.id = r.current_version_id
            WHERE r.tenant_id = ${tenantId}
-             AND r.kind = 'capture'
+             AND r.kind = 'note'
              AND r.deleted_at IS NULL
              AND v.trashed = false
              AND v.fields->>'source_channel' = ${GDRIVE_DROP_SOURCE_CHANNEL}`;
@@ -1160,6 +1218,86 @@ export function createDbGDriveDropStore(
       return ks.on;
     },
 
+    async claimDocExportProposal(proposalId: string) {
+      return withTenant(sql, tenantId, async (tx) => {
+        await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${tenantId} FOR UPDATE`;
+        const [row] = await tx<{
+          id: string;
+          state: string;
+          outcome: string | null;
+          action_hash: string;
+          about_record_id: string | null;
+        }[]>`
+          SELECT id, state, outcome, action_hash, about_record_id
+            FROM action_proposals
+           WHERE tenant_id = ${tenantId}
+             AND id = ${proposalId}
+             AND action_type = 'doc.export_gdrive'
+           FOR UPDATE`;
+        if (!row || row.state !== 'approved' || row.outcome !== null) {
+          return false;
+        }
+        const [latest] = await tx<{ action: string }[]>`
+          SELECT action
+            FROM audit_events
+           WHERE tenant_id = ${tenantId}
+             AND detail->>'action_proposal_id' = ${proposalId}
+             AND action IN ('doc.export_claimed', 'doc.export_released')
+           ORDER BY seq DESC
+           LIMIT 1`;
+        if (latest?.action === 'doc.export_claimed') {
+          return false;
+        }
+        await appendAuditEvent(tx, tenantId, {
+          actorId: null,
+          actorKind: 'system',
+          action: 'doc.export_claimed',
+          outcome: 'committed',
+          ...(row.about_record_id ? { recordId: row.about_record_id } : {}),
+          contentHash: row.action_hash,
+          detail: { action_proposal_id: row.id },
+        });
+        return true;
+      });
+    },
+
+    async releaseDocExportClaim(proposalId: string) {
+      await withTenant(sql, tenantId, async (tx) => {
+        await tx`SELECT 1 FROM audit_heads WHERE tenant_id = ${tenantId} FOR UPDATE`;
+        const [row] = await tx<{
+          id: string;
+          outcome: string | null;
+          action_hash: string;
+          about_record_id: string | null;
+        }[]>`
+          SELECT id, outcome, action_hash, about_record_id
+            FROM action_proposals
+           WHERE tenant_id = ${tenantId}
+             AND id = ${proposalId}
+           LIMIT 1`;
+        if (!row || row.outcome !== null) return;
+        const [latest] = await tx<{ action: string }[]>`
+          SELECT action
+            FROM audit_events
+           WHERE tenant_id = ${tenantId}
+             AND detail->>'action_proposal_id' = ${proposalId}
+             AND action IN ('doc.export_claimed', 'doc.export_released')
+           ORDER BY seq DESC
+           LIMIT 1`;
+        if (latest?.action !== 'doc.export_claimed') return;
+        await appendAuditEvent(tx, tenantId, {
+          actorId: null,
+          actorKind: 'system',
+          action: 'doc.export_released',
+          outcome: 'failed',
+          ...(row.about_record_id ? { recordId: row.about_record_id } : {}),
+          contentHash: row.action_hash,
+          reason: 'export_execution_interrupted',
+          detail: { action_proposal_id: row.id },
+        });
+      });
+    },
+
     async settleDocExportProposal(proposalId: string, receipt: DocExportExecutionReceipt) {
       return recordsApi.settleDocExportAction(proposalId, receipt as unknown as Record<string, unknown>);
     },
@@ -1212,7 +1350,8 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
             event_id: '',
             content_hash: '',
             title: existing.title,
-            kind: 'capture' as const,
+            kind: 'note' as const,
+            record_kind: 'capture' as const,
             source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
             gdrive_file_id: input.gdrive_file_id,
             drop_filename: input.drop_filename,
@@ -1234,7 +1373,7 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
         ocr_text: input.ocr_text,
         extracted_hints: input.extracted_hints as unknown as Json,
       };
-      const hash = contentHash(recordId, 'capture', {
+      const hash = contentHash(recordId, 'note', {
         fields,
         body: input.body,
         attachments: [],
@@ -1242,7 +1381,7 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
       });
       const stored: StoredDropRecord = {
         record_id: recordId,
-        kind: 'capture',
+        kind: 'note',
         title: input.title,
         body: input.body,
         gdrive_file_id: input.gdrive_file_id,
@@ -1263,7 +1402,8 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
         event_id: eventId,
         content_hash: hash,
         title: input.title,
-        kind: 'capture' as const,
+        kind: 'note' as const,
+        record_kind: 'capture' as const,
         source_channel: GDRIVE_DROP_SOURCE_CHANNEL,
         gdrive_file_id: input.gdrive_file_id,
         drop_filename: input.drop_filename,
@@ -1300,7 +1440,7 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
         id: uuidv7(),
         action_type: 'doc.export_gdrive',
         params,
-        action_hash: sha256Canonical({ action_type: 'doc.export_gdrive', params: params as Json }),
+        action_hash: await actionHash('doc.export_gdrive', params),
         state: 'pending',
         origin: 'agent',
         on_behalf_of: null,
@@ -1323,6 +1463,25 @@ export function createMemoryGDriveDropStore(): GDriveDropStore & {
 
     async isKillSwitchOn() {
       return memStore.killSwitchOn;
+    },
+
+    async claimDocExportProposal(proposalId: string) {
+      const p = proposals.find((item) => item.id === proposalId);
+      if (!p || p.action_type !== 'doc.export_gdrive' || p.state !== 'approved' || p.outcome !== null) {
+        return false;
+      }
+      if (p.receipt && (p.receipt as Record<string, unknown>).state === 'executing') {
+        return false;
+      }
+      p.receipt = { state: 'executing', at: new Date().toISOString() };
+      return true;
+    },
+
+    async releaseDocExportClaim(proposalId: string) {
+      const p = proposals.find((item) => item.id === proposalId);
+      if (p && p.outcome === null && p.receipt && (p.receipt as Record<string, unknown>).state === 'executing') {
+        p.receipt = null;
+      }
     },
 
     async settleDocExportProposal(proposalId: string, receipt: DocExportExecutionReceipt) {

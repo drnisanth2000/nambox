@@ -65,7 +65,10 @@ function OpenCommandPalette({
   const [activeIndex, setActiveIndex] = useState(0)
   const [recordHits, setRecordHits] = useState<SlimRecordItem[]>([])
   const [storyHits, setStoryHits] = useState<LivingStoryItem[]>([])
-  const [semanticHits, setSemanticHits] = useState<SemanticSearchHit[]>([])
+  const [semanticResult, setSemanticResult] = useState<{ query: string; hits: SemanticSearchHit[] }>({
+    query: '',
+    hits: [],
+  })
   const [semanticFallback, setSemanticFallback] = useState(false)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -103,18 +106,18 @@ function OpenCommandPalette({
         void runSemanticSearch({ query: trimmed, limit: 15, silent401: true })
           .then((res) => {
             if (seq === searchSeqRef.current) {
-              setSemanticHits(res.results)
+              setSemanticResult({ query: trimmed, hits: res.results })
               setSemanticFallback(false)
             }
           })
           .catch(() => {
             if (seq === searchSeqRef.current) {
-              setSemanticHits([])
+              setSemanticResult({ query: trimmed, hits: [] })
               setSemanticFallback(true)
             }
           })
       } else if (seq === searchSeqRef.current) {
-        setSemanticHits([])
+        setSemanticResult({ query: '', hits: [] })
         setSemanticFallback(false)
       }
     }, delay)
@@ -233,8 +236,9 @@ function OpenCommandPalette({
         },
       })
     }
-    if (semanticMode && semanticHits.length > 0) {
-      for (const hit of semanticHits) {
+    const trimmedQuery = query.trim()
+    if (semanticMode && semanticResult.query === trimmedQuery && semanticResult.hits.length > 0) {
+      for (const hit of semanticResult.hits) {
         const isMail = hit.kind === 'mail'
         all.push({
           id: `sem:${hit.record_id}`,
@@ -244,7 +248,7 @@ function OpenCommandPalette({
           keywords: `${hit.kind} ${hit.title.toLowerCase()} ${hit.snippet.toLowerCase()} ${hit.workspaces.join(' ').toLowerCase()} ${hit.tags.join(' ').toLowerCase()}`,
           icon: isMail ? 'inbox' : 'box',
           run: () => {
-            navigate(isMail ? '/inbox' : '/mybox')
+            navigate(`${isMail ? '/inbox' : '/mybox'}?record=${encodeURIComponent(hit.record_id)}`)
             onClose()
           },
         })
@@ -271,17 +275,17 @@ function OpenCommandPalette({
         keywords: `${row.kind} ${sender.toLowerCase()} ${senderName.toLowerCase()} ${keptSummary.toLowerCase()} ${title.toLowerCase()} ${row.workspaces.join(' ').toLowerCase()} ${row.tags.join(' ').toLowerCase()}`,
         icon: held ? 'shield' : isMail ? 'inbox' : 'box',
         run: () => {
-          navigate(isMail ? '/inbox' : '/mybox')
+          navigate(`${isMail ? '/inbox' : '/mybox'}?record=${encodeURIComponent(row.id)}`)
           onClose()
         },
       })
     }
-    const q = query.trim().toLowerCase()
+    const q = trimmedQuery.toLowerCase()
     if (!q) return all.slice(0, 20)
     return all.filter(
       (item) => item.group === 'Semantic matches' || item.label.toLowerCase().includes(q) || item.keywords.includes(q),
     )
-  }, [labels, onClose, onOpenNew, query, recordHits, semanticHits, semanticMode, storyHits, workspaces])
+  }, [labels, onClose, onOpenNew, query, recordHits, semanticMode, semanticResult, storyHits, workspaces])
 
   useEffect(() => {
     setActiveIndex(0)

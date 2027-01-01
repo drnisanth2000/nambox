@@ -1303,6 +1303,18 @@ export class ServerApi implements NamBoxApi {
         await tx`UPDATE action_proposals SET state = 'refused', decided_at = ${this.clock.now()},
                  owner_note = ${trimmedNote} WHERE id = ${a.id}`;
       } else {
+        const [latestClaim] = await tx<{ action: string }[]>`
+          SELECT action
+            FROM audit_events
+           WHERE tenant_id = ${this.tenantId}
+             AND detail->>'action_proposal_id' = ${a.id}
+             AND action IN ('doc.export_claimed', 'doc.export_released')
+           ORDER BY seq DESC
+           LIMIT 1`;
+        if (latestClaim?.action === 'doc.export_claimed') {
+          await this._audit(tx, { ...this._about(a), outcome: 'conflicted', reason: 'action_already_running' });
+          throw new ApiError(409, 'proposal_not_pending', 'This action is already executing and cannot be cancelled');
+        }
         const claimed = await tx<{ id: string }[]>`
           SELECT id FROM helper_jobs WHERE action_proposal_id = ${a.id} AND state = 'claimed' LIMIT 1`;
         if (claimed.length > 0) {

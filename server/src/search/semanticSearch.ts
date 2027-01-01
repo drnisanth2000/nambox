@@ -43,7 +43,11 @@ export interface SemanticSearchSource {
    * Implementations MUST exclude phi, vault, encrypted, held, trashed, and internal records
    * in the underlying query (Decision 86/96).
    */
-  loadCandidates(opts: { workspace?: string; maxCandidates: number }): Promise<SearchableDocument[]>;
+  loadCandidates(opts: {
+    workspace?: string;
+    maxCandidates: number;
+    queryTokens?: readonly string[];
+  }): Promise<SearchableDocument[]>;
 }
 
 export interface SemanticSearchQuery {
@@ -101,7 +105,7 @@ function normalizeText(raw: string): string {
   return raw
     .normalize('NFKC')
     .toLowerCase()
-    .replace(/[^a-z0-9\u0900-\u097f]+/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' ')
     .trim();
 }
 
@@ -245,9 +249,14 @@ export class HybridSemanticSearchService {
     const limit = Math.max(1, Math.min(MAX_SEMANTIC_LIMIT, Math.floor(input.limit ?? DEFAULT_SEMANTIC_LIMIT)));
     const workspace = input.workspace?.trim() || undefined;
 
+    const queryTokens = tokenizeForSearch(query);
+    const queryNorm = normalizeText(query);
+    const queryVec = this.backend.embed(query);
+
     const rawCandidates = await this.source.loadCandidates({
       ...(workspace ? { workspace } : {}),
       maxCandidates: this.maxCandidates,
+      queryTokens,
     });
 
     // Defense-in-depth hard privacy filter BEFORE any tokenization, IDF, or scoring (Decision 86/96).
@@ -259,10 +268,6 @@ export class HybridSemanticSearchService {
       }
       return true;
     });
-
-    const queryTokens = tokenizeForSearch(query);
-    const queryNorm = normalizeText(query);
-    const queryVec = this.backend.embed(query);
 
     if (candidates.length === 0) {
       return {
@@ -378,16 +383,27 @@ export class HybridSemanticSearchService {
   }
 }
 
+function escapeLikePattern(token: string): string {
+  return `%${token.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_')}%`;
+}
+
 /**
  * Production Postgres source for hybrid semantic search.
- * Enforces Decision 86/96 hard privacy filters in the SQL WHERE clause BEFORE any rows leave Postgres.
+ * Enforces Decision 86/96 hard privacy filters in the SQL WHERE clause BEFORE any rows leave Postgres,
+ * and unions query-matching older rows with newest eligible rows so older exact matches beyond
+ * `maxCandidates` are never missed.
  */
 export function createPgSemanticSearchSource(sql: Sql, tenantId: string): SemanticSearchSource {
   return {
-    async loadCandidates({ workspace, maxCandidates }) {
+    async loadCandidates({ workspace, maxCandidates, queryTokens }) {
       const cap = Math.max(1, Math.min(MAX_CANDIDATE_RECORDS, maxCandidates));
+      const patterns = [...new Set((queryTokens ?? []).filter((t) => t.length >= 2))]
+        .sort((a, b) => b.length - a.length)
+        .slice(0, 6)
+        .map(escapeLikePattern);
+
       return withTenant(sql, tenantId, async (tx) => {
-        const rows = await tx<{
+        type PgCandidateRow = {
           id: string;
           kind: string;
           fields: Record<string, unknown>;
@@ -397,42 +413,125 @@ export function createPgSemanticSearchSource(sql: Sql, tenantId: string): Semant
           occurred_at: Date | null;
           created_at: Date;
           sensitivity: string;
-        }[]>`
-          SELECT r.id,
-                 r.kind,
-                 v.fields,
-                 v.body,
-                 v.workspaces,
-                 v.tags,
-                 v.occurred_at,
-                 r.created_at,
-                 v.sensitivity
-            FROM records r
-            JOIN record_versions v ON v.id = r.current_version_id
-           WHERE r.tenant_id = ${tenantId}
-             AND r.deleted_at IS NULL
-             AND v.trashed = false
-             AND v.erased_at IS NULL
-             AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
-             AND lower(coalesce(r.kind, '')) NOT IN ('patient', 'vault', 'phi')
-             AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
-             AND v.sensitivity NOT IN ('phi', 'vault')
-             AND v.fields_enc IS NULL
-             AND v.body_enc IS NULL
-             AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
-             AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
-             AND lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault')
-             AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
-             AND lower(btrim(coalesce(v.fields->>'is_phi', 'false'))) <> 'true'
-             AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
-             AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
-             AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
-             AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
-             ${workspace
-               ? tx`AND (${workspace} = ANY(v.workspaces) OR v.fields->'workspaces' @> to_jsonb(ARRAY[${workspace}]::text[]))`
-               : tx``}
-           ORDER BY coalesce(v.occurred_at, r.created_at) DESC
-           LIMIT ${cap}`;
+        };
+
+        const wsClause = workspace
+          ? tx`AND (
+                EXISTS (
+                  SELECT 1 FROM unnest(v.workspaces) ws
+                   WHERE lower(btrim(ws)) = lower(btrim(${workspace}))
+                )
+                OR (
+                  jsonb_typeof(v.fields->'workspaces') = 'array'
+                  AND EXISTS (
+                    SELECT 1 FROM jsonb_array_elements_text(v.fields->'workspaces') ws
+                     WHERE lower(btrim(ws)) = lower(btrim(${workspace}))
+                  )
+                )
+              )`
+          : tx``;
+
+        const rows = patterns.length > 0
+          ? await tx<PgCandidateRow[]>`
+              WITH eligible AS (
+                SELECT r.id,
+                       r.kind,
+                       v.fields,
+                       v.body,
+                       v.workspaces,
+                       v.tags,
+                       v.occurred_at,
+                       r.created_at,
+                       v.sensitivity
+                  FROM records r
+                  JOIN record_versions v ON v.id = r.current_version_id
+                 WHERE r.tenant_id = ${tenantId}
+                   AND r.deleted_at IS NULL
+                   AND v.trashed = false
+                   AND v.erased_at IS NULL
+                   AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
+                   AND lower(coalesce(r.kind, '')) NOT IN ('patient', 'vault', 'phi')
+                   AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
+                   AND v.sensitivity NOT IN ('phi', 'vault')
+                   AND v.fields_enc IS NULL
+                   AND v.body_enc IS NULL
+                   AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
+                   AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
+                   AND lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault')
+                   AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
+                   AND lower(btrim(coalesce(v.fields->>'is_phi', 'false'))) <> 'true'
+                   AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
+                   AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
+                   AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
+                   AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
+                   ${wsClause}
+              ),
+              matched AS (
+                SELECT *, 0 AS priority
+                  FROM eligible
+                 WHERE (
+                   coalesce(fields->>'title', '')
+                   || ' ' || coalesce(fields->>'subject', '')
+                   || ' ' || coalesce(fields->>'drop_filename', '')
+                   || ' ' || coalesce(body, '')
+                 ) ILIKE ANY(${patterns}::text[])
+                 ORDER BY coalesce(occurred_at, created_at) DESC
+                 LIMIT ${cap}
+              ),
+              recent AS (
+                SELECT *, 1 AS priority
+                  FROM eligible
+                 ORDER BY coalesce(occurred_at, created_at) DESC
+                 LIMIT ${cap}
+              ),
+              combined AS (
+                SELECT DISTINCT ON (id)
+                       id, kind, fields, body, workspaces, tags, occurred_at, created_at, sensitivity, priority
+                  FROM (
+                    SELECT * FROM matched
+                    UNION ALL
+                    SELECT * FROM recent
+                  ) u
+                 ORDER BY id, priority ASC
+              )
+              SELECT id, kind, fields, body, workspaces, tags, occurred_at, created_at, sensitivity
+                FROM combined
+               ORDER BY priority ASC, coalesce(occurred_at, created_at) DESC
+               LIMIT ${cap}`
+          : await tx<PgCandidateRow[]>`
+              SELECT r.id,
+                     r.kind,
+                     v.fields,
+                     v.body,
+                     v.workspaces,
+                     v.tags,
+                     v.occurred_at,
+                     r.created_at,
+                     v.sensitivity
+                FROM records r
+                JOIN record_versions v ON v.id = r.current_version_id
+               WHERE r.tenant_id = ${tenantId}
+                 AND r.deleted_at IS NULL
+                 AND v.trashed = false
+                 AND v.erased_at IS NULL
+                 AND r.kind <> ALL(${INTERNAL_RECORD_KINDS_PG}::text[])
+                 AND lower(coalesce(r.kind, '')) NOT IN ('patient', 'vault', 'phi')
+                 AND lower(coalesce(v.record_kind, '')) NOT IN ('patient', 'vault', 'phi')
+                 AND v.sensitivity NOT IN ('phi', 'vault')
+                 AND v.fields_enc IS NULL
+                 AND v.body_enc IS NULL
+                 AND v.fields->'held' IS DISTINCT FROM 'true'::jsonb
+                 AND NOT coalesce(jsonb_typeof(v.fields->'held') = 'string' AND btrim(v.fields->>'held') <> '', false)
+                 AND lower(btrim(coalesce(v.fields->>'sensitivity', 'normal'))) NOT IN ('phi', 'vault')
+                 AND lower(btrim(coalesce(v.fields->>'patient_classified', 'false'))) <> 'true'
+                 AND lower(btrim(coalesce(v.fields->>'is_phi', 'false'))) <> 'true'
+                 AND lower(btrim(coalesce(v.fields->>'telemetry_excluded', 'false'))) <> 'true'
+                 AND lower(btrim(coalesce(v.fields->>'classified', 'false'))) <> 'true'
+                 AND lower(btrim(coalesce(v.fields->>'patient_mode', 'false'))) <> 'true'
+                 AND lower(btrim(coalesce(v.fields->>'is_patient', 'false'))) <> 'true'
+                 ${wsClause}
+               ORDER BY coalesce(v.occurred_at, r.created_at) DESC
+               LIMIT ${cap}`;
 
         const flagIsTrue = (val: unknown): boolean =>
           val === true || (typeof val === 'string' && val.trim().toLowerCase() === 'true');

@@ -196,4 +196,31 @@ describe('Privacy-First Hybrid Semantic Search (V2-37, Decision 86/96)', () => {
     });
     expect(badLimitRes.status).toBe(422);
   });
+
+  it('preserves Tamil and Malayalam Unicode Indic scripts in tokens and semantic n-grams', async () => {
+    const service = new HybridSemanticSearchService({
+      source: createMemorySemanticSearchSource([
+        makeDoc({
+          record_id: 'rec-ta',
+          title: 'மருத்துவமனை ரசீது ஏப்ரல்',
+          body: 'சென்னை மருத்துவ கருவி பில்',
+          workspaces: ['Clinic'],
+        }),
+        makeDoc({
+          record_id: 'rec-ml',
+          title: 'ക്ലിനിക് ബിൽ രസീത്',
+          body: 'കൊച്ചി ലാബ് ഉപകരണങ്ങൾ',
+          workspaces: ['Clinic'],
+        }),
+      ]),
+    });
+
+    const taRes = await service.search({ query: 'மருத்துவமனை ரசீது' });
+    expect(taRes.results[0]?.record_id).toBe('rec-ta');
+    expect(taRes.results[0]?.score).toBeGreaterThan(0.5);
+
+    const mlRes = await service.search({ query: 'ക്ലിനിക് രസീത്' });
+    expect(mlRes.results[0]?.record_id).toBe('rec-ml');
+    expect(mlRes.results[0]?.score).toBeGreaterThan(0.5);
+  });
 });

@@ -127,6 +127,15 @@ export function GDriveInboxDropCard({
       } else {
         setMessage(summary.text)
       }
+      // Re-fetch authoritative status after sync so imported counts stay accurate across retries/dedup.
+      try {
+        const fresh = await loadStatus()
+        if (fresh && typeof fresh === 'object') {
+          setStatus(fresh)
+        }
+      } catch {
+        // Keep optimistic sync state if follow-up status refresh fails transiently.
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not sync Google Drive Inbox-Drop.')
     } finally {
@@ -145,7 +154,7 @@ export function GDriveInboxDropCard({
         </span>
       </div>
       <p className={css.cardLead}>
-        Drop receipts, flyers, or notes into <code>{status.folder_path}</code> from your phone or computer — NamBox imports them on the server even when your laptop is closed.
+        NamBox checks <code>{status.folder_path}</code> on the server even when your laptop is closed. Under NamBox&apos;s least-privilege <code>drive.file</code> scope, sync sees files created or shared via NamBox (and Picker or Shortcut uploads); broader manual Drive-app folder reading requires a future opt-in scope upgrade.
       </p>
 
       {loadError ? (

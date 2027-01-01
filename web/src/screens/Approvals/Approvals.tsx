@@ -636,6 +636,24 @@ export function ActionParams({
       rows.push({ label: 'Folder', value: str(p.folder) })
       rows.push({ label: 'File name', value: str(p.file_name) })
       if (str(p.suggested_category)) rows.push({ label: 'Category', value: str(p.suggested_category) })
+      if (typeof p.markdown_body === 'string' && p.markdown_body.trim()) {
+        rows.push({
+          label: 'Document preview',
+          value: (
+            <pre
+              style={{
+                margin: 0,
+                whiteSpace: 'pre-wrap',
+                fontFamily: 'inherit',
+                maxHeight: 220,
+                overflowY: 'auto',
+              }}
+            >
+              {p.markdown_body}
+            </pre>
+          ),
+        })
+      }
       break
     }
     case 'mcp.capture': {

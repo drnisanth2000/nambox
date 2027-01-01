@@ -92,15 +92,23 @@ describe('Privacy-First Hybrid Semantic Search real Postgres integration (V2-37,
     await seed(tenantId, 'parser_template', { title: 'Internal Template', workspaces: ['Clinic'] });
     await seed(otherTenantId, 'capture', { title: 'Other Tenant Invoice', workspaces: ['Clinic'] });
 
-    const service = new HybridSemanticSearchService({
-      source: createPgSemanticSearchSource(appSql, tenantId),
+    const source = createPgSemanticSearchSource(appSql, tenantId);
+    // Direct SQL assertion (Finding #12): proves Postgres itself excluded all protected/trashed/internal/other-tenant rows BEFORE JS!
+    const directCandidates = await source.loadCandidates({
+      workspace: 'clinic', // case-insensitive workspace check (Finding #14)
+      maxCandidates: 50,
+      queryTokens: ['autoclave', 'calibration', 'invoice'],
     });
+    expect(directCandidates).toHaveLength(1);
+    expect(directCandidates[0]?.record_id).toBe(allowedId);
+
+    const service = new HybridSemanticSearchService({ source });
     const app = createApp({ semanticSearch: { service } });
 
     const res = await app.request('/api/v1/search/semantic', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
-      body: JSON.stringify({ query: keyword, workspace: 'Clinic', limit: 20 }),
+      body: JSON.stringify({ query: keyword, workspace: 'clinic', limit: 20 }),
     });
     expect(res.status).toBe(200);
     const json = (await res.json()) as {
@@ -112,5 +120,57 @@ describe('Privacy-First Hybrid Semantic Search real Postgres integration (V2-37,
     expect(json.total_candidates).toBe(1);
     expect(json.results).toHaveLength(1);
     expect(json.results[0]?.record_id).toBe(allowedId);
+  });
+
+  it('finds an older exact-title record even when more than maxCandidates newer records exist (Finding #6)', async () => {
+    const appSql = db.as('nambox_app');
+    const oldCreated = await withTenant(appSql, tenantId, (tx) =>
+      createRecord(tx, tenantId, {
+        kind: 'note',
+        content: {
+          fields: {
+            title: 'Rare Legacy Boiler Certificate 2021',
+            workspaces: ['Company'],
+            occurred_at: '2021-04-10T00:00:00.000Z',
+          },
+          body: 'Archived boiler inspection certificate.',
+          attachments: [],
+          trashed: false,
+        },
+        actor: { id: tenantId, kind: 'owner' },
+        source: 'create',
+        action: 'record.create',
+      }),
+    );
+
+    // Seed 5 newer unrelated records in the same workspace, then search with maxCandidates: 3
+    for (let i = 0; i < 5; i += 1) {
+      await withTenant(appSql, tenantId, (tx) =>
+        createRecord(tx, tenantId, {
+          kind: 'note',
+          content: {
+            fields: {
+              title: `Newer Weekly Update ${i}`,
+              workspaces: ['Company'],
+              occurred_at: `2026-08-0${i + 1}T00:00:00.000Z`,
+            },
+            body: 'Routine weekly notes.',
+            attachments: [],
+            trashed: false,
+          },
+          actor: { id: tenantId, kind: 'owner' },
+          source: 'create',
+          action: 'record.create',
+        }),
+      );
+    }
+
+    const service = new HybridSemanticSearchService({
+      source: createPgSemanticSearchSource(appSql, tenantId),
+      maxCandidates: 3,
+    });
+    const res = await service.search({ query: 'boiler certificate', workspace: 'company' });
+    expect(res.results.some((r) => r.record_id === oldCreated.recordId)).toBe(true);
+    expect(res.results[0]?.record_id).toBe(oldCreated.recordId);
   });
 });

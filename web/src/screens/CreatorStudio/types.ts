@@ -106,6 +106,32 @@ export interface EngagementItem {
   status: 'pending' | 'approved_sent' | 'escalated_manual'
 }
 
+export function isHumanOnlyEscalation(
+  item: Pick<EngagementItem, 'intent' | 'suppressAutoDm' | 'priority'>,
+): boolean {
+  return (
+    item.intent === 'escalate_human_only'
+    || item.suppressAutoDm
+    || item.priority === 'urgent_human'
+  )
+}
+
+export const ENGAGEMENT_INTENT_LABELS: Record<EngagementIntent, string> = {
+  appreciation: 'Appreciation',
+  enquiry: 'Enquiry',
+  lead: 'Lead',
+  disagreement: 'Disagreement',
+  escalate_human_only: 'Escalate (Human Only)',
+  spam: 'Spam',
+}
+
+export const ENGAGEMENT_PRIORITY_LABELS: Record<EngagementItem['priority'], string> = {
+  urgent_human: 'Urgent (Human)',
+  high: 'High',
+  normal: 'Normal',
+  low: 'Low',
+}
+
 export interface NeedsYouItem {
   id: string
   title: string

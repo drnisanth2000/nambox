@@ -1,7 +1,7 @@
 // NamBox Creator Pack (Block 7B) — Unified Creator Studio screen (/creator).
 // Combines 6-Tile Home, Needs-You Strip, Campaign Deliverables + Scene Inspector,
 // 10-Step Interactive Living Story Stepper, and 3-Box Engagement Triage Cards.
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Icon } from '../../app/icons'
 import { CampaignDeliverablesCard } from './CampaignDeliverablesCard'
 import { ContentStudioHome } from './ContentStudioHome'
@@ -9,6 +9,7 @@ import { EngagementResponseCard } from './EngagementResponseCard'
 import { EpisodePipelineStepper } from './EpisodePipelineStepper'
 import {
   CREATOR_TILES,
+  isHumanOnlyEscalation,
   SYNTHETIC_CAMPAIGN,
   SYNTHETIC_ENGAGEMENT_ITEMS,
   SYNTHETIC_NEEDS_YOU,
@@ -28,6 +29,11 @@ export interface CreatorStudioProps {
 export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps) {
   const [activeTile, setActiveTile] = useState<CreatorTileId>(initialTile)
   const [showMobileStepper, setShowMobileStepper] = useState(false)
+
+  useEffect(() => {
+    setActiveTile(initialTile)
+  }, [initialTile])
+
   const [campaign, setCampaign] = useState<ContentCampaign>(() => ({
     ...SYNTHETIC_CAMPAIGN,
     deliverables: SYNTHETIC_CAMPAIGN.deliverables.map((d) => ({ ...d })),
@@ -93,7 +99,7 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
   function handleApproveEngagementSend(id: string, replyText: string) {
     setEngagementItems((prev) =>
       prev.map((item) =>
-        item.id === id && item.intent !== 'escalate_human_only'
+        item.id === id && !isHumanOnlyEscalation(item)
           ? { ...item, suggestedReply: replyText, status: 'approved_sent' }
           : item,
       ),
@@ -150,6 +156,8 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
           <button
             type="button"
             className={`${css.navBtn} ${css.mobileStepperToggle}`}
+            data-testid="mobile-stepper-toggle"
+            aria-expanded={showMobileStepper}
             onClick={() => setShowMobileStepper((v) => !v)}
           >
             <Icon name="layers" size={13} />
@@ -159,7 +167,7 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
       </header>
 
       <div className={css.bodyGrid}>
-        <main className={css.mainColumn}>
+        <div className={css.mainColumn}>
           <ContentStudioHome
             activeTile={activeTile}
             needsYouItems={pendingNeedsYou}
@@ -213,9 +221,12 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
               onUpdateDeliverable={handleUpdateDeliverable}
             />
           )}
-        </main>
+        </div>
 
-        <div style={showMobileStepper ? { display: 'block' } : undefined}>
+        <div
+          className={`${css.stepperWrap} ${showMobileStepper ? css.stepperWrapOpen : ''}`}
+          data-testid="stepper-wrapper"
+        >
           <EpisodePipelineStepper
             episodeCode={campaign.episodeCode}
             steps={steps}

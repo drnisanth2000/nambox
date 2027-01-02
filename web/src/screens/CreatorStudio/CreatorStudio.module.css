@@ -587,6 +587,10 @@
   gap: 8px;
 }
 
+.stepperWrap {
+  display: block;
+}
+
 .mobileStepperToggle {
   display: none;
 }
@@ -602,6 +606,18 @@
 
   .mobileStepperToggle {
     display: inline-flex;
+  }
+
+  .stepperWrap {
+    display: none;
+  }
+
+  .stepperWrapOpen {
+    display: block;
+  }
+
+  .stepperDrawer {
+    position: static;
   }
 }
 

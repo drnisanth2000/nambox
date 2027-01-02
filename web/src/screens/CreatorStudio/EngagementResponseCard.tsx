@@ -1,8 +1,13 @@
 // NamBox Creator Pack (Block 7B) — 3-Box Stacked AI-Assisted Engagement Response Card.
 // Enforces hard human-only clinical/legal/press escalation lock ("Auto-DM suppressed").
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Icon } from '../../app/icons'
-import type { EngagementItem } from './types'
+import {
+  ENGAGEMENT_INTENT_LABELS,
+  ENGAGEMENT_PRIORITY_LABELS,
+  isHumanOnlyEscalation,
+  type EngagementItem,
+} from './types'
 import css from './CreatorStudio.module.css'
 
 export interface EngagementResponseCardProps {
@@ -19,7 +24,12 @@ export function EngagementResponseCard({
   const [editing, setEditing] = useState(false)
   const [draftReply, setDraftReply] = useState(item.suggestedReply ?? '')
 
-  const isEscalated = item.intent === 'escalate_human_only'
+  useEffect(() => {
+    setDraftReply(item.suggestedReply ?? '')
+    setEditing(false)
+  }, [item.id, item.suggestedReply])
+
+  const isEscalated = isHumanOnlyEscalation(item)
   const isCompleted = item.status !== 'pending'
 
   return (
@@ -60,7 +70,7 @@ export function EngagementResponseCard({
             Category: {item.category}
           </span>
           <span className={`${css.pill} ${isEscalated ? css.pillRed : css.pillPurple}`}>
-            Intent: {item.intent}
+            Intent: {ENGAGEMENT_INTENT_LABELS[item.intent]}
           </span>
           <span
             className={`${css.pill} ${
@@ -71,7 +81,7 @@ export function EngagementResponseCard({
                   : css.pillGreen
             }`}
           >
-            Priority: {item.priority}
+            Priority: {ENGAGEMENT_PRIORITY_LABELS[item.priority]}
           </span>
         </div>
         {isEscalated ? (
@@ -88,7 +98,7 @@ export function EngagementResponseCard({
       {/* Box 3: AI suggested reply */}
       <div className={css.responseBox}>
         <span className={css.responseBoxLabel}>3. AI suggested reply</span>
-        {editing ? (
+        {editing && !isEscalated && !isCompleted ? (
           <textarea
             className={css.replyTextarea}
             aria-label="Edit suggested reply"

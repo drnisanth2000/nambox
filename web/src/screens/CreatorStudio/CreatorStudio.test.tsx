@@ -1,15 +1,17 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CreatorStudio } from './CreatorStudio'
+import { EngagementResponseCard } from './EngagementResponseCard'
+import { SYNTHETIC_ENGAGEMENT_ITEMS } from './types'
 
 afterEach(() => {
   cleanup()
 })
 
 describe('CreatorStudio (Block 7B)', () => {
-  it('renders the 6-Tile Content Studio Home and switches tiles cleanly', () => {
-    render(<CreatorStudio />)
+  it('renders the 6-Tile Content Studio Home, syncs initialTile prop changes, and toggles mobile stepper', () => {
+    const { rerender } = render(<CreatorStudio initialTile="production" />)
 
     expect(screen.getByRole('heading', { name: 'Creator Studio' })).toBeTruthy()
     expect(screen.getByTestId('creator-tile-inbox')).toBeTruthy()
@@ -18,6 +20,20 @@ describe('CreatorStudio (Block 7B)', () => {
     expect(screen.getByTestId('creator-tile-publishing')).toBeTruthy()
     expect(screen.getByTestId('creator-tile-engagement')).toBeTruthy()
     expect(screen.getByTestId('creator-tile-intelligence')).toBeTruthy()
+
+    // Mobile stepper toggle flips aria-expanded & stepperWrapOpen class
+    const toggleBtn = screen.getByTestId('mobile-stepper-toggle')
+    const wrapper = screen.getByTestId('stepper-wrapper')
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(wrapper.className).not.toContain('stepperWrapOpen')
+    fireEvent.click(toggleBtn)
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+    expect(wrapper.className).toContain('stepperWrapOpen')
+
+    // URL query / initialTile prop update syncs activeTile while mounted
+    rerender(<CreatorStudio initialTile="engagement" />)
+    expect(screen.getByTestId('creator-tile-engagement').getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('engagement-card-eng_clinical_1')).toBeTruthy()
 
     // Switch to Intelligence tile
     fireEvent.click(screen.getByTestId('creator-tile-intelligence'))
@@ -65,8 +81,12 @@ describe('CreatorStudio (Block 7B)', () => {
     expect(captionsBtn.textContent).toContain('OFF')
   })
 
-  it('enforces hard clinical escalation lock on 3-Box Engagement Card while allowing normal lead approval', () => {
+  it('enforces hard clinical escalation lock with human-readable labels while allowing normal lead approval', () => {
     render(<CreatorStudio initialTile="engagement" />)
+
+    // Human-readable Intent & Priority pills (no raw snake_case enum strings)
+    expect(screen.getByText('Intent: Escalate (Human Only)')).toBeTruthy()
+    expect(screen.getByText('Priority: Urgent (Human)')).toBeTruthy()
 
     // Clinical escalation card: Approve & Send is disabled and Auto-DM suppressed banner is visible
     expect(screen.getByTestId('escalation-lock-eng_clinical_1').textContent).toContain('Auto-DM suppressed')
@@ -83,5 +103,37 @@ describe('CreatorStudio (Block 7B)', () => {
     fireEvent.change(textarea, { target: { value: 'Synthetic custom reply for clinic lead.' } })
     fireEvent.click(screen.getByTestId('approve-send-eng_lead_2'))
     expect(screen.getByText('Approved & Queued')).toBeTruthy()
+  })
+
+  it('resets draftReply/editing on item prop change and locks fail-closed when suppressAutoDm is true', () => {
+    const onApprove = vi.fn()
+    const onAck = vi.fn()
+    const leadItem = SYNTHETIC_ENGAGEMENT_ITEMS[1]!
+    const enquiryItem = SYNTHETIC_ENGAGEMENT_ITEMS[2]!
+
+    const { rerender } = render(
+      <EngagementResponseCard item={leadItem} onApproveSend={onApprove} onAcknowledgeEscalation={onAck} />,
+    )
+    fireEvent.click(screen.getByTestId(`edit-reply-${leadItem.id}`))
+    const box = screen.getByLabelText('Edit suggested reply') as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'Stale draft for lead' } })
+
+    // Switching item prop in place resets editing=false and loads new suggestedReply
+    rerender(
+      <EngagementResponseCard item={enquiryItem} onApproveSend={onApprove} onAcknowledgeEscalation={onAck} />,
+    )
+    expect(screen.queryByLabelText('Edit suggested reply')).toBeNull()
+    expect(screen.getByText(enquiryItem.suggestedReply!)).toBeTruthy()
+
+    // Even if intent is 'enquiry', suppressAutoDm: true must fail-closed and lock Approve & Send
+    rerender(
+      <EngagementResponseCard
+        item={{ ...enquiryItem, id: 'eng_suppressed', suppressAutoDm: true }}
+        onApproveSend={onApprove}
+        onAcknowledgeEscalation={onAck}
+      />,
+    )
+    expect(screen.getByTestId('escalation-lock-eng_suppressed')).toBeTruthy()
+    expect((screen.getByTestId('approve-send-eng_suppressed') as HTMLButtonElement).disabled).toBe(true)
   })
 })

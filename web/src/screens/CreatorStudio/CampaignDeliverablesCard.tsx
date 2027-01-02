@@ -25,6 +25,7 @@ export interface CampaignDeliverablesCardProps {
   selectedDeliverableId: string
   onSelectDeliverable: (id: string) => void
   onRegenerateDeliverable: (id: string) => void
+  onMarkReadyForReview: (id: string) => void
   onApproveDeliverable: (id: string) => void
   onUpdateDeliverable: (
     id: string,
@@ -37,6 +38,7 @@ export function CampaignDeliverablesCard({
   selectedDeliverableId,
   onSelectDeliverable,
   onRegenerateDeliverable,
+  onMarkReadyForReview,
   onApproveDeliverable,
   onUpdateDeliverable,
 }: CampaignDeliverablesCardProps) {
@@ -106,7 +108,18 @@ export function CampaignDeliverablesCard({
                   <Icon name="refresh" size={13} />
                   Regenerate
                 </button>
-                {item.status !== 'approved' && item.status !== 'scheduled' && item.status !== 'published' ? (
+                {item.status === 'in_production' ? (
+                  <button
+                    type="button"
+                    className={css.smallBtn}
+                    data-testid={`mark-ready-${item.id}`}
+                    onClick={() => onMarkReadyForReview(item.id)}
+                  >
+                    <Icon name="checkCircle" size={13} />
+                    Mark Ready
+                  </button>
+                ) : null}
+                {item.status === 'ready_for_review' ? (
                   <button
                     type="button"
                     className={css.primaryBtn}

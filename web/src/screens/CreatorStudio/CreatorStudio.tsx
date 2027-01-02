@@ -60,11 +60,22 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
     }))
   }
 
+  function handleMarkReadyForReview(id: string) {
+    setCampaign((prev) => ({
+      ...prev,
+      deliverables: prev.deliverables.map((d) =>
+        d.id === id && d.status === 'in_production'
+          ? { ...d, status: 'ready_for_review' }
+          : d,
+      ),
+    }))
+  }
+
   function handleApproveDeliverable(id: string) {
     setCampaign((prev) => ({
       ...prev,
       deliverables: prev.deliverables.map((d) =>
-        d.id === id ? { ...d, status: 'approved' } : d,
+        d.id === id && d.status === 'ready_for_review' ? { ...d, status: 'approved' } : d,
       ),
     }))
   }
@@ -75,25 +86,40 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
   ) {
     setCampaign((prev) => ({
       ...prev,
-      deliverables: prev.deliverables.map((d) => (d.id === id ? { ...d, ...patch } : d)),
+      deliverables: prev.deliverables.map((d) => {
+        if (d.id !== id) return d
+        const needsReapproval =
+          d.status === 'approved' || d.status === 'scheduled' || d.status === 'published'
+        return {
+          ...d,
+          ...patch,
+          ...(needsReapproval ? { status: 'ready_for_review' as const, version: d.version + 1 } : {}),
+        }
+      }),
     }))
   }
 
   function handleApproveGate(stepNumber: number) {
-    setSteps((prev) =>
-      prev.map((s) => {
+    setSteps((prev) => {
+      const next = prev.map((s) => ({ ...s }))
+      let advancing = false
+      for (const s of next) {
         if (s.stepNumber === stepNumber) {
-          return { ...s, status: 'auto_done', shortStatus: 'Approved by owner' }
+          s.status = 'auto_done'
+          s.shortStatus = 'Approved by owner'
+          advancing = true
+          continue
         }
-        if (s.stepNumber === stepNumber + 1 && s.status === 'queued') {
-          return {
-            ...s,
-            status: s.requiresHumanGate ? 'human_gate' : 'auto_done',
+        if (advancing && s.status === 'queued') {
+          if (s.requiresHumanGate) {
+            s.status = 'human_gate'
+            break
           }
+          s.status = 'auto_done'
         }
-        return s
-      }),
-    )
+      }
+      return next
+    })
   }
 
   function handleApproveEngagementSend(id: string, replyText: string) {
@@ -217,6 +243,7 @@ export function CreatorStudio({ initialTile = 'production' }: CreatorStudioProps
               selectedDeliverableId={selectedDeliverableId}
               onSelectDeliverable={setSelectedDeliverableId}
               onRegenerateDeliverable={handleRegenerateDeliverable}
+              onMarkReadyForReview={handleMarkReadyForReview}
               onApproveDeliverable={handleApproveDeliverable}
               onUpdateDeliverable={handleUpdateDeliverable}
             />

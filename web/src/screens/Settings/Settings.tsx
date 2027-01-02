@@ -654,6 +654,35 @@ export function Settings({ preferences, onPreferences }: SettingsProps = {}) {
               </button>
             </div>
           </section>
+
+          <section className={css.card} aria-labelledby="settings-creator-pack" data-testid="settings-creator-pack-card">
+            <h2 id="settings-creator-pack" className={css.cardTitle}>
+              Creator Studio pack
+            </h2>
+            <p className={css.cardLead}>
+              Show the Creator Studio tab in the left sidebar for the 6-module content studio, 10-step pipeline guide, and engagement triage.
+            </p>
+            <div className={css.segmented} role="group" aria-label="Creator pack visibility">
+              <button
+                type="button"
+                className={css.segment}
+                aria-pressed={activePrefs.creatorPackEnabled === true}
+                data-testid="creator-pack-on"
+                onClick={() => updatePreferences((p) => ({ ...p, creatorPackEnabled: true }))}
+              >
+                Enabled
+              </button>
+              <button
+                type="button"
+                className={css.segment}
+                aria-pressed={activePrefs.creatorPackEnabled !== true}
+                data-testid="creator-pack-off"
+                onClick={() => updatePreferences((p) => ({ ...p, creatorPackEnabled: false }))}
+              >
+                Hidden
+              </button>
+            </div>
+          </section>
         </div>
       </div>
     </div>

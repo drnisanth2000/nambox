@@ -51,9 +51,12 @@ describe('CreatorStudio (Block 7B)', () => {
     expect(step5Details.textContent).toContain('When')
     expect(step5Details.textContent).toContain('Why')
 
-    // Approve Human Gate #5
+    // Approve Human Gate #5 -> Step 6 completes automatically and Step 7 activates as next human gate
     fireEvent.click(screen.getByTestId('approve-gate-5'))
     expect(screen.getByText('Approved by owner')).toBeTruthy()
+    const step7Trigger = screen.getByTestId('pipeline-step-7').querySelector('button')!
+    fireEvent.click(step7Trigger)
+    expect(screen.getByTestId('approve-gate-7')).toBeTruthy()
 
     // Click Step 8 to inspect DM Trigger guardrail & What/How/When/Why
     const step8Trigger = screen.getByTestId('pipeline-step-8').querySelector('button')!
@@ -61,24 +64,33 @@ describe('CreatorStudio (Block 7B)', () => {
     expect(screen.getByTestId('pipeline-step-details-8').textContent).toContain('Comment-to-DM')
   })
 
-  it('regenerates a single deliverable independently without resetting approved sibling deliverables', () => {
+  it('regenerates a single deliverable independently, gates Approve to ready_for_review, and invalidates approval on edit', () => {
     render(<CreatorStudio initialTile="production" />)
 
-    // YouTube Master starts Approved; IG Carousel starts In Production (v1)
+    // YouTube Master starts Approved; IG Carousel starts In Production (v1) with Mark Ready (not Approve)
     expect(screen.getByTestId('deliverable-status-deliv_yt_16x9').textContent).toBe('Approved')
     expect(screen.getByTestId('deliverable-row-deliv_ig_carousel').textContent).toContain('v1')
+    expect(screen.queryByTestId('approve-deliv_ig_carousel')).toBeNull()
+    expect(screen.getByTestId('mark-ready-deliv_ig_carousel')).toBeTruthy()
 
-    // Regenerate ONLY IG Carousel
+    // Regenerate ONLY IG Carousel -> stays in_production (v2), then Mark Ready -> Approve works
     fireEvent.click(screen.getByTestId('regen-deliv_ig_carousel'))
     expect(screen.getByTestId('deliverable-row-deliv_ig_carousel').textContent).toContain('v2')
-    // Sibling YouTube Master remains Approved!
     expect(screen.getByTestId('deliverable-status-deliv_yt_16x9').textContent).toBe('Approved')
+    fireEvent.click(screen.getByTestId('mark-ready-deliv_ig_carousel'))
+    expect(screen.getByTestId('deliverable-status-deliv_ig_carousel').textContent).toBe('Ready for Review')
+    fireEvent.click(screen.getByTestId('approve-deliv_ig_carousel'))
+    expect(screen.getByTestId('deliverable-status-deliv_ig_carousel').textContent).toBe('Approved')
 
-    // Scene Inspector: toggle Closed Captions
+    // Scene Inspector: toggling Closed Captions on approved YouTube Master invalidates approval -> Ready for Review
     const captionsBtn = screen.getByRole('button', { name: /Closed Captions:/i })
     expect(captionsBtn.textContent).toContain('ON')
     fireEvent.click(captionsBtn)
     expect(captionsBtn.textContent).toContain('OFF')
+    expect(screen.getByTestId('deliverable-status-deliv_yt_16x9').textContent).toBe('Ready for Review')
+    expect(screen.getByTestId('approve-deliv_yt_16x9')).toBeTruthy()
+    // Sibling IG Carousel remains Approved
+    expect(screen.getByTestId('deliverable-status-deliv_ig_carousel').textContent).toBe('Approved')
   })
 
   it('enforces hard clinical escalation lock with human-readable labels while allowing normal lead approval', () => {

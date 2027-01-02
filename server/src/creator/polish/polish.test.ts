@@ -409,10 +409,26 @@ describe('Creator Pack Block 7A — Looping GIF/MP4, Multi-Language Dubbing, Tri
     expect(classifyEngagementMessage('I have che\u2060st pain, contact me').intent).toBe('escalate_human_only');
     expect(classifyEngagementMessage('I have che\u034fst pain, contact me').intent).toBe('escalate_human_only');
 
-    // Ordinary clinical phrasing, plural press, and Hindi clinical questions escalate fail-closed
+    // Ordinary clinical phrasing, plural press, and Hindi clinical questions escalate fail-closed;
+    // course requests remain commercial leads
     expect(classifyEngagementMessage('Can I take metformin while pregnant?').intent).toBe('escalate_human_only');
+    expect(classifyEngagementMessage('Can I take your course? Please share the course link').intent).toBe('lead');
     expect(classifyEngagementMessage('मुझे सीने में दर्द है, क्या करूँ?').intent).toBe('escalate_human_only');
     expect(classifyEngagementMessage('We are journalists requesting an interview').intent).toBe('escalate_human_only');
+
+    // NFC vs NFD Unicode normalization clusters café and cafe\u0301 together,
+    // and weighted response times reflect responses_sent counts
+    const weightedSla = buildFullAiLearningReport(
+      [
+        { ...lowPost('EP016'), responses_sent: 99, avg_response_time_minutes: 2880 },
+        { ...lowPost('EP017'), responses_sent: 1, avg_response_time_minutes: 0 },
+      ],
+      ['Best café habits for doctors?', 'Best cafe\u0301 habits for doctors?', 'Best café habits for doctors?'],
+      { minFaqClusterSize: 3, now: FIXED_NOW },
+    );
+    expect(weightedSla.avg_response_time_minutes).toBe(2851.2);
+    expect(weightedSla.response_sla_24h_met).toBe(false);
+    expect(weightedSla.faq_followup_suggestions).toHaveLength(1);
 
     expect(() =>
       buildFullAiLearningReport(

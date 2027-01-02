@@ -14,6 +14,7 @@ const STOP_WORDS = new Set([
 function tokenizeTitle(title: string): Set<string> {
   return new Set(
     sanitizeSingleLine(title)
+      .normalize('NFC')
       .toLowerCase()
       .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' ')
       .split(/\s+/)

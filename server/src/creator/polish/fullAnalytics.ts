@@ -33,6 +33,7 @@ export const FullPostMetricsSchema = z.object({
   // Audience performance
   dms_received: z.number().int().min(0),
   enquiries_generated: z.number().int().min(0),
+  responses_sent: z.number().int().min(0).optional(),
   avg_response_time_minutes: z.number().min(0),
   unanswered_messages: z.number().int().min(0),
   positive_sentiment_pct: z.number().min(0).max(100),
@@ -81,6 +82,7 @@ function extractFaqTokens(question: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const tok of sanitizeSingleLine(question)
+    .normalize('NFC')
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' ')
     .split(/\s+/)) {
@@ -235,7 +237,8 @@ export function buildFullAiLearningReport(
   let followerGrowth = 0;
   let totalDms = 0;
   let totalEnquiries = 0;
-  let responseMinSum = 0;
+  let weightedResponseMinSum = 0;
+  let responseWeightSum = 0;
   let totalUnanswered = 0;
   let posSentSum = 0;
 
@@ -246,7 +249,9 @@ export function buildFullAiLearningReport(
     followerGrowth += p.follower_growth;
     totalDms += p.dms_received;
     totalEnquiries += p.enquiries_generated;
-    responseMinSum += p.avg_response_time_minutes;
+    const weight = p.responses_sent !== undefined ? p.responses_sent : 1;
+    weightedResponseMinSum += p.avg_response_time_minutes * weight;
+    responseWeightSum += weight;
     totalUnanswered += p.unanswered_messages;
     posSentSum += p.positive_sentiment_pct;
 
@@ -267,7 +272,7 @@ export function buildFullAiLearningReport(
 
   const n = posts.length;
   const avgEngRate = n > 0 ? Number((engRateSum / n).toFixed(2)) : 0;
-  const rawAvgResponseMin = n > 0 ? responseMinSum / n : 0;
+  const rawAvgResponseMin = responseWeightSum > 0 ? weightedResponseMinSum / responseWeightSum : 0;
   const avgResponseMin = Number(rawAvgResponseMin.toFixed(1));
   const avgPosSent = n > 0 ? Number((posSentSum / n).toFixed(1)) : 0;
 

@@ -21,7 +21,7 @@ const SPAM_RE =
   /\b(crypto\s+signals?|whatsapp\s+me\s+for\s+forex|guaranteed\s+bitcoin|dm\s+for\s+promo|earn\s+\$?\d+\s+daily|click\s+my\s+bio\s+link)\b/i;
 
 const CLINICAL_LEGAL_PRESS_ESCALATION_RE =
-  /\b(my\s+(?:father|mother|son|daughter|husband|wife|child|baby|bp|blood\s+pressure|sugar|hba1c|ecg|mri|ct\s+scan|report|symptoms?)|chest\s+pain|shortness\s+of\s+breath|what\s+dose|dosage\s+for\s+me|can\s+i\s+take\b|while\s+pregnant|pregnancy|breastfeeding|side\s+effects?\s+of|should\s+i\s+stop\s+(?:taking|my)|prescribe|prescription|diagnos(?:e|is)\s+me|metformin|insulin|telmisartan|amlodipine|statin|antibiotic|legal\s+notice|defamation|lawyers?|press\s+inquir(?:y|ies)|journalists?|interviews?\s+request|requesting\s+an\s+interview|malpractice)\b/i;
+  /\b(my\s+(?:father|mother|son|daughter|husband|wife|child|baby|bp|blood\s+pressure|sugar|hba1c|ecg|mri|ct\s+scan|report|symptoms?)|chest\s+pain|shortness\s+of\s+breath|what\s+dose|dosage\s+for\s+me|can\s+i\s+take\s+(?:this\s+|the\s+|my\s+)?(?:medicine|medication|tablet|pill|drug|supplement|dose|dosage|antibiotic|painkiller|paracetamol|ibuprofen|aspirin|metformin|insulin|statin)|while\s+pregnant|pregnancy|breastfeeding|side\s+effects?\s+of|should\s+i\s+stop\s+(?:taking|my)|prescribe|prescription|diagnos(?:e|is)\s+me|metformin|insulin|telmisartan|amlodipine|statin|antibiotic|legal\s+notice|defamation|lawyers?|press\s+inquir(?:y|ies)|journalists?|interviews?\s+request|requesting\s+an\s+interview|malpractice)\b/i;
 
 const INDIC_CLINICAL_ESCALATION_RE =
   /(सीने\s*में\s*दर्द|दर्द|दवा|दवाई|गर्भवती|ब्लड\s*प्रेशर|शुगर|വേദന|മരുന്ന്|രക്തസമ്മർദ്ദം|പ്രമേഹം|வலி|மருந்து|నొప్పి|మందు)/u;

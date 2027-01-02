@@ -82,7 +82,7 @@ function extractFaqTokens(question: string): string[] {
   const out: string[] = [];
   for (const tok of sanitizeSingleLine(question)
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' ')
     .split(/\s+/)) {
     if (tok.length >= 3 && !FAQ_STOP_WORDS.has(tok) && !seen.has(tok)) {
       seen.add(tok);
@@ -185,7 +185,7 @@ interface BucketAggregate {
   count: number;
 }
 
-function addBucket(map: Map<any, BucketAggregate>, key: unknown, value: number): void {
+function addBucket<K>(map: Map<K, BucketAggregate>, key: K, value: number): void {
   const existing = map.get(key);
   if (existing) {
     existing.sum += value;
@@ -267,7 +267,8 @@ export function buildFullAiLearningReport(
 
   const n = posts.length;
   const avgEngRate = n > 0 ? Number((engRateSum / n).toFixed(2)) : 0;
-  const avgResponseMin = n > 0 ? Number((responseMinSum / n).toFixed(1)) : 0;
+  const rawAvgResponseMin = n > 0 ? responseMinSum / n : 0;
+  const avgResponseMin = Number(rawAvgResponseMin.toFixed(1));
   const avgPosSent = n > 0 ? Number((posSentSum / n).toFixed(1)) : 0;
 
   const bestPillar = pickBestAverage(pillarTotals);
@@ -283,9 +284,9 @@ export function buildFullAiLearningReport(
   if (bestHook) insights.push(`Best attention hook: "${bestHook}" (highest CTR + 3-second hold).`);
   if (bestFormat) insights.push(`Most shared & saved format: "${bestFormat}".`);
   if (bestHour !== null) insights.push(`Best posting window: ${String(bestHour).padStart(2, '0')}:00 IST.`);
-  if (avgResponseMin > 1440 || totalUnanswered > 0) {
+  if (rawAvgResponseMin > 1440 || totalUnanswered > 0) {
     insights.push(
-      `Engagement SLA alert: ${totalUnanswered} unanswered messages (avg response ${avgResponseMin} min; target < 1440 min / 24h).`,
+      `Engagement SLA alert: ${totalUnanswered} unanswered messages (avg response ${avgResponseMin} min; target <= 1440 min / 24h).`,
     );
   }
   for (const faq of faqSuggestions.slice(0, 2)) {
@@ -303,7 +304,7 @@ export function buildFullAiLearningReport(
     total_dms_received: totalDms,
     total_enquiries_generated: totalEnquiries,
     avg_response_time_minutes: avgResponseMin,
-    response_sla_24h_met: avgResponseMin <= 1440 && totalUnanswered === 0,
+    response_sla_24h_met: rawAvgResponseMin <= 1440 && totalUnanswered === 0,
     total_unanswered_messages: totalUnanswered,
     avg_positive_sentiment_pct: avgPosSent,
     best_pillar: bestPillar,

@@ -15,10 +15,14 @@ function tokenizeTitle(title: string): Set<string> {
   return new Set(
     sanitizeSingleLine(title)
       .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+      .replace(/[^\p{L}\p{M}\p{N}\s]+/gu, ' ')
       .split(/\s+/)
       .filter((t) => t.length >= 2 && !STOP_WORDS.has(t)),
   );
+}
+
+export function normalizeLeadMagnetKeyword(raw: string): string {
+  return sanitizeSingleLine(raw).replace(/["']/g, '').toUpperCase().slice(0, 30);
 }
 
 export interface DuplicateIdeaCheckResult {
@@ -91,7 +95,7 @@ export function buildFirstComment(input: {
     parts.push(`Full evidence-backed breakdown + ${input.verified_source_count} verified sources: ${safeUrl}`);
   }
   if (input.lead_magnet_keyword) {
-    const cleanKw = sanitizeSingleLine(input.lead_magnet_keyword).replace(/["']/g, '').toUpperCase().slice(0, 30);
+    const cleanKw = normalizeLeadMagnetKeyword(input.lead_magnet_keyword);
     if (cleanKw.length > 0) {
       parts.push(`Comment "${cleanKw}" below and we'll send the free checklist directly.`);
     }
@@ -222,16 +226,16 @@ export function assertDmTriggerArmedBeforePublish(
   leadMagnetKeyword: string | null | undefined,
   armedKeywords: readonly string[],
 ): { required: boolean; armed: boolean; keyword: string | null } {
-  const cleanKw = leadMagnetKeyword ? sanitizeSingleLine(leadMagnetKeyword).toLowerCase() : '';
+  const cleanKw = leadMagnetKeyword ? normalizeLeadMagnetKeyword(leadMagnetKeyword) : '';
   if (!cleanKw) {
     return { required: false, armed: true, keyword: null };
   }
-  const armedSet = new Set(armedKeywords.map((k) => sanitizeSingleLine(k).toLowerCase()).filter(Boolean));
+  const armedSet = new Set(armedKeywords.map((k) => normalizeLeadMagnetKeyword(k)).filter(Boolean));
   if (!armedSet.has(cleanKw)) {
     throw new CreatorPolishError(
       412,
       'dm_trigger_not_armed',
-      `Publish blocked: CTA keyword "${leadMagnetKeyword}" is not armed in Comment-to-DM rules — arm trigger before publishing`,
+      `Publish blocked: CTA keyword "${cleanKw}" is not armed in Comment-to-DM rules — arm trigger before publishing`,
     );
   }
   return { required: true, armed: true, keyword: cleanKw };

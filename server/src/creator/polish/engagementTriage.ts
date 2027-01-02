@@ -21,7 +21,10 @@ const SPAM_RE =
   /\b(crypto\s+signals?|whatsapp\s+me\s+for\s+forex|guaranteed\s+bitcoin|dm\s+for\s+promo|earn\s+\$?\d+\s+daily|click\s+my\s+bio\s+link)\b/i;
 
 const CLINICAL_LEGAL_PRESS_ESCALATION_RE =
-  /\b(my\s+(?:father|mother|son|daughter|husband|wife|bp|blood\s+pressure|sugar|hba1c|ecg|mri|ct\s+scan|report)|chest\s+pain|shortness\s+of\s+breath|what\s+dose|dosage\s+for\s+me|should\s+i\s+stop\s+(?:taking|my)|prescribe|diagnos(?:e|is)\s+me|legal\s+notice|defamation|lawyer|press\s+inquiry|journalist|interview\s+request|malpractice)\b/i;
+  /\b(my\s+(?:father|mother|son|daughter|husband|wife|child|baby|bp|blood\s+pressure|sugar|hba1c|ecg|mri|ct\s+scan|report|symptoms?)|chest\s+pain|shortness\s+of\s+breath|what\s+dose|dosage\s+for\s+me|can\s+i\s+take\b|while\s+pregnant|pregnancy|breastfeeding|side\s+effects?\s+of|should\s+i\s+stop\s+(?:taking|my)|prescribe|prescription|diagnos(?:e|is)\s+me|metformin|insulin|telmisartan|amlodipine|statin|antibiotic|legal\s+notice|defamation|lawyers?|press\s+inquir(?:y|ies)|journalists?|interviews?\s+request|requesting\s+an\s+interview|malpractice)\b/i;
+
+const INDIC_CLINICAL_ESCALATION_RE =
+  /(सीने\s*में\s*दर्द|दर्द|दवा|दवाई|गर्भवती|ब्लड\s*प्रेशर|शुगर|വേദന|മരുന്ന്|രക്തസമ്മർദ്ദം|പ്രമേഹം|வலி|மருந்து|నొప్పి|మందు)/u;
 
 const DISAGREEMENT_RE =
   /\b(incorrect|wrong|misleading|outdated|false\s+claim|disagree|not\s+true|bad\s+advice|where\s+is\s+your\s+proof)\b/i;
@@ -66,7 +69,7 @@ export function classifyEngagementMessage(
   const detectedLanguage = detectCommentLanguage(clean);
 
   // 1. Hard safety check FIRST: personal medical advice, legal, or press ALWAYS escalates to human-only
-  const escMatch = matchText.match(CLINICAL_LEGAL_PRESS_ESCALATION_RE);
+  const escMatch = matchText.match(CLINICAL_LEGAL_PRESS_ESCALATION_RE) ?? matchText.match(INDIC_CLINICAL_ESCALATION_RE);
   if (escMatch) {
     return {
       intent: 'escalate_human_only',
@@ -79,6 +82,21 @@ export function classifyEngagementMessage(
         'Thank you for reaching out. Because this involves a personal health/sensitive inquiry, we cannot provide individualized advice in comments/DMs. Please consult your treating physician directly (or use our official clinic desk for appointments).',
       matched_saved_reply_id: null,
       escalation_reason: `Matched sensitive escalation trigger ("${escMatch[0]}") — all automated DM templates suppressed`,
+    };
+  }
+
+  // 1b. Fail-closed for non-English questions/requests where English safety rules cannot guarantee non-clinical content
+  if (detectedLanguage !== 'en' && /\?|\u0964/.test(matchText)) {
+    return {
+      intent: 'escalate_human_only',
+      category: 'Non-English Inquiry (Human Review Required)',
+      priority: 'urgent_human',
+      detected_language: detectedLanguage,
+      suppress_auto_dm: true,
+      requires_owner_approval: true,
+      suggested_reply: null,
+      matched_saved_reply_id: null,
+      escalation_reason: `Non-English inquiry (${detectedLanguage}) held for human safety verification — automated DM templates suppressed`,
     };
   }
 

@@ -361,9 +361,7 @@ describe('Creator Pack Block 7A — Looping GIF/MP4, Multi-Language Dubbing, Tri
     });
     const avgReport = buildFullAiLearningReport(
       [
-        lowPost('EP010'),
-        lowPost('EP011'),
-        lowPost('EP012'),
+        ...Array.from({ length: 15 }, (_, i) => lowPost(`EP1${String(i).padStart(2, '0')}`)),
         {
           ...lowPost('EP013'),
           pillar: 'ai_in_healthcare',
@@ -371,17 +369,50 @@ describe('Creator Pack Block 7A — Looping GIF/MP4, Multi-Language Dubbing, Tri
           posting_hour_ist: 19,
           three_sec_hold_pct: 80,
           ctr_pct: 12,
-          shares: 100,
-          saves: 200,
-          enquiries_generated: 10,
+          shares: 40,
+          saves: 60,
+          enquiries_generated: 4,
         },
       ],
-      [],
-      { now: FIXED_NOW },
+      ['वीडियो कैसे बनाएं?', 'वीडियो कैसे बनाएं?', 'वीडियो कैसे बनाएं?'],
+      { minFaqClusterSize: 3, now: FIXED_NOW },
     );
     expect(avgReport.best_pillar).toBe('ai_in_healthcare');
     expect(avgReport.best_hook_angle).toBe('contrarian_stat');
     expect(avgReport.best_posting_hour_ist).toBe(19);
+    // Hindi combining marks preserved in FAQ clustering
+    expect(avgReport.faq_followup_suggestions).toHaveLength(1);
+    expect(avgReport.faq_followup_suggestions[0]?.question_count).toBe(3);
+
+    // Unrounded SLA check: 1440.04 min exceeds 1440 min (24h)
+    const slaBreach = buildFullAiLearningReport(
+      [{ ...lowPost('EP015'), avg_response_time_minutes: 1440.04 }],
+      [],
+      { now: FIXED_NOW },
+    );
+    expect(slaBreach.response_sla_24h_met).toBe(false);
+    expect(slaBreach.actionable_insights.some((i) => i.includes('SLA alert'))).toBe(true);
+
+    // Tamil combining marks preserved in duplicate title detection
+    expect(detectDuplicateIdea('நீரிழிவு நோய்', ['நீரிழிவு நோய்']).is_duplicate).toBe(true);
+
+    // Canonical DM keyword normalization matches emitted first_comment keyword
+    const canonicalFirst = buildFirstComment({
+      episode_code: 'EP001',
+      lead_magnet_keyword: "AI'GUIDE",
+      verified_source_count: 2,
+    });
+    expect(canonicalFirst).toContain('Comment "AIGUIDE"');
+    expect(assertDmTriggerArmedBeforePublish("AI'GUIDE", ['AIGUIDE']).keyword).toBe('AIGUIDE');
+
+    // Invisible U+2060 & U+034F cannot bypass clinical escalation
+    expect(classifyEngagementMessage('I have che\u2060st pain, contact me').intent).toBe('escalate_human_only');
+    expect(classifyEngagementMessage('I have che\u034fst pain, contact me').intent).toBe('escalate_human_only');
+
+    // Ordinary clinical phrasing, plural press, and Hindi clinical questions escalate fail-closed
+    expect(classifyEngagementMessage('Can I take metformin while pregnant?').intent).toBe('escalate_human_only');
+    expect(classifyEngagementMessage('मुझे सीने में दर्द है, क्या करूँ?').intent).toBe('escalate_human_only');
+    expect(classifyEngagementMessage('We are journalists requesting an interview').intent).toBe('escalate_human_only');
 
     expect(() =>
       buildFullAiLearningReport(

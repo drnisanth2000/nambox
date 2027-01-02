@@ -51,7 +51,7 @@ export function sanitizeSingleLine(value: string): string {
 }
 
 export function normalizeForSecurityMatch(value: string): string {
-  return sanitizeSingleLine(value).replace(/[\u200c\u200d]/g, '');
+  return sanitizeSingleLine(value).replace(/\p{Default_Ignorable_Code_Point}/gu, '');
 }
 
 const FORBIDDEN_HOST_SUFFIXES = [

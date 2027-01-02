@@ -15,7 +15,7 @@ function tokenizeTitle(title: string): Set<string> {
   return new Set(
     sanitizeSingleLine(title)
       .toLowerCase()
-      .replace(/[^a-z0-9\s]+/g, ' ')
+      .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
       .split(/\s+/)
       .filter((t) => t.length >= 2 && !STOP_WORDS.has(t)),
   );
@@ -78,17 +78,29 @@ export function buildFirstComment(input: {
   affiliate_disclosure?: string;
   verified_source_count: number;
 }): string {
+  if (!Number.isInteger(input.verified_source_count) || input.verified_source_count < 0) {
+    throw new CreatorPolishError(
+      422,
+      'invalid_source_count',
+      'verified_source_count must be a non-negative integer',
+    );
+  }
   const parts: string[] = [];
   if (input.astro_blog_url) {
     const safeUrl = assertSafePublicHttpsUrl(input.astro_blog_url).toString();
     parts.push(`Full evidence-backed breakdown + ${input.verified_source_count} verified sources: ${safeUrl}`);
   }
   if (input.lead_magnet_keyword) {
-    const cleanKw = sanitizeSingleLine(input.lead_magnet_keyword).toUpperCase().slice(0, 30);
-    parts.push(`Comment "${cleanKw}" below and we'll send the free checklist directly.`);
+    const cleanKw = sanitizeSingleLine(input.lead_magnet_keyword).replace(/["']/g, '').toUpperCase().slice(0, 30);
+    if (cleanKw.length > 0) {
+      parts.push(`Comment "${cleanKw}" below and we'll send the free checklist directly.`);
+    }
   }
   if (input.affiliate_disclosure) {
-    parts.push(sanitizeSingleLine(input.affiliate_disclosure));
+    const cleanDisclosure = sanitizeSingleLine(input.affiliate_disclosure);
+    if (cleanDisclosure.length > 0) {
+      parts.push(cleanDisclosure);
+    }
   }
   return parts.join('\n\n') || `Episode ${sanitizeSingleLine(input.episode_code)} — all verified sources included.`;
 }
@@ -160,6 +172,10 @@ export function buildStaggeredPublishSchedule(input: {
   if (Number.isNaN(input.base_publish_at.getTime())) {
     throw new CreatorPolishError(422, 'invalid_date', 'base_publish_at must be a valid Date');
   }
+  const rawReactive = input.reactive_slot_count ?? 1;
+  if (rawReactive !== 1 && rawReactive !== 2) {
+    throw new CreatorPolishError(422, 'invalid_reactive_slots', 'reactive_slot_count must be 1 or 2');
+  }
 
   const tags = [...new Set((input.tags ?? []).map((t) => sanitizeSingleLine(t)).filter(Boolean))].slice(0, 15);
   const collaborators = [...new Set((input.collaborators ?? []).map((c) => sanitizeSingleLine(c)).filter(Boolean))].slice(0, 5);
@@ -167,7 +183,10 @@ export function buildStaggeredPublishSchedule(input: {
 
   const uniqueTargets = [...new Set(input.targets)];
   const slots: StaggeredPublishSlot[] = uniqueTargets.map((target) => {
-    const dayOffset = DEFAULT_DAY_OFFSETS[target] ?? 0;
+    if (!Object.hasOwn(DEFAULT_DAY_OFFSETS, target)) {
+      throw new CreatorPolishError(422, 'invalid_target', `Unsupported publish target: "${String(target)}"`);
+    }
+    const dayOffset = DEFAULT_DAY_OFFSETS[target];
     const scheduled = new Date(input.base_publish_at.getTime() + dayOffset * 24 * 3600 * 1000);
     return {
       target,
@@ -181,9 +200,8 @@ export function buildStaggeredPublishSchedule(input: {
     };
   });
 
-  const reactiveCount = input.reactive_slot_count ?? 1;
   const reactiveSlots: string[] = [];
-  for (let i = 0; i < reactiveCount; i += 1) {
+  for (let i = 0; i < rawReactive; i += 1) {
     const day = 5 + i;
     reactiveSlots.push(new Date(input.base_publish_at.getTime() + day * 24 * 3600 * 1000).toISOString());
   }

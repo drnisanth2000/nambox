@@ -72,6 +72,14 @@ export function planMultiLanguageDubs(rawInput: unknown): MultiLanguageDubbingPl
     );
   }
 
+  if (input.provider !== 'youtube_multi_audio' && input.credits_per_minute <= 0) {
+    throw new CreatorPolishError(
+      422,
+      'invalid_credit_rate',
+      `credits_per_minute must be > 0 for paid dubbing provider "${input.provider}"`,
+    );
+  }
+
   const uniqueLangs = [...new Set(input.target_languages)];
   const perLangCredits =
     input.provider === 'youtube_multi_audio'

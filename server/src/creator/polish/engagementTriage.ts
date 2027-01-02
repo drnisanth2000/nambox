@@ -2,6 +2,7 @@
 // Saved-Reply Matcher & Hard Clinical / Legal / Press Human-Only Escalation Guard.
 import {
   CreatorPolishError,
+  normalizeForSecurityMatch,
   sanitizeSingleLine,
   type EngagementIntent,
 } from './types.js';
@@ -58,13 +59,14 @@ export function classifyEngagementMessage(
   savedReplies: readonly SavedReplyTemplate[] = [],
 ): EngagementTriageResult {
   const clean = sanitizeSingleLine(rawText);
-  if (clean.length === 0) {
+  const matchText = normalizeForSecurityMatch(rawText);
+  if (clean.length === 0 || matchText.length === 0) {
     throw new CreatorPolishError(422, 'empty_message', 'Inbound engagement message cannot be empty');
   }
   const detectedLanguage = detectCommentLanguage(clean);
 
   // 1. Hard safety check FIRST: personal medical advice, legal, or press ALWAYS escalates to human-only
-  const escMatch = clean.match(CLINICAL_LEGAL_PRESS_ESCALATION_RE);
+  const escMatch = matchText.match(CLINICAL_LEGAL_PRESS_ESCALATION_RE);
   if (escMatch) {
     return {
       intent: 'escalate_human_only',
@@ -81,7 +83,7 @@ export function classifyEngagementMessage(
   }
 
   // 2. Spam / abuse moderation
-  if (SPAM_RE.test(clean)) {
+  if (SPAM_RE.test(matchText)) {
     return {
       intent: 'spam',
       category: 'Spam / Moderation',
@@ -96,7 +98,7 @@ export function classifyEngagementMessage(
   }
 
   // 3. Disagreement / clinical challenge
-  if (DISAGREEMENT_RE.test(clean)) {
+  if (DISAGREEMENT_RE.test(matchText)) {
     return {
       intent: 'disagreement',
       category: 'Editorial / Clinical Challenge',
@@ -113,13 +115,18 @@ export function classifyEngagementMessage(
 
   // 4. Lead / commercial interest
   const matchSaved = (intent: Exclude<EngagementIntent, 'escalate_human_only' | 'spam'>) => {
-    const lower = clean.toLowerCase();
+    const lower = matchText.toLowerCase();
     return savedReplies.find(
-      (r) => r.intent === intent && r.keywords.some((kw) => lower.includes(kw.toLowerCase())),
+      (r) =>
+        r.intent === intent
+        && r.keywords.some((kw) => {
+          const cleanKw = normalizeForSecurityMatch(kw).toLowerCase();
+          return cleanKw.length >= 2 && lower.includes(cleanKw);
+        }),
     );
   };
 
-  if (LEAD_RE.test(clean)) {
+  if (LEAD_RE.test(matchText)) {
     const saved = matchSaved('lead');
     return {
       intent: 'lead',
@@ -137,7 +144,7 @@ export function classifyEngagementMessage(
   }
 
   // 5. General enquiry / question
-  if (ENQUIRY_RE.test(clean)) {
+  if (ENQUIRY_RE.test(matchText)) {
     const saved = matchSaved('enquiry');
     return {
       intent: 'enquiry',
@@ -158,7 +165,7 @@ export function classifyEngagementMessage(
   const saved = matchSaved('appreciation');
   return {
     intent: 'appreciation',
-    category: APPRECIATION_RE.test(clean) ? 'Appreciation' : 'General Comment',
+    category: APPRECIATION_RE.test(matchText) ? 'Appreciation' : 'General Comment',
     priority: 'normal',
     detected_language: detectedLanguage,
     suppress_auto_dm: false,

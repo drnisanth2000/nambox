@@ -44,9 +44,14 @@ export class CreatorPolishError extends Error {
 
 export function sanitizeSingleLine(value: string): string {
   return value
-    .replace(/[\r\n\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ')
+    .replace(/[\u200b\u200e\u200f\u00ad\ufeff\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/[\r\n\x00-\x1f\x7f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+export function normalizeForSecurityMatch(value: string): string {
+  return sanitizeSingleLine(value).replace(/[\u200c\u200d]/g, '');
 }
 
 const FORBIDDEN_HOST_SUFFIXES = [

@@ -20,8 +20,19 @@ const SAFE_MEDIA_FILENAME_RE = /^[A-Za-z0-9_./-]{1,240}$/;
 
 function assertSafeLocalFilePath(p: string, label: string): string {
   const trimmed = p.trim();
-  if (!SAFE_MEDIA_FILENAME_RE.test(trimmed) || trimmed.includes('..') || trimmed.startsWith('-')) {
+  if (
+    !SAFE_MEDIA_FILENAME_RE.test(trimmed)
+    || trimmed.startsWith('/')
+    || trimmed.endsWith('/')
+    || trimmed.includes('//')
+  ) {
     throw new CreatorPolishError(422, 'invalid_media_path', `Unsafe ${label} path: "${p}"`);
+  }
+  const segments = trimmed.split('/');
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === '.' || seg === '..' || seg.startsWith('-')) {
+      throw new CreatorPolishError(422, 'invalid_media_path', `Unsafe ${label} path segment: "${p}"`);
+    }
   }
   return trimmed;
 }
@@ -134,8 +145,20 @@ export function checkVerticalSafeZones(overlays: readonly VerticalOverlayBox[]):
       || !Number.isFinite(box.y_pct)
       || !Number.isFinite(box.width_pct)
       || !Number.isFinite(box.height_pct)
+      || box.x_pct < 0
+      || box.x_pct > 100
+      || box.y_pct < 0
+      || box.y_pct > 100
+      || box.width_pct <= 0
+      || box.height_pct <= 0
+      || box.x_pct + box.width_pct > 100
+      || box.y_pct + box.height_pct > 100
     ) {
-      throw new CreatorPolishError(422, 'invalid_overlay_box', `Overlay "${box.id}" has non-finite coordinates`);
+      throw new CreatorPolishError(
+        422,
+        'invalid_overlay_box',
+        `Overlay "${box.id}" has out-of-bounds or non-positive coordinates`,
+      );
     }
     const top = box.y_pct;
     const bottom = box.y_pct + box.height_pct;

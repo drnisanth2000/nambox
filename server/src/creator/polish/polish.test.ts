@@ -135,12 +135,12 @@ describe('Creator Pack Block 7A — Looping GIF/MP4, Multi-Language Dubbing, Tri
     // Staggered per-platform schedule with explicit account_id & manual_publish_ready fallback
     const schedule = buildStaggeredPublishSchedule({
       episode_code: 'EP001',
-      account_id: 'acct_dr_nisanth_main',
+      account_id: 'acct_creator_synthetic_main',
       base_publish_at: FIXED_NOW,
       funnel_intent: 'trust',
       targets: ['youtube_16x9', 'linkedin_pdf_carousel', 'x_loop_gif', 'whatsapp_channel'],
       tags: ['HealthAI', 'Doctors'],
-      location: 'Kochi, Kerala',
+      location: 'Synthetic City, India',
       reactive_slot_count: 2,
     });
     expect(schedule.slots).toHaveLength(4);
@@ -252,5 +252,143 @@ describe('Creator Pack Block 7A — Looping GIF/MP4, Multi-Language Dubbing, Tri
     expect(report.response_sla_24h_met).toBe(true);
     expect(report.faq_followup_suggestions).toHaveLength(1);
     expect(report.faq_followup_suggestions[0]?.question_count).toBe(3);
+  });
+
+  it('enforces adversarial hardening: path traversal, safe-zone bounds, invisible Unicode bypass, zero credit rate, and per-post average ranking', () => {
+    // Finding 2: absolute/dot/trailing-slash paths rejected
+    for (const badPath of ['/etc/passwd', '//tmp/out.gif', '04_final_exports/', '.', 'dir/-flag.mp4']) {
+      expect(() =>
+        buildLoopingMotionCardPlan({
+          source_scene_mp4: badPath,
+          output_gif_path: '04_final_exports/out.gif',
+          output_mp4_4x5_path: '04_final_exports/out.mp4',
+          preset: 'x_feed',
+          headline: 'Synthetic test',
+        }),
+      ).toThrow(/Unsafe/i);
+    }
+
+    // Finding 4: negative/out-of-bounds safe-zone coordinates rejected
+    expect(() =>
+      checkVerticalSafeZones([{ id: 'neg_w', x_pct: 90, y_pct: 50, width_pct: -10, height_pct: 10 }]),
+    ).toThrow(/out-of-bounds/i);
+    expect(() =>
+      checkVerticalSafeZones([{ id: 'offscreen', x_pct: -5, y_pct: 30, width_pct: 20, height_pct: 10 }]),
+    ).toThrow(/out-of-bounds/i);
+
+    // Finding 3: invisible Unicode / BiDi chars cannot bypass clinical escalation
+    const zwBypass = classifyEngagementMessage(
+      'My\u200b father BP is 175/100, what\u200b dose should I give? Book a call',
+    );
+    expect(zwBypass.intent).toBe('escalate_human_only');
+    expect(zwBypass.suppress_auto_dm).toBe(true);
+    const bidiBypass = classifyEngagementMessage('che\u202est pain — want to enroll');
+    expect(bidiBypass.intent).toBe('escalate_human_only');
+    expect(bidiBypass.suppress_auto_dm).toBe(true);
+
+    // Finding 5: empty/whitespace saved-reply keywords cannot hijack replies
+    const leadWithEmptySaved = classifyEngagementMessage('I want to book a call for clinic videos', [
+      { id: 'bad_tpl', intent: 'lead', keywords: ['', '   ', 'a'], reply_text: 'Hijacked!' },
+    ]);
+    expect(leadWithEmptySaved.matched_saved_reply_id).toBeNull();
+
+    // Finding 7: paid dubbing with credits_per_minute: 0 throws 422
+    expect(() =>
+      planMultiLanguageDubs({
+        episode_code: 'EP001',
+        target_languages: ['hi'],
+        provider: 'heygen_video_translate',
+        episode_duration_minutes: 10,
+        credits_per_minute: 0,
+        max_dubbing_credits: 10,
+        translation_approved: true,
+      }),
+    ).toThrow(/credits_per_minute must be > 0/i);
+
+    // Finding 8 & 10 & 11: prototype target lookup, Indic duplicate detection, and first_comment validation
+    expect(() =>
+      buildStaggeredPublishSchedule({
+        episode_code: 'EP001',
+        account_id: 'acct_creator_synthetic_main',
+        base_publish_at: FIXED_NOW,
+        funnel_intent: 'reach',
+        targets: ['toString' as never],
+      }),
+    ).toThrow(/Unsupported publish target/i);
+
+    const indicDup = detectDuplicateIdea('ഡോക്ടർമാർക്ക് എഐ എങ്ങനെ ഉപയോഗിക്കാം', [
+      'ഡോക്ടർമാർക്ക് എഐ എങ്ങനെ ഉപയോഗിക്കാം',
+    ]);
+    expect(indicDup.is_duplicate).toBe(true);
+
+    expect(() =>
+      buildFirstComment({
+        episode_code: 'EP001',
+        verified_source_count: -1,
+      }),
+    ).toThrow(/non-negative integer/i);
+    const blankKwComment = buildFirstComment({
+      episode_code: 'EP001',
+      lead_magnet_keyword: '   ',
+      verified_source_count: 2,
+    });
+    expect(blankKwComment).not.toContain('Comment ""');
+
+    // Finding 6 & 9: per-post average wins over high-volume low-performing bucket, and sentiment > 100 throws CreatorPolishError
+    const lowPost = (ep: string) => ({
+      episode_code: ep,
+      pillar: 'wellness_healthcare' as const,
+      format: 'short_9x16' as const,
+      hook_angle: 'practical_guide' as const,
+      posting_hour_ist: 11,
+      reach: 10000,
+      impressions: 12000,
+      views: 4000,
+      three_sec_hold_pct: 20,
+      avg_watch_time_sec: 15,
+      likes: 50,
+      shares: 5,
+      saves: 5,
+      comments_count: 2,
+      ctr_pct: 2,
+      follower_growth: 5,
+      dms_received: 1,
+      enquiries_generated: 0,
+      avg_response_time_minutes: 30,
+      unanswered_messages: 0,
+      positive_sentiment_pct: 80,
+      negative_sentiment_pct: 10,
+    });
+    const avgReport = buildFullAiLearningReport(
+      [
+        lowPost('EP010'),
+        lowPost('EP011'),
+        lowPost('EP012'),
+        {
+          ...lowPost('EP013'),
+          pillar: 'ai_in_healthcare',
+          hook_angle: 'contrarian_stat',
+          posting_hour_ist: 19,
+          three_sec_hold_pct: 80,
+          ctr_pct: 12,
+          shares: 100,
+          saves: 200,
+          enquiries_generated: 10,
+        },
+      ],
+      [],
+      { now: FIXED_NOW },
+    );
+    expect(avgReport.best_pillar).toBe('ai_in_healthcare');
+    expect(avgReport.best_hook_angle).toBe('contrarian_stat');
+    expect(avgReport.best_posting_hour_ist).toBe(19);
+
+    expect(() =>
+      buildFullAiLearningReport(
+        [{ ...lowPost('EP014'), positive_sentiment_pct: 90, negative_sentiment_pct: 30 }],
+        [],
+        { now: FIXED_NOW },
+      ),
+    ).toThrow(/positive_sentiment_pct \+ negative_sentiment_pct/i);
   });
 });

@@ -37,7 +37,10 @@ export const FullPostMetricsSchema = z.object({
   unanswered_messages: z.number().int().min(0),
   positive_sentiment_pct: z.number().min(0).max(100),
   negative_sentiment_pct: z.number().min(0).max(100),
-});
+}).refine(
+  (d) => d.positive_sentiment_pct + d.negative_sentiment_pct <= 100,
+  { message: 'positive_sentiment_pct + negative_sentiment_pct must be <= 100' },
+);
 export type FullPostMetrics = z.infer<typeof FullPostMetricsSchema>;
 
 export interface FaqClusterSuggestion {
@@ -79,7 +82,7 @@ function extractFaqTokens(question: string): string[] {
   const out: string[] = [];
   for (const tok of sanitizeSingleLine(question)
     .toLowerCase()
-    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
     .split(/\s+/)) {
     if (tok.length >= 3 && !FAQ_STOP_WORDS.has(tok) && !seen.has(tok)) {
       seen.add(tok);
@@ -177,12 +180,28 @@ export function clusterRecurringAudienceQuestions(
   return suggestions.sort((a, b) => b.question_count - a.question_count).slice(0, 10);
 }
 
-function pickBest<K>(map: Map<K, number>): K | null {
+interface BucketAggregate {
+  sum: number;
+  count: number;
+}
+
+function addBucket(map: Map<any, BucketAggregate>, key: unknown, value: number): void {
+  const existing = map.get(key);
+  if (existing) {
+    existing.sum += value;
+    existing.count += 1;
+  } else {
+    map.set(key, { sum: value, count: 1 });
+  }
+}
+
+function pickBestAverage<K>(map: Map<K, BucketAggregate>): K | null {
   let bestKey: K | null = null;
-  let bestVal = -Infinity;
-  for (const [k, v] of map.entries()) {
-    if (v > bestVal) {
-      bestVal = v;
+  let bestAvg = -Infinity;
+  for (const [k, agg] of map.entries()) {
+    const avg = agg.count > 0 ? agg.sum / agg.count : -Infinity;
+    if (avg > bestAvg) {
+      bestAvg = avg;
       bestKey = k;
     }
   }
@@ -198,12 +217,19 @@ export function buildFullAiLearningReport(
   if (Number.isNaN(now.getTime())) {
     throw new CreatorPolishError(422, 'invalid_date', 'Invalid report timestamp');
   }
-  const posts = rawPosts.map((p) => FullPostMetricsSchema.parse(p));
+  const posts = rawPosts.map((p, idx) => {
+    const parsed = FullPostMetricsSchema.safeParse(p);
+    if (!parsed.success) {
+      const msg = parsed.error.issues.map((i) => `${i.path.join('.') || `post[${idx}]`}: ${i.message}`).join('; ');
+      throw new CreatorPolishError(422, 'invalid_post_metrics', msg);
+    }
+    return parsed.data;
+  });
 
-  const pillarTotals = new Map<CreatorPillar, number>();
-  const hookTotals = new Map<FullPostMetrics['hook_angle'], number>();
-  const formatShareSaveTotals = new Map<ContentFormat, number>();
-  const hourScoreTotals = new Map<number, number>();
+  const pillarTotals = new Map<CreatorPillar, BucketAggregate>();
+  const hookTotals = new Map<FullPostMetrics['hook_angle'], BucketAggregate>();
+  const formatShareSaveTotals = new Map<ContentFormat, BucketAggregate>();
+  const hourScoreTotals = new Map<number, BucketAggregate>();
 
   let engRateSum = 0;
   let followerGrowth = 0;
@@ -233,10 +259,10 @@ export function buildFullAiLearningReport(
       + p.enquiries_generated * 25
       + p.follower_growth * 2;
 
-    pillarTotals.set(p.pillar, (pillarTotals.get(p.pillar) ?? 0) + composite);
-    hookTotals.set(p.hook_angle, (hookTotals.get(p.hook_angle) ?? 0) + p.ctr_pct + p.three_sec_hold_pct);
-    formatShareSaveTotals.set(p.format, (formatShareSaveTotals.get(p.format) ?? 0) + p.shares + p.saves);
-    hourScoreTotals.set(p.posting_hour_ist, (hourScoreTotals.get(p.posting_hour_ist) ?? 0) + composite);
+    addBucket(pillarTotals, p.pillar, composite);
+    addBucket(hookTotals, p.hook_angle, p.ctr_pct + p.three_sec_hold_pct);
+    addBucket(formatShareSaveTotals, p.format, p.shares + p.saves);
+    addBucket(hourScoreTotals, p.posting_hour_ist, composite);
   }
 
   const n = posts.length;
@@ -244,10 +270,10 @@ export function buildFullAiLearningReport(
   const avgResponseMin = n > 0 ? Number((responseMinSum / n).toFixed(1)) : 0;
   const avgPosSent = n > 0 ? Number((posSentSum / n).toFixed(1)) : 0;
 
-  const bestPillar = pickBest(pillarTotals);
-  const bestHook = pickBest(hookTotals);
-  const bestFormat = pickBest(formatShareSaveTotals);
-  const bestHour = pickBest(hourScoreTotals);
+  const bestPillar = pickBestAverage(pillarTotals);
+  const bestHook = pickBestAverage(hookTotals);
+  const bestFormat = pickBestAverage(formatShareSaveTotals);
+  const bestHour = pickBestAverage(hourScoreTotals);
   const faqSuggestions = clusterRecurringAudienceQuestions(audienceQuestions, {
     ...(options.minFaqClusterSize !== undefined ? { minClusterSize: options.minFaqClusterSize } : {}),
   });

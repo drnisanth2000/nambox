@@ -49,6 +49,7 @@ export type UiPreferences = {
   sidebarCollapsed: boolean
   pillColors: PillColorPreferences
   accountingPackEnabled: boolean
+  creatorPackEnabled?: boolean
 }
 
 export const DEFAULT_PREFERENCES: UiPreferences = {
@@ -152,6 +153,7 @@ export function loadPreferences(storage: Storage | null): UiPreferences {
     sidebarCollapsed: typeof o.sidebarCollapsed === 'boolean' ? o.sidebarCollapsed : d.sidebarCollapsed,
     pillColors: parsePillColors(o.pillColors),
     accountingPackEnabled: typeof o.accountingPackEnabled === 'boolean' ? o.accountingPackEnabled : d.accountingPackEnabled,
+    ...(typeof o.creatorPackEnabled === 'boolean' ? { creatorPackEnabled: o.creatorPackEnabled } : {}),
   }
 }
 

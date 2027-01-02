@@ -29,6 +29,8 @@ import { Snippets } from '../screens/Snippets/Snippets'
 import { SnippetsQuickPop } from '../screens/Snippets/SnippetsQuickPop'
 import { Snoozed } from '../screens/Snoozed/Snoozed'
 import { Vault } from '../screens/Vault/Vault'
+import { CreatorStudio } from '../screens/CreatorStudio/CreatorStudio'
+import type { CreatorTileId } from '../screens/CreatorStudio/types'
 import { InboxGuardBannerHost } from '../components/GuardBanners'
 import { NewModal } from '../components/NewModal'
 import { extractAttachments } from '../components/ProposalCenter'
@@ -564,6 +566,17 @@ function Screen({
       return <Settings preferences={preferences} onPreferences={onPreferences} />
     case '/vault':
       return <Vault {...(authFetchImpl ? { fetchImpl: authFetchImpl } : {})} />
+    case '/creator': {
+      const params = new URLSearchParams(search)
+      const rawTile = params.get('tile')
+      const validTiles: readonly CreatorTileId[] = [
+        'inbox', 'strategy', 'production', 'publishing', 'engagement', 'intelligence',
+      ]
+      const initialTile: CreatorTileId = validTiles.includes(rawTile as CreatorTileId)
+        ? (rawTile as CreatorTileId)
+        : 'production'
+      return <CreatorStudio initialTile={initialTile} />
+    }
     case '/devices':
       return <DevicesShellView />
     case '/study':
